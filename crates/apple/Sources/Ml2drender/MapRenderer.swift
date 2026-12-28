@@ -417,14 +417,17 @@ public actor MapRenderer {
             release(slot)
         }
         let core = slot.core
+        var coreFailed = false
         do {
             // Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents. Other renders
             // move the core's view while this one awaits resources, so each round sets it again.
             for round in 0... {
+                coreFailed = true
                 try core.setView(view)
                 try core.setExportSource(exportSource)
                 core.setTicket(ticket)
                 let urls = try core.needs()
+                coreFailed = false
                 if urls.isEmpty { break }
                 guard round < 32 else { throw Ml2drenderError.renderFailed("resource requests did not settle") }
                 let loads = urls.map { fetch(slot, $0, ticket) }
@@ -452,10 +455,11 @@ public actor MapRenderer {
             }
             // Keep the tiles of every render in progress (the first ticket is the oldest).
             let oldest = tickets[0]
+            coreFailed = true
             return try exportSource == nil ? core.render(retaining: oldest) : core.exportTile(retaining: oldest)
         } catch {
-            // A core whose call failed may be inconsistent: later renders get a new one.
-            if current === slot { current = nil }
+            // Only discard the core if a native call itself failed and may have left it inconsistent.
+            if coreFailed, current === slot { current = nil }
             throw error
         }
     }
@@ -686,7 +690,20 @@ public struct ProjectedRenderer: Sendable {
             default: break
             }
         }
-        let layers = (style["layers"] as? [[String: Any]] ?? []).compactMap { layer -> [String: Any]? in
+        let rawLayers = style["layers"] as? [[String: Any]] ?? []
+        var byId: [String: [String: Any]] = [:]
+        for layer in rawLayers {
+            if let id = layer["id"] as? String { byId[id] = layer }
+        }
+        let inherited = ["type", "source", "source-layer", "filter", "layout", "minzoom", "maxzoom"]
+        let layers = rawLayers.compactMap { rawLayer -> [String: Any]? in
+            var layer = rawLayer
+            if let ref = layer["ref"] as? String, let parent = byId[ref], parent["ref"] == nil {
+                layer.removeValue(forKey: "ref")
+                for key in inherited where parent[key] != nil {
+                    layer[key] = parent[key]
+                }
+            }
             guard let source = layer["source"] as? String else { return layer }
             guard sources[source] != nil else { return nil }
             guard given[source]?["type"] as? String == "geojson" else { return layer }

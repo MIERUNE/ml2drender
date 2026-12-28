@@ -419,4 +419,95 @@ final class RenderTests: XCTestCase {
         let expected = try await MapRenderer(style: style, loadResource: loadPoints).renderView(view)
         XCTAssertEqual(image.data, expected.data)
     }
+
+    func testFetchErrorAndCancellationPreserveCachedTiles() async throws {
+        struct TransientError: Error {}
+        actor State {
+            var calls: [String] = []
+            var failNext = false
+            var started: CheckedContinuation<Void, Never>?
+            func record(_ url: String) -> Bool {
+                calls.append(url)
+                return failNext
+            }
+            func setFail(_ v: Bool) { failNext = v }
+            func waitForStart() async {
+                await withCheckedContinuation { started = $0 }
+            }
+            func signalStart() {
+                started?.resume()
+                started = nil
+            }
+        }
+        let state = State()
+        var object = styleObject
+        object["sources"] = ["points": ["type": "vector", "tiles": ["test://{z}/{x}/{y}"]]]
+        var layer = pointsLayer
+        layer["source-layer"] = "points"
+        object["layers"] = [layer]
+        let renderer = try MapRenderer(style: json(object), loadResource: { url in
+            let shouldFail = await state.record(url)
+            if url == "test://1/1/0" {
+                if shouldFail { throw TransientError() }
+                await state.signalStart()
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+            }
+            return nil
+        })
+
+        // Warm tile 1/0/0 into the live renderer cache.
+        _ = try await renderer.renderTile(Tile(z: 1, x: 0, y: 0, tileSize: 512))
+        var calls = await state.calls
+        XCTAssertEqual(calls, ["test://1/0/0"])
+
+        // A transient fetch error on tile 1/1/0 must not evict tile 1/0/0.
+        await state.setFail(true)
+        await assertThrows({ try await renderer.renderTile(Tile(z: 1, x: 1, y: 0, tileSize: 512)) }, { $0 is TransientError })
+        _ = try await renderer.renderTile(Tile(z: 1, x: 0, y: 0, tileSize: 512))
+        calls = await state.calls
+        XCTAssertEqual(calls, ["test://1/0/0", "test://1/1/0"])
+
+        // Cancelling tile 1/1/0 mid-flight must not evict tile 1/0/0 either.
+        await state.setFail(false)
+        let started = Task { await state.waitForStart() }
+        let render = Task { try await renderer.renderTile(Tile(z: 1, x: 1, y: 0, tileSize: 512)) }
+        await started.value
+        render.cancel()
+        await assertThrows({ try await render.value }, { $0 is CancellationError })
+        _ = try await renderer.renderTile(Tile(z: 1, x: 0, y: 0, tileSize: 512))
+        calls = await state.calls
+        XCTAssertEqual(calls, ["test://1/0/0", "test://1/1/0", "test://1/1/0"])
+    }
+
+    func testToStyleResolvesRefLayers() throws {
+        let datum: [String: Any] = [
+            "type": "GeodeticReferenceFrame", "name": "WGS 84",
+            "ellipsoid": ["name": "WGS 84", "semi_major_axis": 6_378_137, "inverse_flattening": 298.257223563],
+        ]
+        let longlat = json(["type": "GeographicCRS", "name": "WGS 84", "datum": datum])
+        let refStyle = json([
+            "version": 8,
+            "sources": [
+                "pts": ["type": "geojson", "data": ["type": "FeatureCollection", "features": []]],
+                "vid": ["type": "video", "urls": ["https://example.com/v.mp4"], "coordinates": [[0, 1], [1, 1], [1, 0], [0, 0]]],
+            ],
+            "layers": [
+                ["id": "bg", "type": "background", "paint": ["background-color": "#fff"]],
+                ["id": "parent", "type": "circle", "source": "pts", "paint": ["circle-color": "#f00"]],
+                ["id": "child", "ref": "parent", "paint": ["circle-color": "#00f"]],
+                ["id": "vid-parent", "type": "raster", "source": "vid"],
+                ["id": "vid-child", "ref": "vid-parent", "paint": ["raster-opacity": 0.5]],
+            ],
+        ])
+        let outData = try MapRenderer(style: refStyle).projected(Crs(projjson: longlat, name: "longlat")).toStyle {
+            "https://example.com/\($0)/{z}/{x}/{y}.pbf"
+        }
+        let out = try JSONSerialization.jsonObject(with: outData) as! [String: Any]
+        let layers = out["layers"] as! [[String: Any]]
+        XCTAssertEqual(layers.compactMap { $0["id"] as? String }, ["bg", "parent", "child"])
+        XCTAssertEqual(layers[2]["source"] as? String, "pts")
+        XCTAssertEqual(layers[2]["source-layer"] as? String, "pts")
+        XCTAssertNil(layers[2]["ref"])
+        XCTAssertEqual((layers[2]["paint"] as? [String: String])?["circle-color"], "#00f")
+    }
 }

@@ -550,6 +550,7 @@ class MapRenderer:
         ticket = self._last_ticket
         self._tickets[ticket] = None
         self._running += 1
+        core_failed = False
         try:
             load = self._load
             if load is None:
@@ -559,16 +560,24 @@ class MapRenderer:
             # Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents. Other renders
             # move the core's view while this one awaits resources, so each round sets it again.
             round = 0
+            g_state = None if state is None else state.global_state
+            f_state = None if state is None else state.feature_state
             while True:
+                core_failed = True
                 if isinstance(view, _CoreBox):
                     native.set_projected_view(*view)
                 else:
                     native.set_view(*view)
-                native.set_global_state(None if state is None else state.global_state)
-                native.set_feature_states(None if state is None else state.feature_state)
+                if slot.global_state != g_state:
+                    native.set_global_state(g_state)
+                    slot.global_state = g_state
+                if slot.feature_state != f_state:
+                    native.set_feature_states(f_state)
+                    slot.feature_state = f_state
                 native.set_export_source(source)
                 native.set_ticket(ticket)
                 urls = native.needs()
+                core_failed = False
                 if not urls:
                     break
                 if round >= 32:
@@ -594,10 +603,11 @@ class MapRenderer:
                 round += 1
             # Keep the tiles of every render in progress (the first ticket is the oldest).
             oldest = next(iter(self._tickets))
+            core_failed = True
             return native.export_tile(oldest) if source is not None else native.render(oldest)
         except BaseException:
-            # A core whose call failed may be inconsistent: later renders get a new one.
-            if self._current is slot:
+            # Only discard the core if a native call itself failed and may have left it inconsistent.
+            if core_failed and self._current is slot:
                 self._current = None
             raise
         finally:
@@ -685,6 +695,8 @@ class _Slot:
         self.active = 0
         self.uses = 0
         self.pending: dict[str, _Load] = {}
+        self.global_state: str | None = None
+        self.feature_state: str | None = None
 
 
 class ProjectedRenderer:
@@ -700,6 +712,7 @@ class ProjectedRenderer:
         if isinstance(grid, TileMatrixSet):
             grid = {"origin": list(grid.origin), "extentAtZoom0": grid.extent_at_zoom0}
         self._grid = None if grid is None else json.dumps(grid)
+        self._unit_at_zoom_zero: float | None = None
 
     def _tile(self, z: int, x: int, y: int) -> tuple[tuple[float, float, float, float], float, float]:
         """Tile z/x/y of the grid (0/0/0 for the grid's scale only): its box, aspect and units per CSS pixel."""
@@ -772,7 +785,9 @@ class ProjectedRenderer:
         if not (math.isfinite(x) and math.isfinite(y)):
             raise ValueError("center is outside the CRS")
         # CRS units per CSS pixel.
-        unit = self._tile(0, 0, 0)[2] / 2**view.zoom
+        if self._unit_at_zoom_zero is None:
+            self._unit_at_zoom_zero = self._tile(0, 0, 0)[2]
+        unit = self._unit_at_zoom_zero / 2**view.zoom
         w, h = view.width / 2 * unit, view.height / 2 * unit
         # The box at bearing 0, which the core turns around its center.
         box = _core_box(
@@ -812,8 +827,9 @@ class ProjectedRenderer:
         if not isinstance(name, str) or not name:
             raise TypeError("crs.name is required for to_style")
         style = self._renderer._style
+        given_sources = style.get("sources") or {}
         sources: dict[str, Any] = {}
-        for source_id, source in style["sources"].items():
+        for source_id, source in given_sources.items():
             common: dict[str, Any] = {"tiles": [tiles(source_id)]}
             if source.get("attribution"):
                 common["attribution"] = source["attribution"]
@@ -824,12 +840,25 @@ class ProjectedRenderer:
                 sources[source_id] = {"type": "raster", "tileSize": 512, **common}
             elif kind == "raster-dem":
                 sources[source_id] = {"type": "raster-dem", "tileSize": 512, "encoding": "terrarium", **common}
+        raw_layers = style.get("layers") or []
+        by_id = {
+            layer["id"]: layer for layer in raw_layers if isinstance(layer, dict) and isinstance(layer.get("id"), str)
+        }
+        inherited = ("type", "source", "source-layer", "filter", "layout", "minzoom", "maxzoom")
         layers = []
-        for layer in style["layers"]:
+        for layer in raw_layers:
+            if isinstance(layer, dict) and isinstance(layer.get("ref"), str):
+                parent = by_id.get(layer["ref"])
+                if parent is not None and "ref" not in parent:
+                    resolved = {k: v for k, v in layer.items() if k != "ref"}
+                    for key in inherited:
+                        if key in parent:
+                            resolved[key] = parent[key]
+                    layer = resolved
             source = layer.get("source")
             if not isinstance(source, str):
                 layers.append(layer)
             elif source in sources:
-                geojson = style["sources"][source]["type"] == "geojson"
+                geojson = given_sources[source]["type"] == "geojson"
                 layers.append({**layer, "source-layer": source} if geojson else layer)
         return copy.deepcopy({**style, "projection": {"type": name}, "sources": sources, "layers": layers})
