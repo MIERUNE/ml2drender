@@ -76,6 +76,16 @@ function checkFeatureDiff() {
   const old = [feature(1), feature('2')];
   const changed = [feature(1, 1), feature('2')];
   assert.equal(wire(old, changed), 'update-geojson');
+  // The first same-slot edit must validate IDs on untouched rows too.
+  for (const untouched of [[feature(7), feature('7')], [feature(2 ** 53)], [point(8, 0)]]) {
+    assert.equal(wire([old[0], ...untouched], [changed[0], ...untouched]), 'update-source-data');
+  }
+  const distinct = [feature('07'), feature('+7'), feature(7), feature('-0'), feature(0)];
+  assert.equal(wire([old[0], ...distinct], [changed[0], ...distinct]), 'update-geojson');
+  const promoted = (id: number, key: number | string, x = 0) => ({ ...feature(id, x), properties: { key } });
+  const duplicates = [promoted(2, '7'), promoted(3, 7)];
+  assert.equal(wire([promoted(1, 1), ...duplicates], [promoted(1, 1, 1), ...duplicates],
+    { promoteId: 'key' }), 'update-source-data');
   const dense = Array.from({ length: 100 }, (_, i) => feature(i));
   const bulk = (count: number) => dense.map((f, i) => i < count ? feature(i, 1) : f);
   assert.equal(wire(dense, bulk(25)), 'update-geojson');
