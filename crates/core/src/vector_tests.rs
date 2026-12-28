@@ -793,6 +793,51 @@ fn stale(r: &Renderer) -> Vec<String> {
     r.stale().into_iter().map(|n| n.url).collect()
 }
 
+#[test]
+fn refreshing_a_parent_drops_only_its_slice_tickets() {
+    let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1}},
+        "layers":[{"type":"circle","id":"dots","source":"s","source-layer":"p"}]}"#;
+    // One view straddles two parents at z1. Both contribute slices at z3.
+    let view = View { center: [0., 55.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
+    let mut r = Renderer::new(style, view).unwrap();
+    let bytes = points("p", &[[512, 2560], [3584, 2560]]);
+    for need in r.needs() {
+        r.provide(&need.url, Some(&bytes));
+    }
+    r.render().unwrap();
+    assert_eq!(r.sources["s"].slice_last_used.borrow().len(), 2);
+    r.expire();
+    assert_eq!(stale(&r), ["/1/0/0", "/1/1/0"]);
+    r.provide("/1/0/0", Some(&bytes));
+    // Only the eastern parent still has slices from the current frame.
+    r.trim_tiles(true);
+    assert_eq!(request(&r), "/1/0/0");
+    assert_eq!(stale(&r), ["/1/1/0"]);
+    r.trim_tiles(false);
+    assert!(r.sources["s"].stale_tiles.is_empty());
+}
+
+#[test]
+fn eviction_removes_expiry_markers_with_their_tiles() {
+    let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"type":"circle","id":"dots","source":"s","source-layer":"p"}]}"#;
+    let view = |x| View { pixel_ratio: 0.125, ..View::tile(5, x, 0, 512) };
+    let mut r = Renderer::new(style, view(0)).unwrap();
+    let bytes = points("p", &[[2048, 2048]]);
+    for i in 0..=MAX_CACHED_TILES {
+        r.set_view(view(i as u32));
+        r.provide(&request(&r), Some(&bytes));
+        if i == MAX_CACHED_TILES {
+            r.expire();
+        }
+        r.render().unwrap();
+    }
+    let src = &r.sources["s"];
+    assert_eq!(src.tiles.len(), MAX_CACHED_TILES);
+    assert_eq!(src.stale_tiles.len(), src.tiles.len());
+    assert!(src.tiles.keys().all(|id| src.stale_tiles.contains(id)));
+}
+
 /// A renderer with refreshed content must match a new one, and must never lose the old picture.
 #[test]
 fn expired_resources_stay_until_their_replacement_arrives() {
