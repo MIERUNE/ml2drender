@@ -36,6 +36,12 @@ A moving marker can be a bare `Feature` without an ID. The session replaces its 
 
 Each version of the source must have at most 32 internal feature bounds, including world copies. Clustering or a symbol layer using the source forces a full redraw. The [usual fallback rules](#when-the-whole-frame-is-drawn) still apply. This limit applies only to whole-source replacements. A patch can change a few rows of a much larger collection.
 
+### Recoloring a layer
+
+Changing only the color or opacity of a fill, line or circle layer moves nothing. The renderer repaints the bounds of the layer's shapes in view. With more than 32 rectangles it follows their common bounds instead. During a `transition` it repaints the same area on each step, plus once more when the transition ends. If the layer covers too much of the frame, every step draws the whole frame and nothing is retained until the transition is over.
+
+This covers `*-color` and `*-opacity` of these layers and the circle stroke. Other paint properties, including `fill-outline-color`, still draw the whole frame.
+
 ## When the whole frame is drawn
 
 The renderer redraws everything when it cannot bound the change or when a partial redraw would save little.
@@ -44,7 +50,7 @@ The renderer redraws everything when it cannot bound the change or when a partia
 - **Style.** Any visible layer is a heatmap, has layer opacity below 1 or uses a blend mode other than normal.
 - **Edited layers.** The change reaches a symbol layer or a fill with rounded corners. GeoJSON edits also fall back when a circle or line varies in size by feature.
 - **Replaced sources.** Either version exceeds the [limit on internal bounds](#replacing-a-small-geojson-source), or the source is clustered.
-- **Animation.** A fade or paint transition is running.
+- **Animation.** A symbol or raster fade is running, or a paint transition that does more than [recolor layers](#recoloring-a-layer).
 - **Extent.** More than eight feature states changed at once, more than eight rectangles remain after merging, or they cover more than half of the frame.
 
 The first interactive edit also draws the whole frame unless an eligible pan has already retained it. Single images and tile servers keep no extra pixels. They do carry the code. The Wasm size deltas reported in #390, #391 and #392 add up to 54,721 bytes before compression.
