@@ -198,7 +198,7 @@ Run `node packages/ml2drender/tests/pixel-pan.ts` for retained versus fresh rend
 
 ## Labeled MapSession pans
 
-The point replay above can scroll the entire image even when picking is enabled. Berlin Bright has symbol layers above the vector map. The renderer places and draws the symbols on every move. It can scroll a separate background when queries are off. With queries on, the renderer needs the complete frame and its feature records and avoids retaining another copy. A missing canvas shift hint therefore does not tell us whether the renderer reused the background internally.
+The point replay above can scroll the entire image even when picking is enabled. Berlin Bright has symbol layers above the vector map. The renderer places and draws the symbols on every move. At `72b7164` the renderer scrolled a separate background only when queries were off. The [follow-up replay](#pixel-pans-with-labels-and-picking) tests reusing that background with queries on. A missing canvas shift hint therefore does not tell us whether the renderer reused the background internally.
 
 The table gives median milliseconds from submission through synchronous presentation with an empty draw callback. It excludes the browser, GPU compositing, query calls and settlement. The last column measures the extra render without a pan hint when the drag ends. All 36 settled images matched the ordinary path byte for byte.
 
@@ -216,3 +216,31 @@ To reproduce the timing run at `72b7164`, use Node 26.13 on macOS arm64 with the
 Start at the [Berlin center](../../examples/browser/replay/trajectory.ts) at z15.25 with a 496 × 384 CSS pixel viewport. Render the starting view once per pass. For each of the 63 moves in the [canvas replay](map-session/pixel-pan.mjs), derive the view with `transformMercatorView` from the starting view and the cumulative CSS displacement. Interleave the two sessions at each step, reversing their order on alternate passes. Advance each session clock by 16 ms per draw and supply `{ panOrigin: startView }` only for the moving frames of the pixel pan session. Render both again without a hint or submission and compare RGBA. Discard one warm-up pass and pool six passes (378 moves per mode and row).
 
 A separate Node CPU profile of the hinted DPR 2 runs used a Wasm build with function names (`CARGO_PROFILE_WASM_STRIP=false cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm`). Sample at 200 µs over 15 passes after warm-up, including the initial and final draws. With queries off, 29% of samples were in `draw_sdf_glyph_rot` and 7% included symbol placement. With queries on, 55% included `draw_fill`. These are sampling estimates for this scene. The two query modes use different rendering paths.
+
+## Pixel pans with labels and picking
+
+This comparison keeps the pixel pan hint on in both builds. The baseline at `21b0f3d` redraws the entire queryable map. The candidate scrolls one premultiplied image below the symbols, paints the exposed strips and rebuilds the vector picking index across the whole viewport in style order. Symbol placement, fades and symbol hits still use the whole view. An index handed to an earlier frame stays independent. The optimization requires a valid direct pan and eligible vector layers below all symbols. Interactive edits disable this background cache.
+
+The Berlin Bright replay above ran on Node 26.13, macOS arm64, with the same 496 × 384 CSS viewport at z15.25. The table gives the median of three processes for each statistic, in milliseconds. Each process interleaves both builds and reverses their order on alternate passes. It times 378 moves per build after warm-up, from submission through presentation with an empty draw callback. Times exclude query calls, settlement, canvas upload and browser compositing.
+
+| DPR | Picking | Wall p50, before → after | Wall p95, before → after | Thread CPU p50, before → after | Wasm MiB, before → after |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | On | 2.596 → 1.333 | 4.615 → 2.677 | 2.589 → 1.329 | 8.75 → 10.44 |
+| 2 | On | 5.475 → 2.111 | 9.402 → 4.373 | 5.245 → 2.098 | 12.19 → 16.56 |
+| 1 | Off | 0.776 → 0.782 | 2.128 → 2.153 | 0.768 → 0.776 | 7.44 → 7.44 |
+| 2 | Off | 1.452 → 1.445 | 3.252 → 3.269 | 1.443 → 1.435 | 14.69 → 14.69 |
+
+Picking improved in all three processes. Machine load varied substantially. At DPR 2 with picking, baseline wall p95 ranged from 8.23 to 32.72 ms. The small changes with picking off varied in direction. Wasm memory is linear-memory capacity at the end of each run. The extra RGBA image itself holds 0.73 MiB at DPR 1 and 2.91 MiB at DPR 2, subject to the existing 16 MiB cap. The SIMD module grew by 558 bytes, or 324 bytes with gzip level 9.
+
+A separate correctness run compared 800 frame pairs across zooms 15, 15.25, 16 and 17.33, DPR 1, 1.25, 1.5 and 2, and fade durations 0 and 180 ms. It included direction reversals, crossing both viewport edges with a tile intersection and settling on the exact camera. RGBA, loading and redraw flags matched. All 3,200 ordered feature comparisons matched across viewport, point and two box queries.
+
+Build each revision in its own checkout and pass both modules to [pan-picking.mjs](map-session/pan-picking.mjs). Use the Berlin assets and fallbacks from [pan-symbols.ts](pan-symbols.ts). Run the checks and timings in separate processes.
+
+```sh
+cargo rustc --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm -- -C link-arg=--compress-relocations
+# In the candidate checkout, set BASE_WASM to the baseline .wasm file.
+candidate=target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
+for mode in check time time time; do
+  node docs/measurements/map-session/pan-picking.mjs "$BASE_WASM" "$candidate" fixtures/render/assets "$mode"
+done
+```

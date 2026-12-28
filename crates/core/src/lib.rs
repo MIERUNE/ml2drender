@@ -1689,7 +1689,7 @@ impl Renderer {
                 {
                     let _ = self.try_scroll_blit(rf, scroll);
                 }
-            } else if !self.queries_enabled
+            } else if (!self.queries_enabled || self.pixel_pan.is_some())
                 && !self.seen_interactive_edit
                 && (self.fades.is_some() || self.raster_fades.is_some())
                 && self.can_retain_pixels(
@@ -1697,8 +1697,8 @@ impl Renderer {
                     (view.height as f64 * view.pixel_ratio).round() as usize,
                 )
             {
-                // Edited and queryable maps need the full frame and its query
-                // records. Never pay for both copies.
+                // Edited maps retain the complete frame instead. For direct pans
+                // we can rebuild picking geometry without repainting the overlap.
                 let base = background
                     .filter(|b| b.stop == stop && b.pending.is_none())
                     .and_then(|mut b| {
@@ -3734,7 +3734,6 @@ impl Renderer {
                 && prepare.is_none()
                 && prefix.is_none()
                 && (animation.is_some() || raster_animation.is_some())
-                && !self.queries_enabled
         });
         let space = self.output_space.take().and_then(std::cell::OnceCell::into_inner);
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
@@ -3854,6 +3853,18 @@ impl Renderer {
                 None,
             );
             base.pixels = surface.px;
+            // The overlap contains pixels, not hits. Index the whole viewport
+            // in style order before the symbol pass appends its own records.
+            if let Some(index) = index.as_deref_mut() {
+                for (layer, &show) in self.style.layers.iter().zip(&visible[..base.stop]) {
+                    if show
+                        && query::supports_layer(layer.layer_type())
+                        && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
+                    {
+                        self.index_vector_layer(index, layer, &ctx, src, frame.get(self, name, src), (w, h));
+                    }
+                }
+            }
         }
         // Both kinds of background contain premultiplied pixels just before
         // the first symbol. Placement and fades still run across the full view.
