@@ -3,6 +3,7 @@
 //! `render`s. The work (deciding needs, decoding provided resources, drawing, encoding) runs on
 //! libuv's thread pool, so the JavaScript thread stays free and renderers run in parallel.
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use napi::bindgen_prelude::*;
@@ -63,20 +64,33 @@ pub fn tile_matrix(projjson: String, grid: String, z: u32, x: u32, y: u32) -> Re
     Ok(vec![b[0], b[1], b[2], b[3], aspect, grid.unit_at_zoom0()])
 }
 
+thread_local! {
+    static LAST_PROJECTION: RefCell<Option<(String, ml2drender::Projection)>> = const { RefCell::new(None) };
+}
+
+/// Hosts convert many points of one CRS in a row. Parse its definition once.
+fn with_projection<T>(projjson: String, convert: impl FnOnce(&ml2drender::Projection) -> T) -> Result<T> {
+    LAST_PROJECTION.with_borrow_mut(|last| {
+        if last.as_ref().is_none_or(|(key, _)| *key != projjson) {
+            let projection = ml2drender::Projection::parse(&projjson).map_err(error)?;
+            *last = Some((projjson, projection));
+        }
+        Ok(convert(&last.as_ref().unwrap().1))
+    })
+}
+
 /// `[lng, lat]` (degrees) in the CRS `projjson` (PROJJSON text); NaN where the CRS has no point. Throws for a CRS
 /// the core does not support.
 #[napi]
 pub fn project(projjson: String, lng: f64, lat: f64) -> Result<Vec<f64>> {
-    let projection = ml2drender::Projection::parse(&projjson).map_err(error)?;
-    Ok(projection.forward(lng, lat).to_vec())
+    with_projection(projjson, |projection| projection.forward(lng, lat).to_vec())
 }
 
 /// CRS units `[x, y]` → `[lng, lat]` (degrees) in the CRS `projjson` (PROJJSON text); null where the inverse has no
 /// point. Throws for a CRS the core does not support.
 #[napi]
 pub fn unproject(projjson: String, x: f64, y: f64) -> Result<Option<Vec<f64>>> {
-    let projection = ml2drender::Projection::parse(&projjson).map_err(error)?;
-    Ok(projection.inverse([x, y]).map(|ll| ll.to_vec()))
+    with_projection(projjson, |projection| projection.inverse([x, y]).map(|ll| ll.to_vec()))
 }
 
 /// Check an overlay against its own layer, source and state declarations.
