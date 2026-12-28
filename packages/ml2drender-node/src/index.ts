@@ -61,7 +61,7 @@ interface NativeRenderer {
   trimTiles(keepParent: boolean): void;
   /** URLs still needed: sources, then tiles, then glyph ranges, each stage found from the last. */
   needs(): Promise<string[]>;
-  /** `null` is a missing resource. The bytes are read in place until this resolves. */
+  /** `null` is a missing resource. The native call snapshots the bytes before queuing work. */
   provide(url: string, bytes: Uint8Array | null): Promise<void>;
   /** `oldest` is the oldest ticket of renders in progress; 0 without tickets. */
   render(oldest: number): Promise<Uint8Array<ArrayBuffer>>;
@@ -268,9 +268,9 @@ class NativeBackend implements Backend {
     this.#assertUsable();
     throwIfAborted(signal);
     const native = this.#running = this.#acquire();
-    let coreTouched = false;
+    // An abort between successful native calls leaves the core reusable.
+    let inNativeCall = true;
     try {
-      coreTouched = true;
       if ('projjson' in view) native.setProjectedView(view);
       else native.setView(view);
       if (state !== undefined) {
@@ -289,27 +289,31 @@ class NativeBackend implements Backend {
       for (let round = 0; ; round++) {
         throwIfAborted(signal);
         this.#assertUsable();
+        inNativeCall = true;
         const urls = await native.needs();
-        if (urls.length === 0) break;
-        if (round >= 32) throw new Error('Resource requests did not settle');
-        coreTouched = false;
-        const resources = await Promise.all(urls.map((url) => this.#loadResource(url, signal)));
+        inNativeCall = false;
         throwIfAborted(signal);
         this.#assertUsable();
-        coreTouched = true;
-        // Only fetching overlaps: calls on the native renderer are awaited one at a time.
-        for (let i = 0; i < urls.length; i++) await native.provide(urls[i], resources[i]);
+        if (urls.length === 0) break;
+        if (round >= 32) throw new Error('Resource requests did not settle');
+        const resources = await Promise.all(urls.map((url) => this.#loadResource(url, signal)));
+        // Only fetching overlaps. Check for cancellation between worker tasks.
+        for (let i = 0; i < urls.length; i++) {
+          throwIfAborted(signal);
+          this.#assertUsable();
+          inNativeCall = true;
+          await native.provide(urls[i], resources[i]);
+          inNativeCall = false;
+        }
       }
-      throwIfAborted(signal);
-      this.#assertUsable();
+      inNativeCall = true;
       const result = await finish(native);
       // Renders take turns, so each is the last one in progress.
       if (this.#core?.native === native && this.#tiles !== 'lru') native.trimTiles(this.#tiles === 'parent');
       return result;
     } catch (error) {
       // A core whose call failed may be inconsistent (e.g. after a panic): the next render gets a new one.
-      // Aborting while waiting on JS resource fetches leaves the core intact.
-      if (coreTouched && this.#core?.native === native) this.#core = undefined;
+      if (inNativeCall && this.#core?.native === native) this.#core = undefined;
       throw error;
     } finally {
       this.#running = undefined;
