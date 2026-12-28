@@ -2,6 +2,7 @@
 
 pub(crate) mod atmosphere;
 pub mod dem;
+mod direct;
 pub mod heatmap;
 #[cfg(any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64"))]
 mod kernel;
