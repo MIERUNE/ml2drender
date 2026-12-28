@@ -12,8 +12,8 @@ import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/featu
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions, type RenderResult, resourceBytes, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
-  type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention,
+  fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
+  type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention, warnFailure,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
 import type { StyleEdit } from '../../ml2drender/src/snapshot.ts';
@@ -41,7 +41,7 @@ export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint
 
 export type {
   Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
-  QuadTileMatrixSet, ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
+  QuadTileMatrixSet, ReadonlyView, RenderedImage, RenderOptions, ResourceFailure, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
   TileRetention, View,
 } from '../../ml2drender/src/api.ts';
 
@@ -67,8 +67,11 @@ interface NativeRenderer {
   trimTiles(keepParent: boolean): void;
   /** URLs still needed: sources, then tiles, then glyph ranges, each stage found from the last. */
   needs(): Promise<string[]>;
-  /** `null` is a missing resource. The native call snapshots the bytes before queuing work. */
-  provide(url: string, bytes: Uint8Array | null): Promise<void>;
+  /**
+   * `null` is a missing resource. The native call snapshots the bytes before queuing work.
+   * Resolves to the resources that could not be read, as JSON.
+   */
+  provide(url: string, bytes: Uint8Array | null): Promise<string | null>;
   /** `oldest` is the oldest ticket of renders in progress; 0 without tickets. */
   render(oldest: number): Promise<Uint8Array<ArrayBuffer>>;
   exportTile(oldest: number): Promise<Uint8Array<ArrayBuffer>>;
@@ -121,6 +124,7 @@ class NativeBackend implements Backend {
   snapshot: StyleSnapshot;
   #disposed = false;
   readonly #loadResource: NonNullable<InitOptions['loadResource']>;
+  readonly #onResourceError: InitOptions['onResourceError'];
   readonly #ttlMs: number;
   readonly #clock: () => number;
   readonly #tiles: TileRetention;
@@ -132,10 +136,11 @@ class NativeBackend implements Backend {
   #running: NativeRenderer | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, sourceFilters?: string) {
+  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, sourceFilters?: string, onResourceError?: InitOptions['onResourceError']) {
     this.#style = style;
     this.snapshot = snapshot;
     this.#loadResource = loadResource;
+    this.#onResourceError = onResourceError;
     this.#ttlMs = ttlMs;
     this.#clock = clock;
     this.#tiles = tiles;
@@ -323,8 +328,11 @@ class NativeBackend implements Backend {
           throwIfAborted(signal);
           this.#assertUsable();
           inNativeCall = true;
-          await native.provide(urls[i], resources[i]);
+          const failures = await native.provide(urls[i], resources[i]);
           inNativeCall = false;
+          if (failures && this.#onResourceError) {
+            for (const failure of JSON.parse(failures) as ResourceFailure[]) this.#onResourceError(failure);
+          }
         }
       }
       inNativeCall = true;
@@ -397,13 +405,13 @@ export class MapRenderer extends BaseMapRenderer {
 function createBackend(style: StyleSpecification, options: InitOptions, queryable = false) {
   const ttlMs = cacheTtl(options);
   const filters = sourceFiltersJson(options);
-  return new NativeBackend(styleJson(style, filters), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, filters);
+  return new NativeBackend(styleJson(style, filters), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, filters, options.onResourceError);
 }
 
 /** Create a declarative map session. The first submission initializes the renderer. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
-  const { queryable } = options;
-  return createSession(async style => createBackend(style, options, queryable), options);
+  const { queryable, onResourceError = warnFailure } = options;
+  return createSession(async style => createBackend(style, { ...options, onResourceError }, queryable), options);
 }
 
 /** Options for a declarative native map session. */

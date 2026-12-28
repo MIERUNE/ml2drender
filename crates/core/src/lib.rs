@@ -17,6 +17,8 @@ mod cache_profile;
 #[path = "../examples/support/camera.rs"]
 mod camera;
 mod edits;
+mod failures;
+pub use failures::ResourceFailure;
 #[cfg(test)]
 mod frame_bench;
 mod frame_cache;
@@ -646,6 +648,7 @@ pub struct Renderer {
     glyph_urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
     /// Resources arriving through `provide_part`.
     parts: HashMap<String, Partial>,
+    failures: failures::Failures,
     /// `render::bucket_inputs` of the style.
     bucket_inputs: HashMap<usize, render::BucketInputs>,
     /// Prepared labels and code points by font stack. They depend on source data and camera, not
@@ -1269,6 +1272,7 @@ impl Renderer {
             glyphs,
             glyph_urls: Default::default(),
             parts: Default::default(),
+            failures: Default::default(),
             bucket_inputs,
             queries_enabled: false,
             feature_index: None,
@@ -2408,6 +2412,22 @@ impl Renderer {
         out
     }
 
+    /// The provided resources that could not be read since the last call. They draw as if they were
+    /// empty or missing. A resource provided as `None` is not a failure.
+    pub fn take_failures(&mut self) -> Vec<ResourceFailure> {
+        self.failures.take()
+    }
+
+    /// [`Renderer::take_failures`] for hosts that exchange JSON. `None` if there are none.
+    pub fn take_failures_json(&mut self) -> Option<String> {
+        let failures: Vec<J> = self
+            .take_failures()
+            .into_iter()
+            .map(|f| serde_json::json!({ "url": f.url, "kind": f.kind, "message": f.message }))
+            .collect();
+        (!failures.is_empty()).then(|| J::Array(failures).to_string())
+    }
+
     /// Serialize individual attributions for hosts that exchange JSON.
     pub fn attributions_json(&self) -> String {
         let attrs = self.attributions();
@@ -3339,18 +3359,34 @@ impl Renderer {
             self.invalidate_frame();
         }
         let mut changed = self.sprites.provide(url, bytes);
+        // Why `bytes` cannot be used. A missing resource is not a failure.
+        let failures = &mut self.failures;
+        let mut fail = |kind, reason: &str| {
+            if let Some(bytes) = bytes {
+                failures.add(url, kind, reason, bytes);
+            }
+        };
+        if self.sprites.take_unreadable() {
+            fail("sprite", "it is not a valid index or image");
+        }
         // Glyph ranges are recognized from the last `needs()` (evaluating text is costly).
         #[cfg(feature = "font-faces")]
         self.glyphs.provide_font(url, bytes);
         if let Some((key, wanted)) = glyph_key {
             self.glyphs.provide(key, &wanted, bytes);
+            if bytes.is_some_and(|b| !symbol::glyphs::is_complete(b)) {
+                fail("glyphs", "it is not a valid or complete glyph file");
+            }
         }
         let requested = self.requested.get_mut().remove(url).unwrap_or_default();
         for (id, src) in self.sources.iter_mut() {
             if src.stale
                 && let Some((_, config)) = src.origin.as_ref().filter(|(u, _)| u == url)
             {
-                let next = config.load(bytes, self.style.script_check(), &mut src.attribution);
+                let (next, problem) = config.load(bytes, self.style.script_check(), &mut src.attribution);
+                if let Some(problem) = problem {
+                    fail(config.kind(), problem);
+                }
                 src.refresh(next);
                 changed = true;
                 continue;
@@ -3358,7 +3394,11 @@ impl Renderer {
             match &mut src.data {
                 Data::Pending(u, config) if u == url => {
                     changed = true;
-                    src.data = config.load(bytes, self.style.script_check(), &mut src.attribution);
+                    let (data, problem) = config.load(bytes, self.style.script_check(), &mut src.attribution);
+                    if let Some(problem) = problem {
+                        fail(config.kind(), problem);
+                    }
+                    src.data = data;
                 }
                 Data::Tiled(tj) => {
                     let (uses_ratio, sparse, encoding) = (tj.uses_ratio, tj.sparse, tj.encoding);
@@ -3405,11 +3445,17 @@ impl Renderer {
                                         src.requirements.get(name).map(|req| &req.keys)
                                     }
                                 };
-                                Some(TileData::Vector(Rc::new(
-                                    bytes.and_then(|b| mvt::decode_selected(b, used)).unwrap_or_default(),
-                                )))
+                                let layers = bytes.map(|b| mvt::decode_selected(b, used));
+                                if let Some(None) = layers {
+                                    fail("vector", "it is not a valid vector tile");
+                                }
+                                Some(TileData::Vector(Rc::new(layers.flatten().unwrap_or_default())))
                             }
                         };
+                        if raster && decoded.is_none() {
+                            let kind = if src.kind == SourceKind::RasterDem { "raster-dem" } else { "raster" };
+                            fail(kind, "it is not a valid or supported image");
+                        }
                         (if use_other { &mut src.other_density } else { &mut src.tiles }).insert(t, decoded);
                         stamp(src.last_used.get_mut(), t, self.clock);
                     }
@@ -3420,6 +3466,9 @@ impl Renderer {
                     // Image sources are uploaded without mipmaps.
                     let decode = |b| image::Image::decode(b).map(|i| image::Texture::new(&i, false));
                     let next = pixels.map(|p| image::Texture::from_decoded(p, false)).or_else(|| decode(bytes?));
+                    if next.is_none() {
+                        fail("image", "it is not a valid or supported image");
+                    }
                     *texture = Some(next.map(Rc::new));
                 }
                 _ => {}

@@ -741,3 +741,88 @@ fn coverage_limits_geojson_maxzoom_and_tile_size() {
     assert_eq!(tiles.iter().filter(|t| t.wrap == 0).count(), 2);
     assert_eq!(tiles.iter().filter(|t| t.wrap == 1).count(), 2);
 }
+
+#[test]
+fn unreadable_resources_are_reported_once_and_drawn_as_before() {
+    let html = b"\n<!doctype html><title>Sign in</title>" as &[u8];
+    let style = |source: serde_json::Value, layer: serde_json::Value| {
+        let mut layer = layer;
+        layer["id"] = "l".into();
+        layer["source"] = "s".into();
+        serde_json::json!({
+            "version": 8, "sprite": "sprite", "glyphs": "glyphs/{fontstack}/{range}",
+            "sources": { "s": source }, "layers": [layer]
+        })
+        .to_string()
+    };
+    let tiles = |kind: &str| serde_json::json!({ "type": kind, "tiles": ["t/{z}/{x}/{y}"], "tileSize": 512 });
+    let fill = serde_json::json!({ "type": "fill", "source-layer": "a" });
+    let point = serde_json::json!({ "type": "geojson", "data": { "type": "Point", "coordinates": [0, 0] } });
+    let text = serde_json::json!({ "type": "symbol", "layout": { "text-field": "A", "text-font": ["F"] } });
+    let icon = serde_json::json!({ "type": "symbol", "layout": { "icon-image": "x" } });
+    let corners = [[-90, 45], [90, 45], [90, -45], [-90, -45]];
+    let cases: Vec<(&str, String, &[u8])> = vec![
+        ("vector", style(tiles("vector"), fill.clone()), b"not a tile"),
+        ("raster", style(tiles("raster"), serde_json::json!({ "type": "raster" })), b"not an image"),
+        ("raster-dem", style(tiles("raster-dem"), serde_json::json!({ "type": "hillshade" })), b"not an image"),
+        ("tilejson", style(serde_json::json!({ "type": "vector", "url": "t.json" }), fill), b"{\"error\":\"no\"}"),
+        (
+            "geojson",
+            style(serde_json::json!({ "type": "geojson", "data": "g" }), serde_json::json!({ "type": "fill" })),
+            b"{\"error\":\"no\"}",
+        ),
+        (
+            "image",
+            style(
+                serde_json::json!({ "type": "image", "url": "i", "coordinates": corners }),
+                serde_json::json!({ "type": "raster" }),
+            ),
+            b"not an image",
+        ),
+        ("sprite", style(point.clone(), icon), b"\x00"),
+        ("glyphs", style(point, text), b"not glyphs"),
+    ];
+    let draw = |style: &str, kind: &str, body: Option<&[u8]>| {
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
+        let mut found = vec![];
+        for _ in 0..4 {
+            for need in r.needs() {
+                let tested = match kind {
+                    "sprite" | "glyphs" => need.url.starts_with(kind),
+                    _ => !need.url.starts_with("sprite"),
+                };
+                r.provide(&need.url, body.filter(|_| tested));
+                let failures = r.take_failures();
+                assert!(failures.iter().all(|f| f.url == need.url && f.message.contains(&need.url)));
+                assert!(r.take_failures().is_empty(), "each failure is taken once");
+                found.extend(failures);
+            }
+        }
+        (r.render().unwrap(), found)
+    };
+    for (kind, style, garbage) in cases {
+        let (missing, none) = draw(&style, kind, None);
+        assert_eq!(none, [], "{kind}: a missing resource is not a failure");
+        for body in [html, garbage] {
+            let (pixels, found) = draw(&style, kind, Some(body));
+            assert!(!found.is_empty() && found.iter().all(|f| f.kind == kind), "{kind}: {found:?}");
+            assert_eq!(found[0].message.contains("HTML"), body == html, "{found:?}");
+            assert!(pixels == missing, "{kind}");
+        }
+    }
+    // Empty bodies are valid: no features, a transparent tile, no glyphs.
+    for kind in ["vector", "raster"] {
+        let layer = serde_json::json!({ "type": if kind == "vector" { "fill" } else { kind }, "source-layer": "a" });
+        assert_eq!(draw(&style(tiles(kind), layer), kind, Some(b"")).1, []);
+    }
+
+    // A host that never asks for the failures keeps a bounded number of them.
+    let raster = style(tiles("raster"), serde_json::json!({ "type": "raster" }));
+    let mut r = Renderer::new(&raster, View { width: 8192, height: 8192, ..View::tile(5, 16, 16, 512) }).unwrap();
+    for _ in 0..2 {
+        for need in r.needs() {
+            r.provide(&need.url, Some(html));
+        }
+    }
+    assert_eq!(r.take_failures().len(), 100);
+}

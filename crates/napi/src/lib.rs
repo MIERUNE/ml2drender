@@ -322,7 +322,7 @@ impl Renderer {
     }
 
     /// Snapshot the bytes of `url` before returning to JS. Null means HTTP 404.
-    #[napi(ts_return_type = "Promise<void>")]
+    #[napi(ts_return_type = "Promise<string | null>")]
     pub fn provide(&self, url: String, bytes: Option<&[u8]>) -> Result<AsyncTask<Provide>> {
         Ok(AsyncTask::new(Provide { inner: self.shared()?.clone(), url, bytes: bytes.map(<[u8]>::to_vec) }))
     }
@@ -363,15 +363,18 @@ pub struct Provide {
 }
 
 impl Task for Provide {
-    type Output = ();
-    type JsValue = ();
+    type Output = Option<String>;
+    type JsValue = Option<String>;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        with(&self.inner, |r| r.provide(&self.url, self.bytes.as_deref()))
+        with(&self.inner, |r| {
+            r.provide(&self.url, self.bytes.as_deref());
+            r.take_failures_json()
+        })
     }
 
-    fn resolve(&mut self, _: Env, _: Self::Output) -> Result<Self::JsValue> {
-        Ok(())
+    fn resolve(&mut self, _: Env, failures: Self::Output) -> Result<Self::JsValue> {
+        Ok(failures)
     }
 }
 

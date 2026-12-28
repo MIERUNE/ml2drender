@@ -9,6 +9,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, type LayerEdit, MapRenderer, type RenderedImage, type SessionOptions, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from './camera.ts';
+import { checkResourceErrors } from './resource-errors.ts';
 import { checkSession } from './session.ts';
 import { checkTransitions } from './transitions.ts';
 import { symbolResources } from './symbol-resources.ts';
@@ -53,6 +54,7 @@ await checkSession(complete);
   }
 }
 await checkTransitions(complete);
+await checkResourceErrors((style, options) => MapRenderer.init(style, { ...options, wasm }), complete);
 
 // A stationary pointer follows presentation even when only the resources changed.
 {
