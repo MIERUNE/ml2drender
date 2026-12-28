@@ -2952,28 +2952,14 @@ impl Renderer {
                                     |tile: RenderTile| tile_order.iter().position(|&t| t == tile).unwrap_or(usize::MAX);
                                 subset.sort_unstable_by_key(|&(t, idx)| (rank(t), idx));
                                 next_index.begin_delta_layer(layer, viewport_clip, base, tile_order, tombstones);
-                                match layer.layer_type() {
-                                    LayerType::Fill => render::query_fill_subset(
-                                        layer,
-                                        &ctx,
-                                        tiles,
-                                        viewport_clip,
-                                        &subset,
-                                        &mut next_index,
-                                    ),
-                                    LayerType::Line => render::query_line_subset(
-                                        layer,
-                                        &ctx,
-                                        tiles,
-                                        viewport_clip,
-                                        &subset,
-                                        &mut next_index,
-                                    ),
-                                    LayerType::Circle => {
-                                        render::query_circle_subset(layer, &ctx, tiles, &subset, &mut next_index)
-                                    }
-                                    _ => {}
-                                }
+                                render::query_vector_layer(
+                                    layer,
+                                    &ctx,
+                                    tiles,
+                                    viewport_clip,
+                                    Some(&subset),
+                                    &mut next_index,
+                                );
                                 used_delta = true;
                             }
                         }
@@ -2993,19 +2979,9 @@ impl Renderer {
                             });
                         }
                     } else {
+                        next_index.begin_layer(layer, viewport_clip);
                         self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
-                            match layer.layer_type() {
-                                LayerType::Fill => {
-                                    render::query_fill(layer, &ctx, tiles, viewport_clip, &mut next_index)
-                                }
-                                LayerType::Line => {
-                                    render::query_line(layer, &ctx, tiles, viewport_clip, &mut next_index)
-                                }
-                                LayerType::Circle => {
-                                    render::query_circle(layer, &ctx, tiles, viewport_clip, &mut next_index)
-                                }
-                                _ => {}
-                            }
+                            render::query_vector_layer(layer, &ctx, tiles, viewport_clip, None, &mut next_index);
                         });
                     }
                 }
