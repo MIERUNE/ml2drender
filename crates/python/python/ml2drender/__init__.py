@@ -56,6 +56,11 @@ class View:
     pixel_ratio: float = 1.0
     margin: int = 0
 
+    @property
+    def pixels(self) -> tuple[int, int]:
+        """Output (width, height) in device pixels after cropping the margin."""
+        return _pixels(*_size(self.width, self.height, self.pixel_ratio))
+
 
 @dataclass(frozen=True)
 class Tile:
@@ -68,6 +73,12 @@ class Tile:
     tile_size: int = 256
     pixel_ratio: float = 1.0
     margin: int = 0
+
+    @property
+    def pixels(self) -> tuple[int, int]:
+        """Output (width, height) on a square grid, in device pixels after cropping the margin.
+        For a non-square grid use :meth:`ProjectedRenderer.tile_pixels`."""
+        return _pixels(*_size(self.tile_size, self.tile_size, self.pixel_ratio))
 
 
 @dataclass(frozen=True)
@@ -83,6 +94,11 @@ class LngLatBox:
     size: int
     pixel_ratio: float = 1.0
     margin: int = 0
+
+    @property
+    def pixels(self) -> tuple[int, int]:
+        """Output (width, height) in device pixels after fitting in Web Mercator and cropping the margin."""
+        return _fit_lng_lat(self).pixels
 
 
 @dataclass(frozen=True)
@@ -102,6 +118,20 @@ class ProjectedBox:
     size: int
     pixel_ratio: float = 1.0
     margin: int = 0
+
+    def _css_size(self) -> tuple[int, int]:
+        min_x, min_y, max_x, max_y = self.bbox
+        width, height, _ = _fit_size(max_x - min_x, max_y - min_y, self.size)
+        return width, height
+
+    @property
+    def pixels(self) -> tuple[int, int]:
+        """Output (width, height) in device pixels after fitting in CRS units and cropping the margin."""
+        min_x, min_y, max_x, max_y = self.bbox
+        if not (max_x > min_x and max_y > min_y):
+            raise ValueError("bbox must be (min_x, min_y, max_x, max_y) with a non-empty area")
+        width, height = self._css_size()
+        return _pixels(*_size(width, height, self.pixel_ratio))
 
 
 class TileMatrixSet(NamedTuple):
@@ -306,6 +336,11 @@ def _size(width: int, height: int, pixel_ratio: float) -> tuple[int, int, float]
     return width, height, pixel_ratio
 
 
+def _pixels(width: int, height: int, pixel_ratio: float) -> tuple[int, int]:
+    """Apply the pixel ratio to the already rounded CSS dimensions, excluding the cropped margin."""
+    return _round(width * pixel_ratio), _round(height * pixel_ratio)
+
+
 def _core_view(view: View, tiled: bool) -> _CoreView:
     lng, lat = view.center
     for name, value in (("lng", lng), ("lat", lat), ("zoom", view.zoom), ("bearing", view.bearing)):
@@ -500,7 +535,7 @@ class MapRenderer:
 
     async def _draw(self, view: _CoreView | _CoreBox, state: _CoreState) -> RenderedImage:
         data = await self._run(view, None, state)
-        width, height = (_round(side * view.pixel_ratio) for side in (view.width, view.height))
+        width, height = _pixels(view.width, view.height, view.pixel_ratio)
         return RenderedImage(width, height, data)
 
     async def _run(
@@ -686,12 +721,24 @@ class ProjectedRenderer:
     ) -> RenderedImage:
         """Fetch required resources and return a new RGBA image of ``box.bbox`` (CRS units). Raises
         ``RuntimeError`` for a CRS the renderer does not support."""
-        min_x, min_y, max_x, max_y = box.bbox
-        width, height, _ = _fit_size(max_x - min_x, max_y - min_y, box.size)
+        width, height = box._css_size()
         return await self._renderer._draw(
             _core_box(self._projjson, box.bbox, width, height, box.pixel_ratio, box.margin),
             _core_state(global_state, feature_state),
         )
+
+    def _tile_box(self, tile: Tile) -> _CoreBox:
+        if not _int(tile.tile_size) or tile.tile_size < 1:
+            raise ValueError("tile_size must be a positive integer")
+        bbox, aspect, _ = self._tile(tile.z, tile.x, tile.y)
+        height = max(1, _round(tile.tile_size * aspect))
+        return _core_box(self._projjson, bbox, tile.tile_size, height, tile.pixel_ratio, tile.margin, tiled=True)
+
+    def tile_pixels(self, tile: Tile) -> tuple[int, int]:
+        """Output (width, height) in device pixels for this grid, including non-square OGC tiles.
+        Uses the same grid and tile checks as :meth:`render_tile` without fetching resources or drawing."""
+        view = self._tile_box(tile)
+        return _pixels(view.width, view.height, view.pixel_ratio)
 
     async def render_tile(
         self,
@@ -704,11 +751,7 @@ class ProjectedRenderer:
         grid's tiles are (square in a :class:`TileMatrixSet`). Zoom levels and ranges of ``z``, ``x`` and ``y`` are
         the grid's. Labels are placed so that tiles rendered separately join, as in :meth:`MapRenderer.render_tile`.
         Raises ``TypeError`` without a ``tile_matrix_set`` and ``ValueError`` for a tile not of the grid."""
-        if not _int(tile.tile_size) or tile.tile_size < 1:
-            raise ValueError("tile_size must be a positive integer")
-        bbox, aspect, _ = self._tile(tile.z, tile.x, tile.y)
-        height = max(1, _round(tile.tile_size * aspect))
-        view = _core_box(self._projjson, bbox, tile.tile_size, height, tile.pixel_ratio, tile.margin, tiled=True)
+        view = self._tile_box(tile)
         return await self._renderer._draw(view, _core_state(global_state, feature_state))
 
     async def render_view(

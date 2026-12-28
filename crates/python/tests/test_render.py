@@ -55,6 +55,33 @@ def two_sources(first, second):
 
 
 class RenderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_pixels_before_rendering(self):
+        renderer = ml2drender.MapRenderer(STYLE, load)
+        view = ml2drender.View((140, 37), 3, 11, 7, bearing=30, pixel_ratio=1.5, margin=3)
+        tile = ml2drender.Tile(1, 0, 0, tile_size=13, pixel_ratio=1.5, margin=4)
+        box = ml2drender.LngLatBox((170, -10, -170, 10), 31, pixel_ratio=1.5, margin=2)
+        for request, draw, expected in [
+            (view, renderer.render_view, (17, 11)),
+            (tile, renderer.render_tile, (20, 20)),
+            (box, renderer.render, (47, 47)),
+        ]:
+            with self.subTest(request=request):
+                self.assertEqual(request.pixels, expected)
+                image = await draw(request)
+                self.assertEqual((image.width, image.height), expected)
+                self.assertEqual(len(image.data), 4 * expected[0] * expected[1])
+
+    def test_pixels_invalid_sizes(self):
+        for request in [
+            ml2drender.View((0, 0), 1, 0, 1),
+            ml2drender.Tile(0, 0, 0, pixel_ratio=math.nan),
+            ml2drender.LngLatBox((10, 0, 10, 1), 128),
+            ml2drender.ProjectedBox((0, 0, 1, 0), 128),
+            ml2drender.ProjectedBox((0, 0, 1, 1), 0),
+        ]:
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                _ = request.pixels
+
     async def test_render_tile(self):
         renderer = ml2drender.MapRenderer(STYLE, load)
         image = await renderer.render_tile(ml2drender.Tile(5, 28, 12, pixel_ratio=2))
@@ -197,6 +224,14 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         def at(image, x, y):
             return tuple(image.data[(y * image.width + x) * 4 :][:4])
 
+        # Round the short side to 3 CSS pixels first, then 4.5 device pixels to 5.
+        for bounds, expected in [((0, 0, 2, 1), (8, 5)), ((0, 0, 1, 100), (2, 8))]:
+            small = ml2drender.ProjectedBox(bounds, 5, pixel_ratio=1.5, margin=2)
+            self.assertEqual(small.pixels, expected)
+            result = await crs.render(small)
+            self.assertEqual((result.width, result.height), expected)
+            self.assertEqual(len(result.data), 4 * expected[0] * expected[1])
+
         red, white = (255, 0, 0, 255), (255, 255, 255, 255)
         image = await crs.render(box)
         self.assertEqual((image.width, image.height, len(image.data)), (128, 64, 128 * 64 * 4))
@@ -234,6 +269,16 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         ogc = {"orderedAxes": ["Lat", "Lon"], "tileMatrices": [{**level, "matrixWidth": 4, "matrixHeight": 4}]}
         ogc_tile = await renderer.projected(ml2drender.Crs(longlat, ogc)).render_tile(ml2drender.Tile(0, 2, 1, 64))
         self.assertEqual(ogc_tile.data, tile.data)
+        ogc["tileMatrices"][0]["tileHeight"] = 32
+        rectangular = renderer.projected(ml2drender.Crs(longlat, ogc))
+        request = ml2drender.Tile(0, 2, 1, 65, pixel_ratio=1.5, margin=1)
+        self.assertEqual(rectangular.tile_pixels(request), (98, 50))
+        result = await rectangular.render_tile(request)
+        self.assertEqual((result.width, result.height), (98, 50))
+        with self.assertRaises(TypeError):
+            crs.tile_pixels(request)
+        with self.assertRaises(ValueError):
+            rectangular.tile_pixels(ml2drender.Tile(0, 4, 0))
         mercator = await renderer.render_view(ml2drender.View((140.0, 37.0), 4.0, 64, 32))
         self.assertEqual(mercator.data[(16 * 64 + 32) * 4 :][:4], bytes(red))
         # A center the CRS has no point for.
