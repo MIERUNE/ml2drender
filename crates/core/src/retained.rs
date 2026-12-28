@@ -62,6 +62,47 @@ pub(super) fn coalesce_within_budget(rects: &mut Vec<[usize; 4]>, w: usize, h: u
     rects.len() <= 8 && area <= w * h / 2
 }
 
+impl DirtyFeatures {
+    const MAX_PATCHES: usize = 32;
+
+    fn record<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Self>, key: K, patched: Option<Vec<(TileId, usize)>>) {
+        let change = patched.map_or(Self::All, Self::Patched);
+        if let Some(existing) = map.get_mut(&key) {
+            existing.include(&change);
+        } else {
+            let over_budget = matches!(&change, Self::Patched(slots) if slots.len() > Self::MAX_PATCHES);
+            map.insert(key, if over_budget { Self::All } else { change });
+        }
+    }
+
+    /// A rebuild wins over any number of patches. Stop at the first slot over budget.
+    fn include(&mut self, other: &Self) {
+        let (Self::Patched(slots), Self::Patched(extra)) = (&mut *self, other) else {
+            *self = Self::All;
+            return;
+        };
+        for &slot in extra {
+            if !slots.contains(&slot) {
+                if slots.len() == Self::MAX_PATCHES {
+                    *self = Self::All;
+                    return;
+                }
+                slots.push(slot);
+            }
+        }
+    }
+
+    /// Source edits apply to every layer. The layer's own edits are consumed once,
+    /// so use their storage for the union and leave the shared source list intact.
+    pub(super) fn for_layer<'a>(source: Option<&'a Self>, layer: Option<&'a mut Self>) -> Option<&'a Self> {
+        let Some(layer) = layer else { return source };
+        if let Some(source) = source {
+            layer.include(source);
+        }
+        Some(layer)
+    }
+}
+
 impl Renderer {
     /// Like `record_geojson_dirty`. With `patched_features`, only those features of the source's
     /// tiles changed, and its query layers can be updated instead of rebuilt.
@@ -166,39 +207,9 @@ impl Renderer {
         }
         rf.tile_id_indexes.retain(|(s, _, _), _| s != source_id);
         if self.queries_enabled {
-            Self::record_dirty_features(&mut rf.dirty_sources, source_id.to_owned(), patched_features);
+            DirtyFeatures::record(&mut rf.dirty_sources, source_id.to_owned(), patched_features);
         }
         self.finish_dirty_rects(rf, rects)
-    }
-
-    fn record_dirty_features<K: Eq + std::hash::Hash>(
-        map: &mut HashMap<K, DirtyFeatures>,
-        key: K,
-        patched: Option<Vec<(TileId, usize)>>,
-    ) {
-        match (map.get_mut(&key), patched) {
-            (Some(DirtyFeatures::All), _) => {}
-            (Some(DirtyFeatures::Patched(existing)), Some(new_patched)) => {
-                for pair in new_patched {
-                    if !existing.contains(&pair) {
-                        existing.push(pair);
-                    }
-                }
-                if existing.len() > 32 {
-                    map.insert(key, DirtyFeatures::All);
-                }
-            }
-            (Some(_), None) | (None, None) => {
-                map.insert(key, DirtyFeatures::All);
-            }
-            (None, Some(new_patched)) => {
-                if new_patched.len() > 32 {
-                    map.insert(key, DirtyFeatures::All);
-                } else {
-                    map.insert(key, DirtyFeatures::Patched(new_patched));
-                }
-            }
-        }
     }
 
     /// Whether any visible style layer affected by `changed` has a geometry-sizing property
@@ -345,7 +356,7 @@ impl Renderer {
                 }
             }
             if !query_patched.is_empty() {
-                Self::record_dirty_features(&mut rf.dirty_query_layers, i, Some(query_patched));
+                DirtyFeatures::record(&mut rf.dirty_query_layers, i, Some(query_patched));
             }
             if observed_pad > 0.0
                 && let Some(slot) = rf.layer_max_pad.get_mut(i)
@@ -689,5 +700,59 @@ impl Renderer {
             return None;
         }
         Some((sx, sy))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TILE: TileId = TileId { z: 0, x: 0, y: 0 };
+
+    #[test]
+    fn source_patches_stay_shared_when_a_layer_exceeds_the_budget() {
+        let source = DirtyFeatures::Patched(vec![(TILE, 0), (TILE, 1)]);
+        let slots = |start| DirtyFeatures::Patched((start..33).map(|i| (TILE, i)).collect());
+        let mut large = slots(2);
+        assert!(matches!(DirtyFeatures::for_layer(Some(&source), Some(&mut large)), Some(DirtyFeatures::All)));
+
+        let mut small = DirtyFeatures::Patched(vec![(TILE, 1), (TILE, 3)]);
+        let Some(DirtyFeatures::Patched(merged)) = DirtyFeatures::for_layer(Some(&source), Some(&mut small)) else {
+            panic!("the second layer still fits");
+        };
+        assert_eq!(merged.len(), 3);
+        assert!([0, 1, 3].iter().all(|&i| merged.contains(&(TILE, i))));
+        assert!(std::ptr::eq(DirtyFeatures::for_layer(Some(&source), None).unwrap(), &source));
+        assert!(DirtyFeatures::for_layer(None, None).is_none());
+    }
+
+    #[test]
+    fn repeated_edits_count_each_slot_once_and_never_downgrade_a_rebuild() {
+        let mut edits = HashMap::default();
+        DirtyFeatures::record(&mut edits, 0, Some((0..31).map(|i| (TILE, i)).collect()));
+        DirtyFeatures::record(&mut edits, 0, Some(vec![(TILE, 30), (TILE, 31)]));
+        assert!(matches!(&edits[&0], DirtyFeatures::Patched(slots) if slots.len() == 32));
+        DirtyFeatures::record(&mut edits, 0, Some(vec![(TILE, 32)]));
+        assert!(matches!(edits[&0], DirtyFeatures::All));
+        DirtyFeatures::record(&mut edits, 0, Some(vec![(TILE, 1)]));
+        assert!(matches!(edits[&0], DirtyFeatures::All));
+
+        DirtyFeatures::record(&mut edits, 1, Some((0..33).map(|i| (TILE, i)).collect()));
+        assert!(matches!(edits[&1], DirtyFeatures::All));
+        DirtyFeatures::record(&mut edits, 2, Some(vec![(TILE, 0)]));
+        DirtyFeatures::record(&mut edits, 2, None);
+        assert!(matches!(edits[&2], DirtyFeatures::All));
+    }
+
+    #[test]
+    fn budget_counts_merged_area_without_filling_pan_corners() {
+        let mut strips = vec![[0, 0, 10, 2], [0, 2, 2, 10]];
+        assert!(coalesce_within_budget(&mut strips, 10, 10));
+        assert_eq!(strips.len(), 2);
+        let mut half = vec![[0, 0, 4, 10], [3, 0, 5, 10]];
+        assert!(coalesce_within_budget(&mut half, 10, 10));
+        assert_eq!(half, [[0, 0, 5, 10]]);
+        half.push([5, 0, 6, 10]);
+        assert!(!coalesce_within_budget(&mut half, 10, 10));
     }
 }

@@ -920,7 +920,7 @@ struct PreparedBase {
 
 /// Scope of query-layer invalidation for one edited source on a retained fixed-camera frame.
 enum DirtyFeatures {
-    /// Full layer index rebuild required (insert/remove/cross-tile move or > 8 features).
+    /// Full layer index rebuild required (changed slots or too many patches).
     All,
     /// Exact `(canonical_tile, feat_idx)` slots patched in place without shifting other indexes.
     Patched(Vec<(TileId, usize)>),
@@ -2133,13 +2133,10 @@ impl Renderer {
         self.finish_dirty_rects(rf, rects)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_dirty_regions(
         &mut self,
         mut rf: Box<RetainedFrame>,
         rects: Vec<[usize; 4]>,
-        dirty_sources: HashMap<String, DirtyFeatures>,
-        dirty_query_layers: HashMap<usize, DirtyFeatures>,
         visible: &[bool],
         clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
@@ -2241,34 +2238,14 @@ impl Renderer {
                 if !visible[i] || !query::supports_layer(layer.layer_type()) {
                     continue;
                 }
-                let source_dirty = layer.source().and_then(|s| dirty_sources.get(s));
-                let layer_dirty = dirty_query_layers.get(&i);
-                let merged_patched: Vec<(TileId, usize)>;
-                let patched_slice: Option<&[(TileId, usize)]> = match (source_dirty, layer_dirty) {
-                    (None, None) => {
-                        if let Some(prev) = prev_layers.get(i).and_then(|l| l.as_ref()) {
-                            next_index.push_layer(std::sync::Arc::clone(prev));
-                            next_query_layers[i] = Some(std::sync::Arc::clone(prev));
-                        }
-                        continue;
+                let source_dirty = layer.source().and_then(|s| rf.dirty_sources.get(s));
+                let prev_layer = prev_layers.get(i).and_then(|l| l.as_ref());
+                let Some(dirty) = DirtyFeatures::for_layer(source_dirty, rf.dirty_query_layers.get_mut(&i)) else {
+                    if let Some(prev) = prev_layer {
+                        next_index.push_layer(std::sync::Arc::clone(prev));
+                        next_query_layers[i] = Some(std::sync::Arc::clone(prev));
                     }
-                    (Some(DirtyFeatures::All), _) | (_, Some(DirtyFeatures::All)) => None,
-                    (Some(DirtyFeatures::Patched(a)), None) => Some(a.as_slice()),
-                    (None, Some(DirtyFeatures::Patched(b))) => Some(b.as_slice()),
-                    (Some(DirtyFeatures::Patched(a)), Some(DirtyFeatures::Patched(b))) => {
-                        let mut combined = a.clone();
-                        for &pair in b {
-                            if !combined.contains(&pair) {
-                                combined.push(pair);
-                            }
-                        }
-                        if combined.len() > 32 {
-                            None
-                        } else {
-                            merged_patched = combined;
-                            Some(merged_patched.as_slice())
-                        }
-                    }
+                    continue;
                 };
                 if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
                     continue;
@@ -2277,7 +2254,6 @@ impl Renderer {
                     continue;
                 };
                 let resolved = frame.get(self, name, src);
-                let prev_layer = prev_layers.get(i).and_then(|l| l.as_ref());
                 let const_sort_key = match layer.layer_type() {
                     LayerType::Circle => layer.layout(expression::style::Layout::CircleSortKey).is_feature_constant(),
                     LayerType::Fill => layer.layout(expression::style::Layout::FillSortKey).is_feature_constant(),
@@ -2285,7 +2261,7 @@ impl Renderer {
                     _ => false,
                 };
                 let mut used_delta = false;
-                if let (Some(prev), Some(patched)) = (prev_layer, patched_slice)
+                if let (Some(prev), DirtyFeatures::Patched(patched)) = (prev_layer, dirty)
                     && const_sort_key
                 {
                     self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
@@ -4666,18 +4642,7 @@ impl Renderer {
             let symbols_ok = dirty_symbol_layers.is_empty()
                 || self.update_dirty_symbols(&mut rf, &mut rects, &dirty_symbol_layers, w, h);
             if symbols_ok {
-                let dirty_sources = std::mem::take(&mut rf.dirty_sources);
-                let dirty_query_layers = std::mem::take(&mut rf.dirty_query_layers);
-                return Ok(self.render_dirty_regions(
-                    rf,
-                    rects,
-                    dirty_sources,
-                    dirty_query_layers,
-                    &visible,
-                    clear,
-                    raster_animation,
-                    index,
-                ));
+                return Ok(self.render_dirty_regions(rf, rects, &visible, clear, raster_animation, index));
             }
         }
         self.retained_frame = None;
