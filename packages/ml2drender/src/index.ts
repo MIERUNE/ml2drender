@@ -2,9 +2,9 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, type PixelPan, cacheClock, cacheTiles, cacheTtl,
-  coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, resourceBytes, sourceFiltersJson,
+  coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson,
   styleJson, StyleSnapshot, type View,
-  type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
+  type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention, warnFailure,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import { Arrivals, glyphPattern } from './arrivals.ts';
@@ -30,7 +30,7 @@ export {
 } from './motion.ts';
 export {
   attachMapCanvas, createCanvasPresenter,
-  type MapCanvasController, type MapCanvasOptions, type CanvasPresenter, type ViewportSize,
+  type MapCanvasController, type MapCanvasOptions, type CanvasPresenter, type DisplayPresenter, type ViewportSize,
 } from './browser.ts';
 export type { MapOverlay } from './overlays.ts';
 export {
@@ -45,7 +45,7 @@ export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint
 
 export type {
   Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
-  ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
+  ReadonlyView, RenderedImage, RenderOptions, ResourceFailure, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
 /** A horizontal GL JS-style SDF at 48 px/em with six texels of padding.
@@ -200,6 +200,7 @@ interface WasmExports extends CacheExports {
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderer_attributions?(handle: number): number | void;
+  renderer_take_failures?(handle: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
@@ -614,6 +615,7 @@ class WasmBackend implements Backend {
   isLoading = false;
   private readonly onInvalidate?: () => void;
   private readonly onError?: (error: unknown) => void;
+  private readonly onResourceError?: InitOptions['onResourceError'];
   /** Set for a session. A failed download then neither asks for a redraw nor fails one. */
   private readonly onArrival?: () => void;
   private readonly clock: () => number;
@@ -665,6 +667,7 @@ class WasmBackend implements Backend {
     ideographs?: { font: IdeographFont; glyphs: Ideographs },
     sourceFilters?: string,
     reusePixelBuffer = false,
+    onResourceError?: InitOptions['onResourceError'],
   ) {
     this.reusePixelBuffer = reusePixelBuffer;
     this.sourceFilters = sourceFilters;
@@ -688,6 +691,7 @@ class WasmBackend implements Backend {
     this.queryable = queryable;
     this.onInvalidate = onInvalidate;
     this.onError = onError;
+    this.onResourceError = onResourceError;
     this.onArrival = onArrival;
     this.clock = clock;
   }
@@ -1368,6 +1372,7 @@ class WasmBackend implements Backend {
             deliver(w, waiters, handle => w.renderer_provide(handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1));
           });
         });
+        this.reportFailures(waiters.keys());
       }).finally(() => {
         if (core.pending.get(url) === created) core.pending.delete(url);
       });
@@ -1381,6 +1386,18 @@ class WasmBackend implements Backend {
       // An abort handler can start another draw before the loader settles.
       if (core.pending.get(url) === entry) core.pending.delete(url);
     });
+  }
+
+  /** Tell the host about unreadable resources, once for all cores that were given the same one. */
+  private reportFailures(cores: Iterable<Core>): void {
+    const { onResourceError, wasm: w } = this;
+    if (!onResourceError || !w.renderer_take_failures) return;
+    const failures = new Map<string, ResourceFailure>();
+    for (const core of cores) {
+      if (released(core) || !w.renderer_take_failures(core.handle)) continue;
+      for (const failure of JSON.parse(outputText(w)) as ResourceFailure[]) failures.set(failure.message, failure);
+    }
+    for (const failure of failures.values()) onResourceError(failure);
   }
 
   // Needs no I/O, so it happens as soon as a tile brings new text, often while other tiles are loading.
@@ -1718,7 +1735,7 @@ async function createBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
     shared, options.loadGlyphs, options.cache?.reuseSprites, options.overlapGlyphs,
-    ideographs, sourceFilters, reusePixelBuffer,
+    ideographs, sourceFilters, reusePixelBuffer, options.onResourceError,
   );
 }
 
@@ -1745,12 +1762,14 @@ export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & Sna
 
 /** Create a declarative map session. Submissions can start before Wasm finishes loading. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
-  const { queryable, reusePixelBuffer = false, onError = (error: unknown) => console.error(error) } = options;
+  const {
+    queryable, reusePixelBuffer = false, onError = (error: unknown) => console.error(error), onResourceError = warnFailure,
+  } = options;
   if (typeof reusePixelBuffer !== 'boolean') throw new TypeError('reusePixelBuffer must be a boolean');
   return createSession(async (style, invalidate) => {
     const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
     return createBackend(
-      style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError }, queryable, invalidate,
+      style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError, onResourceError }, queryable, invalidate,
       reusePixelBuffer,
     );
   }, options, !!(options.cache?.shared || options.cache?.reuseStyle));

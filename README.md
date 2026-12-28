@@ -141,6 +141,7 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `onError` | unset | WASM only. Receive background resource failures in progressive mode. Without this callback, the next progressive render rejects with the first relevant error. |
 | `symbolFadeDuration` | `0` | WASM only. Fade labels and icons between non-tiled views, in milliseconds. Use one persistent renderer per camera with a positive cache TTL. Draw sequentially and request another frame while `renderer.isFading` is true. The first view is settled. Rendering a tile or expiring the cache resets the history. |
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| ArrayBuffer \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Any other value rejects the render with a `TypeError`. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
+| `onResourceError` | unset (sessions: `console.warn`) | `({ url, kind, message }) => void`. Receives each downloaded resource that could not be read, such as an HTML page served instead of a tile. The map is still drawn, as if the resource were empty or missing. Throw to fail the renders that wait for it. Not called for `null` or for downloads that failed. |
 | `sourceFilters` | none | Filters of vector and GeoJSON sources by source ID, each added to the filter of every layer that draws the source. See [Filtering a source](#filtering-a-source). |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `imageDecoder` | `'auto'` | `@ml2drender/wasm` only. Who decodes WebP and JPEG raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG raster tiles and image sources, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, non-RGB `VideoFrame` formats, and images the browser rejects use WASM in every mode. Other elevation tiles (PNG, JPEG, lossy or extended WebP) and sprites always do. |
@@ -273,6 +274,7 @@ await update({ style, view, globalState: { selectedId } });
   A failed download goes to the session's `onError` option (`console.error` by default). The session
   keeps drawing what has loaded with `frame.isLoading` set. Later renders request the resource again,
   at first after a second and then after a delay that doubles up to a minute. Return `null` from `loadResource` for a tile that does not exist.
+  A resource that arrives but cannot be read goes to `onResourceError` (`console.warn` by default) and is not requested again until it expires.
 - When resources reach `cache.ttlMs`, a Wasm session keeps drawing them, downloads those in view again and notifies
   subscribers as each one arrives. Transitions and fades continue. If a download fails, the old content stays.
   The session sets no timers, so a map that nobody redraws does not check for new data.
@@ -481,6 +483,8 @@ They already produce RGBA during rendering. Reading the image again shares its p
 For example, prepare an image bitmap before updating a browser canvas. Another frame may
 overtake this one during either await. `presentFrame` checks freshness immediately before
 calling the synchronous callback and skips it if the frame is stale.
+Submitting a new view also makes it stale. If the view changes faster than frames can be drawn and prepared,
+such as during a drag, this example shows nothing until the changes stop. Use `present` for interactive maps.
 
 ```ts
 import type { DisplaySession } from '@ml2drender/wasm';
@@ -531,6 +535,10 @@ to `view.width` × `view.height`. The camera accounts for pixel ratio, cropped m
 zoom limits and the style's evaluated projection. Mercator preserves explicit longitude wraps.
 An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
 return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
+
+The displayed map also has the `attributions` and `isLoading` of its frame. Use them for a credit line
+that matches the picture and for a loading indicator. See [source attribution](#source-attribution) before
+inserting the HTML. `isLoading` stays true after a failed download.
 
 React can read `useSyncExternalStore(subscribe, getSnapshot)`. In Svelte, bind
 `const presented = session.presented` and read `$presented` in markup.
@@ -1007,6 +1015,7 @@ crates/cli/                test runner and native checks
 packages/ml2drender/       JavaScript API (WebAssembly)
 packages/ml2drender-node/  Node-API addon package
 examples/browser/          demo (Vite + MapLibre GL JS)
+examples/react/            React components over a map session (prototype)
 ```
 
 You need Node.js (version in `.node-version`), pnpm (version in `packageManager`), Rust via rustup (version in `rust-toolchain.toml`), and uv for Python. CI (`.github/workflows/build.yml`) builds and tests every package on Linux, macOS and Windows. To release, bump the version, merge, and run the `Release` workflow (`release.yml`) on `main`: on Apple silicon macOS (the XCFramework is byte-identical to CI's only on the same host triple) it points `Package.swift` at the release's XCFramework and its checksum in a commit that only the tag `v<version>` holds, and makes a draft release. Publishing the draft runs `publish.yml`, which publishes to npm and PyPI and attaches CI's XCFramework to the release.

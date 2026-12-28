@@ -2,10 +2,32 @@ import type { ReadonlyView, RenderedImage, View } from './api.ts';
 import { pixelPan, type SessionView, transformMercatorView } from './camera.ts';
 import { getFrameUpdate } from './frame-update.ts';
 import { createMercatorMotion, type MercatorAnimation, type MercatorMotion } from './motion.ts';
-import type { MapSession } from './session.ts';
+import type { DisplayFrame, DisplaySession, MapFrame } from './session.ts';
 
-/** Dedicated 2D canvas presenter for {@link MapSession.present}. */
-export interface CanvasPresenter {
+/**
+ * Frame presenter for {@link attachMapCanvas} and {@link DisplaySession.presentFrame}.
+ * Separates optional asynchronous preparation from the synchronous commit callback.
+ * @experimental
+ */
+export interface DisplayPresenter {
+  /**
+   * Prepare `frame` for display and call `commit(draw)` to publish it synchronously.
+   * `commit(draw)` returns `false` without invoking `draw` if the frame is stale or the
+   * controller was disposed, allowing the presenter to release any prepared resource.
+   *
+   * Submitting a new view makes the frame stale. If preparation regularly outlasts the interval
+   * between submissions, such as during a drag, no frame is shown until they stop. Commit without
+   * waiting where possible.
+   */
+  present(frame: DisplayFrame, commit: (draw: () => void) => boolean): Promise<boolean> | boolean;
+  /** Forget cached display state, forcing a full upload on the next commit. */
+  reset(): void;
+  /** Detach listeners and release presenter resources. Safe to repeat. */
+  dispose(): void;
+}
+
+/** Dedicated 2D canvas presenter for {@link MapSession.present} and {@link attachMapCanvas}. */
+export interface CanvasPresenter extends DisplayPresenter {
   /** Upload RGBA pixels, patching only dirty rectangles on a stationary canvas when available. */
   draw(image: RenderedImage): void;
   /** Forget the last uploaded frame token, forcing a full upload on the next draw. */
@@ -22,7 +44,11 @@ export interface ViewportSize {
 }
 
 /** Options for {@link attachMapCanvas}. */
-export interface MapCanvasOptions {
+export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter> {
+  /** Optional custom frame presenter, for example for a GPU. Defaults to {@link createCanvasPresenter}.
+   * When supplied, the caller retains ownership and is responsible for calling `presenter.dispose()`.
+   * @experimental */
+  presenter?: P;
   /** Current application-owned view, used as the starting camera for gestures and animations.
    * Defaults to the last presented frame's view. */
   getView?: () => ReadonlyView | undefined;
@@ -65,20 +91,20 @@ export interface MapCanvasOptions {
 }
 
 /** Active browser host controller returned by {@link attachMapCanvas}. */
-export interface MapCanvasController {
+export interface MapCanvasController<P extends DisplayPresenter = CanvasPresenter> {
   /** Interruptible Web Mercator motion helper tied to this controller's animation loop. */
   readonly motion: MercatorMotion;
-  /** Underlying 2D canvas presenter. */
-  readonly presenter: CanvasPresenter;
+  /** Active frame presenter. */
+  readonly presenter: P;
   /** Drive a {@link MercatorAnimation} on the controller's animation loop until it finishes or is interrupted. */
   animate(animation: MercatorAnimation): void;
   /** Request a coalesced draw on the next animation frame. */
   scheduleDraw(): void;
-  /** Detach all listeners, observers, timers and subscriptions. Does not dispose `session`. Safe to repeat. */
+  /** Detach all listeners, observers, timers and subscriptions. Does not dispose `session` or a caller-supplied `presenter`. Safe to repeat. */
   dispose(): void;
 }
 
-/** Create a 2D canvas presenter suitable for {@link MapSession.present}. */
+/** Create a 2D canvas presenter suitable for {@link MapSession.present} and {@link attachMapCanvas}. */
 export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresenter {
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Could not acquire 2D canvas rendering context');
@@ -127,8 +153,17 @@ export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresente
     }
     displayed = update?.token;
   }
+  function present(frame: DisplayFrame, commit: (draw: () => void) => boolean): Promise<boolean> | boolean {
+    if (disposed) return false;
+    if ('image' in frame) {
+      const image = (frame as MapFrame).image;
+      return commit(() => draw(image));
+    }
+    return frame.readImage().then(image => (disposed ? false : commit(() => draw(image))));
+  }
   return {
     draw,
+    present,
     reset,
     dispose() {
       if (disposed) return;
@@ -189,18 +224,35 @@ function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, conten
 }
 
 /**
- * Connect a {@link MapSession} to a browser `<canvas>` with framework-neutral draw scheduling,
- * dirty-rect 2D canvas upload, `ResizeObserver` viewport tracking, and optional controlled
+ * Connect a {@link DisplaySession} (including {@link MapSession}) to a browser `<canvas>` with
+ * framework-neutral draw scheduling, frame presentation (defaulting to dirty-rect 2D canvas upload,
+ * or a custom {@link DisplayPresenter}), `ResizeObserver` viewport tracking, and optional controlled
  * Web Mercator navigation (pointer drag + inertia, pinch zoom/rotate, wheel, double-click, keyboard).
  *
- * The application remains the sole owner of `MapSnapshot` and `session.dispose()`.
+ * The application remains the sole owner of `MapSnapshot`, `session.dispose()`, and any custom `presenter`.
  */
 export function attachMapCanvas(
-  session: MapSession,
+  session: DisplaySession,
   canvas: HTMLCanvasElement,
-  options: MapCanvasOptions = {},
-): MapCanvasController {
-  const presenter = createCanvasPresenter(canvas);
+  options?: Omit<MapCanvasOptions<never>, 'presenter'> & { readonly presenter?: undefined },
+): MapCanvasController<CanvasPresenter>;
+export function attachMapCanvas<P extends DisplayPresenter>(
+  session: DisplaySession,
+  canvas: HTMLCanvasElement,
+  options: MapCanvasOptions<P> & { readonly presenter: P },
+): MapCanvasController<P>;
+export function attachMapCanvas<P extends DisplayPresenter = DisplayPresenter>(
+  session: DisplaySession,
+  canvas: HTMLCanvasElement,
+  options?: MapCanvasOptions<P>,
+): MapCanvasController<P | CanvasPresenter>;
+export function attachMapCanvas<P extends DisplayPresenter>(
+  session: DisplaySession,
+  canvas: HTMLCanvasElement,
+  options: MapCanvasOptions<P> = {},
+): MapCanvasController<P | CanvasPresenter> {
+  const ownsPresenter = options.presenter === undefined;
+  const presenter = options.presenter ?? createCanvasPresenter(canvas);
   const motion = createMercatorMotion();
   function getView() {
     const view = options.getView ? options.getView() : session.presented.getSnapshot()?.view;
@@ -275,10 +327,15 @@ export function attachMapCanvas(
       const frame = await session.render(now());
       if (disposed) return;
       if (frame) {
-        session.present(frame, presenter.draw);
+        // Even a frame that was not shown can belong to a fade that needs the next one.
         needsRedraw = frame.needsRedraw;
+        await presenter.present(frame, commit => {
+          if (disposed) return false;
+          return session.presentFrame(frame, commit);
+        });
       }
     } catch (error) {
+      needsRedraw = false;
       if (!disposed) onError(error);
     } finally {
       busy = false;
@@ -592,6 +649,13 @@ export function attachMapCanvas(
     if (keyboard) canvas.addEventListener('keydown', onKeyDown);
   }
 
+  // A restored canvas is blank, so the next draw must upload every pixel.
+  function redrawRestored() {
+    presenter.reset();
+    scheduleDraw();
+  }
+  canvas.addEventListener('contextrestored', redrawRestored);
+
   // Trigger an initial draw if the session already has a revision waiting to render.
   scheduleDraw();
 
@@ -626,7 +690,8 @@ export function attachMapCanvas(
         if (keyboard) canvas.removeEventListener('keydown', onKeyDown);
       }
       pointers.clear();
-      presenter.dispose();
+      canvas.removeEventListener('contextrestored', redrawRestored);
+      if (ownsPresenter) presenter.dispose();
     },
   };
 }

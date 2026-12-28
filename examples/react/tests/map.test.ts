@@ -1,0 +1,198 @@
+// Runs the components in Chrome under StrictMode. Set CHROME to use another executable.
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, test } from 'node:test';
+import { chromium, type Browser, type Page } from 'playwright-core';
+import { createServer, type ViteDevServer } from 'vite';
+import type { HarnessState } from './harness.tsx';
+
+let server: ViteDevServer, browser: Browser, page: Page, errors: string[];
+
+before(async () => {
+  server = await createServer({ root: new URL('..', import.meta.url).pathname, logLevel: 'error', server: { port: 0 } });
+  await server.listen();
+  const { CHROME } = process.env;
+  browser = await chromium.launch(CHROME ? { executablePath: CHROME } : { channel: 'chrome' });
+});
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+beforeEach(async () => {
+  await page?.close();
+  page = await browser.newPage();
+  errors = [];
+  page.on('pageerror', error => errors.push(String(error)));
+  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+  await page.goto(new URL('tests/harness.html', server.resolvedUrls!.local[0]).href);
+  await color('#ffff00');
+});
+
+const set = (state: Partial<HarnessState>) => page.evaluate(next => window.harness.set(next), state);
+const stats = () => page.evaluate(() => window.harness.stats);
+/** Wait until the pixel at an offset from the center has this color. */
+async function color(expected: string, dx = 0, dy = 0) {
+  await page.waitForFunction(([value, x, y]) => window.harness?.pixel(x, y) === value,
+    [expected, dx, dy] as const, { timeout: 5000 })
+    .catch(async () => assert.equal(await page.evaluate(([x, y]) => window.harness.pixel(x, y), [dx, dy]), expected));
+}
+/** Let pending submissions and draws finish. */
+const settle = () => page.evaluate(async () => {
+  for (let i = 0; i < 10; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+});
+// Inside the overlays, outside the 'label' layer of the base.
+const AREA = [60, 60] as const;
+
+test('StrictMode leaves one session, and unmounting leaves none', async () => {
+  const mounted = await stats();
+  assert.deepEqual([mounted.created, mounted.disposed], [2, 1]);
+  await set({ mounted: false });
+  await settle();
+  const { created, disposed } = await stats();
+  assert.deepEqual([created, disposed], [2, 2]);
+  await set({ mounted: true });
+  await color('#ffff00');
+  const again = await stats();
+  assert.equal(again.created - again.disposed, 1);
+  assert.deepEqual(errors, []);
+});
+
+test('one commit makes one submission', async () => {
+  const start = (await stats()).submitted.length;
+  await set({ base: 'black', overlays: [{ id: 'red' }, { id: 'blue' }, { id: 'green' }] });
+  await color('#00ff00', ...AREA);
+  await settle();
+  assert.deepEqual((await stats()).submitted.slice(start), [['red', 'blue', 'green']]);
+  await color('#000000', 190, 140);
+});
+
+test('order decides stacking across mounts and updates', async () => {
+  await set({ overlays: [{ id: 'red', order: 1 }, { id: 'blue', order: 2 }] });
+  await color('#0000ff', ...AREA);
+  await set({ overlays: [{ id: 'red', order: 3 }, { id: 'blue', order: 2 }] });
+  await color('#ff0000', ...AREA);
+  await set({ overlays: [{ id: 'blue', order: 2 }] });
+  await color('#0000ff', ...AREA);
+  await set({ overlays: [{ id: 'red', order: 1 }, { id: 'blue', order: 2 }] });
+  await settle();
+  await color('#0000ff', ...AREA);
+  assert.deepEqual((await stats()).submitted.at(-1), ['red', 'blue']);
+});
+
+test('without order, a later mount draws on top wherever it is in the JSX', async () => {
+  await set({ overlays: [{ id: 'blue' }] });
+  await color('#0000ff', ...AREA);
+  await set({ overlays: [{ id: 'red' }, { id: 'blue' }] });
+  await color('#ff0000', ...AREA);
+});
+
+test('an overlay keeps its slot and updates in place when the base style changes', async () => {
+  await set({ overlays: [{ id: 'red', slot: 'belowLabel' }] });
+  await color('#ff0000', ...AREA);
+  await color('#ffff00');
+  await set({ base: 'black', overlays: [{ id: 'red', color: 'green', slot: 'belowLabel' }] });
+  await color('#00ff00', ...AREA);
+  await color('#ffff00');
+  await color('#000000', 190, 140);
+});
+
+test('gestures in one task accumulate and leave siblings alone', async () => {
+  const zoom = () => page.evaluate(() => window.harness.camera().zoom);
+  const before = await stats();
+  await page.evaluate(() => window.harness.wheel(-100));
+  const one = await zoom() - 4;
+  assert.ok(one > 0);
+  await page.evaluate(() => window.harness.wheel(-100, -100, -100, -100));
+  assert.ok(Math.abs(await zoom() - 4 - one * 5) < 1e-9, `${await zoom()} after five steps of ${one}`);
+  await settle();
+  assert.equal((await stats()).bystander, before.bystander);
+});
+
+test('a view the application refuses does not build up', async () => {
+  await set({ locked: true });
+  await page.evaluate(() => window.harness.wheel(-100, -100, -100));
+  await set({ locked: false });
+  await page.evaluate(() => window.harness.wheel(-100));
+  const locked = await page.evaluate(() => window.harness.camera().zoom);
+  await page.evaluate(() => window.harness.wheel(-100));
+  const free = await page.evaluate(() => window.harness.camera().zoom);
+  assert.ok(Math.abs((free - locked) - (locked - 4)) < 1e-9);
+});
+
+test('a marker stays on the drawn frame while the map moves', async () => {
+  await set({ dot: true });
+  await color('#ff00ff');
+  const { drift, moved } = await page.evaluate(() => window.harness.markerDrift(40));
+  assert.ok(moved > 10, `moved in ${moved} frames`);
+  assert.ok(drift < 1, `${drift} px`);
+});
+
+test('Suspense hiding the map keeps its session', async () => {
+  await set({ overlays: [{ id: 'red' }] });
+  await color('#ff0000', ...AREA);
+  const { created } = await stats();
+  await set({ suspended: true });
+  await settle();
+  await set({ suspended: false });
+  await settle();
+  await color('#ff0000', ...AREA);
+  assert.equal((await stats()).created, created);
+  assert.deepEqual((await stats()).submitted.at(-1), ['red']);
+});
+
+test('a hidden Activity releases the session and restores the map', async () => {
+  await set({ overlays: [{ id: 'red' }] });
+  await color('#ff0000', ...AREA);
+  await set({ hidden: true });
+  await settle();
+  const hidden = await stats();
+  assert.equal(hidden.created, hidden.disposed);
+  await set({ hidden: false, overlays: [{ id: 'red', color: 'blue' }] });
+  await color('#0000ff', ...AREA);
+  const shown = await stats();
+  assert.equal(shown.created - shown.disposed, 1);
+});
+
+test('an invalid overlay keeps the last map and recovers', async () => {
+  await set({ overlays: [{ id: 'red' }] });
+  await color('#ff0000', ...AREA);
+  await set({ base: 'black', overlays: [{ id: 'red', color: 'broken' }] });
+  await settle();
+  assert.equal((await stats()).outcomes.at(-1)!.status, 'rejected');
+  await color('#ffffff', 190, 140);
+  await set({ overlays: [{ id: 'red', color: 'green' }] });
+  await color('#00ff00', ...AREA);
+  await color('#000000', 190, 140);
+});
+
+test('with retain-last-valid only the invalid overlay stays behind', async () => {
+  await set({ mounted: false });
+  await set({ mounted: true, retain: true, overlays: [{ id: 'red' }] });
+  await color('#ff0000', ...AREA);
+  await set({ base: 'black', overlays: [{ id: 'red', color: 'broken' }] });
+  await color('#000000', 190, 140);
+  await color('#ff0000', ...AREA);
+});
+
+test('a marker shows on the world copy in view', async () => {
+  for (const markerLng of [0, 360, -720]) {
+    await set({ dot: true, markerLng });
+    await color('#ff00ff');
+    const x = await page.evaluate(() => {
+      const box = document.getElementById('marker')!.getBoundingClientRect();
+      return box.x + box.width / 2;
+    });
+    assert.ok(Math.abs(x - 200) < 1, `${markerLng}: ${x}`);
+  }
+});
+
+test('a map at rest recovers from a failed download', async () => {
+  await page.evaluate(() => { window.harness.stats.offline = true; });
+  await set({ remote: true });
+  await page.waitForFunction(() => window.harness.stats.requests > 0);
+  await settle();
+  await page.evaluate(() => { window.harness.stats.offline = false; });
+  await page.waitForFunction(([x, y]) => window.harness.pixel(x, y) === '#ff0000', AREA, { timeout: 8000 });
+  const { requests } = await stats();
+  await page.waitForTimeout(5500);
+  assert.equal((await stats()).requests, requests, 'a complete map stops asking');
+});

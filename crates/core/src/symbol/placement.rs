@@ -364,6 +364,25 @@ impl TileProjection {
     }
 }
 
+/// The corners and edge midpoints of a collision box scaled by `m` around `origin`, along an x axis
+/// given by its sine and cosine.
+fn box_outline(b: &CollisionBox, m: f64, origin: P, (sin, cos): (f64, f64), shift: Option<P>) -> [P; 8] {
+    let [mut x, mut y] = origin;
+    if let Some(s) = shift {
+        x += cos * s[0] * m - sin * s[1] * m;
+        y += sin * s[0] * m + cos * s[1] * m;
+    }
+    let (x1, x2, y1, y2) = (b.x1 * m, b.x2 * m, b.y1 * m, b.y2 * m);
+    let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+    [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]]
+        .map(|o| [x + cos * o[0] - sin * o[1], y + sin * o[0] + cos * o[1]])
+}
+
+fn bounds(points: impl IntoIterator<Item = P>) -> [f64; 4] {
+    let none = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    points.into_iter().fold(none, |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])
+}
+
 /// `calculateVariableLayoutShift`.
 pub fn variable_layout_shift(anchor: &str, width: f64, height: f64, text_offset: P, text_box_scale: f64) -> P {
     let (h, v) = shaping::anchor_alignment(anchor);
@@ -797,126 +816,65 @@ impl<'a> BucketPlacer<'a> {
 
     /// Returns `(aabb, occluded, perspective_ratio)`.
     fn project_box_with_status(&self, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> ([f64; 4], bool, f64) {
-        let x = b.anchor[0] + p.translation[0];
-        let y = b.anchor[1] + p.translation[1];
-        if let Some((dist_ratio, persp_ratio, anchor_occluded, pitched_corr)) = self.proj.globe_perspective([x, y]) {
-            if anchor_occluded {
-                return ([f64::NAN; 4], true, persp_ratio);
+        let anchor = [b.anchor[0] + p.translation[0], b.anchor[1] + p.translation[1]];
+        let mut persp_ratio = 1.0;
+        if let Some((dist_ratio, ratio, occluded, pitched_corr)) = self.proj.globe_perspective(anchor) {
+            if occluded {
+                return ([f64::NAN; 4], true, ratio);
             }
             if p.pitch_with_map {
-                let zoom_fraction = self.ctx.transform.zoom - self.bucket.tile.overscaled_z as f64;
-                let mut dist_mult = 2f64.powf(-zoom_fraction) * pitched_corr;
-                if shift.is_none() {
-                    let pitch_ratio = 1.0 / dist_ratio.max(1e-6);
-                    dist_mult *= (0.5 + 0.5 * pitch_ratio).clamp(0.0, 4.0);
-                }
-                let (ex, ey, sx, sy) = if p.rotate_with_map {
-                    (1.0, 0.0, 0.0, 1.0)
-                } else {
-                    let (s, c) = (-self.ctx.transform.bearing_rad).sin_cos();
-                    (c, s, -s, c)
-                };
-                let (mut bx, mut by) = (x, y);
-                if let Some(s) = shift {
-                    bx += ex * s[0] * dist_mult + sx * s[1] * dist_mult;
-                    by += ey * s[0] * dist_mult + sy * s[1] * dist_mult;
-                }
-                let (x1, x2, y1, y2) = (b.x1 * dist_mult, b.x2 * dist_mult, b.y1 * dist_mult, b.y2 * dist_mult);
-                let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-                let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
-                let mut any_visible = false;
-                let mut aabb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-                let pure_globe = self.proj.transform.warp().filter(|w| w.globeness() == 1.);
-                let inv_world = 1.0 / self.proj.transform.world_size;
-                let inv_dpr = 1.0 / self.proj.transform.pixel_ratio;
-                let pad = self.proj.padding;
-                for o in offsets {
-                    let tp = [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]];
-                    // GL JS tests visibility separately from the bounds of all eight points.
-                    let sp = if let Some(warp) = pure_globe {
-                        let w = self.proj.world(tp);
-                        let (s, visible) = warp.globe_pure_project_screen([w[0] * inv_world, w[1] * inv_world]);
-                        any_visible |= visible;
-                        [s[0] * inv_dpr + pad, s[1] * inv_dpr + pad]
-                    } else if let Some(s) = self.proj.transform.on_map(self.proj.world(tp)) {
-                        any_visible = true;
-                        [s[0] * inv_dpr + pad, s[1] * inv_dpr + pad]
-                    } else {
-                        continue;
-                    };
-                    if sp[0].is_finite() && sp[1].is_finite() {
-                        aabb[0] = aabb[0].min(sp[0]);
-                        aabb[1] = aabb[1].min(sp[1]);
-                        aabb[2] = aabb[2].max(sp[0]);
-                        aabb[3] = aabb[3].max(sp[1]);
-                    }
-                }
-                return (aabb, !any_visible, persp_ratio);
+                let (aabb, visible) = self.project_pitched_box(b, p, shift, anchor, dist_ratio, pitched_corr);
+                return (aabb, !visible, ratio);
             }
-            let pt = self.proj.project([x, y]);
-            let m = p.text_pixel_ratio * persp_ratio;
-            if !p.rotate_with_map {
-                let (sx, sy) = shift.map_or((0.0, 0.0), |s| (s[0] * m, s[1] * m));
-                let aabb = [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m];
-                return (aabb, false, persp_ratio);
-            }
-            let east = self.proj.project([x + 1.0, y]);
-            let (tx, ty) = (east[0] - pt[0], east[1] - pt[1]);
-            let angle = ty.atan2(tx);
-            let (sin, cos) = angle.sin_cos();
-            let (ex, ey, sx, sy) = (cos, sin, -sin, cos);
-            let (mut bx, mut by) = (pt[0], pt[1]);
-            if let Some(s) = shift {
-                bx += ex * s[0] * m + sx * s[1] * m;
-                by += ey * s[0] * m + sy * s[1] * m;
-            }
-            let (x1, x2, y1, y2) = (b.x1 * m, b.x2 * m, b.y1 * m, b.y2 * m);
-            let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-            let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
-            let pts = offsets.map(|o| [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]]);
-            let aabb = [
-                pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
-                pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
-                pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
-                pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
-            ];
+            persp_ratio = ratio;
+        }
+        let pt = self.proj.project(anchor);
+        let m = p.text_pixel_ratio * persp_ratio;
+        if !p.rotate_with_map {
+            let [sx, sy] = shift.map_or([0.0, 0.0], |s| [s[0] * m, s[1] * m]);
+            let aabb = [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m];
             return (aabb, false, persp_ratio);
         }
-        let pt = self.proj.project([x, y]);
-        let m = p.text_pixel_ratio;
-        if !p.rotate_with_map {
-            let (sx, sy) = shift.map_or((0.0, 0.0), |s| (s[0] * m, s[1] * m));
-            return (
-                [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m],
-                false,
-                1.0,
-            );
-        }
         // `_projectCollisionBox` with the screen direction of the tile's x axis.
-        let east = self.proj.project([x + 1.0, y]);
-        let (tx, ty) = (east[0] - pt[0], east[1] - pt[1]);
-        let angle = ty.atan2(tx);
-        let (sin, cos) = angle.sin_cos();
-        let (ex, ey, sx, sy) = (cos, sin, -sin, cos);
-        let (mut bx, mut by) = (pt[0], pt[1]);
-        if let Some(s) = shift {
-            bx += ex * s[0] * m + sx * s[1] * m;
-            by += ey * s[0] * m + sy * s[1] * m;
+        let east = self.proj.project([anchor[0] + 1.0, anchor[1]]);
+        let axis = (east[1] - pt[1]).atan2(east[0] - pt[0]).sin_cos();
+        (bounds(box_outline(b, m, pt, axis, shift)), false, persp_ratio)
+    }
+
+    /// A box that lies on the globe: its bounds on the screen, and whether any of it is visible.
+    fn project_pitched_box(
+        &self,
+        b: &CollisionBox,
+        p: &BoxParams,
+        shift: Option<P>,
+        anchor: P,
+        dist_ratio: f64,
+        pitched_corr: f64,
+    ) -> ([f64; 4], bool) {
+        let t = &self.proj.transform;
+        let zoom_fraction = self.ctx.transform.zoom - self.bucket.tile.overscaled_z as f64;
+        let mut scale = 2f64.powf(-zoom_fraction) * pitched_corr;
+        if shift.is_none() {
+            let pitch_ratio = 1.0 / dist_ratio.max(1e-6);
+            scale *= (0.5 + 0.5 * pitch_ratio).clamp(0.0, 4.0);
         }
-        let (x1, x2, y1, y2) = (b.x1 * m, b.x2 * m, b.y1 * m, b.y2 * m);
-        let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-        let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
-        let pts = offsets.map(|o| [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]]);
-        (
-            [
-                pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
-                pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
-                pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
-                pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
-            ],
-            false,
-            1.0,
-        )
+        let axis = if p.rotate_with_map { (0.0, 1.0) } else { (-self.ctx.transform.bearing_rad).sin_cos() };
+        let pure_globe = t.warp().filter(|w| w.globeness() == 1.);
+        let inv_world = 1.0 / t.world_size;
+        let inv_dpr = 1.0 / t.pixel_ratio;
+        let mut any_visible = false;
+        let points = box_outline(b, scale, anchor, axis, shift).into_iter().filter_map(|p| {
+            let w = self.proj.world(p);
+            // GL JS tests visibility separately from the bounds of all eight points.
+            let (s, visible) = match pure_globe {
+                Some(warp) => warp.globe_pure_project_screen([w[0] * inv_world, w[1] * inv_world]),
+                None => (t.on_map(w)?, true),
+            };
+            any_visible |= visible;
+            Some(s.map(|v| v * inv_dpr + self.proj.padding)).filter(|s| s[0].is_finite() && s[1].is_finite())
+        });
+        let aabb = bounds(points);
+        (aabb, any_visible)
     }
 
     /// `placeCollisionBox` at pitch 0. Returns (box, placeable, occluded).

@@ -11,13 +11,20 @@ use crate::tile::{RenderTile, TileId};
 type P = [f64; 2];
 
 /// Parent fallback texture blended underneath a newly loaded child tile during `raster-fade-duration`.
-#[derive(Clone, Copy)]
-pub struct ParentFade<'a> {
-    pub tex: &'a Texture,
+pub struct ParentFade {
+    pub tex: std::rc::Rc<Texture>,
     /// Ancestor tile ID (`parent_id.z < child.z`).
     pub parent_id: TileId,
     /// Crossfade progress in `[0.0, 1.0)`: `0.0` shows parent, `1.0` shows child.
     pub t: f32,
+}
+
+impl ParentFade {
+    #[inline]
+    fn mix(&self, parent: [f32; 4], child: [f32; 4]) -> [f32; 4] {
+        let inv = 1.0 - self.t;
+        std::array::from_fn(|i| parent[i] * inv + child[i] * self.t)
+    }
 }
 
 /// Raster paint uniforms (`rasterUniformValues`).
@@ -131,7 +138,7 @@ pub fn draw_quad(
     tex: &Texture,
     params: &RasterParams,
     mask: Option<&Mask>,
-    fade: Option<ParentFade<'_>>,
+    fade: Option<&ParentFade>,
 ) {
     let to_world = ctx.tile_to_world(&q.tile);
     let off = ctx.transform.aligned_offset();
@@ -178,8 +185,6 @@ pub fn draw_quad(
                 let lambda = mip_lambda(p, v, tw as f64, th as f64);
                 if let Some((f, scale, ox, oy, ptw, pth)) = fade_uv {
                     let parent_lambda = mip_lambda(p, v, ptw, pth);
-                    let k = f.t;
-                    let inv = 1.0 - k;
                     let mut shade = |t: &[f32; 3]| {
                         let u = t[0] / t[2];
                         let vv = t[1] / t[2];
@@ -187,12 +192,7 @@ pub fn draw_quad(
                         let pu = (ox + u as f64 * scale) as f32;
                         let pv = (oy + vv as f64 * scale) as f32;
                         let parent_texel = f.tex.sample(pu, pv, params.mag, Filter::Linear, parent_lambda);
-                        let mixed = [
-                            parent_texel[0] * inv + child_texel[0] * k,
-                            parent_texel[1] * inv + child_texel[1] * k,
-                            parent_texel[2] * inv + child_texel[2] * k,
-                            parent_texel[3] * inv + child_texel[3] * k,
-                        ];
+                        let mixed = f.mix(parent_texel, child_texel);
                         Some(params.shade(mixed, neutral))
                     };
                     raster::triangle(target, mask, p, v, &mut shade);
@@ -302,7 +302,7 @@ pub fn draw_direct_tiled<'a>(
     warp: &crate::reproject::Warp,
     tiles: &[(TileId, &'a Texture)],
     params: &RasterParams,
-    fades: &crate::hash::HashMap<TileId, ParentFade<'a>>,
+    fades: &crate::hash::HashMap<TileId, ParentFade>,
 ) -> bool {
     if tiles.is_empty() {
         return false;
@@ -323,7 +323,9 @@ pub fn draw_direct_tiled<'a>(
     let mut curr: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut next: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     warp.fill_inner_world_row(m, &mut curr);
-    let mut cursor = TileCursor::<&'a Texture>::new();
+    // Resolve the parent on a cursor miss, including transitions to a tile with no fade.
+    let mut cursor = TileCursor::<(&'a Texture, Option<&ParentFade>)>::new();
+    let load = |id: TileId, tex: &'a Texture| (tex, fades.get(&id));
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let (s4, k_simd) = (simd::Shade::new(params, neutral), super::x4::K::new());
     for row in 0..inner_h {
@@ -342,7 +344,7 @@ pub fn draw_direct_tiled<'a>(
             let interior_row = row > 0 && has_next;
             while col + 4 <= inner_w {
                 if interior_row
-                    && let Some((z, tx, ty, tex)) = cursor.last()
+                    && let Some((z, tx, ty, (tex, _))) = cursor.last()
                     && grid.single_zoom == Some(z)
                     && let Some((u, v, rho2)) =
                         globe_texture_run::<true>(&curr, &next, &prev, col, (z, tx, ty), tex.size(), params.mag)
@@ -357,11 +359,12 @@ pub fn draw_direct_tiled<'a>(
                 let samples: [Option<((&'a crate::image::Level, Filter), f32, f32)>; 4] = std::array::from_fn(|j| {
                     let p = curr[col + j];
                     let (mx, my) = world_unit(p, globe)?;
-                    let hit = cursor.resolve(&grid, mx, my, |_, tex| tex)?;
+                    let hit = cursor.resolve(&grid, mx, my, load)?;
+                    let (tex, _) = hit.value;
                     let rho2 =
-                        globe_pixel_rho2(row, col + j, inner_w, p, &prev, &curr, &next, has_next, hit.scale, hit.value);
+                        globe_pixel_rho2(row, col + j, inner_w, p, &prev, &curr, &next, has_next, hit.scale, tex);
                     let (u, v) = hit.uv();
-                    Some((hit.value.level_from_rho2(params.mag, Filter::Linear, rho2), u, v))
+                    Some((tex.level_from_rho2(params.mag, Filter::Linear, rho2), u, v))
                 });
                 if let [Some((level, u0, v0)), Some((l1, u1, v1)), Some((l2, u2, v2)), Some((l3, u3, v3))] = samples
                     && [l1, l2, l3].iter().all(|l| std::ptr::eq(l.0, level.0) && l.1 == level.1)
@@ -382,28 +385,22 @@ pub fn draw_direct_tiled<'a>(
         while col < inner_w {
             let p = curr[col];
             if let Some((mx, my)) = world_unit(p, globe)
-                && let Some(hit) = cursor.resolve(&grid, mx, my, |_, tex| tex)
+                && let Some(hit) = cursor.resolve(&grid, mx, my, load)
             {
-                let rho2 = globe_pixel_rho2(row, col, inner_w, p, &prev, &curr, &next, has_next, hit.scale, hit.value);
+                let (tex, fade) = hit.value;
+                let rho2 = globe_pixel_rho2(row, col, inner_w, p, &prev, &curr, &next, has_next, hit.scale, tex);
                 let (u, v) = hit.uv();
-                let (level, filter) = hit.value.level_from_rho2(params.mag, Filter::Linear, rho2);
+                let (level, filter) = tex.level_from_rho2(params.mag, Filter::Linear, rho2);
                 let mut texel = Texture::sample_level(level, filter, u, v);
-                if let Some(fade) = fades.get(&TileId { z: hit.z, x: hit.tx, y: hit.ty }) {
+                if let Some(fade) = fade {
                     let p_scale = (1u32 << fade.parent_id.z) as f64;
                     let pu = (mx * p_scale - fade.parent_id.x as f64).clamp(0.0, 1.0) as f32;
                     let pv = (my * p_scale - fade.parent_id.y as f64).clamp(0.0, 1.0) as f32;
                     let p_rho2 =
-                        globe_pixel_rho2(row, col, inner_w, p, &prev, &curr, &next, has_next, p_scale, fade.tex);
+                        globe_pixel_rho2(row, col, inner_w, p, &prev, &curr, &next, has_next, p_scale, &fade.tex);
                     let (level, filter) = fade.tex.level_from_rho2(params.mag, Filter::Linear, p_rho2);
                     let parent_texel = Texture::sample_level(level, filter, pu, pv);
-                    let k = fade.t;
-                    let inv = 1.0 - k;
-                    texel = [
-                        parent_texel[0] * inv + texel[0] * k,
-                        parent_texel[1] * inv + texel[1] * k,
-                        parent_texel[2] * inv + texel[2] * k,
-                        parent_texel[3] * inv + texel[3] * k,
-                    ];
+                    texel = fade.mix(parent_texel, texel);
                 }
                 dst.blend(row_base + col, params.shade(texel, neutral));
             }

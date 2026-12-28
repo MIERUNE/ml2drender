@@ -11,6 +11,7 @@ import { createMapSession, createMercatorMotion, fitMercatorBounds, getFrameUpda
   MapRenderer, type MapSnapshot, type RenderedImage, type SessionOptions, transformMercatorView } from '../src/index.ts';
 import { pixelPan } from '../src/camera.ts';
 import { checkCamera } from './camera.ts';
+import { checkResourceErrors } from './resource-errors.ts';
 import { checkSession } from './session.ts';
 import { checkTransitions } from './transitions.ts';
 import { symbolResources } from './symbol-resources.ts';
@@ -55,6 +56,7 @@ await checkSession(complete);
   }
 }
 await checkTransitions(complete);
+await checkResourceErrors((style, options) => MapRenderer.init(style, { ...options, wasm }), complete);
 
 // Whole-pixel proposals can cross a structured clone and skip intermediate
 // samples. A stale grid must never override a new subpixel center.

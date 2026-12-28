@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import {
   attachMapCanvas, createCanvasPresenter,
+  type DisplayFrame, type DisplayPresenter, type DisplaySession, type MapCanvasOptions,
   type MapFrame, type MapSession, type PresentedMap, type RenderedImage, type View,
   transformMercatorView, type MapSnapshot,
 } from '../src/index.ts';
@@ -69,6 +70,28 @@ function makeImage(w: number, h: number, data = new Uint8ClampedArray(w * h * 4)
     async toWebp() { return new Uint8Array(); },
     async toJpeg() { return new Uint8Array(); },
   };
+}
+
+const defaultView: Required<View> = {
+  center: [0, 0], zoom: 4, bearing: 0, width: 64, height: 64, pixelRatio: 1, margin: 0,
+};
+
+function makeDisplayFrame(sequence: number, image: RenderedImage, needsRedraw = false): DisplayFrame {
+  return {
+    revision: 1,
+    sequence,
+    view: defaultView,
+    width: image.width,
+    height: image.height,
+    attributions: [],
+    isLoading: false,
+    needsRedraw,
+    readImage: async () => image,
+  };
+}
+
+function makeMapFrame(sequence: number, image: RenderedImage, needsRedraw = false): MapFrame {
+  return { ...makeDisplayFrame(sequence, image, needsRedraw), image };
 }
 
 function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx = 0, dy = 0): symbol {
@@ -152,6 +175,11 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
       }
       return new Promise(resolve => { nextResolve = resolve; });
     },
+    presentFrame(_frame, commit) {
+      presentedCount++;
+      commit();
+      return true;
+    },
     present(frame, draw) {
       presentedCount++;
       draw(frame.image);
@@ -178,7 +206,7 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
 
   // An invalidation arriving mid-render must schedule a follow-up draw after completion.
   for (const fn of subs) fn();
-  nextResolve!({ revision: 1, sequence: ++seq, image: makeImage(32, 32), needsRedraw: false });
+  nextResolve!(makeMapFrame(++seq, makeImage(32, 32), false));
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(presentedCount, 1);
@@ -188,14 +216,14 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   runFrame();
   assert.equal(renderCalls, 2);
   nextFading = true;
-  nextResolve!({ revision: 1, sequence: ++seq, image: makeImage(32, 32), needsRedraw: nextFading });
+  nextResolve!(makeMapFrame(++seq, makeImage(32, 32), nextFading));
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(scheduled.size, 1);
 
   runFrame();
   assert.equal(renderCalls, 3);
-  nextResolve!({ revision: 1, sequence: ++seq, image: makeImage(32, 32), needsRedraw: false });
+  nextResolve!(makeMapFrame(++seq, makeImage(32, 32), false));
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(scheduled.size, 0, 'idle session must not keep polling rAF');
@@ -207,6 +235,26 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(errors.length, 1);
+  assert.equal(scheduled.size, 0);
+
+  // A restored canvas is blank, so an idle map draws again and uploads every pixel.
+  const shown = makeImage(32, 32);
+  const token = attachUpdate(shown, [0, 0, 32, 32]);
+  controller.scheduleDraw();
+  runFrame();
+  nextResolve!({ revision: 1, sequence: ++seq, image: shown, needsRedraw: false });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(scheduled.size, 0);
+  canvas.dispatch('contextrestored');
+  assert.equal(scheduled.size, 1);
+  runFrame();
+  const restored = makeImage(32, 32);
+  attachUpdate(restored, [0, 0, 0, 0], token);
+  nextResolve!({ revision: 1, sequence: ++seq, image: restored, needsRedraw: false });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(canvas.puts.at(-1), { dx: 0, dy: 0 });
   assert.equal(scheduled.size, 0);
 
   controller.dispose();
@@ -322,6 +370,7 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
     subscribe: () => () => {},
     async render() { return undefined; },
+    presentFrame: () => false,
     present: () => false,
     dispose() {},
   };
@@ -417,6 +466,7 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
       async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
       subscribe: () => () => {},
       async render() { return undefined; },
+      presentFrame: () => false,
       present: () => false,
       dispose() {},
     };
@@ -490,6 +540,139 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     assert.equal(canvas.tabIndex, -1);
   } finally {
     Object.assign(globals, saved);
+  }
+}
+
+// 5. Pure DisplaySession (async readImage + presentFrame) and custom presenters.
+{
+  // 5a. Pure DisplaySession (no .present() and no frame.image) works with the default 2D CanvasPresenter.
+  {
+    const canvas = mockCanvas();
+    const scheduled = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const runFrame = () => {
+      const entries = [...scheduled.entries()];
+      scheduled.clear();
+      for (const [, cb] of entries) cb(0);
+    };
+    let readCalls = 0;
+    let presentFrameCalls = 0;
+    const img = makeImage(32, 32);
+    const displaySession: DisplaySession = {
+      presented: { getSnapshot: () => undefined, subscribe: () => () => {} },
+      async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+      subscribe: () => () => {},
+      async render() {
+        return {
+          ...makeDisplayFrame(1, img),
+          async readImage() { readCalls++; return img; },
+        };
+      },
+      presentFrame(_frame, commit) {
+        presentFrameCalls++;
+        commit();
+        return true;
+      },
+      dispose() {},
+    };
+    const controller = attachMapCanvas(displaySession, canvas as unknown as HTMLCanvasElement, {
+      scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+      cancelFrame: id => { scheduled.delete(id); },
+    });
+    runFrame();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert.equal(readCalls, 1);
+    assert.equal(presentFrameCalls, 1);
+    assert.equal(canvas.puts.length, 1);
+    assert.equal(canvas.width, 32);
+    controller.dispose();
+    assert.equal(canvas.listenerCount(), 0);
+  }
+
+  // 5b. A custom presenter: accepted, stale and skipped frames, errors, disposal and ownership.
+  {
+    const canvas = mockCanvas();
+    const scheduled = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const runFrame = async () => {
+      const entries = [...scheduled.values()];
+      scheduled.clear();
+      for (const cb of entries) cb(0);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+    let seq = 0;
+    let fading = false;
+    let accept = true;
+    let commits = 0;
+    let drawn = 0;
+    let disposals = 0;
+    const errors: unknown[] = [];
+    const session: DisplaySession = {
+      presented: { getSnapshot: () => undefined, subscribe: () => () => {} },
+      async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+      subscribe: () => () => {},
+      async render() { return makeDisplayFrame(++seq, makeImage(48, 24), fading); },
+      presentFrame(_frame, commit) {
+        commits++;
+        if (accept) commit();
+        return accept;
+      },
+      dispose() {},
+    };
+    let present: DisplayPresenter['present'] = (_frame, commit) => commit(() => { drawn++; });
+    const presenter: DisplayPresenter = {
+      present: (frame, commit) => present(frame, commit),
+      reset() {},
+      dispose() { disposals++; },
+    };
+    const options: MapCanvasOptions = {
+      presenter,
+      onError: error => errors.push(error),
+      scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+      cancelFrame: id => { scheduled.delete(id); },
+    };
+    const controller = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, options);
+    assert.equal(controller.presenter, presenter);
+    await runFrame();
+    assert.deepEqual([commits, drawn, scheduled.size], [1, 1, 0]);
+
+    // A frame of a fade that was not shown, stale or skipped by the presenter, still asks for the next one.
+    fading = true;
+    accept = false;
+    controller.scheduleDraw();
+    await runFrame();
+    assert.deepEqual([commits, drawn, scheduled.size], [2, 1, 1]);
+    accept = true;
+    const commitNow = present;
+    present = () => false;
+    await runFrame();
+    assert.deepEqual([commits, drawn, scheduled.size], [2, 1, 1]);
+    present = commitNow;
+    fading = false;
+    await runFrame();
+    assert.deepEqual([commits, drawn, scheduled.size], [3, 2, 0]);
+
+    // A failure is reported once, without retrying on every animation frame.
+    fading = true;
+    present = async () => { throw new Error('present-boom'); };
+    controller.scheduleDraw();
+    await runFrame();
+    assert.deepEqual([errors.length, scheduled.size], [1, 0]);
+
+    // A commit after disposal does not reach the session.
+    let prepared: (() => void) | undefined;
+    let committed: boolean | undefined;
+    present = async (_frame, commit) => {
+      await new Promise<void>(resolve => { prepared = resolve; });
+      return committed = commit(() => { drawn++; });
+    };
+    controller.scheduleDraw();
+    await runFrame();
+    controller.dispose();
+    prepared!();
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    assert.deepEqual([committed, commits, drawn, scheduled.size], [false, 3, 2, 0]);
+    assert.equal(disposals, 0, 'controller must not dispose a caller-supplied presenter');
   }
 }
 

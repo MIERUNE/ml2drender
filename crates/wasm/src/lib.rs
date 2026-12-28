@@ -1103,6 +1103,19 @@ fn set_xy(p: [f64; 2]) -> u32 {
     (p[0].is_finite() && p[1].is_finite()) as u32
 }
 
+/// Provided resources that could not be read since the last call, as JSON in the output buffer.
+/// Returns the byte length (0 when there are none, leaving the output buffer untouched).
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_take_failures(r: *mut Renderer) -> u32 {
+    let Some(json) = unsafe { &mut *r }.take_failures_json() else { return 0 };
+    let len = json.len() as u32;
+    set_out(json.into_bytes());
+    len
+}
+
 /// Current source attributions as JSON in the output buffer. Returns the byte length (0 when empty,
 /// leaving the output buffer untouched).
 ///

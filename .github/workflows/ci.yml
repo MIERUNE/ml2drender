@@ -17,6 +17,9 @@ concurrency:
 jobs:
   build:
     uses: ./.github/workflows/build.yml
+    with:
+      # On main, ci-macos.yml runs the macOS jobs, so that their long queue does not hold back the others.
+      runners: ${{ github.event_name == 'pull_request' && 'all' || 'other' }}
 
   fuzz:
     uses: ./.github/workflows/fuzz.yml
