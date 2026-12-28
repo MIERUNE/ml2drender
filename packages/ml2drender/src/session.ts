@@ -1,6 +1,6 @@
 import {
-  type Backend, type CoreState, type CoreView, type FeatureState, type ReadonlyView, type RenderedImage,
-  type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, renderedImage,
+  type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ReadonlyView, type RenderedImage,
+  type RenderResult, type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, pixelSize, renderedImage,
   serializeStylePatch, styleJson,
 } from './api.ts';
 import { capture, planEdits } from './snapshot.ts';
@@ -42,12 +42,34 @@ export type SubmitOutcome =
   | { status: 'rejected'; diagnostics: readonly SessionDiagnostic[] }
   | { status: 'superseded' | 'disposed' };
 
-/** A frame belongs to exactly one session and one published revision. */
-export interface MapFrame {
+/** A displayable frame. Inspecting its metadata requires no pixel access.
+ * @experimental
+ */
+export interface DisplayFrame {
+  /** Applied declaration that produced this frame. */
   readonly revision: number;
+  /** Draw order within the session, including previews of the same revision. */
   readonly sequence: number;
-  readonly image: RenderedImage;
+  /** Requested camera with defaults filled in. Dimensions here are in CSS pixels. */
+  readonly view: Required<ReadonlyView>;
+  /** Physical width in pixels. */
+  readonly width: number;
+  /** Physical height in pixels. */
+  readonly height: number;
+  /** Source credits for this frame, in first visible layer order. */
+  readonly attributions: readonly Attribution[];
+  /** Whether resources were missing at draw time. */
+  readonly isLoading: boolean;
+  /** Whether animation needs a follow-up frame. */
   readonly needsRedraw: boolean;
+  /** Obtain this frame's RGBA image without presenting it. May share mutable pixels across calls. */
+  readImage(): Promise<RenderedImage>;
+}
+
+/** Software frame with synchronous access to the same image returned by readImage(). */
+export interface MapFrame extends DisplayFrame {
+  /** The frame's RGBA image. */
+  readonly image: RenderedImage;
 }
 
 /** Coordinates and identity of the last frame the host displayed. */
@@ -75,8 +97,10 @@ export interface PresentedMapStore {
   subscribe(listener: (map: PresentedMap | undefined) => void): () => void;
 }
 
-/** One application-controlled map. Creating it does not start a draw or fetch tiles. */
-export interface MapSession {
+/** One application-controlled map. Creating it does not start a draw or fetch tiles.
+ * @experimental
+ */
+export interface DisplaySession {
   /** Observe the displayed frame independently of redraw requests and in-flight updates. */
   readonly presented: PresentedMapStore;
   /** Capture inputs including image bytes now. A different valid submission supersedes any unpublished one.
@@ -85,11 +109,25 @@ export interface MapSession {
   /** Notify the host on publication and progressive resource arrival. Returns an unsubscribe function. */
   subscribe(invalidate: () => void): () => void;
   /** Draw the applied revision. Supply nondecreasing milliseconds for reproducible Wasm fades. */
-  render(nowMs?: number): Promise<MapFrame | undefined>;
-  /** Draw a current, newer frame synchronously. Publish its camera and hits after draw succeeds. */
-  present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
+  render(nowMs?: number): Promise<DisplayFrame | undefined>;
+  /**
+   * After any asynchronous preparation, commit the display change synchronously.
+   * Stale or foreign frames return false without calling commit. A throw leaves the
+   * previous camera and hits available. No pixels are requested by the session.
+   * @experimental
+   */
+  presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
   /** Cancel pending work, detach subscribers and release the renderer. Safe to repeat. */
   dispose(): void;
+}
+
+/** Software session with synchronous image access for existing drawing callbacks. */
+export interface MapSession extends DisplaySession {
+  /** Render a software frame, with optional nondecreasing time in milliseconds. */
+  render(nowMs?: number): Promise<MapFrame | undefined>;
+  /** Draw synchronously. Return values, including promises, are ignored.
+   * The camera and hits are published as soon as draw returns without throwing. */
+  present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
 }
 
 type Initialize = (style: StyleSpecification, invalidate: () => void) => Promise<Backend>;
@@ -203,10 +241,21 @@ function rejected(path: string, error: unknown): SubmitOutcome {
   return { status: 'rejected', diagnostics: [{ path, message: error instanceof Error ? error.message : String(error) }] };
 }
 
-function presentation({ revision, sequence }: MapFrame, input: CoreView, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
+function softwareFrame(backend: Backend, input: CoreView, result: RenderResult, revision: number, sequence: number): MapFrame {
   const { lng, lat, width, height, zoom, bearing, pixelRatio, margin } = input;
   const center = Object.freeze([lng, lat] as const);
   const view = Object.freeze({ center, width, height, zoom, bearing, pixelRatio, margin });
+  let image: RenderedImage | undefined;
+  const pixels = () => image ??= renderedImage(backend, input, result);
+  return Object.freeze({
+    revision, sequence, view, ...pixelSize(input), attributions: result.attributions,
+    isLoading: result.isLoading, needsRedraw: result.isFading,
+    get image() { return pixels(); },
+    async readImage() { return pixels(); },
+  });
+}
+
+function presentation({ revision, sequence, view }: DisplayFrame, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
   return Object.freeze<PresentedMap>({
     revision, sequence, view,
     project: ([lng, lat]) => camera.project(lng, lat),
@@ -225,7 +274,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
   let displayed: PresentedMap | undefined;
   let presenting = false;
   let lastTime = -Infinity;
-  const frames = new WeakMap<MapFrame, { camera: ScreenCamera; query?: FrameQuery }>();
+  const frames = new WeakMap<DisplayFrame, { camera: ScreenCamera; query?: FrameQuery }>();
   const pendingQueries = new Map<number, WeakRef<FrameQuery>>();
   let shownQuery: FrameQuery | undefined;
 
@@ -462,9 +511,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
           return scope ? { scope, source, html } : { source, html };
         });
       }
-      const image = renderedImage(active.backend, active.view, result);
-      active.loading = image.isLoading;
-      const frame = Object.freeze({ revision: active.revision, sequence: ticket, image, needsRedraw: image.isFading });
+      active.loading = result.isLoading;
+      const frame = softwareFrame(active.backend, active.view, result, active.revision, ticket);
       let query: FrameQuery | undefined;
       if (result.index) {
         if (displayed && ticket <= displayed.sequence) {
@@ -480,6 +528,29 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       throw error;
     } finally {
       active.draws--;
+    }
+  }
+
+  function presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean {
+    const captured = frames.get(frame);
+    if (!captured || presenting || current?.revision !== frame.revision) return false;
+    if (displayed && frame.sequence <= displayed.sequence) return false;
+    presenting = true;
+    try {
+      const result: unknown = commit();
+      if (result != null && typeof (result as PromiseLike<unknown>).then === 'function') {
+        throw new TypeError('The display commit must be synchronous');
+      }
+      if (disposed) return false;
+      pendingQueries.delete(frame.sequence);
+      retireBefore(frame.sequence);
+      shownQuery?.dispose();
+      shownQuery = captured.query;
+      displayed = presentation(frame, captured.camera, shownQuery);
+      notifyAll(observers);
+      return true;
+    } finally {
+      presenting = false;
     }
   }
 
@@ -505,24 +576,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (!disposed) listeners.add(subscription);
       return () => { listeners.delete(subscription); };
     },
+    presentFrame,
     present(frame, draw) {
-      const captured = frames.get(frame);
-      if (!captured || presenting || current?.revision !== frame.revision) return false;
-      if (displayed && frame.sequence <= displayed.sequence) return false;
-      presenting = true;
-      try {
-        draw(frame.image);
-        if (disposed) return false;
-        pendingQueries.delete(frame.sequence);
-        retireBefore(frame.sequence);
-        shownQuery?.dispose();
-        shownQuery = captured.query;
-        displayed = presentation(frame, current.view, captured.camera, shownQuery);
-        notifyAll(observers);
-        return true;
-      } finally {
-        presenting = false;
-      }
+      return presentFrame(frame, () => { draw(frame.image); });
     },
     dispose() {
       if (disposed) return;

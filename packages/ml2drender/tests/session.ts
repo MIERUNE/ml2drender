@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createSession } from '../src/session.ts';
+import type { Backend } from '../src/api.ts';
 import { checkOverlays } from './overlays.ts';
 import { checkMembership } from './membership.ts';
 import { checkMoves } from './moves.ts';
@@ -36,6 +38,7 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   await checkRejections(create);
   await checkValidation(create);
   await checkSubscribers(create());
+  await checkDisplay();
   await checkExport(create);
   const session = create();
   let notices = 0;
@@ -74,11 +77,13 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   await other.submit(red);
   await other.submit(blue);
   assert.equal(other.present(newer, () => assert.fail('unexpected draw')), false);
+  assert.equal(other.presentFrame(newer, () => assert.fail('foreign frame')), false);
   assert.equal(other.presented.getSnapshot(), undefined);
   other.dispose();
   assert.equal(session.present(newer, image => assert.equal(image, newer.image)), true);
   assert.equal(session.present(newer, () => assert.fail('unexpected draw')), false);
   assert.equal(session.present(frame, () => assert.fail('unexpected draw')), false);
+  assert.equal(session.presentFrame(frame, () => assert.fail('older frame')), false);
   const shown = session.presented.getSnapshot();
   assert.equal(shown?.sequence, newer.sequence);
   assert.throws(() => shown!.queryRenderedFeatures(), /queryable/);
@@ -99,6 +104,7 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   stop();
   assert.equal((await session.submit(red)).status, 'applied');
   assert.equal(session.present(stale, () => assert.fail('unexpected draw')), false);
+  assert.equal(session.presentFrame(stale, () => assert.fail('old revision')), false);
   assert.equal(session.presented.getSnapshot(), shown);
   assert.equal(notices, 2);
   const abandoned = session.submit(blue);
@@ -408,12 +414,48 @@ async function checkSubscribers(session: MapSession) {
   console.log('ok: a throwing subscriber does not hide a presentation from the others');
 }
 
+/** A frame can be inspected and committed before the first request for pixels. */
+async function checkDisplay() {
+  let reads = 0;
+  const backend: Partial<Backend> = {
+    validateStyle() {}, editLayers() {}, dispose() {},
+    async render() {
+      return {
+        camera: { project: () => null, unproject: () => null },
+        isLoading: true, isFading: true, attributions: [],
+        get bytes() { reads++; return new Uint8Array(25 * 24 * 4); },
+      };
+    },
+  };
+  const session = createSession(async () => backend as Backend, {});
+  await session.submit({ ...red, view: { ...view, width: 17, pixelRatio: 1.48 } });
+  const frame = (await session.render())!;
+  assert.deepEqual([frame.width, frame.height], [25, 24]);
+  assert.ok(frame.isLoading && frame.needsRedraw);
+  assert.ok(Object.isFrozen(frame.view) && Object.isFrozen(frame.view.center));
+  assert.throws(() => session.presentFrame(frame, (async () => {}) as () => void), /synchronous/);
+  assert.equal(session.presented.getSnapshot(), undefined);
+  assert.ok(session.presentFrame(frame, () => {}));
+  assert.equal(session.presented.getSnapshot()?.view, frame.view);
+  assert.equal(reads, 0);
+  const image = await frame.readImage();
+  assert.equal(image, frame.image);
+  assert.equal(await frame.readImage(), image);
+  assert.equal(reads, 1);
+  session.dispose();
+}
+
 /** The displayed picture can be saved after its renderer has been replaced or released. */
 async function checkExport(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
   const session = create({ cache: { ttlMs: Infinity } });
   await session.submit(red);
   const frame = (await session.render())!;
-  assert.equal(session.present(frame, () => {}), true);
+  const retained = (await session.render())!;
+  // Legacy present ignores even a Promise return and publishes in the same turn.
+  let received: typeof frame.image | undefined;
+  assert.equal(session.present(frame, async image => { received = image; }), true);
+  assert.equal(received, frame.image);
+  assert.equal(session.presented.getSnapshot()?.sequence, frame.sequence);
   const { image } = frame;
   const encode = () => Promise.all([image.toPng(), image.toWebp(), image.toJpeg(80)]);
   const expected = await encode();
@@ -424,5 +466,6 @@ async function checkExport(create: (options?: InitOptions & SnapshotOptions) => 
   assert.deepEqual(await encode(), expected);
   session.dispose();
   assert.deepEqual(await encode(), expected);
+  assert.deepEqual(await (await retained.readImage()).toPng(), expected[0]);
   console.log('ok: a displayed frame can be encoded after its renderer is gone');
 }

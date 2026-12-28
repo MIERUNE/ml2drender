@@ -19,7 +19,7 @@ export type { MapImage } from './images.ts';
 export type { CacheOptions, SharedCache } from './shared-cache.ts';
 
 export type {
-  MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
+  DisplayFrame, DisplaySession, MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
 } from './session.ts';
 export { type Attribution, projectedStyle } from './api.ts';
 export { fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform } from './camera.ts';

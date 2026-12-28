@@ -84,11 +84,13 @@ export async function checkOverlays(create: (options?: InitOptions) => MapSessio
     };
     await warm.submit(scoped);
     assert.deepEqual(await sample(warm, 32, 64, 96), [blue, blue, green]);
-    assert.deepEqual((await warm.render())?.image.attributions, [
+    const credited = (await warm.render())!;
+    assert.deepEqual(credited.attributions, [
       { source: 'points', html: '© points' },
       { scope: 'pins', source: 'points', html: '© points' },
       { scope: 'pins:/1', source: 'points', html: '© points' },
     ]);
+    assert.equal((await credited.readImage()).attributions, credited.attributions);
     state.selected = false;
     await warm.submit(scoped);
     assert.deepEqual(await sample(warm, 32, 64, 96), [blue, green, green]);

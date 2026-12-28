@@ -62,7 +62,7 @@ With A already on screen, submitting A has four distinct outcomes:
 
 1. Display A. A marker and a click handler both use A's coordinate transform.
 2. Submit B. B may already be applied, loading or rendered. The marker stays at A until the host actually displays B.
-3. Call `present(b, draw)`. A rejected frame or a throwing draw leaves A available. After a successful synchronous draw, subscribers see B. A later preview of B has the same revision and a different sequence.
+3. Call `presentFrame(b, commit)` after any asynchronous preparation, or `present(b, draw)` for synchronous software image access. Both paths check the same sequence and revision. A rejected frame or a throwing callback leaves A's camera and hit index available. After a successful synchronous commit, subscribers see B. A later preview of B has the same revision and a different sequence.
 4. Dispose the session. Its store becomes empty. Reading an already captured camera requires no live renderer handle. A retained snapshot can still use the Wasm module instance.
 
 This separates redraw requests from display notifications. A component can move a marker without scheduling another map render. The same boundary is needed for popups, measurements and picking. Coordinates alone cannot tell which feature was painted at a point.

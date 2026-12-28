@@ -23,7 +23,7 @@ export { getFrameUpdate, type FrameUpdate } from '../../ml2drender/src/frame-upd
 export type { MapImage } from '../../ml2drender/src/images.ts';
 
 export type {
-  MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
+  DisplayFrame, DisplaySession, MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
 } from '../../ml2drender/src/session.ts';
 export { type Attribution, projectedStyle } from '../../ml2drender/src/api.ts';
 export {

@@ -1,9 +1,21 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   createCache, createMapSession, createMercatorMotion, fitMercatorBounds, MapRenderer, transformMercatorView,
-  type FeatureQueryResult, type InitOptions, type LayerEdit, type MapImage, type View,
+  type DisplaySession, type FeatureQueryResult, type InitOptions, type LayerEdit, type MapImage, type View,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
+
+async function display(session: DisplaySession = createMapSession({ wasm })) {
+  const frame = await session.render();
+  if (!frame) return;
+  // @ts-expect-error Only software frames guarantee synchronous pixels.
+  void frame.image;
+  const image = await frame.readImage();
+  // @ts-expect-error Prepare asynchronously before committing the display.
+  session.presentFrame(frame, async () => {});
+  const draw: () => void = () => { void image; };
+  session.presentFrame(frame, draw);
+}
 
 function pick(): FeatureQueryResult | undefined {
   const session = createMapSession({ queryable: true, wasm });

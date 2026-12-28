@@ -1,6 +1,8 @@
 # ml2drender
 
-**A 2D map renderer for MapLibre styles, written in Rust. It needs no GPU.** It compiles to WebAssembly and runs in browsers, Cloudflare Workers, Deno and Node.js. Node-API, Python and Swift (iOS, macOS) bindings are also included.
+**ml2drender is a 2D map renderer for MapLibre styles.** It generates independent still images and supports [declarative interactive maps](#declarative-map-sessions) in JavaScript. Our current focus is a pure Rust software renderer that runs without a GPU. A GPU backend remains a future possibility.
+
+ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Deno and Node.js. Node-API, Python and Swift (iOS, macOS) bindings are also included.
 
 [Live demo](https://kanahiro.github.io/ml2drender/) · [API reference](https://kanahiro.github.io/ml2drender/api/) · [Quick start](#quick-start) · [Projected CRSs](#projected-coordinate-reference-systems) · [Node.js addon](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme) · [Python](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) ([Colab notebook](https://colab.research.google.com/github/Kanahiro/ml2drender/blob/main/examples/python/quickstart.ipynb)) · [Swift](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple#readme)
 
@@ -264,13 +266,13 @@ await update({ style, view, globalState: { selectedId } });
   as does an update that starts a new renderer.
   The globe's `atmosphere-blend` (0.8 if `sky` omits it) and the light position transition the same way.
   Feature state applies at once, as in MapLibre GL JS.
-- A Wasm session draws what has loaded and notifies subscribers as more arrives. `image.isLoading` tells such
+- A Wasm session draws what has loaded and notifies subscribers as more arrives. `frame.isLoading` tells such
   a frame from a complete one. Only `needsRedraw` requests a follow-up animation frame. Omitting `nowMs` uses the current time.
   Pass `progressive: false` for a single complete picture, such as an export. `render` then waits for every
   resource, so a view that keeps changing overtakes each frame before it is ready, and paint changes at once
   unless you pass `nowMs`. This is also the default with a cache `onInvalidate` does not support. Native sessions always wait.
   A failed download goes to the session's `onError` option (`console.error` by default). The session
-  keeps drawing what has loaded with `image.isLoading` set. Later renders request the resource again,
+  keeps drawing what has loaded with `frame.isLoading` set. Later renders request the resource again,
   at first after a second and then after a delay that doubles up to a minute. Return `null` from `loadResource` for a tile that does not exist.
 - When resources reach `cache.ttlMs`, a Wasm session keeps drawing them, downloads those in view again and notifies
   subscribers as each one arrives. Transitions and fades continue. If a download fails, the old content stays.
@@ -385,10 +387,45 @@ Both packages work with explicit timestamps, including offline rendering.
 Camera commands stay outside `MapSnapshot` so resubmitting state never
 restarts an animation.
 
+#### Prepare a frame asynchronously
+
+Use the experimental `DisplaySession` interface when presentation needs a preparation step. A `DisplayFrame`
+exposes its requested `view`, physical `width` and `height`, `attributions`, `isLoading` and
+`needsRedraw` without accessing pixels. Call `readImage()` when the consumer needs RGBA.
+Both software bindings also expose the same image synchronously as `frame.image` on `MapFrame`.
+They already produce RGBA during rendering. Reading the image again shares its pixel buffer.
+
+For example, prepare an image bitmap before updating a browser canvas. Another frame may
+overtake this one during either await. `presentFrame` checks freshness immediately before
+calling the synchronous callback and skips it if the frame is stale.
+
+```ts
+import type { DisplaySession } from '@ml2drender/wasm';
+
+async function drawBitmap(session: DisplaySession, context: ImageBitmapRenderingContext) {
+  const frame = await session.render();
+  if (!frame) return false;
+  const { data, width, height } = await frame.readImage();
+  const bitmap = await createImageBitmap(new ImageData(data, width, height));
+  try {
+    return session.presentFrame(frame, () => {
+      context.transferFromImageBitmap(bitmap);
+    });
+  } finally {
+    bitmap.close();
+  }
+}
+```
+
+Keep all asynchronous work outside the callback. `presentFrame` rejects a returned promise.
+The original `present(frame, draw)` ignores the return value of `draw` and never waits for it.
+A synchronous throw leaves the previous camera
+and hit index available. The session cannot undo changes the callback already made to the canvas.
+
 #### Read the displayed map
 
 Use `session.presented` for clicks and markers. It changes after a successful synchronous
-`present(frame, draw)`. A new submission or a finished render can leave the old map on screen.
+`present(frame, draw)` or `presentFrame(frame, commit)`. A new submission or a finished render can leave the old map on screen.
 The store returns `undefined` before the first presentation and after disposal.
 
 ```ts
