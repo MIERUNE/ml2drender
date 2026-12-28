@@ -14,6 +14,20 @@ fn tile_view() {
 }
 
 #[test]
+fn xyz_center_preserves_native_latitude_rounding() {
+    // These rows expose a one-ULP difference between multiplying by 180 / pi
+    // and multiplying by 180 then dividing by pi. Keep Rust's original operation.
+    for (z, x, y) in [(14, 8802, 5375), (16, 35208, 21497)] {
+        let world_y = (f64::from(y) + 0.5) / f64::from(1 << z);
+        let camera = MercatorCamera::checked_tile(z, x, y, 512).unwrap();
+        assert_eq!(camera.y, world_y);
+        let view = View::tile(z as u8, x, y, 512);
+        assert_eq!(view.center[1], tile::mercator_lat(world_y));
+        assert_eq!(View::checked_tile(z, x, y, 512), Some(view));
+    }
+}
+
+#[test]
 fn checked_xyz_bounds() {
     let last = (1 << 30) - 1;
     let v = View::checked_tile(30, last, last, 256).unwrap();

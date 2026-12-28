@@ -57,6 +57,16 @@ def two_sources(first, second):
 
 
 class RenderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_xyz_latitude_rounding(self):
+        # A one-ULP change in center latitude can change the rectangle's antialiasing.
+        fixture = Path(__file__).resolve().parents[2] / "core/tests/tile-rounding.json"
+        renderer = ml2drender.MapRenderer(json.loads(fixture.read_text()))
+        lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * 5375.5 / 16384))))
+        image = await renderer.render_tile(tile(14, 8802, 5375, 512))
+        view = await renderer.render_view(ml2drender.View((13.414306640625, lat), 14, 512, 512))
+        self.assertEqual(image.data[(256 * 512 + 256) * 4 + 3], 255)
+        self.assertEqual(image.data, view.data)
+
     async def test_shared_cameras(self):
         renderer = ml2drender.MapRenderer(STYLE, load)
         cases = Path(__file__).resolve().parents[2] / "core/tests/camera-cases.json"

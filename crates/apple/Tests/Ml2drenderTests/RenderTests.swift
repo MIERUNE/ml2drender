@@ -202,6 +202,19 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(urls, ["test://points.geojson"])
     }
 
+    func testXYZLatitudeRounding() async throws {
+        // A one-ULP change in center latitude can change the rectangle's antialiasing.
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/tile-rounding.json")
+        let renderer = try MapRenderer(style: Data(contentsOf: url))
+        let y = 5375.5 / 16384.0
+        let lat = atan(sinh(Double.pi * (1 - 2 * y))) * 180 / .pi
+        let tile = try await renderer.renderTile(Tile(z: 14, x: 8802, y: 5375, tileSize: 512))
+        let view = try await renderer.renderView(View(center: LngLat(13.414306640625, lat), zoom: 14, width: 512, height: 512))
+        XCTAssertEqual(at(tile, 256, 256)[3], 255)
+        XCTAssertEqual(tile.data, view.data)
+    }
+
     func testSharedCameras() async throws {
         struct Camera: Decodable {
             let bbox, center: [Double]

@@ -52,9 +52,9 @@ Ml2dBytes ml2d_renderer_render(Ml2dRenderer *r, uint64_t oldest);
 // The export source's tile, keeping tiles like ml2d_renderer_render. Call when needs is empty.
 Ml2dBytes ml2d_renderer_export_tile(Ml2dRenderer *r, uint64_t oldest);
 
-// Camera in degrees and CSS pixels. A zero width indicates an invalid tile or box.
+// Longitude in degrees, normalized Mercator y and CSS dimensions. A zero width indicates an invalid tile or box.
 typedef struct {
-    double lng, lat, zoom;
+    double lng, y, zoom;
     uint32_t width, height;
 } Ml2dCamera;
 Ml2dCamera ml2d_tile_camera(uint32_t z, uint32_t x, uint32_t y, uint32_t size);

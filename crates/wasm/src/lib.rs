@@ -991,22 +991,22 @@ pub extern "C" fn xy_ptr() -> *const f64 {
 }
 
 // Copy out the camera immediately on the host, before the next use of xy_ptr.
-fn set_camera(view: Option<View>) -> u32 {
+fn set_camera(view: Option<ml2drender::MercatorCamera>) -> u32 {
     let Some(v) = view else { return 0 };
     XY.with_borrow_mut(|xy| {
-        *xy = [v.center[0], v.center[1], v.zoom, v.width.into(), v.height.into(), 0.0];
+        *xy = [v.lng, v.y, v.zoom, v.width.into(), v.height.into(), 0.0];
     });
     1
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tile_camera(z: u32, x: u32, y: u32, size: u32) -> u32 {
-    set_camera(View::checked_tile(z, x, y, size))
+    set_camera(ml2drender::MercatorCamera::checked_tile(z, x, y, size))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> u32 {
-    set_camera(View::fit_lng_lat([west, south, east, north], size))
+    set_camera(ml2drender::MercatorCamera::fit_lng_lat([west, south, east, north], size))
 }
 
 #[unsafe(no_mangle)]

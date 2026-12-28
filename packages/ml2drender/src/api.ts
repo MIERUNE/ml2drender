@@ -419,7 +419,7 @@ export interface RenderResult {
   index?: FeatureIndex;
 }
 
-type Camera = [lng: number, lat: number, zoom: number, width: number, height: number];
+type Camera = [lng: number, worldY: number, zoom: number, width: number, height: number];
 
 /** Numeric camera operations. These do not mutate the renderer or access its resource cache. */
 export interface CameraMath {
@@ -559,8 +559,8 @@ function sizeArgs({ width, height, pixelRatio = 1 }: { width: number; height: nu
   return [width, height, pixelRatio];
 }
 
-function cameraView([lng, lat, zoom, width, height]: Camera, { pixelRatio, margin }: Tile | LngLatBox): View {
-  return { center: [lng, lat], zoom, width, height, pixelRatio, margin };
+function cameraView([lng, worldY, zoom, width, height]: Camera, { pixelRatio, margin }: Tile | LngLatBox): View {
+  return { center: [lng, mercatorLat(worldY)], zoom, width, height, pixelRatio, margin };
 }
 
 function isUint32(value: number): boolean {
