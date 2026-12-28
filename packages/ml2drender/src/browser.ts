@@ -14,6 +14,10 @@ export interface DisplayPresenter {
    * Prepare `frame` for display and call `commit(draw)` to publish it synchronously.
    * `commit(draw)` returns `false` without invoking `draw` if the frame is stale or the
    * controller was disposed, allowing the presenter to release any prepared resource.
+   *
+   * Submitting a new view makes the frame stale. If preparation regularly outlasts the interval
+   * between submissions, such as during a drag, no frame is shown until they stop. Commit without
+   * waiting where possible.
    */
   present(frame: DisplayFrame, commit: (draw: () => void) => boolean): Promise<boolean> | boolean;
   /** Forget cached display state, forcing a full upload on the next commit. */
@@ -41,9 +45,8 @@ export interface ViewportSize {
 
 /** Options for {@link attachMapCanvas}. */
 export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter> {
-  /** Optional custom frame presenter (for example {@link createBitmapCanvasPresenter} or a
-   * custom GPU/Worker presenter). Defaults to {@link createCanvasPresenter}. When supplied,
-   * the caller retains ownership and is responsible for calling `presenter.dispose()`.
+  /** Optional custom frame presenter, for example for a GPU. Defaults to {@link createCanvasPresenter}.
+   * When supplied, the caller retains ownership and is responsible for calling `presenter.dispose()`.
    * @experimental */
   presenter?: P;
   /** Current application-owned view, used as the starting camera for gestures and animations.
@@ -97,12 +100,6 @@ export interface MapCanvasController<P extends DisplayPresenter = CanvasPresente
   dispose(): void;
 }
 
-function toImageData(image: RenderedImage): ImageData {
-  return typeof ImageData === 'function'
-    ? new ImageData(image.data, image.width, image.height)
-    : { data: image.data, width: image.width, height: image.height } as unknown as ImageData;
-}
-
 /** Create a 2D canvas presenter suitable for {@link MapSession.present} and {@link attachMapCanvas}. */
 export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresenter {
   const ctx = canvas.getContext('2d');
@@ -136,7 +133,9 @@ export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresente
       cachedLength = byteLength;
       cachedWidth = width;
       cachedHeight = height;
-      cachedPixels = toImageData(image);
+      cachedPixels = typeof ImageData === 'function'
+        ? new ImageData(image.data, width, height)
+        : { data: image.data, width, height } as unknown as ImageData;
     }
     const pixels = cachedPixels;
     if (patch) {
@@ -169,43 +168,6 @@ export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresente
       cachedBuffer = undefined;
       cachedPixels = undefined;
       canvas.removeEventListener('contextrestored', reset);
-    },
-  };
-}
-
-/**
- * Create an `ImageBitmapRenderingContext` presenter for {@link attachMapCanvas} and
- * {@link DisplaySession.presentFrame}. Prepares each frame asynchronously with
- * `createImageBitmap` and commits synchronously via `transferFromImageBitmap`, closing
- * the bitmap if the frame is stale, presentation throws, or the presenter is disposed.
- * @experimental
- */
-export function createBitmapCanvasPresenter(canvas: HTMLCanvasElement): DisplayPresenter {
-  const ctx = canvas.getContext('bitmaprenderer');
-  if (!ctx) throw new Error('Could not acquire ImageBitmapRenderingContext');
-  let disposed = false;
-  return {
-    async present(frame, commit) {
-      if (disposed) return false;
-      const image = 'image' in frame ? (frame as MapFrame).image : await frame.readImage();
-      if (disposed) return false;
-      const bitmap = await createImageBitmap(toImageData(image));
-      let transferred = false;
-      try {
-        if (disposed) return false;
-        transferred = commit(() => {
-          if (canvas.width !== image.width) canvas.width = image.width;
-          if (canvas.height !== image.height) canvas.height = image.height;
-          ctx.transferFromImageBitmap(bitmap);
-        });
-        return transferred;
-      } finally {
-        if (!transferred) bitmap.close();
-      }
-    },
-    reset() {},
-    dispose() {
-      disposed = true;
     },
   };
 }
@@ -347,13 +309,15 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       const frame = await session.render(now());
       if (disposed) return;
       if (frame) {
-        const presented = await presenter.present(frame, commit => {
+        // Even a frame that was not shown can belong to a fade that needs the next one.
+        needsRedraw = frame.needsRedraw;
+        await presenter.present(frame, commit => {
           if (disposed) return false;
           return session.presentFrame(frame, commit);
         });
-        if (!disposed && presented) needsRedraw = frame.needsRedraw;
       }
     } catch (error) {
+      needsRedraw = false;
       if (!disposed) onError(error);
     } finally {
       busy = false;

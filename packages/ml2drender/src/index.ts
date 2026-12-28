@@ -29,7 +29,7 @@ export {
   createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
 } from './motion.ts';
 export {
-  attachMapCanvas, createBitmapCanvasPresenter, createCanvasPresenter,
+  attachMapCanvas, createCanvasPresenter,
   type MapCanvasController, type MapCanvasOptions, type CanvasPresenter, type DisplayPresenter, type ViewportSize,
 } from './browser.ts';
 export type { MapOverlay } from './overlays.ts';

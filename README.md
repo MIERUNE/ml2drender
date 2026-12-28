@@ -475,6 +475,8 @@ They already produce RGBA during rendering. Reading the image again shares its p
 For example, prepare an image bitmap before updating a browser canvas. Another frame may
 overtake this one during either await. `presentFrame` checks freshness immediately before
 calling the synchronous callback and skips it if the frame is stale.
+Submitting a new view also makes it stale. If the view changes faster than frames can be drawn and prepared,
+such as during a drag, this example shows nothing until the changes stop. Use `present` for interactive maps.
 
 ```ts
 import type { DisplaySession } from '@ml2drender/wasm';
