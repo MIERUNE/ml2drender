@@ -1,0 +1,59 @@
+//! Ownership boundary for native bindings that hand a standalone core to another thread.
+use crate::{Error, FeatureIndex, Renderer, Resource, ScreenCamera, View, reproject::ProjectedView};
+
+/// A renderer built from JSON without externally shared style or cache handles.
+/// Access is exclusive, including for operations using interior mutability.
+pub struct IsolatedRenderer(Renderer);
+
+// SAFETY: Construction from JSON gives this owner a private graph of Rc and
+// RefCell values. No operation below imports a shared cache or compiled style,
+// or exports any of those references. Detached query layers use Arc. Never
+// expose the inner Renderer, even via a callback or Deref. Native builds have
+// no thread-affine output reservation (the unit-test core simulates Wasm).
+#[cfg(not(test))]
+unsafe impl Send for IsolatedRenderer {}
+
+// Explicitly limit the interface to binding operations with transferable
+// inputs and results. New Renderer methods do not enter it automatically.
+macro_rules! forward {
+    ($($name:ident($($arg:ident: $ty:ty),*) $(-> $result:ty)?;)*) => {
+        $(
+            pub fn $name(&mut self, $($arg: $ty),*) $(-> $result)? {
+                transferable(self.0.$name($(transferable($arg)),*))
+            }
+        )*
+    };
+}
+
+fn transferable<T: Send>(value: T) -> T {
+    value
+}
+
+impl IsolatedRenderer {
+    pub fn new(style: &str) -> Result<Self, Error> {
+        Renderer::new(style, View::tile(0, 0, 0, 256)).map(Self)
+    }
+
+    forward! {
+        set_view(view: View);
+        set_projected_view(view: &ProjectedView) -> Result<(), Error>;
+        set_export_source(source: Option<&str>) -> Result<(), Error>;
+        set_global_state_json(json: Option<&str>) -> Result<(), Error>;
+        set_feature_states_json(json: Option<&str>) -> Result<(), Error>;
+        sync_feature_states_json(base: u32, json: &str) -> Result<u32, Error>;
+        sync_images_json(base: u32, json: &str, data: &[u8]) -> Result<u32, Error>;
+        set_style(style: &str) -> Result<(), Error>;
+        apply_layer_edits_json(json: &str) -> Result<(), Error>;
+        set_ticket(ticket: u64);
+        set_keep_buckets(keep: bool);
+        trim_tiles(keep_parent: bool);
+        needs() -> Vec<Resource>;
+        provide(url: &str, data: Option<&[u8]>);
+        render_retaining(oldest: u64) -> Result<Vec<u8>, Error>;
+        export_tile(oldest: u64) -> Result<Vec<u8>, Error>;
+        attributions() -> Vec<&str>;
+        screen_camera() -> Option<ScreenCamera>;
+        enable_feature_queries();
+        take_feature_index() -> Option<Box<FeatureIndex>>;
+    }
+}

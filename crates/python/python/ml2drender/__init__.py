@@ -6,17 +6,16 @@ Python names; this module is a port of their ``api.ts``.
 
 import asyncio
 import copy
-import functools
 import json
 import math
-import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, NamedTuple
-
-import httpx
+from typing import Any, NamedTuple
 
 from . import _native
+from ._workers import Loader as Loader
+from ._workers import RenderPool as _RenderPool
+from ._workers import TileRetention, _CoreBox, _CoreState, _CoreView
 
 __all__ = [
     "Crs",
@@ -32,9 +31,6 @@ __all__ = [
     "TileRetention",
     "View",
 ]
-
-Loader = Callable[[str], Awaitable[bytes | None]]
-TileRetention = Literal["lru", "parent", "none"]
 
 
 @dataclass(frozen=True)
@@ -247,41 +243,6 @@ class RenderedImage:
         return await asyncio.to_thread(_native.encode_jpeg, self.data, self.width, self.height, quality)
 
 
-class _CoreView(NamedTuple):
-    """A Mercator camera, checked, as ``_native.Renderer.set_view`` takes it; ``tiled`` for a tile of the grid."""
-
-    lng: float
-    lat: float
-    zoom: float
-    bearing: float
-    width: int
-    height: int
-    pixel_ratio: float
-    margin: int
-    tiled: bool
-
-
-class _CoreBox(NamedTuple):
-    """A box of a CRS (PROJJSON text) turned around its center by ``bearing``, checked, as
-    ``_native.Renderer.set_projected_view`` takes it."""
-
-    projjson: str
-    bbox: tuple[float, float, float, float]
-    bearing: float
-    width: int
-    height: int
-    pixel_ratio: float
-    margin: int
-    tiled: bool
-
-
-class _CoreState(NamedTuple):
-    """Serialized per-render state overrides (None restores defaults / clears)."""
-
-    global_state: str | None
-    feature_state: str | None
-
-
 def _core_state(
     global_state: dict[str, Any] | None,
     feature_state: Sequence[FeatureState] | None,
@@ -441,26 +402,18 @@ def _fit_lng_lat(box: LngLatBox) -> View:
     )
 
 
-async def _fetch(client: httpx.AsyncClient, url: str) -> bytes | None:
-    response = await client.get(url)
-    if response.status_code == 404:
-        return None
-    response.raise_for_status()
-    return response.content
-
-
 class MapRenderer:
     """Render a MapLibre style (the style JSON as a dict) as static 2D RGBA images.
 
     ``load_resource`` is an async ``load_resource(url)`` returning bytes, or None for a missing resource (HTTP 404);
     its exceptions propagate out of the render. By default resources are fetched with HTTPX, one
-    ``httpx.AsyncClient`` shared by the renders in progress, with redirects enabled; HTTP and network errors other
+    ``httpx.AsyncClient`` shared by renders on the same event loop, with redirects enabled; HTTP and network errors other
     than 404 propagate. URLs are passed through as written in the style; use absolute URLs.
 
     Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept and reused by later renders; the
     first render ``cache_ttl`` seconds or more after they started being kept drops them. 0 disables reuse (and
-    drops each layer bucket once drawn, lowering peak memory), ``math.inf`` never expires. Fetched bytes are not
-    cached.
+    drops each layer bucket once drawn, lowering peak memory), ``math.inf`` never expires. Only overlapping
+    draws can share fetched bytes.
 
     ``cache_tiles`` is the tile retention when the last overlapping render finishes: ``"lru"`` (default) keeps the
     tile cache, ``"parent"`` keeps at most one overzoom vector parent per source, ``"none"`` drops all tiles. The
@@ -477,9 +430,15 @@ class MapRenderer:
     are.
 
     Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
-    renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them need is
-    fetched once. Not thread-safe: use it from one thread. Requires asyncio. Decoding and drawing run
-    synchronously on the calling thread; the asynchronous API covers resource I/O and encoding.
+    renderer can overlap on the same asyncio event loop and share in-flight resource requests.
+
+    Native work releases the GIL. By default (``max_workers=0``) it runs on the calling thread. Set
+    ``max_workers=1`` to keep the event loop responsive or use a larger integer to draw in parallel.
+    The limit applies per renderer per loop, using the loop's default executor. Each worker keeps
+    its own decoded resources. Cancellation waits for a running native operation to finish.
+
+    Concurrent event loops use independent cores and HTTP clients. Idle cores can be reused on any
+    thread. A custom loader runs on the calling event loop and must support all calling loops.
     """
 
     def __init__(
@@ -489,6 +448,8 @@ class MapRenderer:
         cache_ttl: float = 300.0,
         cache_tiles: TileRetention = "lru",
         source_filters: Mapping[str, Any] | None = None,
+        *,
+        max_workers: int = 0,
     ) -> None:
         if not isinstance(style, dict) or not isinstance(style.get("layers"), list):
             raise TypeError("style must be a dict with a layers list")
@@ -496,25 +457,13 @@ class MapRenderer:
             _nonnegative(cache_ttl, "cache_ttl")
         if cache_tiles not in ("lru", "parent", "none"):
             raise TypeError("cache_tiles must be 'lru', 'parent' or 'none'")
+        if not _int(max_workers) or max_workers < 0:
+            raise ValueError("max_workers must be a non-negative integer")
         if source_filters is not None and not isinstance(source_filters, Mapping):
             raise TypeError("source_filters must be a mapping of filters by source ID")
         filters = {"ml2drender:source-filters": dict(source_filters)} if source_filters else {}
-        self._style_json = json.dumps(style | filters)
-        # A snapshot, for `to_style`.
-        self._style = copy.deepcopy(style)
-        self._load = load_resource
-        self._ttl = cache_ttl
-        self._tiles = cache_tiles
-        # The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
-        # `_OVERLAP_RENDERS` renders).
-        self._current: _Slot | None = None
-        # Tickets of the renders in progress, increasing (a dict keeps their order): the core keeps the tiles they
-        # need.
-        self._tickets: dict[int, None] = {}
-        self._last_ticket = 0
-        # The default loader's client, shared by the renders in progress.
-        self._client: httpx.AsyncClient | None = None
-        self._running = 0
+        self._pool = _RenderPool(json.dumps(style | filters), load_resource, cache_ttl, cache_tiles, max_workers)
+        self._style = copy.deepcopy(style)  # Snapshot for to_style, without renderer options.
 
     async def render_view(
         self,
@@ -562,173 +511,9 @@ class MapRenderer:
         return ProjectedRenderer(self, crs)
 
     async def _draw(self, view: _CoreView | _CoreBox, state: _CoreState) -> RenderedImage:
-        data, attributions = await self._run(view, None, state)
+        data, attributions = await self._pool.run(view, None, state)
         width, height = _pixels(view.width, view.height, view.pixel_ratio)
         return RenderedImage(width, height, data, attributions)
-
-    async def _run(
-        self,
-        view: _CoreView | _CoreBox,
-        source: str | None,
-        state: _CoreState | None = None,
-    ) -> tuple[bytes, tuple[str, ...]]:
-        """The image and its attributions, or the tile of ``source`` and nothing."""
-        slot = self._acquire()
-        native = slot.native
-        self._last_ticket += 1
-        ticket = self._last_ticket
-        self._tickets[ticket] = None
-        self._running += 1
-        core_failed = False
-        try:
-            load = self._load
-            if load is None:
-                if self._client is None:
-                    self._client = httpx.AsyncClient(follow_redirects=True)
-                load = functools.partial(_fetch, self._client)
-            # Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents. Other renders
-            # move the core's view while this one awaits resources, so each round sets it again.
-            round = 0
-            g_state = None if state is None else state.global_state
-            f_state = None if state is None else state.feature_state
-            while True:
-                core_failed = True
-                if isinstance(view, _CoreBox):
-                    native.set_projected_view(*view)
-                else:
-                    native.set_view(*view)
-                if slot.global_state != g_state:
-                    native.set_global_state(g_state)
-                    slot.global_state = g_state
-                if slot.feature_state != f_state:
-                    native.set_feature_states(f_state)
-                    slot.feature_state = f_state
-                native.set_export_source(source)
-                native.set_ticket(ticket)
-                urls = native.needs()
-                core_failed = False
-                if not urls:
-                    break
-                if round >= 32:
-                    raise RuntimeError("resource requests did not settle")
-                loads = [self._share_load(slot, url, ticket, load) for url in urls]
-                try:
-                    # Unlike gather, wait leaves the loads running when this render is cancelled.
-                    done, _ = await asyncio.wait([s.task for s in loads], return_when=asyncio.FIRST_EXCEPTION)
-                    for task in done:
-                        task.result()
-                except BaseException:
-                    # Cancel the loads no other render waits for, and wait for them.
-                    abandoned = []
-                    for shared in loads:
-                        shared.waiters -= 1
-                        if shared.waiters == 0:
-                            if slot.pending.get(shared.url) is shared:
-                                del slot.pending[shared.url]
-                            shared.task.cancel()
-                            abandoned.append(shared.task)
-                    await asyncio.gather(*abandoned, return_exceptions=True)
-                    raise
-                round += 1
-            # Keep the tiles of every render in progress (the first ticket is the oldest).
-            oldest = next(iter(self._tickets))
-            core_failed = True
-            if source is not None:
-                return native.export_tile(oldest), ()
-            attributions = tuple(native.attributions())
-            return native.render(oldest), attributions
-        except BaseException:
-            # Only discard the core if a native call itself failed and may have left it inconsistent.
-            if core_failed and self._current is slot:
-                self._current = None
-            raise
-        finally:
-            del self._tickets[ticket]
-            self._release(slot)
-            self._running -= 1
-            if self._running == 0 and self._client is not None:
-                client, self._client = self._client, None
-                await client.aclose()
-
-    @staticmethod
-    def _share_load(slot: "_Slot", url: str, ticket: int, load: Loader) -> "_Load":
-        """The load of ``url`` into ``slot``'s core, shared by the renders that need it. It is provided once, for
-        the newest of them, so that the core keeps it until they have all drawn."""
-        shared = slot.pending.get(url)
-        if shared is not None:
-            shared.ticket = max(shared.ticket, ticket)
-            shared.waiters += 1
-            return shared
-        shared = _Load(url, ticket)
-
-        async def complete() -> None:
-            try:
-                data = await load(url)
-                slot.native.set_ticket(shared.ticket)
-                slot.native.provide(url, data)
-            finally:
-                if slot.pending.get(url) is shared:
-                    del slot.pending[url]
-
-        shared.task = asyncio.create_task(complete())
-        slot.pending[url] = shared
-        return shared
-
-    def _acquire(self) -> "_Slot":
-        """The current core, replaced once older than the cache TTL. With a TTL of 0, renders that overlap share one
-        (up to ``_OVERLAP_RENDERS``), dropped when the last of them ends."""
-        now = time.monotonic()
-        slot = self._current
-        if slot is not None and (
-            slot.uses >= _OVERLAP_RENDERS if self._ttl == 0 else now - slot.created_at >= self._ttl
-        ):
-            slot = self._current = None
-        if slot is None:
-            native = _native.Renderer(self._style_json)
-            if self._ttl == 0 or self._tiles != "lru":
-                # A core that discards buckets after each render drops them as soon as they are drawn.
-                native.set_keep_buckets(False)
-            slot = self._current = _Slot(native, now)
-        slot.active += 1
-        slot.uses += 1
-        return slot
-
-    def _release(self, slot: "_Slot") -> None:
-        slot.active -= 1
-        if slot.active != 0 or self._current is not slot:
-            return
-        if self._ttl == 0:
-            self._current = None
-        elif self._tiles != "lru":
-            slot.native.trim_tiles(self._tiles == "parent")
-
-
-# Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.
-_OVERLAP_RENDERS = 16
-
-
-class _Load:
-    """A load shared by renders; ``ticket`` is the newest of them."""
-
-    def __init__(self, url: str, ticket: int) -> None:
-        self.url = url
-        self.ticket = ticket
-        self.waiters = 1
-        self.task: asyncio.Task[None]
-
-
-class _Slot:
-    """A core and the loads in flight for it."""
-
-    def __init__(self, native: _native.Renderer, created_at: float) -> None:
-        self.native = native
-        self.created_at = created_at
-        # Renders using it, and renders that have used it.
-        self.active = 0
-        self.uses = 0
-        self.pending: dict[str, _Load] = {}
-        self.global_state: str | None = None
-        self.feature_state: str | None = None
 
 
 class ProjectedRenderer:
@@ -847,7 +632,7 @@ class ProjectedRenderer:
         if not isinstance(tile.source, str) or not tile.source:
             raise TypeError("source must be a source id")
         box = _core_box(self._projjson, self._tile(tile.z, tile.x, tile.y)[0], 512, 512, 1.0, 0)
-        data, _ = await self._renderer._run(box, tile.source)
+        data, _ = await self._renderer._pool.run(box, tile.source)
         return data
 
     def to_style(self, tiles: Callable[[str], str]) -> dict[str, Any]:

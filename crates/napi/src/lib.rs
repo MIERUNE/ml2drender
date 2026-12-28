@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
+use ml2drender::IsolatedRenderer;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
@@ -151,22 +152,14 @@ impl FeatureIndex {
     }
 }
 
-/// A renderer that moves between threads as a whole.
-struct Movable(ml2drender::Renderer);
-
-// SAFETY: the renderer's `Rc`s and `RefCell`s point only into the renderer itself (the core keeps
-// no thread-locals and only an immutable `OnceLock` static), so it can move to another thread as
-// a whole; the mutex lets one thread use it at a time.
-unsafe impl Send for Movable {}
-
-type Shared = Arc<Mutex<Movable>>;
+type Shared = Arc<Mutex<IsolatedRenderer>>;
 
 /// Runs `f` on the renderer, turning a panic into an error (it must not unwind out of a
 /// thread-pool callback). A renderer that panicked may be inconsistent: the host drops a core
 /// whose operation failed.
-fn with<T>(shared: &Shared, f: impl FnOnce(&mut ml2drender::Renderer) -> T) -> Result<T> {
+fn with<T>(shared: &Shared, f: impl FnOnce(&mut IsolatedRenderer) -> T) -> Result<T> {
     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut guard.0))).map_err(|panic| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut guard))).map_err(|panic| {
         let message =
             panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
         Error::from_reason(format!("renderer panicked: {}", message.unwrap_or_default()))
@@ -192,8 +185,8 @@ impl Renderer {
     /// The host points it at a view (`set_view` or `set_projected_view`) before the first `needs`.
     #[napi(constructor)]
     pub fn new(style: String) -> Result<Self> {
-        let renderer = ml2drender::Renderer::new(&style, ml2drender::View::tile(0, 0, 0, 256)).map_err(error)?;
-        Ok(Renderer { inner: Some(Arc::new(Mutex::new(Movable(renderer)))) })
+        let renderer = IsolatedRenderer::new(&style).map_err(error)?;
+        Ok(Renderer { inner: Some(Arc::new(Mutex::new(renderer))) })
     }
 
     /// Free the renderer now rather than when JavaScript collects this handle: V8 does not see the
