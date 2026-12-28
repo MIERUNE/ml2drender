@@ -2,7 +2,8 @@
 // Run: node tests/browser.ts
 import assert from 'node:assert/strict';
 import {
-  attachMapCanvas, createCanvasPresenter,
+  attachMapCanvas, createBitmapCanvasPresenter, createCanvasPresenter,
+  type DisplayFrame, type DisplayPresenter, type DisplaySession, type MapCanvasOptions,
   type MapFrame, type MapSession, type PresentedMap, type RenderedImage, type View,
 } from '../src/index.ts';
 import { recordUpdate } from '../src/frame-update.ts';
@@ -13,11 +14,22 @@ function mockCanvas(width = 200, height = 100) {
   const listeners = new Map<string, Set<Listener>>();
   const puts: { dx: number; dy: number; dirty?: [number, number, number, number] }[] = [];
   const images: ImageData[] = [];
+  const transfers: unknown[] = [];
+  let failTransfer = false;
   let rect = { left: 10, top: 20, width, height };
   const ctx = {
     putImageData(img: ImageData, dx: number, dy: number, sx?: number, sy?: number, sw?: number, sh?: number) {
       images.push(img);
       puts.push(sx !== undefined ? { dx, dy, dirty: [sx, sy!, sw!, sh!] } : { dx, dy });
+    },
+  };
+  const bitmapCtx = {
+    transferFromImageBitmap(bitmap: unknown) {
+      if (failTransfer) {
+        failTransfer = false;
+        throw new Error('transfer-boom');
+      }
+      transfers.push(bitmap);
     },
   };
   const canvas = {
@@ -27,9 +39,10 @@ function mockCanvas(width = 200, height = 100) {
     tabIndex: -1,
     hasAttribute(name: string) { return name === 'tabindex' && canvas.tabIndex !== -1; },
     removeAttribute(name: string) { if (name === 'tabindex') canvas.tabIndex = -1; },
-    getContext(kind: string) { return kind === '2d' ? ctx : null; },
+    getContext(kind: string) { return kind === '2d' ? ctx : kind === 'bitmaprenderer' ? bitmapCtx : null; },
     getBoundingClientRect() { return rect; },
     setRect(w: number, h: number) { rect = { left: 10, top: 20, width: w, height: h }; },
+    failNextTransfer() { failTransfer = true; },
     addEventListener(type: string, fn: Listener) {
       let set = listeners.get(type);
       if (!set) listeners.set(type, set = new Set());
@@ -52,6 +65,7 @@ function mockCanvas(width = 200, height = 100) {
     },
     puts,
     images,
+    transfers,
   };
   return canvas;
 }
@@ -68,6 +82,28 @@ function makeImage(w: number, h: number, data = new Uint8ClampedArray(w * h * 4)
     async toWebp() { return new Uint8Array(); },
     async toJpeg() { return new Uint8Array(); },
   };
+}
+
+const defaultView: Required<View> = {
+  center: [0, 0], zoom: 4, bearing: 0, width: 64, height: 64, pixelRatio: 1, margin: 0,
+};
+
+function makeDisplayFrame(sequence: number, image: RenderedImage, needsRedraw = false): DisplayFrame {
+  return {
+    revision: 1,
+    sequence,
+    view: defaultView,
+    width: image.width,
+    height: image.height,
+    attributions: [],
+    isLoading: false,
+    needsRedraw,
+    readImage: async () => image,
+  };
+}
+
+function makeMapFrame(sequence: number, image: RenderedImage, needsRedraw = false): MapFrame {
+  return { ...makeDisplayFrame(sequence, image, needsRedraw), image };
 }
 
 function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx = 0, dy = 0): symbol {
@@ -151,6 +187,11 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
       }
       return new Promise(resolve => { nextResolve = resolve; });
     },
+    presentFrame(_frame, commit) {
+      presentedCount++;
+      commit();
+      return true;
+    },
     present(frame, draw) {
       presentedCount++;
       draw(frame.image);
@@ -177,7 +218,7 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
 
   // An invalidation arriving mid-render must schedule a follow-up draw after completion.
   for (const fn of subs) fn();
-  nextResolve!({ revision: 1, sequence: ++seq, image: makeImage(32, 32), needsRedraw: false });
+  nextResolve!(makeMapFrame(++seq, makeImage(32, 32), false));
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(presentedCount, 1);
@@ -187,14 +228,14 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   runFrame();
   assert.equal(renderCalls, 2);
   nextFading = true;
-  nextResolve!({ revision: 1, sequence: ++seq, image: makeImage(32, 32), needsRedraw: nextFading });
+  nextResolve!(makeMapFrame(++seq, makeImage(32, 32), nextFading));
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(scheduled.size, 1);
 
   runFrame();
   assert.equal(renderCalls, 3);
-  nextResolve!({ revision: 1, sequence: ++seq, image: makeImage(32, 32), needsRedraw: false });
+  nextResolve!(makeMapFrame(++seq, makeImage(32, 32), false));
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(scheduled.size, 0, 'idle session must not keep polling rAF');
@@ -245,6 +286,7 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
     subscribe: () => () => {},
     async render() { return undefined; },
+    presentFrame: () => false,
     present: () => false,
     dispose() {},
   };
@@ -340,6 +382,7 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
       async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
       subscribe: () => () => {},
       async render() { return undefined; },
+      presentFrame: () => false,
       present: () => false,
       dispose() {},
     };
@@ -413,6 +456,163 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     assert.equal(canvas.tabIndex, -1);
   } finally {
     Object.assign(globals, saved);
+  }
+}
+
+// 5. Pure DisplaySession (async readImage + presentFrame), createBitmapCanvasPresenter, and custom presenter ownership.
+{
+  // 5a. Pure DisplaySession (no .present() and no frame.image) works with the default 2D CanvasPresenter.
+  {
+    const canvas = mockCanvas();
+    const scheduled = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const runFrame = () => {
+      const entries = [...scheduled.entries()];
+      scheduled.clear();
+      for (const [, cb] of entries) cb(0);
+    };
+    let readCalls = 0;
+    let presentFrameCalls = 0;
+    const img = makeImage(32, 32);
+    const displaySession: DisplaySession = {
+      presented: { getSnapshot: () => undefined, subscribe: () => () => {} },
+      async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+      subscribe: () => () => {},
+      async render() {
+        return {
+          ...makeDisplayFrame(1, img),
+          async readImage() { readCalls++; return img; },
+        };
+      },
+      presentFrame(_frame, commit) {
+        presentFrameCalls++;
+        commit();
+        return true;
+      },
+      dispose() {},
+    };
+    const controller = attachMapCanvas(displaySession, canvas as unknown as HTMLCanvasElement, {
+      scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+      cancelFrame: id => { scheduled.delete(id); },
+    });
+    runFrame();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert.equal(readCalls, 1);
+    assert.equal(presentFrameCalls, 1);
+    assert.equal(canvas.puts.length, 1);
+    assert.equal(canvas.width, 32);
+    controller.dispose();
+    assert.equal(canvas.listenerCount(), 0);
+  }
+
+  // 5b. createBitmapCanvasPresenter transfers valid bitmaps and closes stale, disposed, or throwing bitmaps.
+  {
+    const globals = globalThis as any;
+    const saved = globals.createImageBitmap;
+    const bitmaps: { id: number; closed: boolean; close(): void }[] = [];
+    let pendingBitmap: (() => void) | undefined;
+    let holdNextBitmap = false;
+    globals.createImageBitmap = () => {
+      const bmp = { id: bitmaps.length + 1, closed: false, close() { this.closed = true; } };
+      bitmaps.push(bmp);
+      if (holdNextBitmap) {
+        holdNextBitmap = false;
+        return new Promise(resolve => { pendingBitmap = () => resolve(bmp); });
+      }
+      return Promise.resolve(bmp);
+    };
+    try {
+      const canvas = mockCanvas();
+      const presenter = createBitmapCanvasPresenter(canvas as unknown as HTMLCanvasElement);
+      const scheduled = new Map<number, FrameRequestCallback>();
+      let nextId = 1;
+      const runFrame = () => {
+        const entries = [...scheduled.entries()];
+        scheduled.clear();
+        for (const [, cb] of entries) cb(0);
+      };
+      let seq = 0;
+      let acceptPresent = true;
+      let presentFrameCalls = 0;
+      const errors: unknown[] = [];
+      const displaySession: DisplaySession = {
+        presented: { getSnapshot: () => undefined, subscribe: () => () => {} },
+        async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+        subscribe: () => () => {},
+        async render() { return makeDisplayFrame(++seq, makeImage(48, 24)); },
+        presentFrame(_frame, commit) {
+          presentFrameCalls++;
+          if (!acceptPresent) return false;
+          commit();
+          return true;
+        },
+        dispose() {},
+      };
+
+      const opts: MapCanvasOptions = {
+        presenter,
+        onError: err => errors.push(err),
+        scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+        cancelFrame: id => { scheduled.delete(id); },
+      };
+      const controller = attachMapCanvas(displaySession, canvas as unknown as HTMLCanvasElement, opts);
+      assert.equal(controller.presenter, presenter);
+
+      // Normal transfer: bitmap transferred and NOT closed.
+      runFrame();
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      assert.equal(canvas.transfers.length, 1);
+      assert.equal(canvas.width, 48);
+      assert.equal(canvas.height, 24);
+      assert.equal(bitmaps[0].closed, false);
+
+      // Stale frame (presentFrame returns false): bitmap is closed and not transferred.
+      acceptPresent = false;
+      controller.scheduleDraw();
+      runFrame();
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      assert.equal(canvas.transfers.length, 1);
+      assert.equal(bitmaps[1].closed, true);
+
+      // Transfer throws: bitmap is closed and error reported via onError.
+      acceptPresent = true;
+      canvas.failNextTransfer();
+      controller.scheduleDraw();
+      runFrame();
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      assert.equal(bitmaps[2].closed, true);
+      assert.equal(errors.length, 1);
+
+      // Disposal mid-flight while createImageBitmap is pending: bitmap is closed and presentFrame not called.
+      holdNextBitmap = true;
+      const callsBeforeDispose = presentFrameCalls;
+      controller.scheduleDraw();
+      runFrame();
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+      controller.dispose();
+      pendingBitmap!();
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      assert.equal(presentFrameCalls, callsBeforeDispose);
+      assert.equal(bitmaps[3].closed, true);
+
+      // Caller-supplied presenter is NOT disposed by controller.dispose(); caller owns its disposal.
+      let customDisposed = 0;
+      const custom: DisplayPresenter = {
+        present: () => true,
+        reset() {},
+        dispose() { customDisposed++; },
+      };
+      const c2 = attachMapCanvas(displaySession, canvas as unknown as HTMLCanvasElement, {
+        presenter: custom,
+        scheduleFrame: () => 1,
+        cancelFrame: () => {},
+      });
+      c2.dispose();
+      assert.equal(customDisposed, 0, 'controller must not dispose a caller-supplied presenter');
+      presenter.dispose();
+    } finally {
+      globals.createImageBitmap = saved;
+    }
   }
 }
 
