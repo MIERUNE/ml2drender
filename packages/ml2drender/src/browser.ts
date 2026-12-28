@@ -14,7 +14,7 @@ export interface CanvasPresenter {
   dispose(): void;
 }
 
-/** Observed viewport size of a mounted canvas in CSS pixels and device pixel ratio. */
+/** Observed content-box size of a mounted canvas in CSS pixels (without border and padding) and device pixel ratio. */
 export interface ViewportSize {
   readonly width: number;
   readonly height: number;
@@ -22,7 +22,7 @@ export interface ViewportSize {
 }
 
 /** Options for {@link attachMapCanvas}. */
-export interface BrowserMapOptions {
+export interface MapCanvasOptions {
   /** Current application-owned view, used as the starting camera for gestures and animations.
    * Defaults to the last presented frame's view. */
   getView?: () => ReadonlyView | undefined;
@@ -33,7 +33,9 @@ export interface BrowserMapOptions {
   onResize?: (size: ViewportSize) => void;
   /** Called if `session.render()` rejects. Defaults to `console.error`. */
   onError?: (error: unknown) => void;
-  /** Enable pointer, wheel and keyboard navigation when `onViewChange` is provided. Default true. */
+  /** Enable pointer, wheel and keyboard navigation when `onViewChange` is provided. Default true.
+   * Sets `touch-action: none` on the canvas until disposal so that the browser does not scroll the page
+   * instead. Set an inline `touch-action` on the canvas beforehand to keep your own. */
   interactive?: boolean;
   /** Enable right-drag, Ctrl+drag, two-finger twist and Shift+Arrow rotation. Default true. */
   dragRotate?: boolean;
@@ -58,7 +60,7 @@ export interface BrowserMapOptions {
 }
 
 /** Active browser host controller returned by {@link attachMapCanvas}. */
-export interface BrowserMapController {
+export interface MapCanvasController {
   /** Interruptible Web Mercator motion helper tied to this controller's animation loop. */
   readonly motion: MercatorMotion;
   /** Underlying 2D canvas presenter. */
@@ -130,13 +132,29 @@ function defaultPixelRatio(): number {
   return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
 }
 
+/** The box the image is drawn in, which is also what `ResizeObserver` reports: no border or padding. */
+function contentBox(canvas: HTMLCanvasElement) {
+  const { left, top, width, height } = canvas.getBoundingClientRect();
+  if (typeof globalThis.getComputedStyle !== 'function') return { left, top, width, height };
+  const style = getComputedStyle(canvas);
+  const px = (value: string) => parseFloat(value) || 0;
+  const l = px(style.borderLeftWidth) + px(style.paddingLeft);
+  const t = px(style.borderTopWidth) + px(style.paddingTop);
+  return {
+    left: left + l,
+    top: top + t,
+    width: width - l - px(style.borderRightWidth) - px(style.paddingRight),
+    height: height - t - px(style.borderBottomWidth) - px(style.paddingBottom),
+  };
+}
+
 function canvasPoint(canvas: HTMLCanvasElement, clientX: number, clientY: number): [number, number] {
-  const rect = canvas.getBoundingClientRect();
-  return [clientX - rect.left, clientY - rect.top];
+  const box = contentBox(canvas);
+  return [clientX - box.left, clientY - box.top];
 }
 
 function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, contentRect?: { width: number; height: number }): ViewportSize | undefined {
-  const rect = contentRect ?? canvas.getBoundingClientRect();
+  const rect = contentRect ?? contentBox(canvas);
   const width = Math.round(rect.width);
   const height = Math.round(rect.height);
   if (!(width > 0 && height > 0)) return undefined;
@@ -155,8 +173,8 @@ function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, conten
 export function attachMapCanvas(
   session: MapSession,
   canvas: HTMLCanvasElement,
-  options: BrowserMapOptions = {},
-): BrowserMapController {
+  options: MapCanvasOptions = {},
+): MapCanvasController {
   const presenter = createCanvasPresenter(canvas);
   const motion = createMercatorMotion();
   const getView = options.getView ?? (() => session.presented.getSnapshot()?.view);
@@ -266,8 +284,20 @@ export function attachMapCanvas(
     stopMotion();
     onResize(size);
   }
+  // `ResizeObserver` is silent when only the pixel ratio changes, such as on a move to another display.
+  let ratioQuery: MediaQueryList | undefined;
+  function watchPixelRatio() {
+    ratioQuery?.removeEventListener('change', onPixelRatioChange);
+    ratioQuery = globalThis.matchMedia(`(resolution: ${defaultPixelRatio()}dppx)`);
+    ratioQuery.addEventListener('change', onPixelRatioChange);
+  }
+  function onPixelRatioChange() {
+    watchPixelRatio(); // The query names one ratio, so follow the new one.
+    reportSize();
+  }
   if (onResize) {
     reportSize();
+    if (typeof globalThis.matchMedia === 'function') watchPixelRatio();
     if (ResizeObserverCtor) {
       observer = new ResizeObserverCtor(entries => {
         const entry = entries[entries.length - 1];
@@ -457,6 +487,8 @@ export function attachMapCanvas(
     }
   }
 
+  const ownsTouchAction = interactive && !canvas.style.touchAction;
+  if (ownsTouchAction) canvas.style.touchAction = 'none';
   if (interactive) {
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
@@ -487,6 +519,9 @@ export function attachMapCanvas(
       unsubscribe();
       observer?.disconnect();
       observer = undefined;
+      ratioQuery?.removeEventListener('change', onPixelRatioChange);
+      ratioQuery = undefined;
+      if (ownsTouchAction) canvas.style.touchAction = '';
       if (interactive) {
         canvas.removeEventListener('pointerdown', onPointerDown);
         canvas.removeEventListener('pointermove', onPointerMove);
