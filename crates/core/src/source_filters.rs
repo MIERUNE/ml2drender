@@ -220,6 +220,27 @@ mod tests {
     }
 
     #[test]
+    fn checked_session_recolors_only_features_visible_in_the_current_year() {
+        let mut doc = style(json!({"s": during_year()}));
+        doc["transition"] = json!({"duration": 0});
+        doc["layers"][0]["paint"]["circle-radius"] = json!(["case", ["has", "start"], 5, 4]);
+        let mut r = Renderer::new_checked(&doc.to_string(), VIEW).unwrap();
+        assert_eq!(drawn(&mut r), [-60, -30, 0]);
+        r.set_paint_property("a", "circle-color", "blue").unwrap();
+        r.render().unwrap();
+        for (year, visible) in [(1870, &[-60, -30, 0][..]), (1900, &[-60, 30][..])] {
+            r.set_global_state_json(Some(&json!({"year":year}).to_string())).unwrap();
+            assert_eq!(drawn(&mut r), visible);
+            r.set_paint_property("a", "circle-color", "red").unwrap();
+            let pixels = r.render_output(0).unwrap();
+            assert!(matches!(&pixels, crate::FrameOutput::Retained(_, Some(update)) if !update.rects.is_empty()));
+            r.invalidate_frame();
+            assert!(pixels.as_bytes() == r.render().unwrap());
+            r.set_paint_property("a", "circle-color", "blue").unwrap();
+        }
+    }
+
+    #[test]
     fn edits_keep_the_source_filter() {
         let mut r = Renderer::new(&style(json!({"s": during_year()})).to_string(), VIEW).unwrap();
         r.set_filter("a", J::Null).unwrap();
