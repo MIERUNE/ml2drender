@@ -205,35 +205,6 @@ impl DirtyFeatures {
 }
 
 impl Renderer {
-    // Keep fade history for cross-tile matching, but never reuse pixels
-    // across changes to the camera, resources or rendering options.
-    // State setters must also invalidate placements and background pixels,
-    // even when a paint-only update leaves all geometry buckets valid.
-    pub(super) fn invalidate_frame(&mut self) {
-        self.prepared_base = None;
-        self.invalidate_placement();
-    }
-
-    pub(super) fn invalidate_placement(&mut self) {
-        self.retained_frame = None;
-        if let Some(fades) = &mut self.fades {
-            fades.invalidate_frame();
-        }
-    }
-
-    // Glyphs cannot change the layers below the first symbol. Keep a waiting preview.
-    // A shared URL also supplying scene data is invalidated separately by provide_resource.
-    pub(super) fn glyphs_arrived(&mut self) {
-        if let Some(fades) = &mut self.fades
-            && fades.waiting_for_glyphs
-        {
-            self.retained_frame = None;
-            fades.placed = None;
-        } else {
-            self.invalidate_placement();
-        }
-    }
-
     // Only a real edit opts a renderer into retaining future settled frames.
     // If even one change cannot be bounded, abandon the entire partial update.
     pub(super) fn after_interactive_edit(&mut self, record: impl FnOnce(&mut Self) -> bool) {
@@ -261,6 +232,7 @@ impl Renderer {
         self.after_interactive_edit(|r| changed.is_some_and(|keys| r.record_feature_state_dirty(keys)));
     }
 
+    // The caller has already checked eligibility for this view and its visible layers.
     // A failure after taking the frame discards it. The caller then does a full draw
     // with the original picking index and animation state.
     pub(super) fn prepare_redraw(
@@ -275,7 +247,6 @@ impl Renderer {
             || rf.h != h
             || (picking && rf.query_layers.is_none())
             || (animating && !rf.dirty_symbol_layers.is_empty())
-            || !self.dirty_region_eligible(w, h)
         {
             return false;
         }

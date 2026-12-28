@@ -10,14 +10,14 @@ Which renderer and binding changes still need a correctness check or a measureme
 
 ## Current status
 
-The original audit covered `1c1751f` and `671f41c`. The table tracks the changes merged through `e574407`. The historical findings below use the old line numbers and describe behavior at the time of the audit.
+The [original audit](https://github.com/MIERUNE/ml2drender/blob/d5350b44/docs/issues/core-cleanup-and-hotspots.md) covered `1c1751f` and `671f41c`. The table tracks the changes merged through `180347df`. The historical findings below use the old line numbers and describe behavior at the time of the audit.
 
 | Area | Landed | Remaining work |
 | --- | --- | --- |
-| Frame retention | #418 added integer pans, #423 preserved raster fades on empty redraws, #426 shared vector drawing and reused DEM inputs, and #442 moved renderer tests out of `lib.rs`. | Keep the full draw and partial redraw paths in agreement when extending a layer type. Check both picking modes. |
+| Frame retention | #418 added integer pans, #423 preserved raster fades on empty redraws, #426 shared vector drawing and reused DEM inputs, #442 moved renderer tests out of `lib.rs`, and #464 shared retained output with the host. | Keep the full draw and partial redraw paths in agreement when extending a layer type. Check both picking modes. |
 | Source lifetime | #424 kept downloads across inline edits. #438 fixed stale export geometry and #439 removed stale expiry and slice records. | Track the typed source and tile invalidation work in [#459](https://github.com/MIERUNE/ml2drender/pull/459) separately from frame reuse. Check tile retention across source replacement. |
 | Drawing and picking | #429 fixed projected DEM occlusion and reduced scratch storage. #435 shared symbol ordering, #443 unified full and subset indexing, and #448 shared projected tile lookup and Jacobian helpers. | Verify packed and unpacked paths against the same edited-line query cases. Check color-relief stops and scene capture at the antimeridian separately. |
-| Bindings | #431 added Node disposal. #437 addressed Python and Apple cancellation and ref layers. #457 fixed Node worker lifetime and cancellation. #425 and #454 reused projection parsing. | Compare the camera helpers across bindings on the same extents, rounding boundaries and margins before moving them. |
+| Bindings | #431 added Node disposal. #437 addressed Python and Apple cancellation and ref layers. #457 fixed Node worker lifetime and cancellation. #425 and #454 reused projection parsing. #453 added per-source attribution and shared Python renderers across threads. | Compare the camera helpers across bindings on the same extents, rounding boundaries and margins before moving them. |
 | Runtime cost | #428 reduced allocations and constant evaluation. #430 kept unrelated glyph plans, #445 deferred heatmap buffers, #447 reduced boundary copies, and #452 reused scratch and streamed query JSON. | Measure symbol layout scan creation across tiles before changing the lifetime of a scan. Check whether departed tiles still contribute to progressive previews. |
 | Structure and size | #451 split reprojection code and moved `TileMatrixSet` into the projection crate. #434 and #446 reduced Wasm size. | Use the [Wasm measurements](../measurements/wasm-functions.md) and paired render times to evaluate further changes. |
 
@@ -25,12 +25,14 @@ The original audit covered `1c1751f` and `671f41c`. The table tracks the changes
 
 After #464 the settled frame shares straight RGBA pixels with the host. The next edit copies them only if another owner still holds a snapshot. The scroll shift and dirty rectangles describe changes since the previous output.
 
-`crates/core/src/retained.rs` owns the settled frame, bounded edit bookkeeping, integer scroll reuse and partial redraw. The caller still controls the camera, resource delivery and the full draw. [ADR 0004](../decisions/0004-reactivity.md) describes the host contract.
+`crates/core/src/frame_cache.rs` handles static prefixes, glyph delivery and invalidation. `crates/core/src/retained.rs` owns the settled frame, bounded edit bookkeeping, integer scroll reuse and partial redraw. The caller still controls the camera, resource delivery and the full draw. [ADR 0004](../decisions/0004-reactivity.md) describes the host contract.
 
 - A camera or scene change discards the prepared base, retained pixels and placement. An eligible integer pan can save the old frame and reuse the overlap after the camera change.
+- Only the ticket that prepared a static base may cancel it. A late cancellation must leave the new base and its reservation in place (`tests/output.rs`).
+- Switching glyph providers retires pending URLs and keeps the prefix below the first symbol (`tests/glyphs.rs`). A change to symbol layout or images also clears the matching history.
 - A glyph delivery keeps an eligible base below the first symbol. A URL that also changes scene content requires full invalidation.
 - GeoJSON and feature-state edits share the fallback to a full draw when any edit cannot be bounded. A state-dependent size requires both the old and the new painted extent.
-- A partial draw requires compatible dimensions, animation state and picking data. If symbol placement cannot be updated safely, the renderer discards the old frame and draws again.
+- The full and partial draw paths share one eligibility check per frame. A partial draw also requires compatible dimensions, animation state and picking data. If symbol placement cannot be updated safely, the renderer discards the old frame and draws again.
 
 The [paired Wasm replay](../measurements/vector-draw.md) covers full redraws, integer pans and geometry edits. The native tests also exercise the rectangle budget, the query index fallback and stale feature-state revisions.
 
