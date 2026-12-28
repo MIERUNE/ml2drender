@@ -43,9 +43,35 @@ asyncio.run(main())
 
 HTTP 404 means a missing resource (an empty vector tile, or a raster tile replaced by its parent). Other HTTP and network errors propagate as HTTPX exceptions. Resource URLs are used exactly as the style writes them, so make `glyphs`, `sprite` and TileJSON URLs absolute.
 
-One `httpx.AsyncClient` is shared by the renders in progress of a renderer and closed when none is left, with redirects enabled and HTTPX's default timeouts and connection limits. Resources within each stage are fetched concurrently. A failed or cancelled render cancels and awaits its outstanding loads that no other render waits for. Decoding and drawing still run synchronously on the calling thread; the asynchronous API covers resource I/O and encoding (on a thread, without the GIL).
+### Threads and event loops
 
-A `MapRenderer` keeps the resources and tiles it has decoded, so later images load only what is missing, for `cache_ttl` seconds. Renders of one renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them need is fetched once. Fetched bytes are not cached.
+Use `asyncio.gather` to draw several maps on one event loop. Set `max_workers` on the renderer to control where the CPU work runs.
+
+```python
+import asyncio
+
+renderer = ml2drender.MapRenderer(style, max_workers=2)
+tiles = [ml2drender.Tile(5, x, 12, tile_size=512) for x in range(26, 30)]
+images = await asyncio.gather(*(renderer.render_tile(t) for t in tiles))
+```
+
+| `max_workers` | Behavior per renderer and event loop |
+| --- | --- |
+| `0` (default) | Resource requests overlap. Native work runs on the calling thread, avoiding thread dispatch for small draws. |
+| `1` | One worker handles native work so the event loop can serve other tasks during a draw. |
+| `2` or more | Up to this many workers draw independent images in parallel. A single image still uses one worker. |
+
+Style compilation, resource discovery, decoding, rendering and tile export release the GIL. Workers use the event loop's default thread pool, so its size also limits parallelism. Image encoding runs separately in that pool. A cancelled draw waits for its current native operation to finish before releasing the core.
+
+Workers start on demand. Each keeps its own decoded resources under `cache_ttl` and `cache_tiles`. More workers can increase memory use and repeat decoding. Start with one worker for a responsive application and measure larger batches before increasing the limit.
+
+Loaders always run on the calling loop. Overlapping requests for the same URL on that loop share one download, even across workers. The renderer does not cache fetched bytes. The default loader opens an `httpx.AsyncClient` on the first request and closes it after the loop's last draw. It follows redirects and uses HTTPX's default timeouts and connection limits. A failed or cancelled draw cancels and awaits only the loads that no other draw needs.
+
+You can call a `MapRenderer` or its `ProjectedRenderer` from multiple threads. Concurrent event loops have separate workers and HTTP clients and may fetch the same URL independently. Between batches the renderer can reuse idle cores across threads, keeping at most `max(1, max_workers)` cores in total.
+
+### Custom loaders
+
+If you share a renderer across threads, your loader must work on all calling threads and event loops. Keep loop-bound objects such as an open `httpx.AsyncClient` on their own loop. The example below uses a single loop.
 
 For authentication, caching, custom timeouts or non-HTTP sources, pass an async `load_resource(url)` returning `bytes` or `None` for a missing resource. Raise for other failures; the exception propagates out of the render. The loader must allow concurrent calls and cancellation. For example, inside an async function, to reuse an authenticated client:
 
@@ -67,7 +93,7 @@ async with httpx.AsyncClient(headers={"Authorization": "Bearer ..."}, follow_red
 
 | | |
 |---|---|
-| `MapRenderer(style, load_resource=None, cache_ttl=300.0, cache_tiles="lru")` | A renderer of `style` (the style JSON as a `dict`), fixed for its life. `load_resource` is an optional async `load_resource(url) -> bytes \| None`. Decoded resources are reused by renders within `cache_ttl` seconds of when they started being kept; `0` disables reuse (and lowers peak memory), `math.inf` never expires. `cache_tiles` is what is kept when the last overlapping render finishes: the tile cache (`"lru"`), at most one overzoom vector parent per source (`"parent"`) or no tiles (`"none"`); the last two release layer buckets and keep the style, TileJSON, sprites and glyphs until `cache_ttl` expires. Not thread-safe. Requires asyncio. |
+| `MapRenderer(style, load_resource=None, cache_ttl=300.0, cache_tiles="lru", *, max_workers=0)` | A renderer of `style` (the style JSON as a `dict`), fixed for its life. `load_resource` is an optional async `load_resource(url) -> bytes \| None`. Decoded resources are reused by renders within `cache_ttl` seconds of when they started being kept; `0` disables reuse (and lowers peak memory), `math.inf` never expires. `cache_tiles` is what is kept when the last overlapping render finishes: the tile cache (`"lru"`), at most one overzoom vector parent per source (`"parent"`) or no tiles (`"none"`); the last two release layer buckets and keep the style, TileJSON, sprites and glyphs until `cache_ttl` expires. Requires asyncio. See [Threads and event loops](#threads-and-event-loops). |
 | `await renderer.render_view(view, *, global_state=None, feature_state=None)` | A `RenderedImage` of the Web Mercator camera `view`, after loading the resources it needs. Optional `global_state` (`dict`) and `feature_state` (sequence of `FeatureState`) override `["global-state", ...]` and `["feature-state", ...]` for this render. |
 | `await renderer.render_tile(tile, *, global_state=None, feature_state=None)` | A `RenderedImage` of the XYZ tile `tile`. Its labels are placed so that tiles join (see below). |
 | `await renderer.render(box, *, global_state=None, feature_state=None)` | A `RenderedImage` of the `LngLatBox` `box`. |
