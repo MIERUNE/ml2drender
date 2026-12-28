@@ -75,3 +75,55 @@ for count in 10000 100000; do
   node --expose-gc docs/measurements/first-edit.ts "$control" "$control/$wasm" "$wasm" 11 "$count"
 done
 ```
+
+## Retained output
+
+The Wasm binding used to copy the retained frame into a second full-size Wasm buffer before JavaScript copied it again. Sharing the retained pixels removes the first copy. Both builds already convert alpha only inside dirty rectangles.
+
+The [replay](retained-output.ts) moves a single circle over a fixed background at zoom 12 with queries enabled. Times below cover `session.render()` through RGBA delivery to JavaScript, excluding submission, presentation and canvas upload. Memory is the final size of each fresh instance's linear memory, which can grow but cannot shrink. It excludes JavaScript allocations.
+
+| View | Render before → after (ms, 50% background opacity) | Wasm before → after (MiB, all opacities) |
+| --- | ---: | ---: |
+| 512 × 512 | 0.146 → 0.118 | 4.69 → 3.63 |
+| 1024 × 1024 | 0.294 → 0.238 | 13.75 → 9.69 |
+| 2048 × 2048 | 0.839 → 0.526 | 34.00 → 17.94 |
+
+Build each revision with the Wasm command above and save the two binaries under separate names. Run the comparison three times from the repository root.
+
+```sh
+node docs/measurements/retained-output.ts before.wasm after.wasm
+```
+
+On macOS arm64 with Node 26.13.0 and Rust 1.100.1, each run alternated the order of the two builds and timed 32 frames after eight warmups. The table reports the median of the three medians. All 1,080 frame pairs matched byte for byte, including warmups and background opacities of 0%, 50% and 100%.
+
+### Both changes together
+
+A separate replay compared `d5350b44` with the same revision plus both changes. The renderer now converts alpha only in the repainted rectangles and shares the retained output with the Wasm binding. Each cell gives the median render time in milliseconds before → after, using the same procedure as above.
+
+| View | Transparent | 50% opacity | Opaque |
+| --- | ---: | ---: | ---: |
+| 512 × 512 | 0.115 → 0.080 | 0.323 → 0.085 | 0.127 → 0.114 |
+| 1024 × 1024 | 0.231 → 0.124 | 1.084 → 0.133 | 0.162 → 0.107 |
+| 2048 × 2048 | 0.898 → 0.410 | 4.318 → 0.491 | 0.691 → 0.409 |
+
+The largest gain came with a translucent background, where the old path divided color channels by alpha across the entire frame. At 2048 × 2048 the three medians for that case ranged from 4.229 to 4.348 ms before and 0.479 to 0.497 ms after. Linear memory matched the table above, and all 1,080 frame pairs matched byte for byte. This workload measures a small edit on a simple map. The speedup depends on the fraction of time spent delivering the frame.
+
+### Canvas updates
+
+With the Wasm package built, run `pnpm --filter demo-browser dev` and open `/replay/canvas.html`. The [browser replay](../../examples/browser/replay/canvas.ts) draws the same image on two 2D canvases. One receives the full frame. The other uses [the presenter](../../examples/browser/src/paint-frame.ts) to replace only the rectangles reported by the renderer. The replay drops one warmup frame, compares Canvas readbacks during warmup and every eighth frame, and alternates upload order.
+
+For one moving circle on a translucent background in Chrome 159 on macOS, the 2048 × 2048 case replaced about 573 pixels per move on average. Across 32 moves after eight warmups, full uploads averaged 0.90 ms and partial uploads about 0.01 ms. The latter is below the clock resolution for an individual call. These times cover synchronous Canvas calls only. JavaScript still receives a complete RGBA snapshot, and browser compositing is excluded.
+
+### Continuous pans
+
+The continuous demo uses a worker that transfers an ImageBitmap. A separate local comparison used the same demo worker and continuous view with a synthetic camera, a translucent background and one circle at zoom 12 and DPR 1. Each of two workers drew 48 frames at horizontal offsets of `(i % 16) * 8` pixels. The order alternated. Times run from the view request through bitmap presentation, excluding screen refresh. Each cell is the median of three runs after skipping the first eight frames per run.
+
+| Size | Before (ms) | After (ms) |
+| --- | ---: | ---: |
+| 512 × 512 | 1.5 | 0.2 |
+| 1024 × 1024 | 6.3 | 0.7 |
+| 2048 × 2048 | 22.2 | 2.9 |
+
+The baseline already shared retained output. Progressive rendering allocated fade state even when there were no symbols or raster layers. Allowing empty fade histories made these integer pans eligible for pixel reuse. Fractional movement and maps with visible labels or rasters still require a fresh draw.
+
+An alternative shifted the displayed canvas onto itself before uploading the edge strips. With identical Wasm builds at 2048 × 2048, this took 5.9 ms versus 2.5 ms with ImageBitmap. The demo keeps bitmap transfers for continuous navigation.

@@ -10,7 +10,7 @@ An edit or a pan should cost what it changes, not what the map contains. The ren
 
 ## What works today
 
-This section describes `b9534c9`. After the first interactive edit the renderer keeps the premultiplied pixels, placed labels and query records of the settled frame. The next small edit marks the old and new footprints of the changed features as dirty rectangles, clears them and draws every layer again inside them in style order.
+After the first interactive edit the renderer keeps the output pixels (straight RGBA), placed labels and query records of the settled frame. The next small edit marks the old and new footprints of the changed features as dirty rectangles. The renderer clears each rectangle before blending in premultiplied RGBA, replays the layers in style order and converts only that rectangle back to straight RGBA. The Wasm binding [shares the retained pixels](../measurements/edit-in-place.md#retained-output) until JavaScript copies the frame into an independent image. If a host keeps the Wasm output alive across a scroll, the renderer copies the pixels before modifying them.
 
 | Step | Pull request |
 | --- | --- |
@@ -77,7 +77,7 @@ Clipping to an exposed strip is not enough if the renderer still visits every fe
 
 ### Labels, projections and output
 
-Moving a label can change collisions far from the edit, so symbol layers need a rule for how far placement changes spread. Projected views need painted bounds in output space, including both sides of a seam. Finally, a partial redraw still copies a complete RGBA image to the host. Measure that copy and the canvas upload before adding a partial transfer.
+Moving a label can change collisions far from the edit, so symbol layers need a rule for how far placement changes spread. Projected views need painted bounds in output space, including both sides of a seam. A partial redraw still copies a complete RGBA image to the host. The [Canvas replay](../measurements/edit-in-place.md#canvas-updates) uses the changed rectangles to reduce uploads for stationary edits. The [continuous demo](../measurements/edit-in-place.md#continuous-pans) keeps bitmap transfers for navigation.
 
 ## Decision criteria
 

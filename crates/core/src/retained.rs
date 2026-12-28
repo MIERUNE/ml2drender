@@ -5,8 +5,9 @@
 //! Tile storage, cross-tile fade history and output buffer capacity have independent lifetimes.
 
 use super::{
-    FeatureIndex, FeatureStateKey, FrameTiles, HashMap, LayerType, MAX_DIRTY_STATES, RasterFades, Rc, RenderTile,
-    Renderer, ResolvedTiles, Source, TileId, Transform, expression, geojson, hash, mvt, query, render, style, symbol,
+    FeatureIndex, FeatureStateKey, FrameOutput, FrameTiles, FrameUpdate, HashMap, LayerType, MAX_DIRTY_STATES,
+    RasterFades, Rc, RenderTile, Renderer, ResolvedTiles, Source, TileId, Transform, expression, geojson, hash, mvt,
+    query, render, style, symbol,
 };
 
 const MAX_QUERY_ROWS: usize = 32;
@@ -32,10 +33,10 @@ pub(super) enum DirtyFeatures {
     Patched(Vec<(TileId, usize)>),
 }
 
-// Premultiplied settled frame retained across fixed-camera interactive edits.
+// Settled straight RGBA, ready to copy or scroll without another alpha conversion.
 // Never allocated on renderers that do not perform interactive edits or do not retain buckets.
 pub(super) struct RetainedFrame {
-    pixels: Vec<[u8; 4]>,
+    pixels: Rc<Vec<[u8; 4]>>,
     w: usize,
     h: usize,
     placed: symbol::fade::Placed,
@@ -46,6 +47,8 @@ pub(super) struct RetainedFrame {
     /// Disjoint physical-pixel rectangles `[x0, y0, x1, y1]` waiting to be redrawn.
     /// `None` means the retained pixels already match the current state.
     pub(super) dirty: Option<Vec<[usize; 4]>>,
+    /// Shift already applied to the retained pixels since the last output.
+    shift: [isize; 2],
     /// Edited sources and whether their tiles were patched in place (allowing O(1) delta query
     /// updates) or need a full per-layer query rebuild.
     pub(super) dirty_sources: HashMap<String, DirtyFeatures>,
@@ -68,9 +71,14 @@ pub(super) struct RetainedFrame {
 }
 
 impl RetainedFrame {
+    #[cfg(test)]
+    pub(super) fn rgba(&self) -> &[u8] {
+        self.pixels.as_flattened()
+    }
+
     /// A frame whose pixels match the current state.
     pub(super) fn settled(
-        pixels: Vec<[u8; 4]>,
+        pixels: Rc<Vec<[u8; 4]>>,
         (w, h): (usize, usize),
         placed: symbol::fade::Placed,
         query_layers: Option<Vec<Option<std::sync::Arc<query::LayerIndex>>>>,
@@ -85,6 +93,7 @@ impl RetainedFrame {
             query_layers,
             tile_id_indexes: HashMap::default(),
             dirty: None,
+            shift: [0, 0],
             dirty_sources: HashMap::default(),
             dirty_query_layers: HashMap::default(),
             layer_max_pad,
@@ -992,8 +1001,10 @@ impl Renderer {
         if rf.dirty.is_some()
             || !rf.dirty_sources.is_empty()
             || !rf.dirty_query_layers.is_empty()
-            || self.fades.is_some()
-            || self.raster_fades.is_some()
+            // A progressive host creates both clocks even for solid vector layers.
+            // Only scroll when neither clock has any history to advance.
+            || self.fades.as_ref().is_some_and(|f| f.has_history())
+            || self.raster_fades.as_ref().is_some_and(|f| f.pending || !f.rendered.is_empty() || !f.active.is_empty())
             || !self.can_record_dirty_on(&rf)
         {
             return false;
@@ -1009,13 +1020,14 @@ impl Renderer {
             let dst_start = dst_y * w + dst_x0;
             pixels.copy_within(src_start..src_start + copy_w, dst_start);
         };
+        let pixels = Rc::make_mut(&mut rf.pixels);
         if sy > 0 {
             for dst_y in (ay..h).rev() {
-                shift_row(&mut rf.pixels, dst_y - ay, dst_y);
+                shift_row(pixels, dst_y - ay, dst_y);
             }
         } else {
             for dst_y in 0..(h - ay) {
-                shift_row(&mut rf.pixels, dst_y + ay, dst_y);
+                shift_row(pixels, dst_y + ay, dst_y);
             }
         }
         let mut rects = Vec::with_capacity(2);
@@ -1033,6 +1045,7 @@ impl Renderer {
         } else if sx < 0 {
             rects.push([w - ax, y_lo, w, y_hi]);
         }
+        rf.shift = [sx, sy];
         rf.tile_id_indexes.clear();
         // Another set of tiles is in view, with other borders.
         rf.dems.clear();
@@ -1056,14 +1069,16 @@ impl Renderer {
         clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
         index: Option<Box<FeatureIndex>>,
-    ) -> Vec<u8> {
+    ) -> FrameOutput {
         let rects = rf.dirty.take().unwrap_or_default();
         let dirty_sources = std::mem::take(&mut rf.dirty_sources);
         let dirty_query_layers = std::mem::take(&mut rf.dirty_query_layers);
         let (w, h) = (rf.w, rf.h);
         let ctx = self.ctx_for(&self.transform);
         ctx.reuse_dem_tiles(std::mem::take(&mut rf.dems));
-        let mut target = render::raster::Target::from_pixels(w, h, std::mem::take(&mut rf.pixels));
+        // The host normally releases its output before drawing again.
+        let pixels = Rc::make_mut(&mut rf.pixels);
+        let mut target = render::raster::Target::from_pixels(w, h, std::mem::take(pixels));
         let mut frame = FrameTiles::default();
         let clear_px = clear.unwrap_or_default();
         // With no dirty pixels, the previous raster cover is still visible but
@@ -1076,7 +1091,8 @@ impl Renderer {
             }
         }
         let start_layer = usize::from(clear.is_some());
-        for rect in rects {
+        // Clear before blending so no operation reads straight RGBA as premultiplied.
+        for &rect in &rects {
             let [x0, y0, x1, y1] = rect;
             for y in y0..y1 {
                 let row = y * w;
@@ -1145,6 +1161,7 @@ impl Renderer {
                     _ => {}
                 }
             }
+            target.finish_clip(clear.is_some());
         }
         rf.dems = ctx.take_dem_tiles();
         if let Some(mut next_index) = index {
@@ -1275,13 +1292,9 @@ impl Renderer {
             rf.query_layers = None;
             self.feature_index = None;
         }
-        let rgba = if clear.is_some() {
-            debug_assert!(target.px.iter().all(|p| p[3] == 255));
-            target.px.as_flattened().to_vec()
-        } else {
-            render::raster::Target::from_pixels(w, h, target.px.clone()).into_unpremultiplied()
-        };
-        rf.pixels = target.px;
+        *pixels = target.px;
+        let update = FrameUpdate { shift: std::mem::take(&mut rf.shift), rects };
+        let rgba = FrameOutput::Retained(Rc::clone(&rf.pixels), Some(update));
         self.retained_frame = Some(rf);
         self.last_frame_used_depth = false;
         rgba

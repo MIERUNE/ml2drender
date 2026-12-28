@@ -1,7 +1,7 @@
 // Replay identical views in two builds. Only render() is timed. See vector-draw.md.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createMapSession, type StyleSpecification } from '../../packages/ml2drender/src/index.ts';
+import { createMapSession, getFrameUpdate, type StyleSpecification } from '../../packages/ml2drender/src/index.ts';
 
 const modules = process.argv.slice(2, 4).map(path => new WebAssembly.Module(readFileSync(path)));
 assert.equal(modules.length, 2);
@@ -53,6 +53,8 @@ for (const mode of ['full', 'scroll', 'edit']) for (const queryable of [false, t
   const sessions = modules.map(wasm => createMapSession({
     wasm, immutable: true, queryable, progressive: false, cache: { ttlMs: Infinity },
   }));
+  const prior: (symbol | undefined)[] = [];
+  const incremental = [0, 0];
   const fixed = style(0);
   const times: number[][] = [[], []];
   try {
@@ -72,13 +74,20 @@ for (const mode of ['full', 'scroll', 'edit']) for (const queryable of [false, t
           ? s.presented.getSnapshot()!.queryRenderedFeatures([[206, 213], [294, 292]]).features.map(f => [f.layer.id, f.id])
           : [];
         if (queryable) assert(hits.length > 0);
-        return { pixels: frame.image.data, hits };
+        const update = getFrameUpdate(frame.image);
+        if (update?.previous) {
+          assert.equal(update.previous, prior[k]);
+          incremental[k]++;
+        }
+        prior[k] = update?.token;
+        const hint = update && [update.dx, update.dy, update.rects, !!update.previous];
+        return { pixels: frame.image.data, hits, hint };
       }
       const first = (i + reverse) % 2;
       assert.deepEqual(await draw(first), await draw(1 - first));
     }
     const changes = times[0].map((ms, i) => (times[1][i] / ms - 1) * 100);
-    console.log(JSON.stringify({ mode, queryable, ms: times.map(median), pairedPercent: median(changes) }));
+    console.log(JSON.stringify({ mode, queryable, incremental, ms: times.map(median), pairedPercent: median(changes) }));
   } finally {
     for (const s of sessions) s.dispose();
   }

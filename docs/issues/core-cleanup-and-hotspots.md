@@ -23,6 +23,8 @@ The original audit covered `1c1751f` and `671f41c`. The table tracks the changes
 
 ## Frame invalidation
 
+After #464 the settled frame shares straight RGBA pixels with the host. The next edit copies them only if another owner still holds a snapshot. The scroll shift and dirty rectangles describe changes since the previous output.
+
 `crates/core/src/retained.rs` owns the settled frame, bounded edit bookkeeping, integer scroll reuse and partial redraw. The caller still controls the camera, resource delivery and the full draw. [ADR 0004](../decisions/0004-reactivity.md) describes the host contract.
 
 - A camera or scene change discards the prepared base, retained pixels and placement. An eligible integer pan can save the old frame and reuse the overlap after the camera change.

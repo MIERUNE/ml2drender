@@ -29,6 +29,10 @@ Times are medians of six process medians. The last column takes the percentage c
 
 The timer covers `session.render()` only. Submission, presentation, picking and assertions are outside it. This workload has no network, labels, raster tiles or projected views. Matching builds can share a bug, so the native redraw tests also compare reused frames against fresh renders.
 
+## Presentation updates
+
+After #464 the script also compares the pixel shift, dirty rectangles and presence of a predecessor for each image. It checks the predecessor against the previous output of the same renderer. The `incremental` counts include warmup frames. The timings above predate this extension.
+
 ## Reproduction
 
 Use Rust 1.100.1 and Node 26.13.0 on macOS arm64 to match the original run. In each checkout run `pnpm build:wasm` and save `packages/ml2drender/wasm/ml2drender_wasm.wasm` as `base.wasm` or `head.wasm` in a scratch directory. Run the replay from the refactored checkout with `RESULTS` set to that directory.

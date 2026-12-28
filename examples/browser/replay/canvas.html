@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Incremental Canvas replay</title>
+<style>
+  body { margin: 2rem; font-family: system-ui, sans-serif }
+  pre { overflow: auto; line-height: 1.6 }
+  canvas { width: min(100%, 32rem) }
+</style>
+<h1>Canvas update replay</h1>
+<p>Moving one circle on a translucent background. A full redraw checks the partial updates, including a skipped frame.</p>
+<pre id="report">Running…</pre>
+<canvas></canvas>
+<script type="module" src="./canvas.ts"></script>
