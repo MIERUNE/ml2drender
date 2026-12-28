@@ -452,9 +452,9 @@ class MapRenderer:
         style: dict[str, Any],
         load_resource: Loader | None = None,
         cache_ttl: float = 300.0,
+        *,
         cache_tiles: TileRetention = "lru",
         source_filters: Mapping[str, Any] | None = None,
-        *,
         max_workers: int = 0,
     ) -> None:
         if not isinstance(style, dict) or not isinstance(style.get("layers"), list):

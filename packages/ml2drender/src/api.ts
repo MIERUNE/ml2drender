@@ -209,7 +209,7 @@ export interface RenderOptions {
   /** Values for `["global-state", key]`; omitted keys fall back to the style's `state` defaults. */
   globalState?: Record<string, unknown>;
   /** Values for `["feature-state", key]` on matching features. */
-  featureState?: FeatureState[];
+  featureState?: readonly FeatureState[];
   /** Abort in-flight resource fetches and skip rendering if aborted before drawing starts. */
   signal?: AbortSignal;
 }
@@ -243,11 +243,11 @@ export interface ProjectedRenderer {
    * Project `[lng, lat]` (degrees) into CRS units (`[x, y]`), or `null` where the CRS has no point
    * (e.g. the far side of an orthographic or geostationary view).
    */
-  project(lngLat: [lng: number, lat: number]): [x: number, y: number] | null;
+  project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /**
    * Unproject CRS units `[x, y]` into `[lng, lat]` (degrees), or `null` where the inverse has no point.
    */
-  unproject(xy: [x: number, y: number]): [lng: number, lat: number] | null;
+  unproject(xy: readonly [x: number, y: number]): [lng: number, lat: number] | null;
   /**
    * Fetch the data of `tile.source` and return it in tile `z/x/y` of the CRS's grid, for MapLibre GL JS to draw the
    * style in the CRS from (see `toStyle`), not a picture of the map:
