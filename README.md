@@ -280,6 +280,35 @@ await update({ style, view, globalState: { selectedId } });
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 
+#### Draw on a canvas in the browser
+
+`attachMapCanvas` from `@ml2drender/wasm` replaces the drawing loop above. It also adds pan, zoom and rotation
+by pointer, touch, wheel and keyboard. Your application still owns the view and submits every change.
+Give the canvas a size in CSS.
+
+```ts
+import { attachMapCanvas, createMapSession, type View } from '@ml2drender/wasm';
+
+const session = createMapSession();
+let view: View = { center: [139.7, 35.7], zoom: 9, width: 1, height: 1 };
+
+async function setView(next: View) {
+  view = next;
+  const result = await session.submit({ style, view });
+  if (result.status === 'rejected') console.error(result.diagnostics);
+}
+
+const map = attachMapCanvas(session, canvas, {
+  getView: () => view,
+  onViewChange: setView,
+  onResize: size => setView({ ...view, ...size }), // Also called once at the start.
+});
+// In component cleanup, call map.dispose() and session.dispose().
+```
+
+Return the view you submitted last from `getView`. Without it, gestures start from the last displayed frame,
+which can still have the size from before a resize. Leave out `onViewChange` for a map without navigation.
+
 #### Skip unchanged sources
 
 Pass `sourceVersions: { points: version }` on a snapshot or an individual overlay to skip
