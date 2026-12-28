@@ -6,8 +6,8 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-fn error(e: ml2drender::Error) -> PyErr {
-    PyRuntimeError::new_err(e.to_string())
+fn error(e: impl Into<ml2drender::Error>) -> PyErr {
+    PyRuntimeError::new_err(e.into().to_string())
 }
 
 /// A style fixed at creation, drawn for a view (`set_view` or `set_projected_view`) once the

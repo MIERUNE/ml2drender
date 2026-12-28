@@ -26,8 +26,11 @@ mod ellipsoid;
 mod grids;
 mod perspective;
 mod projjson;
+mod tile_matrix;
 mod transverse_mercator;
 mod world;
+
+pub use tile_matrix::{TileMatrix, TileMatrixSet};
 
 /// Numerical kernels shared with the renderer's globe camera.
 #[doc(hidden)]

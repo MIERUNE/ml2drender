@@ -101,6 +101,12 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl From<ml2d_projection::Error> for Error {
+    fn from(e: ml2d_projection::Error) -> Self {
+        Error::Unsupported(e.to_string())
+    }
+}
+
 /// A resource the host must fetch and hand back via [`Renderer::provide`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Resource {
