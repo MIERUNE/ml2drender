@@ -2165,17 +2165,12 @@ impl Renderer {
             }
             _ => {
                 // The Mercator picture of the source, warped.
-                let layer =
-                    style::Style::parse(serde_json::json!({"layers": [{"id": id, "type": "raster", "source": id}]}))
-                        .layers
-                        .remove(0);
                 let t = &self.transform;
                 let [mw, mh] = t.pixel_size();
                 let mut picture = render::raster::Target::new(mw, mh);
                 let ctx = self.ctx();
-                if let Some(params) = render::raster_layer::RasterParams::new(&layer, &ctx) {
-                    self.draw_raster(&mut picture, &params, &ctx, src, 0, None);
-                }
+                let params = render::raster_layer::RasterParams::default_paint();
+                self.draw_raster(&mut picture, &params, &ctx, src, 0, None);
                 let mut out = render::raster::Target::new(warp.size[0], warp.size[1]);
                 warp.composite(&mut picture, t, &mut out);
                 encode_png(&crop(out.into_unpremultiplied(), warp.size[0], warp.margin), w as u32, h as u32)
@@ -2232,13 +2227,109 @@ impl Renderer {
         // The pieces of polygons the source tiles cut, by layer and properties (ids need not be the
         // same in each tile), with the longest segment of their tiles and their id if they share it.
         struct CutPolygon {
-            properties: expression::Properties,
             rings: Vec<Vec<[f64; 2]>>,
             segment: f64,
             id: Option<u64>,
         }
+        struct CutKey(usize, std::sync::Arc<expression::Object>);
+        fn is_json_value(value: &expression::Value) -> bool {
+            matches!(
+                value,
+                expression::Value::Null
+                    | expression::Value::Bool(_)
+                    | expression::Value::Number(_)
+                    | expression::Value::String(_)
+                    | expression::Value::Array(_)
+                    | expression::Value::Object(_)
+            )
+        }
+        fn hash_object(obj: &expression::Object, state: &mut impl std::hash::Hasher) {
+            use std::hash::{Hash, Hasher};
+            let mut acc = 0u64;
+            for (k, v) in obj.iter() {
+                let mut entry = hash::FxHasher::default();
+                k.hash(&mut entry);
+                hash_value(v, &mut entry);
+                acc = acc.wrapping_add(entry.finish());
+            }
+            obj.len().hash(state);
+            acc.hash(state);
+        }
+        fn eq_object(a: &expression::Object, b: &expression::Object) -> bool {
+            a.len() == b.len() && a.iter().all(|(k, va)| b.get(k.as_ref()).is_some_and(|vb| eq_value(va, vb)))
+        }
+        fn hash_value(value: &expression::Value, state: &mut impl std::hash::Hasher) {
+            use std::hash::Hash;
+            match value {
+                expression::Value::Null => 0u8.hash(state),
+                expression::Value::Bool(b) => {
+                    1u8.hash(state);
+                    b.hash(state);
+                }
+                expression::Value::Number(n) if n.is_finite() => {
+                    2u8.hash(state);
+                    (if *n == 0.0 { 0.0f64.to_bits() } else { n.to_bits() }).hash(state);
+                }
+                expression::Value::Number(_) => 0u8.hash(state),
+                expression::Value::String(s) => {
+                    3u8.hash(state);
+                    s.hash(state);
+                }
+                expression::Value::Array(items) => {
+                    4u8.hash(state);
+                    items.len().hash(state);
+                    for item in items.iter() {
+                        hash_value(item, state);
+                    }
+                }
+                expression::Value::Object(entries) => {
+                    5u8.hash(state);
+                    hash_object(entries, state);
+                }
+                other => {
+                    6u8.hash(state);
+                    other.to_json().to_string().hash(state);
+                }
+            }
+        }
+        fn eq_value(a: &expression::Value, b: &expression::Value) -> bool {
+            match (a, b) {
+                (expression::Value::Null, expression::Value::Null) => true,
+                (expression::Value::Null, expression::Value::Number(n))
+                | (expression::Value::Number(n), expression::Value::Null) => !n.is_finite(),
+                (expression::Value::Bool(a), expression::Value::Bool(b)) => a == b,
+                (expression::Value::Number(a), expression::Value::Number(b)) => {
+                    if a.is_finite() && b.is_finite() {
+                        a == b
+                    } else {
+                        !a.is_finite() && !b.is_finite()
+                    }
+                }
+                (expression::Value::String(a), expression::Value::String(b)) => a == b,
+                (expression::Value::Array(a), expression::Value::Array(b)) => {
+                    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| eq_value(x, y))
+                }
+                (expression::Value::Object(a), expression::Value::Object(b)) => {
+                    std::sync::Arc::ptr_eq(a, b) || eq_object(a, b)
+                }
+                (a, b) if !is_json_value(a) && !is_json_value(b) => a.to_json() == b.to_json(),
+                _ => false,
+            }
+        }
+        impl PartialEq for CutKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0 && (std::sync::Arc::ptr_eq(&self.1, &other.1) || eq_object(&self.1, &other.1))
+            }
+        }
+        impl Eq for CutKey {}
+        impl std::hash::Hash for CutKey {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.0.hash(state);
+                hash_object(&self.1, state);
+            }
+        }
         let mut layers: Vec<mvt::Layer> = Vec::new();
-        let mut cut = hash::IndexMap::<(usize, String), CutPolygon>::default();
+        let mut cut = hash::IndexMap::<CutKey, CutPolygon>::default();
         for (rt, tl, _) in self.tile_layers(src) {
             let n = (1u64 << rt.canonical.z) as f64;
             let segment = 1.0 / n / 32.0;
@@ -2282,10 +2373,8 @@ impl Renderer {
                     if crosses_edge {
                         // Merge cut pieces below so the tile boundaries add no edges.
                         let props = f.properties.to_object();
-                        let key = expression::Value::Object(props.clone()).to_json().to_string();
                         let id = f.id.as_ref().and_then(mvt::FeatureId::wire_id);
-                        let entry = cut.entry((index, key)).or_insert_with(|| CutPolygon {
-                            properties: expression::Properties::Object(props),
+                        let entry = cut.entry(CutKey(index, props)).or_insert_with(|| CutPolygon {
                             rings: Vec::new(),
                             segment,
                             id,
@@ -2309,7 +2398,8 @@ impl Renderer {
                 }
             }
         }
-        for ((index, _), polygon) in cut {
+        for (CutKey(index, props), polygon) in cut {
+            let properties = expression::Properties::Object(props);
             // A feature for each polygon of the union, so that separate features stay apart.
             for shape in union(polygon.rings) {
                 let geometry = warp.project(mvt::GeomType::Polygon, shape, polygon.segment, EXTENT, BUFFER);
@@ -2317,7 +2407,7 @@ impl Renderer {
                     layers[index].features.push(mvt::Feature {
                         id: polygon.id.map(mvt::FeatureId::Mvt),
                         ty: mvt::GeomType::Polygon,
-                        properties: polygon.properties.clone(),
+                        properties: properties.clone(),
                         geometry: mvt::Geometry::Ready(geometry),
                     });
                 }
