@@ -3799,6 +3799,7 @@ impl Renderer {
             };
             src.other_density.clear();
             src.tiles.retain(|id, _| Some(*id) == parent);
+            src.stale_tiles.retain(|id| Some(*id) == parent);
             src.last_used.get_mut().retain(|id, _| Some(*id) == parent);
             src.clear_derived();
         }
@@ -3815,6 +3816,7 @@ impl Renderer {
             if !evicted.is_empty() {
                 src.tiles.retain(|id, _| !evicted.contains(id));
                 src.other_density.retain(|id, _| !evicted.contains(id));
+                src.stale_tiles.retain(|id| !evicted.contains(id));
                 slices.retain(|(data, _), _| !evicted.contains(data));
             }
             // A child can own a full set of geometry buckets even when
@@ -4800,6 +4802,7 @@ impl Renderer {
                         if src.stale_tiles.remove(&t) {
                             // Drop what was built from the expired tile, in either density.
                             other.remove(&t);
+                            src.slice_last_used.get_mut().retain(|&(data, _), _| data != t);
                             src.vector_layers.get_mut().retain(|&(data, _, _), _| data != t);
                             src.geojson_tile_rows.get_mut().remove(&t);
                             src.buckets.get_mut().retain(|&(data, _, _), _| data != t);
