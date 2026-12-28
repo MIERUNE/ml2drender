@@ -79,6 +79,20 @@ The first two rows are cases of `pnpm bench`, which draws one tile at a time. Th
 
 The LAEA difference depends on where allocations happen to fall. Of ten combinations of size and margin, only margins 56 and 64 at 256 px changed. The count applies to Wasm only. A native host can drop a renderer on another thread, where a thread-local count or flag would go wrong. `tests/shared-instance.ts` checks that waiting renderers hold no output. The driver with simulated delays is not checked in.
 
+## Characters loaded ahead of time
+
+One new character is enough to wait, so keeping the most frequent ones does little. A broad set does more. The same sequences ran with `overlapGlyphs`, shared caches and a simulated lognormal delay per request (median 50 ms). In the second variant, a background request that takes 300 ms brings the characters of JIS X 0208 level 1 and its non-kanji rows for both fonts, and `preloadGlyphs` adds them 512 at a time. All images were identical.
+
+| | Without | Preloaded |
+| --- | ---: | ---: |
+| Draws that waited for glyphs | 61% | 26% |
+| Mean draw over 5 / 10 / 50 / 200 (ms) | 147.1 / 134.5 / 132.2 / 128.8 | 132.7 / 117.9 / 115.1 / 113.0 |
+| Mean draw over 200, eight at a time (ms) | 220.9 | 214.6 |
+| Linear memory, one / eight at a time (MiB) | 26.3 / 33.0 | 32.2 / 37.5 |
+| Glyph responses over 200 draws (MB) | 1.6 | 5.4 + 0.2 |
+
+Decoding took about 3 ms in total. The first draw did not benefit, and the time saved by the tenth ranged from 40 to 294 ms. In traffic it does not pay off within 200 draws. The set fits in the default `glyphBytes` of 8 MiB with little room left. An instance that lives for a few draws only pays for the download.
+
 ## Limits
 
 This is one machine (macOS arm64, Node 26.13.0) and one family of styles with a common sprite. Styles with separate sprites need a larger `spriteBytes`: the 8 MiB default holds one pair of these sheets. CPU time and isolate lifetime on a deployed service still have to be measured there. Fetching glyphs earlier, in parallel with other work, is a separate problem that no cache of this kind solves.

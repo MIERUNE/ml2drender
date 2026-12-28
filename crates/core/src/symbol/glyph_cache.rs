@@ -1,7 +1,7 @@
 //! Glyphs shared by renderers on one thread, so that short-lived renderers do not fetch the same
 //! characters again.
 
-use super::glyphs::Glyph;
+use super::glyphs::{Glyph, parse};
 use crate::hash::HashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -61,6 +61,45 @@ impl GlyphCache {
     /// Estimated size in bytes, without glyphs that only renderers still hold.
     pub fn size(&self) -> usize {
         self.0.borrow().size
+    }
+
+    /// Add the answer to a request for `cps` before any text needs them. `url` is the style's `glyphs`
+    /// URL. Those absent from the PBF are remembered as missing from the font. Characters already known
+    /// stay as they are, and nothing is evicted: stops at the first that does not fit and returns false.
+    /// The first of `cps` are kept longest when space runs out later.
+    pub fn preload(&self, url: &str, stack: &str, cps: &[u32], pbf: &[u8]) -> bool {
+        let glyphs = parse(pbf, &cps.iter().copied().collect());
+        let key = (url.to_owned(), stack.to_owned());
+        let mut store = self.0.borrow_mut();
+        let Store { fonts, limit, size, clock } = &mut *store;
+        let mut font = fonts.remove(&key).unwrap_or_else(|| {
+            *size += font_size(&key);
+            Default::default()
+        });
+        let (mut added, mut fits) = (vec![], true);
+        for &cp in cps {
+            if let std::collections::hash_map::Entry::Vacant(slot) = font.entry(cp) {
+                let entry = Entry { glyph: glyphs.get(&cp).cloned(), used: 0 };
+                fits = *size + entry.size() <= *limit;
+                if !fits {
+                    break;
+                }
+                *size += entry.size();
+                slot.insert(entry);
+                added.push(cp);
+            }
+        }
+        // A time for each, so that they are not all evicted together.
+        for cp in added.iter().rev() {
+            *clock += 1;
+            font.get_mut(cp).unwrap().used = *clock;
+        }
+        if font.is_empty() {
+            *size -= font_size(&key);
+        } else {
+            fonts.insert(key, font);
+        }
+        fits
     }
 
     /// Calls `found` with each of `cps` that has been looked up in the font.
@@ -163,6 +202,67 @@ mod tests {
         cache.clone().clear();
         assert!(known(&cache, "u", "A").is_empty());
         assert_eq!(cache.size(), 0);
+    }
+
+    #[test]
+    fn preloaded_glyphs_never_evict_and_leave_one_by_one() {
+        let varint = |mut n: usize| {
+            let mut out = vec![];
+            while n > 127 {
+                out.push(n as u8 | 128);
+                n >>= 7;
+            }
+            out.push(n as u8);
+            out
+        };
+        let message = |field: u8, body: &[u8]| [vec![field << 3 | 2], varint(body.len()), body.to_vec()].concat();
+        // Glyphs of 1 x 1 pixels with a border of 3.
+        let pbf = |ids: std::ops::Range<u8>| {
+            let glyphs: Vec<u8> = ids
+                .flat_map(|id| {
+                    let head = [vec![8, id], message(2, &[7; 49])].concat();
+                    message(3, &[head, vec![24, 1, 32, 1, 40, 0, 48, 0, 56, 1]].concat())
+                })
+                .collect();
+            message(1, &glyphs)
+        };
+        let cps: Vec<u32> = (1..41).collect();
+        let all = GlyphCache::new(1 << 20);
+        assert!(all.preload("u", "A", &cps, &pbf(1..41)));
+        assert_eq!(known(&all, "u", "A").len(), 40);
+        let full = all.size();
+        assert!(all.preload("u", "A", &cps, &pbf(1..41)), "known glyphs take no space");
+        assert_eq!(all.size(), full);
+
+        let cache = GlyphCache::new(full / 2);
+        cache.insert("u", "A", std::iter::once((90, glyph(10))));
+        assert!(!cache.preload("u", "A", &cps, &pbf(1..41)));
+        assert!(cache.size() <= full / 2);
+        let before: Vec<_> = known(&cache, "u", "A").iter().map(|k| k.0).collect();
+        assert!(before.contains(&1) && before.contains(&90) && !before.contains(&40), "{before:?}");
+
+        // Later text pushes out the end of the list, not all of it.
+        let cache = GlyphCache::new(full + 100);
+        assert!(cache.preload("u", "A", &cps, &pbf(1..41)));
+        cache.insert("u", "B", std::iter::once((1, glyph(200))));
+        let left = known(&cache, "u", "A");
+        assert!(left.len() > 25 && left.iter().any(|k| k.0 == 1) && left.iter().all(|k| k.0 != 40), "{left:?}");
+    }
+
+    #[test]
+    fn preloading_remembers_what_the_font_lacks() {
+        let cache = GlyphCache::new(1 << 20);
+        cache.insert("u", "A", std::iter::once((5, glyph(10))));
+        // An empty answer: none of these exist, but what is known stays.
+        assert!(cache.preload("u", "A", &[7, 5, 6, 7], &[]));
+        assert_eq!(known(&cache, "u", "A"), [(5, true), (6, false), (7, false)]);
+        // Entries for missing characters count too, and those left out remain unknown.
+        let small = GlyphCache::new(font_size(&("u".into(), "A".into())) + ENTRY_BYTES);
+        assert!(!small.preload("u", "A", &[7, 6], &[]));
+        assert_eq!(known(&small, "u", "A"), [(7, false)]);
+        let none = GlyphCache::new(10);
+        assert!(!none.preload("u", "A", &[7], &[]));
+        assert_eq!(none.size(), 0);
     }
 
     #[test]
