@@ -55,7 +55,7 @@ def draw_tile(tile):
 image = await asyncio.to_thread(draw_tile, ml2drender.Tile(5, 28, 12, tile_size=512))
 ```
 
-Overlapping draws on one event loop share a core and in-flight resource requests. The default loader opens one `httpx.AsyncClient` per active loop and closes it after that loop's last draw. It follows redirects and uses HTTPX's default timeouts and connection limits. A failed or cancelled draw cancels and awaits only the loads that no other draw needs.
+Overlapping draws on one event loop share a core and in-flight resource requests. The default loader opens an `httpx.AsyncClient` on the first request in each active loop and closes it after that loop's last draw. Fully cached draws skip client creation. It follows redirects and uses HTTPX's default timeouts and connection limits. A failed or cancelled draw cancels and awaits only the loads that no other draw needs.
 
 Concurrent loops use separate cores and can fetch the same URL independently. Each additional active loop can therefore increase peak memory. Between draws the renderer keeps at most one idle core, so sequential calls can reuse decoded resources even when the thread changes. The usual `cache_ttl` and `cache_tiles` limits apply. The renderer does not cache fetched bytes.
 

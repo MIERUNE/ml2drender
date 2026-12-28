@@ -7,6 +7,7 @@ import math
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Barrier, BrokenBarrierError, Event, Thread
+from unittest.mock import patch
 
 import httpx
 import ml2drender
@@ -176,6 +177,40 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(loaded), loads)
         with self.assertRaises(ValueError):
             ml2drender.MapRenderer(STYLE, cache_ttl=-1)
+
+    @unittest.skipUnless(hasattr(asyncio, "eager_task_factory"), "requires Python 3.12")
+    async def test_eager_cached_load(self):
+        loop = asyncio.get_running_loop()
+        previous = loop.get_task_factory()
+        view = ml2drender.View((140, 37), 4, 64, 32)
+        expected = await render(STYLE, view, load)
+        renderer = ml2drender.MapRenderer(STYLE, load)
+        try:
+            loop.set_task_factory(asyncio.eager_task_factory)
+            self.assertEqual((await renderer.render_view(view)).data, expected)
+            self.assertEqual((await renderer.render_view(view)).data, expected)
+        finally:
+            loop.set_task_factory(previous)
+
+    async def test_http_client_created_only_for_missing_resources(self):
+        renderer = ml2drender.MapRenderer({"version": 8, "sources": {}, "layers": []})
+        with patch.object(httpx, "AsyncClient", side_effect=AssertionError("no resource requests")):
+            for _ in range(2):
+                await renderer.render_tile(tile(1, 0, 0))
+
+    async def test_failed_native_provide_discards_core(self):
+        create = ml2drender._native.Renderer
+        renderer = ml2drender.MapRenderer(STYLE, load)
+        view = ml2drender.View((140, 37), 4, 64, 32)
+        expected = await render(STYLE, view, load)
+        with patch.object(ml2drender._native, "Renderer", side_effect=create) as factory:
+            with (
+                patch.object(create, "provide", side_effect=RuntimeError("failed to provide")),
+                self.assertRaisesRegex(RuntimeError, "failed to provide"),
+            ):
+                await renderer.render_view(view)
+            self.assertEqual((await renderer.render_view(view)).data, expected)
+            self.assertEqual(factory.call_count, 2)
 
     async def test_idle_core_moves_between_threads(self):
         style = copy.deepcopy(STYLE)

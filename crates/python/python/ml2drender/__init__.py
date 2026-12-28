@@ -587,16 +587,14 @@ class MapRenderer:
         core_failed = False
         try:
             load = self._load
-            if load is None:
-                if batch.client is None:
-                    batch.client = httpx.AsyncClient(follow_redirects=True)
-                load = functools.partial(_fetch, batch.client)
             # Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents. Other renders
             # move the core's view while this one awaits resources, so each round sets it again.
             round = 0
             g_state = None if state is None else state.global_state
             f_state = None if state is None else state.feature_state
             while True:
+                if slot.failed:
+                    raise RuntimeError("another render failed in the native renderer")
                 core_failed = True
                 if isinstance(view, _CoreBox):
                     native.set_projected_view(*view)
@@ -616,8 +614,14 @@ class MapRenderer:
                     break
                 if round >= 32:
                     raise RuntimeError("resource requests did not settle")
-                loads = [self._share_load(slot, url, ticket, load) for url in urls]
+                if load is None:
+                    if batch.client is None:
+                        batch.client = httpx.AsyncClient(follow_redirects=True)
+                    load = functools.partial(_fetch, batch.client)
+                loads = []
                 try:
+                    for url in urls:
+                        loads.append(self._share_load(slot, url, ticket, load))
                     # Unlike gather, wait leaves the loads running when this render is cancelled.
                     done, _ = await asyncio.wait([s.task for s in loads], return_when=asyncio.FIRST_EXCEPTION)
                     for task in done:
@@ -643,8 +647,8 @@ class MapRenderer:
             return native.render(oldest), tuple(Attribution(*entry) for entry in native.attributions())
         except BaseException:
             # Only discard the core if a native call itself failed and may have left it inconsistent.
-            if core_failed and batch.current is slot:
-                batch.current = None
+            if core_failed:
+                slot.failed = True
             raise
         finally:
             del slot.tickets[ticket]
@@ -666,16 +670,27 @@ class MapRenderer:
                 data = await load(url)
                 # A loader can swallow cancellation. A detached load must never
                 # write into a core that another loop may have acquired.
-                if slot.pending.get(url) is not shared:
+                if slot.pending.get(url) is not shared or slot.failed:
                     return
-                slot.native.set_ticket(shared.ticket)
-                slot.native.provide(url, data)
+                try:
+                    slot.native.set_ticket(shared.ticket)
+                    slot.native.provide(url, data)
+                except BaseException:
+                    slot.failed = True
+                    raise
             finally:
                 if slot.pending.get(url) is shared:
                     del slot.pending[url]
 
-        shared.task = asyncio.create_task(complete())
+        # With an eager task factory complete() can also finish inside create_task().
         slot.pending[url] = shared
+        coro = complete()
+        try:
+            shared.task = asyncio.create_task(coro)
+        except BaseException:
+            coro.close()
+            slot.pending.pop(url, None)
+            raise
         return shared
 
     def _acquire(self, batch: "_Batch") -> "_Slot":
@@ -684,7 +699,7 @@ class MapRenderer:
         now = time.monotonic()
         slot = batch.current
         if slot is not None and (
-            slot.uses >= _OVERLAP_RENDERS if self._ttl == 0 else now - slot.created_at >= self._ttl
+            slot.failed or (slot.uses >= _OVERLAP_RENDERS if self._ttl == 0 else now - slot.created_at >= self._ttl)
         ):
             slot = batch.current = None
         if slot is None:
@@ -696,12 +711,16 @@ class MapRenderer:
         return slot
 
     def _release(self, batch: "_Batch", slot: "_Slot") -> None:
-        if slot.tickets or batch.current is not slot:
+        if batch.current is not slot:
             return
-        if self._ttl == 0:
+        if slot.failed or (not slot.tickets and self._ttl == 0):
             batch.current = None
-        elif self._tiles != "lru":
-            slot.native.trim_tiles(self._tiles == "parent")
+        elif not slot.tickets and self._tiles != "lru":
+            try:
+                slot.native.trim_tiles(self._tiles == "parent")
+            except BaseException:
+                batch.current = None
+                raise
 
 
 # Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.
@@ -732,6 +751,7 @@ class _Slot:
 
     def __init__(self, native: _native.Renderer, created_at: float) -> None:
         self.native = native
+        self.failed = False
         self.created_at = created_at
         # Ordered tickets belong to this core and keep increasing across handoffs.
         self.tickets: dict[int, None] = {}
