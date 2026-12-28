@@ -1403,13 +1403,13 @@ impl Renderer {
         &mut self,
         mut rf: Box<RetainedFrame>,
         visible: &[bool],
-        clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
         index: Option<Box<FeatureIndex>>,
     ) -> FrameOutput {
         let rects = rf.dirty.take().unwrap_or_default();
         let (w, h) = (rf.w, rf.h);
-        let ctx = self.ctx_for(&self.transform);
+        let ctx = self.ctx();
+        let clear = self.frame_clear(visible, &ctx, [w, h]);
         ctx.reuse_dem_tiles(std::mem::take(&mut rf.dems));
         // The host normally releases its output before drawing again.
         let pixels = Rc::make_mut(&mut rf.pixels);
