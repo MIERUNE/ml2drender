@@ -315,7 +315,8 @@ The application still receives the exact requested view. While moving, the displ
 by up to half an output pixel per axis. Use the presented map for picking and projection. The controller
 redraws at the exact center when motion ends. The gain depends on the style. Pixels below the symbol
 layers are reused only if every symbol layer is above all other layers and feature queries are off.
-Otherwise a map with symbols is redrawn at its exact center, as without the option.
+Otherwise a map with symbols is redrawn at its exact center, as without the option. So is an image of
+more than 4,194,304 output pixels, such as 1440 × 800 CSS pixels at a pixel ratio of 2.
 See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
 
 #### Skip unchanged sources

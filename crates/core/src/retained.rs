@@ -445,6 +445,11 @@ impl Renderer {
         (self.seen_interactive_edit || self.retain_for_view) && self.can_retain_pixels(w, h)
     }
 
+    /// At most 16 MiB of RGBA.
+    pub(super) fn fits_retained(w: usize, h: usize) -> bool {
+        w.saturating_mul(h) <= 4 * 1024 * 1024
+    }
+
     pub(super) fn can_retain_pixels(&self, w: usize, h: usize) -> bool {
         #[cfg(feature = "scene-capture")]
         if self.scene_capture {
@@ -458,7 +463,7 @@ impl Renderer {
             || self.active_warp().is_some()
             || w == 0
             || h == 0
-            || w.saturating_mul(h) > 4 * 1024 * 1024
+            || !Self::fits_retained(w, h)
             || !self.can_retain_transitions()
         {
             return false;

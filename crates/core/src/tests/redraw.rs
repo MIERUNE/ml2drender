@@ -1875,10 +1875,16 @@ fn pixel_pan_draws_the_exact_view_if_no_pixels_can_be_reused() {
         margin: 0,
         tiled: false,
     };
-    let lng = |x: f64| x * 360. / (512. * 256. * initial.pixel_ratio);
+    let lng = |x: f64| x * 360. / (512. * 512. * initial.pixel_ratio);
     let moved = View { center: [lng(5.3), 0.], ..initial };
-    // A line above a symbol, or query records with any symbol, needs a full redraw.
-    for (order, queries, snaps) in [([0, 1], false, true), ([1, 0], false, false), ([0, 1], true, false)] {
+    // A line above a symbol, query records with any symbol, or a large image needs a full redraw.
+    for (order, queries, width, snaps) in [
+        ([0, 1], false, 128, true),
+        ([1, 0], false, 128, false),
+        ([0, 1], true, 128, false),
+        ([0, 1], false, 20_000, false),
+    ] {
+        let [initial, moved] = [initial, moved].map(|v| View { width, zoom: 9., ..v });
         let make = || {
             let mut r = Renderer::new(&layers(order), initial).unwrap();
             if queries {
@@ -1889,7 +1895,7 @@ fn pixel_pan_draws_the_exact_view_if_no_pixels_can_be_reused() {
         let mut r = make();
         r.render_frame_ms(0, Some(0.), 180.).unwrap();
         r.set_pixel_pan(moved, initial.center, [5, 0]);
-        assert_eq!(r.pixel_pan.is_some(), snaps, "{order:?} {queries}");
+        assert_eq!(r.pixel_pan.is_some(), snaps, "{order:?} {queries} {width}");
         let clock = r.clock;
         r.set_pixel_pan(moved, initial.center, [5, 0]);
         assert_eq!(r.clock, clock, "the same sample changes nothing");
