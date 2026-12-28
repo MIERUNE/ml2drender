@@ -90,6 +90,10 @@ PROGRESSIVE=1 LATENCY=300 node docs/measurements/map-session/camera.mjs "$PWD" "
 
 ## Frameworks
 
+The [Svelte browser comparison](browser/README.md) runs the same camera path and
+Places overlay on the main thread and a worker. It reports both time to canvas upload
+and the delay of a queued UI task. The following jsdom tests cover state transitions.
+
 [frameworks.mjs](frameworks.mjs) mounts a React component in Strict Mode and a [Svelte 5 component](Map.svelte) in jsdom. The React cleanup disposes the first session. Recreating equivalent inputs 100 times causes no additional notifications. Two writes into a Svelte filter array before the first publication produce one applied snapshot with the final value. Both tests check center pixels and disposal on unmount. A marker reads the displayed camera through React's `useSyncExternalStore` or Svelte's `$presented`. Moving the center east by four CSS pixels leaves the marker at (8, 8) until presentation. It then moves to (4, 8) without another submission. React delays the accepted drag by one presentation and discards an earlier proposal. Svelte assigns two proposed centers to its nested state before flushing. Both start each sample from the same displayed view. React then replaces a pending glide with a flight and discards the delayed proposal. Svelte overwrites a glide with an external center in one flush. Both return the marker to (8, 8) in one submission and cancel a new command on unmount. The shared package tests also interrupt inertia with a resize and bounds fit, rejecting both a pending proposal and a rendered frame. Both components also derive the hit at a stationary (8, 8) pointer from the displayed snapshot. The hit disappears when the new filter is presented. Use `--overlays` to repeat with the same IDs on a scoped layer and the base. Use `--fill` to run the same components with a polygon under the pointer. Use `--line` to repeat with a line across the pointer. Use `--symbol` for a placed icon from an in-memory sprite sheet. The framework dependencies are local to this optional check.
 
 ```sh

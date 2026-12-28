@@ -73,7 +73,7 @@ pub use view::MercatorCamera;
 pub mod reproject;
 
 use hash::HashMap;
-use retained::RetainedFrame;
+use retained::{PanBackground, RetainedFrame, Scroll};
 use serde_json::Value as J;
 use source::{
     CompiledSource, Data, LayerRequirements, Source, SourceKind, TileData, TileJson, promoted_key, property_keys_cover,
@@ -654,6 +654,10 @@ pub struct Renderer {
     // Unlike an edit, a pan only warrants retention while consecutive views overlap.
     retain_for_pan: bool,
     retained_frame: Option<Box<RetainedFrame>>,
+    pan_background: Option<Box<PanBackground>>,
+    // Anchor and absolute offset for a demo pan.
+    // Keep the logical camera for other projections and the end of a gesture.
+    pixel_pan: Option<tile::PixelPan>,
     view: View,
     /// MapLibre map option `maxZoom` (default 22).
     max_zoom: f64,
@@ -1232,6 +1236,8 @@ impl Renderer {
             seen_interactive_edit: false,
             retain_for_pan: false,
             retained_frame: None,
+            pan_background: None,
+            pixel_pan: None,
             view,
             max_zoom: 22.0,
             cross_source_collisions: true,
@@ -1443,7 +1449,16 @@ impl Renderer {
             None if self.style.is_identity_with_state(zoom, self.global_state.as_ref()) => {
                 Transform::new_identity(v.center, zoom, v.bearing, w, h, v.pixel_ratio)
             }
-            None => Transform::new(v.center, zoom, v.bearing, w, h, v.pixel_ratio),
+            None => {
+                let mut t = Transform::new(v.center, zoom, v.bearing, w, h, v.pixel_ratio);
+                if let Some(pan) = self.pixel_pan
+                    && zoom == v.zoom
+                {
+                    t.center = pan.center(t.pixel_ratio);
+                    t.pan = Some(pan);
+                }
+                t
+            }
         };
         self.transform.set_margin(v.margin);
     }
@@ -1510,13 +1525,43 @@ impl Renderer {
     /// to `MAX_CACHED_TILES` per source), so one renderer can draw many views of its style.
     /// Call `needs()` again afterwards. Sprite sheets are cached separately for 1x and 2x.
     pub fn set_view(&mut self, view: View) {
+        self.set_view_inner(view, None);
+    }
+
+    /// Experimental north-up pan. The displacement of the camera from the
+    /// gesture origin is cumulative and in output pixels (east, south).
+    /// Replaying a sample never depends on which frame was drawn last.
+    #[doc(hidden)]
+    pub fn set_pixel_pan(&mut self, view: View, origin: [f64; 2], offset: [i32; 2]) {
+        let ratio = view.pixel_ratio;
+        if view.tiled
+            || view.margin != 0
+            || view.bearing != 0.0
+            || !(ratio.is_finite() && ratio > 0.0)
+            || !(tile::MIN_ZOOM..=self.max_zoom).contains(&view.zoom)
+        {
+            return self.set_view(view);
+        }
+        let (w, h) = (view.width as f64, view.height as f64);
+        let start = Transform::new(origin, view.zoom, 0., w, h, ratio);
+        let pan = tile::PixelPan { origin: start.center, offset };
+        let center = pan.center(ratio);
+        // Reject stale anchors, world wraps and displacements past the Mercator limit.
+        let logical = Transform::new(view.center, view.zoom, 0., w, h, ratio);
+        let valid = center[1] >= h / 2.
+            && center[1] <= start.world_size - h / 2.
+            && (0..2).all(|i| ((center[i] - logical.center[i]) * ratio).abs() <= 0.5001);
+        self.set_view_inner(view, valid.then_some(pan));
+    }
+
+    fn set_view_inner(&mut self, view: View, pixel_pan: Option<tile::PixelPan>) {
         let tiled = self.tiled();
         let prev_view = match &self.projected {
             Some(ActiveProjection::Globe { view: v, .. }) => Some(*v),
             None => Some(self.view),
             Some(ActiveProjection::Projected(..)) => None,
         };
-        if prev_view == Some(view) {
+        if prev_view == Some(view) && self.pixel_pan == pixel_pan {
             if view.tiled != tiled {
                 // Tiles keep more points (see `tile_layers`), whose text may need more glyphs.
                 *self.glyph_plan.get_mut() = None;
@@ -1549,7 +1594,9 @@ impl Renderer {
                 && pv.margin == 0
                 && view.margin == 0
         });
+        self.pixel_pan = pixel_pan;
         let old_transform = same_pan_params.then(|| self.transform.clone());
+        let background = self.pan_background.take();
         let saved_rf = if same_pan_params { self.retained_frame.take() } else { None };
         self.sync_pixel_ratio(view.pixel_ratio);
         self.clock += 1;
@@ -1557,11 +1604,35 @@ impl Renderer {
         if let Some(old_t) = old_transform
             && self.projected.is_none()
             && let Some(shift) = self.scroll_blit_shift(&old_t)
-            && self.scroll_blit_layers_eligible()
+            && let Some(stop) = self.scrollable_layers()
         {
-            self.retain_for_pan = true;
-            if let Some(rf) = saved_rf {
-                let _ = self.try_scroll_blit(rf, shift);
+            if stop == self.style.layers.len() {
+                self.retain_for_pan = true;
+                if let Some(rf) = saved_rf
+                    && let Some(scroll) = self.pan_scroll(&old_t, shift)
+                {
+                    let _ = self.try_scroll_blit(rf, scroll);
+                }
+            } else if !self.queries_enabled
+                && !self.seen_interactive_edit
+                && (self.fades.is_some() || self.raster_fades.is_some())
+                && self.can_retain_pixels(
+                    (view.width as f64 * view.pixel_ratio).round() as usize,
+                    (view.height as f64 * view.pixel_ratio).round() as usize,
+                )
+            {
+                // Edited and queryable maps need the full frame and its query
+                // records. Never pay for both copies.
+                let base = background
+                    .filter(|b| b.stop == stop && b.pending.is_none())
+                    .and_then(|mut b| {
+                        b.pending = Some(self.pan_scroll(&old_t, shift)?);
+                        Some(b)
+                    })
+                    .unwrap_or_else(|| {
+                        Box::new(PanBackground { stop, pixels: Vec::new(), pending: Some(Scroll::new(shift)) })
+                    });
+                self.pan_background = Some(base);
             }
         }
     }
@@ -1949,6 +2020,7 @@ impl Renderer {
             self.view = mercator;
         }
         self.clock += 1;
+        self.pixel_pan = None;
         self.replace_projection(Some(next));
         if view.tiled != tiled {
             *self.glyph_plan.get_mut() = None;
@@ -2307,6 +2379,15 @@ impl Renderer {
         true
     }
 
+    fn viewport_box(t: &Transform, z: i32) -> [f64; 4] {
+        // The view of one tile is computed from the longitude and latitude of its center, and its
+        // rounded edges often lie just inside a neighbor. Leave out what a millionth of a tile
+        // (under 1/1000 pixel) reaches: it shows nothing, but costs a tile to load and lay out.
+        let e = 1e-6 * t.world_size / (1u64 << z) as f64 * t.pixel_ratio;
+        let (w, h) = (t.width * t.pixel_ratio, t.height * t.pixel_ratio);
+        [e, e, w - e, h - e]
+    }
+
     /// Ideal tiles of a tiled source for the current view (MapLibre `coveringTiles`).
     fn covering(&self, src: &Source) -> Vec<RenderTile> {
         #[cfg(feature = "render-tests")]
@@ -2359,12 +2440,7 @@ impl Renderer {
         } else if src.kind == SourceKind::RasterDem {
             t.covering_tiles(cover_z)
         } else {
-            // The view of one tile is computed from the longitude and latitude of its center, and its
-            // rounded edges often lie just inside a neighbor. Leave out what a millionth of a tile
-            // (under 1/1000 pixel) reaches: it shows nothing, but costs a tile to load and lay out.
-            let e = 1e-6 * t.world_size / (1u64 << cover_z) as f64 * t.pixel_ratio;
-            let (w, h) = (t.width * t.pixel_ratio, t.height * t.pixel_ratio);
-            t.covering_tiles_of(cover_z, [e, e, w - e, h - e], [0.0; 2])
+            t.covering_tiles_of(cover_z, Self::viewport_box(t, cover_z), [0.0; 2])
         };
         // A projected view's rasters are drawn in the Mercator picture, and `composite` reads it within
         // a pixel (bilinearly) of the Mercator position of each output pixel: the tiles there, for the
@@ -3411,7 +3487,13 @@ impl Renderer {
                     l.layer_type() == &LayerType::Raster && !l.is_hidden(&self.eval_context(self.transform.zoom))
                 });
         if self.preview && !(glyph_wait && self.fades.as_ref().is_some_and(|f| f.waiting_for_glyphs)) {
+            // A new tile can introduce labels while all geometry is already
+            // available. Only the pixels below those labels remain valid.
+            let pan = self.pan_background.take();
             self.invalidate_frame();
+            if glyph_wait && self.transform.pan.is_some() {
+                self.pan_background = pan.filter(|base| !base.pixels.is_empty());
+            }
         }
         match now_ms {
             Some(ms) => self.paint_transitions.advance(ms),
@@ -3476,6 +3558,14 @@ impl Renderer {
         if let Some((rf, _)) = &mut raster_animation {
             rf.pending = false;
         }
+        let mut pan = self.pan_background.take().filter(|base| {
+            base.pending.is_some()
+                && (!self.preview || self.glyph_preview)
+                && prepare.is_none()
+                && prefix.is_none()
+                && (animation.is_some() || raster_animation.is_some())
+                && !self.queries_enabled
+        });
         let space = self.output_space.take().and_then(std::cell::OnceCell::into_inner);
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
         #[cfg(feature = "scene-capture")]
@@ -3578,10 +3668,37 @@ impl Renderer {
         let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
         let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
         let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
-        // A cached pixel prefix has no geometry for picking or scene capture.
-        let background =
-            animation.as_ref().filter(|_| index.is_none() && !capturing_scene).and_then(|(f, _)| f.background.as_ref());
-        let start = prefix.as_ref().map_or_else(|| background.map_or(0, |(i, _)| *i), |base| base.next_layer);
+        let mut frame = FrameTiles::default();
+        if let Some(base) = &mut pan
+            && let Some(scroll) = base.pending.take()
+            && !base.pixels.is_empty()
+        {
+            debug_assert_eq!(base.pixels.len(), w * h);
+            let dirty = scroll.apply(&mut base.pixels, w, h);
+            let mut surface = render::raster::Target::from_pixels(w, h, std::mem::take(&mut base.pixels));
+            self.paint_regions(
+                &mut surface,
+                &ctx,
+                &mut frame,
+                &symbol::fade::Placed::default(),
+                &[],
+                &dirty,
+                &visible[..base.stop],
+                clear,
+                None,
+            );
+            base.pixels = surface.px;
+        }
+        // Both kinds of background contain premultiplied pixels just before
+        // the first symbol. Placement and fades still run across the full view.
+        let background = pan.as_ref().filter(|b| !b.pixels.is_empty()).map(|b| (b.stop, &b.pixels)).or_else(|| {
+            animation
+                .as_ref()
+                .filter(|_| index.is_none() && !capturing_scene)
+                .and_then(|(f, _)| f.background.as_ref())
+                .map(|(i, px)| (*i, px))
+        });
+        let start = prefix.as_ref().map_or_else(|| background.map_or(0, |(i, _)| i), |base| base.next_layer);
         // A heatmap can still need its margin, or a fade can supply pixels.
         // Drop a mismatched reservation before allocating any other target.
         let [ow, oh] = draw_warp.as_ref().map_or([w, h], |dw| dw.size);
@@ -3636,7 +3753,6 @@ impl Renderer {
         } else {
             Vec::new()
         };
-        let mut frame = FrameTiles::default();
         let placement_transform =
             compact_projected.then(|| self.transform.reprojected(Rc::clone(warp.as_ref().unwrap())));
         let placement_ctx =
@@ -3780,6 +3896,12 @@ impl Renderer {
                 }
                 wp.apply_boundary_aa(o);
                 boundary_aa_done = true;
+            }
+            if let Some(base) = &mut pan
+                && i == base.stop
+                && base.pixels.is_empty()
+            {
+                base.pixels.clone_from(&target.px);
             }
             // Preserve layer order, including any overlays above symbols.
             // A later opaque pass would require restoring the depth buffer too.
@@ -4116,6 +4238,7 @@ impl Renderer {
         } else {
             FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
         };
+        self.pan_background = pan;
         self.last_frame_used_depth = used_depth;
         self.feature_index = index;
         #[cfg(feature = "scene-capture")]

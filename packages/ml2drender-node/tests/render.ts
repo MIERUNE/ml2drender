@@ -2,6 +2,7 @@
 // @ml2drender/wasm (tests/parity.ts compares the two).
 // Run: node tests/render.ts (after pnpm build:native)
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
@@ -100,6 +101,14 @@ assert.equal(red(await icons.renderView({ center: [-45, tileLat], zoom: 1, width
 
 // A box of a CRS (PROJJSON), here longitude/latitude: the point is in the middle of 130..150°E, 32..42°N.
 const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
+// Sides of exactly n.5 px, which the platform's math library must not decide.
+{
+  const boxSizes = JSON.parse(readFileSync(new URL('../../../crates/core/tests/box-sizes.json', import.meta.url), 'utf8'));
+  for (const { bbox, size, projected, width, height } of boxSizes) {
+    const image = await (projected ? renderer.projected({ projjson: longlat }) : renderer).render({ bbox, size });
+    assert.deepEqual([image.width, image.height], [width, height], `${bbox} at ${size}`);
+  }
+}
 const lonLatBox = { bbox: [130, 32, 150, 42] as [number, number, number, number], size: 64, pixelRatio: 2 };
 const crs = renderer.projected({ projjson: longlat });
 const projected = (await crs.render(lonLatBox)).data;

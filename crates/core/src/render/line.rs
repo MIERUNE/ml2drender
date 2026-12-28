@@ -1661,7 +1661,15 @@ pub fn draw_line(
                     by: values.offset * dpr,
                     corner: sharp_corner_offset(overscaling(&tf.tile)) * ctx.tile_px(&tf.tile) * dpr / EXTENT,
                 };
-                Some(super::line_segment::PathPainter::new(tile_clip, layout, values.c, outset_px, blur_px, shift))
+                Some(super::line_segment::PathPainter::new(
+                    tile_clip,
+                    layout,
+                    values.c,
+                    outset_px,
+                    blur_px,
+                    shift,
+                    ctx.transform.pan.is_some(),
+                ))
             } else {
                 None
             }

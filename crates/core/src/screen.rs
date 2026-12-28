@@ -30,6 +30,10 @@ impl Renderer {
             None => (self.view, ScreenProjection::Mercator),
         };
         view.zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
+        if self.pixel_pan.is_some() && projection == ScreenProjection::Mercator {
+            let t = &self.transform;
+            view.center = [t.center[0] / t.world_size * 360. - 180., tile::mercator_lat(t.center[1] / t.world_size)];
+        }
         Some(ScreenCamera { view, projection })
     }
 }
