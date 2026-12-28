@@ -340,3 +340,83 @@ fn exports_follow_the_limb_of_a_polar_orthographic_view() {
     let disk = std::f64::consts::PI * (limb * limb - cap * cap);
     assert!((area(&rings[0]) / disk - 1.0).abs() < 0.01, "{} vs {disk}", area(&rings[0]));
 }
+
+#[test]
+fn export_vector_merges_cut_polygons_regardless_of_property_order() {
+    use expression::{Object, Properties, Value};
+    let view = reproject::ProjectedView {
+        projjson: test_crs::geographic(),
+        bbox: [-5.0, 0.0, 5.0, 10.0],
+        bearing: 0.0,
+        width: 512,
+        height: 512,
+        pixel_ratio: 1.0,
+        margin: 0,
+        tiled: false,
+    };
+    let style = r#"{"version":8,"sources":{"v":{"type":"vector","tiles":["t/{z}/{x}/{y}"]}},"layers":[]}"#;
+    let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+    r.set_projected_view(&view).unwrap();
+    r.set_export_source(Some("v")).unwrap();
+    let needs = r.needs();
+    assert!(!needs.is_empty());
+    let props_with = |entries: &[(&str, Value)]| {
+        let mut obj = Object::new();
+        for (k, v) in entries {
+            obj.insert((*k).into(), v.clone());
+        }
+        Properties::Object(std::sync::Arc::new(obj))
+    };
+    for n in needs {
+        let zxy: Vec<u32> = n.url[2..].split('/').map(|v| v.parse().unwrap()).collect();
+        let (z, x, y) = (2f64.powi(zxy[0] as i32), zxy[1] as f64, zxy[2] as f64);
+        let at = |lng: f64, lat: f64| {
+            [
+                ((tile::mercator_x(lng) * z - x) * 4096.0).round() as i32,
+                ((tile::mercator_y(lat) * z - y) * 4096.0).round() as i32,
+            ]
+        };
+        let clip_rect = |y0: f64, y1: f64| {
+            let rect = [vec![at(-3.0, y0), at(-3.0, y1), at(3.0, y1), at(3.0, y0), at(-3.0, y0)]];
+            let rect: Vec<Vec<[f64; 2]>> =
+                rect.iter().map(|r| r.iter().map(|p| [p[0] as f64, p[1] as f64]).collect()).collect();
+            let c0 = mvt::clip_axis(&rect, mvt::GeomType::Polygon, -128.0, 4224.0, 0);
+            mvt::clip_axis(&c0, mvt::GeomType::Polygon, -128.0, 4224.0, 1)
+                .iter()
+                .map(|r| r.iter().map(|p| [p[0].round() as i32, p[1].round() as i32]).collect())
+                .collect()
+        };
+        // Same logical properties in opposite key orders across the 0° tile seam, plus a distinct polygon.
+        let reordered = if zxy[1].is_multiple_of(2) {
+            props_with(&[("a", Value::Number(1.0)), ("b", Value::from("same"))])
+        } else {
+            props_with(&[("b", Value::from("same")), ("a", Value::Number(1.0))])
+        };
+        let distinct = props_with(&[("a", Value::Number(2.0)), ("b", Value::from("other"))]);
+        let tile = mvt::encode(&[mvt::Layer {
+            name: "poly".into(),
+            extent: 4096,
+            features: vec![
+                mvt::Feature {
+                    id: Some(mvt::FeatureId::Number(zxy[1] as f64)),
+                    ty: mvt::GeomType::Polygon,
+                    properties: reordered,
+                    geometry: mvt::Geometry::from_paths(clip_rect(1.0, 4.0)),
+                },
+                mvt::Feature {
+                    id: Some(mvt::FeatureId::Number((zxy[1] + 10) as f64)),
+                    ty: mvt::GeomType::Polygon,
+                    properties: distinct,
+                    geometry: mvt::Geometry::from_paths(clip_rect(6.0, 9.0)),
+                },
+            ],
+        }]);
+        r.provide(&n.url, Some(&tile));
+    }
+    let layers = mvt::decode(&r.export_tile(0).unwrap(), |_| true).unwrap();
+    let poly = layers.iter().find(|l| l.name == "poly").unwrap();
+    assert_eq!(poly.features.len(), 2, "{:?}", poly.features);
+    for f in &poly.features {
+        assert_eq!(f.geometry.iter().len(), 1, "{f:?}");
+    }
+}
