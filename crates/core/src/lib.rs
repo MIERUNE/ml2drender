@@ -662,6 +662,8 @@ pub struct Renderer {
     seen_interactive_edit: bool,
     // A small pan or a filter state change opts in only until the camera is rebuilt.
     retain_for_view: bool,
+    /// The running transitions repaint too much of the frame to retain it between their steps.
+    redraw_transitions: bool,
     retained_frame: Option<Box<RetainedFrame>>,
     pan_background: Option<Box<PanBackground>>,
     // Anchor and absolute offset for a demo pan.
@@ -1297,6 +1299,7 @@ impl Renderer {
             prepared_base: None,
             seen_interactive_edit: false,
             retain_for_view: false,
+            redraw_transitions: false,
             retained_frame: None,
             pan_background: None,
             pixel_pan: None,
@@ -3519,7 +3522,7 @@ impl Renderer {
         }
         self.fades = None;
         self.raster_fades = None;
-        self.paint_transitions.settle();
+        self.step_paint_transitions(None);
         self.render_inner(Some(oldest), None, None, None)
     }
 
@@ -3604,10 +3607,7 @@ impl Renderer {
                 self.pan_background = pan.filter(|base| !base.pixels.is_empty());
             }
         }
-        match now_ms {
-            Some(ms) => self.paint_transitions.advance(ms),
-            None => self.paint_transitions.settle(),
-        }
+        self.step_paint_transitions(now_ms);
         let paint_pending = now_ms.is_some() && !self.paint_transitions.is_empty();
         // A retained draw can skip placement and raster tile selection entirely.
         // Run both on the first frame of a new clock to seed the next zoom's fade.
@@ -3750,8 +3750,7 @@ impl Renderer {
         let capturing_scene = self.scene_capture;
         #[cfg(not(feature = "scene-capture"))]
         let capturing_scene = false;
-        let settled_animations =
-            !animation.as_ref().is_some_and(|(f, _)| f.pending) && self.paint_transitions.is_empty();
+        let settled_animations = !animation.as_ref().is_some_and(|(f, _)| f.pending) && self.can_retain_transitions();
         let clear = {
             let ctx = self.ctx_for(t);
             let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));

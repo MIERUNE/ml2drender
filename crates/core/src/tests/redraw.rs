@@ -2168,3 +2168,173 @@ fn scroll_blit_integer_pans_match_fresh_renders() {
         }
     }
 }
+
+/// Three separate shapes and a layer of many points over a background.
+fn recolor_style(duration: f64) -> serde_json::Value {
+    let feature = |id: usize, kind: &str, coordinates: serde_json::Value| serde_json::json!({"type": "Feature", "id": id, "properties": {"r": 2 + id % 5}, "geometry": {"type": kind, "coordinates": coordinates}});
+    let source = |features: Vec<serde_json::Value>| serde_json::json!({"type": "geojson", "data": {"type": "FeatureCollection", "features": features}});
+    let at = |x: f64, y: f64| [x * 0.001, 51.5 + y * 0.0006];
+    let square = |x: f64, y: f64| {
+        serde_json::json!([[at(x, y), at(x + 0.6, y), at(x + 0.6, y + 0.6), at(x, y + 0.6), at(x, y)]])
+    };
+    serde_json::json!({
+        "version": 8,
+        "transition": {"duration": duration, "delay": 0},
+        "sources": {
+            "area": source(vec![feature(1, "Polygon", square(-2.0, 1.0)), feature(2, "Polygon", square(1.2, -1.8))]),
+            "road": source(vec![feature(1, "LineString", serde_json::json!([at(-1.0, -1.0), at(0.0, 0.2), at(0.3, -1.0)]))]),
+            "dots": source((0..5).map(|i| feature(i, "Point", serde_json::json!(at(i as f64 * 0.3, 1.6)))).collect()),
+            "many": source((0..100).map(|i| feature(i, "Point", serde_json::json!(at((i % 10) as f64 * 0.5 - 2.2, (i / 10) as f64 * 0.5 - 2.2)))).collect()),
+        },
+        "layers": [
+            {"id": "bg", "type": "background", "paint": {"background-color": "#eef"}},
+            {"id": "many", "type": "circle", "source": "many", "paint": {"circle-radius": 2, "circle-color": "#99f"}},
+            {"id": "area", "type": "fill", "source": "area", "paint": {"fill-color": "#0a0"}},
+            {"id": "road", "type": "line", "source": "road", "paint": {"line-color": "#a50", "line-width": 4}},
+            {"id": "dots", "type": "circle", "source": "dots", "paint": {
+                "circle-color": "#a0a", "circle-radius": ["get", "r"], "circle-stroke-width": 1, "circle-stroke-color": "#fff",
+                "circle-opacity": ["case", ["boolean", ["feature-state", "on"], false], 0.4, 1]}},
+        ]
+    })
+}
+
+fn recolor_view() -> View {
+    View {
+        center: [0.0, 51.5],
+        zoom: 14.9,
+        bearing: 0.0,
+        width: 160,
+        height: 160,
+        pixel_ratio: 1.0,
+        margin: 0,
+        tiled: false,
+    }
+}
+
+fn dirty_share(r: &Renderer) -> Option<f64> {
+    let rects = r.retained_frame.as_ref()?.dirty.as_ref()?;
+    Some(rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<usize>() as f64 / (160.0 * 160.0))
+}
+
+#[test]
+fn recoloring_a_small_layer_repaints_only_its_shapes() {
+    let mut r = Renderer::new(&recolor_style(0.0).to_string(), recolor_view()).unwrap();
+    r.render().unwrap();
+    r.set_paint_property("area", "fill-color", "#111").unwrap();
+    assert!(r.retained_frame.is_none(), "the first edit draws the whole frame");
+    r.render().unwrap();
+    for (layer, property, value) in [
+        ("area", "fill-color", serde_json::json!("#f00")),
+        ("area", "fill-opacity", serde_json::json!(0)),
+        ("area", "fill-opacity", serde_json::json!(0.5)),
+        ("road", "line-color", serde_json::json!("#00f")),
+        ("dots", "circle-stroke-color", serde_json::json!("#000")),
+    ] {
+        r.set_paint_property(layer, property, value).unwrap();
+        let share = dirty_share(&r).unwrap_or_else(|| panic!("{layer} {property} redraws the frame"));
+        assert!(share > 0.0 && share < 0.2, "{layer} {property}: {share}");
+        let pixels = r.render().unwrap();
+        r.invalidate_frame();
+        assert!(pixels == r.render().unwrap(), "{layer} {property}");
+    }
+    // These cover the view, or can move the painted edge.
+    for (layer, property, value) in [
+        ("bg", "background-color", serde_json::json!("#fff")),
+        ("many", "circle-color", serde_json::json!("#000")),
+        ("road", "line-width", serde_json::json!(9)),
+    ] {
+        r.set_paint_property(layer, property, value).unwrap();
+        assert!(r.retained_frame.is_none(), "{layer} {property}");
+        r.render().unwrap();
+    }
+}
+
+#[test]
+fn color_transitions_repaint_in_place_until_they_end() {
+    let mut r = Renderer::new(&recolor_style(300.0).to_string(), recolor_view()).unwrap();
+    r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+    for (layer, property, in_place) in [("area", "fill-color", true), ("many", "circle-color", false)] {
+        r.set_paint_property(layer, property, "#000").unwrap();
+        let start = if in_place { 1000.0 } else { 2000.0 };
+        let mut previous = Vec::new();
+        for step in 0..=4 {
+            let (pixels, pending) = r.render_frame_ms(0, Some(start + step as f64 * 100.0), 0.0).unwrap();
+            assert_eq!(pending, step < 3, "{layer} {step}");
+            // A layer across the whole view gives up after its first step.
+            assert_eq!(r.retained_frame.is_some(), in_place || step == 0 || step >= 3, "{layer} {step}");
+            assert_eq!(pixels == previous, step == 4, "{layer} {step}");
+            previous = pixels;
+        }
+    }
+}
+
+/// Every frame must equal one that never reuses pixels, including what queries find.
+#[test]
+fn recolored_frames_match_full_redraws() {
+    let colors = ["#f00", "#0f08", "#00f", "#0000", "#fff"];
+    let mut in_place = 0;
+    for seed in 0..24u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut random = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let style = recolor_style([0.0, 300.0][random(2)]).to_string();
+        let mut view = View { bearing: [0.0, 31.0][random(2)], pixel_ratio: [1.0, 1.5][random(2)], ..recolor_view() };
+        let mut pair = [(); 2].map(|()| Renderer::new(&style, view).unwrap());
+        if random(2) == 0 {
+            pair.iter_mut().for_each(Renderer::enable_feature_queries);
+        }
+        let mut now = 0.0;
+        for step in 0..60 {
+            let color = serde_json::json!(colors[random(colors.len())]);
+            let number = serde_json::json!([0.0, 0.3, 1.0][random(3)]);
+            let (kind, lng) = (random(16), random(9) as f64 * 0.0005 - 0.002);
+            for r in &mut pair {
+                match kind {
+                    0 | 1 => r.set_paint_property("area", "fill-color", color.clone()),
+                    2 => r.set_paint_property("area", "fill-opacity", number.clone()),
+                    3 | 4 => r.set_paint_property("road", "line-color", color.clone()),
+                    5 => r.set_paint_property("road", "line-opacity", number.clone()),
+                    6 => r.set_paint_property("dots", "circle-color", color.clone()),
+                    7 => r.set_paint_property("dots", "circle-stroke-opacity", number.clone()),
+                    8 => r.set_paint_property("many", "circle-color", color.clone()),
+                    9 => r.set_paint_property("road", "line-width", 2.0 + lng.abs() * 4000.0),
+                    10 => r.set_paint_property("area", "fill-outline-color", color.clone()),
+                    11 => r.set_layout_property("dots", "visibility", if lng > 0.0 { "none" } else { "visible" }),
+                    12 => r.update_geojson(
+                        "dots",
+                        &[serde_json::json!({"type": "Feature", "id": 1, "properties": {"r": 6}, "geometry": {"type": "Point", "coordinates": [lng, 51.5]}})],
+                        &[],
+                    ),
+                    13 => r.set_feature_states_json(Some(
+                        &serde_json::json!([{"source": "dots", "id": 2, "state": {"on": lng > 0.0}}]).to_string(),
+                    )),
+                    _ => Ok(()),
+                }
+                .unwrap();
+            }
+            if kind == 14 {
+                view.center[0] = lng;
+                pair.iter_mut().for_each(|r| r.set_view(view));
+            }
+            now += [0.0, 40.0, 90.0, 400.0][random(4)];
+            let clock = (random(12) != 0).then_some(now);
+            let [r, full] = &mut pair;
+            full.invalidate_frame();
+            let changed = !r.paint_transitions.is_empty() || dirty_share(r).is_some();
+            let held = r.retained_frame.is_some();
+            let actual = r.render_frame_ms(0, clock, 0.0).unwrap();
+            let expected = full.render_frame_ms(0, clock, 0.0).unwrap();
+            in_place += usize::from(held && changed && r.retained_frame.is_some());
+            assert!(actual == expected, "seed {seed} step {step} kind {kind} clock {clock:?}");
+            if let (Some(a), Some(b)) = (r.take_feature_index(), full.take_feature_index()) {
+                let request = serde_json::json!({"bounds": [0, 0, 160, 160]}).to_string();
+                assert_eq!(a.query_json(&request).unwrap(), b.query_json(&request).unwrap(), "seed {seed} step {step}");
+            }
+        }
+    }
+    assert!(in_place > 300, "{in_place} frames reused pixels");
+}

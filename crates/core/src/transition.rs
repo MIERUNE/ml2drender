@@ -259,6 +259,22 @@ impl AtmosphereKey {
     pub(crate) const ALL: [Self; 2] = [Self::Blend, Self::Sun];
 }
 
+/// Whether `key` changes the color of a fill, line or circle, but never where it paints or
+/// what queries find.
+pub(crate) fn recolors(key: Paint) -> bool {
+    matches!(
+        key,
+        Paint::FillColor
+            | Paint::FillOpacity
+            | Paint::LineColor
+            | Paint::LineOpacity
+            | Paint::CircleColor
+            | Paint::CircleOpacity
+            | Paint::CircleStrokeColor
+            | Paint::CircleStrokeOpacity
+    )
+}
+
 /// Active per-layer paint and atmosphere transitions managed by `Renderer`.
 #[derive(Default)]
 pub(crate) struct PaintTransitions {
@@ -276,6 +292,17 @@ pub(crate) struct PaintTransitions {
 impl PaintTransitions {
     pub(crate) fn is_empty(&self) -> bool {
         self.active.is_empty() && self.atmosphere.iter().all(Option::is_none)
+    }
+
+    /// Whether every running transition only recolors shapes, so that an animated frame can
+    /// repaint the layers of [`Self::animated_layers`] in place.
+    pub(crate) fn keeps_extent(&self) -> bool {
+        self.active.keys().all(|&(_, key)| recolors(key)) && self.atmosphere.iter().all(Option::is_none)
+    }
+
+    /// `Layer::index` of the layers with a running transition.
+    pub(crate) fn animated_layers(&self) -> &HashSet<usize> {
+        &self.layers
     }
 
     pub(crate) fn now_ms(&self) -> f64 {
