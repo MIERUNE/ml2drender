@@ -313,7 +313,8 @@ which can still have the size from before a resize. Leave out `onViewChange` for
 Set `pixelPan: true` in `attachMapCanvas` to reuse pixels during north-up Mercator drags and inertia.
 The application still receives the exact requested view. While moving, the displayed center can differ
 by up to half an output pixel per axis. Use the presented map for picking and projection. The controller
-redraws at the exact center when motion ends. See the [canvas replay](docs/measurements/pan-regions.md)
+redraws at the exact center when motion ends. With symbol layers and feature queries enabled, the
+renderer still redraws the background. See the [canvas replay](docs/measurements/pan-regions.md)
 for timings and the equivalent `render` calls for direct and worker sessions.
 
 #### Skip unchanged sources

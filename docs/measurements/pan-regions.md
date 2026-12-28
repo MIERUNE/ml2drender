@@ -195,3 +195,24 @@ for (let run = 0; run < 2; run++) {
 ```
 
 Run `node packages/ml2drender/tests/pixel-pan.ts` for retained versus fresh renders on the same grid, including fractional pixel ratios, picking, projection and the exact final camera. Run `node packages/ml2drender/tests/browser.ts` for drag, cancellation, lost capture, pinch and inertia handoff.
+
+## Labeled MapSession pans
+
+The point replay above can scroll the entire image even when picking is enabled. Berlin Bright has symbol layers above the vector map. The renderer places and draws the symbols on every move. It can scroll a separate background when queries are off. With queries on, the renderer needs the complete frame and its feature records and avoids retaining another copy. A missing canvas shift hint therefore does not tell us whether the renderer reused the background internally.
+
+The table gives median milliseconds from submission through synchronous presentation with an empty draw callback. It excludes the browser, GPU compositing, query calls and settlement. The last column measures the extra render without a pan hint when the drag ends. All 36 settled images matched the ordinary path byte for byte.
+
+| Berlin Bright | DPR | Queries | Ordinary | Pixel pan | Final exact render |
+| --- | ---: | --- | ---: | ---: | ---: |
+| All layers | 1 | Off | 1.61 | 0.65 | 1.44 |
+| All layers | 2 | Off | 3.52 | 1.18 | 3.44 |
+| All layers | 1 | On | 1.96 | 2.01 | 1.81 |
+| All layers | 2 | On | 3.98 | 4.07 | 3.72 |
+| No symbols | 1 | Off | 1.20 | 0.27 | 1.08 |
+| No symbols | 2 | Off | 2.74 | 0.44 | 2.66 |
+
+To reproduce the timing run at `72b7164`, use Node 26.13 on macOS arm64 with the SIMD Wasm build and the Berlin fixtures from [pan-symbols.ts](pan-symbols.ts). Use the same local tile URLs, Noto Sans Regular glyph fallback and 1× sprite fallback as that replay. For the controls, remove all symbol layers. Use two `createMapSession` instances per row with `immutable` and `reusePixelBuffer` enabled, `progressive` off, `symbolFadeDuration: 0` and `queryable` as listed.
+
+Start at the [Berlin center](../../examples/browser/replay/trajectory.ts) at z15.25 with a 496 × 384 CSS pixel viewport. Render the starting view once per pass. For each of the 63 moves in the [canvas replay](map-session/pixel-pan.mjs), derive the view with `transformMercatorView` from the starting view and the cumulative CSS displacement. Interleave the two sessions at each step, reversing their order on alternate passes. Advance each session clock by 16 ms per draw and supply `{ panOrigin: startView }` only for the moving frames of the pixel pan session. Render both again without a hint or submission and compare RGBA. Discard one warm-up pass and pool six passes (378 moves per mode and row).
+
+A separate Node CPU profile of the hinted DPR 2 runs used a Wasm build with function names (`CARGO_PROFILE_WASM_STRIP=false cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm`). Sample at 200 µs over 15 passes after warm-up, including the initial and final draws. With queries off, 29% of samples were in `draw_sdf_glyph_rot` and 7% included symbol placement. With queries on, 55% included `draw_fill`. These are sampling estimates for this scene. The two query modes use different rendering paths.
