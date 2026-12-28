@@ -275,6 +275,13 @@ export async function checkOverlays(create: Create) {
     assert.deepEqual(await sample(warm, 32, 64, 96), [blue, green, blue]);
     await warm.submit({ ...scoped, featureState: [] });
     assert.deepEqual(await sample(warm, 32, 64, 96), [red, green, blue]);
+    // A longer first fragment must not shift the reused state of the second.
+    // Duplicate IDs still merge in declaration order.
+    const expanded = { ...overlay, featureState: [...entry(false), ...entry(true)] };
+    await warm.submit({ ...scoped, overlays: [expanded, scoped.overlays[1]] });
+    assert.deepEqual(await sample(warm, 32, 64, 96), [blue, blue, blue]);
+    await warm.submit({ ...scoped, featureState: [], overlays: [scoped.overlays[1], overlay] });
+    assert.deepEqual(await sample(warm, 32, 64, 96), [red, green, blue]);
     // Changing the anchor must keep both kinds of state in the same scope.
     const pin = { ...overlay, beforeId: 'points', globalState: { points: 'red' } };
     const moved = { ...scoped, featureState: [], overlays: [pin, scoped.overlays[1]] };

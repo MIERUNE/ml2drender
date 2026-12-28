@@ -251,7 +251,10 @@ function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Compo
   if (previous && sameGlobalState && sameFeatureState) {
     state = previous.state;
   } else if (previous && (sameGlobalState || sameFeatureState)) {
-    const partial = composeState(input, { global: !sameGlobalState, feature: !sameFeatureState });
+    // Both partial-update cases preserve scope order. Reuse only private, captured entries.
+    const prior = !sameFeatureState && overlays.length && Array.isArray(previous.state.featureState)
+      ? { input: previous.input, entries: previous.state.featureState } : undefined;
+    const partial = composeState(input, { global: !sameGlobalState, feature: !sameFeatureState }, prior);
     state = {
       globalState: sameGlobalState ? previous.state.globalState
         : coreState({ globalState: partial.globalState }, 'captured').globalState,
@@ -302,7 +305,7 @@ interface Applied extends Composition {
   backend: Backend;
   revision: number;
   view: CoreView;
-  controller: AbortController;
+  controller?: AbortController;
   draws: number;
   loading: boolean;
 }
@@ -699,7 +702,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       retireBefore(Infinity);
       current = {
         input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
-        backend, revision, controller: new AbortController(),
+        backend, revision,
         draws: 0, loading: !staged && !!previous?.loading,
       };
       pending = undefined;
@@ -717,10 +720,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (pending) schedule();
     }
     if (previous && previous.backend === current?.backend) {
-      superseded.push(previous.controller);
+      if (previous.controller) superseded.push(previous.controller);
     } else if (previous) {
       abortSuperseded();
-      previous.controller.abort();
+      previous.controller?.abort();
       previous.backend.dispose();
     }
     notifyAll(listeners);
@@ -742,8 +745,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     const ticket = ++sequence;
     active.draws++;
     try {
-      // The backend requests resources before its first await.
-      const drawing = active.backend.render(active.view, active.state, active.controller.signal, { nowMs });
+      // A paused presentation loop can skip many revisions. Only draws need cancellation.
+      const controller = active.controller ??= new AbortController();
+      // Let the new draw join downloads before cancelling older draws.
+      const drawing = active.backend.render(active.view, active.state, controller.signal, { nowMs });
       if (active === current) abortSuperseded();
       const result = await drawing;
       if (active !== current) {
@@ -842,7 +847,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const active = current;
       current = undefined;
       abortSuperseded();
-      active?.controller.abort();
+      active?.controller?.abort();
       active?.backend.dispose();
       try {
         if (displayed) {
