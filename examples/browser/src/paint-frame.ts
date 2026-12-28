@@ -4,6 +4,12 @@ import { getFrameUpdate, type RenderedImage } from '@ml2drender/wasm';
 export function canvasPresenter(ctx: CanvasRenderingContext2D) {
   const { canvas } = ctx;
   let displayed: symbol | undefined;
+  let cachedBuffer: ArrayBuffer | undefined;
+  let cachedOffset = 0;
+  let cachedLength = 0;
+  let cachedImage: ImageData | undefined;
+  let cachedWidth = 0;
+  let cachedHeight = 0;
   function reset() { displayed = undefined; }
   canvas.addEventListener('contextrestored', reset);
   function draw(frame: RenderedImage) {
@@ -15,7 +21,19 @@ export function canvasPresenter(ctx: CanvasRenderingContext2D) {
     reset(); // A failed upload must also invalidate the previous contents.
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
-    const image = new ImageData(frame.data, width, height);
+    const { buffer, byteOffset, byteLength } = frame.data;
+    if (
+      !cachedImage || cachedBuffer !== buffer || cachedOffset !== byteOffset || cachedLength !== byteLength ||
+      cachedWidth !== width || cachedHeight !== height
+    ) {
+      cachedBuffer = buffer;
+      cachedOffset = byteOffset;
+      cachedLength = byteLength;
+      cachedWidth = width;
+      cachedHeight = height;
+      cachedImage = new ImageData(frame.data, width, height);
+    }
+    const image = cachedImage;
     if (patch) {
       const { rects } = update;
       for (let i = 0; i < rects.length; i += 4) {
@@ -27,5 +45,13 @@ export function canvasPresenter(ctx: CanvasRenderingContext2D) {
     }
     displayed = update?.token;
   }
-  return { draw, reset, dispose: () => canvas.removeEventListener('contextrestored', reset) };
+  return {
+    draw,
+    reset,
+    dispose: () => {
+      canvas.removeEventListener('contextrestored', reset);
+      cachedBuffer = undefined;
+      cachedImage = undefined;
+    },
+  };
 }

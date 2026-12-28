@@ -10,7 +10,7 @@ import { Arrivals, glyphPattern } from './arrivals.ts';
 import { canDrawIdeographs, defaultLang, type IdeographFont, type Ideographs, loadIdeographs } from './ideographs.ts';
 import type { StyleEdit } from './snapshot.ts';
 import { HostImages, isSimpleLosslessWebp } from './host-images.ts';
-import { recordUpdate } from './frame-update.ts';
+import { clearUpdate, patchPixelBuffer, readUpdate, recordUpdate } from './frame-update.ts';
 import { syncImages, type ImageSet } from './images.ts';
 import { brokenInstances, type CacheExports, type CacheOptions, type SharedCache, Styles, WasmCache } from './shared-cache.ts';
 
@@ -19,14 +19,22 @@ export type { MapImage } from './images.ts';
 export type { CacheOptions, SharedCache } from './shared-cache.ts';
 
 export type {
-  MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
+  MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, RevisionToken,
+  SessionDiagnostic, SessionDiagnosticCode, SnapshotOptions, SubmitOutcome,
 } from './session.ts';
 export { type Attribution, projectedStyle } from './api.ts';
 export { fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform } from './camera.ts';
 export {
   createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
 } from './motion.ts';
+export {
+  attachMapCanvas, createCanvasPresenter,
+  type BrowserMapController, type BrowserMapOptions, type CanvasPresenter, type ViewportSize,
+} from './browser.ts';
 export type { MapOverlay } from './overlays.ts';
+export {
+  createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
+} from './collector.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {
@@ -180,7 +188,7 @@ interface WasmExports extends CacheExports {
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
-  renderer_attributions?(handle: number): void;
+  renderer_attributions?(handle: number): number | void;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
@@ -212,6 +220,8 @@ type ViewArgs = [lng: number, lat: number, zoom: number, bearing: number, width:
 /** A WASM renderer shared by overlapping renders; freed once retired and idle. */
 interface Core {
   previousOutput?: symbol;
+  pixelBuffer?: Uint8Array<ArrayBuffer>;
+  pixelWidth?: number;
   handle: number;
   createdAt: number;
   active: number;
@@ -617,6 +627,7 @@ class WasmBackend implements Backend {
   private readonly tiles: TileRetention;
   private readonly fadeDuration: number;
   private readonly queryable: boolean;
+  private readonly reusePixelBuffer: boolean;
 
   constructor(
     module: WebAssembly.Module | undefined,
@@ -641,7 +652,9 @@ class WasmBackend implements Backend {
     overlapGlyphs = false,
     ideographs?: { font: IdeographFont; glyphs: Ideographs },
     sourceFilters?: string,
+    reusePixelBuffer = false,
   ) {
+    this.reusePixelBuffer = reusePixelBuffer;
     this.sourceFilters = sourceFilters;
     this.shared = shared;
     this.reuseSprites = reuseSprites;
@@ -686,8 +699,8 @@ class WasmBackend implements Backend {
       (handle, oldest) => {
         // Read metadata before render replaces the shared output buffer with RGBA.
         if (this.wasm.renderer_attributions) {
-          this.wasm.renderer_attributions(handle);
-          attributions = JSON.parse(outputText(this.wasm));
+          const len = this.wasm.renderer_attributions(handle);
+          attributions = len === 0 ? [] : JSON.parse(outputText(this.wasm));
         }
         const result = (this.onInvalidate || this.fadeDuration || nowMs !== undefined) && !view.tiled
           ? this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), this.fadeDuration)
@@ -1143,10 +1156,34 @@ class WasmBackend implements Backend {
       core.previousOutput = undefined;
       check(w, finish(core.handle, oldest));
       const update = !view.tiled && !source.length && w.out_update?.();
+      const width = Math.round(view.width * view.pixelRatio);
       return withOutput(w, bytes => {
-        const copy = bytes.slice();
-        if (update) core.previousOutput = recordUpdate(copy.buffer, w.memory.buffer, update, previous);
-        return copy;
+        const raw = update ? readUpdate(w.memory.buffer, update) : undefined;
+        let out: Uint8Array<ArrayBuffer>;
+        if (this.reusePixelBuffer && !source.length) {
+          const canPatch = raw !== undefined && raw.count >= 0 && raw.dx === 0 && raw.dy === 0
+            && previous !== undefined && core.pixelBuffer?.byteLength === bytes.byteLength
+            && core.pixelWidth === width;
+          if (canPatch) {
+            out = core.pixelBuffer!;
+            patchPixelBuffer(out, bytes, width, raw.rects);
+          } else {
+            if (core.pixelBuffer?.byteLength === bytes.byteLength) {
+              out = core.pixelBuffer;
+              out.set(bytes);
+            } else {
+              out = bytes.slice();
+              core.pixelBuffer = out;
+            }
+            core.pixelWidth = width;
+          }
+          if (raw) core.previousOutput = recordUpdate(out.buffer, raw, previous);
+          else clearUpdate(out.buffer);
+        } else {
+          out = bytes.slice();
+          if (raw) core.previousOutput = recordUpdate(out.buffer, raw, previous);
+        }
+        return out;
       });
     } catch (error) {
       arrivals?.close();
@@ -1445,7 +1482,11 @@ class WasmBackend implements Backend {
     const { core } = this;
     if (!core) return;
     core.retired = true;
-    if (released(core) && !brokenInstances.has(this.wasm)) this.wasm.renderer_free(core.handle);
+    if (released(core)) {
+      core.pixelBuffer = undefined;
+      core.pixelWidth = undefined;
+      if (!brokenInstances.has(this.wasm)) this.wasm.renderer_free(core.handle);
+    }
     this.core = undefined;
   }
 
@@ -1489,8 +1530,13 @@ class WasmBackend implements Backend {
       core.retired = true;
       if (this.core === core) this.core = undefined;
     }
-    if (core.retired) this.wasm.renderer_free(core.handle);
-    else if (this.tiles !== 'lru') this.wasm.renderer_trim_tiles(core.handle, this.tiles === 'parent' ? 1 : 0);
+    if (core.retired) {
+      core.pixelBuffer = undefined;
+      core.pixelWidth = undefined;
+      this.wasm.renderer_free(core.handle);
+    } else if (this.tiles !== 'lru') {
+      this.wasm.renderer_trim_tiles(core.handle, this.tiles === 'parent' ? 1 : 0);
+    }
   }
 
   private withText<T>(text: string, call: (ptr: number, len: number) => T): T {
@@ -1535,7 +1581,7 @@ export class MapRenderer extends BaseMapRenderer {
 }
 
 async function createBackend(
-  style: StyleSpecification, options: InitOptions, queryable = false, onArrival?: () => void,
+  style: StyleSpecification, options: InitOptions, queryable = false, onArrival?: () => void, reusePixelBuffer = false,
 ): Promise<WasmBackend> {
   const ttlMs = cacheTtl(options);
   const tiles = cacheTiles(options);
@@ -1591,7 +1637,7 @@ async function createBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
     shared, options.loadGlyphs, options.cache?.reuseSprites, options.overlapGlyphs,
-    ideographs, sourceFilters,
+    ideographs, sourceFilters, reusePixelBuffer,
   );
 }
 
@@ -1605,13 +1651,26 @@ export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & Sna
    * drawing the resources it has. Later renders request the failed one again, at first after a
    * second and then after a delay that doubles up to a minute. */
   onError?: (error: unknown) => void;
+  /**
+   * Reuse one RGBA pixel buffer across successive renders of this session, patching only dirty
+   * rectangles from Wasm linear memory on stationary partial redraws instead of copying the full
+   * framebuffer every frame. Only enable when each frame is consumed (e.g. uploaded to a canvas)
+   * before the next `render()` begins, since later renders overwrite `frame.image.data` in place.
+   * Defaults to `false`.
+   * @experimental
+   */
+  reusePixelBuffer?: boolean;
 };
 
 /** Create a declarative map session. Submissions can start before Wasm finishes loading. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
-  const { queryable, onError = (error: unknown) => console.error(error) } = options;
+  const { queryable, reusePixelBuffer = false, onError = (error: unknown) => console.error(error) } = options;
+  if (typeof reusePixelBuffer !== 'boolean') throw new TypeError('reusePixelBuffer must be a boolean');
   return createSession(async (style, invalidate) => {
     const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
-    return createBackend(style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError }, queryable, invalidate);
+    return createBackend(
+      style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError }, queryable, invalidate,
+      reusePixelBuffer,
+    );
   }, options, !!(options.cache?.shared || options.cache?.reuseStyle));
 }

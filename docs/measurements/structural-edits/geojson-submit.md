@@ -33,3 +33,25 @@ done
 ```
 
 Each line contains checkout, moved count, JSON bytes, submission milliseconds and submission through render milliseconds. Each process drops the first three frames and reports the median of the next 15 per condition. The table takes the median of the four process medians independently for each column.
+
+## Comparing captures of 50,000 points
+
+The [session capture probe](session-capture.mjs) compares the original null-prototype
+records at `9d42bc9a` with records sharing a frozen empty prototype. Both avoid inherited
+object keys. The latter lets V8 reuse object shapes across similar rows. On Node 26.13.0
+(macOS arm64), two runs in opposite orders produced these median submission times.
+
+| Workload | Original (ms) | Shared prototype (ms) |
+| --- | ---: | ---: |
+| Camera only, default capture | 14.01–14.05 | 8.53–9.08 |
+| Camera only, stable source token | 0.003–0.004 | 0.003–0.004 |
+| Replace one point, default capture | 14.09–14.50 | 8.94–9.15 |
+| Replace one point, immutable inputs | 0.25–0.27 | 0.26–0.27 |
+
+Run `node docs/measurements/structural-edits/session-capture.mjs /path/to/baseline . . /path/to/baseline`
+from the candidate checkout after building Wasm. The probe uses one Wasm module, a single
+base source, the default error policy and 25 samples after four warmups. It reports the
+synchronous portion and the time through submission settlement. The table uses the latter.
+Input construction and rendering are excluded. Both one-point cases share unchanged
+feature objects. Mutable capture still walks all rows. Browser proxies, other JavaScript
+engines and overlays validated separately may have different costs.

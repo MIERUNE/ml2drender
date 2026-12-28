@@ -23,7 +23,8 @@ export { getFrameUpdate, type FrameUpdate } from '../../ml2drender/src/frame-upd
 export type { MapImage } from '../../ml2drender/src/images.ts';
 
 export type {
-  MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
+  MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, RevisionToken,
+  SessionDiagnostic, SessionDiagnosticCode, SnapshotOptions, SubmitOutcome,
 } from '../../ml2drender/src/session.ts';
 export { type Attribution, projectedStyle } from '../../ml2drender/src/api.ts';
 export {
@@ -33,6 +34,9 @@ export {
   createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
 } from '../../ml2drender/src/motion.ts';
 export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
+export {
+  createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
+} from '../../ml2drender/src/collector.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from '../../ml2drender/src/query.ts';
 
 export type {
@@ -147,7 +151,8 @@ class NativeBackend implements Backend {
       view, null, state ?? { globalState: null, featureState: null }, signal, async (native) => {
         if (frame) camera = native.screenCamera() ?? undefined;
         const pixels = await native.render(0);
-        attributions = JSON.parse(native.attributions());
+        const raw = native.attributions();
+        attributions = raw === '[]' ? [] : JSON.parse(raw);
         if (this.#queryable) index = native.takeFeatureIndex();
         return pixels;
       },

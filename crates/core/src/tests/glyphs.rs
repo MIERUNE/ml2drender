@@ -482,6 +482,19 @@ fn static_base_survives_multiple_range_responses() {
     assert!(r.needs().is_empty());
     assert!(r.render().unwrap() == reference.render().unwrap());
     assert!(r.prepared_base.is_none());
+
+    // A switch to host glyphs retires outstanding range URLs, but keeps the static pixels.
+    let mut switched = make();
+    assert_eq!(switched.needs().len(), 2);
+    assert!(switched.prepare_base());
+    let pixels = switched.prepared_base.as_ref().unwrap().pixels.as_ptr();
+    switched.set_external_glyphs(true);
+    assert!(switched.glyph_urls.borrow().is_empty());
+    assert!(switched.needs().is_empty());
+    assert_eq!(switched.glyph_needs().len(), 1);
+    switched.provide_glyphs("Test", &['A' as u32, '字' as u32], Some(&font));
+    assert_eq!(switched.prepared_base.as_ref().unwrap().pixels.as_ptr(), pixels);
+    assert!(switched.render().unwrap() == reference.render().unwrap());
 }
 
 #[test]

@@ -2,7 +2,7 @@ import {
   type Backend, type FeatureState, type StyleSpecification,
   validateState,
 } from './api.ts';
-import type { MapSnapshot, SessionDiagnostic } from './session.ts';
+import type { MapSnapshot, RevisionToken, SessionDiagnostic } from './session.ts';
 import { capture } from './snapshot.ts';
 
 /** An independently owned Style Spec fragment. All IDs and state keys are local. */
@@ -10,6 +10,18 @@ export interface MapOverlay {
   /** Stable nonempty identity, unique in this snapshot. */
   scope: string;
   style: Pick<StyleSpecification, 'sources' | 'layers' | 'state'>;
+  /** Optional per-source version tokens for `style.sources` in this scope. When a source's
+   * token matches the previous submission's token for the same source ID, capture reuses the
+   * previously captured source without scanning its inline data. Change the token for any
+   * data or option change. Immutable inputs still require new objects and arrays. */
+  sourceVersions?: Readonly<Record<string, RevisionToken>>;
+  /** Base style source IDs that layers in this overlay may read from.
+   * Local sources in `style.sources` cannot share an ID with `baseSources`.
+   * Layers referencing a declared base source suspend with a diagnostic while the base lacks it. */
+  baseSources?: readonly string[];
+  /** Named drawing slot resolved through `MapSnapshot.slots`. Cannot be combined with `beforeId`.
+   * Appends while the slot or its target base layer is absent. */
+  slot?: string;
   /** A layer ID in the base style. Append while the anchor is absent. */
   beforeId?: string;
   globalState?: Record<string, unknown>;
@@ -67,24 +79,29 @@ function expressions<T>(value: T, scope: string): T {
 type Layer = StyleSpecification['layers'][number];
 
 // Captured objects are immutable and private to the session, so each keeps its renamed form while it
-// stays in the same scope. A change to one fragment must not rename the others again.
-const renamed = new WeakMap<object, { scope: string; value: object }>();
+// stays in the same scope and source binding. A change to one fragment must not rename the others again.
+const renamed = new WeakMap<object, { scope: string; baseSource: boolean; value: object }>();
 
-function scoped<T extends object>(original: T, scope: string, rename: (original: T, scope: string) => T): T {
+function scoped<T extends object>(
+  original: T,
+  scope: string,
+  rename: (original: T, scope: string, baseSource: boolean) => T,
+  baseSource = false,
+): T {
   // Leave a malformed declaration for the validator.
   if (!original || typeof original !== 'object') return original;
   const known = renamed.get(original);
-  if (known?.scope === scope) return known.value as T;
-  const value = rename(original, scope);
-  renamed.set(original, { scope, value });
+  if (known?.scope === scope && known.baseSource === baseSource) return known.value as T;
+  const value = rename(original, scope, baseSource);
+  renamed.set(original, { scope, baseSource, value });
   return value;
 }
 
-function renameLayer(layer: Layer, scope: string): Layer {
+function renameLayer(layer: Layer, scope: string, baseSource = false): Layer {
   const mapped: Record<string, unknown> = { ...layer, id: name(scope, layer.id) };
   for (const key of ['source', 'ref'] as const) {
     const id = mapped[key];
-    if (typeof id === 'string') mapped[key] = name(scope, id);
+    if (typeof id === 'string') mapped[key] = key === 'source' && baseSource ? name('', id) : name(scope, id);
   }
   for (const key of ['layout', 'paint', 'filter']) {
     if (key in mapped) mapped[key] = expressions(mapped[key], scope);
@@ -102,33 +119,154 @@ function reuse<T>(next: Record<string, T>, old?: Record<string, T>) {
   return old && keys.length === Object.keys(old).length && keys.every(key => next[key] === old[key]) ? old : next;
 }
 
+const SUPPORTED_LAYERS = new Set([
+  'background', 'fill', 'line', 'circle', 'symbol', 'raster', 'heatmap', 'hillshade', 'color-relief',
+]);
+const SUPPORTED_SOURCES = new Set(['vector', 'raster', 'raster-dem', 'geojson', 'image']);
+
+function unsupportedDiagnostics(
+  style: Pick<StyleSpecification, 'sources' | 'layers'> & { terrain?: unknown },
+  prefix: string,
+  diagnostics: SessionDiagnostic[],
+): void {
+  if ('terrain' in style && style.terrain !== undefined && style.terrain !== null) {
+    diagnostics.push(Object.freeze({
+      path: `${prefix}.terrain`,
+      message: 'Terrain is not supported in 2D rendering',
+      code: 'unsupported' as const,
+    }));
+  }
+  if (style.sources && typeof style.sources === 'object' && !Array.isArray(style.sources)) {
+    for (const [id, source] of Object.entries(style.sources)) {
+      if (source && typeof source === 'object' && typeof source.type === 'string' && !SUPPORTED_SOURCES.has(source.type)) {
+        diagnostics.push(Object.freeze({
+          path: `${prefix}.sources.${id}.type`,
+          message: `Unsupported source type "${source.type}"`,
+          code: 'unsupported' as const,
+        }));
+      }
+    }
+  }
+  if (Array.isArray(style.layers)) {
+    let byId: Map<string, Layer> | undefined;
+    for (const [i, layer] of style.layers.entries()) {
+      if (!layer || typeof layer !== 'object') continue;
+      let type = (layer as { type?: unknown }).type;
+      let field = 'type';
+      if (typeof type !== 'string' && 'ref' in layer && typeof layer.ref === 'string') {
+        byId ??= new Map(
+          style.layers.filter((l): l is Layer => !!l && typeof l.id === 'string').map(l => [l.id, l]),
+        );
+        type = (byId.get(layer.ref) as { type?: unknown } | undefined)?.type;
+        field = 'ref';
+      }
+      if (typeof type === 'string' && !SUPPORTED_LAYERS.has(type)) {
+        diagnostics.push(Object.freeze({
+          path: `${prefix}.layers[${i}].${field}`,
+          message: `Unsupported layer type "${type}"`,
+          code: 'unsupported' as const,
+        }));
+      }
+    }
+  }
+}
+
+function validateSlots(slots: MapSnapshot['slots']): MapSnapshot['slots'] {
+  if (slots === undefined) return undefined;
+  if (!slots || typeof slots !== 'object' || Array.isArray(slots)) {
+    throw new OverlayError('slots', 'Expected a record of named slot targets');
+  }
+  for (const [slotName, target] of Object.entries(slots)) {
+    if (!slotName) throw new OverlayError('slots', 'Expected nonempty slot names');
+    if (typeof target === 'string') {
+      if (!target) throw new OverlayError(`slots.${slotName}`, 'Expected a nonempty base layer ID');
+    } else if (Array.isArray(target)) {
+      if (!target.length || target.some(id => typeof id !== 'string' || !id)) {
+        throw new OverlayError(`slots.${slotName}`, 'Expected a nonempty list of base layer IDs');
+      }
+    } else {
+      throw new OverlayError(`slots.${slotName}`, 'Expected a base layer ID or list of candidate IDs');
+    }
+  }
+  return slots;
+}
+
+function resolveAnchor(
+  overlay: MapOverlay,
+  path: string,
+  anchors: ReadonlySet<string>,
+  slots: MapSnapshot['slots'],
+): string | undefined {
+  const { slot, beforeId } = overlay;
+  if (beforeId !== undefined && typeof beforeId !== 'string') {
+    throw new OverlayError(path + '.beforeId', 'Expected a base layer ID');
+  }
+  if (slot !== undefined) {
+    if (typeof slot !== 'string' || !slot) {
+      throw new OverlayError(path + '.slot', 'Expected a nonempty slot name');
+    }
+    if (beforeId !== undefined) {
+      throw new OverlayError(path + '.slot', 'Specify either slot or beforeId, not both');
+    }
+    const target = slots && Object.hasOwn(slots, slot) ? slots[slot] : undefined;
+    if (typeof target === 'string') return anchors.has(target) ? target : undefined;
+    if (Array.isArray(target)) return target.find(id => anchors.has(id));
+    return undefined;
+  }
+  return beforeId !== undefined && anchors.has(beforeId) ? beforeId : undefined;
+}
+
+function readBaseSources(
+  overlay: MapOverlay,
+  path: string,
+  localSources: StyleSpecification['sources'],
+): Set<string> | undefined {
+  const { baseSources, scope } = overlay;
+  if (baseSources === undefined) return undefined;
+  if (!Array.isArray(baseSources)) {
+    throw new OverlayError(path + '.baseSources', 'Expected an array of base source IDs');
+  }
+  const set = new Set<string>();
+  for (const id of baseSources) {
+    if (typeof id !== 'string' || !id || set.has(id)) {
+      throw new OverlayError(path + '.baseSources', 'Expected unique, nonempty base source IDs');
+    }
+    if (Object.hasOwn(localSources, id)) {
+      throw new OverlayError(path + '.baseSources', `Base source "${id}" conflicts with a local source in scope "${scope}"`);
+    }
+    set.add(id);
+  }
+  return set.size ? set : undefined;
+}
+
 export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) {
   const { style: base, overlays } = input;
-  if (!overlays?.length) return { style: base, diagnostics: Object.freeze([]) };
+  const slots = validateSlots(input.slots);
+  const diagnostics: SessionDiagnostic[] = [];
+  unsupportedDiagnostics(base, 'style', diagnostics);
+  if (!overlays?.length) return { style: base, diagnostics: Object.freeze(diagnostics) };
   const sources: StyleSpecification['sources'] = Object.create(null);
   const state: NonNullable<StyleSpecification['state']> = Object.create(null);
   append(sources, '', base.sources);
   append(state, '', base.state);
-  const diagnostics: SessionDiagnostic[] = [];
   const anchors = new Set(base.layers.map(layer => layer.id));
-  const groups = new Map<string | undefined, { layer: Layer; scope: string }[]>();
+  const groups = new Map<string | undefined, { layer: Layer; scope: string; baseSource: boolean }[]>();
   const scopes = new Set<string>();
   for (const [index, overlay] of overlays.entries()) {
     const path = `overlays[${index}]`;
     if (!overlay || typeof overlay.scope !== 'string' || !overlay.scope || scopes.has(overlay.scope)) {
       throw new OverlayError(path + '.scope', 'Expected a unique, nonempty overlay scope');
     }
-    const { scope, style, beforeId } = overlay;
+    const { scope, style } = overlay;
     scopes.add(scope);
     if (!style || !Array.isArray(style.layers) || !style.sources || typeof style.sources !== 'object' || Array.isArray(style.sources)) {
       throw new OverlayError(path + '.style', 'Expected sources and a layers array');
     }
-    if (beforeId !== undefined && typeof beforeId !== 'string') {
-      throw new OverlayError(path + '.beforeId', 'Expected a base layer ID');
-    }
+    const anchor = resolveAnchor(overlay, path, anchors, slots);
+    const borrowed = readBaseSources(overlay, path, style.sources);
+    unsupportedDiagnostics(style, `${path}.style`, diagnostics);
     append(sources, scope, style.sources);
     append(state, scope, style.state);
-    const anchor = beforeId !== undefined && anchors.has(beforeId) ? beforeId : undefined;
     const group = groups.get(anchor) ?? [];
     groups.set(anchor, group);
     const byId = new Map<string, Layer>();
@@ -140,23 +278,36 @@ export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) 
     }
     for (const [i, layer] of style.layers.entries()) {
       const parent = 'ref' in layer && typeof layer.ref === 'string' ? byId.get(layer.ref) : layer;
-      if (parent && parent.type !== 'background' && 'source' in parent && typeof parent.source === 'string'
-        && !Object.hasOwn(style.sources, parent.source)) {
-        diagnostics.push(Object.freeze({
-          path: `${path}.style.layers[${i}].${parent === layer ? 'source' : 'ref'}`,
-          message: `Layer "${layer.id}" is waiting for source "${parent.source}" in scope "${scope}"`,
-        }));
-        continue;
+      let baseSource = false;
+      if (parent && parent.type !== 'background' && 'source' in parent && typeof parent.source === 'string') {
+        if (borrowed?.has(parent.source)) {
+          baseSource = parent === layer;
+          if (!base.sources || !Object.hasOwn(base.sources, parent.source)) {
+            diagnostics.push(Object.freeze({
+              path: `${path}.style.layers[${i}].${parent === layer ? 'source' : 'ref'}`,
+              message: `Layer "${layer.id}" is waiting for base source "${parent.source}" in scope "${scope}"`,
+              code: 'missing-source' as const,
+            }));
+            continue;
+          }
+        } else if (!Object.hasOwn(style.sources, parent.source)) {
+          diagnostics.push(Object.freeze({
+            path: `${path}.style.layers[${i}].${parent === layer ? 'source' : 'ref'}`,
+            message: `Layer "${layer.id}" is waiting for source "${parent.source}" in scope "${scope}"`,
+            code: 'missing-source' as const,
+          }));
+          continue;
+        }
       }
-      group.push({ layer, scope });
+      group.push({ layer, scope, baseSource });
     }
   }
 
   const layers: Layer[] = [];
   let byId: Map<string, Layer> | undefined;
   function insert(anchor?: string) {
-    for (const { layer: original, scope } of groups.get(anchor) ?? []) {
-      const layer = scoped(original, scope, renameLayer);
+    for (const { layer: original, scope, baseSource } of groups.get(anchor) ?? []) {
+      const layer = scoped(original, scope, renameLayer, baseSource);
       let old = previous?.layers[layers.length];
       if (previous && old?.id !== layer.id) {
         byId ??= new Map(previous.layers.map(l => [l.id, l]));
@@ -164,7 +315,7 @@ export function composeStyle(input: MapSnapshot, previous?: StyleSpecification) 
       }
       // Share the parts that did not change, so that the planner can skip them.
       const shared = old?.id === layer.id ? capture(layer, old) as Layer : layer;
-      if (shared !== layer) renamed.set(original, { scope, value: shared });
+      if (shared !== layer) renamed.set(original, { scope, baseSource, value: shared });
       layers.push(shared);
     }
   }
@@ -239,13 +390,32 @@ export function validateBase(backend: Backend, style: StyleSpecification, previo
 // The ordinary renderer accepts lenient full styles. Check overlay declarations
 // separately before a replacement, or when an inactive layer evades edit validation.
 export function validateOverlays(backend: Backend, next: MapSnapshot, previous?: MapSnapshot) {
-  const checked = new Map(previous?.overlays?.map(overlay => [overlay.scope, overlay.style]));
+  const checked = new Map(previous?.overlays?.map(overlay => [overlay.scope, overlay]));
+  const baseSources = next.style.sources ?? {};
+  const prevBaseSources = previous?.style.sources ?? {};
   for (const [index, overlay] of (next.overlays ?? []).entries()) {
     const old = checked.get(overlay.scope);
-    if (old === overlay.style) continue;
+    const borrowed = overlay.baseSources;
+    const sameBorrowed = (!borrowed?.length && !old?.baseSources?.length)
+      || (old?.baseSources === borrowed && borrowed!.every(id =>
+        (Object.hasOwn(baseSources, id) ? baseSources[id] : undefined)
+        === (Object.hasOwn(prevBaseSources, id) ? prevBaseSources[id] : undefined)));
+    if (old && old.style === overlay.style && sameBorrowed) continue;
     try {
       const { sources, layers, state } = overlay.style;
-      backend.validateOverlay(checkable({ version: 8, sources, layers, state }, old));
+      let mergedSources = sources;
+      if (borrowed?.length) {
+        mergedSources = Object.assign(Object.create(null), sources);
+        for (const id of borrowed) {
+          if (Object.hasOwn(baseSources, id)) {
+            const src = baseSources[id];
+            // Base sources are validated separately by validateBase; strip inline GeoJSON data.
+            mergedSources[id] = src.type === 'geojson' && typeof src.data !== 'string'
+              ? { ...src, data: { type: 'FeatureCollection', features: [] } } : src;
+          }
+        }
+      }
+      backend.validateOverlay(checkable({ version: 8, sources: mergedSources, layers, state }, old?.style));
     } catch (error) {
       throw new OverlayError(`overlays[${index}].style`, (error as Error).message);
     }

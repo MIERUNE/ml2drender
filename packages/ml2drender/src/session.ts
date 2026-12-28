@@ -3,14 +3,26 @@ import {
   type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, renderedImage,
   serializeStylePatch, styleJson,
 } from './api.ts';
-import { capture, planEdits } from './snapshot.ts';
+import { capture, captureStyle, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import { disabled, FrameQuery, type FeatureQueryOptions, type FeatureQueryResult, type QueryGeometry } from './query.ts';
 import { type MapOverlay, OverlayError, localName, composeState, composeStyle, validateBase, validateOverlays } from './overlays.ts';
 
+/** Caller-managed token identifying one version of a source declaration. */
+export type RevisionToken = string | number | symbol;
+
 /** One complete declaration. Omitted overrides cease to apply. */
 export interface MapSnapshot {
   style: StyleSpecification;
+  /** Optional per-source version tokens for `style.sources`. When a source's token matches
+   * the previous submission's token for the same source ID, capture reuses the previously
+   * captured source without scanning its inline data. Change the token whenever data or
+   * options change. Omit it for normal capture. With immutable inputs, also replace
+   * changed objects and arrays, including their ancestors. */
+  sourceVersions?: Readonly<Record<string, RevisionToken>>;
+  /** Named drawing slots mapping slot names to base style layer IDs (or candidate layer IDs
+   * tried in order). Overlays can target a slot via `slot` instead of hardcoding basemap layer IDs. */
+  slots?: Readonly<Record<string, string | readonly string[]>>;
   /** Independently scoped fragments, in drawing order at each base layer anchor. */
   overlays?: readonly MapOverlay[];
   /** Icons and patterns shared with overlays. A runtime image takes precedence
@@ -30,10 +42,14 @@ export interface SnapshotOptions {
   queryable?: boolean;
 }
 
-/** The part of the declaration that failed validation and the reason. */
+/** Category of a {@link SessionDiagnostic}. */
+export type SessionDiagnosticCode = 'invalid' | 'missing-source' | 'unsupported';
+
+/** The part of the declaration that failed validation, awaits a source, or is unsupported in 2D. */
 export interface SessionDiagnostic {
   path: string;
   message: string;
+  code: SessionDiagnosticCode;
 }
 
 /** A submission settles independently of resource loading and rendering. */
@@ -94,11 +110,26 @@ export interface MapSession {
 
 type Initialize = (style: StyleSpecification, invalidate: () => void) => Promise<Backend>;
 
+type SourceVersionMap = ReadonlyMap<string, RevisionToken>;
+
+interface SourceVersions {
+  base?: SourceVersionMap;
+  overlays?: ReadonlyMap<string, SourceVersionMap>;
+}
+
+const PITCH_DIAGNOSTIC: SessionDiagnostic = Object.freeze({
+  path: 'view.pitch',
+  message: 'Non-zero view.pitch is not supported; rendering with pitch 0',
+  code: 'unsupported' as const,
+});
+
 interface Composition {
   input: MapSnapshot;
   style: StyleSpecification;
   state: CoreState;
+  styleDiagnostics: readonly SessionDiagnostic[];
   diagnostics: readonly SessionDiagnostic[];
+  pitchUnsupported: boolean;
 }
 
 // Adding the first scope or removing the last one changes the encoding
@@ -147,7 +178,7 @@ function sameValue(a: unknown, b: unknown): boolean {
   return count === 0;
 }
 
-function compose(input: MapSnapshot, previous?: Composition): Composition {
+function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Composition): Composition {
   if (input.overlays !== undefined && !Array.isArray(input.overlays)) {
     throw new OverlayError('overlays', 'Expected an array of overlays');
   }
@@ -155,13 +186,21 @@ function compose(input: MapSnapshot, previous?: Composition): Composition {
   const overlays = input.overlays ?? [];
   const old = before?.overlays ?? [];
   const sameScopes = overlays.length === old.length && overlays.every((o, i) => o?.scope === old[i].scope);
-  const sameStyle = before?.style === input.style && sameScopes
-    && overlays.every((o, i) => o.style === old[i].style && o.beforeId === old[i].beforeId);
+  const sameStyle = before?.style === input.style && before?.slots === input.slots && sameScopes
+    && overlays.every((o, i) => o.style === old[i].style
+      && o.beforeId === old[i].beforeId
+      && o.slot === old[i].slot
+      && o.baseSources === old[i].baseSources);
   const sameGlobalState = !!before && before.globalState === input.globalState
     && sameScopes && overlays.every((o, i) => o.globalState === old[i].globalState);
   const sameFeatureState = !!before && before.featureState === input.featureState
     && sameScopes && overlays.every((o, i) => o.featureState === old[i].featureState);
-  const { style, diagnostics } = previous && sameStyle ? previous : composeStyle(input, previous?.style);
+  const { style, diagnostics: styleDiagnostics } = previous && sameStyle
+    ? { style: previous.style, diagnostics: previous.styleDiagnostics }
+    : composeStyle(input, previous?.style);
+  const diagnostics = previous && sameStyle && previous.pitchUnsupported === pitchUnsupported
+    ? previous.diagnostics
+    : pitchUnsupported ? Object.freeze([PITCH_DIAGNOSTIC, ...styleDiagnostics]) : styleDiagnostics;
   let state: CoreState;
   if (previous && sameGlobalState && sameFeatureState) {
     state = previous.state;
@@ -176,11 +215,12 @@ function compose(input: MapSnapshot, previous?: Composition): Composition {
   } else {
     state = coreState(composeState(input), 'captured');
   }
-  return { input, style, state, diagnostics };
+  return { input, style, state, styleDiagnostics, diagnostics, pitchUnsupported };
 }
 
 interface Pending extends Composition {
   images?: ImageSet;
+  versions: SourceVersions;
   view: CoreView;
   promise: Promise<SubmitOutcome>;
   resolve: (outcome: SubmitOutcome) => void;
@@ -190,6 +230,7 @@ interface Pending extends Composition {
 
 interface Applied extends Composition {
   images?: ImageSet;
+  versions: SourceVersions;
   backend: Backend;
   revision: number;
   view: CoreView;
@@ -200,7 +241,42 @@ interface Applied extends Composition {
 
 function rejected(path: string, error: unknown): SubmitOutcome {
   if (error instanceof OverlayError) path = error.path;
-  return { status: 'rejected', diagnostics: [{ path, message: error instanceof Error ? error.message : String(error) }] };
+  return {
+    status: 'rejected',
+    diagnostics: [{ path, message: error instanceof Error ? error.message : String(error), code: 'invalid' }],
+  };
+}
+
+function readSourceVersions(raw: unknown, sources: unknown): SourceVersionMap | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new TypeError('sourceVersions must be an object');
+  }
+  const hasSources = !!sources && typeof sources === 'object' && !Array.isArray(sources);
+  let result: Map<string, RevisionToken> | undefined;
+  for (const key in raw as Record<string, unknown>) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const token = (raw as Record<string, unknown>)[key];
+    if (token === undefined) continue;
+    if (typeof token !== 'string' && typeof token !== 'symbol' && !(typeof token === 'number' && Number.isFinite(token))) {
+      throw new TypeError(`sourceVersions["${key}"] must be a string, finite number or symbol`);
+    }
+    if (hasSources && Object.hasOwn(sources, key)) (result ??= new Map()).set(key, token);
+  }
+  return result;
+}
+
+function sourceReuser(
+  versions: SourceVersionMap | undefined,
+  previous: SourceVersionMap | undefined,
+  sources: StyleSpecification['sources'] | undefined,
+): ((id: string) => unknown) | undefined {
+  if (!versions?.size || !previous || !sources) return undefined;
+  return id => {
+    const token = versions.get(id);
+    return token !== undefined && Object.is(previous.get(id), token) && Object.hasOwn(sources, id)
+      ? sources[id] : undefined;
+  };
 }
 
 function presentation({ revision, sequence }: MapFrame, input: CoreView, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
@@ -274,27 +350,124 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // A gesture can start from presented.view, which has explicit defaults.
       // Normalize before comparing both pending and applied snapshots.
       path = 'view';
+      const rawPitch = (next.view as { pitch?: unknown }).pitch;
+      if (rawPitch !== undefined && !Number.isFinite(rawPitch)) throw new RangeError('pitch must be finite');
+      const pitchUnsupported = rawPitch !== undefined && rawPitch !== 0;
       const { center, zoom, width, height, bearing = 0, pixelRatio = 1, margin = 0 } = next.view;
       const view = { center, zoom, width, height, bearing, pixelRatio, margin };
       path = 'snapshot';
-      const overlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
+      const rawOverlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
+      const rawSlots = next.slots && typeof next.slots === 'object' && !Array.isArray(next.slots)
+        && !Object.values(next.slots).some(v => v !== undefined) ? undefined : next.slots;
       // Until the first submission is applied, share with the one still waiting for Wasm.
       const base = current ?? pending;
-      const input = capture({ style, overlays, view, globalState, featureState }, base?.input, immutable) as MapSnapshot;
+      path = 'sourceVersions';
+      const baseVersions = readSourceVersions(next.sourceVersions, style?.sources);
+      // Compare content against the applied snapshot for structural sharing, but
+      // only the latest submission can vouch for a token, even if it omitted the source.
+      const previous = pending ?? current;
+      const reuseBaseSource = sourceReuser(baseVersions, previous?.versions.base, previous?.input.style.sources);
+      let overlayVersions: Map<string, SourceVersionMap> | undefined;
+      let capturedOverlays: readonly MapOverlay[] | undefined;
+      let hasVersionedOverlay = false;
+      if (Array.isArray(rawOverlays)) {
+        for (let i = 0; i < rawOverlays.length; i++) {
+          const ov = rawOverlays[i];
+          if (ov && typeof ov === 'object' && ov.sourceVersions !== undefined) {
+            hasVersionedOverlay = true;
+            break;
+          }
+        }
+      }
+      path = 'snapshot';
+      const capturedStyle = baseVersions
+        ? captureStyle(style, base?.input.style, reuseBaseSource, immutable) as StyleSpecification
+        : capture(style, base?.input.style, immutable) as StyleSpecification;
+      const capturedSlots = capture(rawSlots, base?.input.slots, immutable) as MapSnapshot['slots'];
+      if (hasVersionedOverlay && Array.isArray(rawOverlays)) {
+        const prevList = base?.input.overlays;
+        const prevByScope = prevList ? new Map(prevList.map(o => [o.scope, o])) : undefined;
+        const priorOverlays = previous?.input.overlays;
+        const tokenByScope = priorOverlays === prevList ? prevByScope
+          : priorOverlays && new Map(priorOverlays.map(o => [o.scope, o]));
+        const sameLen = !!prevList && prevList.length === rawOverlays.length;
+        let copy: MapOverlay[] | undefined = sameLen ? undefined : new Array(rawOverlays.length);
+        for (let i = 0; i < rawOverlays.length; i++) {
+          const rawOv = rawOverlays[i];
+          const scope = rawOv && typeof rawOv === 'object' && typeof rawOv.scope === 'string' ? rawOv.scope : undefined;
+          const prevOv = scope !== undefined ? prevByScope?.get(scope) : prevList?.[i];
+          let ovItem: MapOverlay;
+          if (rawOv && typeof rawOv === 'object' && !Array.isArray(rawOv) && rawOv.sourceVersions !== undefined) {
+            let ovVers: SourceVersionMap | undefined;
+            try {
+              ovVers = readSourceVersions(rawOv.sourceVersions, rawOv.style?.sources);
+            } catch (error) {
+              throw new OverlayError(`overlays[${i}].sourceVersions`, (error as Error).message);
+            }
+            if (scope !== undefined && ovVers) (overlayVersions ??= new Map()).set(scope, ovVers);
+            const reuseSource = scope === undefined ? undefined : sourceReuser(
+              ovVers, previous?.versions.overlays?.get(scope), tokenByScope?.get(scope)?.style.sources,
+            );
+            const { sourceVersions: _sv, style: ovStyle, ...rest } = rawOv;
+            const ownedStyle = captureStyle(ovStyle, prevOv?.style, reuseSource, immutable) as MapOverlay['style'];
+            const ownedRest = capture(rest, prevOv, immutable) as Record<string, unknown>;
+            if (prevOv && Object.hasOwn(prevOv, 'style') && ownedStyle === prevOv.style
+              && Object.keys(ownedRest).every(k => ownedRest[k] === (prevOv as unknown as Record<string, unknown>)[k])
+              && Object.keys(prevOv).length === Object.keys(ownedRest).length + 1) {
+              ovItem = prevOv;
+            } else {
+              ovItem = Object.assign(Object.create(null), ownedRest, { style: ownedStyle }) as MapOverlay;
+            }
+          } else {
+            ovItem = capture(rawOv, prevOv, immutable) as MapOverlay;
+          }
+          if (sameLen) {
+            if (!copy && ovItem !== prevList![i]) copy = prevList!.slice();
+            if (copy) copy[i] = ovItem;
+          } else {
+            copy![i] = ovItem;
+          }
+        }
+        capturedOverlays = copy ?? prevList;
+      } else {
+        capturedOverlays = capture(rawOverlays, base?.input.overlays, immutable) as readonly MapOverlay[] | undefined;
+      }
+      const capturedView = capture(view, base?.input.view, immutable) as View;
+      const capturedGlobalState = capture(globalState, base?.input.globalState, immutable) as Record<string, unknown> | undefined;
+      const capturedFeatureState = capture(featureState, base?.input.featureState, immutable) as readonly FeatureState[] | undefined;
+      const input: MapSnapshot = base && capturedStyle === base.input.style
+        && capturedSlots === base.input.slots
+        && capturedOverlays === base.input.overlays
+        && capturedView === base.input.view
+        && capturedGlobalState === base.input.globalState
+        && capturedFeatureState === base.input.featureState
+        ? base.input
+        : Object.assign(Object.create(null), {
+          style: capturedStyle,
+          ...(capturedSlots !== undefined ? { slots: capturedSlots } : {}),
+          ...(capturedOverlays !== undefined ? { overlays: capturedOverlays } : {}),
+          view: capturedView,
+          ...(capturedGlobalState !== undefined ? { globalState: capturedGlobalState } : {}),
+          ...(capturedFeatureState !== undefined ? { featureState: capturedFeatureState } : {}),
+        });
+      const versions: SourceVersions = { base: baseVersions, overlays: overlayVersions };
       path = 'images';
       const images = captureImages(next.images, base?.images, immutable);
       const queued = pending?.input;
-      const sameStyle = !!queued && sameValue(input.style, queued.style) && sameValue(input.overlays, queued.overlays);
+      const sameStyle = !!queued && sameValue(input.style, queued.style)
+        && sameValue(input.slots, queued.slots) && sameValue(input.overlays, queued.overlays);
       const sameImages = equalImages(images, pending?.images);
-      if (pending && sameImages && sameStyle
+      if (pending && sameImages && sameStyle && pending.pitchUnsupported === pitchUnsupported
         && sameValue(input.view, queued.view)
         && sameValue(input.globalState, queued.globalState)
         && sameValue(input.featureState, queued.featureState)) {
+        pending.versions = versions;
         return pending.promise;
       }
-      if (current && input === current.input && images === current.images) {
+      if (current && input === current.input && images === current.images && pitchUnsupported === current.pitchUnsupported) {
         // Returning to A while B is pending must also cancel B.
         cancel('superseded');
+        current.versions = versions;
         return Promise.resolve({ status: 'unchanged', revision: current.revision, diagnostics: current.diagnostics });
       }
       path = 'view';
@@ -302,7 +475,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       path = 'style';
       if (!Array.isArray(input.style?.layers)) throw new TypeError('Style must contain a layers array');
       path = 'state';
-      const composed = compose(input, current);
+      const composed = compose(input, pitchUnsupported, current);
       let resolve!: Pending['resolve'];
       const promise = new Promise<SubmitOutcome>(settle => { resolve = settle; });
       // Only the style and images can still fail. Keep an unvalidated B as a fallback for C,
@@ -312,7 +485,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         fallback.resolve({ status: 'superseded' });
         fallback = fallback.fallback;
       }
-      pending = { ...composed, images, view: camera, promise, resolve, fallback };
+      pending = { ...composed, images, versions, view: camera, promise, resolve, fallback };
       schedule();
       return promise;
     } catch (error) {
@@ -365,13 +538,15 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         }
         request = pending;
       }
-      const { input, style: next, view, state, images, diagnostics } = request;
+      const { input, style: next, view, state, images, versions, styleDiagnostics, diagnostics, pitchUnsupported } = request;
       const backend = staged ?? previous!.backend;
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
       const edits = changesEscaping(editInput, input) ? null
         : editBase ? planEdits(editBase, next) : (next === style ? [] : null);
-      const checkFragments = next !== base && (!edits?.length || diagnostics.length > 0);
+      const baseSourcesChanged = input.style.sources !== previous?.input.style.sources
+        && !!input.overlays?.some(o => o.baseSources?.length);
+      const checkFragments = next !== base && (!edits?.length || diagnostics.some(d => d.code === 'missing-source') || baseSourcesChanged);
       const checkBase = () => {
         if (input.style !== previous?.input.style) validateBase(backend, input.style, previous?.input.style);
       };
@@ -400,7 +575,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const revision = (previous?.revision ?? 0) + 1;
       retireBefore(Infinity);
       current = {
-        input, style: next, view, state, images, diagnostics, backend, revision, controller: new AbortController(),
+        input, style: next, view, state, images, versions, styleDiagnostics, diagnostics, pitchUnsupported,
+        backend, revision, controller: new AbortController(),
         draws: 0, loading: !staged && !!previous?.loading,
       };
       pending = undefined;
