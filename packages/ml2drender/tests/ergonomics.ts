@@ -1111,6 +1111,96 @@ console.log('ok: dispose() frees WASM core immediately and rejects subsequent ca
 }
 console.log('ok: per-frame isLoading and immediate onError callback');
 
+// A pan must quiet the departed request without cancelling it. A late tile can
+// still be reused on the return trip, or fill a gap at a different zoom.
+{
+  const tiles: StyleSpecification = {
+    version: 8,
+    sources: { v: { type: 'vector', tiles: ['t/{z}/{x}/{y}'] } },
+    layers: [{ id: 'p', type: 'circle', source: 'v', 'source-layer': 'p', paint: { 'circle-color': 'red' } }],
+  };
+  // MVT layer p, one point at (2048, 2048).
+  const point = new Uint8Array([26, 19, 10, 1, 112, 18, 9, 24, 1, 34, 5, 9, 128, 32, 128, 32, 40, 128, 32, 120, 2]);
+  const camera = (z: number, x: number, y: number) => {
+    const n = 2 ** z;
+    const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + 0.5) / n))) * 180 / Math.PI;
+    return { ...view, center: [(x + 0.5) / n * 360 - 180, lat] as [number, number], zoom: z };
+  };
+  const a = camera(3, 4, 4);
+  const b = camera(3, 5, 4);
+  for (const mode of ['pan', 'back', 'parent', 'child', 'unrelated', 'failure'] as const) {
+    const old = Promise.withResolvers<Uint8Array>();
+    const fresh = Promise.withResolvers<Uint8Array>();
+    let invalidations = 0;
+    const errors: unknown[] = [];
+    const loads: string[] = [];
+    const r = await MapRenderer.init(tiles, {
+      wasm,
+      onInvalidate: () => { invalidations++; },
+      onError: error => errors.push(error),
+      loadResource: url => {
+        loads.push(url);
+        return url === 't/3/4/4' ? old.promise : fresh.promise;
+      },
+    });
+    const next = mode === 'parent' ? camera(4, 8, 8) : mode === 'child' ? { ...a, zoom: 1 }
+      : mode === 'unrelated' ? camera(2, 0, 1) : b;
+    assert.ok((await r.renderView(a)).isLoading);
+    assert.ok((await r.renderView(next)).isLoading);
+    if (mode === 'back') await r.renderView(a);
+    if (mode === 'failure') old.reject(new Error('offscreen'));
+    else old.resolve(point);
+    await nextTurn();
+    assert.equal(invalidations, Number(['back', 'parent', 'child'].includes(mode)), mode);
+    assert.deepEqual(errors, []);
+    if (mode === 'child') {
+      const preview = await r.renderView(next);
+      assert.ok(preview.isLoading);
+      assert.deepEqual(centerPixel(preview.data, 64), [255, 0, 0, 255]);
+    }
+    fresh.resolve(point);
+    await nextTurn();
+    assert.equal(invalidations, mode === 'parent' || mode === 'child' ? 2 : 1, mode);
+    if (mode === 'pan') {
+      const cached = await r.renderView(a);
+      assert.equal(cached.isLoading, false);
+      assert.deepEqual(centerPixel(cached.data, 64), [255, 0, 0, 255]);
+    }
+    assert.equal(loads.length, 2);
+    r.dispose();
+  }
+
+  // Once the current tile arrives even a pending parent is redundant.
+  const parent = Promise.withResolvers<Uint8Array>();
+  const child = Promise.withResolvers<Uint8Array>();
+  const session = createMapSession({
+    wasm, progressive: true,
+    loadResource: url => url === 't/3/4/4' ? parent.promise : child.promise,
+  });
+  try {
+    let notifications = 0;
+    session.subscribe(() => { notifications++; });
+    for (const view of [a, camera(4, 8, 8)]) {
+      assert.equal((await session.submit({ style: tiles, view })).status, 'applied');
+      assert.ok((await session.render())?.image.isLoading);
+    }
+    const before = notifications;
+    child.resolve(point);
+    await nextTurn();
+    assert.equal(notifications, before + 1);
+    const ready = await session.render();
+    assert.ok(ready && !ready.image.isLoading);
+    assert.deepEqual(centerPixel(ready.image.data, 64), [255, 0, 0, 255]);
+    const settled = notifications;
+    parent.resolve(point);
+    await nextTurn();
+    assert.equal(notifications, settled);
+  } finally {
+    session.dispose();
+  }
+}
+console.log('ok: progressive tile notifications follow pans and zoom previews');
+
 // 5a. The replacement keeps one URL and drops another. Both can fail before
 // setStyle, between setStyle and the next frame, or after that frame.
 {
