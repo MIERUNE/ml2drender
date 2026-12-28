@@ -78,6 +78,12 @@ export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresente
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Could not acquire 2D canvas rendering context');
   let displayed: symbol | undefined;
+  let cachedBuffer: ArrayBuffer | undefined;
+  let cachedOffset = 0;
+  let cachedLength = 0;
+  let cachedWidth = 0;
+  let cachedHeight = 0;
+  let cachedPixels: ImageData | undefined;
   let disposed = false;
   function reset() { displayed = undefined; }
   canvas.addEventListener('contextrestored', reset);
@@ -90,9 +96,21 @@ export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresente
     reset(); // A failed upload must also invalidate the previous contents.
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
-    const pixels = typeof ImageData === 'function'
-      ? new ImageData(image.data, width, height)
-      : { data: image.data, width, height } as unknown as ImageData;
+    const { buffer, byteOffset, byteLength } = image.data;
+    if (
+      !cachedPixels || cachedBuffer !== buffer || cachedOffset !== byteOffset || cachedLength !== byteLength
+      || cachedWidth !== width || cachedHeight !== height
+    ) {
+      cachedBuffer = buffer;
+      cachedOffset = byteOffset;
+      cachedLength = byteLength;
+      cachedWidth = width;
+      cachedHeight = height;
+      cachedPixels = typeof ImageData === 'function'
+        ? new ImageData(image.data, width, height)
+        : { data: image.data, width, height } as unknown as ImageData;
+    }
+    const pixels = cachedPixels;
     if (patch) {
       const { rects } = update;
       for (let i = 0; i < rects.length; i += 4) {
@@ -111,6 +129,8 @@ export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresente
       if (disposed) return;
       disposed = true;
       reset();
+      cachedBuffer = undefined;
+      cachedPixels = undefined;
       canvas.removeEventListener('contextrestored', reset);
     },
   };
