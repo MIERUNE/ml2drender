@@ -543,11 +543,23 @@ A `RenderedImage` has:
 
 - `width` and `height`.
 - `data`: row-major RGBA pixels in a `Uint8ClampedArray`.
-- `attributions`: the attributions of the sources that layers visible at the view's zoom draw, in drawing order, for you to show with the image. Each is the `attribution` of the source in the style, else of its TileJSON, and may be HTML: sanitize or escape it before adding it to a page. As in MapLibre GL JS's attribution control, one that is part of another is left out.
+- `attributions` holds individual `{ source, html }` entries for this image. A session overlay also supplies its `scope`.
 - `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). WebP is about 30% smaller than PNG.
 - `toJpeg(quality)`: a promise of a JPEG. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
 
 Don't modify `data` until an encoder's promise resolves.
+
+### Source attribution
+
+```ts
+for (const { source, html } of image.attributions) {
+  console.log(source, html);
+}
+```
+
+The renderer reads `attribution` from vector, raster, raster-dem and GeoJSON sources. A style value takes precedence over TileJSON, including an empty string. Blank credits are omitted. The list follows the first visible layer of each source. Two sources with identical text keep separate entries.
+
+Visibility depends on zoom and layout visibility. A layer can contribute a credit even when all its features are filtered out or its tiles are still loading. Each image keeps its own list. The host decides how to display it. Treat the original HTML as untrusted and sanitize it before inserting it into a page.
 
 ### renderer.projected(crs)
 

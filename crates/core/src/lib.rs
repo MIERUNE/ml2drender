@@ -20,6 +20,11 @@ mod frame_bench;
 pub(crate) mod geojson;
 mod hash;
 mod image;
+#[cfg(not(target_arch = "wasm32"))]
+mod isolated;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use isolated::IsolatedRenderer;
 mod mvt;
 mod pbf;
 mod projection;
@@ -60,7 +65,7 @@ pub use symbol::{
 };
 pub mod reproject;
 
-use hash::{HashMap, HashSet};
+use hash::HashMap;
 use serde_json::Value as J;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -112,6 +117,21 @@ impl From<ml2d_projection::Error> for Error {
 pub struct Resource {
     /// URL as written in the style (or derived from it, e.g. a tile URL from a template).
     pub url: String,
+}
+
+/// One source's attribution for the current view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attribution<'a> {
+    /// ID in the style.
+    pub source: &'a str,
+    /// Original, unsanitized HTML from the style or TileJSON.
+    pub html: &'a str,
+}
+
+impl serde_core::Serialize for Attribution<'_> {
+    fn serialize<S: serde_core::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map([("source", self.source), ("html", self.html)])
+    }
 }
 
 /// What to render: a Web Mercator camera plus output size.
@@ -171,20 +191,14 @@ struct TileJson {
     bounds: Option<[f64; 4]>,
     tile_size: f64,
     encoding: DemEncoding,
-    attribution: Option<String>,
 }
 
 impl TileJson {
-    /// Equal in all that tiles are requested and decoded by.
-    fn same_tiles(&self, other: &Self) -> bool {
-        *self == TileJson { attribution: self.attribution.clone(), ..other.clone() }
-    }
-
     // The VM resolves style overrides. Integer zoom bounds and density
     // variants belong to the renderer's tile grid.
-    fn resolve(source: &TiledSource, doc: Option<&J>) -> Self {
+    fn resolve(source: &TiledSource, doc: Option<&J>) -> (Self, Option<Rc<str>>) {
         let meta = source.tile_json(doc);
-        Self {
+        let grid = Self {
             encoding: meta.dem_encoding(),
             uses_ratio: meta.tiles.iter().any(|url| url.contains("{ratio}")),
             tiles: meta.tiles,
@@ -194,8 +208,8 @@ impl TileJson {
             tms: meta.tms,
             sparse: meta.sparse,
             bounds: meta.bounds,
-            attribution: meta.attribution,
-        }
+        };
+        (grid, meta.attribution.map(Rc::from))
     }
 }
 
@@ -287,12 +301,11 @@ struct LayerRequirements {
 }
 
 struct Source {
+    attribution: Option<Rc<str>>,
     #[cfg(feature = "render-tests")]
     paused_cover: Option<Vec<RenderTile>>,
     ty: String,
     dem_factors: [f64; 4],
-    /// Of GeoJSON. That of tiles is in their `TileJson`.
-    attribution: Option<String>,
     data: Data,
     /// The remote TileJSON or GeoJSON document this source started as. `set_style` recognizes
     /// unchanged TileJSON sources by it, and `expire` requests it again.
@@ -347,8 +360,8 @@ impl Source {
             #[cfg(feature = "render-tests")]
             paused_cover: None,
             ty: def.ty,
-            dem_factors: def.dem_factors,
             attribution: def.attribution,
+            dem_factors: def.dem_factors,
             data: def.data,
             origin,
             stale: false,
@@ -391,15 +404,19 @@ impl Source {
             }
         };
         match (old.data, &def.data) {
-            (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.origin.is_none() && old_tj.same_tiles(new_tj) => {
-                reuse_tiles(def)
-            }
+            (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.origin.is_none() && old_tj == *new_tj => reuse_tiles(def),
             (old_data @ Data::Tiled(_), Data::Pending(new_url, PendingConfig::TileJson(new_ov)))
                 if old.origin.as_ref().is_some_and(|(u, config)| {
                     u == new_url && matches!(config, PendingConfig::TileJson(ov) if ov == new_ov)
                 }) =>
             {
-                Self { data: old_data, origin: old.origin, stale: old.stale, ..reuse_tiles(def) }
+                Self {
+                    data: old_data,
+                    attribution: old.attribution,
+                    origin: old.origin,
+                    stale: old.stale,
+                    ..reuse_tiles(def)
+                }
             }
             (Data::Image { url: old_url, texture: Some(tex), .. }, Data::Image { url: new_url, coordinates, .. })
                 if old_url == *new_url =>
@@ -414,11 +431,26 @@ impl Source {
 
 impl PendingConfig {
     /// The source data in a downloaded document. `None` means it is missing.
-    fn load(&self, bytes: Option<&[u8]>, check: &(dyn Fn(&str) -> bool + Sync)) -> Data {
-        let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else { return Data::Failed };
+    fn load(
+        &self,
+        bytes: Option<&[u8]>,
+        check: &(dyn Fn(&str) -> bool + Sync),
+        attribution: &mut Option<Rc<str>>,
+    ) -> Data {
+        let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else {
+            if let Self::TileJson(overrides) = self {
+                *attribution = overrides.tile_json(None).attribution.map(Rc::from);
+            }
+            return Data::Failed;
+        };
         match self {
             Self::GeoJson(config) => Data::GeoJson { index: Rc::new(config.build(doc, check, false)), inline: None },
-            Self::TileJson(overrides) => Data::Tiled(TileJson::resolve(overrides, Some(&doc))),
+            Self::TileJson(overrides) => {
+                let (tiles, resolved) = TileJson::resolve(overrides, Some(&doc));
+                // Metadata may change without invalidating any decoded tiles.
+                *attribution = resolved;
+                Data::Tiled(tiles)
+            }
         }
     }
 }
@@ -428,11 +460,10 @@ impl Source {
     fn refresh(&mut self, next: Data) {
         self.stale = false;
         if let (Data::Tiled(old), Data::Tiled(new)) = (&self.data, &next) {
-            if old.same_tiles(new) {
-                self.data = next;
+            if old == new {
                 return;
             }
-            if old.same_tiles(&TileJson { tiles: old.tiles.clone(), uses_ratio: old.uses_ratio, ..new.clone() }) {
+            if *old == (TileJson { tiles: old.tiles.clone(), uses_ratio: old.uses_ratio, ..new.clone() }) {
                 self.expire_tiles();
                 self.data = next;
                 return;
@@ -1401,9 +1432,9 @@ pub struct CompiledStyle {
 
 #[derive(Clone)]
 struct CompiledSource {
+    attribution: Option<Rc<str>>,
     ty: String,
     dem_factors: [f64; 4],
-    attribution: Option<String>,
     data: Data,
     requirements: Rc<HashMap<String, LayerRequirements>>,
 }
@@ -1417,12 +1448,18 @@ impl CompiledSource {
     fn tiled(ty: &str, mut source: TiledSource) -> (Self, Option<PromoteId>) {
         let promote = source.promote_id.take().filter(|p| !matches!(p, PromoteId::Property(key) if key.is_empty()));
         let dem_factors = source.dem_factors;
-        let data = match source.url.take() {
+        let (data, attribution) = match source.url.take() {
             // Even with inline templates, the TileJSON can supply other fields.
-            Some(url) if !url.is_empty() => Data::Pending(url, PendingConfig::TileJson(Rc::new(source))),
-            _ => Data::Tiled(TileJson::resolve(&source, None)),
+            Some(url) if !url.is_empty() => {
+                let attribution = source.tile_json(None).attribution.map(Rc::from);
+                (Data::Pending(url, PendingConfig::TileJson(Rc::new(source))), attribution)
+            }
+            _ => {
+                let (tiles, attribution) = TileJson::resolve(&source, None);
+                (Data::Tiled(tiles), attribution)
+            }
         };
-        (Self { ty: ty.into(), dem_factors, attribution: None, data, requirements: Default::default() }, promote)
+        (Self { ty: ty.into(), dem_factors, data, attribution, requirements: Default::default() }, promote)
     }
 
     fn from_source(
@@ -1436,7 +1473,7 @@ impl CompiledSource {
             VmSource::Raster(src) => return Self::tiled("raster", src),
             VmSource::RasterDem(src) => return Self::tiled("raster-dem", src),
             VmSource::GeoJson(mut src) => {
-                attribution = src.options.attribution.take();
+                attribution = src.options.attribution.take().map(Rc::from);
                 let config = GeoJsonConfig::from_options(src.options, identity_proj);
                 let data = match src.data {
                     J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
@@ -1455,7 +1492,7 @@ impl CompiledSource {
             VmSource::Unsupported(kind) => (kind, Data::Failed),
             _ => (String::new(), Data::Failed),
         };
-        (Self { ty, dem_factors: [1., 1., 1., 0.], attribution, data, requirements: Default::default() }, None)
+        (Self { ty, attribution, dem_factors: [1., 1., 1., 0.], data, requirements: Default::default() }, None)
     }
 }
 
@@ -3905,6 +3942,44 @@ impl Renderer {
         }
     }
 
+    /// Source IDs and raw attribution HTML in order of first visible layer.
+    /// Visibility depends on zoom and layout, not pixel coverage or tile availability.
+    /// Read this with the same view and state as the rendered image.
+    pub fn attributions(&self) -> Vec<Attribution<'_>> {
+        if self.export.is_some()
+            || self.active_warp().is_some_and(|w| w.is_empty())
+            || !self.sources.values().any(|s| s.attribution.is_some())
+        {
+            return Vec::new();
+        }
+        let ctx = self.eval_context(self.transform.zoom);
+        let mut seen = hash::HashSet::default();
+        self.style
+            .layers
+            .iter()
+            .filter_map(|layer| {
+                let id = layer.source()?;
+                let html = self.sources.get(id)?.attribution.as_deref()?;
+                if matches!(
+                    layer.layer_type(),
+                    LayerType::Background | LayerType::FillExtrusion | LayerType::Unsupported(_)
+                ) || seen.contains(id)
+                    || layer.is_hidden(&ctx)
+                    || html.trim().is_empty()
+                {
+                    return None;
+                }
+                seen.insert(id);
+                Some(Attribution { source: id, html })
+            })
+            .collect()
+    }
+
+    /// Serialize individual attributions for hosts that exchange JSON.
+    pub fn attributions_json(&self) -> String {
+        serde_json::to_string(&self.attributions()).expect("string fields are serializable")
+    }
+
     /// Sources referenced by layers visible at the current zoom.
     fn used_sources(&self) -> BTreeSet<&str> {
         if let Some(id) = &self.export {
@@ -3916,33 +3991,6 @@ impl Renderer {
             .filter(|l| !l.is_hidden(&self.eval_context(self.transform.zoom)))
             .filter_map(|l| l.source())
             .collect()
-    }
-
-    /// The attributions of the sources that layers visible in the current view draw, in the order the layers draw
-    /// them: HTML or text, as the style or the source's TileJSON declares it. As in MapLibre GL JS's attribution
-    /// control, one that is part of another is left out, and a source counts even if it has nothing in the view.
-    /// Call it when [`Self::needs`] is empty: TileJSON documents not loaded yet are missing from it.
-    pub fn attributions(&self) -> Vec<&str> {
-        let ctx = self.eval_context(self.transform.zoom);
-        let mut seen = HashSet::default();
-        let mut found: Vec<&str> = Vec::new();
-        for id in self.style.layers.iter().filter(|l| !l.is_hidden(&ctx)).filter_map(|l| l.source()) {
-            if !seen.insert(id) {
-                continue;
-            }
-            let attribution = self.sources.get(id).and_then(|src| match &src.data {
-                Data::Tiled(tj) => tj.attribution.as_deref(),
-                Data::GeoJson { .. } => src.attribution.as_deref(),
-                _ => None,
-            });
-            if let Some(text) = attribution.map(str::trim).filter(|t| !t.is_empty())
-                && !found.iter().any(|f| f.contains(text))
-            {
-                found.retain(|f| !text.contains(f));
-                found.push(text);
-            }
-        }
-        found
     }
 
     /// Freeze a loaded GeoJSON source's tile IDs for GL JS render tests.
@@ -4839,7 +4887,7 @@ impl Renderer {
             if src.stale
                 && let Some((_, config)) = src.origin.as_ref().filter(|(u, _)| u == url)
             {
-                let next = config.load(bytes, self.style.script_check());
+                let next = config.load(bytes, self.style.script_check(), &mut src.attribution);
                 src.refresh(next);
                 changed = true;
                 continue;
@@ -4847,7 +4895,7 @@ impl Renderer {
             match &mut src.data {
                 Data::Pending(u, config) if u == url => {
                     changed = true;
-                    src.data = config.load(bytes, self.style.script_check());
+                    src.data = config.load(bytes, self.style.script_check(), &mut src.attribution);
                 }
                 Data::Tiled(tj) => {
                     for &(_, t, hidpi) in requested.iter().filter(|(s, _, _)| s == id) {
