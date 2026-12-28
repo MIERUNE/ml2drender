@@ -66,6 +66,8 @@ interface NativeRenderer {
   /** `oldest` is the oldest ticket of renders in progress; 0 without tickets. */
   render(oldest: number): Promise<Uint8Array<ArrayBuffer>>;
   exportTile(oldest: number): Promise<Uint8Array<ArrayBuffer>>;
+  /** Free the native memory now, not on garbage collection. Later calls throw. */
+  dispose(): void;
 }
 
 interface Binding {
@@ -114,6 +116,8 @@ class NativeBackend implements Backend {
   readonly #queryable: boolean;
   /** The reused core (none with a TTL of 0). */
   #core: { native: NativeRenderer; createdAt: number; lastGlobalState?: string | null } | undefined;
+  /** The core of the render in progress. */
+  #running: NativeRenderer | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
   constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean) {
@@ -200,7 +204,8 @@ class NativeBackend implements Backend {
       forgetFeatureState(this.#core.native);
     } else {
       const native = this.#createNative(json);
-      this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now, lastGlobalState: null };
+      this.#replaceCore(native, now);
+      this.#release(native);
     }
     this.#style = json;
     this.snapshot = snapshot;
@@ -208,20 +213,30 @@ class NativeBackend implements Backend {
 
   editLayers(json: string, captured?: readonly StyleEdit[]): void {
     const native = this.#acquire();
-    native.applyLayerEdits(json);
+    try {
+      native.applyLayerEdits(json);
+    } finally {
+      this.#release(native);
+    }
     const edits = this.snapshot.record(json, captured);
     if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(native);
   }
 
   setImages(images: ImageSet | undefined): void {
     const native = this.#acquire();
-    syncImages(native, images, (base, json, data) => native.syncImages(base, json, data));
+    try {
+      syncImages(native, images, (base, json, data) => native.syncImages(base, json, data));
+    } finally {
+      this.#release(native);
+    }
     this.#images = images;
   }
 
   dispose(): void {
     this.#disposed = true;
+    const native = this.#core?.native;
     this.#core = undefined;
+    if (native) this.#release(native);
   }
 
   #assertUsable(): void {
@@ -252,7 +267,7 @@ class NativeBackend implements Backend {
   ): Promise<Uint8Array<ArrayBuffer>> {
     this.#assertUsable();
     throwIfAborted(signal);
-    const native = this.#acquire();
+    const native = this.#running = this.#acquire();
     let coreTouched = false;
     try {
       coreTouched = true;
@@ -296,6 +311,9 @@ class NativeBackend implements Backend {
       // Aborting while waiting on JS resource fetches leaves the core intact.
       if (coreTouched && this.#core?.native === native) this.#core = undefined;
       throw error;
+    } finally {
+      this.#running = undefined;
+      this.#release(native);
     }
   }
 
@@ -317,8 +335,20 @@ class NativeBackend implements Backend {
     const native = this.#createNative(this.#style);
     const editsJson = this.snapshot.replay;
     if (editsJson) native.applyLayerEdits(editsJson);
-    this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now, lastGlobalState: null };
+    this.#replaceCore(native, now);
     return native;
+  }
+
+  /** Keep `native` for later renders, unless the TTL is 0. */
+  #replaceCore(native: NativeRenderer, now: number): void {
+    const old = this.#core?.native;
+    this.#core = this.#ttlMs === 0 ? undefined : { native, createdAt: now, lastGlobalState: null };
+    if (old) this.#release(old);
+  }
+
+  /** Free a core that neither later renders nor the one in progress use. */
+  #release(native: NativeRenderer): void {
+    if (this.#core?.native !== native && this.#running !== native) native.dispose();
   }
 }
 
