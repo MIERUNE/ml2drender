@@ -995,23 +995,26 @@ impl CompiledStyle {
     /// `ml2drender:source-filters`. A layer then draws the features passing both its own filter and its source's, also
     /// after layer edits. Exported tiles are not filtered.
     pub fn compile(style_json: &str) -> Result<Self, Error> {
-        Self::compile_using(style_json, style::Style::parse)
+        Self::compile_using(style_json, style::Style::parse_with_filters)
     }
 
     /// Snapshot host glyphs before running inline source filters. A change of
     /// host or font set needs a new compiled style. No font data is global.
     #[cfg(feature = "font-faces")]
     pub fn compile_with_local_glyphs(style_json: &str, glyphs: &LocalGlyphs) -> Result<Self, Error> {
-        Self::compile_using(style_json, |json| {
-            let mut style = style::Style::parse(json);
+        Self::compile_using(style_json, |json, filters| {
+            let mut style = style::Style::parse_with_filters(json, filters)?;
             symbol::opentype::FontFaces::attach(&mut style, glyphs);
-            style
+            Ok(style)
         })
     }
 
-    fn compile_using(style_json: &str, parse: impl FnOnce(J) -> style::Style) -> Result<Self, Error> {
+    fn compile_using(
+        style_json: &str,
+        parse: impl FnOnce(J, serde_json::Map<String, J>) -> Result<style::Style, Error>,
+    ) -> Result<Self, Error> {
         let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
-        let source_filters = source_filters::SourceFilters::apply(&mut json)?;
+        let source_filters = source_filters::SourceFilters::take(&mut json)?;
         let mut sources = HashMap::default();
         let mut promote_ids: HashMap<String, PromoteId> = HashMap::default();
         // Moved out of the style, which keeps only what layers need; raw source JSON and inline
@@ -1039,7 +1042,7 @@ impl CompiledStyle {
         // Inline GeoJSON filters can consult the style's font declarations.
         // Otherwise release the source JSON before allocating the layer plans.
         #[cfg(feature = "font-faces")]
-        let mut style = parse(json);
+        let mut style = parse(json, source_filters)?;
         #[cfg(feature = "font-faces")]
         let script_check = style.script_check();
         #[cfg(not(feature = "font-faces"))]
@@ -1059,7 +1062,7 @@ impl CompiledStyle {
             sources.insert(id, source);
         }
         #[cfg(not(feature = "font-faces"))]
-        let mut style = parse(json);
+        let mut style = parse(json, source_filters)?;
         let mut consumers = HashMap::default();
         for layer in &mut style.layers {
             let spec = &layer.spec;
@@ -1080,6 +1083,9 @@ impl CompiledStyle {
                     .fold(f64::NEG_INFINITY, f64::max);
                 let queryable = layers.iter().any(|l| query::supports_layer(l.layer_type()));
                 let mut keys = PropertyKeys::for_layers(layers);
+                if let Some(filter) = style.source_filters.get(id) {
+                    filter.include_properties(&mut keys);
+                }
                 // Promotion and the cluster fallback read keys outside expressions.
                 if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
                     keys.extend([id.to_owned(), "cluster".into(), "cluster_id".into()]);
@@ -1090,7 +1096,6 @@ impl CompiledStyle {
         }
         style.promote_ids = Rc::new(promote_ids);
         style.identity_proj = identity_proj;
-        style.source_filters = source_filters.map(Rc::new);
         Ok(Self { style: Rc::new(style), sources })
     }
 }
@@ -1654,7 +1659,8 @@ impl Renderer {
 
     /// Override `["global-state", ...]` values for subsequent renders. Keys absent from `state`
     /// still fall back to the style's declared `state` defaults; `None` restores all defaults.
-    /// GeoJSON source filters and cluster properties read `global-state` as null, as in GL JS.
+    /// Host source filters use the same overrides as layers. The GeoJSON source's own
+    /// `filter` and cluster properties read `global-state` as null, as in GL JS.
     /// Clears cached layer buckets only for layout groups whose filter or layout reads a changed
     /// key (and label plans when a symbol layer's filter, layout, or visibility reads a changed
     /// key), keeping paint-only updates bucket-warm along with decoded tiles, sprites and glyphs.
@@ -2933,6 +2939,7 @@ impl Renderer {
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         let mut ctx = render::Ctx::new(transform, self.sprites.images());
         ctx.text_quality = self.text_quality;
+        ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]
         {
             ctx.cells = self.active_cells();
