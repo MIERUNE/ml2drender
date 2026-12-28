@@ -80,7 +80,15 @@ The host supplies resolved image bytes, keeping responsibility for cancellation 
 | A declared source lacks tiles | Apply the revision and report resource needs |
 | An image is missing | Evaluate available fallbacks and reevaluate consumers on arrival |
 | An overlay's `beforeId` is absent from the base | Append in overlay order and restore placement when the anchor returns |
-| Duplicate scope, duplicate layer ID within a scope or invalid expression | Reject the entire submission |
+| Duplicate or empty scope | Reject the entire submission |
+| Invalid overlay style or state | Reject by default. With `overlayErrorPolicy: 'retain-last-valid'`, retain the last applied fragment in that scope or omit a new scope |
+
+Recovery uses the last applied declaration, even if it has yet to reach the screen.
+Resolve the overlays in submission order, then validate and publish one effective map.
+Recovered errors appear only on the submission that encountered them. Diagnostic paths
+use the original overlay indices. A retained source must never inherit an invalid
+candidate's version token. Capture errors and failures outside an individual scope
+still reject the whole declaration.
 
 [Mapbox imports and config](https://docs.mapbox.com/style-spec/reference/imports/) compose styles and expose configurable options. [Slots](https://docs.mapbox.com/style-spec/reference/slots/) give style authors stable named insertion points. Our `beforeId` depends on a specific base layer. Keep composition outside the [MapLibre style document](https://maplibre.org/maplibre-style-spec/root/). A future slot mapping could vary by base style without requiring an import loader or extending the VM expression language. Cross-scope source references also remain open. Test a highlight over base buildings when a replacement style drops the building source.
 
