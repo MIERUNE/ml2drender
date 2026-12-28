@@ -125,12 +125,12 @@ impl Renderer {
             src.clear_tiles();
         }
         if affects_symbols {
-            self.fades = None;
-            *self.glyph_plan.get_mut() = None;
+            self.reset_symbol_layout();
             self.glyph_urls.get_mut().clear();
+            return;
         }
         let dirty: Option<Vec<_>> = dirty.into_iter().collect();
-        let Some(dirty) = dirty.filter(|_| !affects_symbols) else {
+        let Some(dirty) = dirty else {
             self.invalidate_frame();
             return;
         };
@@ -413,13 +413,13 @@ impl Renderer {
             for (i, group) in &mut style.symbols {
                 *group = style.layers[*i].layout_zoom_group_index();
             }
-            self.fades = None;
-            *self.glyph_plan.get_mut() = None;
+            self.reset_symbol_layout();
             if membership {
                 self.glyph_urls.get_mut().clear();
             }
+        } else {
+            self.invalidate_frame();
         }
-        self.invalidate_frame();
         if let Some(style) = detached {
             self.style = Rc::new(style);
         }
@@ -739,9 +739,7 @@ impl Renderer {
                     }
                 }
             }
-            self.fades = None;
-            self.invalidate_frame();
-            *self.glyph_plan.get_mut() = None;
+            self.reset_symbol_layout();
             self.glyph_urls.get_mut().clear();
         }
         for (id, update) in feature_updates {

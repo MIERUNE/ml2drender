@@ -17,6 +17,7 @@ mod camera;
 mod edits;
 #[cfg(test)]
 mod frame_bench;
+mod frame_cache;
 pub(crate) mod geojson;
 mod hash;
 mod image;
@@ -1989,22 +1990,6 @@ impl Renderer {
         }
     }
 
-    // Keep fade history for cross-tile matching, but never reuse pixels
-    // across changes to the camera, resources or rendering options.
-    // State setters must also invalidate placements and background pixels,
-    // even when a paint-only update leaves all geometry buckets valid.
-    fn invalidate_frame(&mut self) {
-        self.prepared_base = None;
-        self.invalidate_placement();
-    }
-
-    fn invalidate_placement(&mut self) {
-        self.retained_frame = None;
-        if let Some(fades) = &mut self.fades {
-            fades.invalidate_frame();
-        }
-    }
-
     fn dirty_region_eligible(&self, w: usize, h: usize) -> bool {
         #[cfg(feature = "scene-capture")]
         if self.scene_capture {
@@ -2095,21 +2080,6 @@ impl Renderer {
         if x0 < x1 && y0 < y1 {
             rects.push([x0, y0, x1, y1]);
         }
-        true
-    }
-
-    /// Coalesce dirty rectangles, enforce the count/area budget, invalidate staged base caches,
-    /// and re-install `rf` on `self`. Returning `false` drops `rf` so the next render draws fresh.
-    fn finish_dirty_rects(&mut self, mut rf: Box<RetainedFrame>, mut rects: Vec<[usize; 4]>) -> bool {
-        if !coalesce_within_budget(&mut rects, rf.w, rf.h) {
-            return false;
-        }
-        self.prepared_base = None;
-        if let Some(fades) = &mut self.fades {
-            fades.background = None;
-        }
-        rf.dirty = Some(rects);
-        self.retained_frame = Some(rf);
         true
     }
 
@@ -4266,9 +4236,7 @@ impl Renderer {
     pub fn set_external_glyphs(&mut self, enabled: bool) {
         if self.glyphs.external() != enabled {
             self.glyphs.set_external(enabled);
-            self.glyph_urls.get_mut().clear();
-            *self.glyph_plan.get_mut() = None;
-            self.invalidate_placement();
+            self.glyph_source_changed();
         }
     }
 
@@ -4277,9 +4245,7 @@ impl Renderer {
     pub fn set_local_ideographs(&mut self, enabled: bool) {
         if self.glyphs.local_ideographs() != enabled {
             self.glyphs.set_local_ideographs(enabled);
-            self.glyph_urls.get_mut().clear();
-            *self.glyph_plan.get_mut() = None;
-            self.invalidate_placement();
+            self.glyph_source_changed();
         }
     }
 
@@ -4346,17 +4312,6 @@ impl Renderer {
     pub fn provide_glyphs(&mut self, font: &str, codepoints: &[u32], bytes: Option<&[u8]>) {
         self.glyphs_arrived();
         self.glyphs.provide_codepoints(font, codepoints, bytes);
-    }
-
-    fn glyphs_arrived(&mut self) {
-        if let Some(fades) = &mut self.fades
-            && fades.waiting_for_glyphs
-        {
-            self.retained_frame = None;
-            fades.placed = None;
-        } else {
-            self.invalidate_placement();
-        }
     }
 
     /// Mark every downloaded tile, image and source document as out of date. Renders keep using
@@ -4862,16 +4817,8 @@ impl Renderer {
         // A range can change metrics and collision outcomes. Drop the
         // placement before decoding, but keep an eligible preview background.
         let glyph_key = self.glyph_urls.get_mut().remove(url);
-        if glyph_key.is_some()
-            && let Some(fades) = &mut self.fades
-            && fades.waiting_for_glyphs
-        {
-            self.retained_frame = None;
-            fades.placed = None;
-        } else if glyph_key.is_some() {
-            // Registered PBF ranges cannot change pixels below the first symbol.
-            // A shared URL that also supplies scene data invalidates those below.
-            self.invalidate_placement();
+        if glyph_key.is_some() {
+            self.glyphs_arrived();
         } else {
             self.invalidate_frame();
         }
@@ -5160,65 +5107,6 @@ impl Renderer {
         result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending || paint_pending))
     }
 
-    /// Release the waiting output of a cancelled draw on a retained renderer.
-    #[doc(hidden)]
-    pub fn discard_base(&mut self, ticket: u64) {
-        if self.prepared_base.as_ref().is_some_and(|base| base.ticket == ticket) {
-            self.prepared_base = None;
-        }
-    }
-
-    /// Paint the portion below labels while a static tile waits for glyphs.
-    #[doc(hidden)]
-    pub fn prepare_base(&mut self) -> bool {
-        // A pixel-only prefix cannot replay the geometry into a captured scene.
-        #[cfg(feature = "scene-capture")]
-        if self.scene_capture {
-            return false;
-        }
-        if !self.tiled()
-            || self.projected.is_some()
-            || self.export.is_some()
-            || self.queries_enabled
-            || !self.paint_transitions.is_empty()
-            || self.fades.is_some()
-            || self.raster_fades.is_some()
-            || self.prepared_base.is_some()
-            || (self.view.width as f64 * self.view.pixel_ratio).round()
-                * (self.view.height as f64 * self.view.pixel_ratio).round()
-                > 1_048_576.
-            || !self.frame_needs().glyph_only
-        {
-            return false;
-        }
-        let ctx = self.eval_context(self.transform.zoom);
-        // Heatmaps carry state across layers that a pixel snapshot cannot restore.
-        let mut stop = None;
-        for (i, layer) in self.style.layers.iter().enumerate() {
-            if layer.is_hidden(&ctx) {
-                continue;
-            }
-            match layer.layer_type() {
-                LayerType::Symbol => {
-                    stop.get_or_insert(i);
-                }
-                LayerType::Heatmap => return false,
-                _ => {}
-            }
-        }
-        let Some(stop) = stop.filter(|i| *i > 0) else { return false };
-        // Another renderer may have started since this draw reserved its frame.
-        // Never allocate a second waiting output or queue behind the first one.
-        let reservation = self
-            .output_space
-            .as_mut()
-            .and_then(std::cell::OnceCell::get_mut)
-            .and_then(|space| space.reservation.take())
-            .or_else(OutputReservation::acquire);
-        let Some(reservation) = reservation else { return false };
-        self.render_inner(None, None, None, Some((stop, reservation))).is_ok() && self.prepared_base.is_some()
-    }
-
     fn render_inner(
         &mut self,
         evict_before: Option<u64>,
@@ -5323,23 +5211,20 @@ impl Renderer {
                 }
             })
         };
-        if !settled_animations {
-            self.retained_frame = None;
-        }
-        if prepare.is_none()
-            && prefix.is_none()
+        // Reusing a previous frame and retaining a fresh one have the same view and layer
+        // requirements. Check them once, even when there is no previous frame to reuse.
+        let can_retain = prepare.is_none()
             && draw_warp.is_none()
             && !capturing_scene
             && settled_animations
-            && self.dirty_region_eligible(w, h)
-            && self.retained_frame.as_ref().is_some_and(|rf| {
-                rf.w == w
-                    && rf.h == h
-                    && (index.is_none() || rf.query_layers.is_some())
-                    && (animation.is_none() || rf.dirty_symbol_layers.is_empty())
-            })
+            && self.dirty_region_eligible(w, h);
+        if let Some(mut rf) = self.retained_frame.take()
+            && can_retain
+            && prefix.is_none()
+            && (rf.w, rf.h) == (w, h)
+            && (index.is_none() || rf.query_layers.is_some())
+            && (animation.is_none() || rf.dirty_symbol_layers.is_empty())
         {
-            let mut rf = self.retained_frame.take().unwrap();
             let mut rects = rf.dirty.take().unwrap_or_default();
             let dirty_symbol_layers = std::mem::take(&mut rf.dirty_symbol_layers);
             let symbols_ok = dirty_symbol_layers.is_empty()
@@ -5359,7 +5244,6 @@ impl Renderer {
                 ));
             }
         }
-        self.retained_frame = None;
         let t = inner_view.as_ref().unwrap_or(&self.transform);
         let ctx = self.ctx_for(t);
         let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
@@ -5413,12 +5297,7 @@ impl Renderer {
             let (sw, sh) = out.as_ref().map_or((target.w, target.h), |o| (o.w, o.h));
             scene = Some(Scene::new(sw, sh));
         }
-        let retain_after = prepare.is_none()
-            && draw_warp.is_none()
-            && !capturing_scene
-            && settled_animations
-            && self.dirty_region_eligible(w, h)
-            && target.px.len() == w * h;
+        let retain_after = can_retain && target.px.len() == w * h;
         let mut layer_max_pad: Vec<f64> = if retain_after {
             let mut v = vec![0.0; self.style.layers.len()];
             for slot in v.iter_mut().take(start) {

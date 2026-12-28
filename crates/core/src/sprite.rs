@@ -481,9 +481,7 @@ impl crate::Renderer {
         for src in self.sources.values_mut() {
             src.buckets.get_mut().clear();
         }
-        *self.glyph_plan.get_mut() = None;
-        self.fades = None;
-        self.invalidate_frame();
+        self.reset_symbol_layout();
     }
 }
 

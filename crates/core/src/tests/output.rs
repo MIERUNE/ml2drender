@@ -325,8 +325,14 @@ fn output_reservation_follows_the_static_base_until_resume_or_cancellation() {
     assert!(!make().prepare_base());
     second.set_view(View { center: [20., 0.], ..view });
     let mut third = make();
+    third.set_ticket(7);
     assert!(third.prepare_base(), "changing the view releases the old base");
-    drop(third);
+    third.discard_base(6);
+    assert!(!make().prepare_base(), "late cancellation must not release another draw's pixels");
+    third.discard_base(7);
+    let mut cancelled = make();
+    assert!(cancelled.prepare_base(), "the owning ticket can release the reservation");
+    drop(cancelled);
     let mut last = make();
     assert!(last.prepare_base(), "dropping a pending draw releases the reservation");
     last.provide_glyphs("Test Font", &[65], None);
