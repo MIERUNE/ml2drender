@@ -8,6 +8,7 @@ import { checkSourceData } from './source-data.ts';
 import { checkDefaults } from './state-defaults.ts';
 import { checkQueries } from './queries.ts';
 import { checkImages } from './images.ts';
+import { checkVersionsAndDiagnostics } from './versions-diagnostics.ts';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
 
 const view: View = { center: [0, 0], width: 16, height: 16, zoom: 2 };
@@ -240,6 +241,7 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   assert.equal(await oldFrame, undefined);
   blocked.dispose();
   await checkOverlays(create);
+  await checkVersionsAndDiagnostics(create);
   console.log('ok: map session submissions, rollback, captured state, frame ownership and late resources');
 }
 

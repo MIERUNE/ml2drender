@@ -27,6 +27,75 @@ function captureField(value: unknown, base: unknown, immutable?: WeakMap<object,
 // per-element `WeakMap.get` lookups with a direct reference check.
 const immutableArraySource = new WeakMap<readonly unknown[], readonly unknown[]>();
 
+function captureRecord(
+  value: Fields,
+  base: unknown,
+  immutable: WeakMap<object, unknown> | undefined,
+  captureEntry: (key: string, field: unknown, prev: unknown) => unknown,
+): Fields {
+  const previous = base && typeof base === 'object' && !Array.isArray(base) ? base as Fields : undefined;
+  let result: Fields | undefined = previous === undefined ? Object.create(null) : undefined;
+  let count = 0;
+  let skipped: Set<string> | undefined;
+  const materialize = (stopKey?: string): Fields => {
+    const out: Fields = Object.create(null);
+    for (const prevKey in value) {
+      if (prevKey === stopKey) break;
+      if (!Object.hasOwn(value, prevKey) || skipped?.has(prevKey)) continue;
+      out[prevKey] = previous![prevKey];
+    }
+    return out;
+  };
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    const field = value[key];
+    if (field === undefined) {
+      if (result === undefined) (skipped ??= new Set()).add(key);
+      continue;
+    }
+    const prev = previous !== undefined && Object.hasOwn(previous, key) ? previous[key] : undefined;
+    const item = captureEntry(key, field, prev);
+    count++;
+    if (result === undefined) {
+      if (item !== prev || (prev === undefined && !Object.hasOwn(previous!, key))) {
+        result = materialize(key);
+        result[key] = item;
+      }
+    } else {
+      result[key] = item;
+    }
+  }
+  if (result !== undefined) return result;
+  let prevCount = 0;
+  for (const _ in previous!) prevCount++;
+  return prevCount === count ? previous! : materialize();
+}
+
+/** Capture a style or overlay style object, reusing previously captured sources when
+ * `reuseSource(id)` returns an owned source for a matching caller version token. */
+export function captureStyle(
+  value: unknown,
+  base: unknown,
+  reuseSource?: (id: string) => unknown,
+  immutable?: WeakMap<object, unknown>,
+): unknown {
+  if (!reuseSource || !value || typeof value !== 'object' || Array.isArray(value)) {
+    return capture(value, base, immutable);
+  }
+  if (value === base) return base;
+  return captureRecord(value as Fields, base, immutable, (key, field, prev) => {
+    if (key === 'sources' && field && typeof field === 'object' && !Array.isArray(field)) {
+      if (field === prev) return prev;
+      return captureRecord(field as Fields, prev, immutable, (id, src, prevSrc) => {
+        const reused = reuseSource(id);
+        return reused !== undefined ? reused : captureField(src, prevSrc, immutable);
+      });
+    }
+    const identity = key === 'layers' ? 'id' : undefined;
+    return captureField(field, prev, immutable, identity);
+  });
+}
+
 function captureObject(value: object, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
   if (Array.isArray(value)) {
     const previous = Array.isArray(base) ? base : undefined;
@@ -67,43 +136,10 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
     if (immutable && out.length >= 64) immutableArraySource.set(out, value);
     return out;
   }
-  const previous = base && typeof base === 'object' && !Array.isArray(base) ? base as Fields : undefined;
-  let result: Fields | undefined = previous === undefined ? Object.create(null) : undefined;
-  let count = 0;
-  let skipped: Set<string> | undefined;
-  const materialize = (stopKey?: string): Fields => {
-    const out: Fields = Object.create(null);
-    for (const prevKey in value) {
-      if (prevKey === stopKey) break;
-      if (!Object.hasOwn(value, prevKey) || skipped?.has(prevKey)) continue;
-      out[prevKey] = previous![prevKey];
-    }
-    return out;
-  };
-  for (const key in value) {
-    if (!Object.hasOwn(value, key)) continue;
-    const field = (value as Fields)[key];
-    if (field === undefined) {
-      if (result === undefined) (skipped ??= new Set()).add(key);
-      continue;
-    }
-    const prev = previous !== undefined && Object.hasOwn(previous, key) ? previous[key] : undefined;
-    const identity = key === 'layers' || key === 'features' ? 'id' : key === 'overlays' ? 'scope' : undefined;
-    const item = captureField(field, prev, immutable, identity);
-    count++;
-    if (result === undefined) {
-      if (item !== prev || (prev === undefined && !Object.hasOwn(previous!, key))) {
-        result = materialize(key);
-        result[key] = item;
-      }
-    } else {
-      result[key] = item;
-    }
-  }
-  if (result !== undefined) return result;
-  let prevCount = 0;
-  for (const _ in previous!) prevCount++;
-  return prevCount === count ? previous : materialize();
+  return captureRecord(value as Fields, base, immutable, (key, field, prev) => {
+    const childIdentity = key === 'layers' || key === 'features' ? 'id' : key === 'overlays' ? 'scope' : undefined;
+    return captureField(field, prev, immutable, childIdentity);
+  });
 }
 
 const editable = new Set(['paint', 'layout', 'filter', 'minzoom', 'maxzoom']);

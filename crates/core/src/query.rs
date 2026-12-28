@@ -15,7 +15,7 @@ use crate::{
 };
 use serde_core::{
     Deserialize, Serialize, Serializer,
-    ser::{SerializeMap, SerializeSeq, SerializeStruct},
+    ser::{SerializeSeq, SerializeStruct},
 };
 use std::{rc::Rc, sync::Arc};
 
@@ -88,136 +88,15 @@ struct QueryHit<'a> {
     properties: &'a ex::Properties,
     occurrence: (u8, u8, u32, u32, usize),
     source_layer: Option<&'a str>,
-    geometry: Option<GeometryJson<'a>>,
-    id: Option<&'a FeatureId>,
-}
-
-struct ValueJson<'a>(&'a ex::Value);
-
-impl Serialize for ValueJson<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            ex::Value::Null => serializer.serialize_unit(),
-            ex::Value::Bool(b) => serializer.serialize_bool(*b),
-            ex::Value::Number(n) => {
-                if n.is_finite() {
-                    serializer.serialize_f64(*n)
-                } else {
-                    serializer.serialize_unit()
-                }
-            }
-            ex::Value::String(s) => serializer.serialize_str(s),
-            ex::Value::Array(items) => serializer.collect_seq(items.iter().map(ValueJson)),
-            ex::Value::Object(entries) => {
-                serializer.collect_map(entries.iter().map(|(k, v)| (k.as_ref(), ValueJson(v))))
-            }
-            other => other.to_json().serialize(serializer),
-        }
-    }
-}
-
-struct PropertyRefJson<'a>(ex::PropertyRef<'a>);
-
-impl Serialize for PropertyRefJson<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            ex::PropertyRef::Null => serializer.serialize_unit(),
-            ex::PropertyRef::Bool(b) => serializer.serialize_bool(b),
-            ex::PropertyRef::Number(n) => {
-                if n.is_finite() {
-                    serializer.serialize_f64(n)
-                } else {
-                    serializer.serialize_unit()
-                }
-            }
-            ex::PropertyRef::String(s) => serializer.serialize_str(s.as_str()),
-            ex::PropertyRef::Other(v) => ValueJson(v).serialize(serializer),
-            other => other.to_value().to_json().serialize(serializer),
-        }
-    }
+    geometry: Option<Geometry>,
+    id: Option<J>,
 }
 
 struct PropertiesJson<'a>(&'a ex::Properties);
 
 impl Serialize for PropertiesJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            ex::Properties::Object(o) => {
-                let mut map = serializer.serialize_map(Some(o.len()))?;
-                for (k, v) in o.iter() {
-                    map.serialize_entry(k.as_ref(), &ValueJson(v))?;
-                }
-                map.end()
-            }
-            ex::Properties::Tags(tags) => {
-                let table = tags.table();
-                let pairs = tags.pairs();
-                if pairs.len() <= 16 {
-                    // Match `Properties::to_object` (first-seen key order, last valid pair wins)
-                    // without allocating a dictionary for ordinary MVT features.
-                    let mut map = serializer.serialize_map(None)?;
-                    for (idx, (k, v)) in pairs.clone().enumerate() {
-                        let (Some(key), Some(mut val)) = (table.key(k), table.value(v)) else { continue };
-                        let seen_before = pairs
-                            .clone()
-                            .take(idx)
-                            .any(|(pk, pv)| table.key(pk) == Some(key) && table.value(pv).is_some());
-                        if seen_before {
-                            continue;
-                        }
-                        for (nk, nv) in pairs.clone().skip(idx + 1) {
-                            if table.key(nk) == Some(key)
-                                && let Some(next) = table.value(nv)
-                            {
-                                val = next;
-                            }
-                        }
-                        map.serialize_entry(key, &PropertyRefJson(val))?;
-                    }
-                    map.end()
-                } else {
-                    let mut entries: indexmap::IndexMap<&str, ex::PropertyRef<'_>> =
-                        indexmap::IndexMap::with_capacity(pairs.len());
-                    for (k, v) in pairs {
-                        if let (Some(key), Some(val)) = (table.key(k), table.value(v)) {
-                            entries.insert(key, val);
-                        }
-                    }
-                    let mut map = serializer.serialize_map(Some(entries.len()))?;
-                    for (k, v) in entries {
-                        map.serialize_entry(k, &PropertyRefJson(v))?;
-                    }
-                    map.end()
-                }
-            }
-            other => {
-                let obj = other.to_object();
-                let mut map = serializer.serialize_map(Some(obj.len()))?;
-                for (k, v) in obj.iter() {
-                    map.serialize_entry(k.as_ref(), &ValueJson(v))?;
-                }
-                map.end()
-            }
-        }
-    }
-}
-
-struct FeatureIdJson<'a>(&'a FeatureId);
-
-impl Serialize for FeatureIdJson<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            FeatureId::Mvt(n) if *n > (1 << 53) - 1 => serializer.collect_str(n),
-            FeatureId::Mvt(n) => serializer.serialize_f64(*n as f64),
-            FeatureId::Number(n) => {
-                if n.is_finite() {
-                    serializer.serialize_f64(*n)
-                } else {
-                    serializer.serialize_unit()
-                }
-            }
-            FeatureId::Other(v) => ValueJson(v).serialize(serializer),
-        }
+        serializer.collect_map(self.0.to_object().iter().map(|(k, v)| (k.as_ref(), v.to_json())))
     }
 }
 
@@ -239,104 +118,50 @@ impl Serialize for QueryHit<'_> {
         if let Some(geometry) = &self.geometry {
             s.serialize_field("geometry", geometry)?;
         }
-        if let Some(id) = self.id {
-            s.serialize_field("id", &FeatureIdJson(id))?;
+        if let Some(id) = &self.id {
+            s.serialize_field("id", id)?;
         }
         s.end()
     }
 }
 
-struct SeqOf<F>(F);
-
-impl<F, I, T> Serialize for SeqOf<F>
-where
-    F: Fn() -> I,
-    I: IntoIterator<Item = T>,
-    T: Serialize,
-{
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq((self.0)())
-    }
+enum Geometry {
+    Point(Point),
+    MultiPoint(Vec<Point>),
+    LineString(Vec<Point>),
+    MultiLineString(Vec<Vec<Point>>),
+    Polygon(Vec<Vec<Point>>),
+    MultiPolygon(Vec<Vec<Vec<Point>>>),
 }
 
-struct GeometryJson<'a> {
-    record: &'a Record,
-    ty: ex::GeometryType,
-    identity: bool,
-}
-
-impl Serialize for GeometryJson<'_> {
+impl Serialize for Geometry {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let host = self.record.shape.input();
-        let tile = self.record.tile.canonical;
-        let n = (1u64 << tile.z) as f64;
-        let identity = self.identity;
-        let to_coords = move |p: [f64; 2]| {
-            let x = (tile.x as f64 + p[0] / crate::render::EXTENT) / n;
-            let y = (tile.y as f64 + p[1] / crate::render::EXTENT) / n;
-            if identity { [180. * x - 90., 90. - 180. * y] } else { [360. * x - 180., crate::tile::mercator_lat(y)] }
-        };
         let mut s = serializer.serialize_struct("Geometry", 2)?;
-        match self.ty {
-            ex::GeometryType::Point => {
-                let mut pts = host.paths().flatten().map(to_coords);
-                match (pts.next(), pts.next()) {
-                    (Some(p), None) => {
-                        s.serialize_field("type", "Point")?;
-                        s.serialize_field("coordinates", &p)?;
-                    }
-                    _ => {
-                        s.serialize_field("type", "MultiPoint")?;
-                        s.serialize_field("coordinates", &SeqOf(|| host.paths().flatten().map(to_coords)))?;
-                    }
-                }
+        match self {
+            Self::Point(coords) => {
+                s.serialize_field("type", "Point")?;
+                s.serialize_field("coordinates", coords)?;
             }
-            ex::GeometryType::LineString => {
-                let count = host.paths().count();
-                if count == 1 {
-                    s.serialize_field("type", "LineString")?;
-                    s.serialize_field(
-                        "coordinates",
-                        &SeqOf(|| host.paths().next().into_iter().flatten().map(to_coords)),
-                    )?;
-                } else {
-                    s.serialize_field("type", "MultiLineString")?;
-                    s.serialize_field(
-                        "coordinates",
-                        &SeqOf(|| host.paths().map(|path| SeqOf(move || path.clone().map(to_coords)))),
-                    )?;
-                }
+            Self::MultiPoint(coords) => {
+                s.serialize_field("type", "MultiPoint")?;
+                s.serialize_field("coordinates", coords)?;
             }
-            ex::GeometryType::Polygon => {
-                let paths: Vec<Vec<Point>> = host.paths().map(|p| p.collect()).collect();
-                let polygons = crate::render::classify_ring_indices(&paths, usize::MAX);
-                let paths = paths.as_slice();
-                match polygons.as_slice() {
-                    [rings] => {
-                        s.serialize_field("type", "Polygon")?;
-                        s.serialize_field(
-                            "coordinates",
-                            &SeqOf(|| rings.iter().map(|&i| SeqOf(move || paths[i].iter().copied().map(to_coords)))),
-                        )?;
-                    }
-                    _ => {
-                        s.serialize_field("type", "MultiPolygon")?;
-                        s.serialize_field(
-                            "coordinates",
-                            &SeqOf(|| {
-                                polygons.iter().map(|rings| {
-                                    SeqOf(move || {
-                                        rings
-                                            .iter()
-                                            .map(move |&i| SeqOf(move || paths[i].iter().copied().map(to_coords)))
-                                    })
-                                })
-                            }),
-                        )?;
-                    }
-                }
+            Self::LineString(coords) => {
+                s.serialize_field("type", "LineString")?;
+                s.serialize_field("coordinates", coords)?;
             }
-            _ => unreachable!("GeometryJson constructed only for Point, LineString, Polygon"),
+            Self::MultiLineString(coords) => {
+                s.serialize_field("type", "MultiLineString")?;
+                s.serialize_field("coordinates", coords)?;
+            }
+            Self::Polygon(coords) => {
+                s.serialize_field("type", "Polygon")?;
+                s.serialize_field("coordinates", coords)?;
+            }
+            Self::MultiPolygon(coords) => {
+                s.serialize_field("type", "MultiPolygon")?;
+                s.serialize_field("coordinates", coords)?;
+            }
         }
         s.end()
     }
@@ -663,14 +488,43 @@ impl FeatureIndex {
         layer.records.push(Record { tile: tf.tile, index: f.index, id: f.id.clone(), feature, shape, shapes });
     }
 
-    fn geometry<'a>(&self, record: &'a Record) -> Option<GeometryJson<'a>> {
-        let ty = record.feature.geometry_type?;
-        match ty {
-            ex::GeometryType::Point | ex::GeometryType::LineString | ex::GeometryType::Polygon => {
-                Some(GeometryJson { record, ty, identity: self.identity })
+    fn geometry(&self, record: &Record) -> Option<Geometry> {
+        let paths: Vec<Vec<Point>> = record.shape.input().paths().map(|p| p.collect()).collect();
+        let paths = paths.as_slice();
+        let tile = record.tile.canonical;
+        let n = (1u64 << tile.z) as f64;
+        let to_coords = |p: &[f64; 2]| {
+            let x = (tile.x as f64 + p[0] / crate::render::EXTENT) / n;
+            let y = (tile.y as f64 + p[1] / crate::render::EXTENT) / n;
+            if self.identity {
+                [180. * x - 90., 90. - 180. * y]
+            } else {
+                [360. * x - 180., crate::tile::mercator_lat(y)]
             }
-            _ => None,
-        }
+        };
+        let line = |path: &Vec<Point>| path.iter().map(to_coords).collect();
+        Some(match record.feature.geometry_type? {
+            ex::GeometryType::Polygon => {
+                let polygons = crate::render::classify_ring_indices(paths, usize::MAX);
+                let polygon = |rings: &Vec<usize>| rings.iter().map(|&i| line(&paths[i])).collect();
+                match polygons.as_slice() {
+                    [rings] => Geometry::Polygon(polygon(rings)),
+                    _ => Geometry::MultiPolygon(polygons.iter().map(polygon).collect()),
+                }
+            }
+            ex::GeometryType::LineString => match paths {
+                [path] => Geometry::LineString(line(path)),
+                _ => Geometry::MultiLineString(paths.iter().map(line).collect()),
+            },
+            ex::GeometryType::Point => {
+                let mut points = paths.iter().flatten().map(to_coords).peekable();
+                match points.next() {
+                    Some(p) if points.peek().is_none() => Geometry::Point(p),
+                    first => Geometry::MultiPoint(first.into_iter().chain(points).collect()),
+                }
+            }
+            _ => return None,
+        })
     }
 
     /// Query a CSS rectangle `bounds: [left, top, right, bottom]` with optional
@@ -739,7 +593,10 @@ impl FeatureIndex {
                     occurrence: (tile.overscaled_z, t.z, t.x, t.y, record.index),
                     source_layer: src.info.source_layer.as_deref(),
                     geometry: self.geometry(record),
-                    id: record.id.as_ref(),
+                    id: record.id.as_ref().map(|id| match id {
+                        FeatureId::Mvt(n) if *n > (1 << 53) - 1 => J::String(n.to_string()),
+                        _ => id.to_value().to_json(),
+                    }),
                 })
                 .map_err(json_error)
             };
@@ -823,66 +680,5 @@ mod spatial_tests {
         let near = hits(json!(["<",["distance",{"type":"Point","coordinates":[0,0]}],1000]));
         assert_eq!(near.len(), 1);
         assert_eq!(near[0]["id"].as_f64(), Some(0.));
-    }
-
-    #[test]
-    fn streamed_properties_and_ids_match_materialized_json() {
-        use super::{FeatureIdJson, PropertiesJson};
-        use crate::{expression as ex, mvt::FeatureId};
-        use std::sync::Arc;
-
-        struct OldProperties<'a>(&'a ex::Properties);
-        impl serde_core::Serialize for OldProperties<'_> {
-            fn serialize<S: serde_core::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_map(self.0.to_object().iter().map(|(k, v)| (k.as_ref(), v.to_json())))
-            }
-        }
-        let check_props = |props: &ex::Properties| {
-            let streamed = serde_json::to_string(&PropertiesJson(props)).unwrap();
-            let materialized = serde_json::to_string(&OldProperties(props)).unwrap();
-            assert_eq!(streamed, materialized);
-        };
-
-        // Small tag list with duplicate keys, out-of-bounds indices, and non-finite numbers.
-        let keys: Vec<Arc<str>> = ["b", "a", "c", "bad"].into_iter().map(Arc::from).collect();
-        let values = vec![
-            ex::TagValue::String("first".into()),
-            ex::TagValue::Number(1.5),
-            ex::TagValue::Bool(true),
-            ex::TagValue::Null,
-            ex::TagValue::Number(f64::NAN),
-            ex::TagValue::String("last".into()),
-        ];
-        // b="first", a=1.5, invalid value index, b="last", c=true, bad=NaN, a=null
-        let tags = vec![0, 0, 1, 1, 0, 99, 0, 5, 2, 2, 3, 4, 1, 3];
-        let table = Arc::new(ex::TagTable::from_tags(keys, values, tags));
-        check_props(&ex::Properties::tags(table, 0..14));
-
-        // Wide tag list (> 16 pairs) taking the IndexMap path, also with duplicates.
-        let wide_keys: Vec<Arc<str>> = (0..20).map(|i| Arc::from(format!("k{i}"))).collect();
-        let wide_values: Vec<ex::TagValue> = (0..20).map(|i| ex::TagValue::Number(i as f64)).collect();
-        let mut wide_tags = Vec::new();
-        for i in 0..20u32 {
-            wide_tags.extend([i, i]);
-        }
-        wide_tags.extend([2, 19]);
-        let wide_len = wide_tags.len() as u32;
-        let wide_table = Arc::new(ex::TagTable::from_tags(wide_keys, wide_values, wide_tags));
-        check_props(&ex::Properties::tags(wide_table, 0..wide_len));
-
-        // FeatureIdJson parity including > 2^53 MVT IDs.
-        for id in [
-            FeatureId::Mvt(42),
-            FeatureId::Mvt((1u64 << 53) + 7),
-            FeatureId::Number(3.25),
-            FeatureId::Number(f64::INFINITY),
-            FeatureId::from(ex::Value::String("abc".into())),
-        ] {
-            let expected = match &id {
-                FeatureId::Mvt(n) if *n > (1 << 53) - 1 => serde_json::Value::String(n.to_string()),
-                _ => id.to_value().to_json(),
-            };
-            assert_eq!(serde_json::to_string(&FeatureIdJson(&id)).unwrap(), serde_json::to_string(&expected).unwrap());
-        }
     }
 }
