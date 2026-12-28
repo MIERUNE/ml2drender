@@ -102,17 +102,18 @@ impl Renderer {
         Ok(Rc::new(config.build(data, self.style.script_check(), true)))
     }
 
+    /// Whether a symbol layer, hidden or not, reads one of these sources.
+    fn has_labels_from(&self, source: impl Fn(&str) -> bool) -> bool {
+        self.style.symbols.iter().any(|&(i, _)| self.style.layers[i].source().is_some_and(&source))
+    }
+
     // Validation and indexing have already succeeded. Membership edits and data
     // swaps for the same ID cannot coexist in this patch.
     fn publish_source_data(&mut self, updates: HashMap<&str, Rc<crate::geojson::GeoJsonIndex>>) {
         if updates.is_empty() {
             return;
         }
-        let affects_symbols = self
-            .style
-            .symbols
-            .iter()
-            .any(|(i, _)| self.style.layers[*i].source().is_some_and(|id| updates.contains_key(id)));
+        let affects_symbols = self.has_labels_from(|id| updates.contains_key(id));
         // A replaced source has no row to compare. When it is small, like a marker declared as a
         // bare Feature without an ID, redraw where its features were and where they are now.
         let mut dirty = Vec::new();
@@ -508,8 +509,10 @@ impl Renderer {
             false
         });
         source.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
-        self.glyph_urls.get_mut().clear();
-        *self.glyph_plan.get_mut() = None;
+        if self.has_labels_from(|source| source == id) {
+            self.glyph_urls.get_mut().clear();
+            *self.glyph_plan.get_mut() = None;
+        }
         self.seen_interactive_edit = true;
         // Refresh placement and pixels (or record bounded dirty rectangles on a retained
         // fixed-camera frame) while retaining cross-tile matching and raster transitions.

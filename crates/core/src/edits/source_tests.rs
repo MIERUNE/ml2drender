@@ -120,6 +120,29 @@ fn symbol_data_changes_refresh_glyph_requests() {
 }
 
 #[test]
+fn feature_updates_recompute_glyph_requests_only_for_labelled_sources() {
+    let feature = |label: &str| json!({"type":"Feature","id":1,"properties":{"label":label},"geometry":{"type":"Point","coordinates":[0,0]}});
+    let data = |label: &str| json!({"type":"geojson","data":{"type":"FeatureCollection","features":[feature(label)]}});
+    let doc = json!({
+        "version":8, "glyphs":"/glyphs/{fontstack}/{range}",
+        "sources":{"labels":data("A"),"dots":data("A")},
+        "layers":[
+            {"id":"labels","source":"labels","type":"symbol",
+                "layout":{"text-field":["get","label"],"text-font":["Test Font"]}},
+            {"id":"dots","source":"dots","type":"circle"}
+        ]
+    });
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let urls = |r: &Renderer| r.needs().into_iter().map(|n| n.url).collect::<Vec<_>>();
+    assert_eq!(urls(&r), ["/glyphs/Test Font/0-255"]);
+    r.update_geojson("dots", &[feature("あ")], &[]).unwrap();
+    assert!(r.glyph_plan.borrow().is_some());
+    assert_eq!(urls(&r), ["/glyphs/Test Font/0-255"]);
+    r.update_geojson("labels", &[feature("あ")], &[]).unwrap();
+    assert_eq!(urls(&r), ["/glyphs/Test Font/12288-12543"]);
+}
+
+#[test]
 fn inline_replacement_reuses_filter_clustering_and_generated_ids() {
     let empty = json!({"type":"FeatureCollection","features":[]});
     let mut doc = style();
