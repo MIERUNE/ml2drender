@@ -1,13 +1,13 @@
 //! Plain C-ABI exports for wasm32-unknown-unknown (no wasm-bindgen).
 //!
-//! Byte results (needs list, RGBA, PNG, error messages) go to a shared output buffer read via
+//! Byte results (needs list, RGBA, PNG, error messages) go to a read-only output buffer accessed via
 //! `out_ptr`/`out_len`; it stays valid until `clear_out` or the next call that writes to it. Inputs are copied in via `alloc`.
 
 #[cfg(feature = "font-faces")]
 mod local;
 
 use ml2drender::{
-    CompiledStyle, GlyphCache, Projection, Renderer, ScreenCamera, ScreenProjection, SpriteCache, View,
+    CompiledStyle, FrameOutput, GlyphCache, Projection, Renderer, ScreenCamera, ScreenProjection, SpriteCache, View,
     reproject::{ProjectedView, TileMatrixSet},
 };
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ thread_local! {
     static GLYPHS: RefCell<Handles<GlyphCache>> = const { RefCell::new(Handles::new()) };
     static SPRITES: RefCell<Handles<SpriteCache>> = const { RefCell::new(Handles::new()) };
     static INDEXES: RefCell<Handles<Box<ml2drender::FeatureIndex>>> = const { RefCell::new(Handles::new()) };
-    static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static OUT: RefCell<FrameOutput> = const { RefCell::new(FrameOutput::Owned(Vec::new())) };
     /// Numeric results of point, camera and tile matrix queries, read via `xy_ptr`.
     static XY: RefCell<[f64; 6]> = const { RefCell::new([0.0; 6]) };
     static LAST_TILE_MATRIX: RefCell<Option<(String, String, TileMatrixSet)>> = const { RefCell::new(None) };
@@ -171,22 +171,22 @@ pub unsafe extern "C" fn feature_index_query(handle: u32, ptr: *const u8, len: u
 }
 
 fn set_out(bytes: Vec<u8>) {
-    OUT.with(|o| *o.borrow_mut() = bytes);
+    OUT.with(|o| *o.borrow_mut() = FrameOutput::Owned(bytes));
 }
 
 /// Release `OUT` before allocating new work, unless the caller passed a slice inside `OUT` itself.
 fn clear_out_unless_aliased(ptr: *const u8, len: usize) {
     OUT.with(|o| {
         let mut out = o.borrow_mut();
-        if len == 0 || out.is_empty() {
-            *out = Vec::new();
+        if len == 0 || out.as_bytes().is_empty() {
+            *out = FrameOutput::Owned(Vec::new());
             return;
         }
-        let range = out.as_ptr_range();
+        let range = out.as_bytes().as_ptr_range();
         let start = ptr as usize;
         let end = start.saturating_add(len);
         if end <= range.start as usize || start >= range.end as usize {
-            *out = Vec::new();
+            *out = FrameOutput::Owned(Vec::new());
         }
     });
 }
@@ -203,12 +203,32 @@ unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn out_ptr() -> *const u8 {
-    OUT.with(|o| o.borrow().as_ptr())
+    OUT.with(|o| o.borrow().as_bytes().as_ptr())
+}
+
+/// Optional update for the current image. Null means no retained frame.
+/// The four words are dx, dy, rectangle count (-1 for a new base), and a
+/// pointer to [x0, y0, x1, y1] rectangles. Valid only until OUT is released.
+#[unsafe(no_mangle)]
+pub extern "C" fn out_update() -> *const isize {
+    thread_local! {
+        static HEADER: RefCell<[isize; 4]> = const { RefCell::new([0; 4]) };
+    }
+    OUT.with_borrow(|output| {
+        let FrameOutput::Retained(_, update) = output else { return std::ptr::null() };
+        HEADER.with_borrow_mut(|header| {
+            *header = match update {
+                None => [0, 0, -1, 0],
+                Some(u) => [u.shift[0], u.shift[1], u.rects.len() as isize, u.rects.as_ptr() as isize],
+            };
+            header.as_ptr()
+        })
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn out_len() -> usize {
-    OUT.with(|o| o.borrow().len())
+    OUT.with(|o| o.borrow().as_bytes().len())
 }
 
 #[unsafe(no_mangle)]
@@ -669,16 +689,7 @@ pub unsafe extern "C" fn renderer_provide_part(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_render(r: *mut Renderer, oldest: f64) -> u32 {
     clear_out();
-    match unsafe { &mut *r }.render_retaining(oldest as u64) {
-        Ok(rgba) => {
-            set_out(rgba);
-            1
-        }
-        Err(e) => {
-            set_out(e.to_string().into_bytes());
-            0
-        }
-    }
+    frame_output(unsafe { &mut *r }.render_output(oldest as u64).map(|rgba| (rgba, false)))
 }
 
 /// Render with symbol time measured in fade durations. A non-finite time disables fades.
@@ -688,7 +699,7 @@ pub unsafe extern "C" fn renderer_render(r: *mut Renderer, oldest: f64) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_render_frame(r: *mut Renderer, oldest: f64, time: f64) -> u32 {
     clear_out();
-    frame_output(unsafe { &mut *r }.render_frame(oldest as u64, time.is_finite().then_some(time)))
+    frame_output(unsafe { &mut *r }.render_frame_output(oldest as u64, Some(time)))
 }
 
 /// Like renderer_render, returning 2 when another animation frame is needed.
@@ -706,13 +717,13 @@ pub unsafe extern "C" fn renderer_render_frame_ms(
     symbol_fade_duration: f64,
 ) -> u32 {
     clear_out();
-    frame_output(unsafe { &mut *r }.render_frame_ms(oldest as u64, Some(now_ms), symbol_fade_duration))
+    frame_output(unsafe { &mut *r }.render_frame_ms_output(oldest as u64, Some(now_ms), symbol_fade_duration))
 }
 
-fn frame_output(result: Result<(Vec<u8>, bool), ml2drender::Error>) -> u32 {
+fn frame_output(result: Result<(FrameOutput, bool), ml2drender::Error>) -> u32 {
     match result {
         Ok((rgba, pending)) => {
-            set_out(rgba);
+            OUT.with(|o| *o.borrow_mut() = rgba);
             1 + u32::from(pending)
         }
         Err(e) => {
@@ -1101,5 +1112,53 @@ mod tests {
         assert_eq!(unsafe { tile_matrix(proj.as_ptr(), proj.len(), bad.as_ptr(), bad.len(), 0, 0, 0) }, 0);
         assert_eq!(unsafe { tile_matrix(proj.as_ptr(), proj.len(), grid_b.as_ptr(), grid_b.len(), 0, 0, 0) }, 1);
         assert_eq!(XY.with(|xy| xy.borrow()[..4].to_vec()), vec![-90.0, -135.0, 90.0, 45.0]);
+    }
+
+    #[test]
+    fn retained_output_survives_camera_changes_and_can_feed_an_encoder() {
+        let style = r##"{
+            "version":8,
+            "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"dot","type":"circle","source":"s","paint":{"circle-color":"#c33170"}}]
+        }"##;
+        let view = |dx: f64| View {
+            center: [dx * 360.0 / 8192.0, 0.0],
+            zoom: 4.0,
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(style, view(0.0)).unwrap();
+        r.set_view(view(1.0));
+        // SAFETY: r is live throughout and out_ptr is read only while OUT owns it.
+        unsafe {
+            assert_eq!(renderer_render(&mut r, 0.0), 1);
+            OUT.with_borrow(|out| {
+                let FrameOutput::Retained(pixels, None) = out else { panic!("expected a retained frame") };
+                assert_eq!(std::rc::Rc::strong_count(pixels), 2);
+            });
+            let ptr = out_ptr();
+            let before = bytes(ptr, out_len()).to_vec();
+            // A pan scrolls the retained image immediately, before another render.
+            r.set_view(view(8.0));
+            assert_eq!(out_ptr(), ptr);
+            assert_eq!(bytes(ptr, out_len()), before);
+            assert_eq!(encode_png(ptr, out_len(), 64, 64), 1);
+            assert_eq!(bytes(out_ptr(), out_len()), ml2drender::encode_png(&before, 64, 64).unwrap());
+
+            assert_eq!(renderer_render_frame(&mut r, 0.0, f64::NAN), 1);
+            let moved = bytes(out_ptr(), out_len()).to_vec();
+            assert_ne!(moved, before);
+            assert_eq!(moved, Renderer::new(style, view(8.0)).unwrap().render().unwrap());
+            let reused = out_ptr();
+            clear_out();
+            assert_eq!(renderer_render_frame_ms(&mut r, 0.0, f64::NAN, 0.0), 1);
+            assert_eq!(out_ptr(), reused);
+            assert_eq!(bytes(out_ptr(), out_len()), moved);
+            clear_out();
+        }
     }
 }

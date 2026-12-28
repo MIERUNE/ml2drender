@@ -85,6 +85,10 @@ pub struct Placed {
 }
 
 impl Fades {
+    pub(crate) fn has_history(&self) -> bool {
+        self.pending || self.waiting_for_glyphs || !self.groups.is_empty()
+    }
+
     pub fn invalidate_frame(&mut self) {
         self.stationary = false;
         self.waiting_for_glyphs = false;

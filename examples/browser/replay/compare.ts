@@ -4,10 +4,12 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import wasmUrl from '@ml2drender/wasm/renderer.wasm?url';
 import {trajectory, markers, center} from './trajectory.ts';
 import {scene} from './scene.ts';
+import {canvasPresenter} from '../src/paint-frame.ts';
 
 setWorkerUrl(workerUrl);
 const report = document.querySelector('#report')!;
 const actual = document.querySelector<HTMLCanvasElement>('#actual')!.getContext('2d')!;
+const presenter = canvasPresenter(actual);
 const readback = document.createElement('canvas');
 readback.width = readback.height = 384;
 const ref = readback.getContext('2d', {willReadFrequently: true})!;
@@ -46,7 +48,7 @@ async function run() {
     ref.drawImage(map.getCanvas(), 0, 0);
     const gl = ref.getImageData(0, 0, 384, 384).data;
     const frame = await moving.renderView(view);
-    actual.putImageData(new ImageData(frame.data, 384), 0, 0);
+    presenter.draw(frame);
     const a = map.project(center), b = map.project([center[0]+.001, center[1]+.0004]);
     const axis = [b.x-a.x, b.y-a.y, (b.x*b.x+b.y*b.y-a.x*a.x-a.y*a.y)/2];
     const expected = positions(gl, axis);
