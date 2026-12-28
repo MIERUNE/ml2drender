@@ -932,6 +932,9 @@ impl SourceFeatureStates {
     }
 }
 
+/// Backfilled DEM tiles by source ID, aligned with the source's resolved tiles.
+pub(crate) type DemTiles = HashMap<String, Rc<Vec<Option<dem::DemTile>>>>;
+
 pub(crate) type FeatureStates = HashMap<String, SourceFeatureStates>;
 
 /// Bind a paint plan to one layer and frame. State changes between frames,
@@ -1006,7 +1009,7 @@ pub struct Ctx<'a> {
     /// `tiles_inside` by masks and area.
     tiles_inside: TileCache<(usize, usize, [usize; 4]), bool>,
     /// Backfilled DEM tiles by source id, aligned with the source's resolved tiles.
-    dems: RefCell<HashMap<String, Rc<Vec<Option<dem::DemTile>>>>>,
+    dems: RefCell<DemTiles>,
     /// `rotations` by tile.
     rotations: RefCell<HashMap<RenderTile, Rc<RotationGrid>>>,
     /// One result per source layer and tile. RenderTile includes the filter zoom.
@@ -2308,6 +2311,16 @@ impl<'a> Ctx<'a> {
                     .collect(),
             ))
         }))
+    }
+
+    /// Start with DEM tiles built for the same view and resources by an earlier render.
+    pub(crate) fn reuse_dem_tiles(&self, tiles: DemTiles) {
+        *self.dems.borrow_mut() = tiles;
+    }
+
+    /// Take the DEM tiles built so far, for `reuse_dem_tiles`.
+    pub(crate) fn take_dem_tiles(&self) -> DemTiles {
+        self.dems.take()
     }
 
     /// The DEM tiles of `source`, built once per render and shared by its hillshade and
