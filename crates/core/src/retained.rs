@@ -130,6 +130,12 @@ pub(super) struct RetainedFrame {
 }
 
 impl RetainedFrame {
+    /// A static draw can follow any animated draw without advancing either clock.
+    /// Never let it reuse an intermediate symbol or raster opacity.
+    pub(super) fn fades_settled(symbols: Option<&symbol::fade::Fades>, rasters: Option<&RasterFades>) -> bool {
+        !symbols.is_some_and(|f| f.pending) && !rasters.is_some_and(|rf| rf.pending)
+    }
+
     #[cfg(test)]
     pub(super) fn rgba(&self) -> &[u8] {
         self.pixels.as_flattened()
@@ -487,8 +493,7 @@ impl Renderer {
     /// Shared pre-check before recording dirty rectangles onto an existing retained frame.
     fn can_record_dirty_on(&self, rf: &RetainedFrame) -> bool {
         if !self.dirty_region_eligible(rf.w, rf.h)
-            || self.fades.as_ref().is_some_and(|f| f.pending)
-            || self.raster_fades.as_ref().is_some_and(|rf| rf.pending)
+            || !RetainedFrame::fades_settled(self.fades.as_deref(), self.raster_fades.as_deref())
         {
             return false;
         }
@@ -1399,7 +1404,7 @@ impl Renderer {
         mut rf: Box<RetainedFrame>,
         visible: &[bool],
         clear: Option<[u8; 4]>,
-        raster_animation: Option<(&mut RasterFades, f64)>,
+        mut raster_animation: Option<(&mut RasterFades, f64)>,
         index: Option<Box<FeatureIndex>>,
     ) -> FrameOutput {
         let rects = rf.dirty.take().unwrap_or_default();
@@ -1419,7 +1424,7 @@ impl Renderer {
             &rects,
             visible,
             clear,
-            raster_animation,
+            raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms)),
         );
         // Only completed frames contain straight RGBA. A scrolling background
         // still needs premultiplied pixels for the symbols drawn on top.
@@ -1540,7 +1545,10 @@ impl Renderer {
         let rgba = FrameOutput::Retained(Rc::clone(&rf.pixels), Some(update));
         rf.dirty_sources.clear();
         rf.dirty_query_layers.clear();
-        self.retained_frame = Some(rf);
+        // Partial redraws reuse settled placement, but repainting can resolve new raster tiles.
+        if RetainedFrame::fades_settled(None, raster_animation.map(|(rf, _)| &*rf)) {
+            self.retained_frame = Some(rf);
+        }
         self.last_frame_used_depth = false;
         rgba
     }
