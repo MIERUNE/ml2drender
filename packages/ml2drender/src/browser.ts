@@ -4,10 +4,21 @@ import {
 } from './camera.ts';
 import { getFrameUpdate } from './frame-update.ts';
 import { createCameraMotion, type MercatorAnimation, type MercatorMotion } from './motion.ts';
-import type { DisplayFrame, DisplaySession, MapFrame } from './session.ts';
+import type { DisplayFrame, MapFrame } from './session.ts';
 
 /** Camera projection used for gesture and motion math in {@link attachMapCanvas}. */
 export type MapCanvasProjection = 'mercator' | GlobeProjection;
+
+/**
+ * Minimal session contract required by {@link attachMapCanvas}, satisfied by {@link MapSession},
+ * {@link DisplaySession}, and {@link WorkerMapSession}.
+ */
+export interface MapCanvasSession {
+  readonly presented: { getSnapshot(): { readonly view: Required<ReadonlyView> } | undefined };
+  subscribe(invalidate: () => void): () => void;
+  render(nowMs?: number): Promise<DisplayFrame | undefined>;
+  presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
+}
 
 /**
  * Frame presenter for {@link attachMapCanvas} and {@link DisplaySession.presentFrame}.
@@ -229,30 +240,31 @@ function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, conten
 }
 
 /**
- * Connect a {@link DisplaySession} (including {@link MapSession}) to a browser `<canvas>` with
- * framework-neutral draw scheduling, frame presentation (defaulting to dirty-rect 2D canvas upload,
- * or a custom {@link DisplayPresenter}), `ResizeObserver` viewport tracking, and optional controlled
- * Web Mercator navigation (pointer drag + inertia, pinch zoom/rotate, wheel, double-click, keyboard).
+ * Connect a {@link MapCanvasSession} ({@link MapSession}, {@link DisplaySession}, or
+ * {@link WorkerMapSession}) to a browser `<canvas>` with framework-neutral draw scheduling,
+ * frame presentation (defaulting to dirty-rect 2D canvas upload, or a custom {@link DisplayPresenter}),
+ * `ResizeObserver` viewport tracking, and optional controlled Mercator or globe navigation
+ * (pointer drag + inertia, pinch zoom/rotate, wheel, double-click, keyboard).
  *
  * The application remains the sole owner of `MapSnapshot`, `session.dispose()`, and any custom `presenter`.
  */
 export function attachMapCanvas(
-  session: DisplaySession,
+  session: MapCanvasSession,
   canvas: HTMLCanvasElement,
   options?: Omit<MapCanvasOptions<never>, 'presenter'> & { readonly presenter?: undefined },
 ): MapCanvasController<CanvasPresenter>;
 export function attachMapCanvas<P extends DisplayPresenter>(
-  session: DisplaySession,
+  session: MapCanvasSession,
   canvas: HTMLCanvasElement,
   options: MapCanvasOptions<P> & { readonly presenter: P },
 ): MapCanvasController<P>;
 export function attachMapCanvas<P extends DisplayPresenter = DisplayPresenter>(
-  session: DisplaySession,
+  session: MapCanvasSession,
   canvas: HTMLCanvasElement,
   options?: MapCanvasOptions<P>,
 ): MapCanvasController<P | CanvasPresenter>;
 export function attachMapCanvas<P extends DisplayPresenter>(
-  session: DisplaySession,
+  session: MapCanvasSession,
   canvas: HTMLCanvasElement,
   options: MapCanvasOptions<P> = {},
 ): MapCanvasController<P | CanvasPresenter> {
