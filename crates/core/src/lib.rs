@@ -1632,7 +1632,8 @@ impl Renderer {
             let stop = self.scrollable_layers(view.zoom, true)?;
             (stop == self.style.layers.len() || self.can_keep_background(true)).then_some(pan)
         };
-        self.set_view_inner(view, if valid { reusable() } else { None });
+        let fits = Self::fits_retained((w * ratio).round() as usize, (h * ratio).round() as usize);
+        self.set_view_inner(view, if valid && fits { reusable() } else { None });
     }
 
     fn set_view_inner(&mut self, view: View, pixel_pan: Option<tile::PixelPan>) {
