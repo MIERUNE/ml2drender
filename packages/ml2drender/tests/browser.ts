@@ -370,6 +370,7 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
   const start: View = { center: [5, 10], zoom: 5, width: 200, height: 100 };
   let view = start;
   let proposals = 0;
+  let projection: 'mercator' | 'globe' | 'vertical-perspective' = 'mercator';
   let tick: FrameRequestCallback | undefined;
   let clock = 0;
   const hints: unknown[] = [];
@@ -380,7 +381,7 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
   const host = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
     getView: () => view,
     onViewChange(v) { proposals++; view = v; host.scheduleDraw(); },
-    pixelPan: true, inertia: end === 'inertia', reducedMotion: () => false,
+    projection: () => projection, pixelPan: true, inertia: end === 'inertia', reducedMotion: () => false,
     now: () => clock,
     scheduleFrame(cb) { tick = cb; return 1; },
     cancelFrame() { tick = undefined; },
@@ -414,6 +415,15 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
           await run();
           assert.deepEqual(hints.at(-1), origin, 'keep the new grid for subsequent moves');
         }
+      }
+    }
+    if (end === 'pointercancel') {
+      // A host can switch projections before the next draw of an active gesture.
+      for (const mode of ['globe', 'vertical-perspective'] as const) {
+        projection = mode;
+        host.scheduleDraw();
+        await run();
+        assert.equal(hints.at(-1), undefined, mode);
       }
     }
     const beforeRelease = proposals;

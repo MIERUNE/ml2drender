@@ -1,8 +1,13 @@
 import type { ReadonlyView, RenderedImage, View } from './api.ts';
-import { transformMercatorView } from './camera.ts';
+import {
+  transformGlobeView, transformMercatorView, type GlobeProjection, type MercatorTransform,
+} from './camera.ts';
 import { getFrameUpdate } from './frame-update.ts';
-import { createMercatorMotion, type MercatorAnimation, type MercatorMotion } from './motion.ts';
+import { createCameraMotion, type MercatorAnimation, type MercatorMotion } from './motion.ts';
 import type { DisplayFrame, DisplaySession, MapFrame } from './session.ts';
+
+/** Camera projection used for gesture and motion math in {@link attachMapCanvas}. */
+export type MapCanvasProjection = 'mercator' | GlobeProjection;
 
 /**
  * Frame presenter for {@link attachMapCanvas} and {@link DisplaySession.presentFrame}.
@@ -49,6 +54,10 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
    * When supplied, the caller retains ownership and is responsible for calling `presenter.dispose()`.
    * @experimental */
   presenter?: P;
+  /** Camera projection used for gestures and motion helpers (`'mercator'`, `'globe'`, or
+   * `'vertical-perspective'`). Pass a callback when switching projections dynamically without
+   * detaching the canvas. Defaults to `'mercator'`. */
+  projection?: MapCanvasProjection | (() => MapCanvasProjection);
   /** Current application-owned view, used as the starting camera for gestures and animations.
    * Defaults to the last presented frame's view. */
   getView?: () => ReadonlyView | undefined;
@@ -252,7 +261,17 @@ export function attachMapCanvas<P extends DisplayPresenter>(
 ): MapCanvasController<P | CanvasPresenter> {
   const ownsPresenter = options.presenter === undefined;
   const presenter = options.presenter ?? createCanvasPresenter(canvas);
-  const motion = createMercatorMotion();
+  const projOption = options.projection;
+  const readProjection: () => MapCanvasProjection = typeof projOption === 'function'
+    ? projOption
+    : () => projOption ?? 'mercator';
+  const motion = createCameraMotion(readProjection);
+  const transformView = (view: ReadonlyView, change: MercatorTransform): View => {
+    const proj = readProjection();
+    return proj === 'mercator'
+      ? transformMercatorView(view, change)
+      : transformGlobeView(view, { ...change, projection: proj });
+  };
   const getView = options.getView ?? (() => session.presented.getSnapshot()?.view);
   const onViewChange = options.onViewChange;
   const onResize = options.onResize;
@@ -319,7 +338,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     busy = true;
     let needsRedraw = false;
     try {
-      const frame = await session.render(now(), panOrigin ? { panOrigin } : undefined);
+      const frame = await session.render(now(), panOrigin && readProjection() === 'mercator' ? { panOrigin } : undefined);
       if (disposed) return;
       if (frame) {
         // Even a frame that was not shown can belong to a fade that needs the next one.
@@ -481,13 +500,13 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       const bearing = dragRotate
         ? (pinchStart.view.bearing ?? 0) - ((Math.atan2(y1 - y0, x1 - x0) - pinchStart.angle) * 180) / Math.PI
         : pinchStart.view.bearing;
-      propose(transformMercatorView(pinchStart.view, { from: pinchStart.center, to: center, zoom, bearing }));
+      propose(transformView(pinchStart.view, { from: pinchStart.center, to: center, zoom, bearing }));
       return;
     }
     if (!dragStartView || !dragStartPoint) return;
     if (rotating) {
       const dx = point[0] - dragStartPoint[0];
-      propose(transformMercatorView(dragStartView, { bearing: (dragStartView.bearing ?? 0) + dx * 0.4 }));
+      propose(transformView(dragStartView, { bearing: (dragStartView.bearing ?? 0) + dx * 0.4 }));
       return;
     }
     const t = now();
@@ -495,7 +514,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     const cutoff = t - 100;
     while (samples.length > 2 && samples[0].t < cutoff) samples.shift();
     if (pixelPan) panOrigin = dragStartView;
-    propose(transformMercatorView(dragStartView, { from: dragStartPoint, to: point }));
+    propose(transformView(dragStartView, { from: dragStartPoint, to: point }));
   }
 
   function onPointerEnd(event: PointerEvent) {
@@ -555,7 +574,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     const dz = -delta / (event.ctrlKey ? 100 : 300);
     if (!dz) return;
     const point = canvasPoint(canvas, event.clientX, event.clientY);
-    propose(transformMercatorView(view, { from: point, zoom: view.zoom + dz }));
+    propose(transformView(view, { from: point, zoom: view.zoom + dz }));
   }
 
   function onDoubleClick(event: MouseEvent) {
@@ -565,7 +584,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     event.preventDefault();
     stopMotion();
     const point = canvasPoint(canvas, event.clientX, event.clientY);
-    const target = transformMercatorView(view, { from: point, zoom: view.zoom + (event.shiftKey ? -1 : 1) });
+    const target = transformView(view, { from: point, zoom: view.zoom + (event.shiftKey ? -1 : 1) });
     if (isReducedMotion()) {
       propose(target);
     } else {
@@ -578,21 +597,22 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     const view = getView();
     if (!view) return;
     const step = 100;
+    const cx = view.width / 2, cy = view.height / 2;
     let target: View | undefined;
-    if (event.key === 'ArrowUp') target = transformMercatorView(view, { from: [0, 0], to: [0, step] });
-    else if (event.key === 'ArrowDown') target = transformMercatorView(view, { from: [0, 0], to: [0, -step] });
+    if (event.key === 'ArrowUp') target = transformView(view, { from: [cx, cy], to: [cx, cy + step] });
+    else if (event.key === 'ArrowDown') target = transformView(view, { from: [cx, cy], to: [cx, cy - step] });
     else if (event.key === 'ArrowLeft') {
       target = event.shiftKey && dragRotate
-        ? transformMercatorView(view, { bearing: (view.bearing ?? 0) - 15 })
-        : transformMercatorView(view, { from: [0, 0], to: [step, 0] });
+        ? transformView(view, { bearing: (view.bearing ?? 0) - 15 })
+        : transformView(view, { from: [cx, cy], to: [cx + step, cy] });
     } else if (event.key === 'ArrowRight') {
       target = event.shiftKey && dragRotate
-        ? transformMercatorView(view, { bearing: (view.bearing ?? 0) + 15 })
-        : transformMercatorView(view, { from: [0, 0], to: [-step, 0] });
+        ? transformView(view, { bearing: (view.bearing ?? 0) + 15 })
+        : transformView(view, { from: [cx, cy], to: [cx - step, cy] });
     } else if (event.key === '+' || event.key === '=') {
-      target = transformMercatorView(view, { zoom: view.zoom + 1 });
+      target = transformView(view, { zoom: view.zoom + 1 });
     } else if (event.key === '-' || event.key === '_') {
-      target = transformMercatorView(view, { zoom: view.zoom - 1 });
+      target = transformView(view, { zoom: view.zoom - 1 });
     }
     if (!target) return;
     event.preventDefault();

@@ -25,13 +25,18 @@ export type {
   RenderHints, RevisionToken, SessionDiagnostic, SessionDiagnosticCode, SnapshotOptions, SubmitOutcome,
 } from './session.ts';
 export { type Attribution, projectedStyle } from './api.ts';
-export { fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform } from './camera.ts';
 export {
-  createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
+  fitMercatorBounds, transformGlobeView, transformMercatorView,
+  type GlobeProjection, type GlobeTransform, type MercatorFitOptions, type MercatorTransform,
+} from './camera.ts';
+export {
+  createGlobeMotion, createMercatorMotion,
+  type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
 } from './motion.ts';
 export {
   attachMapCanvas, createCanvasPresenter,
-  type MapCanvasController, type MapCanvasOptions, type CanvasPresenter, type DisplayPresenter, type ViewportSize,
+  type MapCanvasController, type MapCanvasOptions, type MapCanvasProjection, type CanvasPresenter, type DisplayPresenter,
+  type ViewportSize,
 } from './browser.ts';
 export type { MapOverlay } from './overlays.ts';
 export {
