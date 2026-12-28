@@ -152,6 +152,9 @@ const customResourceLoader: InitOptions = {
 const missingResourceLoader: InitOptions = { loadResource: async () => null };
 const bufferLoader: InitOptions = { loadResource: async (url) => (await fetch(url)).arrayBuffer() };
 void bufferLoader;
+const resourceErrors: InitOptions = {
+  onResourceError: ({ url, kind, message }) => { const text: string = url + message; const raster: boolean = kind === 'raster'; void [text, raster]; },
+};
 const progressiveOptions: InitOptions = {
   wasm,
   cache: { ttlMs: Infinity, tiles: 'lru' },
@@ -159,7 +162,7 @@ const progressiveOptions: InitOptions = {
   onInvalidate: () => {},
   onError: (err) => { void err; },
 };
-void [customResourceLoader, missingResourceLoader, progressiveOptions];
+void [customResourceLoader, missingResourceLoader, resourceErrors, progressiveOptions];
 
 async function ergonomicsApi(renderer: MapRenderer, signal: AbortSignal) {
   const edits: LayerEdit[] = [

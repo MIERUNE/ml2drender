@@ -310,6 +310,19 @@ export type { StyleSpecification };
 /** Tile retention when the last overlapping render finishes; see `InitOptions.cache.tiles`. */
 export type TileRetention = 'lru' | 'parent' | 'none';
 
+/** A resource that arrived but could not be read, such as an HTML page served instead of a tile. */
+export interface ResourceFailure {
+  readonly url: string;
+  readonly kind: 'vector' | 'raster' | 'raster-dem' | 'tilejson' | 'geojson' | 'image' | 'sprite' | 'glyphs';
+  /** What was wrong, with the URL. */
+  readonly message: string;
+}
+
+/** The default `onResourceError` of a session. */
+export function warnFailure({ message }: ResourceFailure): void {
+  console.warn(message);
+}
+
 /** Options of `MapRenderer.init`. */
 export interface InitOptions {
   /** Load complete resource bytes, or null for a missing resource (HTTP 404). Other failures must reject. */
@@ -338,6 +351,13 @@ export interface InitOptions {
    * have are ignored. `getTile` and `toStyle` leave the data and the style as they are.
    */
   sourceFilters?: Readonly<Record<string, FilterSpecification>>;
+  /**
+   * Receive each downloaded resource that could not be read. The map is still drawn, as if the resource were
+   * empty or missing. Throw to fail the renders that wait for it instead. Not called for `null` (HTTP 404), nor
+   * for a download that failed, which rejects the render or goes to `onError`.
+   * `MapRenderer` ignores such resources by default. A session defaults to `console.warn`.
+   */
+  onResourceError?: (failure: ResourceFailure) => void;
   cache?: {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;

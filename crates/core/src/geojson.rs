@@ -8,6 +8,22 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// Whether `name` is the `type` of a GeoJSON object.
+pub(crate) fn is_type(name: &str) -> bool {
+    matches!(
+        name,
+        "FeatureCollection"
+            | "Feature"
+            | "Point"
+            | "MultiPoint"
+            | "LineString"
+            | "MultiLineString"
+            | "Polygon"
+            | "MultiPolygon"
+            | "GeometryCollection"
+    )
+}
+
 mod updates;
 pub(super) use updates::Update;
 
