@@ -1005,6 +1005,19 @@ pub unsafe extern "C" fn encode_jpeg(ptr: *const u8, len: usize, width: u32, hei
     }
 }
 
+/// Pointer to `r`'s settled straight-RGBA pixels when clean and matching `width`×`height`,
+/// or null otherwise. Valid only while no mutating call runs on `r`.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_retained_rgba(r: *const Renderer, width: u32, height: u32) -> *const u8 {
+    match unsafe { &*r }.retained_rgba() {
+        Some((bytes, w, h)) if w == width && h == height => bytes.as_ptr(),
+        _ => std::ptr::null(),
+    }
+}
+
 /// Returns a projection handle for a PROJJSON CRS, or null with the error message in
 /// the output buffer.
 ///
