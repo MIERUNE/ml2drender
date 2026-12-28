@@ -62,8 +62,11 @@ impl Prior {
 }
 
 pub(crate) fn reads_state(prop: &PropertyValue, changed: &[&str]) -> bool {
+    if changed.is_empty() || prop.as_expression().is_none() {
+        return false;
+    }
     let keys = prop.global_state_keys();
-    changed.iter().any(|&key| keys.contains(key))
+    !keys.is_empty() && changed.iter().any(|&key| keys.contains(key))
 }
 
 #[derive(Clone)]
@@ -473,23 +476,28 @@ impl PaintChange {
     }
 }
 
-/// Transitionable paint properties declared by either layer.
-pub(crate) fn declared_keys(a: &ex::style::Layer, b: Option<&ex::style::Layer>) -> Vec<Paint> {
-    let mut keys = Vec::new();
+/// Transitionable paint properties declared by either layer, appended into `out`.
+fn collect_declared_keys(a: &ex::style::Layer, b: Option<&ex::style::Layer>, out: &mut Vec<Paint>) {
+    out.clear();
     for (name, _) in std::iter::once(a).chain(b).flat_map(|layer| layer.paint_properties().declarations()) {
         if let Some(key) = <Paint as ex::style::Key>::from_name(name)
             && is_transitionable(key)
-            && !keys.contains(&key)
+            && !out.contains(&key)
         {
-            keys.push(key);
+            out.push(key);
         }
     }
-    keys
 }
 
 /// Transitionable paint properties of `layer` reading one of the `changed` state keys.
 pub(crate) fn state_keys<'a>(layer: &'a ex::style::Layer, changed: &'a [&str]) -> impl Iterator<Item = Paint> + 'a {
-    declared_keys(layer, None).into_iter().filter(|&key| reads_state(layer.paint(key), changed))
+    let has_changed = !changed.is_empty();
+    layer
+        .paint_properties()
+        .declarations()
+        .filter(move |_| has_changed)
+        .filter_map(|(name, _)| <Paint as ex::style::Key>::from_name(name))
+        .filter(|&key| is_transitionable(key) && reads_state(layer.paint(key), changed))
 }
 
 /// Paint differences between layers sharing an ID, type and source, as applied by GL JS
@@ -499,9 +507,16 @@ pub(crate) fn style_changes(
     new: &Style,
     ctx: &ex::EvalContext,
 ) -> (HashMap<usize, usize>, Vec<PaintChange>) {
-    let previous: HashMap<&str, &Layer> = old.layers.iter().map(|layer| (layer.id(), layer)).collect();
-    let mut indices = HashMap::default();
+    if old.layers.is_empty() || new.layers.is_empty() {
+        return (HashMap::default(), Vec::new());
+    }
+    let mut previous: HashMap<&str, &Layer> = HashMap::with_capacity_and_hasher(old.layers.len(), Default::default());
+    for layer in &old.layers {
+        previous.insert(layer.id(), layer);
+    }
+    let mut indices = HashMap::with_capacity_and_hasher(old.layers.len().min(new.layers.len()), Default::default());
     let mut changes = Vec::new();
+    let mut keys = Vec::new();
     for layer in &new.layers {
         let Some(&before) = previous.get(layer.id()) else { continue };
         if before.layer_type() != layer.layer_type()
@@ -511,7 +526,8 @@ pub(crate) fn style_changes(
             continue;
         }
         indices.insert(before.index, layer.index);
-        for key in declared_keys(before, Some(layer)) {
+        collect_declared_keys(before, Some(layer), &mut keys);
+        for &key in &keys {
             let (a, b) = (before.paint(key), layer.paint(key));
             let same = before.paint_properties().is_set(key) == layer.paint_properties().is_set(key)
                 || key != Paint::FillOutlineColor;
