@@ -188,7 +188,7 @@ fn densify_capped(
             .map(|y| (y - a[1]) / (b[1] - a[1]))
             .filter(|t| *t > 0.0 && *t < 1.0)
             .collect();
-        ts.sort_unstable_by(f64::total_cmp);
+        crate::sort_cold_by(&mut ts, f64::total_cmp);
         let mut prev = a;
         for t in ts.into_iter().chain([1.0]) {
             let next = if t == 1.0 { b } else { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] };
