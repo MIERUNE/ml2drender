@@ -36,6 +36,11 @@ export type { MapOverlay } from './overlays.ts';
 export {
   createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
 } from './collector.ts';
+export {
+  createWorkerSession, serveWorkerSession,
+  type WorkerEndpoint, type WorkerMapSession, type WorkerPresentedMap, type WorkerPresentedMapStore,
+  type WorkerServerContext, type WorkerServerOptions, type WorkerSessionFactory, type WorkerSessionOptions,
+} from './worker-session.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {

@@ -1,0 +1,225 @@
+// End-to-end WorkerMapSession proxy tests over MessageChannel with real Wasm rendering.
+// Run: node tests/worker-session.ts
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
+  type StyleSpecification, type View, type WorkerPresentedMap,
+} from '../src/index.ts';
+
+const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+
+const degree = 360 / (512 * 2 ** 12);
+const dotStyle = (x: number, color = '#70eece', id = 1): StyleSpecification => ({
+  version: 8,
+  sources: {
+    point: {
+      type: 'geojson',
+      data: {
+        type: 'Feature',
+        id,
+        properties: { name: `p-${id}` },
+        geometry: { type: 'Point', coordinates: [x * degree, 0] },
+      },
+    },
+  },
+  layers: [
+    { id: 'bg', type: 'background', paint: { 'background-color': '#ea7437' } },
+    { id: 'marker', type: 'circle', source: 'point', paint: { 'circle-color': color, 'circle-radius': 10 } },
+  ],
+});
+
+const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0 };
+
+// 1. Byte-exact rendering, dirty-rect FrameUpdate preservation, Symbol sourceVersions,
+//    synchronous presentation, and async project/unproject/queryRenderedFeatures over MessageChannel.
+{
+  const { port1, port2 } = new MessageChannel();
+  const direct = createMapSession({ wasm, queryable: true, cache: { ttlMs: Infinity } });
+  const stopServer = serveWorkerSession(port2, ({ loadResource, onError }) =>
+    createMapSession({ wasm, queryable: true, loadResource, onError, cache: { ttlMs: Infinity } }),
+  );
+  const worker = createWorkerSession(port1);
+
+  const observed: (WorkerPresentedMap | undefined)[] = [];
+  const unsubPresented = worker.presented.subscribe(m => observed.push(m));
+  let invalidations = 0;
+  const unsubInv = worker.subscribe(() => { invalidations++; });
+
+  const puts: { dirty?: [number, number, number, number] }[] = [];
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      putImageData(_img: ImageData, _dx: number, _dy: number, sx?: number, sy?: number, sw?: number, sh?: number) {
+        puts.push(sx !== undefined ? { dirty: [sx, sy!, sw!, sh!] } : {});
+      },
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  } as unknown as HTMLCanvasElement;
+  const presenter = createCanvasPresenter(fakeCanvas);
+
+  try {
+    // Initial submission with a Symbol revision token (must cross postMessage cleanly).
+    const sym1 = Symbol('v1');
+    const s0 = dotStyle(0, '#70eece', 101);
+    assert.equal((await direct.submit({ style: s0, view, sourceVersions: { point: sym1 } })).status, 'applied');
+    const out1 = await worker.submit({ style: s0, view, sourceVersions: { point: sym1 } });
+    assert.equal(out1.status, 'applied');
+
+    const df0 = await direct.render();
+    const wf0 = await worker.render();
+    assert.ok(df0 && wf0);
+    assert.deepEqual(wf0.image.data, df0.image.data);
+    assert.equal(await wf0.readImage(), wf0.image);
+
+    assert.equal(direct.present(df0, () => {}), true);
+    assert.equal(worker.present(wf0, presenter.draw), true);
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].dirty, undefined);
+
+    // Presented map queries match the direct session.
+    const dMap0 = direct.presented.getSnapshot()!;
+    const wMap0 = worker.presented.getSnapshot()!;
+    assert.equal(wMap0.revision, wf0.revision);
+    assert.equal(wMap0.sequence, wf0.sequence);
+    assert.deepEqual(await wMap0.project([0, 0]), dMap0.project([0, 0]));
+    assert.deepEqual(await wMap0.unproject([64, 32]), dMap0.unproject([64, 32]));
+    const dHits0 = dMap0.queryRenderedFeatures([64, 32]);
+    const wHits0 = await wMap0.queryRenderedFeatures([64, 32]);
+    assert.equal(wHits0.features.length, 1);
+    assert.deepEqual(wHits0.features.map(f => f.id), dHits0.features.map(f => f.id));
+
+    // Second render: first edit establishes retained base; third render hits dirty-rect patch over MessageChannel!
+    const sym2 = Symbol('v2');
+    const s1 = dotStyle(10, '#70eece', 101);
+    assert.equal((await direct.submit({ style: s1, view, sourceVersions: { point: sym2 } })).status, 'applied');
+    assert.equal((await worker.submit({ style: s1, view, sourceVersions: { point: sym2 } })).status, 'applied');
+    const df1 = await direct.render();
+    const wf1 = await worker.render();
+    assert.ok(df1 && wf1);
+    assert.deepEqual(wf1.image.data, df1.image.data);
+    const u1 = getFrameUpdate(wf1.image);
+    assert.ok(u1 && u1.previous === undefined);
+    assert.equal(direct.present(df1, () => {}), true);
+    assert.equal(worker.present(wf1, presenter.draw), true);
+
+    const sym3 = Symbol('v3');
+    const s2 = dotStyle(20, '#70eece', 101);
+    assert.equal((await direct.submit({ style: s2, view, sourceVersions: { point: sym3 } })).status, 'applied');
+    assert.equal((await worker.submit({ style: s2, view, sourceVersions: { point: sym3 } })).status, 'applied');
+    const df2 = await direct.render();
+    const wf2 = await worker.render();
+    assert.ok(df2 && wf2);
+    assert.deepEqual(wf2.image.data, df2.image.data);
+    const u2 = getFrameUpdate(wf2.image);
+    assert.ok(u2 && u2.previous === u1.token && u2.rects.length > 0);
+    assert.equal(direct.present(df2, () => {}), true);
+    assert.equal(worker.present(wf2, presenter.draw), true);
+    assert.ok(puts[2].dirty !== undefined, 'createCanvasPresenter should patch dirty rects across worker boundary');
+
+    // Old presented map rejects queries after replacement.
+    await assert.rejects(() => wMap0.queryRenderedFeatures([64, 32]), /no longer active/);
+    await assert.rejects(() => wMap0.project([0, 0]), /no longer active/);
+
+    // Stale frame cannot be presented; commit is not invoked.
+    let staleCalled = false;
+    assert.equal(worker.presentFrame(wf1, () => { staleCalled = true; }), false);
+    assert.equal(staleCalled, false);
+
+    // Failed commit leaves the previous presentation intact.
+    const sym4 = Symbol('v4');
+    const s3 = dotStyle(-20, '#2244ff', 101);
+    assert.equal((await worker.submit({ style: s3, view, sourceVersions: { point: sym4 } })).status, 'applied');
+    const wf3 = await worker.render();
+    assert.ok(wf3);
+    const beforeThrow = worker.presented.getSnapshot();
+    assert.throws(() => worker.presentFrame(wf3, () => { throw new Error('upload-failed'); }), /upload-failed/);
+    assert.equal(worker.presented.getSnapshot(), beforeThrow);
+
+    // Presenting again after a failed commit succeeds and updates the displayed frame.
+    assert.equal(worker.present(wf3, presenter.draw), true);
+    const wMap3 = worker.presented.getSnapshot()!;
+    assert.equal(wMap3.sequence, wf3.sequence);
+    const hitsAtNew = await wMap3.queryRenderedFeatures([64 - 20, 32]);
+    assert.equal(hitsAtNew.features.length, 1);
+    assert.equal(hitsAtNew.features[0].id, 101);
+
+    // Worker frames explicitly reject image encoding instead of detaching or returning garbage.
+    await assert.rejects(() => wf3.image.toPng(), /not supported/);
+
+    assert.ok(observed.length >= 4);
+    assert.ok(invalidations >= 1);
+  } finally {
+    unsubPresented();
+    unsubInv();
+    presenter.dispose();
+    worker.dispose();
+    stopServer();
+    direct.dispose();
+    port1.close();
+    port2.close();
+  }
+}
+
+// 2. Host loadResource bridge + cancellation on disposal.
+{
+  const { port1, port2 } = new MessageChannel();
+  const fetched: string[] = [];
+  let aborted = false;
+  let releasePending: (() => void) | undefined;
+
+  const stopServer = serveWorkerSession(port2, ({ loadResource, onError }) =>
+    createMapSession({ wasm, loadResource, onError, progressive: false }),
+  );
+  const worker = createWorkerSession(port1, {
+    loadResource(url, signal) {
+      fetched.push(url);
+      if (url === 'https://example.test/data.geojson') {
+        const bytes = new TextEncoder().encode(JSON.stringify({
+          type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [0, 0] },
+        }));
+        return Promise.resolve(bytes);
+      }
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); }, { once: true });
+        releasePending = () => reject(new Error('late'));
+      });
+    },
+  });
+
+  try {
+    const remoteStyle = (url: string): StyleSpecification => ({
+      version: 8,
+      sources: { remote: { type: 'geojson', data: url } },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#112233' } },
+        { id: 'pts', type: 'circle', source: 'remote', paint: { 'circle-color': '#ffffff', 'circle-radius': 6 } },
+      ],
+    });
+    assert.equal((await worker.submit({ style: remoteStyle('https://example.test/data.geojson'), view })).status, 'applied');
+    const frame = await worker.render();
+    assert.ok(frame);
+    assert.deepEqual(fetched, ['https://example.test/data.geojson']);
+
+    // Start a render against a hanging URL, then dispose the worker session: the host loader signal aborts.
+    assert.equal((await worker.submit({ style: remoteStyle('https://example.test/hang.geojson'), view })).status, 'applied');
+    const hanging = worker.render();
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(fetched.includes('https://example.test/hang.geojson'));
+    worker.dispose();
+    await assert.rejects(() => hanging, /disposed/i);
+    assert.equal(aborted, true, 'disposing worker session must abort in-flight host loadResource calls');
+    assert.equal(worker.presented.getSnapshot(), undefined);
+    assert.equal((await worker.submit({ style: dotStyle(0), view })).status, 'disposed');
+  } finally {
+    releasePending?.();
+    worker.dispose();
+    stopServer();
+    port1.close();
+    port2.close();
+  }
+}
+
+console.log('ok: worker-session');
