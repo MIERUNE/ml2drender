@@ -152,6 +152,14 @@ Start with solid fills in a flat view. Borrow projected rings, explicit outlines
 
 Keep a record of unsupported operations such as patterned fills, dashed strokes and sprite icons. Check that the caller can identify affected layers and choose a fallback. For CPU output, require unchanged render-test verdicts and image hashes and check the existing WASM benchmarks. Measure time and peak memory on the terminal path before extending the experiment to lines or symbols.
 
+## Open questions for GPU / surface sessions
+
+Separating display presentation from CPU RGBA readback (`DisplaySession` / `DisplayFrame`) leaves three backend-specific questions open before implementing a GPU or surface backend:
+
+- **Releasing skipped frames**: when a rendered GPU frame is overtaken before `presentFrame()` (or never presented), relying on garbage collection can hold swapchain textures or command resources too long. Decide whether `DisplayFrame` needs an explicit `dispose()` / release hook or automatic retirement once a newer frame is rendered/presented.
+- **Supplying the rendering target**: decide how a host passes and resizes a surface or canvas (e.g. WebGPU `GPUCanvasContext`, native window handle, or offscreen texture) without leaking platform surface types into core or breaking headless sessions.
+- **Incremental and dirty-region updates on GPU surfaces**: decide how partial invalidation interacts with GPU presentation (whether cached GPU vertex/tile buffers redraw the viewport cheaply on every frame, or whether swapchain preservation / scissor-rect updates are needed for large scenes).
+
 ## Checks before adoption
 
 - Test cursor anchoring at nonzero bearing and after resizing the map pane.
