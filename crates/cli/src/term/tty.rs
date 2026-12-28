@@ -354,8 +354,10 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn fetch_http_curl(url: &str) -> (Option<Vec<u8>>, Option<String>) {
+    // Font names have spaces, which a browser encodes.
+    let encoded = url.replace(' ', "%20");
     let output = match Command::new("curl")
-        .args(["-sSL", "--compressed", "--max-time", "15", "-w", "\n%{http_code}", url])
+        .args(["-gsSL", "--compressed", "--max-time", "15", "-w", "\n%{http_code}", &encoded])
         .stderr(Stdio::piped())
         .output()
     {

@@ -11,6 +11,8 @@ publish = false
 render-tests = []
 # Opt-in pre-rasterization scene capture for experimental backends (CLI prototype).
 scene-capture = []
+# Opt-in reports of why labels do or do not show (CLI `explain`).
+label-reports = []
 font-faces = [
     "dep:harfrust", "dep:skrifa", "dep:swash", "dep:woff2-patched", "dep:brotli-decompressor",
     "dep:unicode-properties", "dep:icu_segmenter",

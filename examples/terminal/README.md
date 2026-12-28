@@ -103,3 +103,13 @@ target/release/ml2drender term examples/terminal/omt.json --center 138.727,35.36
 ```
 
 The style fetches 512 px Terrarium WebP elevation tiles from [© Mapterhorn](https://mapterhorn.com/attribution) up to z12. For other styles, `--hillshade` inserts Mapterhorn shading before the first line, circle or symbol only if the style has no hillshade layer. Roads and borders keep their Braille dots, and labels stay selectable as text. TrueColor shows the most detail but sends more data to the terminal.
+
+## Missing labels
+
+Ask why a label does or does not show on a map with glyphs:
+
+```sh
+target/release/ml2drender explain https://tiles.openfreemap.org/styles/liberty "Yokohama" --center 139.7,35.6 --zoom 9
+```
+
+The answer lists each symbol layer that could draw a feature with this label or name. It says whether the label shows, which label or icon is in its way, or whether the filter, the zoom range or a missing glyph keeps it out. Set the image size with `--size 1024x768` (default: 512x512).

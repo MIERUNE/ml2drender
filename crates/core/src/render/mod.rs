@@ -319,6 +319,9 @@ type TileCache<K, T> = RefCell<HashMap<K, HashMap<Vec<RenderTile>, Rc<Vec<T>>>>>
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
     pub text_quality: TextQuality,
+    /// Built symbol buckets keep the text of their labels.
+    #[cfg(feature = "label-reports")]
+    pub keep_label_text: bool,
     #[cfg(feature = "font-faces")]
     pub script_check: &'a (dyn Fn(&str) -> bool + Sync),
     pub images: &'a crate::sprite::ImageMap,
@@ -1446,6 +1449,8 @@ impl<'a> Ctx<'a> {
         Self {
             transform,
             text_quality: TextQuality::GlJs,
+            #[cfg(feature = "label-reports")]
+            keep_label_text: false,
             images,
             #[cfg(feature = "font-faces")]
             script_check: &crate::symbol::is_supported_script,
@@ -1931,6 +1936,18 @@ impl<'a> Ctx<'a> {
         tf: &TileFeatures,
         index: usize,
     ) -> Option<BucketFeature> {
+        self.prepare_feature(layer, tf, index, layer.filter().map(|f| &**f))
+    }
+
+    /// `prepare_bucket_feature` with another filter, or none.
+    #[inline]
+    pub(crate) fn prepare_feature(
+        &self,
+        layer: &Layer,
+        tf: &TileFeatures,
+        index: usize,
+        filter: Option<&ex::Expression>,
+    ) -> Option<BucketFeature> {
         let f = tf.layer.features.get(index)?;
         let zoom = tf.tile.overscaled_z as f64;
         let canonical = Self::canonical(&tf.tile);
@@ -1941,7 +1958,7 @@ impl<'a> Ctx<'a> {
         feature.geometry_type = Some(geometry_type(f.ty));
         let input = HostShape { geometry: &f.geometry, ty: f.ty, scale, tile: canonical };
         let row = ex::spatial::SpatialRow::new(index, &input);
-        if let Some(filter) = layer.filter() {
+        if let Some(filter) = filter {
             let ctx = self.eval_context(zoom).with_feature(&feature);
             if !filter.evaluate_spatial(&ctx, &row).is_truthy() {
                 return None;
