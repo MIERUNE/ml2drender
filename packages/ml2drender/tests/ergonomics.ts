@@ -127,6 +127,48 @@ const centerPixel = (data: Uint8ClampedArray, size: number) => {
 };
 const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 64 };
 
+// Dragging a drawn feature must not restart the downloads of the map below it.
+{
+  const tile = Promise.withResolvers<Uint8Array | null>();
+  let loads = 0, aborts = 0, instances = 0;
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = ((module: WebAssembly.Module) => {
+    instances++;
+    return instantiate(module);
+  }) as typeof WebAssembly.instantiate;
+  const session = createMapSession({ wasm, loadResource: (_, signal) => {
+    loads++;
+    signal?.addEventListener('abort', () => { aborts++; });
+    return tile.promise;
+  } });
+  const shape = (x: number): StyleSpecification['sources'][string] => ({
+    type: 'geojson', data: { type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [x, 0] } },
+  });
+  const map = (x: number, extra = {}): StyleSpecification => ({ version: 8,
+    sources: { tiles: { type: 'vector', tiles: ['test://{z}/{x}/{y}'], maxzoom: 0 }, drawn: shape(x), ...extra },
+    layers: [{ id: 'roads', type: 'line', source: 'tiles', 'source-layer': 'roads' },
+      { id: 'drawn', type: 'circle', source: 'drawn', paint: { 'circle-radius': 8, 'circle-color': 'red' } }] });
+  const view = { center: [0, 0] as [number, number], width: 64, height: 64, zoom: 0 };
+  try {
+    for (const x of [90, 45, 0]) {
+      assert.equal((await session.submit({ style: map(x), view })).status, 'applied');
+      assert.ok((await session.render())?.image.isLoading);
+    }
+    // An added inline source downloads nothing either.
+    assert.equal((await session.submit({ style: map(0, { more: shape(0) }), view })).status, 'applied');
+    assert.ok((await session.render())?.image.isLoading);
+    assert.deepEqual([instances, loads, aborts], [1, 1, 0]);
+    tile.resolve(null);
+    await nextTurn();
+    const frame = await session.render();
+    assert.ok(frame && !frame.image.isLoading);
+    assert.deepEqual(centerPixel(frame.image.data, 64), [255, 0, 0, 255]);
+  } finally {
+    WebAssembly.instantiate = instantiate;
+    session.dispose();
+  }
+}
+
 // Count the actual transfers, including the retry after a stale feature state revision.
 for (const legacy of [false, true]) {
   const instantiate = WebAssembly.instantiate;
