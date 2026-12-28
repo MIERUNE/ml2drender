@@ -1,6 +1,7 @@
 //! Layer drawing: background, fill, line, circle, emulating MapLibre's buckets and shaders.
 
 pub(crate) mod atmosphere;
+mod coordinates;
 pub mod dem;
 mod direct;
 pub mod heatmap;
@@ -28,6 +29,7 @@ use crate::hash::HashMap;
 use crate::mvt::{self, GeomType};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::{RenderTile, Transform};
+use coordinates::CrsOffsets;
 use raster::{Mask, Rgba, Target};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -358,57 +360,6 @@ impl OrthoBend {
 
 /// Marks a point whose projection is not known yet. A point off the map has NaN.
 const UNPROJECTED: [f64; 2] = [f64::INFINITY; 2];
-
-/// A bucket's points in the CRS, as offsets from the first one on the map. A tile at the zoom it is
-/// drawn at spans so few pixels that `f32` places them within a small fraction of one.
-#[derive(Default)]
-struct CrsOffsets {
-    origin: Option<[f64; 2]>,
-    points: Vec<[f32; 2]>,
-}
-
-impl CrsOffsets {
-    fn len(&self) -> usize {
-        self.points.len()
-    }
-
-    fn push(&mut self, p: [f64; 2]) {
-        if self.origin.is_none() && p[0].is_finite() && p[1].is_finite() {
-            self.origin = Some(p);
-        }
-        // Off the map stays NaN.
-        let o = self.origin.unwrap_or_default();
-        self.points.push([(p[0] - o[0]) as f32, (p[1] - o[1]) as f32]);
-    }
-
-    fn iter(&self, range: std::ops::Range<usize>) -> impl ExactSizeIterator<Item = [f64; 2]> + Clone + '_ {
-        let o = self.origin.unwrap_or_default();
-        self.points[range].iter().map(move |p| [o[0] + p[0] as f64, o[1] + p[1] as f64])
-    }
-
-    fn get(&self, i: usize) -> [f64; 2] {
-        let (o, p) = (self.origin.unwrap_or_default(), self.points[i]);
-        [o[0] + p[0] as f64, o[1] + p[1] as f64]
-    }
-
-    fn shrink_to_fit(&mut self) {
-        self.points.shrink_to_fit();
-    }
-
-    #[cfg(test)]
-    fn cache_bytes(&self) -> usize {
-        crate::cache_profile::bytes(&self.points)
-    }
-}
-
-impl FromIterator<[f64; 2]> for CrsOffsets {
-    fn from_iter<T: IntoIterator<Item = [f64; 2]>>(points: T) -> Self {
-        let points = points.into_iter();
-        let mut crs = Self { origin: None, points: Vec::with_capacity(points.size_hint().0) };
-        points.for_each(|p| crs.push(p));
-        crs
-    }
-}
 
 /// Where `densify_into` writes a path. It has projected most points to test how the path bends,
 /// so a destination can keep their CRS coordinates for the next step.
