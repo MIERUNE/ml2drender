@@ -134,10 +134,7 @@ impl Renderer {
             self.invalidate_frame();
             return;
         };
-        self.seen_interactive_edit = true;
-        if !dirty.iter().all(|(id, bounds)| self.record_geojson_dirty(id, bounds)) {
-            self.invalidate_frame();
-        }
+        self.after_interactive_edit(|r| dirty.iter().all(|(id, bounds)| r.record_geojson_dirty(id, bounds)));
     }
 
     /// Apply a batch atomically and in order. Each edited layer compiles once.
@@ -516,17 +513,13 @@ impl Renderer {
             self.glyph_urls.get_mut().clear();
             *self.glyph_plan.get_mut() = None;
         }
-        self.seen_interactive_edit = true;
-        // Refresh placement and pixels (or record bounded dirty rectangles on a retained
-        // fixed-camera frame) while retaining cross-tile matching and raster transitions.
-        let recorded = if all_dirty || patched.is_empty() {
-            self.record_geojson_dirty(id, dirty.bounds())
-        } else {
-            self.record_patched_geojson_dirty(id, dirty.bounds(), Some(patched))
-        };
-        if !recorded {
-            self.invalidate_frame();
-        }
+        self.after_interactive_edit(|r| {
+            if all_dirty || patched.is_empty() {
+                r.record_geojson_dirty(id, dirty.bounds())
+            } else {
+                r.record_patched_geojson_dirty(id, dirty.bounds(), Some(patched))
+            }
+        });
     }
 
     /// Apply a JSON array of layer edits or a revisioned session patch atomically.
