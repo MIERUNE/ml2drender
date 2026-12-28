@@ -2,6 +2,7 @@
 //! `hillshadePrepare` pass into an 8-bit slope texture, in f32 like the GPU, and the `hillshade`
 //! shader with its five methods); color-relief (elevation stops and color ramp textures).
 
+use super::direct::{DirectTiles, TileCursor, finite_diff_xy, inner_dims, world_unit};
 use super::raster::{self, Mask, Rgba, Target};
 use super::{Ctx, EXTENT, color, num};
 use crate::expression::Value;
@@ -793,11 +794,6 @@ fn mercator_cos_lat(my: f64) -> f32 {
     mercator_cos_lat_with(mercator_cos_lat_lut(), my)
 }
 
-#[inline(always)]
-fn wrap_unit(x: f64) -> f64 {
-    if (0.0..1.0).contains(&x) { x } else { x - x.floor() }
-}
-
 /// Directly sample DEM tiles for `hillshade` at each output pixel of a projected or globe `warp`,
 /// bypassing the intermediate Mercator picture, using exact spherical `sech(π(1-2y))` metric slope
 /// scaling, and (for non-globe `anchor: "viewport"`) rotating slopes into the local viewport frame
@@ -811,23 +807,12 @@ pub fn draw_direct_hillshade<'a>(
     if tiles.is_empty() {
         return false;
     }
-    let mut zooms: Vec<u8> = tiles.iter().map(|(id, _)| id.z).collect();
-    zooms.sort_unstable();
-    zooms.reverse();
-    zooms.dedup();
-    let mut by_id: crate::hash::HashMap<(u8, u32, u32), &DemTile> = crate::hash::HashMap::default();
-    for &(id, dem) in tiles {
-        by_id.insert((id.z, id.x, id.y), dem);
-    }
-    let ([w, h], m) = (warp.size, warp.margin);
-    let inner_w = w.saturating_sub(2 * m);
-    let inner_h = h.saturating_sub(2 * m);
-    if inner_w == 0 || inner_h == 0 {
+    let Some((inner_w, inner_h, m)) = inner_dims(warp) else {
         return false;
-    }
+    };
+    let grid = DirectTiles::build(tiles, |&dem| dem);
     let globe = warp.is_globe();
     let local_vp = params.local_viewport && !globe;
-    let single_zoom = (zooms.len() == 1).then_some(zooms[0]);
     let mut prev: Vec<[f64; 2]> = Vec::new();
     let mut curr: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut next: Vec<[f64; 2]> = Vec::new();
@@ -836,46 +821,12 @@ pub fn draw_direct_hillshade<'a>(
         next.reserve(inner_w);
         warp.fill_inner_world_row(m, &mut curr);
     }
-    let diff = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
-        let mut dx = b[0] - a[0];
-        if dx > 0.5 {
-            dx -= 1.0;
-        } else if dx < -0.5 {
-            dx += 1.0;
-        }
-        [dx, b[1] - a[1]]
-    };
-    let smaller = |a: [f64; 2], b: [f64; 2]| {
-        if a[0] * a[0] + a[1] * a[1] <= b[0] * b[0] + b[1] * b[1] { a } else { b }
-    };
     let cos_lut = mercator_cos_lat_lut();
-    // Cache `(z, tx, ty, slopes_tex, scale_uv, offset_uv)` across consecutive pixels in one tile.
-    let mut last_tile: Option<(u8, u32, u32, &Texture, f32, f32)> = None;
-    let resolve = |z: u8,
-                   mx: f64,
-                   my: f64,
-                   last_tile: &mut Option<(u8, u32, u32, &'a Texture, f32, f32)>|
-     -> Option<(f64, f64, u32, u32, &'a Texture, f32, f32)> {
-        let n = 1u32 << z;
-        let mask = n - 1;
-        let scale = n as f64;
-        let fx = mx * scale;
-        let fy = my * scale;
-        let tx = (fx as u32) & mask;
-        let ty = (fy as u32).min(mask);
-        if let Some((lz, lx, ly, tex, a, b)) = *last_tile
-            && lz == z
-            && lx == tx
-            && ly == ty
-        {
-            return Some((fx, fy, tx, ty, tex, a, b));
-        }
-        let dem = by_id.get(&(z, tx, ty)).copied()?;
+    let mut cursor = TileCursor::<(&'a Texture, f32, f32)>::new();
+    let load_slope = |z: u8, dem: &'a DemTile| -> (&'a Texture, f32, f32) {
         let tex = dem.slopes(z as f64, false);
         let sw = (dem.dem.dim + 2) as f32;
-        let (a, b) = ((sw - 2.0) / sw, 1.0 / sw);
-        *last_tile = Some((z, tx, ty, tex, a, b));
-        Some((fx, fy, tx, ty, tex, a, b))
+        (tex, (sw - 2.0) / sw, 1.0 / sw)
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let simd_std = (params.method == 0).then(|| (simd::Standard::new(params, 0.0, 0.0, 1.0, 1.0), super::x4::K::new()));
@@ -903,18 +854,7 @@ pub fn draw_direct_hillshade<'a>(
                 }
             }
         }
-        let dm_dx = match (col > 0 && curr[col - 1][0].is_finite(), col + 1 < inner_w && curr[col + 1][0].is_finite()) {
-            (true, true) => smaller(diff(curr[col - 1], p), diff(p, curr[col + 1])),
-            (false, true) => diff(p, curr[col + 1]),
-            (true, false) => diff(curr[col - 1], p),
-            (false, false) => [0.0, 0.0],
-        };
-        let dm_dy = match (row > 0 && prev[col][0].is_finite(), has_next && next[col][0].is_finite()) {
-            (true, true) => smaller(diff(prev[col], p), diff(p, next[col])),
-            (false, true) => diff(p, next[col]),
-            (true, false) => diff(prev[col], p),
-            (false, false) => [0.0, 0.0],
-        };
+        let (dm_dx, dm_dy) = finite_diff_xy(row, col, inner_w, p, prev, curr, next, has_next);
         let rx = dm_dx[0] + dm_dy[1];
         let ry = dm_dx[1] - dm_dy[0];
         let len2 = rx * rx + ry * ry;
@@ -939,88 +879,57 @@ pub fn draw_direct_hillshade<'a>(
         }
         let row_base = y * dst.w + m;
         let mut col = 0usize;
-        let blend_scalar =
-            |dst: &mut Target, last_tile: &mut Option<(u8, u32, u32, &'a Texture, f32, f32)>, c_idx: usize| {
-                if !dst.visible(row_base + c_idx) {
-                    return;
-                }
-                let p = curr[c_idx];
-                if !(p[0].is_finite() && p[1].is_finite()) {
-                    return;
-                }
-                let my = if globe {
-                    p[1].clamp(0.0, 1.0 - 1e-12)
-                } else if (0.0..1.0).contains(&p[1]) {
-                    p[1]
-                } else {
-                    return;
-                };
-                let mx = wrap_unit(p[0]);
-                let hit = if let Some(z) = single_zoom {
-                    resolve(z, mx, my, last_tile)
-                } else {
-                    zooms.iter().find_map(|&z| resolve(z, mx, my, last_tile))
-                };
-                let Some((fx, fy, tx, ty, tex, a, b)) = hit else { return };
-                let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
-                let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
-                let px = tex.sample(u * a + b, v * a + b, params.filter, params.filter, 0.0);
-                let inv_scale = 8.0 / mercator_cos_lat_with(cos_lut, my);
-                let mut deriv = [(px[0] - 128.0 / 255.0) * inv_scale, (px[1] - 128.0 / 255.0) * inv_scale];
-                if local_vp {
-                    let (cos_t, sin_t) = local_turn(row, c_idx, p, &prev, &curr, &next, has_next);
-                    deriv = [deriv[0] * cos_t + deriv[1] * sin_t, -deriv[0] * sin_t + deriv[1] * cos_t];
-                }
-                dst.blend(row_base + c_idx, params.shade(deriv));
-            };
+        let blend_scalar = |dst: &mut Target, cursor: &mut TileCursor<(&'a Texture, f32, f32)>, c_idx: usize| {
+            if !dst.visible(row_base + c_idx) {
+                return;
+            }
+            let p = curr[c_idx];
+            let Some((mx, my)) = world_unit(p, globe) else { return };
+            let Some(hit) = cursor.resolve(&grid, mx, my, load_slope) else { return };
+            let (tex, a, b) = hit.value;
+            let (u, v) = hit.uv();
+            let px = tex.sample(u * a + b, v * a + b, params.filter, params.filter, 0.0);
+            let inv_scale = 8.0 / mercator_cos_lat_with(cos_lut, my);
+            let mut deriv = [(px[0] - 128.0 / 255.0) * inv_scale, (px[1] - 128.0 / 255.0) * inv_scale];
+            if local_vp {
+                let (cos_t, sin_t) = local_turn(row, c_idx, p, &prev, &curr, &next, has_next);
+                deriv = [deriv[0] * cos_t + deriv[1] * sin_t, -deriv[0] * sin_t + deriv[1] * cos_t];
+            }
+            dst.blend(row_base + c_idx, params.shade(deriv));
+        };
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if let Some((ref s4, ref k)) = simd_std {
             use core::arch::wasm32::*;
             while col + 4 <= inner_w {
                 let mut ok = true;
-                let mut shared: Option<(u8, u32, u32, &'a Texture, f32, f32)> = None;
+                let mut shared: Option<(u8, u32, u32, &'a Texture)> = None;
                 let mut tp0 = [0.0f32; 4];
                 let mut tp1 = [0.0f32; 4];
                 let mut inv = [0.0f32; 4];
                 for j in 0..4 {
-                    let p = curr[col + j];
-                    if !(p[0].is_finite() && p[1].is_finite()) {
-                        ok = false;
-                        break;
-                    }
-                    let my = if globe {
-                        p[1].clamp(0.0, 1.0 - 1e-12)
-                    } else if (0.0..1.0).contains(&p[1]) {
-                        p[1]
-                    } else {
+                    let Some((mx, my)) = world_unit(curr[col + j], globe) else {
                         ok = false;
                         break;
                     };
-                    let mx = wrap_unit(p[0]);
-                    let hit = if let Some(z) = single_zoom {
-                        resolve(z, mx, my, &mut last_tile).map(|h| (z, h))
-                    } else {
-                        zooms.iter().find_map(|&z| resolve(z, mx, my, &mut last_tile).map(|h| (z, h)))
-                    };
-                    let Some((z, (fx, fy, tx, ty, tex, a, b))) = hit else {
+                    let Some(hit) = cursor.resolve(&grid, mx, my, load_slope) else {
                         ok = false;
                         break;
                     };
-                    if let Some((sz, sx, sy, ..)) = shared {
-                        if sz != z || sx != tx || sy != ty {
+                    let (tex, a, b) = hit.value;
+                    if let Some((sz, sx, sy, _)) = shared {
+                        if sz != hit.z || sx != hit.tx || sy != hit.ty {
                             ok = false;
                             break;
                         }
                     } else {
-                        shared = Some((z, tx, ty, tex, a, b));
+                        shared = Some((hit.z, hit.tx, hit.ty, tex));
                     }
-                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
-                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    let (u, v) = hit.uv();
                     tp0[j] = u * a + b;
                     tp1[j] = v * a + b;
                     inv[j] = 8.0 / mercator_cos_lat_with(cos_lut, my);
                 }
-                if ok && let Some((_, _, _, tex, _, _)) = shared {
+                if ok && let Some((_, _, _, tex)) = shared {
                     let rot = local_vp.then(|| {
                         let mut ct = [0.0f32; 4];
                         let mut st = [0.0f32; 4];
@@ -1045,13 +954,13 @@ pub fn draw_direct_hillshade<'a>(
                 }
                 // Boundary/seam quad: fall back to scalar for these 4 pixels.
                 for j in 0..4 {
-                    blend_scalar(dst, &mut last_tile, col + j);
+                    blend_scalar(dst, &mut cursor, col + j);
                 }
                 col += 4;
             }
         }
         while col < inner_w {
-            blend_scalar(dst, &mut last_tile, col);
+            blend_scalar(dst, &mut cursor, col);
             col += 1;
         }
         if local_vp {
@@ -1075,24 +984,13 @@ pub fn draw_direct_color_relief<'a>(
     if tiles.is_empty() || n_stops < 2 || ramp.opacity == 0.0 {
         return false;
     }
-    let mut zooms: Vec<u8> = tiles.iter().map(|(id, _)| id.z).collect();
-    zooms.sort_unstable();
-    zooms.reverse();
-    zooms.dedup();
-    let mut by_id: crate::hash::HashMap<(u8, u32, u32), &'a Dem> = crate::hash::HashMap::default();
-    for &(id, dem) in tiles {
-        by_id.insert((id.z, id.x, id.y), &dem.dem);
-    }
-    let ([w, h], m) = (warp.size, warp.margin);
-    let inner_w = w.saturating_sub(2 * m);
-    let inner_h = h.saturating_sub(2 * m);
-    if inner_w == 0 || inner_h == 0 {
+    let Some((inner_w, inner_h, m)) = inner_dims(warp) else {
         return false;
-    }
+    };
+    let grid = DirectTiles::build(tiles, |&dem| &dem.dem);
     let globe = warp.is_globe();
-    let single_zoom = (zooms.len() == 1).then_some(zooms[0]);
     let mut row_world: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
-    let mut last_tile: Option<(u8, u32, u32, &Dem)> = None;
+    let mut cursor = TileCursor::<&'a Dem>::new();
     let lookup = |el: f32| {
         let (mut l, mut r) = (0usize, n_stops - 1);
         let (mut el_l, mut el_r) = (stops[l], stops[r]);
@@ -1120,43 +1018,14 @@ pub fn draw_direct_color_relief<'a>(
         warp.fill_inner_world_row(y, &mut row_world);
         let row_base = y * dst.w + m;
         let mut col = 0usize;
-        let blend_scalar = |dst: &mut Target, last_tile: &mut Option<(u8, u32, u32, &'a Dem)>, c_idx: usize| {
+        let blend_scalar = |dst: &mut Target, cursor: &mut TileCursor<&'a Dem>, c_idx: usize| {
             if !dst.visible(row_base + c_idx) {
                 return;
             }
-            let p = row_world[c_idx];
-            if !(p[0].is_finite() && p[1].is_finite()) {
-                return;
-            }
-            let my = if globe {
-                p[1].clamp(0.0, 1.0 - 1e-12)
-            } else if (0.0..1.0).contains(&p[1]) {
-                p[1]
-            } else {
-                return;
-            };
-            let mx = wrap_unit(p[0]);
-            let resolve_dem = |z: u8, last_tile: &mut Option<(u8, u32, u32, &'a Dem)>| {
-                let n = 1u32 << z;
-                let scale = n as f64;
-                let fx = mx * scale;
-                let fy = my * scale;
-                let tx = (fx as u32) & (n - 1);
-                let ty = (fy as u32).min(n - 1);
-                let dem = match *last_tile {
-                    Some((lz, lx, ly, d)) if lz == z && lx == tx && ly == ty => Some(d),
-                    _ => by_id.get(&(z, tx, ty)).copied().inspect(|&d| *last_tile = Some((z, tx, ty, d))),
-                }?;
-                Some((fx, fy, tx, ty, dem))
-            };
-            let hit = if let Some(z) = single_zoom {
-                resolve_dem(z, last_tile)
-            } else {
-                zooms.iter().find_map(|&z| resolve_dem(z, last_tile))
-            };
-            let Some((fx, fy, tx, ty, dem)) = hit else { return };
-            let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
-            let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+            let Some((mx, my)) = world_unit(row_world[c_idx], globe) else { return };
+            let Some(hit) = cursor.resolve(&grid, mx, my, |_, d| d) else { return };
+            let dem = hit.value;
+            let (u, v) = hit.uv();
             let dim = dem.dim as f32;
             let s = u * dim + 2.0;
             let t = v * dim + 2.0;
@@ -1200,61 +1069,24 @@ pub fn draw_direct_color_relief<'a>(
                 let mut su = [0.0f32; 4];
                 let mut sv = [0.0f32; 4];
                 for j in 0..4 {
-                    let p = row_world[col + j];
-                    if !(p[0].is_finite() && p[1].is_finite()) {
-                        ok = false;
-                        break;
-                    }
-                    let my = if globe {
-                        p[1].clamp(0.0, 1.0 - 1e-12)
-                    } else if (0.0..1.0).contains(&p[1]) {
-                        p[1]
-                    } else {
+                    let Some((mx, my)) = world_unit(row_world[col + j], globe) else {
                         ok = false;
                         break;
                     };
-                    let mx = wrap_unit(p[0]);
-                    let hit = if let Some(z) = single_zoom {
-                        let n = 1u32 << z;
-                        let scale = n as f64;
-                        let fx = mx * scale;
-                        let fy = my * scale;
-                        let tx = (fx as u32) & (n - 1);
-                        let ty = (fy as u32).min(n - 1);
-                        let dem = match last_tile {
-                            Some((lz, lx, ly, d)) if lz == z && lx == tx && ly == ty => Some(d),
-                            _ => by_id.get(&(z, tx, ty)).copied().inspect(|&d| last_tile = Some((z, tx, ty, d))),
-                        };
-                        dem.map(|d| (z, fx, fy, tx, ty, d))
-                    } else {
-                        zooms.iter().find_map(|&z| {
-                            let n = 1u32 << z;
-                            let scale = n as f64;
-                            let fx = mx * scale;
-                            let fy = my * scale;
-                            let tx = (fx as u32) & (n - 1);
-                            let ty = (fy as u32).min(n - 1);
-                            let dem = match last_tile {
-                                Some((lz, lx, ly, d)) if lz == z && lx == tx && ly == ty => Some(d),
-                                _ => by_id.get(&(z, tx, ty)).copied().inspect(|&d| last_tile = Some((z, tx, ty, d))),
-                            }?;
-                            Some((z, fx, fy, tx, ty, dem))
-                        })
-                    };
-                    let Some((z, fx, fy, tx, ty, dem)) = hit else {
+                    let Some(hit) = cursor.resolve(&grid, mx, my, |_, d| d) else {
                         ok = false;
                         break;
                     };
+                    let dem = hit.value;
                     if let Some((sz, sx, sy, _)) = shared {
-                        if sz != z || sx != tx || sy != ty {
+                        if sz != hit.z || sx != hit.tx || sy != hit.ty {
                             ok = false;
                             break;
                         }
                     } else {
-                        shared = Some((z, tx, ty, dem));
+                        shared = Some((hit.z, hit.tx, hit.ty, dem));
                     }
-                    let u = (fx - tx as f64).clamp(0.0, 1.0) as f32;
-                    let v = (fy - ty as f64).clamp(0.0, 1.0) as f32;
+                    let (u, v) = hit.uv();
                     let inv_stride = 1.0 / dem.stride as f32;
                     let dim = dem.dim as f32;
                     su[j] = (u * dim + 2.0) * inv_stride;
@@ -1289,13 +1121,13 @@ pub fn draw_direct_color_relief<'a>(
                     continue;
                 }
                 for j in 0..4 {
-                    blend_scalar(dst, &mut last_tile, col + j);
+                    blend_scalar(dst, &mut cursor, col + j);
                 }
                 col += 4;
             }
         }
         while col < inner_w {
-            blend_scalar(dst, &mut last_tile, col);
+            blend_scalar(dst, &mut cursor, col);
             col += 1;
         }
     }
