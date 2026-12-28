@@ -1,6 +1,6 @@
 //! Layer edits use the same renderer and resource loop as the initial draw.
 use super::{
-    Data, Error, J, LayerEdit, LayerType, Layout, Paint, PropertyKeys, PropertyName, Renderer, Source,
+    Data, Error, J, LayerEdit, LayerType, Layout, Paint, PropertyKeys, PropertyName, Renderer, Source, SourceKind,
     expression::style::Key,
     hash::{HashMap, HashSet},
     style,
@@ -24,7 +24,7 @@ impl Source {
     // when the edit needs them. The host can satisfy needs() from its tile cache.
     fn include_layer_inputs(&mut self, layer: &style::Layer, queries: bool) -> bool {
         let Some(name) = layer.source_layer() else { return false };
-        if self.ty != "vector" || self.all_layers {
+        if self.kind != SourceKind::Vector || self.all_layers {
             return false;
         }
         let queryable = crate::query::supports_layer(layer.layer_type());
@@ -403,11 +403,7 @@ impl Renderer {
         // All final requirements are known. Visit each source's bucket cache once.
         for id in sources {
             let Some(source) = self.sources.get_mut(&id) else { continue };
-            source.buckets.get_mut().retain(|_, tile| {
-                let mut buckets = tile.borrow_mut();
-                buckets.retain(|k, _| !dirty.contains_key(&k.layout_group()));
-                !buckets.is_empty()
-            });
+            source.retain_buckets(&mut |k| !dirty.contains_key(&k.layout_group()));
         }
         if reset_symbols {
             for (i, group) in &mut style.symbols {
@@ -718,11 +714,11 @@ impl Renderer {
             for (id, promote) in promotions {
                 Rc::make_mut(&mut style.promote_ids).insert(id.to_owned(), promote);
             }
-            if sources.values().flatten().any(|s| s.ty == "vector") {
+            if sources.values().flatten().any(|s| s.kind == SourceKind::Vector) {
                 for layer in &mut style.layers {
                     if let (Some(id), Some(name)) = (layer.source(), layer.source_layer())
                         && let Some(Some(source)) = sources.get_mut(id)
-                        && source.ty == "vector"
+                        && source.kind == SourceKind::Vector
                     {
                         layer.promote_id = style.promote_ids.get(id).map(|p| crate::promoted_key(p, name));
                         source.include_layer_inputs(layer, self.queries_enabled);

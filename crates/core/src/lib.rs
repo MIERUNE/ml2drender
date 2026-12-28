@@ -4,7 +4,9 @@
 //! Minimal use: `Renderer::new(style, View::tile(z, x, y, 512))` → one XYZ tile image.
 
 use expression::analysis::PropertyKeys;
-use expression::source::{DemEncoding, GeoJsonOptions, PromoteId, Source as VmSource, TiledSource};
+#[cfg(test)]
+use expression::source::DemEncoding;
+use expression::source::{PromoteId, Source as VmSource};
 use expression::style::LayerType;
 pub use expression::style::{Diagnostic, LayerEdit, Layout, Paint, PropertyName};
 /// MapLibre style expressions, compilation and evaluation.
@@ -35,6 +37,7 @@ mod render;
 #[cfg(feature = "scene-capture")]
 mod scene;
 mod screen;
+mod source;
 mod source_filters;
 mod sprite;
 mod sprite_cache;
@@ -67,6 +70,12 @@ pub mod reproject;
 
 use hash::HashMap;
 use serde_json::Value as J;
+use source::{
+    CompiledSource, Data, LayerRequirements, Source, SourceKind, TileData, TileJson, promoted_key, property_keys_cover,
+    stamp,
+};
+#[cfg(test)]
+use source::{MAX_CACHED_TILES, geojson_index};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use tile::{RenderTile, TileId, Transform};
@@ -180,345 +189,9 @@ impl View {
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct TileJson {
-    tiles: Vec<String>,
-    uses_ratio: bool,
-    sparse: bool,
-    minzoom: u8,
-    maxzoom: u8,
-    tms: bool,
-    bounds: Option<[f64; 4]>,
-    tile_size: f64,
-    encoding: DemEncoding,
-}
-
-impl TileJson {
-    // The VM resolves style overrides. Integer zoom bounds and density
-    // variants belong to the renderer's tile grid.
-    fn resolve(source: &TiledSource, doc: Option<&J>) -> (Self, Option<Rc<str>>) {
-        let meta = source.tile_json(doc);
-        let grid = Self {
-            encoding: meta.dem_encoding(),
-            uses_ratio: meta.tiles.iter().any(|url| url.contains("{ratio}")),
-            tiles: meta.tiles,
-            minzoom: meta.min_zoom as u8,
-            maxzoom: meta.max_zoom.clamp(0.0, tile::MAX_TILE_ZOOM as f64) as u8,
-            tile_size: if meta.tile_size >= 1.0 { meta.tile_size } else { 512.0 },
-            tms: meta.tms,
-            sparse: meta.sparse,
-            bounds: meta.bounds,
-        };
-        (grid, meta.attribution.map(Rc::from))
-    }
-}
-
-#[derive(Clone)]
-struct GeoJsonConfig {
-    filter: Option<std::sync::Arc<expression::Expression>>,
-    options: geojson::Options,
-}
-
-impl GeoJsonConfig {
-    fn from_options(o: GeoJsonOptions, identity: bool) -> Self {
-        let scale = geojson::EXTENT / 512.0;
-        let cluster = o.cluster.map(|c| supercluster::Options {
-            max_zoom: c.max_zoom,
-            min_points: c.min_points,
-            radius: c.radius * scale,
-            extent: geojson::EXTENT,
-            generate_id: o.generate_id,
-            properties: c.properties,
-        });
-        Self {
-            filter: o.filter,
-            options: geojson::Options {
-                cluster,
-                maxzoom: o.max_zoom.clamp(0.0, tile::MAX_TILE_ZOOM as f64) as u8,
-                buffer: o.buffer * scale,
-                tolerance: o.tolerance * scale,
-                generate_id: o.generate_id,
-                promote_id: o.promote_id,
-                layer_promote_id: o.layer_promote_id,
-                line_metrics: o.line_metrics,
-                identity,
-            },
-        }
-    }
-
-    fn build(&self, mut data: J, check: &(dyn Fn(&str) -> bool + Sync), inline: bool) -> geojson::GeoJsonIndex {
-        if let Some(filter) = self.filter.as_deref() {
-            filter_geojson(&mut data, filter, check);
-        }
-        let mut index = geojson::GeoJsonIndex::new(&data, self.options.clone());
-        if inline && self.filter.is_none() {
-            index.enable_updates(&data);
-        }
-        index
-    }
-}
-
-#[derive(Clone)]
-enum PendingConfig {
-    TileJson(Rc<TiledSource>),
-    GeoJson(Box<GeoJsonConfig>),
-}
-
-#[derive(Clone)]
-enum Data {
-    /// Waiting for a TileJSON / GeoJSON document at this URL.
-    Pending(String, PendingConfig),
-    Failed,
-    Tiled(TileJson),
-    GeoJson {
-        index: Rc<geojson::GeoJsonIndex>,
-        // Retain the compiled filter and cluster options for inline replacements.
-        // URL-backed sources keep the existing request lifecycle.
-        inline: Option<Rc<GeoJsonConfig>>,
-    },
-    /// Image source: URL, corner coordinates (tl, tr, br, bl) and the decoded image.
-    Image {
-        url: String,
-        coordinates: [[f64; 2]; 4],
-        texture: Option<Option<Rc<image::Texture>>>,
-    },
-}
-
-#[derive(Clone)]
-enum TileData {
-    Vector(Rc<Vec<mvt::Layer>>),
-    Raster(Rc<image::Texture>),
-    Dem(Rc<render::dem::Dem>),
-}
-
-/// All style layers that consume this source layer share the decoded tile,
-/// including when the camera crosses a zoom boundary.
-#[derive(Clone)]
-struct LayerRequirements {
-    max_zoom: f64,
-    keys: PropertyKeys,
-    queryable: bool,
-}
-
-struct Source {
-    attribution: Option<Rc<str>>,
-    #[cfg(feature = "render-tests")]
-    paused_cover: Option<Vec<RenderTile>>,
-    ty: String,
-    dem_factors: [f64; 4],
-    data: Data,
-    /// The remote TileJSON or GeoJSON document this source started as. `set_style` recognizes
-    /// unchanged TileJSON sources by it, and `expire` requests it again.
-    origin: Option<(String, PendingConfig)>,
-    /// Whether the document at `origin`, or the image, has expired. It is used until replaced.
-    stale: bool,
-    /// Expired tiles, likewise used until replaced. May name tiles that are no longer kept.
-    stale_tiles: hash::HashSet<TileId>,
-    /// Decoded tiles; `None` when the host could not fetch (or decode) it.
-    tiles: HashMap<TileId, Option<TileData>>,
-    /// Other density of a {ratio} source. Both variants age with the same tile ID.
-    other_density: HashMap<TileId, Option<TileData>>,
-    /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
-    /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
-    /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
-    vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>,
-    /// Per-tile `(world, row)` ordinal tables for large edited GeoJSON tiles (enabling O(log N)
-    /// in-place tile patching without adding any memory to static or cold renders).
-    geojson_tile_rows: std::cell::RefCell<HashMap<TileId, Vec<(u8, usize)>>>,
-    /// Layer buckets by (data tile, canonical tile, overscaled zoom), kept across views.
-    buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
-    /// The latest `Renderer::clock` each data tile (GeoJSON: canonical tile) was needed or
-    /// provided at.
-    last_used: std::cell::RefCell<HashMap<TileId, u64>>,
-    /// A hot parent can supply many distinct overzoom children. Age those slices separately.
-    slice_last_used: std::cell::RefCell<HashMap<(TileId, TileId), u64>>,
-    /// Whether tiles keep every source layer, not only the style's (once exported).
-    all_layers: bool,
-    /// Zoom bounds and property reads by MVT layer.
-    requirements: Rc<HashMap<String, LayerRequirements>>,
-}
-
-fn property_keys_cover(old: &PropertyKeys, new: &PropertyKeys) -> bool {
-    match (old, new) {
-        (PropertyKeys::All, _) => true,
-        (PropertyKeys::Known(_), PropertyKeys::All) => false,
-        (PropertyKeys::Known(a), PropertyKeys::Known(b)) => b.is_subset(a),
-    }
-}
-
-fn requirements_cover(old: &HashMap<String, LayerRequirements>, new: &HashMap<String, LayerRequirements>) -> bool {
-    new.iter().all(|(layer, req)| old.get(layer).is_some_and(|prev| property_keys_cover(&prev.keys, &req.keys)))
-}
-
-impl Source {
-    fn from_compiled(def: CompiledSource) -> Self {
-        let origin = match &def.data {
-            Data::Pending(url, config) => Some((url.clone(), config.clone())),
-            _ => None,
-        };
-        Self {
-            #[cfg(feature = "render-tests")]
-            paused_cover: None,
-            ty: def.ty,
-            attribution: def.attribution,
-            dem_factors: def.dem_factors,
-            data: def.data,
-            origin,
-            stale: false,
-            stale_tiles: Default::default(),
-            requirements: def.requirements,
-            tiles: HashMap::default(),
-            other_density: HashMap::default(),
-            vector_layers: Default::default(),
-            geojson_tile_rows: Default::default(),
-            buckets: Default::default(),
-            last_used: Default::default(),
-            slice_last_used: Default::default(),
-            all_layers: false,
-        }
-    }
-
-    /// Build the new style's source, carrying over fetched TileJSON, decoded tiles, or image
-    /// textures when the source definition is compatible and (for vector tiles) already decoded
-    /// every property key required by the new style.
-    fn reuse_from(old: Self, def: CompiledSource) -> Self {
-        let same_kind = old.ty == def.ty && old.dem_factors.map(f64::to_bits) == def.dem_factors.map(f64::to_bits);
-        if !same_kind {
-            return Self::from_compiled(def);
-        }
-        let can_reuse_tiles =
-            def.ty != "vector" || old.all_layers || requirements_cover(&old.requirements, &def.requirements);
-        // Slices and buckets are always built again.
-        let reuse_tiles = |def: CompiledSource| {
-            let next = Self::from_compiled(def);
-            if !can_reuse_tiles {
-                return next;
-            }
-            Self {
-                stale_tiles: old.stale_tiles,
-                tiles: old.tiles,
-                other_density: old.other_density,
-                last_used: old.last_used,
-                all_layers: old.all_layers,
-                ..next
-            }
-        };
-        match (old.data, &def.data) {
-            (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.origin.is_none() && old_tj == *new_tj => reuse_tiles(def),
-            (old_data @ Data::Tiled(_), Data::Pending(new_url, PendingConfig::TileJson(new_ov)))
-                if old.origin.as_ref().is_some_and(|(u, config)| {
-                    u == new_url && matches!(config, PendingConfig::TileJson(ov) if ov == new_ov)
-                }) =>
-            {
-                Self {
-                    data: old_data,
-                    attribution: old.attribution,
-                    origin: old.origin,
-                    stale: old.stale,
-                    ..reuse_tiles(def)
-                }
-            }
-            (Data::Image { url: old_url, texture: Some(tex), .. }, Data::Image { url: new_url, coordinates, .. })
-                if old_url == *new_url =>
-            {
-                let data = Data::Image { url: old_url, coordinates: *coordinates, texture: Some(tex) };
-                Self { data, stale: old.stale, ..Self::from_compiled(def) }
-            }
-            _ => Self::from_compiled(def),
-        }
-    }
-}
-
-impl PendingConfig {
-    /// The source data in a downloaded document. `None` means it is missing.
-    fn load(
-        &self,
-        bytes: Option<&[u8]>,
-        check: &(dyn Fn(&str) -> bool + Sync),
-        attribution: &mut Option<Rc<str>>,
-    ) -> Data {
-        let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else {
-            if let Self::TileJson(overrides) = self {
-                *attribution = overrides.tile_json(None).attribution.map(Rc::from);
-            }
-            return Data::Failed;
-        };
-        match self {
-            Self::GeoJson(config) => Data::GeoJson { index: Rc::new(config.build(doc, check, false)), inline: None },
-            Self::TileJson(overrides) => {
-                let (tiles, resolved) = TileJson::resolve(overrides, Some(&doc));
-                // Metadata may change without invalidating any decoded tiles.
-                *attribution = resolved;
-                Data::Tiled(tiles)
-            }
-        }
-    }
-}
-
-impl Source {
-    /// Replace the content of an expired document. Tiles stay in use if only their URLs changed.
-    fn refresh(&mut self, next: Data) {
-        self.stale = false;
-        if let (Data::Tiled(old), Data::Tiled(new)) = (&self.data, &next) {
-            if old == new {
-                return;
-            }
-            if *old == (TileJson { tiles: old.tiles.clone(), uses_ratio: old.uses_ratio, ..new.clone() }) {
-                self.expire_tiles();
-                self.data = next;
-                return;
-            }
-        }
-        self.data = next;
-        self.clear_tiles();
-    }
-
-    /// Drop the tiles, in both densities, and everything built from them.
-    fn clear_tiles(&mut self) {
-        self.tiles.clear();
-        self.other_density.clear();
-        self.stale_tiles.clear();
-        self.last_used.get_mut().clear();
-        self.clear_derived();
-    }
-
-    /// Drop what is built from the tiles: slices and layer buckets.
-    fn clear_derived(&mut self) {
-        self.vector_layers.get_mut().clear();
-        self.geojson_tile_rows.get_mut().clear();
-        self.slice_last_used.get_mut().clear();
-        self.buckets.get_mut().clear();
-    }
-
-    fn expire_tiles(&mut self) {
-        self.stale_tiles = self.tiles.keys().chain(self.other_density.keys()).copied().collect();
-    }
-}
-
-/// Records that `id` is needed at `clock`: the latest clock wins, whatever the call order.
-fn stamp<K: Eq + std::hash::Hash>(last_used: &mut HashMap<K, u64>, id: K, clock: u64) {
-    let t = last_used.entry(id).or_insert(clock);
-    *t = (*t).max(clock);
-}
-
 /// The finest zoom of the tiles behind a projected view that shows nothing but a polar cap.
 const POLAR_CAP_ZOOM: i32 = 4;
 const ZOOM_LEVELS_TO_OVERSCALE: u8 = 4;
-// ponytail: a tile count, not bytes. Dense low-zoom tiles cost far more; bound by size if
-// memory becomes the constraint.
-const MAX_CACHED_TILES: usize = 8;
-
-fn evict_old<K: Copy + Ord + std::hash::Hash>(last_used: &mut HashMap<K, u64>, keep_since: u64) -> hash::HashSet<K> {
-    if last_used.len() <= MAX_CACHED_TILES {
-        return Default::default();
-    }
-    let excess = last_used.len() - MAX_CACHED_TILES;
-    let mut old: Vec<_> = last_used.iter().filter(|&(_, &t)| t < keep_since).map(|(&id, &t)| (t, id)).collect();
-    old.sort_unstable();
-    let evicted: hash::HashSet<_> = old.into_iter().take(excess).map(|(_, id)| id).collect();
-    last_used.retain(|id, _| !evicted.contains(id));
-    evicted
-}
 
 /// Lossless PNG of row-major RGBA8 pixels, e.g. the output of [`Renderer::render`].
 pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
@@ -1342,38 +1015,6 @@ impl<'a> FeatureStateEntry<'a> {
     }
 }
 
-/// The source `filter`: features of a FeatureCollection are kept where it evaluates to true
-/// (at zoom 0, against the GeoJSON properties and id).
-fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str) -> bool + Sync)) {
-    if data["type"] != "FeatureCollection" {
-        return;
-    }
-    let mut scan = e.scan();
-    let keep = |f: &J| {
-        let properties = match expression::Value::from_json(&f["properties"]) {
-            expression::Value::Object(o) => expression::Properties::Object(o),
-            _ => Default::default(),
-        };
-        let mut feature = expression::Feature::new(properties);
-        feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
-        let ctx = expression::EvalContext::new(&feature).with_supported_script(check);
-        matches!(scan.evaluate(&ctx), expression::Value::Bool(true))
-    };
-    // Preserve source order. Indexing assigns generateId from the filtered positions.
-    if let Some(features) = data.get_mut("features").and_then(J::as_array_mut) {
-        features.retain(keep);
-    }
-}
-
-#[cfg(test)]
-fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
-    GeoJsonConfig::from_options(GeoJsonOptions::from_json(src), false).build(
-        data.clone(),
-        &crate::symbol::is_supported_script,
-        true,
-    )
-}
-
 /// `getCoordinatesCenterTileID`: the tile an image source is drawn in, and its corners in
 /// that tile's units (rounded, like MapLibre).
 fn image_tile(coordinates: &[[f64; 2]; 4], identity: bool) -> Option<(TileId, [[f64; 2]; 4])> {
@@ -1462,72 +1103,6 @@ fn union(rings: Vec<Vec<[f64; 2]>>) -> Vec<Vec<Vec<[f64; 2]>>> {
 pub struct CompiledStyle {
     style: Rc<style::Style>,
     sources: HashMap<String, CompiledSource>,
-}
-
-#[derive(Clone)]
-struct CompiledSource {
-    attribution: Option<Rc<str>>,
-    ty: String,
-    dem_factors: [f64; 4],
-    data: Data,
-    requirements: Rc<HashMap<String, LayerRequirements>>,
-}
-
-// A missing entry in a layer map reads the property named "undefined".
-fn promoted_key(promote: &PromoteId, name: &str) -> String {
-    promote.property_for_layer(name).unwrap_or("undefined").to_owned()
-}
-
-impl CompiledSource {
-    fn tiled(ty: &str, mut source: TiledSource) -> (Self, Option<PromoteId>) {
-        let promote = source.promote_id.take().filter(|p| !matches!(p, PromoteId::Property(key) if key.is_empty()));
-        let dem_factors = source.dem_factors;
-        let (data, attribution) = match source.url.take() {
-            // Even with inline templates, the TileJSON can supply other fields.
-            Some(url) if !url.is_empty() => {
-                let attribution = source.tile_json(None).attribution.map(Rc::from);
-                (Data::Pending(url, PendingConfig::TileJson(Rc::new(source))), attribution)
-            }
-            _ => {
-                let (tiles, attribution) = TileJson::resolve(&source, None);
-                (Data::Tiled(tiles), attribution)
-            }
-        };
-        (Self { ty: ty.into(), dem_factors, data, attribution, requirements: Default::default() }, promote)
-    }
-
-    fn from_source(
-        source: VmSource,
-        identity_proj: bool,
-        script_check: &(dyn Fn(&str) -> bool + Sync),
-    ) -> (Self, Option<PromoteId>) {
-        let mut attribution = None;
-        let (ty, data) = match source {
-            VmSource::Vector(src) => return Self::tiled("vector", src),
-            VmSource::Raster(src) => return Self::tiled("raster", src),
-            VmSource::RasterDem(src) => return Self::tiled("raster-dem", src),
-            VmSource::GeoJson(mut src) => {
-                attribution = src.options.attribution.take().map(Rc::from);
-                let config = GeoJsonConfig::from_options(src.options, identity_proj);
-                let data = match src.data {
-                    J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
-                    data => Data::GeoJson {
-                        index: Rc::new(config.build(data, script_check, true)),
-                        inline: Some(Rc::new(config)),
-                    },
-                };
-                ("geojson".into(), data)
-            }
-            VmSource::Image(src) => {
-                let url = src.url.unwrap_or_default();
-                let texture = url.is_empty().then_some(None);
-                ("image".into(), Data::Image { url, coordinates: src.coordinates, texture })
-            }
-            VmSource::Unsupported(kind) => (kind, Data::Failed),
-            _ => (String::new(), Data::Failed),
-        };
-        (Self { ty, attribution, dem_factors: [1., 1., 1., 0.], data, requirements: Default::default() }, None)
-    }
 }
 
 impl CompiledStyle {
@@ -1637,7 +1212,7 @@ impl CompiledStyle {
             let spec = &layer.spec;
             if let (Some(id), Some(name)) = (spec.source(), spec.source_layer())
                 && let Some(src) = sources.get(id)
-                && src.ty == "vector"
+                && src.kind == SourceKind::Vector
             {
                 layer.promote_id = promote_ids.get(id).map(|p| promoted_key(p, name));
                 consumers.entry((id, name)).or_insert_with(|| (layer.promote_id.as_deref(), Vec::new())).1.push(spec);
@@ -1670,14 +1245,14 @@ impl CompiledStyle {
 type TileLayers = (RenderTile, Option<VectorLayers>, Rc<render::TileBuckets>);
 
 #[derive(Clone)]
-enum VectorLayers {
+pub(crate) enum VectorLayers {
     Ready(Rc<Vec<mvt::Layer>>),
     Overzoom(Rc<Overzoom>),
 }
 
 // Keep the parent's order, including duplicate names. Only slice a layer after
 // the caller has applied its tile mask. Export iterates every retained layer.
-struct Overzoom {
+pub(crate) struct Overzoom {
     parent: Rc<Vec<mvt::Layer>>,
     data: TileId,
     tile: TileId,
@@ -1865,7 +1440,7 @@ impl Renderer {
         }
         self.glyphs.update_style(&compiled.style);
         let mut old_sources = std::mem::take(&mut self.sources);
-        let mut retained_types: HashMap<String, String> = HashMap::default();
+        let mut retained_sources: hash::HashSet<&str> = hash::HashSet::default();
         self.sources = compiled
             .sources
             .iter()
@@ -1876,8 +1451,8 @@ impl Renderer {
                 }
                 let source = match old_sources.remove(id) {
                     Some(old) => {
-                        if old.ty == def.ty {
-                            retained_types.insert(id.clone(), old.ty.clone());
+                        if old.kind == def.kind {
+                            retained_sources.insert(id.as_str());
                         }
                         Source::reuse_from(old, def)
                     }
@@ -1887,19 +1462,13 @@ impl Renderer {
             })
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
-        self.feature_states.retain(|id, _| retained_types.contains_key(id));
+        self.feature_states.retain(|id, _| retained_sources.contains(id.as_str()));
         self.advance_feature_state();
         if let Some(id) = self.export.as_deref() {
-            match self
-                .sources
-                .get_mut(id)
-                .filter(|s| matches!(s.ty.as_str(), "vector" | "geojson" | "raster" | "raster-dem" | "image"))
-            {
-                Some(src) if src.ty == "vector" && !src.all_layers => {
-                    src.all_layers = true;
-                    src.clear_tiles();
+            match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
+                Some(src) => {
+                    src.enable_all_layers();
                 }
-                Some(_) => {}
                 None => self.export = None,
             }
         }
@@ -3128,7 +2697,7 @@ impl Renderer {
         self.invalidate_frame();
         if enabled {
             for src in self.sources.values_mut() {
-                src.buckets.get_mut().clear();
+                src.clear_buckets();
             }
         }
     }
@@ -3143,9 +2712,7 @@ impl Renderer {
         self.invalidate_frame();
         *self.glyph_plan.get_mut() = None;
         for src in self.sources.values_mut() {
-            for buckets in src.buckets.get_mut().values() {
-                buckets.borrow_mut().retain(|key, _| !matches!(key, render::BucketKey::Symbol { .. }));
-            }
+            src.clear_symbol_buckets();
         }
     }
 
@@ -3237,13 +2804,7 @@ impl Renderer {
             }
             let mut swapped_raster = false;
             for src in self.sources.values_mut() {
-                if matches!(&src.data, Data::Tiled(tj) if tj.uses_ratio) {
-                    if src.ty == "raster" {
-                        swapped_raster = true;
-                    }
-                    std::mem::swap(&mut src.tiles, &mut src.other_density);
-                    src.clear_derived();
-                }
+                swapped_raster |= src.swap_density();
             }
             if swapped_raster {
                 self.raster_fades = None;
@@ -3333,20 +2894,14 @@ impl Renderer {
         }
         for (source, layouts) in invalidated_layouts {
             if let Some(src) = self.sources.get_mut(&source) {
-                for tile_buckets in src.buckets.get_mut().values() {
-                    tile_buckets.borrow_mut().retain(|k, _| !layouts.contains(&k.layout_group()));
-                }
-                src.buckets.get_mut().retain(|_, tile_buckets| !tile_buckets.borrow().is_empty());
+                src.retain_buckets(&mut |k| !layouts.contains(&k.layout_group()));
             }
         }
         for (source, layouts) in invalidated_rounded {
             if let Some(src) = self.sources.get_mut(&source) {
-                for tile_buckets in src.buckets.get_mut().values() {
-                    tile_buckets.borrow_mut().retain(
-                        |k, _| !matches!(k, render::BucketKey::RoundedFill { layout, .. } if layouts.contains(layout)),
-                    );
-                }
-                src.buckets.get_mut().retain(|_, tile_buckets| !tile_buckets.borrow().is_empty());
+                src.retain_buckets(
+                    &mut |k| !matches!(k, render::BucketKey::RoundedFill { layout, .. } if layouts.contains(layout)),
+                );
             }
         }
     }
@@ -3665,16 +3220,11 @@ impl Renderer {
             self.invalidate_frame();
         }
         if let Some(id) = source {
-            let src = self
-                .sources
-                .get_mut(id)
-                .filter(|s| matches!(s.ty.as_str(), "vector" | "geojson" | "raster" | "raster-dem" | "image"));
+            let src = self.sources.get_mut(id).filter(|s| s.kind.is_exportable());
             let src = src.ok_or_else(|| Error::Unsupported(format!("no source {id:?} to export")))?;
             self.output_space = None;
-            if src.ty == "vector" && !src.all_layers {
+            if src.enable_all_layers() {
                 // Decoded with the style's layers only.
-                src.all_layers = true;
-                src.clear_tiles();
                 *self.glyph_plan.get_mut() = None;
             }
         }
@@ -3705,11 +3255,11 @@ impl Renderer {
         self.evict(oldest);
         let src = &self.sources[&id];
         let (w, h) = (warp.size[0] - 2 * warp.margin, warp.size[1] - 2 * warp.margin);
-        match src.ty.as_str() {
-            "vector" | "geojson" if warp.is_empty() => Ok(vec![]),
-            "vector" | "geojson" => Ok(self.export_vector(&id, src, &warp)),
+        match src.kind {
+            SourceKind::Vector | SourceKind::GeoJson if warp.is_empty() => Ok(vec![]),
+            SourceKind::Vector | SourceKind::GeoJson => Ok(self.export_vector(&id, src, &warp)),
             _ if warp.is_empty() => encode_png(&vec![0; w * h * 4], w as u32, h as u32),
-            "raster-dem" => {
+            SourceKind::RasterDem => {
                 let rgba = crop(self.export_dem(src, &warp), warp.size[0], warp.margin);
                 encode_png(&rgba, w as u32, h as u32)
             }
@@ -3795,7 +3345,7 @@ impl Renderer {
             let segment = 1.0 / n / 32.0;
             let (ox, oy) = (rt.wrap as f64 * n + rt.canonical.x as f64, rt.canonical.y as f64);
             for l in tl.iter().flat_map(|ls| ls.iter()) {
-                let name = if src.ty == "geojson" { id } else { &l.name };
+                let name = if src.kind == SourceKind::GeoJson { id } else { &l.name };
                 let e = l.extent as f64;
                 let index = match layers.iter().position(|o| o.name == name) {
                     Some(i) => i,
@@ -3890,24 +3440,7 @@ impl Renderer {
         *self.glyph_plan.get_mut() = None;
         self.sprites.trim();
         for src in self.sources.values_mut() {
-            let slices = src.slice_last_used.get_mut();
-            // Break ties deterministically when a view spans several parents.
-            let parent = if keep_parent {
-                slices
-                    .iter()
-                    .filter(|&(&(id, _), &ticket)| {
-                        ticket == self.clock && matches!(src.tiles.get(&id), Some(Some(TileData::Vector(_))))
-                    })
-                    .map(|(&(id, _), _)| id)
-                    .min()
-            } else {
-                None
-            };
-            src.other_density.clear();
-            src.tiles.retain(|id, _| Some(*id) == parent);
-            src.stale_tiles.retain(|id| Some(*id) == parent);
-            src.last_used.get_mut().retain(|id, _| Some(*id) == parent);
-            src.clear_derived();
+            src.trim_for_memory(keep_parent, self.clock);
         }
     }
 
@@ -3917,33 +3450,7 @@ impl Renderer {
     fn evict(&mut self, oldest: u64) {
         let keep_since = if oldest == 0 { self.clock } else { oldest.min(self.clock) };
         for src in self.sources.values_mut() {
-            let evicted = evict_old(src.last_used.get_mut(), keep_since);
-            let slices = src.slice_last_used.get_mut();
-            if !evicted.is_empty() {
-                src.tiles.retain(|id, _| !evicted.contains(id));
-                src.other_density.retain(|id, _| !evicted.contains(id));
-                src.stale_tiles.retain(|id| !evicted.contains(id));
-                slices.retain(|(data, _), _| !evicted.contains(data));
-            }
-            // A child can own a full set of geometry buckets even when
-            // every child uses the same cached parent tile.
-            let expired = evict_old(slices, keep_since);
-            #[cfg(test)]
-            cache_profile::record(|c| c.tile_evictions += evicted.len());
-            if evicted.is_empty() && expired.is_empty() {
-                continue;
-            }
-            let keep = |data, tile| !evicted.contains(&data) && !expired.contains(&(data, tile));
-            src.vector_layers.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
-            src.geojson_tile_rows.get_mut().retain(|&tile, _| keep(tile, tile));
-            src.buckets.get_mut().retain(|&(data, tile, _), _buckets| {
-                let retain = keep(data, tile);
-                #[cfg(test)]
-                if !retain {
-                    cache_profile::record(|c| c.bucket_evictions += _buckets.borrow().len());
-                }
-                retain
-            });
+            src.evict(keep_since);
         }
     }
 
@@ -3972,10 +3479,7 @@ impl Renderer {
         if self.glyphs.set_linear_sdf(quality.linear_sdf()) {
             *self.glyph_plan.get_mut() = None;
             for source in self.sources.values_mut() {
-                for buckets in source.buckets.get_mut().values() {
-                    buckets.borrow_mut().retain(|key, _| !matches!(key, render::BucketKey::Symbol { .. }));
-                }
-                source.buckets.get_mut().retain(|_, buckets| !buckets.borrow().is_empty());
+                source.clear_symbol_buckets();
             }
         }
     }
@@ -4055,7 +3559,7 @@ impl Renderer {
             Data::GeoJson { index: g, .. } => (512.0, 0, g.maxzoom(), None),
             _ => return vec![],
         };
-        let raster = matches!(src.ty.as_str(), "raster" | "raster-dem");
+        let raster = src.kind.is_raster();
         // Rasters and DEMs at the resolution of a projected view's Mercator picture, which may be
         // coarser than the output (`Warp::picture_ratio`).
         let tile_size = match self.active_warp() {
@@ -4074,7 +3578,7 @@ impl Renderer {
         };
         // MapLibre's default `zoomLevelsToOverscale` (4) below the map maxZoom (22): vector
         // tiles up to that zoom are sliced out of the source's maxzoom tile.
-        let maxzoom = if src.ty == "vector" {
+        let maxzoom = if src.kind == SourceKind::Vector {
             maxzoom
                 .max((self.max_zoom as i32 - ZOOM_LEVELS_TO_OVERSCALE as i32).clamp(0, tile::MAX_TILE_ZOOM as i32) as u8)
         } else {
@@ -4086,14 +3590,14 @@ impl Renderer {
         // DEMs: they read their neighbors' edges.
         let t = &self.transform;
         let margin = (self.view.margin as f64 * t.pixel_ratio).round();
-        let mut tiles = if src.ty == "raster" && self.projected.is_none() && margin > 0.0 {
+        let mut tiles = if src.kind == SourceKind::Raster && self.projected.is_none() && margin > 0.0 {
             // Within a millionth of a pixel of the centers, in case one is on a tile's edge.
             let e = margin + 0.5 - 1e-6;
             // The target's size (`render`), whole pixels.
             let (w, h) = ((t.width * t.pixel_ratio).round(), (t.height * t.pixel_ratio).round());
             let off = t.aligned_offset();
             t.covering_tiles_of(cover_z, [e, e, w - e, h - e], [-off[0], -off[1]])
-        } else if src.ty == "raster-dem" {
+        } else if src.kind == SourceKind::RasterDem {
             t.covering_tiles(cover_z)
         } else {
             // The view of one tile is computed from the longitude and latitude of its center, and its
@@ -4106,7 +3610,7 @@ impl Renderer {
         // A projected view's rasters are drawn in the Mercator picture, and `composite` reads it within
         // a pixel (bilinearly) of the Mercator position of each output pixel: the tiles there, for the
         // pixels inside the margin. The pad (CSS pixels) has room for the picture's turn by a bearing.
-        if let Some(warp) = self.active_warp().filter(|w| src.ty == "raster" && w.margin > 0) {
+        if let Some(warp) = self.active_warp().filter(|w| src.kind == SourceKind::Raster && w.margin > 0) {
             let inner = warp.inner_world_box();
             let (ws, off, pad) = (t.world_size, t.aligned_offset(), 2.0 / t.pixel_ratio);
             let s = ws / (1u64 << cover_z) as f64;
@@ -4180,7 +3684,7 @@ impl Renderer {
         // A fast zoom out can outrun multiple requests. With no parent to
         // fill gaps, use GL JS TileManager's best resident generation (up
         // to three levels). Never draw nested copies of unclipped features.
-        if parent.is_none() && src.ty == "vector" {
+        if parent.is_none() && src.kind == SourceKind::Vector {
             let mut generations = [Vec::new(), Vec::new(), Vec::new()];
             for (&child, data) in &src.tiles {
                 let depth = child.z.saturating_sub(id.z);
@@ -4209,7 +3713,7 @@ impl Renderer {
                 if cached(&child) {
                     add(tile, child);
                 } else if let Some(p) = parent {
-                    if src.ty == "vector" {
+                    if src.kind == SourceKind::Vector {
                         add(tile, p);
                     } else {
                         add(RenderTile { canonical: p, overscaled_z: p.z, wrap: t.wrap }, p);
@@ -4217,7 +3721,7 @@ impl Renderer {
                 }
             }
         } else if let Some(p) = parent {
-            if src.ty == "vector" {
+            if src.kind == SourceKind::Vector {
                 add(t, p);
             } else {
                 add(RenderTile { canonical: p, overscaled_z: p.z, wrap: t.wrap }, p);
@@ -4240,7 +3744,7 @@ impl Renderer {
             }
             return (covering.into_iter().map(|t| (t, t.canonical)).collect(), fetch);
         };
-        let sparse = src.ty == "vector" && tj.sparse;
+        let sparse = src.kind == SourceKind::Vector && tj.sparse;
         for t in self.covering(src) {
             let requested = Self::data_tile(tj, t.canonical);
             // TileManager.maxUnderzooming. Sparse vectors search from the
@@ -4871,7 +4375,7 @@ impl Renderer {
     /// image source. Sprites are always decoded from their bytes.
     pub fn wants_pixels(&self, url: &str) -> bool {
         self.requested.borrow().get(url).is_some_and(|targets| {
-            targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.ty == "raster"))
+            targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.kind == SourceKind::Raster))
         }) || self.sources.values().any(|src| {
             matches!(&src.data, Data::Image { url: u, texture, .. } if u == url && (texture.is_none() || src.stale))
         })
@@ -4882,7 +4386,7 @@ impl Renderer {
     /// host pixels, to preserve exact elevation channel bits.
     pub fn wants_dem_pixels(&self, url: &str) -> bool {
         self.requested.borrow().get(url).is_some_and(|targets| {
-            targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.ty == "raster-dem"))
+            targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.kind == SourceKind::RasterDem))
         })
     }
 
@@ -4936,21 +4440,15 @@ impl Renderer {
                     src.data = config.load(bytes, self.style.script_check(), &mut src.attribution);
                 }
                 Data::Tiled(tj) => {
+                    let (uses_ratio, sparse, encoding) = (tj.uses_ratio, tj.sparse, tj.encoding);
                     for &(_, t, hidpi) in requested.iter().filter(|(s, _, _)| s == id) {
                         // Concurrent renders can switch density while the host fetches this URL.
-                        let (tiles, other) = if hidpi != (self.view.pixel_ratio > 1.0) && tj.uses_ratio {
-                            (&mut src.other_density, &mut src.tiles)
-                        } else {
-                            (&mut src.tiles, &mut src.other_density)
-                        };
+                        let use_other = hidpi != (self.view.pixel_ratio > 1.0) && uses_ratio;
                         if src.stale_tiles.remove(&t) {
                             // Drop what was built from the expired tile, in either density.
-                            other.remove(&t);
-                            src.slice_last_used.get_mut().retain(|&(data, _), _| data != t);
-                            src.vector_layers.get_mut().retain(|&(data, _, _), _| data != t);
-                            src.geojson_tile_rows.get_mut().remove(&t);
-                            src.buckets.get_mut().retain(|&(data, _, _), _| data != t);
-                        } else if tiles.contains_key(&t) {
+                            if use_other { &mut src.tiles } else { &mut src.other_density }.remove(&t);
+                            src.invalidate_tile_derived(t);
+                        } else if (if use_other { &src.other_density } else { &src.tiles }).contains_key(&t) {
                             continue;
                         }
                         changed = true;
@@ -4958,25 +4456,25 @@ impl Renderer {
                         // tile lets a parent show through, while an empty raster response
                         // (HTTP 204) is a transparent tile.
                         // A DEM tile that fails to decode also lets a parent show through.
-                        let raster = src.ty == "raster" || src.ty == "raster-dem";
-                        let decoded = match (src.ty.as_str(), bytes) {
+                        let raster = src.kind.is_raster();
+                        let decoded = match (src.kind, bytes) {
                             (_, Some([])) if raster => Some(TileData::Raster(Rc::new(image::Texture::new(
                                 &image::Image { w: 1, h: 1, data: vec![0; 4] },
                                 true,
                             )))),
-                            ("raster", Some(b)) => pixels
+                            (SourceKind::Raster, Some(b)) => pixels
                                 .map(|p| image::Texture::from_decoded(p, true))
                                 .or_else(|| image::Texture::decode_tile(b))
                                 .map(|t| TileData::Raster(Rc::new(t))),
-                            ("raster-dem", Some(b)) => pixels
+                            (SourceKind::RasterDem, Some(b)) => pixels
                                 .filter(|_| is_simple_lossless_webp(b))
-                                .and_then(|p| render::dem::Dem::from_decoded(p, tj.encoding.as_str(), src.dem_factors))
+                                .and_then(|p| render::dem::Dem::from_decoded(p, encoding.as_str(), src.dem_factors))
                                 .or_else(|| {
                                     image::Image::decode(b)
-                                        .and_then(|i| render::dem::Dem::new(&i, tj.encoding.as_str(), src.dem_factors))
+                                        .and_then(|i| render::dem::Dem::new(&i, encoding.as_str(), src.dem_factors))
                                 })
                                 .map(|d| TileData::Dem(Rc::new(d))),
-                            ("vector", None) if tj.sparse => None,
+                            (SourceKind::Vector, None) if sparse => None,
                             _ if raster => None,
                             _ => {
                                 let used = |name: &str| {
@@ -4991,7 +4489,7 @@ impl Renderer {
                                 )))
                             }
                         };
-                        tiles.insert(t, decoded);
+                        (if use_other { &mut src.other_density } else { &mut src.tiles }).insert(t, decoded);
                         stamp(src.last_used.get_mut(), t, self.clock);
                     }
                 }
