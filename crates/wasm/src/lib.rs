@@ -58,6 +58,10 @@ pub extern "C" fn glyph_cache_new(limit: usize) -> u32 {
     GLYPHS.with_borrow_mut(|caches| caches.insert(GlyphCache::new(limit)))
 }
 
+fn code_points(bytes: &[u8]) -> Vec<u32> {
+    bytes.as_chunks::<4>().0.iter().map(|&chunk| u32::from_le_bytes(chunk)).collect()
+}
+
 /// Forget the cached glyphs. Renderers keep those they have used.
 #[unsafe(no_mangle)]
 pub extern "C" fn glyph_cache_clear(handle: u32) {
@@ -72,6 +76,32 @@ pub extern "C" fn glyph_cache_clear(handle: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn glyph_cache_size(handle: u32) -> usize {
     GLYPHS.with_borrow(|caches| caches.entries.iter().find(|(id, _)| *id == handle).map_or(0, |(_, c)| c.size()))
+}
+
+/// Add a PBF that answers a request for the little-endian `u32` code points in `cps`, for a style's
+/// `glyphs` URL and font stack. Returns 0 if some did not fit.
+///
+/// # Safety
+/// Each pointer must be valid for reads of its length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glyph_cache_preload(
+    handle: u32,
+    url_ptr: *const u8,
+    url_len: usize,
+    font_ptr: *const u8,
+    font_len: usize,
+    cps_ptr: *const u8,
+    cps_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> u32 {
+    let url = String::from_utf8_lossy(unsafe { bytes(url_ptr, url_len) });
+    let font = String::from_utf8_lossy(unsafe { bytes(font_ptr, font_len) });
+    let cps = code_points(unsafe { bytes(cps_ptr, cps_len) });
+    GLYPHS.with_borrow(|caches| {
+        let cache = caches.entries.iter().find(|(id, _)| *id == handle);
+        cache.is_some_and(|(_, c)| c.preload(&url, &font, &cps, unsafe { bytes(data_ptr, data_len) })) as u32
+    })
 }
 
 /// Release the handle. Renderers that use the cache keep it alive.
@@ -532,8 +562,7 @@ pub unsafe extern "C" fn renderer_provide_glyphs(
     found: u32,
 ) {
     let font = String::from_utf8_lossy(unsafe { bytes(font_ptr, font_len) });
-    let cps: Vec<u32> =
-        unsafe { bytes(cps_ptr, cps_len) }.as_chunks::<4>().0.iter().map(|&chunk| u32::from_le_bytes(chunk)).collect();
+    let cps = code_points(unsafe { bytes(cps_ptr, cps_len) });
     let data = (found != 0).then(|| unsafe { bytes(data_ptr, data_len) });
     unsafe { &mut *r }.provide_glyphs(&font, &cps, data);
 }
