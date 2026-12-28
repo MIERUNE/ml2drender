@@ -185,19 +185,6 @@ mod tests {
     }
 
     #[test]
-    fn edits_to_defaults_survive_runtime_overrides() {
-        let mut r = Renderer::new(&style(json!({"s": during_year()})).to_string(), VIEW).unwrap();
-        assert_eq!(drawn(&mut r), [-60, -30, 0]);
-        r.apply_layer_edits([LayerEdit::set_state_default("year", 1900)]).unwrap();
-        assert_eq!(drawn(&mut r), [-60, 30]);
-        r.set_global_state_json(Some(r#"{"year":1800}"#)).unwrap();
-        r.apply_layer_edits([LayerEdit::set_state_default("year", 1700)]).unwrap();
-        assert_eq!(drawn(&mut r), [-60, -30, 0, 60]);
-        r.set_global_state_json(Some(r#"{"year":null,"other":1}"#)).unwrap();
-        assert_eq!(drawn(&mut r), [-60, 60]);
-    }
-
-    #[test]
     fn edits_keep_the_source_filter() {
         let mut r = Renderer::new(&style(json!({"s": during_year()})).to_string(), VIEW).unwrap();
         r.set_filter("a", J::Null).unwrap();
@@ -221,6 +208,19 @@ mod tests {
         // The filters are the style's: another one has its own.
         r.set_style(&style(J::Null).to_string()).unwrap();
         assert_eq!(drawn(&mut r).len(), 5);
+    }
+
+    #[test]
+    fn edits_to_defaults_survive_runtime_overrides() {
+        let mut r = Renderer::new(&style(json!({"s": during_year()})).to_string(), VIEW).unwrap();
+        assert_eq!(drawn(&mut r), [-60, -30, 0]);
+        r.apply_layer_edits([LayerEdit::set_state_default("year", 1900)]).unwrap();
+        assert_eq!(drawn(&mut r), [-60, 30]);
+        r.set_global_state_json(Some(r#"{"year":1800}"#)).unwrap();
+        r.apply_layer_edits([LayerEdit::set_state_default("year", 1700)]).unwrap();
+        assert_eq!(drawn(&mut r), [-60, -30, 0, 60]);
+        r.set_global_state_json(Some(r#"{"year":null,"other":1}"#)).unwrap();
+        assert_eq!(drawn(&mut r), [-60, 60]);
     }
 
     #[test]
