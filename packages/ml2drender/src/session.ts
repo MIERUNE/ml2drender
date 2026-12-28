@@ -1,12 +1,12 @@
 import {
   type Backend, type CoreState, type CoreView, type FeatureState, type ReadonlyView, type RenderedImage,
   type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, renderedImage,
-  serializeStylePatch, styleJson,
+  serializeStylePatch, styleJson, validateState,
 } from './api.ts';
 import { capture, captureStyle, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import { disabled, FrameQuery, type FeatureQueryOptions, type FeatureQueryResult, type QueryGeometry } from './query.ts';
-import { type MapOverlay, OverlayError, localName, composeState, composeStyle, validateBase, validateOverlays } from './overlays.ts';
+import { type MapOverlay, OverlayError, localName, composeState, composeStyle, recoverOverlays, validateBase, validateOverlays } from './overlays.ts';
 
 /** Caller-managed token identifying one version of a source declaration. */
 export type RevisionToken = string | number | symbol;
@@ -38,6 +38,10 @@ export interface SnapshotOptions {
   /** Skip a previously captured branch when its reference is reused. Only enable
    * this when every input is immutable, including nested arrays and state. */
   immutable?: boolean;
+  /** By default any invalid overlay rejects the submission. For a scoped style or state
+   * validation error, opt in to retain the last applied overlay or omit a new one.
+   * Duplicate scopes, invalid base styles and capture errors still reject the submission. */
+  overlayErrorPolicy?: 'reject' | 'retain-last-valid';
   /** Capture a hit index for circle, fill, line and symbol layers on each frame. Off by default. */
   queryable?: boolean;
 }
@@ -50,6 +54,10 @@ export interface SessionDiagnostic {
   path: string;
   message: string;
   code: SessionDiagnosticCode;
+  /** Affected overlay for a recovered error. */
+  scope?: string;
+  /** How this submission handled the invalid overlay. */
+  recovery?: 'retained' | 'omitted';
 }
 
 /** A submission settles independently of resource loading and rendering. */
@@ -218,7 +226,10 @@ function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Compo
   return { input, style, state, styleDiagnostics, diagnostics, pitchUnsupported };
 }
 
-interface Pending extends Composition {
+interface Pending {
+  input: MapSnapshot;
+  pitchUnsupported: boolean;
+  composed?: Composition;
   images?: ImageSet;
   versions: SourceVersions;
   view: CoreView;
@@ -226,6 +237,24 @@ interface Pending extends Composition {
   resolve: (outcome: SubmitOutcome) => void;
   /** The previous submission, still unvalidated. It takes over if this one is rejected. */
   fallback?: Pending;
+}
+
+function prepare(request: Pending, backend: Backend, previous?: Applied) {
+  const { versions, pitchUnsupported } = request;
+  if (request.composed) return { composed: request.composed, versions, outcome: request.composed.diagnostics };
+  const { input, failures, indices } = recoverOverlays(backend, request.input, previous?.input);
+  const composed = compose(input, pitchUnsupported, previous);
+  if (!failures.length) return { composed, versions, outcome: composed.diagnostics };
+
+  // Invalid tokens must never certify the retained source. Recovery diagnostics
+  // belong to this outcome only, even if the effective declaration is unchanged.
+  const overlays = new Map(versions.overlays);
+  for (const failure of failures) overlays.delete(failure.scope);
+  const remapped = composed.diagnostics.map(d => {
+    const path = d.path.replace(/^overlays\[(\d+)\]/, (_, i) => `overlays[${indices[i]}]`);
+    return path === d.path ? d : Object.freeze({ ...d, path });
+  });
+  return { composed, versions: { ...versions, overlays }, outcome: Object.freeze([...remapped, ...failures]) };
 }
 
 interface Applied extends Composition {
@@ -292,6 +321,8 @@ function presentation({ revision, sequence }: MapFrame, input: CoreView, camera:
 }
 
 export function createSession(initialize: Initialize, options: SnapshotOptions, reuseBase = false): MapSession {
+  const policy = options.overlayErrorPolicy ?? 'reject';
+  if (policy !== 'reject' && policy !== 'retain-last-valid') throw new TypeError('Invalid overlayErrorPolicy');
   let immutable = options.immutable ? new WeakMap<object, unknown>() : undefined;
   let current: Applied | undefined;
   let pending: Pending | undefined;
@@ -475,7 +506,13 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       path = 'style';
       if (!Array.isArray(input.style?.layers)) throw new TypeError('Style must contain a layers array');
       path = 'state';
-      const composed = compose(input, pitchUnsupported, current);
+      // Recovery needs the backend validator. Keep the original capture for pending
+      // equality and tokens until we know which scopes will actually be published.
+      const defer = policy === 'retain-last-valid' && Array.isArray(input.overlays) && input.overlays.length
+        && (input.overlays !== current?.input.overlays
+          || (input.style.sources !== current?.input.style.sources && input.overlays.some(o => o.baseSources?.length)));
+      if (defer) validateState(input);
+      const composed = defer ? undefined : compose(input, pitchUnsupported, current);
       let resolve!: Pending['resolve'];
       const promise = new Promise<SubmitOutcome>(settle => { resolve = settle; });
       // Only the style and images can still fail. Keep an unvalidated B as a fallback for C,
@@ -485,7 +522,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         fallback.resolve({ status: 'superseded' });
         fallback = fallback.fallback;
       }
-      pending = { ...composed, images, versions, view: camera, promise, resolve, fallback };
+      pending = { input, pitchUnsupported, composed, images, versions, view: camera, promise, resolve, fallback };
       schedule();
       return promise;
     } catch (error) {
@@ -507,7 +544,12 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     let path = 'style';
     try {
       if (!request) return;
-      const style = request.style;
+      // Recovery on the first submission needs a backend to validate overlays.
+      // Initialize it from the base alone and recheck the candidate after the await.
+      const initial = request;
+      const initialVersions = request.versions;
+      let ready = previous ? prepare(request, previous.backend, previous) : undefined;
+      const style = ready?.composed.style ?? request.composed?.style ?? request.input.style;
       const base = previous?.style;
       let editBase = base;
       let editInput = previous?.input;
@@ -525,7 +567,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         || (previous.loading && changesDownloads(previous.style, style))) {
         // A staged backend can reuse the plain base across requests. Apply
         // scoped overlays as private edits, including after an async supersession.
-        if (reuseBase && (previous?.input.overlays?.length || request.input.overlays?.length)) {
+        if ((!previous && !request.composed) || (reuseBase && (previous?.input.overlays?.length || request.input.overlays?.length))) {
           editBase = request.input.style;
           editInput = { ...request.input, overlays: undefined };
         }
@@ -538,8 +580,25 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         }
         request = pending;
       }
-      const { input, style: next, view, state, images, versions, styleDiagnostics, diagnostics, pitchUnsupported } = request;
       const backend = staged ?? previous!.backend;
+      if (!ready || request !== initial || request.versions !== initialVersions) {
+        ready = prepare(request, backend, previous);
+      }
+      const { view, images } = request;
+      const { composed, outcome, versions } = ready;
+      const { input, style: next, state, styleDiagnostics, diagnostics, pitchUnsupported } = composed;
+      if (!request.composed && previous && input.overlays === previous.input.overlays && input.style === previous.input.style
+        && input.slots === previous.input.slots
+        && input.view === previous.input.view && input.globalState === previous.input.globalState
+        && input.featureState === previous.input.featureState && images === previous.images
+        && pitchUnsupported === previous.pitchUnsupported) {
+        staged?.dispose();
+        previous.versions = versions;
+        pending = undefined;
+        request.resolve({ status: 'unchanged', revision: previous.revision, diagnostics: outcome });
+        settle(request.fallback, 'superseded');
+        return;
+      }
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
       const edits = changesEscaping(editInput, input) ? null
@@ -552,7 +611,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       };
       // Edits are checked as they apply. Anything else needs the whole declaration checked.
       if (!edits?.length || editBase !== base) checkBase();
-      if (checkFragments) validateOverlays(backend, input, previous?.input);
+      if (request.composed && checkFragments) validateOverlays(backend, input, previous?.input);
       if (edits === null) {
         backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
       } else if (edits.length || staged) {
@@ -564,7 +623,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
           // decide the outcome, so check it as a new session would.
           // This also attributes the failure without validating it all on every paint change.
           if (edits.length) checkBase();
-          if (!checkFragments) validateOverlays(backend, input, previous?.input);
+          if (request.composed && !checkFragments) validateOverlays(backend, input, previous?.input);
           backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
         }
       }
@@ -580,7 +639,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         draws: 0, loading: !staged && !!previous?.loading,
       };
       pending = undefined;
-      request.resolve({ status: 'applied', revision, diagnostics });
+      request.resolve({ status: 'applied', revision, diagnostics: outcome });
       settle(request.fallback, 'superseded');
     } catch (error) {
       staged?.dispose();
