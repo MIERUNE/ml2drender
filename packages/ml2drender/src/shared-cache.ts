@@ -1,8 +1,11 @@
+import type { GlyphRequest } from './index.ts';
+
 /** Instance-local handles used by the Wasm binding. */
 export interface CacheExports {
   glyph_cache_new(limit: number): number;
   glyph_cache_size(cache: number): number;
   glyph_cache_free(cache: number): void;
+  glyph_cache_preload(cache: number, urlPtr: number, urlLen: number, fontPtr: number, fontLen: number, cpsPtr: number, cpsLen: number, dataPtr: number, dataLen: number): number;
   sprite_cache_new(limit: number): number;
   sprite_cache_size(cache: number): number;
   sprite_cache_free(cache: number): void;
@@ -78,6 +81,18 @@ function budget(name: string, bytes: number) {
 export interface SharedCache {
   /** Estimated bytes in all instances, excluding references kept by active renders. */
   readonly size: number;
+  /**
+   * Decode glyphs before a draw asks for them. `glyphs` is the style's `glyphs` URL. `request` has
+   * the shape `loadGlyphs` receives, and `pbf` is the answer to it. Requested characters that the
+   * PBF lacks are remembered as missing from the font, so do not pass a failed response. Other
+   * glyphs in the PBF are ignored. Arabic text asks for presentation forms first: list them too,
+   * or a font without them costs a request even when its letters are here.
+   *
+   * Resolves to false if some did not fit in `glyphBytes`; nothing is evicted for them. Decoding
+   * blocks, so pass large sets in parts, the most useful characters first. `clear()` and
+   * `maxAgeMs` also drop preloaded glyphs. Pass the same `wasm` as to `MapRenderer.init`.
+   */
+  preloadGlyphs(glyphs: string, request: GlyphRequest, pbf: Uint8Array, wasm?: WebAssembly.Module): Promise<boolean>;
   /** Forget all entries. In-flight draws can finish. Later draws start fresh. */
   clear(): void;
   /** Release all handles and close the cache permanently. Safe to repeat. */
@@ -86,6 +101,8 @@ export interface SharedCache {
   [Symbol.dispose](): void;
 }
 
+type Preload = (cache: WasmCache, glyphs: string, request: GlyphRequest, pbf: Uint8Array, wasm?: WebAssembly.Module) => Promise<boolean>;
+
 /** @internal */
 export class WasmCache implements SharedCache {
   readonly #styleBytes: number;
@@ -93,9 +110,11 @@ export class WasmCache implements SharedCache {
   readonly #spriteBytes: number;
   readonly #maxAgeMs: number;
   readonly #contents = new Map<CacheExports, Contents>();
+  readonly #preload: Preload;
   #disposed = false;
 
-  constructor({styleBytes = 32 << 20, glyphBytes = 8 << 20, spriteBytes = 8 << 20, maxAgeMs = 300_000}: CacheOptions = {}) {
+  constructor({styleBytes = 32 << 20, glyphBytes = 8 << 20, spriteBytes = 8 << 20, maxAgeMs = 300_000}: CacheOptions = {}, preload: Preload) {
+    this.#preload = preload;
     this.#styleBytes = budget('styleBytes', styleBytes);
     this.#glyphBytes = budget('glyphBytes', glyphBytes);
     this.#spriteBytes = budget('spriteBytes', spriteBytes);
@@ -112,6 +131,10 @@ export class WasmCache implements SharedCache {
       if (entry.sprites) size += w.sprite_cache_size(entry.sprites);
     }
     return size;
+  }
+
+  preloadGlyphs(glyphs: string, request: GlyphRequest, pbf: Uint8Array, wasm?: WebAssembly.Module): Promise<boolean> {
+    return this.#preload(this, glyphs, request, pbf, wasm);
   }
 
   clear(): void {
@@ -158,10 +181,4 @@ export class WasmCache implements SharedCache {
     for (const w of this.#contents.keys()) if (brokenInstances.has(w)) this.#contents.delete(w);
     return this.#contents;
   }
-}
-
-/** Create a cache for renderers with `cache.ttlMs: 0`. Share one only when loaders return the same
- * glyph and sprite bytes for the same URL. Use separate caches for different resource scopes. */
-export function createCache(options?: CacheOptions): SharedCache {
-  return new WasmCache(options);
 }

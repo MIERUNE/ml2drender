@@ -262,3 +262,36 @@ assert.equal(sprites.size, 0);
 assert.equal((await paint(1, { shared: sprites })).asked, 2);
 assert.throws(() => createCache({ spriteBytes: -1 }), RangeError);
 console.log('ok: sprite sheets per density, budget and opt-out');
+
+// Glyphs added ahead of time are not requested. Others still are.
+const ahead = createCache();
+const template = '{fontstack}/{range}.pbf', letters = files.get('font/0-255.pbf')!;
+const latin = { font: 'font', codepoints: [65, 66] };
+assert.equal(await ahead.preloadGlyphs(template, latin, letters, wasm), true);
+assert.deepEqual(await draw('ABあ', { shared: ahead }), plain);
+assert.deepEqual(requests, ['font/12288-12543.pbf']);
+assert.equal(await ahead.preloadGlyphs('elsewhere/{fontstack}/{range}.pbf', latin, letters, wasm), true);
+ahead.clear();
+await draw('AB', { shared: ahead });
+assert.deepEqual(requests, ['font/0-255.pbf'], 'clear drops them too');
+const little = createCache({ styleBytes: 0, spriteBytes: 0, glyphBytes: 900 });
+assert.equal(await little.preloadGlyphs(template, latin, letters, wasm), false);
+assert.ok(little.size > 0 && little.size <= 900);
+assert.deepEqual(await draw('ABあ', { shared: little }), plain);
+const off = createCache({ glyphBytes: 0 });
+assert.equal(await off.preloadGlyphs(template, latin, letters, wasm), false);
+// The font has neither the presentation form of this letter nor the letter. Text asks for one, then
+// the other, unless both are known to be missing.
+const arabic = createCache({ styleBytes: 0, spriteBytes: 0 });
+const missing = await draw('A\u0628', { shared: createCache({ styleBytes: 0, spriteBytes: 0 }) });
+assert.equal(requests.length, 3, requests.join());
+await arabic.preloadGlyphs(template, { font: 'font', codepoints: [65, 0x628] }, letters, wasm);
+await draw('A\u0628', { shared: arabic });
+assert.equal(requests.length, 1, 'the form is still unknown');
+arabic.clear();
+await arabic.preloadGlyphs(template, { font: 'font', codepoints: [65, 0x628, 0xfe8f] }, letters, wasm);
+assert.deepEqual(await draw('A\u0628', { shared: arabic }), missing);
+assert.deepEqual(requests, []);
+ahead.dispose();
+await assert.rejects(ahead.preloadGlyphs(template, latin, letters, wasm), /disposed/);
+console.log('ok: preloaded glyphs, missing ones, their limit and clear');
