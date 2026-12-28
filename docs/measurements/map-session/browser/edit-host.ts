@@ -1,13 +1,16 @@
+import { encodeInput } from './point-input.ts';
 import type { QueryPoint } from '../../../../packages/ml2drender/src/index.ts';
 import {
   createEngine, width, height, type Change, type Hits, type Loader, type Pixels, type Request, type Reply,
 } from './edit-engine.ts';
 
-export type Execution = 'main' | 'worker' | 'worker-packed';
+export type Execution = 'main' | 'worker' | 'worker-packed' | 'worker-flat';
 
 // One outstanding frame. Picks may run while the next frame is rendering.
-function remote(loadResource: Loader, current: () => number | undefined, pack: boolean) {
-  const worker = new Worker(new URL('./edit-worker.ts', import.meta.url), { type: 'module' });
+function remote(loadResource: Loader, current: () => number | undefined, mode: Execution, baseline: boolean) {
+  const worker = baseline
+    ? new Worker('./assets/base-worker.js', { type: 'module' })
+    : new Worker(new URL('./edit-worker.ts', import.meta.url), { type: 'module' });
   const send = (message: Request, transfer: Transferable[] = []) => worker.postMessage(message, transfer);
   let frame: PromiseWithResolvers<{ pixels: Pixels; packed: boolean; received: number }> | undefined;
   let received = 0;
@@ -59,11 +62,11 @@ function remote(loadResource: Loader, current: () => number | undefined, pack: b
   return {
     draw(change: Change) {
       if (failure) throw failure;
-      const payload = new TextEncoder().encode(JSON.stringify(change));
-      const sent = payload.byteLength;
+      const { payload, transfer } = encodeInput(change, mode === 'worker-flat');
+      const sent = transfer.reduce((sum, buffer) => sum + buffer.byteLength, 0);
       received = 0;
       frame = Promise.withResolvers();
-      send({ type: 'draw', payload, patchBase: pack ? current() : undefined }, [payload.buffer]);
+      send({ type: 'draw', payload, patchBase: mode === 'worker-packed' ? current() : undefined }, transfer);
       return { sent, ready: frame.promise };
     },
     shown(sequence: number) { send({ type: 'shown', sequence }); },
@@ -89,12 +92,12 @@ function direct(load: Loader) {
   };
 }
 
-export function createEditMap(canvas: HTMLCanvasElement, load: Loader, execution: Execution = 'worker') {
+export function createEditMap(canvas: HTMLCanvasElement, load: Loader, execution: Execution = 'worker', baseline = false) {
   canvas.width = width;
   canvas.height = height;
   const context = canvas.getContext('2d', { alpha: false })!;
   let displayed: number | undefined;
-  const engine = execution === 'main' ? direct(load) : remote(load, () => displayed, execution === 'worker-packed');
+  const engine = execution === 'main' ? direct(load) : remote(load, () => displayed, execution, baseline);
   let drawing = false;
   function reset() { displayed = undefined; }
   canvas.addEventListener('contextrestored', reset);
@@ -106,7 +109,7 @@ export function createEditMap(canvas: HTMLCanvasElement, load: Loader, execution
         const start = performance.now();
         const { sent, ready } = engine.draw(change);
         const submit = performance.now() - start;
-        const { pixels: { sequence, data, rects, base }, packed, received } = await ready;
+        const { pixels: { sequence, data, rects, base, phases }, packed, received } = await ready;
         const patch = rects !== undefined && base !== undefined && base === displayed;
         let uploaded = 0;
         if (!skip) {
@@ -127,7 +130,7 @@ export function createEditMap(canvas: HTMLCanvasElement, load: Loader, execution
           displayed = sequence;
           engine.shown(sequence);
         }
-        return { sequence, sent, received, uploaded, patch, base, submit, rectBytes: rects?.byteLength ?? 0,
+        return { sequence, sent, received, uploaded, patch, base, submit, phases, rectBytes: rects?.byteLength ?? 0,
           total: performance.now() - start };
       } finally {
         drawing = false;

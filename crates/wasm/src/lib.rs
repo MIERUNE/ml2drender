@@ -367,7 +367,35 @@ pub unsafe extern "C" fn renderer_new(
     let style = String::from_utf8_lossy(unsafe { bytes(style_ptr, style_len) });
     clear_out_unless_aliased(style_ptr, style_len);
     let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin, tiled: tiled != 0 };
-    match Renderer::new(&style, view) {
+    renderer_result(Renderer::new(&style, view))
+}
+
+/// Create the first session core only after checking the original base declaration.
+///
+/// # Safety
+/// `style_ptr` and `style_len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_new_checked(
+    style_ptr: *const u8,
+    style_len: usize,
+    lng: f64,
+    lat: f64,
+    zoom: f64,
+    bearing: f64,
+    width: u32,
+    height: u32,
+    pixel_ratio: f64,
+    margin: u32,
+    tiled: u32,
+) -> *mut Renderer {
+    let style = String::from_utf8_lossy(unsafe { bytes(style_ptr, style_len) });
+    clear_out_unless_aliased(style_ptr, style_len);
+    let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin, tiled: tiled != 0 };
+    renderer_result(Renderer::new_checked(&style, view))
+}
+
+fn renderer_result(result: Result<Renderer, ml2drender::Error>) -> *mut Renderer {
+    match result {
         Ok(r) => Box::into_raw(Box::new(r)),
         Err(e) => {
             set_out(e.to_string().into_bytes());
