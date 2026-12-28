@@ -129,8 +129,8 @@ class ProjectedBox:
             return width, height
         min_x, min_y, max_x, max_y = self.bbox
         dx, dy = max_x - min_x, max_y - min_y
-        if not (math.isfinite(dx) and math.isfinite(dy)):
-            raise ValueError("bbox must have finite extents")
+        if not (dx > 0 and dy > 0 and math.isfinite(dx) and math.isfinite(dy)):
+            raise ValueError("bbox must be (min_x, min_y, max_x, max_y) with a finite, non-empty area")
         return _native.fit_size(dx, dy, _long_side(self.size))
 
     @property

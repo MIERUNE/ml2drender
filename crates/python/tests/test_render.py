@@ -465,6 +465,10 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((result.width, result.height), expected)
             self.assertEqual(len(result.data), 4 * expected[0] * expected[1])
 
+        for bounds in [(0, 0, math.nan, 1), (0, 0, math.inf, 1), (-1e308, 0, 1e308, 1), (0, 0, 0, 0), (1, 0, 0, 1)]:
+            with self.subTest(bounds=bounds), self.assertRaises(ValueError):
+                await crs.render(ml2drender.ProjectedBox(bounds, 64))
+
         red, white = (255, 0, 0, 255), (255, 255, 255, 255)
         image = await crs.render(box)
         self.assertEqual((image.width, image.height, len(image.data)), (128, 64, 128 * 64 * 4))

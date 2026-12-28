@@ -48,7 +48,9 @@ await assert.rejects(renderer.projected(crs).renderView({ center, zoom, bearing:
 const bbox: [number, number, number, number] = [x - 128 * unit, y - 64 * unit, x + 128 * unit, y + 64 * unit];
 const box = await renderer.projected(crs).render({ bbox, size: 256 });
 assert.deepEqual([box.width, box.height, box.data], [256, 128, image.data]);
-await assert.rejects(renderer.projected(crs).render({ bbox: [0, 0, NaN, 1], size: 256 }), RangeError);
+for (const bbox of [[0, 0, NaN, 1], [0, 0, Infinity, 1], [-1e308, 0, 1e308, 1], [0, 0, 0, 0], [0, 0, 1, 0], [1, 0, 0, 1]] as const) {
+  await assert.rejects(renderer.projected(crs).render({ bbox: [...bbox], size: 256 }), RangeError, String(bbox));
+}
 // A box needs only the PROJJSON; tiles and cameras need the grid, and `toStyle` the name.
 const bare = renderer.projected({ projjson });
 assert.deepEqual((await bare.render({ bbox, size: 256 })).data, box.data);

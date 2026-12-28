@@ -649,8 +649,12 @@ public struct ProjectedRenderer: Sendable {
         let (width, height): (Int, Int)
         switch box.imageSize {
         case .longSide(let size):
+            let (dx, dy) = (box.maxX - box.minX, box.maxY - box.minY)
+            guard dx > 0, dy > 0, dx.isFinite, dy.isFinite else {
+                throw invalid("bbox must be (minX, minY, maxX, maxY) with a finite, non-empty area")
+            }
             var dimensions = [UInt32](repeating: 0, count: 2)
-            ml2d_fit_size(box.maxX - box.minX, box.maxY - box.minY, try longSide(size), &dimensions)
+            ml2d_fit_size(dx, dy, try longSide(size), &dimensions)
             (width, height) = (Int(dimensions[0]), Int(dimensions[1]))
         case .exact(let w, let h): (width, height) = (w, h)
         }

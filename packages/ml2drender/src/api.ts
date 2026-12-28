@@ -589,6 +589,16 @@ export function mercatorLat(y: number): number {
   return Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
 }
 
+/** Width and height of a CRS box with `size` on the long side. Invalid extents must not reach the core, whose
+ * integer dimensions would hide them. */
+function fitProjected(backend: CameraMath, [minX, minY, maxX, maxY]: CoreBox['bbox'], size: number): [width: number, height: number] {
+  const [dx, dy] = [maxX - minX, maxY - minY];
+  if (!(dx > 0 && dy > 0 && Number.isFinite(dx) && Number.isFinite(dy))) {
+    throw new RangeError('bbox must be [minX, minY, maxX, maxY] with a finite, non-empty area');
+  }
+  return backend.fitSize(dx, dy, longSide(size));
+}
+
 function longSide(size: number): number {
   if (!isUint32(size) || size === 0) throw new RangeError('size must be a positive uint32 integer');
   return size;
@@ -1005,8 +1015,7 @@ export abstract class BaseMapRenderer {
         if ((box.size === undefined) === (box.width === undefined && box.height === undefined)) {
           throw new TypeError('a box takes either size, or width and height');
         }
-        const [minX, minY, maxX, maxY] = bbox;
-        const [width, height] = box.size === undefined ? [box.width, box.height] : backend.fitSize(maxX - minX, maxY - minY, longSide(box.size));
+        const [width, height] = box.size === undefined ? [box.width, box.height] : fitProjected(backend, bbox, box.size);
         return render({ bbox, width, height, pixelRatio, margin }, options);
       },
       renderTile: async ({ tileSize = 256, pixelRatio, margin, ...zxy }, options) => {
