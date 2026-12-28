@@ -2,7 +2,7 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   attachMapCanvas, createCache, createCanvasPresenter, createMapSession, createMercatorMotion, createOverlayCollector,
   fitMercatorBounds, MapRenderer, transformMercatorView,
-  type BrowserMapController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult, type FeatureState, type InitOptions,
+  type MapCanvasController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult, type FeatureState, type InitOptions,
   type LayerEdit, type MapImage, type OverlayCollector, type OverlayRegistration, type RevisionToken,
   type SessionDiagnosticCode, type View,
 } from '../src/index';
@@ -217,7 +217,7 @@ void collectedOverlays;
 function browserHost(canvas: HTMLCanvasElement) {
   const session = createMapSession({ wasm });
   const presenter: CanvasPresenter = createCanvasPresenter(canvas);
-  const controller: BrowserMapController = attachMapCanvas(session, canvas, {
+  const controller: MapCanvasController = attachMapCanvas(session, canvas, {
     onViewChange(next) { void next.zoom; },
     onResize(size) { void size.pixelRatio; },
   });

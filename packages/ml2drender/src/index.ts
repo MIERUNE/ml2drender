@@ -30,7 +30,7 @@ export {
 } from './motion.ts';
 export {
   attachMapCanvas, createCanvasPresenter,
-  type BrowserMapController, type BrowserMapOptions, type CanvasPresenter, type ViewportSize,
+  type MapCanvasController, type MapCanvasOptions, type CanvasPresenter, type ViewportSize,
 } from './browser.ts';
 export type { MapOverlay } from './overlays.ts';
 export {
