@@ -103,7 +103,10 @@ async function draw(side: Side) {
     const parsed: StyleSpecification = JSON.parse(await styleText());
     if (state.style !== style) return;
     if (parsed?.version !== 8 || !parsed.sources || !Array.isArray(parsed.layers)) throw new Error('A style needs version 8, sources and layers.');
-    await panes[side].show(state.graticule ? withGraticule(parsed) : parsed, state[side], { localFonts: state.localFonts, overlapGlyphs: state.overlapGlyphs, globe: state.globe, crs: state.globe ? undefined : crs, camera: () => state.camera });
+    await panes[side].show(state.graticule ? withGraticule(parsed) : parsed, state[side], {
+      localFonts: state.localFonts, overlapGlyphs: state.overlapGlyphs, globe: state.globe,
+      crs: state.globe ? undefined : crs, camera: () => state.camera, peer: panes[side === 'a' ? 'b' : 'a'].map,
+    });
   } catch (error) {
     showReport(side, { message: error instanceof Error ? error.message : String(error), error: true });
   }

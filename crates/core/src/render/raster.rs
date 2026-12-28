@@ -1628,6 +1628,7 @@ pub(super) fn line_solid(
     visible: &impl Fn(usize) -> bool,
     a: [f64; 2],
     b: [f64; 2],
+    scroll: [i32; 2],
     blender: &super::line_segment::Blender,
 ) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -1652,13 +1653,18 @@ pub(super) fn line_solid(
     if min_m > min_hi as f64 || max_m <= min_lo as f64 {
         return;
     }
+    // Do the diamond-exit tie break in the gesture's original coordinates.
+    // Adding the interpolated fraction to a translated coordinate can round
+    // an exact pixel boundary to the other side after an integer pan.
+    let shift = scroll[x_major as usize] as f64;
+    let minor_a = minor_a + shift;
     let inv_dm = 1.0 / (major_b - major_a);
     let w = t.w;
     let cull = t.cull;
     let layer = t.layer;
     for i in start..end {
         let cur = minor_a + minor_d * ((i as f64 + 0.5 - major_a) * inv_dm);
-        let j = cur.ceil() as i64 - 1;
+        let j = (cur.ceil() - shift) as i64 - 1;
         if j < min_lo || j >= min_hi {
             continue;
         }
@@ -1667,7 +1673,7 @@ pub(super) fn line_solid(
         if (cull && t.occ[index] > layer) || !visible(index) || mask.is_some_and(|m| !m.get(x, y)) {
             continue;
         }
-        let d = (j as f64 + 0.5 - cur).abs() as f32;
+        let d = (j as f64 + shift + 0.5 - cur).abs() as f32;
         let alpha = 1.0 - d * d * (3.0 - 2.0 * d);
         t.px[index] = blender.blend(t.px[index], alpha);
     }
@@ -1680,6 +1686,7 @@ pub fn line(
     accept: &impl Fn(usize, usize) -> bool,
     a: [f64; 2],
     b: [f64; 2],
+    scroll: [i32; 2],
     shade: &mut impl FnMut(f64, f64) -> Option<Rgba>,
 ) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -1698,13 +1705,14 @@ pub fn line(
     } else {
         (t.clip[1] as i64, t.clip[3] as i64, t.clip[0] as i64, t.clip[2] as i64)
     };
+    let shift = scroll[x_major as usize] as f64;
     for i in start.max(maj_lo)..end.min(maj_hi) {
         let c = i as f64 + 0.5;
         let t_param = (c - major_a) / (major_b - major_a);
-        let minor = if x_major { a[1] + dy * t_param } else { a[0] + dx * t_param };
+        let minor = if x_major { a[1] + shift + dy * t_param } else { a[0] + shift + dx * t_param };
         // Diamond-exit tie-breaker (OpenGL ES 3.0 §13.4.1): exact integer coordinates sit on
         // the right/bottom boundary of pixel `j = minor - 1` (included) and left/top of `minor` (excluded).
-        let j = minor.ceil() as i64 - 1;
+        let j = (minor.ceil() - shift) as i64 - 1;
         if j < min_lo || j >= min_hi {
             continue;
         }
@@ -1712,7 +1720,7 @@ pub fn line(
         if !t.visible(y * t.w + x) || !accept(x, y) {
             continue;
         }
-        let dist = (j as f64 + 0.5 - minor).abs();
+        let dist = (j as f64 + shift + 0.5 - minor).abs();
         if let Some(col) = shade(dist, t_param) {
             // Coverage changes along the edge, so repeated blend inputs are rare.
             let index = y * t.w + x;
@@ -1769,10 +1777,12 @@ mod tests {
         ];
         for (a, b) in segments {
             let mut full = Target::new(16, 16);
-            line(&mut full, &|_, _| true, a, b, &mut |dist, t| Some([t as f32, 1.0 - dist as f32, 0.5, 0.75]));
+            line(&mut full, &|_, _| true, a, b, [0; 2], &mut |dist, t| Some([t as f32, 1.0 - dist as f32, 0.5, 0.75]));
             let mut clipped = Target::new(16, 16);
             clipped.clip = clip;
-            line(&mut clipped, &|_, _| true, a, b, &mut |dist, t| Some([t as f32, 1.0 - dist as f32, 0.5, 0.75]));
+            line(&mut clipped, &|_, _| true, a, b, [0; 2], &mut |dist, t| {
+                Some([t as f32, 1.0 - dist as f32, 0.5, 0.75])
+            });
             for y in 0..16 {
                 for x in 0..16 {
                     let inside = x >= clip[0] && x < clip[2] && y >= clip[1] && y < clip[3];
@@ -1784,11 +1794,36 @@ mod tests {
     }
 
     #[test]
+    fn pan_keeps_outline_ties_on_the_same_side() {
+        // At x=49.5 the minor coordinate advances by exactly 27. Rounding
+        // after translation can turn y=31 into 31.000000000000004.
+        for solid in [false, true] {
+            let draw = |dy: i32| {
+                let mut t = Target::new(80, 112);
+                let a = [0., 64. - dy as f64];
+                let b = [77., 106. - dy as f64];
+                let scroll = [0, dy];
+                if solid {
+                    let blender = super::super::line_segment::Blender::new([1.; 4]);
+                    line_solid(&mut t, [0, 0, 80, 112], None, &|_| true, a, b, scroll, &blender);
+                } else {
+                    line(&mut t, &|_, _| true, a, b, scroll, &mut |_, _| Some([1.; 4]));
+                }
+                t.px
+            };
+            let original = draw(0);
+            let moved = draw(60);
+            assert_ne!(original[90 * 80 + 49][3], 0);
+            assert!(original[60 * 80..] == moved[..52 * 80]);
+        }
+    }
+
+    #[test]
     fn gl_line_integer_coordinate_uses_diamond_exit_tie_breaker() {
         // Exact integer vertical line at x = 4.0 hits column 3 (right boundary of pixel 3, included)
         // and leaves column 4 (left boundary of pixel 4, excluded) untouched.
         let mut t = Target::new(8, 8);
-        line(&mut t, &|_, _| true, [4.0, 1.0], [4.0, 7.0], &mut |dist, _| {
+        line(&mut t, &|_, _| true, [4.0, 1.0], [4.0, 7.0], [0; 2], &mut |dist, _| {
             assert!((dist - 0.5).abs() < 1e-9);
             Some([1.0, 1.0, 1.0, 1.0])
         });

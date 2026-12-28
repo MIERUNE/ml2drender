@@ -1,6 +1,6 @@
-import type { Crs, SourceTile, Tile, View } from '@ml2drender/wasm';
+import type { Crs, SourceTile, Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
-import type { GlyphOptions, WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
+import type { ContinuousView, GlyphOptions, WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
 
 type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 'renderMs' | 'loading' | 'fading'>;
 type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 'renderMs'>;
@@ -140,7 +140,7 @@ export class TileWorker {
     return this.request({ kind: 'render', tile, crs }, signal) as Promise<TileImage>;
   }
 
-  renderView(view: View, crs: Crs | undefined, signal: AbortSignal): Promise<TileImage> {
+  renderView(view: ContinuousView, crs: Crs | undefined, signal: AbortSignal): Promise<TileImage> {
     return this.request({ kind: 'view', view, crs }, signal) as Promise<TileImage>;
   }
 
@@ -149,7 +149,7 @@ export class TileWorker {
     return this.request({ kind: 'source', tile, crs }, signal) as Promise<SourceData>;
   }
 
-  private async request(body: { kind: 'view'; view: View; crs?: Crs } | { kind: 'render'; tile: Tile; crs?: Crs } | { kind: 'source'; tile: SourceTile; crs: Crs }, signal: AbortSignal) {
+  private async request(body: { kind: 'view'; view: ContinuousView; crs?: Crs } | { kind: 'render'; tile: Tile; crs?: Crs } | { kind: 'source'; tile: SourceTile; crs: Crs }, signal: AbortSignal) {
     signal.throwIfAborted();
     const { promise, resolve, reject } = Promise.withResolvers<TileImage | SourceData>();
     const job = { request: { ...body, generation: this.generation, id: ++this.nextId }, signal, resolve, reject };

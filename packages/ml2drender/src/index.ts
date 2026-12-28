@@ -2,7 +2,8 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions as CommonInitOptions, type RenderResult, sourceFiltersJson, styleJson, StyleSnapshot,
+  coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, sourceFiltersJson,
+  styleJson, StyleSnapshot, type View,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
@@ -152,6 +153,8 @@ interface WasmExports extends CacheExports {
   renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
   renderer_set_view(handle: number, ...view: ViewArgs): void;
+  renderer_set_pixel_pan?(handle: number, lng: number, lat: number, zoom: number, width: number, height: number,
+    pixelRatio: number, originLng: number, originLat: number, dx: number, dy: number): void;
   renderer_screen_camera(handle: number): number;
   renderer_enable_feature_queries(handle: number): void;
   renderer_take_feature_index(handle: number): number;
@@ -213,6 +216,8 @@ interface WasmExports extends CacheExports {
   tile_matrix(projjsonPtr: number, projjsonLen: number, gridPtr: number, gridLen: number, z: number, x: number, y: number): number;
   xy_ptr(): number;
 }
+
+type PixelPan = { origin: View['center']; dx: number; dy: number };
 
 /** `tiled`: 1 for a tile of a grid, whose labels are placed so that the tiles join (the core's `View::tiled`). */
 type ViewArgs = [lng: number, lat: number, zoom: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number];
@@ -1010,8 +1015,15 @@ class WasmBackend implements Backend {
   }
 
   /** Point a core at `view`. */
-  private setView(handle: number, view: CoreView | CoreBox, projjsonBytes?: Uint8Array) {
-    if (!('projjson' in view)) return this.wasm.renderer_set_view(handle, ...viewArgs(view));
+  private setView(handle: number, view: (CoreView & { pan?: PixelPan }) | CoreBox, projjsonBytes?: Uint8Array) {
+    if (!('projjson' in view)) {
+      if (view.pan && this.wasm.renderer_set_pixel_pan) {
+        const { origin, dx, dy } = view.pan;
+        return this.wasm.renderer_set_pixel_pan(handle, view.lng, view.lat, view.zoom, view.width, view.height,
+          view.pixelRatio, ...origin, dx, dy);
+      }
+      return this.wasm.renderer_set_view(handle, ...viewArgs(view));
+    }
     const { bbox, bearing, width, height, pixelRatio, margin, tiled } = view;
     const ok = this.withBytes(projjsonBytes ?? encoder.encode(view.projjson), (ptr, len) =>
       this.wasm.renderer_set_projected_view(handle, ptr, len, ...bbox, bearing, width, height, pixelRatio, margin, Number(tiled)));
@@ -1573,6 +1585,17 @@ export class MapRenderer extends BaseMapRenderer {
 
   /** Whether the last rendered view was missing resources. */
   get isLoading(): boolean { return this.backend.isLoading; }
+
+  /** @internal Browser experiment. Use the logical view for unsupported cameras or older Wasm builds. */
+  async renderPixelPan(view: View, pan: PixelPan, signal?: AbortSignal) {
+    const sample = coreView(view, false);
+    const { origin: [lng, lat], dx, dy } = pan;
+    if (sample.bearing || sample.margin || !Number.isFinite(lng) || !Number.isFinite(lat)
+        || dx !== (dx | 0) || dy !== (dy | 0)) return this.renderView(view, { signal });
+    // Snapshot the anchor too. Other draws may use the same instance between resource arrivals.
+    const input = { ...sample, pan: { origin: [lng, lat] as View['center'], dx, dy } };
+    return renderedImage(this.backend, input, await this.backend.render(input, undefined, signal));
+  }
 
   /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
   static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {

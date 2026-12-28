@@ -18,6 +18,7 @@ impl Renderer {
     }
 
     fn invalidate_placement(&mut self) {
+        self.pan_background = None;
         self.retained_frame = None;
         if let Some(fades) = &mut self.fades {
             fades.invalidate_frame();

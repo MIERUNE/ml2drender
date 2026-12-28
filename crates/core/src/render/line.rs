@@ -1643,7 +1643,14 @@ pub fn draw_line(
                 && blur_px > 0.0
                 && (blur_px as f32).is_normal()
             {
-                Some(super::line_segment::PathPainter::new(tile_clip, layout, values.c, outset_px, blur_px))
+                Some(super::line_segment::PathPainter::new(
+                    tile_clip,
+                    layout,
+                    values.c,
+                    outset_px,
+                    blur_px,
+                    ctx.transform.pan.is_some(),
+                ))
             } else {
                 None
             }

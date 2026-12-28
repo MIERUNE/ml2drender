@@ -3114,6 +3114,7 @@ pub fn draw_fill(
         (true, _) => occ[i] < layer_index || !cull && occ[i] != layer_index,
         _ => true,
     };
+    let scroll = ctx.transform.pan.map_or([0; 2], |pan| pan.offset);
     for PreparedOutlines { mask, bucket, outlines, projected, projection, tile_clip, to_world, crs_warp, pattern } in
         prepared
     {
@@ -3192,7 +3193,7 @@ pub fn draw_fill(
                             scene.push_fill([0; 4], Some(color), ring, &[len], clip_rect);
                         }
                         for &[a, b] in ring.array_windows::<2>() {
-                            raster::line_solid(target, clip_rect, outline_mask, &visible, a, b, blender);
+                            raster::line_solid(target, clip_rect, outline_mask, &visible, a, b, scroll, blender);
                         }
                         if open {
                             raster::line_solid(
@@ -3202,6 +3203,7 @@ pub fn draw_fill(
                                 &visible,
                                 ring[len - 1],
                                 ring[0],
+                                scroll,
                                 blender,
                             );
                         }
@@ -3257,12 +3259,19 @@ pub fn draw_fill(
                             segments.extend([sa, sb]);
                         }
                         let none = [[0.0; 2]; 2];
-                        raster::line(target, &|x, y| mask.get(x, y) && visible(y * w + x), sa, sb, &mut |dist, t| {
-                            let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
-                            let t = t as f32;
-                            let v = [va[0] + (vb[0] - va[0]) * t, va[1] + (vb[1] - va[1]) * t];
-                            Some(paint.shade(v, &none).map(|c| c * alpha))
-                        });
+                        raster::line(
+                            target,
+                            &|x, y| mask.get(x, y) && visible(y * w + x),
+                            sa,
+                            sb,
+                            scroll,
+                            &mut |dist, t| {
+                                let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
+                                let t = t as f32;
+                                let v = [va[0] + (vb[0] - va[0]) * t, va[1] + (vb[1] - va[1]) * t];
+                                Some(paint.shade(v, &none).map(|c| c * alpha))
+                            },
+                        );
                     }
                     #[cfg(feature = "scene-capture")]
                     if let (Some(scene), Some(color)) = (scene.as_deref_mut(), stroke)

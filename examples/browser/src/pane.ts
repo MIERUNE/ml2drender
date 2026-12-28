@@ -26,6 +26,8 @@ export interface SharedView {
   /** Load glyphs while other tiles are still loading. */
   overlapGlyphs: boolean;
   globe: boolean;
+  /** The other map can drive the camera in the comparison view. */
+  peer: MapLibreMap;
   /** The flat map's CRS, or undefined for Web Mercator. */
   crs?: Crs;
   /** The camera for a map that changes its projection. */
@@ -169,7 +171,7 @@ export class Pane {
     this.map.setStyle(empty(), { diff: false });
   }
 
-  async show(source: StyleSpecification, engine: Engine, { globe, crs, camera, localFonts, overlapGlyphs }: SharedView) {
+  async show(source: StyleSpecification, engine: Engine, { globe, crs, camera, localFonts, overlapGlyphs, peer }: SharedView) {
     const revision = ++this.revision;
     this.stop?.();
     this.stop = undefined;
@@ -207,7 +209,7 @@ export class Pane {
         this.setStyle({ ...empty(), projection }, camera);
         this.stop = continuousView(this.map, this.worker, () => this.override ?? { crs: this.rendererCrs() }, PIXEL_RATIO,
           ms => { this.frame(ms); this.onPicture?.(this.frameCanvas()); },
-          message => { if (message.startsWith('Done')) this.done(); }, error => this.fail(error));
+          message => { if (message.startsWith('Done')) this.done(); }, error => this.fail(error), peer);
       } else {
         this.setStyle({
           ...empty(),

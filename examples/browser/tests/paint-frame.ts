@@ -35,6 +35,37 @@ test('progressive vector pans expose the exact scroll, strip and predecessor', a
   }
 });
 
+test('the worker can skip HiDPI pan samples and settle at the same logical center', async () => {
+  const origin: [number, number] = [13.405, 52.52];
+  const zoom = 15.25, pixelRatio = 2, scale = 512 * 2 ** zoom * pixelRatio;
+  const create = () => MapRenderer.init({
+    version: 8, sources: { p: {type: 'geojson', data: {type: 'Point', coordinates: origin}} },
+    layers: [{id: 'dot', source: 'p', type: 'circle'}],
+  }, {wasm, cache: {ttlMs: Infinity}, onInvalidate() {}, symbolFadeDuration: 180});
+  const map = await create(), reference = await create();
+  const view = (x: number) => ({
+    center: [origin[0] + x * 360 / scale, origin[1]] as [number, number],
+    zoom, width: 64, height: 64, pixelRatio,
+  });
+  try {
+    await map.renderView(view(0));
+    const first = getFrameUpdate(await map.renderPixelPan(view(1.2), {origin, dx: 1, dy: 0}));
+    assert.ok(first);
+    const last = view(8.4);
+    const snapped = await map.renderPixelPan(last, {origin, dx: 8, dy: 0});
+    const update = getFrameUpdate(snapped);
+    assert.equal(update?.previous, first.token);
+    assert.equal(update.dx, -7);
+    const settled = await map.renderView(last);
+    assert.equal(getFrameUpdate(settled), undefined);
+    assert.notDeepEqual(settled.data, snapped.data);
+    assert.deepEqual(settled.data, (await reference.renderView(last)).data);
+  } finally {
+    map.dispose();
+    reference.dispose();
+  }
+});
+
 test('the presenter only patches a matching frame on an intact canvas', async () => {
   const calls: number[][] = [];
   const canvas = Object.assign(new EventTarget(), { width: 0, height: 0 });

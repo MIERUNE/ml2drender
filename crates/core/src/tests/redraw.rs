@@ -1691,6 +1691,356 @@ fn retained_translucent_pixels_are_converted_once_across_pans() {
 }
 
 #[test]
+fn pixel_pan_uses_an_absolute_origin_and_restores_the_logical_view() {
+    let style = r#"{"version":8,"sources":{"p":{"type":"geojson","data":{"type":"Point","coordinates":[13.405,52.52]}}},
+        "layers":[{"id":"dot","type":"circle","source":"p","paint":{"circle-radius":6}}]}"#;
+    let view = View {
+        center: [13.405, 52.52],
+        zoom: 15.25,
+        bearing: 0.,
+        width: 160,
+        height: 120,
+        pixel_ratio: 2.,
+        margin: 0,
+        tiled: false,
+    };
+    for pixel_ratio in [1., 1.25, 1.5, 2.] {
+        let view = View { pixel_ratio, ..view };
+        let mut r = Renderer::new(style, view).unwrap();
+        let start = r.transform.center;
+        let size = r.transform.world_size;
+        let mut logical = view;
+        for (i, offset) in [[0, 0], [4, 1], [25, 9], [-6, -12], [3, 7]].into_iter().enumerate() {
+            let [x, y] = offset.map(|n| n as f64 / view.pixel_ratio);
+            logical.center =
+                [view.center[0] + (x + 0.2) * 360. / size, tile::mercator_lat((start[1] + y - 0.1) / size)];
+            r.set_pixel_pan(logical, view.center, offset);
+            assert_eq!(r.transform.center, [start[0] + x, start[1] + y]);
+            let ticket = r.clock;
+            r.set_pixel_pan(logical, view.center, offset);
+            assert_eq!(r.clock, ticket);
+            if i >= 2 {
+                assert!(
+                    r.retained_frame.as_ref().is_some_and(|rf| rf.dirty.is_some()),
+                    "ratio {pixel_ratio}, step {i}"
+                );
+            }
+            let (pixels, _) = r.render_frame_ms(0, Some(i as f64 * 16.), 180.).unwrap();
+            let mut fresh = Renderer::new(style, logical).unwrap();
+            fresh.set_pixel_pan(logical, view.center, offset);
+            assert!(pixels == fresh.render().unwrap());
+        }
+        // No pointer movement between the final sample and moveend.
+        r.set_view(logical);
+        let mut fresh = Renderer::new(style, logical).unwrap();
+        assert_eq!(r.transform.center, fresh.transform.center);
+        assert!(r.render().unwrap() == fresh.render().unwrap());
+
+        // A stale origin must not move a new camera.
+        r.set_pixel_pan(logical, [0., 0.], [3, 7]);
+        assert_eq!(r.transform.center, fresh.transform.center);
+        assert!(r.pixel_pan.is_none());
+    }
+}
+
+#[test]
+fn fractional_dpr_pan_reuses_roads_and_patterned_fills_below_symbols() {
+    let style = serde_json::json!({
+        "version": 8,
+        "sources": {"area": {"type":"geojson","data":{"type":"Polygon",
+            "coordinates":[[[-0.16,0.07],[0.18,0.04],[0.13,-0.05],[-0.16,0.07]]]}}},
+        "layers": [
+            {"id":"bg","type":"background","paint":{"background-color":"white"}},
+            {"id":"fill","type":"fill","source":"area","paint":{"fill-pattern":"stripes"}},
+            {"id":"road","type":"line","source":"area","paint":{"line-width":2.5,"line-color":"blue"}},
+            {"id":"pin","type":"symbol","source":"area","layout":{"icon-image":"stripes"}}
+        ]
+    })
+    .to_string();
+    let initial = View {
+        center: [0., 0.],
+        zoom: 8.,
+        bearing: 0.,
+        width: 128,
+        height: 96,
+        pixel_ratio: 1.5,
+        margin: 0,
+        tiled: false,
+    };
+    let make = || {
+        let mut r = Renderer::new(&style, initial).unwrap();
+        let png = encode_png(&[255, 0, 0, 255, 0, 255, 0, 255].repeat(32), 8, 8).unwrap();
+        r.add_image("stripes", &png, 1., false).unwrap();
+        r
+    };
+    let mut r = make();
+    let mut reference = make();
+    let size = r.transform.world_size * initial.pixel_ratio;
+    for (i, [dx, dy]) in [[0, 0], [5, 1], [19, 7], [-12, -8], [0, 0]].into_iter().enumerate() {
+        let v = View { center: [dx as f64 * 360. / size, tile::mercator_lat(0.5 + dy as f64 / size)], ..initial };
+        r.set_pixel_pan(v, initial.center, [dx, dy]);
+        reference.set_pixel_pan(v, initial.center, [dx, dy]);
+        reference.pan_background = None;
+        assert_eq!(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()), i >= 2);
+        let time = Some(i as f64 * 16.);
+        let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
+        let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
+        assert_eq!(pending, fading);
+        assert!(pixels == expected, "pan step {i}");
+        if i >= 2 {
+            let bg = &r.pan_background.as_ref().unwrap().pixels;
+            assert!(bg.contains(&[0, 0, 255, 255]));
+            assert!(bg.iter().any(|p| p[0] != p[1]));
+        }
+    }
+}
+
+#[test]
+fn pixel_pan_repaints_circles_from_arriving_and_departing_tiles() {
+    let initial = View {
+        center: [0., 0.],
+        zoom: 8.,
+        bearing: 0.,
+        width: 128,
+        height: 96,
+        pixel_ratio: 1.5,
+        margin: 0,
+        tiled: false,
+    };
+    let size = 512. * 256. * initial.pixel_ratio;
+    let center = |x: i32, y: i32| [x as f64 * 360. / size, tile::mercator_lat(0.5 + y as f64 / size)];
+    // At (+/-96, +/-72) a tile corner leaves the viewport. The circle's
+    // center is outside the overlap but its translated stroke reaches inside.
+    for sign in [1, -1] {
+        for (radius, bounded) in
+            [(serde_json::json!(6), true), (serde_json::json!(["get", "size"]), false), (serde_json::json!(200), false)]
+        {
+            let style = serde_json::json!({
+                "version": 8,
+                "sources": {"points": {"type":"geojson", "data":{
+                    "type":"Feature", "properties":{"size":6},
+                    "geometry":{"type":"Point","coordinates":center(-sign, -sign)}
+                }}},
+                "layers": [{"id":"dot","type":"circle","source":"points","paint":{
+                    "circle-radius":radius, "circle-color":"blue", "circle-opacity":0.6,
+                    "circle-stroke-width":2, "circle-translate":[8*sign, 6*sign]
+                }}]
+            })
+            .to_string();
+            let mut r = Renderer::new(&style, initial).unwrap();
+            let mut reference = Renderer::new(&style, initial).unwrap();
+            for (i, [x, y]) in
+                [[92, 68], [94, 70], [98, 70], [94, 70], [94, 74], [94, 70], [98, 74], [94, 70]].into_iter().enumerate()
+            {
+                let offset = [x * sign, y * sign];
+                let v = View { center: center(offset[0], offset[1]), ..initial };
+                r.set_pixel_pan(v, initial.center, offset);
+                reference.set_pixel_pan(v, initial.center, offset);
+                reference.retained_frame = None;
+                let reused = r.retained_frame.as_ref().is_some_and(|frame| frame.dirty.is_some());
+                assert_eq!(reused, bounded && i >= 2, "step {i} at {offset:?} for {radius}");
+                let time = Some(i as f64 * 16.);
+                let (pixels, _) = r.render_frame_ms(0, time, 180.).unwrap();
+                let (full, _) = reference.render_frame_ms(0, time, 180.).unwrap();
+                assert!(pixels == full, "step {i} at {offset:?} for {radius}");
+                assert_eq!(full.iter().any(|&v| v != 0), x < 96 && y < 72, "visible at {offset:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pixel_pan_keeps_the_background_when_a_new_tile_only_needs_glyphs() {
+    let initial = View {
+        center: [0., 0.],
+        zoom: 8.,
+        bearing: 0.,
+        width: 128,
+        height: 96,
+        pixel_ratio: 1.5,
+        margin: 0,
+        tiled: false,
+    };
+    let lng = |x: i32| x as f64 * 360. / (512. * 256. * initial.pixel_ratio);
+    let style = serde_json::json!({
+        "version":8, "glyphs":"/{fontstack}/{range}",
+        "sources":{"g":{"type":"geojson","buffer":0,"data":{"type":"Point","coordinates":[lng(1),0]}}},
+        "layers":[
+            {"id":"dot","type":"circle","source":"g","paint":{"circle-radius":7, "circle-translate":[-7,0]}},
+            {"id":"label","type":"symbol","source":"g","layout":{"text-field":"A","text-font":["Test Font"]}}
+        ]
+    })
+    .to_string();
+    let mut r = Renderer::new(&style, initial).unwrap();
+    let mut reference = Renderer::new(&style, initial).unwrap();
+    let url = "/Test Font/0-255";
+    for (i, dx) in [-102, -100, -94, -90, -80, -102].into_iter().enumerate() {
+        let v = View { center: [lng(dx), 0.], ..initial };
+        for renderer in [&mut r, &mut reference] {
+            renderer.set_pixel_pan(v, initial.center, [dx, 0]);
+        }
+        reference.pan_background = None;
+        let time = Some(i as f64 * 16.);
+        let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
+        let (full, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
+        assert_eq!(pending, fading);
+        assert!(pixels == full, "step {i}");
+        assert_eq!(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()), i > 0, "step {i}");
+        assert_eq!(pixels.iter().any(|&v| v != 0), dx > -96);
+        if i == 2 {
+            assert_eq!(r.needs(), [Resource { url: url.into() }]);
+            assert!(r.fades.as_ref().unwrap().waiting_for_glyphs);
+            r.provide(url, None);
+            reference.provide(url, None);
+            assert!(r.pan_background.is_some());
+        } else {
+            assert!(r.needs().is_empty());
+        }
+    }
+}
+
+#[test]
+fn progressive_pan_keeps_only_pixels_below_symbols() {
+    let view = |x: f64, y: f64| View {
+        center: [x * 360.0 / 262144.0, tile::mercator_lat(0.5 + y / 262144.0)],
+        zoom: 8.0,
+        bearing: 0.0,
+        width: 128,
+        height: 96,
+        pixel_ratio: 2.0,
+        margin: 0,
+        tiled: false,
+    };
+    let style = serde_json::json!({
+        "version": 8,
+        "sources": {"points": {"type": "geojson", "data": {
+            "type": "FeatureCollection",
+            "features": [
+                {"type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[0,0]}},
+                {"type":"Feature","id":2,"properties":{},"geometry":{"type":"Point","coordinates":[0.18,0]}}
+            ]
+        }}},
+        "layers": [
+            {"id": "bg", "type": "background", "paint": {"background-color": "#b84f24", "background-opacity": 0.5}},
+            {"id": "dot", "type": "circle", "source": "points", "paint": {"circle-radius": 9,
+                "circle-color":["case",["boolean",["feature-state","hover"],false],"lime","blue"]}},
+            {"id": "top", "type":"symbol", "source":"points", "layout": {"icon-image":"pin"}}
+        ]
+    })
+    .to_string();
+    let make = || {
+        let mut r = Renderer::new(&style, view(0.0, 0.0)).unwrap();
+        let png = encode_png(&[255, 0, 0, 255].repeat(64), 8, 8).unwrap();
+        r.add_image("pin", &png, 1.0, false).unwrap();
+        r
+    };
+    let mut r = make();
+    let mut reference = make();
+    let mut reused = 0;
+    for (i, (x, y)) in [(0., 0.), (2., 0.), (12., 0.), (24., 4.), (3., 0.), (0., 0.)].into_iter().enumerate() {
+        let v = view(x, y);
+        r.set_view(v);
+        reference.set_view(v);
+        // Keep the reference's fade history, but force a full redraw.
+        reference.pan_background = None;
+        if r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()) {
+            reused += 1;
+        }
+        let time = Some(i as f64 * 16.);
+        let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
+        let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
+        assert_eq!(pending, fading);
+        assert!(pixels == expected, "pan step {i}");
+        assert!(pixels.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+        if i > 0 {
+            let base = r.pan_background.as_ref().unwrap();
+            assert!(base.pixels.contains(&[0, 0, 255, 255]));
+            assert!(!base.pixels.contains(&[255, 0, 0, 255]));
+            assert!(r.retained_frame.is_none());
+        }
+    }
+    // Inverse Mercator may not round-trip the two vertical shifts exactly.
+    assert!(reused >= 2);
+
+    // A small residual is enough to change the rounding of circle edges.
+    r.set_view(view(1.000001, 0.));
+    assert!(r.pan_background.as_ref().unwrap().pixels.is_empty());
+    r.render_frame_ms(0, Some(100.), 180.).unwrap();
+
+    // An intermediate camera that was never drawn cannot be the next baseline.
+    r.set_view(view(5., 0.));
+    r.set_view(view(7., 0.));
+    assert!(r.pan_background.as_ref().unwrap().pixels.is_empty());
+    r.render_frame_ms(0, Some(120.), 180.).unwrap();
+    r.set_view(view(9., 0.));
+    r.set_feature_states_json(Some(r#"[{"source":"points","id":1,"state":{"hover":true}}]"#)).unwrap();
+    assert!(r.pan_background.is_none());
+    let (pixels, _) = r.render_frame_ms(0, Some(140.), 180.).unwrap();
+    assert!(pixels.as_chunks::<4>().0.contains(&[0, 255, 0, 255]));
+
+    // At x=128 the west tile leaves the viewport. Its circles may have
+    // reached into the overlap, so a strip repaint would leave stale pixels.
+    let mut r = make();
+    for (i, x) in [124., 126., 129., 125.].into_iter().enumerate() {
+        r.set_view(view(x, 0.));
+        if i >= 2 {
+            assert!(r.pan_background.as_ref().unwrap().pixels.is_empty());
+        }
+        r.render_frame_ms(0, Some(i as f64 * 16.), 180.).unwrap();
+    }
+
+    let mut r = make();
+    r.enable_feature_queries();
+    r.render_frame_ms(0, Some(0.), 180.).unwrap();
+    r.set_view(view(2., 0.));
+    assert!(r.pan_background.is_none());
+}
+
+#[test]
+fn progressive_pan_reuses_pixels_with_empty_fade_histories() {
+    let view = |x: f64| View {
+        center: [x * 360.0 / (512.0 * 256.0 * 2.0), 0.0],
+        zoom: 8.0,
+        bearing: 0.0,
+        width: 128,
+        height: 96,
+        pixel_ratio: 2.0,
+        margin: 0,
+        tiled: false,
+    };
+    let mut style = serde_json::json!({
+        "version": 8,
+        "sources": {"points": {"type": "geojson", "data": {"type": "Point", "coordinates": [0.0, 0.0]}}},
+        "layers": [
+            {"id": "bg", "type": "background", "paint": {"background-color": "white"}},
+            {"id": "dot", "type": "circle", "source": "points", "paint": {"circle-color": "blue"}}
+        ]
+    });
+    for duration in [0.0, 180.0] {
+        let json = style.to_string();
+        let mut r = Renderer::new(&json, view(0.0)).unwrap();
+        for (i, x) in [0.0, 1.0, 3.0, -2.0, -2.25].into_iter().enumerate() {
+            r.set_view(view(x));
+            let reuse = r.retained_frame.as_ref().is_some_and(|frame| frame.dirty.is_some());
+            assert_eq!(reuse, matches!(i, 2 | 3), "step {i}, duration {duration}");
+            let (pixels, pending) = r.render_frame_ms(0, Some(i as f64 * 16.0), duration).unwrap();
+            assert!(!pending);
+            assert_eq!(pixels, Renderer::new(&json, view(x)).unwrap().render().unwrap());
+        }
+    }
+
+    // An empty fade history does not make antialiased edges translation invariant.
+    style["layers"].as_array_mut().unwrap().push(serde_json::Value::Null);
+    for ty in ["fill", "line"] {
+        style["layers"][2] = serde_json::json!({"id": "edge", "type": ty, "source": "points"});
+        let mut r = Renderer::new(&style.to_string(), view(0.0)).unwrap();
+        r.render_frame_ms(0, Some(0.0), 180.0).unwrap();
+        r.set_view(view(1.0));
+        assert!(!r.retain_for_pan);
+    }
+}
+
+#[test]
 fn scroll_blit_integer_pans_match_fresh_renders() {
     let mut pts = Vec::new();
     let mut polys = Vec::new();
