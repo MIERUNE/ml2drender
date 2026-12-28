@@ -91,6 +91,12 @@ final class Core {
         }
     }
 
+    /// The provided resources that could not be read since the last call.
+    func takeFailures() throws -> [ResourceFailure] {
+        let failures = try take(ml2d_renderer_take_failures(handle))
+        return failures.isEmpty ? [] : try JSONDecoder().decode([ResourceFailure].self, from: failures)
+    }
+
     /// Keeps the tiles of renders with tickets from `oldest` on.
     func render(retaining oldest: UInt64) throws -> Data { try take(ml2d_renderer_render(handle, oldest)) }
 
