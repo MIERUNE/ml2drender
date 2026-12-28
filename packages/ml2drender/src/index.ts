@@ -28,6 +28,9 @@ export {
   createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
 } from './motion.ts';
 export type { MapOverlay } from './overlays.ts';
+export {
+  createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
+} from './collector.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {

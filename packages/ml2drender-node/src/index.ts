@@ -34,6 +34,9 @@ export {
   createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
 } from '../../ml2drender/src/motion.ts';
 export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
+export {
+  createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
+} from '../../ml2drender/src/collector.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from '../../ml2drender/src/query.ts';
 
 export type {
