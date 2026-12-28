@@ -2,7 +2,7 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, sourceFiltersJson,
+  coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, resourceBytes, sourceFiltersJson,
   styleJson, StyleSnapshot, type View,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
@@ -1316,10 +1316,11 @@ class WasmBackend implements Backend {
       const created: PendingRequest = { waiters, controller, liveWaiters: 1, request: Promise.resolve() };
       const cached = glyphs?.lookup(url);
       const download = cached ? Promise.resolve(cached) : this.loadResource(url, controller.signal);
-      created.request = download.then(async (bytes) => {
+      created.request = download.then(async (loaded) => {
         const cancelled = () => controller.signal.aborted || brokenInstances.has(w) || this.disposed;
         // A custom loader may resolve even after its last waiter cancelled.
         if (cancelled()) return;
+        const bytes = resourceBytes(loaded, url);
         // A later tile may require more code points from the same range.
         if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
         const format = bytes && this.hostImages?.format(bytes);

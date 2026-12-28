@@ -12,7 +12,7 @@ import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/featu
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions, type RenderResult, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
+  fetchResource, type InitOptions, type RenderResult, resourceBytes, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
   type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
@@ -317,7 +317,7 @@ class NativeBackend implements Backend {
         this.#assertUsable();
         if (urls.length === 0) break;
         if (round >= 32) throw new Error('Resource requests did not settle');
-        const resources = await Promise.all(urls.map((url) => this.#loadResource(url, signal)));
+        const resources = await Promise.all(urls.map(async (url) => resourceBytes(await this.#loadResource(url, signal), url)));
         // Only fetching overlaps. Check for cancellation between worker tasks.
         for (let i = 0; i < urls.length; i++) {
           throwIfAborted(signal);

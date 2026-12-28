@@ -150,6 +150,8 @@ const customResourceLoader: InitOptions = {
   loadResource: async (url, signal) => new Uint8Array(await (await fetch(url, { signal })).arrayBuffer()),
 };
 const missingResourceLoader: InitOptions = { loadResource: async () => null };
+const bufferLoader: InitOptions = { loadResource: async (url) => (await fetch(url)).arrayBuffer() };
+void bufferLoader;
 const progressiveOptions: InitOptions = {
   wasm,
   cache: { ttlMs: Infinity, tiles: 'lru' },
