@@ -3990,22 +3990,7 @@ impl Renderer {
         // Rasters and DEMs are drawn in Mercator into `target`, which is warped into
         // `out` before the next layer drawn directly, and at the end.
         let mut warped_pending = false;
-        // Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets.
-        let mut last_bucket_use: HashMap<(&str, usize), (usize, bool)> = HashMap::default();
-        if !self.keep_buckets {
-            for (i, layer) in self.style.layers.iter().enumerate() {
-                if visible[i]
-                    && matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
-                    && self.layer_opacity(layer) != Some(0.0)
-                    && let Some(src) = layer.source()
-                {
-                    let entry = last_bucket_use.entry((src, layer.bucket_id)).or_default();
-                    entry.0 = i;
-                    entry.1 |= *layer.layer_type() == LayerType::Fill
-                        && layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance);
-                }
-            }
-        }
+        let last_bucket_use = self.last_bucket_use(&visible);
         // Anti-alias non-globe projection domain boundaries once immediately after the last visible
         // surface layer (non-`Circle` / non-`Symbol`), so interleaved surface layers above earlier
         // markers are still covered while top markers/labels stay crisp and unclipped.
@@ -4101,42 +4086,11 @@ impl Renderer {
                 wp.composite(&mut target, t, o);
                 warped_pending = false;
             }
-            if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
-                && matches!(src.data, Data::Tiled(_))
-            {
+            if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster) {
                 let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
-                let (resolved, fades) = self.resolve_raster(src, i, params.fade_duration, ra);
-                let tiles: Vec<_> = resolved
-                    .iter()
-                    .filter_map(|(_, id)| match src.tiles.get(id) {
-                        Some(Some(TileData::Raster(tex))) => Some((*id, tex.as_ref())),
-                        _ => None,
-                    })
-                    .collect();
-                if *blend == render::raster::LayerBlend::Normal {
-                    render::raster_layer::draw_direct_tiled(o, wp, &tiles, params, &fades);
-                } else {
-                    let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
-                    if render::raster_layer::draw_direct_tiled(&mut off, wp, &tiles, params, &fades) {
-                        o.composite(&off, 1.0, *blend);
-                    }
+                if self.draw_projected_raster(o, wp, src, i, params, *blend, ra) {
+                    continue;
                 }
-                continue;
-            }
-            if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
-                && let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data
-            {
-                let corners = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
-                let warp_params = image_warp(&corners);
-                if *blend == render::raster::LayerBlend::Normal {
-                    render::raster_layer::draw_direct_image(o, wp, corners, warp_params, tex, params);
-                } else {
-                    let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
-                    if render::raster_layer::draw_direct_image(&mut off, wp, corners, warp_params, tex, params) {
-                        o.composite(&off, 1.0, *blend);
-                    }
-                }
-                continue;
             }
             if let (Some(wp), Some(o), Some((src, params, blend))) = (&draw_warp, &mut out, &raster)
                 && blended_raster
@@ -4144,7 +4098,7 @@ impl Renderer {
                 // Draw alone into the Mercator picture, warp, then blend into the map.
                 let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
                 if self.draw_raster(&mut target, params, &ctx, src, i, ra) {
-                    let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
+                    let mut off = o.offscreen();
                     wp.composite(&mut target, t, &mut off);
                     o.composite(&off, 1.0, *blend);
                 }
@@ -4207,16 +4161,10 @@ impl Renderer {
                         symbol::draw::draw_collision_debug(main, lctx, debug);
                     }
                     if let Some(index) = index.as_deref_mut()
-                        && let Some(boxes) = placed.queries.as_ref().and_then(|rows| rows.get(i))
                         && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
                     {
                         let resolved = frame.get(self, name, src);
-                        index.begin_layer(layer, main.clip);
-                        index.symbols(lctx, (lw, lh), &placed.layers[i].1, boxes, &|bi| {
-                            let (tile, layers, _) = resolved.layers.get(bi)?;
-                            debug_assert_eq!(*tile, placed.layers[i].1[bi].tile);
-                            self.source_layer(src, layer, layers.as_ref())
-                        });
+                        self.index_symbols(index, layer, lctx, src, resolved, &placed, ((lw, lh), main.clip));
                     }
                 }
                 continue;
@@ -4263,15 +4211,8 @@ impl Renderer {
             }
             if let Some((src, params, blend)) = raster {
                 let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
-                if blend == render::raster::LayerBlend::Normal {
-                    let drawn = self.draw_raster(main, &params, lctx, src, i, ra);
-                    warped_pending |= warp.is_some() && drawn;
-                } else {
-                    let mut off = render::raster::Target { clip: main.clip, ..render::raster::Target::new(lw, lh) };
-                    if self.draw_raster(&mut off, &params, lctx, src, i, ra) {
-                        main.composite(&off, 1.0, blend);
-                    }
-                }
+                let drawn = main.draw_blended(blend, |dst| self.draw_raster(dst, &params, lctx, src, i, ra));
+                warped_pending |= warp.is_some() && drawn;
                 continue;
             }
             if !matches!(layer.layer_type(), LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Heatmap)
@@ -4286,8 +4227,8 @@ impl Renderer {
                 continue;
             }
             let clip = main.clip;
-            let mut offscreen = (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal)
-                .then(|| render::raster::Target { clip, ..render::raster::Target::new(lw, lh) });
+            let mut offscreen =
+                (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal).then(|| main.offscreen());
             // A per-feature alpha cannot represent group opacity on overlapping geometry.
             #[cfg(feature = "scene-capture")]
             let vector_scene = scene.as_mut().filter(|_| offscreen.is_none());
@@ -4323,17 +4264,7 @@ impl Renderer {
             if let Some(&(last, rounded)) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.bucket_id))
                 && last == i
             {
-                let key = render::BucketKey::geometry(layer, lctx);
-                for buckets in src.buckets.borrow().values() {
-                    let mut cache = buckets.borrow_mut();
-                    cache.remove(&key);
-                    cache.retain(
-                        |k, _| !matches!(k, render::BucketKey::Globe {layout,..} if *layout == layer.bucket_id),
-                    );
-                    if rounded {
-                        cache.retain(|k, _| !matches!(k, render::BucketKey::RoundedFill {layout,..} if *layout == layer.bucket_id));
-                    }
-                }
+                Self::release_buckets(src, layer, lctx, rounded);
             }
             if let Some(off) = &offscreen {
                 #[cfg(feature = "scene-capture")]
@@ -4356,16 +4287,7 @@ impl Renderer {
                 if boundary_aa_before.is_some() && !boundary_aa_done {
                     wp.apply_boundary_aa(o);
                 }
-                if let (Some(atmosphere), Some(ActiveProjection::Globe { view, .. })) =
-                    (self.style.atmosphere.as_ref().or(self.paint_transitions.departing_atmosphere()), &self.projected)
-                {
-                    let mut env = expression::Environment::at_zoom(t.zoom);
-                    if let Some(state) = &self.global_state {
-                        env = env.with_global_state(state.clone());
-                    }
-                    let departing = self.style.atmosphere.is_none();
-                    atmosphere.draw(o, view, wp, &env, &self.paint_transitions, departing, self.keep_buckets);
-                }
+                self.draw_atmosphere(o, wp, t.zoom);
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }
@@ -4400,6 +4322,112 @@ impl Renderer {
             self.captured_scene = scene;
         }
         Ok(rgba)
+    }
+
+    /// Draws a tiled raster or an image straight into the projected picture. Returns whether the
+    /// source is one of these, even if nothing was visible.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_projected_raster(
+        &self,
+        target: &mut render::raster::Target,
+        warp: &reproject::Warp,
+        src: &Source,
+        layer_index: usize,
+        params: &render::raster_layer::RasterParams,
+        blend: render::raster::LayerBlend,
+        raster_animation: Option<(&mut RasterFades, f64)>,
+    ) -> bool {
+        use render::raster_layer::{draw_direct_image, draw_direct_tiled};
+        match &src.data {
+            Data::Tiled(_) => {
+                let (resolved, fades) = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
+                let tiles: Vec<_> = resolved
+                    .iter()
+                    .filter_map(|(_, id)| match src.tiles.get(id) {
+                        Some(Some(TileData::Raster(tex))) => Some((*id, tex.as_ref())),
+                        _ => None,
+                    })
+                    .collect();
+                target.draw_blended(blend, |dst| draw_direct_tiled(dst, warp, &tiles, params, &fades));
+            }
+            Data::Image { coordinates, texture: Some(Some(tex)), .. } => {
+                let corners = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
+                let warp_params = image_warp(&corners);
+                target.draw_blended(blend, |dst| draw_direct_image(dst, warp, corners, warp_params, tex, params));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The sky and glow around a globe, including while a removed one fades out.
+    fn draw_atmosphere(&self, target: &mut render::raster::Target, warp: &reproject::Warp, zoom: f64) {
+        let Some(ActiveProjection::Globe { view, .. }) = &self.projected else { return };
+        let current = self.style.atmosphere.as_ref();
+        let Some(atmosphere) = current.or(self.paint_transitions.departing_atmosphere()) else { return };
+        let mut env = expression::Environment::at_zoom(zoom);
+        if let Some(state) = &self.global_state {
+            env = env.with_global_state(state.clone());
+        }
+        atmosphere.draw(target, view, warp, &env, &self.paint_transitions, current.is_none(), self.keep_buckets);
+    }
+
+    /// Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets, and
+    /// whether any of these layers rounds its corners.
+    fn last_bucket_use(&self, visible: &[bool]) -> HashMap<(&str, usize), (usize, bool)> {
+        let mut last: HashMap<(&str, usize), (usize, bool)> = HashMap::default();
+        if self.keep_buckets {
+            return last;
+        }
+        for (i, layer) in self.style.layers.iter().enumerate() {
+            if visible[i]
+                && matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
+                && self.layer_opacity(layer) != Some(0.0)
+                && let Some(src) = layer.source()
+            {
+                let entry = last.entry((src, layer.bucket_id)).or_default();
+                entry.0 = i;
+                entry.1 |= *layer.layer_type() == LayerType::Fill
+                    && layer.paint_properties().is_set(expression::style::Paint::FillRoundedCornerDistance);
+            }
+        }
+        last
+    }
+
+    /// Frees the buckets of a layout group once its last layer is drawn.
+    fn release_buckets(src: &Source, layer: &style::Layer, ctx: &render::Ctx, rounded: bool) {
+        use render::BucketKey;
+        let key = BucketKey::geometry(layer, ctx);
+        for buckets in src.buckets.borrow().values() {
+            buckets.borrow_mut().retain(|k, _| match k {
+                BucketKey::Globe { layout, .. } => *layout != layer.bucket_id,
+                BucketKey::RoundedFill { layout, .. } if rounded => *layout != layer.bucket_id,
+                _ => *k != key,
+            });
+        }
+    }
+
+    /// Adds the placed icons and labels of a layer to the query index.
+    #[allow(clippy::too_many_arguments)]
+    fn index_symbols(
+        &self,
+        index: &mut FeatureIndex,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        src: &Source,
+        resolved: &ResolvedTiles,
+        placed: &symbol::fade::Placed,
+        (size, clip): ((usize, usize), [usize; 4]),
+    ) {
+        let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { return };
+        let Some(boxes) = placed.queries.as_ref().and_then(|rows| rows.get(group)) else { return };
+        let buckets = &placed.layers[group].1;
+        index.begin_layer(layer, clip);
+        index.symbols(ctx, size, buckets, boxes, &|bi| {
+            let (tile, layers, _) = resolved.layers.get(bi)?;
+            debug_assert_eq!(*tile, buckets[bi].tile);
+            self.source_layer(src, layer, layers.as_ref())
+        });
     }
 
     /// Draws a fill, line or circle layer. `pass` applies to fills, `pad` to lines and circles.
