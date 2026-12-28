@@ -1247,17 +1247,20 @@ impl<'a> Ctx<'a> {
     // of immutable tiles can share results by row.
     fn passes_filters(&self, layer: &Layer, zoom: f64, feature: &ex::Feature, row: &ex::spatial::SpatialRow) -> bool {
         layer.source_filter.as_ref().is_none_or(|source| {
-            source.expression.evaluate_spatial(&self.source_context(zoom).with_feature(feature), row).is_truthy()
+            source
+                .expression
+                .evaluate_spatial(&self.source_environment(zoom).context().with_feature(feature), row)
+                .is_truthy()
         }) && layer.filter().is_none_or(|filter| {
             filter.evaluate_spatial(&self.eval_context(zoom).with_feature(feature), row).is_truthy()
         })
     }
 
-    fn source_context(&self, zoom: f64) -> ex::EvalContext<'a> {
-        let ctx = self.eval_context(zoom);
+    fn source_environment(&self, zoom: f64) -> ex::Environment<'a> {
+        let env = self.eval_environment(zoom);
         match &self.source_state {
-            Some(state) => ctx.with_global_state(state.clone()),
-            None => ctx,
+            Some(state) => env.with_global_state(state.clone()),
+            None => env,
         }
     }
 
@@ -1337,22 +1340,23 @@ impl<'a> Ctx<'a> {
             .bucket_inputs
             .and_then(|b| b.get(&layer.bucket_id))
             .map_or_else(|| BucketInputs::retains_geometry(layer), |g| g.geometry_readers != 0);
+        let env = self.eval_environment(zoom);
         let mut cache;
         let mut source_cache = if let Some(source) = &layer.source_filter {
             cache = self.source_matches.borrow_mut();
             let rows = cache
                 .entry((source.index, tf.tile, tf.layer.name.clone()))
                 .or_insert_with(|| vec![None; tf.layer.features.len()]);
-            Some((&source.expression, rows))
+            Some((&source.expression, self.source_environment(zoom), rows))
         } else {
             None
         };
         let mut prepare = |index: usize, accepted: bool| {
             let pending = match &mut source_cache {
-                Some((filter, rows)) => match rows[index] {
+                Some((filter, source_env, rows)) => match rows[index] {
                     Some(false) => return,
                     Some(true) => None,
-                    None => Some((*filter, &mut rows[index])),
+                    None => Some((*filter, source_env, &mut rows[index])),
                 },
                 None => None,
             };
@@ -1363,8 +1367,8 @@ impl<'a> Ctx<'a> {
             feature.geometry_type = Some(geometry_type(f.ty));
             let input = HostShape { geometry: &f.geometry, ty: f.ty, scale, tile: canonical };
             let row = ex::spatial::SpatialRow::new(index, &input);
-            if let Some((source, slot)) = pending {
-                let ctx = self.source_context(zoom).with_feature(&feature);
+            if let Some((source, source_env, slot)) = pending {
+                let ctx = source_env.context().with_feature(&feature);
                 let pass = source.evaluate_spatial(&ctx, &row).is_truthy();
                 *slot = Some(pass);
                 if !pass {
@@ -1372,14 +1376,14 @@ impl<'a> Ctx<'a> {
                 }
             }
             if !accepted && let Some(filter) = filter {
-                let ctx = self.eval_context(zoom).with_feature(&feature);
+                let ctx = env.context().with_feature(&feature);
                 if !filter.evaluate_spatial(&ctx, &row).is_truthy() {
                     return;
                 }
             }
             let spatial = needs_geometry.then(|| Box::new(input.store()));
             let sort_key = match sort_prop {
-                Some(p) => num(&p.evaluate_spatial(&self.eval_context(zoom).with_feature(&feature), &row)),
+                Some(p) => num(&p.evaluate_spatial(&env.context().with_feature(&feature), &row)),
                 None => 0.,
             };
             // Symbols also resolve text, icons and their sort key with the wire ID.
