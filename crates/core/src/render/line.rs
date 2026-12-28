@@ -712,7 +712,7 @@ struct PackedPath {
 }
 
 impl PackedPath {
-    fn encode(points: &[P]) -> Option<Box<Self>> {
+    fn encode(points: &[P]) -> Option<Self> {
         // Keep small paths and buckets with more than 25% escapes uncompressed.
         if points.len() < 32 {
             return None;
@@ -732,7 +732,7 @@ impl PackedPath {
                 exceptions.push(p);
             }
         }
-        Some(Box::new(Self { words: words.into_boxed_slice(), exceptions: exceptions.into_boxed_slice() }))
+        Some(Self { words: words.into_boxed_slice(), exceptions: exceptions.into_boxed_slice() })
     }
 
     #[inline]
@@ -742,13 +742,77 @@ impl PackedPath {
     }
 }
 
+/// Raw tile points and the corresponding positions in the bucket's CRS.
+/// Packing is only worthwhile when projection has already produced the offsets.
+/// Other draws borrow the tile points directly and may compute the offsets later.
+enum RawPoints {
+    Plain { points: Vec<P>, crs: std::cell::OnceCell<super::CrsOffsets> },
+    Packed { path: PackedPath, crs: super::CrsOffsets },
+}
+
+impl Default for RawPoints {
+    fn default() -> Self {
+        Self::Plain { points: Vec::new(), crs: Default::default() }
+    }
+}
+
+impl RawPoints {
+    fn new(mut points: Vec<P>, crs: Option<super::CrsOffsets>) -> Self {
+        let offsets = std::cell::OnceCell::new();
+        if let Some(mut crs) = crs {
+            debug_assert_eq!(points.len(), crs.len());
+            crs.shrink_to_fit();
+            if let Some(path) = PackedPath::encode(&points) {
+                return Self::Packed { path, crs };
+            }
+            let _ = offsets.set(crs);
+        }
+        points.shrink_to_fit();
+        Self::Plain { points, crs: offsets }
+    }
+
+    fn slice<'a>(&'a self, range: Range<usize>, scratch: &'a mut Vec<P>) -> &'a [P] {
+        match self {
+            Self::Plain { points, .. } => &points[range],
+            Self::Packed { path, .. } => {
+                scratch.clear();
+                scratch.extend(range.map(|k| path.get(k)));
+                scratch
+            }
+        }
+    }
+
+    fn crs(&self, project: impl Fn(P) -> P) -> &super::CrsOffsets {
+        match self {
+            Self::Plain { points, crs } => crs.get_or_init(|| points.iter().copied().map(project).collect()),
+            Self::Packed { crs, .. } => crs,
+        }
+    }
+
+    /// Project straight into the draw buffer without unpacking a second copy.
+    fn extend_screen(&self, out: &mut Vec<(P, P)>, range: Range<usize>, screen: impl Fn(usize, P) -> (P, P)) {
+        match self {
+            Self::Plain { points, .. } => out.extend(range.map(|k| screen(k, points[k]))),
+            Self::Packed { path, .. } => out.extend(range.map(|k| screen(k, path.get(k)))),
+        }
+    }
+
+    #[cfg(test)]
+    fn cache_bytes(&self) -> usize {
+        match self {
+            Self::Plain { points, crs } => {
+                crate::cache_profile::bytes(points) + crs.get().map_or(0, super::CrsOffsets::cache_bytes)
+            }
+            Self::Packed { path, crs } => {
+                size_of_val(&*path.words) + size_of_val(&*path.exceptions) + crs.cache_bytes()
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct RawLines {
-    /// Replaces `points`, which is then empty, in buckets built with `crs`.
-    packed: Option<Box<PackedPath>>,
-    points: Vec<[f64; 2]>,
-    /// `points` in the CRS of the bucket's key, from the first projected draw.
-    crs: std::cell::OnceCell<super::CrsOffsets>,
+    points: RawPoints,
     /// Start index of each path relative to its feature's first point.
     path_starts: Vec<u32>,
     lines: Vec<FeatureLines>,
@@ -757,13 +821,7 @@ struct RawLines {
 impl RawLines {
     fn paths<'a>(&'a self, fl: FeatureLines, scratch: &'a mut Vec<P>) -> impl Iterator<Item = &'a [P]> + Clone {
         let range = fl.vertices_start as usize..fl.vertices_end as usize;
-        let points = if let Some(packed) = &self.packed {
-            scratch.clear();
-            scratch.extend(range.map(|k| packed.get(k)));
-            scratch.as_slice()
-        } else {
-            &self.points[range]
-        };
+        let points = self.points.slice(range, scratch);
         let starts = &self.path_starts[fl.lines_start as usize..fl.lines_end as usize];
         path_ranges(starts, points.len()).map(move |range| &points[range])
     }
@@ -888,15 +946,7 @@ pub(super) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
     let b = bucket.downcast_ref::<LineBucket>().expect("unsupported replay bucket");
     bytes(&b.features)
         + match &*b.geom.borrow() {
-            LineGeom::Raw(g) => {
-                bytes(&g.points)
-                    + g.packed
-                        .as_ref()
-                        .map_or(0, |p| size_of_val(&**p) + size_of_val(&*p.words) + size_of_val(&*p.exceptions))
-                    + bytes(&g.path_starts)
-                    + bytes(&g.lines)
-                    + g.crs.get().map_or(0, super::CrsOffsets::cache_bytes)
-            }
+            LineGeom::Raw(g) => g.points.cache_bytes() + bytes(&g.path_starts) + bytes(&g.lines),
             LineGeom::Tessellated(g) => {
                 bytes(&g.vertices)
                     + bytes(&g.line_starts)
@@ -973,7 +1023,9 @@ impl LineBucket {
                 .any(|f| f.feature.properties.contains_key(crate::geojson::CLIP_START));
 
         if can_raw {
-            let mut raw = RawLines::default();
+            let mut points = Vec::new();
+            let mut path_starts = Vec::new();
+            let mut lines = Vec::new();
             // Densifying has projected most points. Keep them for the first draw, unless a cubic
             // stood in for the projection.
             let warp = ctx.transform.warp().filter(|w| !w.is_globe() && ctx.tile_cubic(w, &tf.tile).is_none());
@@ -982,8 +1034,8 @@ impl LineBucket {
                 features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
             {
                 let is_polygon = f.ty == GeomType::Polygon;
-                let points_start = raw.points.len();
-                let paths_start = raw.path_starts.len();
+                let points_start = points.len();
+                let paths_start = path_starts.len();
                 paths.load(ctx, tf, f);
                 for (k, line) in paths.iter().enumerate() {
                     if let Some(range) = trim_path(line, is_polygon) {
@@ -993,40 +1045,27 @@ impl LineBucket {
                                 crs.push(if q == super::UNPROJECTED { project(p) } else { q });
                             }
                         }
-                        raw.path_starts.push(
-                            u32::try_from(raw.points.len() - points_start).expect("too many line points in feature"),
-                        );
-                        raw.points.extend_from_slice(&line[range]);
+                        path_starts
+                            .push(u32::try_from(points.len() - points_start).expect("too many line points in feature"));
+                        points.extend_from_slice(&line[range]);
                     }
                 }
-                if raw.points.len() > points_start {
-                    let bounds = pack_tile_bounds(raw.points[points_start..].iter().copied());
-                    raw.lines.push(FeatureLines::new(
+                if points.len() > points_start {
+                    let bounds = pack_tile_bounds(points[points_start..].iter().copied());
+                    lines.push(FeatureLines::new(
                         i,
                         is_polygon,
-                        points_start..raw.points.len(),
-                        paths_start..raw.path_starts.len(),
+                        points_start..points.len(),
+                        paths_start..path_starts.len(),
                         bounds,
                     ));
                 }
             }
-            compact_features(&mut features, &mut raw.lines, ctx.keeps_bucket_features(layer));
-            if warp.is_some() {
-                crs.shrink_to_fit();
-                let _ = raw.crs.set(crs);
-            }
-            raw.points.shrink_to_fit();
-            raw.path_starts.shrink_to_fit();
-            raw.lines.shrink_to_fit();
-            let bounds = super::point_bounds(raw.points.iter());
-            // Projected draws copy the points into a screen buffer anyway, so unpacking there is cheap.
-            // Other draws borrow `points` as they are.
-            if raw.crs.get().is_some()
-                && let Some(packed) = PackedPath::encode(&raw.points)
-            {
-                raw.points = Vec::new();
-                raw.packed = Some(packed);
-            }
+            compact_features(&mut features, &mut lines, ctx.keeps_bucket_features(layer));
+            path_starts.shrink_to_fit();
+            lines.shrink_to_fit();
+            let bounds = super::point_bounds(points.iter());
+            let raw = RawLines { points: RawPoints::new(points, warp.map(|_| crs)), path_starts, lines };
             return Self { features, geom: std::cell::RefCell::new(LineGeom::Raw(raw)), overscaling, bounds };
         }
 
@@ -1358,14 +1397,10 @@ impl<'a> WarpedTile<'a> {
         match geom {
             LineGeom::Raw(raw) => {
                 let fl = raw.lines[i];
-                let crs = cache.then(|| raw.crs.get_or_init(|| raw.points.iter().map(|&p| self.to_crs(p)).collect()));
+                let crs = cache.then(|| raw.points.crs(|p| self.to_crs(p)));
                 for range in raw.ranges(fl) {
                     path.clear();
-                    if let Some(packed) = &raw.packed {
-                        path.extend(range.map(|k| screen(packed.get(k), crs.map(|c| c.get(k)))));
-                    } else {
-                        path.extend(range.map(|k| screen(raw.points[k], crs.map(|c| c.get(k)))));
-                    }
+                    raw.points.extend_screen(path, range, |k, p| screen(p, crs.map(|c| c.get(k))));
                     self.draw_path(painter, target, mask, path, fl.is_polygon(), scratch);
                 }
             }
@@ -3555,7 +3590,7 @@ mod tests {
         let [a, m, b] = [0., 4096., 8192.].map(|x| q.eval([x, 4096.]));
         assert!(target.px[m[1] as usize * 512 + m[0] as usize][3] > 0);
         assert!(((a[1] + b[1]) * 0.5 - m[1]).abs() > super::super::BEND_PX);
-        assert!(raw.points.contains(&[4096., 4096.]));
+        assert!(raw.paths(raw.lines[0], &mut Vec::new()).any(|path| path.contains(&[4096., 4096.])));
     }
 
     #[test]
@@ -4074,15 +4109,44 @@ mod tests {
     }
 
     #[test]
+    fn plain_points_borrow_ranges_and_project_once() {
+        let points: Vec<P> = (0..128).map(|x| [x as f64, 27.]).collect();
+        let raw = RawPoints::new(points.clone(), None);
+        let mut scratch = Vec::new();
+        assert_eq!(raw.slice(40..45, &mut scratch), &points[40..45]);
+        assert_eq!(scratch.capacity(), 0);
+        let crs = raw.crs(|[x, y]| [2. * x, y + 3.]);
+        assert_eq!(crs.get(43), [86., 30.]);
+        assert!(std::ptr::eq(crs, raw.crs(|_| panic!("already projected"))));
+    }
+
+    #[test]
+    fn screen_ranges_use_original_offsets_even_when_packing_falls_back() {
+        let project = |[x, y]: P| [2. * x, y + 3.];
+        for fraction in [0., 0.25] {
+            let mut points: Vec<P> = (0..128).map(|x| [x as f64 + fraction, 27.]).collect();
+            points[41][0] = -32768.;
+            let offsets = points.iter().copied().map(project).collect();
+            let raw = RawPoints::new(points.clone(), Some(offsets));
+            assert_eq!(matches!(raw, RawPoints::Packed { .. }), fraction == 0.);
+            let crs = raw.crs(|_| panic!("already projected"));
+            let mut out = Vec::new();
+            raw.extend_screen(&mut out, 40..45, |k, p| (p, crs.get(k)));
+            assert_eq!(out, points[40..45].iter().map(|&p| (p, project(p))).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn packed_path_restores_nonzero_feature_ranges() {
         let mut points: Vec<P> = (0..128).map(|x| [x as f64, 27.]).collect();
         points[41][0] = -32768.;
         points[72][1] = 374.25;
         let raw = RawLines {
-            packed: Some(PackedPath::encode(&points).unwrap()),
+            points: RawPoints::new(points.clone(), Some(points.iter().copied().collect())),
             path_starts: vec![0, 0, 10, 41],
             ..Default::default()
         };
+        assert!(matches!(raw.points, RawPoints::Packed { .. }));
         let mut scratch = vec![[98., 192.]];
         for fl in [
             FeatureLines::new(1, false, 40..128, 1..4, UNBOUNDED_I16),
