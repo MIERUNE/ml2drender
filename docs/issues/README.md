@@ -16,6 +16,6 @@ title: Open design issues
 | [Session reconciliation](session-reconciliation.md) | When do feature IDs retain their meaning across source replacement? | Check source generations, scoped queries and state against [complete replacement](../measurements/structural-edits/geojson-submit.md). |
 | [Renderer integration](renderer-cooperation-and-roadmap.md) | Which validation and paint work can the renderer reuse? | [Check session validation](renderer-cooperation-and-roadmap.md#session-validation) and extend the [frame replay](../measurements/integration/typed-paint-frames/README.md) to include copies and worker transfer. |
 | [Source abstraction](source-abstraction.md) | How can the core accept untiled sources, other tile grids and raster windows without slowing MVT? | Draw an untiled editable layer between MVT layers in one renderer and rerun the MVT benchmarks. |
-| [Core cleanup and hotspots](core-cleanup-and-hotspots.md) | Which accumulated bugs, hot-path wastes and structural tangles should be cleaned up first? | Fix progressive-load resets, `Source` cache-clear gaps, DEM occlusion and Python/Apple eviction (Batch 1), then measure Batch 2 hot-path wins. |
+| [Core cleanup and hotspots](core-cleanup-and-hotspots.md) | Which cache lifetimes and repeated calculations still span components? | Check source eviction and frame invalidation separately, then compare packed and plain line coordinates. |
 
 See the [record conventions](../README.md#maintaining-the-records) and [architecture decisions](../decisions/README.md) for how issues are resolved.
