@@ -1440,6 +1440,49 @@ fn views_of_a_pole_ask_for_few_tiles() {
 }
 
 #[test]
+fn color_relief_uses_the_dem_precision_in_every_view() {
+    let view = View { width: 64, height: 64, tiled: false, ..View::tile(0, 0, 0, 512) };
+    let projected = reproject::ProjectedView {
+        projjson: test_crs::geographic(),
+        bbox: [-10., -10., 10., 10.],
+        bearing: 0.,
+        width: 64,
+        height: 64,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+    // Mapbox DEM rounds to tenths of a meter. Both 0 and 0.04 become 0.
+    for (lo, hi, blue, expected) in [
+        (0., 0.04, 161, 255),   // above the collapsed interval
+        (0., 0.04, 160, 0),     // exactly on it
+        (0., 0.04, 159, 0),     // below it
+        (0.04, 0.14, 161, 255), // 0.1 is the upper stop after packing
+    ] {
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {"s": {"type":"raster-dem","tiles":["/dem/{z}/{x}/{y}"],"tileSize":64,"maxzoom":0}},
+            "layers": [{"id":"r","type":"color-relief","source":"s","paint":{
+                "color-relief-color":["interpolate",["linear"],["elevation"],lo,"black",hi,"white"]
+            }}]
+        });
+        let png = encode_png(&[1, 134, blue, 255].repeat(64 * 64), 64, 64).unwrap();
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        for use_projection in [false, true] {
+            if use_projection {
+                r.set_projected_view(&projected).unwrap();
+            }
+            for need in r.needs() {
+                r.provide(&need.url, Some(&png));
+            }
+            let pixels = r.render().unwrap();
+            let center = pixels.as_chunks::<4>().0[32 * 64 + 32];
+            assert_eq!(center, [expected, expected, expected, 255], "{lo} {hi} {blue} {use_projection}");
+        }
+    }
+}
+
+#[test]
 fn projected_dem_hillshade_and_color_relief_render_directly() {
     let crs = test_crs::projected(
         "Polar Stereographic (variant B)",

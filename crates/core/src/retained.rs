@@ -1429,6 +1429,18 @@ impl Renderer {
         self.last_frame_used_depth = false;
         rgba
     }
+
+    /// Settled straight-RGBA pixels currently retained by this renderer, if clean and matching its dimensions.
+    pub fn retained_rgba(&self) -> Option<(&[u8], u32, u32)> {
+        let rf = self.retained_frame.as_ref()?;
+        if rf.dirty.is_some() || rf.shift != [0, 0] || !rf.dirty_symbol_layers.is_empty() {
+            return None;
+        }
+        let w = u32::try_from(rf.w).ok()?;
+        let h = u32::try_from(rf.h).ok()?;
+        let bytes = rf.pixels.as_flattened();
+        (bytes.len() as u64 == w as u64 * h as u64 * 4).then_some((bytes, w, h))
+    }
 }
 
 #[cfg(test)]
@@ -1538,7 +1550,11 @@ mod tests {
         r.set_feature_states_json(Some(large)).unwrap();
         r.remove_feature_state("s", None, None, None);
         assert!(r.retained_frame.is_none());
+        assert!(r.retained_rgba().is_none());
         assert_eq!(draw(&mut r), small);
         assert!(r.retained_frame.is_some());
+        assert_eq!(r.retained_rgba().map(|(b, w, h)| (b.to_vec(), w, h)), Some((small.0.clone(), 256, 256)));
+        r.set_feature_states_json(Some(large)).unwrap();
+        assert!(r.retained_rgba().is_none());
     }
 }

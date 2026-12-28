@@ -152,6 +152,14 @@ impl Renderer {
     }
 
     fn apply_declarations(&mut self, edits: &[LayerEdit<'_>]) -> Result<(), Error> {
+        if edits.is_empty() {
+            return self
+                .style
+                .editor
+                .as_ref()
+                .map(|_| ())
+                .ok_or_else(|| Error::Style("invalid layer declarations".into()));
+        }
         // A failed or empty batch must leave the shared style attached.
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());

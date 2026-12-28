@@ -175,6 +175,16 @@ impl Transform {
         }
     }
 
+    /// Round the viewport before adding the integer pixel margins. Converting
+    /// a padded CSS size back to pixels can move an exact half below the tie.
+    pub(crate) fn pixel_size(&self) -> [usize; 2] {
+        if let Some(warp) = &self.warp {
+            return warp.size;
+        }
+        let padding = 2.0 * (self.margin() * self.pixel_ratio).round();
+        self.viewport_size.map(|css| ((css * self.pixel_ratio).round() + padding) as usize)
+    }
+
     /// Extend coverage without constraining the camera again or shifting its pixel grid.
     pub fn set_margin(&mut self, margin: u32) {
         let margin = (margin as f64 * self.pixel_ratio).round() / self.pixel_ratio;
