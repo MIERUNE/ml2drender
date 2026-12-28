@@ -14,9 +14,15 @@ Maps should keep their styling when a host changes how it [supplies features](00
 
 Use the MapLibre Style Spec as the common language for map appearance. Prefer standard properties and expressions. A host can translate another authoring format into ordinary layers. Keep data access, edit permissions, cache policy and backend selection in host or renderer APIs.
 
+An adapter that expands another format into standard layers owns the mapping back to it, including diagnostic paths, incremental edits and query results. The renderer and the VM see only the expanded style.
+
 Only extend the style for a visual rule that standard layers cannot express. Give each extension a distinct namespace and require explicit opt-in. Preserve the meaning of standard declarations. Define a conversion to a valid GL JS style, document any loss of appearance and test both the extension and its fallback with reference images.
 
+Put each extension behind a feature flag that is off by default. Enabling it must not change the output of a style that does not use it. Do not add source types as style extensions. A host that reads another format supplies its features through the boundary in [ADR 0008](0008-source-access.md).
+
 Keep renderer-specific names, feature flags and drawing rules in ml2drender. The renderer rejects disabled or unsupported declarations in its extension namespace and reports their original paths. It extracts enabled declarations before passing the standard style to [ml-style-vm](0003-style-evaluation-boundary.md). For an extension that uses standard expressions, the renderer supplies the property specification to `compile_property_expression`. The VM owns expression semantics, type checking and dependency analysis. Use only operators defined by the Style Spec.
+
+[ADR 0003](0003-style-evaluation-boundary.md) decides which component evaluates a style. This ADR decides which language styles are written in and how it may grow. The VM's [host independence decision](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/decisions/0001-host-independence.md) sets the same boundary from its side.
 
 ## Evidence and consequences
 
