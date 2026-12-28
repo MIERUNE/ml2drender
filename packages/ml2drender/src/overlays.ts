@@ -12,7 +12,8 @@ export interface MapOverlay {
   style: Pick<StyleSpecification, 'sources' | 'layers' | 'state'>;
   /** Optional per-source version tokens for `style.sources` in this scope. When a source's
    * token matches the previous submission's token for the same source ID, capture reuses the
-   * previously captured source without scanning its inline data. */
+   * previously captured source without scanning its inline data. Change the token for any
+   * data or option change. Immutable inputs still require new objects and arrays. */
   sourceVersions?: Readonly<Record<string, RevisionToken>>;
   /** A layer ID in the base style. Append while the anchor is absent. */
   beforeId?: string;

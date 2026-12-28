@@ -427,8 +427,44 @@ async function checkSourceVersions(create: (options?: InitOptions & SnapshotOpti
   }
 }
 
+// A pending removal, omitted token or different version breaks the token chain,
+// even when the next submission arrives before the pending one is applied.
+async function checkTokenRestart(create: () => MapSession) {
+  const empty: StyleSpecification = { version: 8, sources: {}, layers: [] };
+  const camera = { ...view, width: 320 };
+  for (const scoped of [false, true]) {
+    function snapshot(style: StyleSpecification, token?: number): MapSnapshot {
+      const sourceVersions = token === undefined ? undefined : { pts: token };
+      return scoped
+        ? { view: camera, style: empty, overlays: [{ scope: 'pins', style, sourceVersions }] }
+        : { view: camera, style, sourceVersions };
+    }
+    for (const middle of [snapshot(empty), snapshot(pointStyle([25, 0])), snapshot(pointStyle([10, 0]), 2)]) {
+      const session = create();
+      try {
+        await session.submit(snapshot(pointStyle([0, 0]), 1));
+        assert.deepEqual(await centerPixel(session), red);
+        const pending = session.submit(middle);
+        const last = session.submit(snapshot(pointStyle([25, 0]), 1));
+        const [, outcome] = await Promise.all([pending, last]);
+        assert.equal(outcome.status, 'applied');
+        const { data, width, height } = (await session.render())!.image;
+        const pixel = (x: number) => {
+          const i = (width * (height / 2) + x) * 4;
+          return [...data.subarray(i, i + 4)];
+        };
+        assert.deepEqual(pixel(160), clear);
+        assert.deepEqual(pixel(302), red); // 25 degrees east at zoom 2.
+      } finally {
+        session.dispose();
+      }
+    }
+  }
+}
+
 export async function checkVersionsAndDiagnostics(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
   await checkUnsupportedDiagnostics(create);
   await checkSourceVersions(create);
+  await checkTokenRestart(create);
   console.log('ok: sourceVersions capture skipping and unsupported 2D diagnostics');
 }

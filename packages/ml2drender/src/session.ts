@@ -16,7 +16,9 @@ export interface MapSnapshot {
   style: StyleSpecification;
   /** Optional per-source version tokens for `style.sources`. When a source's token matches
    * the previous submission's token for the same source ID, capture reuses the previously
-   * captured source without scanning its inline data. Omit a source to keep deep comparison. */
+   * captured source without scanning its inline data. Change the token whenever data or
+   * options change. Omit it for normal capture. With immutable inputs, also replace
+   * changed objects and arrays, including their ancestors. */
   sourceVersions?: Readonly<Record<string, RevisionToken>>;
   /** Independently scoped fragments, in drawing order at each base layer anchor. */
   overlays?: readonly MapOverlay[];
@@ -260,19 +262,14 @@ function readSourceVersions(raw: unknown, sources: unknown): SourceVersionMap | 
 
 function sourceReuser(
   versions: SourceVersionMap | undefined,
-  candidates: readonly { sources?: Record<string, unknown>; versions?: SourceVersionMap }[],
+  previous: SourceVersionMap | undefined,
+  sources: StyleSpecification['sources'] | undefined,
 ): ((id: string) => unknown) | undefined {
-  if (!versions?.size) return undefined;
-  return (id: string) => {
+  if (!versions?.size || !previous || !sources) return undefined;
+  return id => {
     const token = versions.get(id);
-    if (token === undefined) return undefined;
-    for (const candidate of candidates) {
-      const prevToken = candidate.versions?.get(id);
-      if (prevToken !== undefined && Object.is(prevToken, token) && candidate.sources && Object.hasOwn(candidate.sources, id)) {
-        return candidate.sources[id];
-      }
-    }
-    return undefined;
+    return token !== undefined && Object.is(previous.get(id), token) && Object.hasOwn(sources, id)
+      ? sources[id] : undefined;
   };
 }
 
@@ -358,10 +355,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const base = current ?? pending;
       path = 'sourceVersions';
       const baseVersions = readSourceVersions(next.sourceVersions, style?.sources);
-      const baseCandidates = [
-        ...(current ? [{ sources: current.input.style.sources as Record<string, unknown>, versions: current.versions.base }] : []),
-        ...(pending ? [{ sources: pending.input.style.sources as Record<string, unknown>, versions: pending.versions.base }] : []),
-      ];
+      // Compare content against the applied snapshot for structural sharing, but
+      // only the latest submission can vouch for a token, even if it omitted the source.
+      const previous = pending ?? current;
+      const reuseBaseSource = sourceReuser(baseVersions, previous?.versions.base, previous?.input.style.sources);
       let overlayVersions: Map<string, SourceVersionMap> | undefined;
       let capturedOverlays: readonly MapOverlay[] | undefined;
       let hasVersionedOverlay = false;
@@ -376,13 +373,14 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       }
       path = 'snapshot';
       const capturedStyle = baseVersions
-        ? captureStyle(style, base?.input.style, sourceReuser(baseVersions, baseCandidates), immutable) as StyleSpecification
+        ? captureStyle(style, base?.input.style, reuseBaseSource, immutable) as StyleSpecification
         : capture(style, base?.input.style, immutable) as StyleSpecification;
       if (hasVersionedOverlay && Array.isArray(rawOverlays)) {
         const prevList = base?.input.overlays;
         const prevByScope = prevList ? new Map(prevList.map(o => [o.scope, o])) : undefined;
-        const curByScope = current?.input.overlays ? new Map(current.input.overlays.map(o => [o.scope, o])) : undefined;
-        const penByScope = pending?.input.overlays ? new Map(pending.input.overlays.map(o => [o.scope, o])) : undefined;
+        const priorOverlays = previous?.input.overlays;
+        const tokenByScope = priorOverlays === prevList ? prevByScope
+          : priorOverlays && new Map(priorOverlays.map(o => [o.scope, o]));
         const sameLen = !!prevList && prevList.length === rawOverlays.length;
         let copy: MapOverlay[] | undefined = sameLen ? undefined : new Array(rawOverlays.length);
         for (let i = 0; i < rawOverlays.length; i++) {
@@ -398,12 +396,11 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
               throw new OverlayError(`overlays[${i}].sourceVersions`, (error as Error).message);
             }
             if (scope !== undefined && ovVers) (overlayVersions ??= new Map()).set(scope, ovVers);
-            const ovCandidates = scope !== undefined ? [
-              ...(curByScope?.has(scope) ? [{ sources: curByScope.get(scope)!.style.sources as Record<string, unknown>, versions: current!.versions.overlays?.get(scope) }] : []),
-              ...(penByScope?.has(scope) ? [{ sources: penByScope.get(scope)!.style.sources as Record<string, unknown>, versions: pending!.versions.overlays?.get(scope) }] : []),
-            ] : [];
+            const reuseSource = scope === undefined ? undefined : sourceReuser(
+              ovVers, previous?.versions.overlays?.get(scope), tokenByScope?.get(scope)?.style.sources,
+            );
             const { sourceVersions: _sv, style: ovStyle, ...rest } = rawOv;
-            const ownedStyle = captureStyle(ovStyle, prevOv?.style, sourceReuser(ovVers, ovCandidates), immutable) as MapOverlay['style'];
+            const ownedStyle = captureStyle(ovStyle, prevOv?.style, reuseSource, immutable) as MapOverlay['style'];
             const ownedRest = capture(rest, prevOv, immutable) as Record<string, unknown>;
             if (prevOv && Object.hasOwn(prevOv, 'style') && ownedStyle === prevOv.style
               && Object.keys(ownedRest).every(k => ownedRest[k] === (prevOv as unknown as Record<string, unknown>)[k])
