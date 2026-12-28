@@ -194,6 +194,10 @@ impl Texture {
         Self::from_rgba(img.w, img.h, img.data, mipmaps)
     }
 
+    pub(crate) fn from_premultiplied(w: usize, h: usize, px: Vec<[u8; 4]>, mipmaps: bool) -> Texture {
+        Self::from_level(Level { w: w.max(1), h: h.max(1), px }, mipmaps)
+    }
+
     fn from_rgba(w: usize, h: usize, data: &[u8], mipmaps: bool) -> Texture {
         let px = data
             .as_chunks::<4>()
