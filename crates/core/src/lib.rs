@@ -10323,6 +10323,51 @@ mod tests {
     }
 
     #[test]
+    fn projected_patterns_cover_what_solid_fills_cover() {
+        // A solid fill follows its projected rings, and a pattern needs their triangles.
+        let mut red = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut red, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.write_header().unwrap().write_image_data(&[255, 0, 0, 255]).unwrap();
+        }
+        let e = 9_000_000.0;
+        for (method, translate) in [("Orthographic", 0), ("Robinson", 0), ("Azimuthal Equidistant", 9)] {
+            let drawn = ["\"fill-color\":\"#f00\"", "\"fill-pattern\":\"red\""].map(|paint| {
+                let style = format!(
+                    r##"{{"version":8,"sources":{{"g":{{"type":"geojson","data":{{"type":"MultiPolygon","coordinates":[
+                        [[[-40,-30],[40,-30],[60,50],[-40,50],[-40,-30]],[[-20,-10],[0,30],[20,-10],[-20,-10]]],
+                        [[[150,-20],[210,-20],[210,20],[150,20],[150,-20]]]
+                    ]}}}}}},"layers":[{{"id":"l","type":"fill","source":"g","paint":{{{paint},"fill-antialias":false,"fill-translate":[{translate},0]}}}}]}}"##
+                );
+                let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+                r.add_image("red", &red, 1.0, false).unwrap();
+                // The second view reuses the buckets of the first.
+                [0.0, 3_000_000.0].map(|x| {
+                    let view = reproject::ProjectedView {
+                        projjson: test_crs::projected(method, test_crs::WGS84, &[]),
+                        bbox: [x - e, -e, x + e, e],
+                        bearing: 20.0,
+                        width: 300,
+                        height: 300,
+                        pixel_ratio: 1.0,
+                        margin: 0,
+                        tiled: false,
+                    };
+                    r.set_projected_view(&view).unwrap();
+                    r.render().unwrap()
+                })
+            });
+            for (solid, pattern) in drawn[0].iter().zip(&drawn[1]) {
+                // The pattern's own colors are not compared.
+                let [solid, pattern] = [solid, pattern].map(|px| px.iter().skip(3).step_by(4).map(|&a| a > 0));
+                assert!(solid.clone().filter(|&c| c).count() > 10_000, "{method}");
+                assert_eq!(solid.zip(pattern).filter(|(a, b)| a != b).count(), 0, "{method}");
+            }
+        }
+    }
+
+    #[test]
     fn projected_strips_keep_their_width_where_the_map_is_stretched() {
         // Toward the antipode an azimuthal equidistant map stretches parallels far more than
         // meridians, and turns directions between them. A solid line, painted from its center line,

@@ -529,6 +529,11 @@ impl Warp {
         h.finish()
     }
 
+    /// `Projection::one_to_one`, never of a globe.
+    pub(crate) fn one_to_one(&self) -> bool {
+        self.proj.one_to_one()
+    }
+
     pub(crate) fn orthographic_sphere(&self) -> Option<(f64, [f64; 2])> {
         Some((self.proj.orthographic_sphere_radius()?, self.proj.center()))
     }
