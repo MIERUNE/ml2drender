@@ -84,6 +84,23 @@ fn box_sizes_do_not_depend_on_the_math_library() {
 }
 
 #[test]
+fn fitted_sides_apply_tolerance_in_css_pixels_without_changing_zoom() {
+    // One tile across and two down at z5. The width should round up from 63.5.
+    let v = View::fit_lng_lat([-180., 48.92249926375824, -168.75, 61.60639637138627], 127).unwrap();
+    assert_eq!((v.width, v.height), (64, 127));
+    assert!((v.zoom - (127.0_f64 / 32.0).log2()).abs() < 1e-10);
+
+    // Preserve the scale and round normally outside the 0.001 CSS pixel tolerance.
+    for (short, expected) in [(31.4989, 31), (31.4999, 32), (31.5, 32), (31.5001, 32)] {
+        for units in [0.125, 8.] {
+            let (dx, dy) = (short * units, 63. * units);
+            assert_eq!(crate::view::fit_size(dx, dy, 63), (expected, 63, 1. / units));
+            assert_eq!(crate::view::fit_size(dy, dx, 63), (63, expected, 1. / units));
+        }
+    }
+}
+
+#[test]
 fn projected_camera_uses_css_pixels() {
     use crate::reproject::ProjectedView;
 
