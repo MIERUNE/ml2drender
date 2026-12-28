@@ -841,16 +841,22 @@ impl Warp {
             warp.caps = [1.0, -1.0].map(|side| warp.proj.reaches_pole(side));
         }
         let in_domain = |x: f64, y: f64| warp.lnglat(x, y);
-        // Nodes by distance from the center, built and sorted only if the center is not in the domain.
-        let candidates = std::iter::once_with(|| {
-            let mut c: Vec<(f64, f64)> =
-                (0..rows).flat_map(|j| (0..cols).map(move |i| ((i * GRID) as f64, (j * GRID) as f64))).collect();
-            let d2 = |p: &(f64, f64)| (p.0 - cx).powi(2) + (p.1 - cy).powi(2);
-            c.sort_by(|a, b| d2(a).total_cmp(&d2(b)));
-            c
-        })
-        .flatten();
-        let reference = std::iter::once((cx, cy)).chain(candidates).find_map(|(x, y)| in_domain(x, y));
+        // Find the closest grid node in the domain only if the center is outside it.
+        let reference = in_domain(cx, cy).or_else(|| {
+            let mut best: Option<(f64, [f64; 2])> = None;
+            for j in 0..rows {
+                for i in 0..cols {
+                    let (x, y) = ((i * GRID) as f64, (j * GRID) as f64);
+                    let dist = (x - cx).powi(2) + (y - cy).powi(2);
+                    if best.is_none_or(|(b, _)| dist < b)
+                        && let Some(ll) = in_domain(x, y)
+                    {
+                        best = Some((dist, ll));
+                    }
+                }
+            }
+            best.map(|(_, ll)| ll)
+        });
         let Some([reference_lng, _]) = reference else {
             return (warp, None);
         };

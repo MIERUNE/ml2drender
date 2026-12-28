@@ -801,7 +801,8 @@ pub fn draw_direct_hillshade<'a>(
         return false;
     }
     let mut zooms: Vec<u8> = tiles.iter().map(|(id, _)| id.z).collect();
-    zooms.sort_unstable_by(|a, b| b.cmp(a));
+    zooms.sort_unstable();
+    zooms.reverse();
     zooms.dedup();
     let mut by_id: crate::hash::HashMap<(u8, u32, u32), &DemTile> = crate::hash::HashMap::default();
     for &(id, dem) in tiles {
@@ -1087,7 +1088,8 @@ pub fn draw_direct_color_relief(
         return false;
     }
     let mut zooms: Vec<u8> = tiles.iter().map(|(id, _)| id.z).collect();
-    zooms.sort_unstable_by(|a, b| b.cmp(a));
+    zooms.sort_unstable();
+    zooms.reverse();
     zooms.dedup();
     let mut by_id: crate::hash::HashMap<(u8, u32, u32), &Dem> = crate::hash::HashMap::default();
     for &(id, dem) in tiles {

@@ -81,7 +81,7 @@ fn tile_draw_order(transform: &Transform) -> impl Fn(&RenderTile, &RenderTile) -
 /// Drawing and picking sort different subsets of the same buckets. Preserve the input order on ties.
 pub(crate) fn sort_bucket_indices(order: &mut [usize], buckets: &[Rc<SymbolBucket>], transform: &Transform) {
     let compare = tile_draw_order(transform);
-    order.sort_by(|&a, &b| compare(&buckets[a].tile, &buckets[b].tile));
+    crate::sort_usize_by(order, |a, b| compare(&buckets[a].tile, &buckets[b].tile));
 }
 
 #[test]
@@ -110,7 +110,7 @@ pub(crate) fn collect_dirty_rects(
     buckets: &[Rc<SymbolBucket>],
     placements: &[Vec<InstancePlacement>],
     (w, h): (usize, usize),
-    include: impl Fn(usize, usize) -> bool,
+    include: Option<&dyn Fn(usize, usize) -> bool>,
     rects: &mut Vec<[usize; 4]>,
 ) -> bool {
     let Some(first) = buckets.first() else { return true };
@@ -122,7 +122,7 @@ pub(crate) fn collect_dirty_rects(
         if buckets.iter().all(|b| (if is_text { &b.text } else { &b.icon }).is_empty()) {
             continue;
         }
-        let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, &include);
+        let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, include);
         for item in &items {
             let bucket = &buckets[item.bucket];
             let symbols = if is_text { &bucket.text } else { &bucket.icon };
@@ -290,7 +290,7 @@ fn collect_pass_items(
     placements: &[Vec<InstancePlacement>],
     order: &[usize],
     is_text: bool,
-    include: &impl Fn(usize, usize) -> bool,
+    include: Option<&dyn Fn(usize, usize) -> bool>,
 ) -> (Vec<Item>, bool) {
     let t = ctx.transform;
     let prefix = if is_text { "text" } else { "icon" };
@@ -345,7 +345,9 @@ fn collect_pass_items(
         // Keep only visible owners. One-based indices leave zero for a hidden symbol.
         let mut owner = vec![0usize; symbols.len()];
         for (ii, inst) in bucket.instances.iter().enumerate() {
-            if !include(bi, ii) {
+            if let Some(include) = include
+                && !include(bi, ii)
+            {
                 continue;
             }
             let p = &placements[bi][ii];
@@ -563,7 +565,7 @@ fn draw_pass(
     let lay_now = |n: crate::expression::style::Layout| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
     let (items, sort_by_key) =
-        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, &|_, _| true);
+        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, None);
 
     #[cfg(feature = "scene-capture")]
     if is_text && let Some(scene) = scene {

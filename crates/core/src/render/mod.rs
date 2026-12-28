@@ -4176,7 +4176,8 @@ fn projected_masks(
     central_x: Option<f64>,
 ) -> Vec<Mask> {
     let mut zooms: Vec<u8> = tiles.iter().map(|t| t.canonical.z).collect();
-    zooms.sort_unstable_by(|a, b| b.cmp(a));
+    zooms.sort_unstable();
+    zooms.reverse();
     zooms.dedup();
     // (z, x across world copies, y) → tile index.
     let index: HashMap<(u8, i64, i64), usize> = tiles
