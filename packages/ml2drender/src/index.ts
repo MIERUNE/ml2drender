@@ -208,7 +208,7 @@ interface Core {
   active: number;
   sharingViews?: boolean;
   retired: boolean;
-  subscriptions?: Map<Promise<void>, { url?: string; glyphFonts?: readonly string[]; needed: boolean }>;
+  subscriptions?: Map<Promise<void>, Subscription>;
   backgroundErrors?: Map<string, unknown>;
   /** When to request a failed background download again. */
   retries?: Map<string, { failures: number; at: number }>;
@@ -218,21 +218,67 @@ interface Core {
   lastGlobalState?: string | null;
 }
 
-interface PendingRequest {
-  glyphWaiters?: Set<Arrivals>;
+/** A background download that a core draws again for. */
+interface Subscription { url?: string; glyphFonts?: readonly string[]; needed: boolean }
+
+/** A download that renders share. */
+interface Download {
   request: Promise<void>;
   controller: AbortController;
+  /** The newest ticket of each core that takes the result. */
   waiters: Map<Core, number>;
+  /** Renders that still wait. */
   liveWaiters: number;
 }
 
-interface PendingGlyphBatch {
+interface PendingRequest extends Download {
+  glyphWaiters?: Set<Arrivals>;
+}
+
+interface PendingGlyphBatch extends Download {
   requests: GlyphRequest[];
   covered: Map<string, Set<number>>;
-  request: Promise<void>;
-  controller: AbortController;
-  waiters: Map<Core, number>;
-  liveWaiters: number;
+}
+
+function join(download: Download, core: Core, ticket: number): void {
+  download.waiters.set(core, Math.max(download.waiters.get(core) ?? 0, ticket));
+  download.liveWaiters++;
+}
+
+/** Wait for a download that `signal` can leave. The last render to leave cancels it, after `forget`. */
+function waitFor(download: Download, signal: AbortSignal | undefined, forget: () => void): Promise<void> {
+  if (!signal) return download.request;
+  return new Promise((resolve, reject) => {
+    const leave = () => {
+      const reason = abortReason(signal);
+      if (--download.liveWaiters === 0) {
+        forget();
+        download.controller.abort(reason);
+      }
+      reject(reason);
+    };
+    if (signal.aborted) return leave();
+    signal.addEventListener('abort', leave, { once: true });
+    const settle = (done: () => void) => {
+      signal.removeEventListener('abort', leave);
+      done();
+    };
+    download.request.then(() => settle(resolve), error => settle(() => reject(error)));
+  });
+}
+
+/** Whether the last render on a retired core has ended, which frees it. */
+function released(core: Core): boolean {
+  return core.retired && core.active === 0;
+}
+
+/** Hand a download to every core that waits for it. A failed sibling request may have released some. */
+function deliver(w: WasmExports, waiters: Map<Core, number>, provide: (handle: number) => void): void {
+  for (const [core, ticket] of waiters) {
+    if (released(core)) continue;
+    w.renderer_set_ticket(core.handle, ticket);
+    provide(core.handle);
+  }
 }
 
 type Requests = Map<string, PendingRequest>;
@@ -286,6 +332,11 @@ function outputText(w: WasmExports): string {
   return withOutput(w, bytes => decoder.decode(bytes));
 }
 
+/** Throw the message of a failed call, which left it in the output. */
+function check(w: WasmExports, ok: unknown): asserts ok {
+  if (!ok) throw new Error(outputText(w));
+}
+
 function readGlyphNeeds(w: WasmExports, count: number): GlyphRequest[] {
   return withOutput(w, (bytes) => {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -335,6 +386,10 @@ function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len
   }
 }
 
+function withText<T>(w: WasmExports, text: string, call: (ptr: number, len: number) => T): T {
+  return withBytes(w, encoder.encode(text), call);
+}
+
 // Each local font snapshot has its own cache key. Never share the result of
 // is-supported-script or a label bucket between two different font tables.
 interface LocalStyle { json: string; glyphs: Uint8Array; key: symbol }
@@ -374,10 +429,10 @@ const styles = new WeakMap<WasmExports, Styles>();
 
 function compileHandle(w: WasmExports, style: string | Uint8Array | LocalStyle): number {
   const handle = isLocalStyle(style)
-    ? withBytes(w, encoder.encode(style.json), (ptr, len) =>
+    ? withText(w, style.json, (ptr, len) =>
         withBytes(w, style.glyphs, (p, n) => w.style_compile_with_local_glyphs!(ptr, len, p, n)))
     : withBytes(w, typeof style === 'string' ? encoder.encode(style) : style, (ptr, len) => w.style_compile(ptr, len));
-  if (!handle) throw new Error(outputText(w));
+  check(w, handle);
   return handle;
 }
 
@@ -474,7 +529,7 @@ function takeFeatureIndex(w: WasmExports, handle: number): FeatureIndex {
   return {
     query(request) {
       if (brokenInstances.has(w)) throw new Error('The renderer crashed earlier');
-      const ok = withBytes(w, encoder.encode(request), (ptr, len) => w.feature_index_query(index, ptr, len));
+      const ok = withText(w, request, (ptr, len) => w.feature_index_query(index, ptr, len));
       const response = outputText(w);
       if (!ok) throw new Error(response);
       return response;
@@ -618,7 +673,7 @@ class WasmBackend implements Backend {
       const ok = this.withBytes(rgba, (ptr, len) => format === 'png'
         ? w.encode_png(ptr, len, width, height)
         : format === 'webp' ? w.encode_webp(ptr, len, width, height) : w.encode_jpeg(ptr, len, width, height, format.quality));
-      if (!ok) throw new Error(outputText(this.wasm));
+      check(this.wasm, ok);
       return withOutput(this.wasm, bytes => bytes.slice());
     });
   }
@@ -626,8 +681,8 @@ class WasmBackend implements Backend {
   tileMatrix(projjson: string, grid: string, z: number, x: number, y: number) {
     return this.guardWasm(() => {
       const w = this.wasm;
-      const ok = this.withBytes(encoder.encode(projjson), (pp, pl) =>
-        this.withBytes(encoder.encode(grid), (gp, gl) => w.tile_matrix(pp, pl, gp, gl, z, x, y)));
+      const ok = this.withText(projjson, (pp, pl) =>
+        this.withText(grid, (gp, gl) => w.tile_matrix(pp, pl, gp, gl, z, x, y)));
       if (!ok) throw new RangeError(outputText(this.wasm));
       const [minX, minY, maxX, maxY, aspect, unit] = new Float64Array(w.memory.buffer, w.xy_ptr(), 6);
       return { bbox: [minX, minY, maxX, maxY] as CoreBox['bbox'], aspect, unit };
@@ -638,8 +693,8 @@ class WasmBackend implements Backend {
     const w = this.wasm;
     const previous = projections.get(w);
     if (previous?.key === key) return previous.handle;
-    const handle = this.withBytes(encoder.encode(key), (ptr, len) => w.projection_new(ptr, len));
-    if (!handle) throw new Error(outputText(w));
+    const handle = this.withText(key, (ptr, len) => w.projection_new(ptr, len));
+    check(w, handle);
     if (previous) w.projection_free(previous.handle);
     projections.set(w, { key, handle });
     return handle;
@@ -671,11 +726,9 @@ class WasmBackend implements Backend {
     this.validate('validate_style', json);
   }
 
-  private validate(check: 'validate_overlay' | 'validate_style', json: string): void {
+  private validate(method: 'validate_overlay' | 'validate_style', json: string): void {
     this.guardWasm(() => {
-      if (!this.withBytes(encoder.encode(json), (ptr, len) => this.wasm[check](ptr, len))) {
-        throw new Error(outputText(this.wasm));
-      }
+      check(this.wasm, this.withText(json, (ptr, len) => this.wasm[method](ptr, len)));
     });
   }
 
@@ -683,27 +736,18 @@ class WasmBackend implements Backend {
     this.guardWasm(() => {
       const w = this.wasm;
       const next = isLocalStyle(this.style) ? {json, glyphs: this.style.glyphs, key: Symbol()} : encoder.encode(json);
-      const live = this.core && !this.core.retired && this.core.active === 0 && !this.outdated(this.core)
-        ? this.core : undefined;
+      const live = this.idleCore();
       if (live && next instanceof Uint8Array) {
-        if (!this.withBytes(next, (ptr, len) => w.renderer_set_style(live.handle, ptr, len))) {
-          throw new Error(outputText(this.wasm));
-        }
+        check(this.wasm, this.withBytes(next, (ptr, len) => w.renderer_set_style(live.handle, ptr, len)));
       } else {
         // Validate atomically before replacing the snapshot or retiring a busy core.
         const handle = compileHandle(w, next);
         try {
-          if (live && !w.renderer_set_compiled_style!(live.handle, handle)) {
-            throw new Error(outputText(this.wasm));
-          }
+          if (live) check(w, w.renderer_set_compiled_style!(live.handle, handle));
         } finally {
           if (!brokenInstances.has(w)) w.style_free(handle);
         }
-        if (!live && this.core) {
-          this.core.retired = true;
-          if (this.core.active === 0) w.renderer_free(this.core.handle);
-          this.core = undefined;
-        }
+        if (!live) this.retire();
       }
       if (live) {
         live.lastGlobalState = undefined;
@@ -721,28 +765,21 @@ class WasmBackend implements Backend {
     this.guardWasm(() => {
       const w = this.wasm;
       const bytes = encoder.encode(json);
-      const live = this.core && !this.core.retired && this.core.active === 0 && !this.outdated(this.core)
-        ? this.core : undefined;
+      const live = this.idleCore();
       if (live) {
-        if (!this.withBytes(bytes, (ptr, len) => w.renderer_apply_layer_edits(live.handle, ptr, len))) {
-          throw new Error(outputText(this.wasm));
-        }
+        check(this.wasm, this.withBytes(bytes, (ptr, len) => w.renderer_apply_layer_edits(live.handle, ptr, len)));
       } else {
         // Validate on a fresh core (with prior edits replayed) so invalid edits fail atomically.
         const core = this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], new Map(), new Set());
         const { handle } = core;
         let keep = false;
         try {
-          if (!this.withBytes(bytes, (ptr, len) => w.renderer_apply_layer_edits(handle, ptr, len))) {
-            throw new Error(outputText(this.wasm));
-          }
+          check(this.wasm, this.withBytes(bytes, (ptr, len) => w.renderer_apply_layer_edits(handle, ptr, len)));
           if (this.ttlMs > 0 && !this.core) {
             this.core = core;
             keep = true;
-          } else if (this.core) {
-            this.core.retired = true;
-            if (this.core.active === 0) w.renderer_free(this.core.handle);
-            this.core = undefined;
+          } else {
+            this.retire();
           }
         } finally {
           if (!keep && !brokenInstances.has(w)) w.renderer_free(handle);
@@ -773,9 +810,9 @@ class WasmBackend implements Backend {
 
   private writeImages(core: Core, images?: ImageSet): void {
     syncImages(core, images, (base, json, data) => {
-      const result = this.withBytes(encoder.encode(json), (ptr, len) => this.withBytes(data,
+      const result = this.withText(json, (ptr, len) => this.withBytes(data,
         (bytes, size) => this.wasm.renderer_sync_images(core.handle, base, ptr, len, bytes, size)));
-      if (result < 0) throw new Error(outputText(this.wasm));
+      check(this.wasm, result >= 0);
       return result;
     });
   }
@@ -843,11 +880,7 @@ class WasmBackend implements Backend {
       this.core.pending.clear();
       for (const entry of this.core.pendingGlyphs) entry.controller.abort(abort);
       this.core.pendingGlyphs.clear();
-      this.core.retired = true;
-      if (this.core.active === 0 && !brokenInstances.has(this.wasm)) {
-        this.wasm.renderer_free(this.core.handle);
-      }
-      this.core = undefined;
+      this.retire();
     }
     for (const entry of this.pending.values()) entry.controller.abort(abort);
     this.pending.clear();
@@ -865,12 +898,15 @@ class WasmBackend implements Backend {
     try {
       return fn();
     } catch (error) {
-      if (error instanceof WebAssembly.RuntimeError) {
-        this.broken = error;
-        discardInstance(this.module, this.instance, this.wasm);
-      }
+      this.noteCrash(error);
       throw error;
     }
+  }
+
+  private noteCrash(error: unknown): void {
+    if (!(error instanceof WebAssembly.RuntimeError)) return;
+    this.broken = error;
+    discardInstance(this.module, this.instance, this.wasm);
   }
 
   private assertUsable() {
@@ -890,25 +926,23 @@ class WasmBackend implements Backend {
   private setView(handle: number, view: CoreView | CoreBox) {
     if (!('projjson' in view)) return this.wasm.renderer_set_view(handle, ...viewArgs(view));
     const { bbox, bearing, width, height, pixelRatio, margin, tiled } = view;
-    const ok = this.withBytes(encoder.encode(view.projjson), (ptr, len) =>
+    const ok = this.withText(view.projjson, (ptr, len) =>
       this.wasm.renderer_set_projected_view(handle, ptr, len, ...bbox, bearing, width, height, pixelRatio, margin, Number(tiled)));
-    if (!ok) throw new Error(outputText(this.wasm));
+    check(this.wasm, ok);
   }
 
   private setState(core: Core, state: CoreState) {
     const { handle } = core;
     if (core.lastGlobalState !== state.globalState) {
       const globalBytes = state.globalState !== null ? encoder.encode(state.globalState) : new Uint8Array();
-      if (!this.withBytes(globalBytes, (ptr, len) => this.wasm.renderer_set_global_state(handle, ptr, len))) {
-        throw new Error(outputText(this.wasm));
-      }
+      check(this.wasm, this.withBytes(globalBytes, (ptr, len) => this.wasm.renderer_set_global_state(handle, ptr, len)));
       core.lastGlobalState = state.globalState;
     }
     syncFeatureState(core, state.featureState, (base, json) => {
-      const result = this.withBytes(encoder.encode(json), (ptr, len) =>
+      const result = this.withText(json, (ptr, len) =>
         this.wasm.renderer_sync_feature_states?.(handle, base, ptr, len)
         ?? (this.wasm.renderer_set_feature_states(handle, ptr, len) ? 0 : -1));
-      if (result < 0) throw new Error(outputText(this.wasm));
+      check(this.wasm, result >= 0);
       return result;
     });
   }
@@ -925,10 +959,7 @@ class WasmBackend implements Backend {
     try {
       return await this.runOnce(view, source, state, signal, onLoading, finish);
     } catch (error) {
-      if (error instanceof WebAssembly.RuntimeError) {
-        this.broken = error;
-        discardInstance(this.module, this.instance, this.wasm);
-      }
+      this.noteCrash(error);
       throw error;
     }
   }
@@ -968,9 +999,7 @@ class WasmBackend implements Backend {
         this.assertUsable();
         this.setView(core.handle, view);
         if (state !== undefined) this.setState(core, state);
-        if (!this.withBytes(source, (ptr, len) => w.renderer_set_export_source(core.handle, ptr, len))) {
-          throw new Error(outputText(this.wasm));
-        }
+        check(this.wasm, this.withBytes(source, (ptr, len) => w.renderer_set_export_source(core.handle, ptr, len)));
         w.renderer_set_ticket(core.handle, ticket);
         if (this.ideographs && !source.length) this.drawIdeographs(core, this.ideographs);
         const urlCount = w.renderer_needs(core.handle);
@@ -1031,7 +1060,7 @@ class WasmBackend implements Backend {
       }
       // Tickets increase, so the first in the set is the oldest in progress.
       const oldest = this.tickets.values().next().value!;
-      if (!finish(core.handle, oldest)) throw new Error(outputText(this.wasm));
+      check(this.wasm, finish(core.handle, oldest));
       // Own the bytes before another render can overwrite or grow WASM memory.
       return withOutput(this.wasm, bytes => bytes.slice());
     } catch (error) {
@@ -1049,41 +1078,50 @@ class WasmBackend implements Backend {
   /** Download in the background and notify. An optional download leaves the picture as it is
    * when it fails, and later renders request it again after a growing delay. */
   private follow(core: Core, url: string, ticket: number, notify: () => void, optional: boolean): void {
-    if (optional && this.clock() < (core.retries?.get(url)?.at ?? -Infinity)) return;
+    if (optional && this.postponed(core, url)) return;
+    this.watch(core, this.fetch(core, url, ticket), { url, needed: true }, url, notify, optional);
+  }
+
+  /** `key` names the download among this core's failures. */
+  private watch(
+    core: Core, request: Promise<void>, subscription: Subscription, key: string, notify: () => void, optional: boolean,
+  ): void {
     const subscriptions = core.subscriptions ??= new Map();
-    const request = this.fetch(core, url, ticket);
     // Refresh the ticket every frame, but subscribe only once.
     const existing = subscriptions.get(request);
     if (existing) {
       existing.needed = true;
       return;
     }
-    const subscription = { url, needed: true };
     subscriptions.set(request, subscription);
     const current = () => !this.disposed && !core.retired && subscription.needed;
     let redraw = true;
-    void request.then(() => { core.retries?.delete(url); }, error => {
+    void request.then(() => { core.retries?.delete(key); }, error => {
       redraw = !optional;
       if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(this.wasm);
       if (this.disposed || core.retired) return;
-      if (optional) this.postpone(core, url);
+      if (optional) this.postpone(core, key);
       if (!current()) return;
       if (this.onError) this.onError(error);
       else if (optional) console.error(error);
-      else (core.backgroundErrors ??= new Map()).set(url, error);
+      else (core.backgroundErrors ??= new Map()).set(key, error);
     }).finally(() => {
       subscriptions.delete(request);
       if (redraw && current()) notify();
     });
   }
 
-  private postpone(core: Core, url: string): void {
+  private postponed(core: Core, key: string): boolean {
+    return this.clock() < (core.retries?.get(key)?.at ?? -Infinity);
+  }
+
+  private postpone(core: Core, key: string): void {
     const now = this.clock();
     const retries = core.retries ??= new Map();
-    // Forget URLs that no render has asked for since.
-    for (const [key, { at }] of retries) if (now - at > MAX_RETRY_MS) retries.delete(key);
-    const failures = (retries.get(url)?.failures ?? 0) + 1;
-    retries.set(url, { failures, at: now + Math.min(MAX_RETRY_MS, 1000 * 2 ** (failures - 1)) });
+    // Forget downloads that no render has asked for since.
+    for (const [old, { at }] of retries) if (now - at > MAX_RETRY_MS) retries.delete(old);
+    const failures = (retries.get(key)?.failures ?? 0) + 1;
+    retries.set(key, { failures, at: now + Math.min(MAX_RETRY_MS, 1000 * 2 ** (failures - 1)) });
   }
 
   // Share the download, but deliver it once per core with that core's newest ticket.
@@ -1092,8 +1130,7 @@ class WasmBackend implements Backend {
     throwIfAborted(signal);
     let entry = core.pending.get(url);
     if (entry) {
-      entry.waiters.set(core, Math.max(entry.waiters.get(core) ?? 0, ticket));
-      entry.liveWaiters++;
+      join(entry, core, ticket);
     } else {
       const w = this.wasm;
       const controller = new AbortController();
@@ -1109,27 +1146,22 @@ class WasmBackend implements Backend {
         if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
         const format = bytes && this.hostImages?.format(bytes);
         const losslessWebp = format === 'image/webp' && isSimpleLosslessWebp(bytes!);
-        const wanted = format && withBytes(w, encoder.encode(url), (ptr, len) =>
+        const wanted = format && withText(w, url, (ptr, len) =>
           [...waiters.keys()].some(target => {
-            if (target.active === 0 && target.retired) return false;
+            if (released(target)) return false;
             const kind = w.renderer_wants_pixels?.(target.handle, ptr, len) ?? 0;
             return (kind & 1) !== 0 || (losslessWebp && (kind & 2) !== 0);
           }));
         const image = wanted ? await this.hostImages!.decode(bytes!, format!, controller.signal) : undefined;
         if (cancelled()) return;
-        // A sibling request may have failed and released this core.
-        const live = [...waiters].filter(([target]) => !(target.active === 0 && target.retired));
-        withBytes(w, encoder.encode(url), (urlPtr, urlLen) => {
+        withText(w, url, (urlPtr, urlLen) => {
           const providePart = w.renderer_provide_part;
           if (bytes && bytes.length > PART_BYTES && providePart &&
               new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) === WOFF2_SIGNATURE) {
             // Inspect the response itself. A custom loader may use any URL.
             for (let at = 0; at < bytes.length; at += PART_BYTES) {
               withBytes(w, bytes.subarray(at, at + PART_BYTES), (dataPtr, dataLen) => {
-                for (const [target, latest] of live) {
-                  w.renderer_set_ticket(target.handle, latest);
-                  providePart.call(w, target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes.length);
-                }
+                deliver(w, waiters, handle => providePart(handle, urlPtr, urlLen, dataPtr, dataLen, bytes.length));
               });
             }
             return;
@@ -1137,18 +1169,12 @@ class WasmBackend implements Backend {
           withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
             if (image) {
               withBytes(w, image.data, (rgbaPtr, rgbaLen) => {
-                for (const [target, latest] of live) {
-                  w.renderer_set_ticket(target.handle, latest);
-                  w.renderer_provide_decoded!(target.handle, urlPtr, urlLen, dataPtr, dataLen,
-                    rgbaPtr, rgbaLen, image.width, image.height);
-                }
+                deliver(w, waiters, handle => w.renderer_provide_decoded!(handle, urlPtr, urlLen, dataPtr, dataLen,
+                  rgbaPtr, rgbaLen, image.width, image.height));
               });
               return;
             }
-            for (const [target, latest] of live) {
-              w.renderer_set_ticket(target.handle, latest);
-              w.renderer_provide(target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1);
-            }
+            deliver(w, waiters, handle => w.renderer_provide(handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1));
           });
         });
       }).finally(() => {
@@ -1160,41 +1186,9 @@ class WasmBackend implements Backend {
       entry = created;
     }
     if (glyphs) (entry.glyphWaiters ??= new Set()).add(glyphs);
-    if (!signal) return entry.request;
-    const activeEntry = entry;
-    return new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        const reason = abortReason(signal);
-        activeEntry.liveWaiters--;
-        if (activeEntry.liveWaiters === 0) {
-          // An abort handler can start another draw before the loader settles.
-          if (core.pending.get(url) === activeEntry) core.pending.delete(url);
-          activeEntry.controller.abort(reason);
-        }
-        reject(reason);
-      };
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-      activeEntry.request.then(
-        () => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          resolve();
-        },
-        (error) => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          reject(error);
-        },
-      );
+    return waitFor(entry, signal, () => {
+      // An abort handler can start another draw before the loader settles.
+      if (core.pending.get(url) === entry) core.pending.delete(url);
     });
   }
 
@@ -1205,7 +1199,7 @@ class WasmBackend implements Backend {
     if (!count) return;
     for (const { font, codepoints } of readGlyphNeeds(w, count)) {
       const glyphs = store.draw(font, css, codepoints);
-      withBytes(w, encoder.encode(font), (fontPtr, fontLen) => withBytes(w, glyphs, (ptr, len) => {
+      withText(w, font, (fontPtr, fontLen) => withBytes(w, glyphs, (ptr, len) => {
         if (!w.renderer_provide_local_glyphs!(core.handle, fontPtr, fontLen, ptr, len)) throw new Error('Invalid local glyphs');
       }));
     }
@@ -1220,31 +1214,9 @@ class WasmBackend implements Backend {
   ): void {
     const fonts = requests.map(r => r.font);
     const key = `glyphs:${fonts.join('\0')}`;
-    if (optional && this.clock() < (core.retries?.get(key)?.at ?? -Infinity)) return;
-    const subscriptions = core.subscriptions ??= new Map();
+    if (optional && this.postponed(core, key)) return;
     for (const request of this.fetchGlyphBatches(core, requests, ticket)) {
-      const existing = subscriptions.get(request);
-      if (existing) {
-        existing.needed = true;
-        continue;
-      }
-      const subscription = { glyphFonts: fonts, needed: true };
-      subscriptions.set(request, subscription);
-      const current = () => !this.disposed && !core.retired && subscription.needed;
-      let redraw = true;
-      void request.then(() => { core.retries?.delete(key); }, error => {
-        redraw = !optional;
-        if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(this.wasm);
-        if (this.disposed || core.retired) return;
-        if (optional) this.postpone(core, key);
-        if (!current()) return;
-        if (this.onError) this.onError(error);
-        else if (optional) console.error(error);
-        else (core.backgroundErrors ??= new Map()).set(key, error);
-      }).finally(() => {
-        subscriptions.delete(request);
-        if (redraw && current()) notify();
-      });
+      this.watch(core, request, { glyphFonts: fonts, needed: true }, key, notify, optional);
     }
   }
 
@@ -1269,10 +1241,7 @@ class WasmBackend implements Backend {
       }
       if (missing.length) remaining.push({ font: req.font, codepoints: missing });
     }
-    for (const batch of matched) {
-      batch.waiters.set(core, Math.max(batch.waiters.get(core) ?? 0, ticket));
-      batch.liveWaiters++;
-    }
+    for (const batch of matched) join(batch, core, ticket);
     const batches: PendingGlyphBatch[] = [...matched];
     if (remaining.length) {
       const w = this.wasm;
@@ -1300,7 +1269,6 @@ class WasmBackend implements Backend {
             throw new TypeError(`loadGlyphs response at index ${i} must be Uint8Array or null`);
           }
         }
-        const live = [...waiters].filter(([target]) => !(target.active === 0 && target.retired));
         for (let i = 0; i < remaining.length; i++) {
           const { font, codepoints } = remaining[i]!;
           const bytes = responses[i]!;
@@ -1309,12 +1277,8 @@ class WasmBackend implements Backend {
           withBytes(w, fontBytes, (fontPtr, fontLen) =>
             withBytes(w, cpBytes, (cpsPtr, cpsLen) =>
               withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
-                for (const [target, latest] of live) {
-                  w.renderer_set_ticket(target.handle, latest);
-                  w.renderer_provide_glyphs!(
-                    target.handle, fontPtr, fontLen, cpsPtr, cpsLen, dataPtr, dataLen, bytes === null ? 0 : 1,
-                  );
-                }
+                deliver(w, waiters, handle => w.renderer_provide_glyphs!(
+                  handle, fontPtr, fontLen, cpsPtr, cpsLen, dataPtr, dataLen, bytes === null ? 0 : 1));
               }),
             ),
           );
@@ -1326,40 +1290,7 @@ class WasmBackend implements Backend {
       core.pendingGlyphs.add(created);
       batches.push(created);
     }
-    if (!signal) return batches.map(b => b.request);
-    return batches.map(batch => new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        const reason = abortReason(signal);
-        batch.liveWaiters--;
-        if (batch.liveWaiters === 0) {
-          core.pendingGlyphs.delete(batch);
-          batch.controller.abort(reason);
-        }
-        reject(reason);
-      };
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-      batch.request.then(
-        () => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          resolve();
-        },
-        (error) => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          reject(error);
-        },
-      );
-    }));
+    return batches.map(batch => waitFor(batch, signal, () => core.pendingGlyphs.delete(batch)));
   }
 
   private createCore(args: ViewArgs, pending: Requests, pendingGlyphs: GlyphRequests): Core {
@@ -1380,7 +1311,7 @@ class WasmBackend implements Backend {
       handle = this.wasm.renderer_from_style(id, ...args);
       if (cached === undefined) this.wasm.style_free(id);
     }
-    if (!handle) throw new Error(outputText(this.wasm));
+    check(this.wasm, handle);
     if (this.queryable) this.wasm.renderer_enable_feature_queries(handle);
     if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
     if (this.loadGlyphs) w.renderer_set_external_glyphs!(handle, 1);
@@ -1389,9 +1320,7 @@ class WasmBackend implements Backend {
     if (scope?.sprites && this.reuseSprites) w.renderer_set_sprite_cache(handle, scope.sprites);
     try {
       const editsJson = this.snapshot.replay;
-      if (editsJson && !this.withBytes(encoder.encode(editsJson), (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len))) {
-        throw new Error(outputText(this.wasm));
-      }
+      if (editsJson) check(w, this.withText(editsJson, (ptr, len) => this.wasm.renderer_apply_layer_edits(handle, ptr, len)));
       const core = { handle, createdAt: this.clock(), active: 0, retired: false, uses: 0, pending, pendingGlyphs, lastGlobalState: null };
       if (this.images) this.writeImages(core, this.images);
       return core;
@@ -1416,6 +1345,21 @@ class WasmBackend implements Backend {
     return !this.revalidates && this.expired(core);
   }
 
+  /** The current core if it can be edited in place: later renders use it and none does now. */
+  private idleCore(): Core | undefined {
+    const { core } = this;
+    return core && !core.retired && core.active === 0 && !this.outdated(core) ? core : undefined;
+  }
+
+  /** Give the next render a new core. The current one is freed after its last render. */
+  private retire(): void {
+    const { core } = this;
+    if (!core) return;
+    core.retired = true;
+    if (released(core) && !brokenInstances.has(this.wasm)) this.wasm.renderer_free(core.handle);
+    this.core = undefined;
+  }
+
   /**
    * The current WASM renderer, replaced once older than the cache TTL. A host that takes
    * notifications keeps it, with its transitions, and replaces the resources instead. With a TTL of 0, renders
@@ -1428,11 +1372,7 @@ class WasmBackend implements Backend {
       this.wasm.renderer_expire(this.core.handle);
       this.core.createdAt = this.clock();
     }
-    if (this.core && this.outdated(this.core)) {
-      this.core.retired = true;
-      if (this.core.active === 0) this.wasm.renderer_free(this.core.handle);
-      this.core = undefined;
-    }
+    if (this.core && this.outdated(this.core)) this.retire();
     let core = this.core;
     if (!core) {
       // Expiring a positive TTL starts a new generation of requests. Zero-TTL
@@ -1462,6 +1402,10 @@ class WasmBackend implements Backend {
     }
     if (core.retired) this.wasm.renderer_free(core.handle);
     else if (this.tiles !== 'lru') this.wasm.renderer_trim_tiles(core.handle, this.tiles === 'parent' ? 1 : 0);
+  }
+
+  private withText<T>(text: string, call: (ptr: number, len: number) => T): T {
+    return withText(this.wasm, text, call);
   }
 
   private withBytes<T>(bytes: Uint8Array, call: (ptr: number, len: number) => T): T {
