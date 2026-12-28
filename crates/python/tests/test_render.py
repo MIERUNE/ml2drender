@@ -538,6 +538,9 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         far_side = renderer.projected(ml2drender.Crs(ortho, ml2drender.TileMatrixSet((-6.4e6, 6.4e6), 12.8e6)))
         with self.assertRaises(ValueError):
             await far_side.render_view(ml2drender.View((180.0, 0.0), 0.0, 64, 64))
+        for zoom in (1100, -1100.0, 80.0):
+            with self.subTest(zoom=zoom), self.assertRaises(ValueError):
+                await far_side.render_view(ml2drender.View((10.0, 0.0), zoom, 64, 64))
         # Source tiles in the grid, and the style GL JS draws them with.
         source = ml2drender.SourceTile("points", 2, 2, 1)
         mvt = await grid.get_tile(source)
