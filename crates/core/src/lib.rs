@@ -942,6 +942,9 @@ struct RetainedFrame {
     /// was drawn; rebuilt & re-placed selectively at render time with exact old/new screen dirty
     /// rectangles (and placement-diff rects for any colliding basemap symbol layers).
     dirty_symbol_layers: Vec<usize>,
+    /// Hillshade and color-relief inputs. They depend only on the view and the DEM tiles. A pan
+    /// clears them, and any other change to these drops this frame.
+    dems: render::DemTiles,
 }
 
 impl RetainedFrame {
@@ -952,6 +955,7 @@ impl RetainedFrame {
         placed: symbol::fade::Placed,
         query_layers: Option<Vec<Option<std::sync::Arc<query::LayerIndex>>>>,
         layer_max_pad: Vec<f64>,
+        dems: render::DemTiles,
     ) -> Box<Self> {
         Box::new(Self {
             pixels,
@@ -965,6 +969,7 @@ impl RetainedFrame {
             dirty_query_layers: HashMap::default(),
             layer_max_pad,
             dirty_symbol_layers: Vec::new(),
+            dems,
         })
     }
 }
@@ -2759,6 +2764,8 @@ impl Renderer {
             rects.push([w - ax, y_lo, w, y_hi]);
         }
         rf.tile_id_indexes.clear();
+        // Another set of tiles is in view, with other borders.
+        rf.dems.clear();
         // Newly exposed tiles may contain features larger than previously observed data-driven sizes.
         rf.layer_max_pad.fill(f64::INFINITY);
         if self.queries_enabled {
@@ -2786,6 +2793,7 @@ impl Renderer {
     ) -> Vec<u8> {
         let (w, h) = (rf.w, rf.h);
         let ctx = self.ctx_for(&self.transform);
+        ctx.reuse_dem_tiles(std::mem::take(&mut rf.dems));
         let mut target = render::raster::Target::from_pixels(w, h, std::mem::take(&mut rf.pixels));
         let mut frame = FrameTiles::default();
         let clear_px = clear.unwrap_or_default();
@@ -2869,6 +2877,7 @@ impl Renderer {
                 }
             }
         }
+        rf.dems = ctx.take_dem_tiles();
         if let Some(mut next_index) = index {
             let viewport_clip = [0, 0, w, h];
             next_index.set_clip(viewport_clip);
@@ -5758,7 +5767,9 @@ impl Renderer {
                     {
                         scene.require_raster(i);
                     }
-                    heatmaps.push(colors);
+                    if !colors.is_empty() {
+                        heatmaps.push(colors);
+                    }
                 }
                 _ => self.draw_vector_layer(
                     dest,
@@ -5828,6 +5839,7 @@ impl Renderer {
         if let Some(idx) = &mut index {
             idx.finish();
         }
+        let dems = if retain_after { ctx.take_dem_tiles() } else { Default::default() };
         let query_layers =
             retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(self.style.layers.len()))).flatten();
         let (rgba, w, margin) = match (draw_warp, out) {
@@ -5843,7 +5855,7 @@ impl Renderer {
                 let rgba = if retain_after {
                     let bytes = target.px.as_flattened().to_vec();
                     self.retained_frame =
-                        Some(RetainedFrame::settled(target.px, (w, h), placed, query_layers, layer_max_pad));
+                        Some(RetainedFrame::settled(target.px, (w, h), placed, query_layers, layer_max_pad, dems));
                     bytes
                 } else {
                     target.px.into_flattened()
@@ -5854,7 +5866,7 @@ impl Renderer {
                 let rgba = if retain_after {
                     let bytes = render::raster::Target::from_pixels(w, h, target.px.clone()).into_unpremultiplied();
                     self.retained_frame =
-                        Some(RetainedFrame::settled(target.px, (w, h), placed, query_layers, layer_max_pad));
+                        Some(RetainedFrame::settled(target.px, (w, h), placed, query_layers, layer_max_pad, dems));
                     bytes
                 } else {
                     target.into_unpremultiplied()

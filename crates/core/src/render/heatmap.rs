@@ -36,21 +36,21 @@ fn color_ramp(layer: &Layer, ctx: &Ctx) -> Vec<[u8; 4]> {
 }
 
 /// The heatmap's premultiplied color per canvas pixel (to blend in layer order, and again over
-/// later opaque-pass pixels).
+/// later opaque-pass pixels). Empty if nothing is drawn.
 pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> Vec<Rgba> {
     let t = ctx.transform;
     let dummy = super::dummy_tile();
-    let mut out = vec![[0.0; 4]; target.w * target.h];
     let opacity = num(&ctx.paint(layer, Paint::HeatmapOpacity, None, &dummy)) as f32;
     if opacity == 0.0 {
-        return out;
+        return Vec::new();
     }
     let intensity = num(&ctx.paint(layer, Paint::HeatmapIntensity, None, &dummy)) as f32;
     // The offscreen framebuffer is a quarter of the canvas (sizes truncated like GLsizei).
     let (w4, h4) = (target.w / 4, target.h / 4);
     if w4 == 0 || h4 == 0 {
-        return out;
+        return Vec::new();
     }
+    let mut out = vec![[0.0; 4]; target.w * target.h];
     let (sx, sy) = (w4 as f64 / target.w as f64, h4 as f64 / target.h as f64);
     let mut density = vec![0f32; w4 * h4];
     let globe_warp = t.warp().filter(|w| w.is_globe());

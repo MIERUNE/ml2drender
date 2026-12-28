@@ -649,3 +649,57 @@ fn a_state_change_and_a_patch_in_one_frame_refresh_every_query_box() {
         assert_eq!(query(&mut r), query(&mut fresh), "patch_first = {patch_first}");
     }
 }
+
+// A kept frame reuses its elevation tiles until a new one arrives.
+#[test]
+fn partial_redraws_reuse_dem_tiles_until_they_change() {
+    let tile = |step: usize| {
+        let (rows, size) = (0..256, 256);
+        let rgba: Vec<u8> =
+            rows.flat_map(|y| (0..256).flat_map(move |x| [128, (x * step + y * 5) as u8, 0, 255])).collect();
+        crate::encode_png(&rgba, size, size).unwrap()
+    };
+    let point =
+        |x: f64| json!({"type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[x,0]}});
+    let style = |x: f64| {
+        json!({"version":8,"sources":{
+            "d":{"type":"raster-dem","encoding":"terrarium","tileSize":256,"tiles":["dem://{z}/{x}/{y}"]},
+            "s":{"type":"geojson","data":{"type":"FeatureCollection","features":[point(x)]}}},
+            "layers":[{"id":"shade","type":"hillshade","source":"d"},
+                {"id":"relief","type":"color-relief","source":"d","paint":{"color-relief-opacity":0.5,
+                    "color-relief-color":["interpolate",["linear"],["elevation"],0,"green",250,"white"]}},
+                {"id":"p","type":"circle","source":"s","paint":{"circle-radius":9}}]})
+    };
+    let view = View { center: [0.0, 0.0], zoom: 1.2, tiled: false, ..View::tile(0, 0, 0, 256) };
+    let load = |r: &mut Renderer, png: &[u8]| {
+        while let needs = r.needs()
+            && !needs.is_empty()
+        {
+            for need in needs {
+                r.provide(&need.url, Some(png));
+            }
+        }
+    };
+    let (first, second) = (tile(3), tile(11));
+    let mut r = Renderer::new(&style(0.0).to_string(), view).unwrap();
+    load(&mut r, &first);
+    r.render().unwrap();
+    let mut kept = None;
+    for (i, x) in [1.0, 3.0, 5.0, 7.0, 9.0, 11.0].into_iter().enumerate() {
+        r.update_geojson("s", &[point(x)], &[]).unwrap();
+        if i == 3 {
+            r.expire();
+            for need in r.stale() {
+                r.provide(&need.url, Some(&second));
+            }
+        }
+        let partial = r.retained_frame.as_ref().is_some_and(|f| f.dirty.is_some());
+        assert_eq!(partial, ![0, 3].contains(&i), "{i}");
+        let mut fresh = Renderer::new(&style(x).to_string(), view).unwrap();
+        load(&mut fresh, if i < 3 { &first } else { &second });
+        assert!(r.render().unwrap() == fresh.render().unwrap(), "{i}");
+        let tiles = r.retained_frame.as_ref().unwrap().dems["d"].clone();
+        let same = kept.replace(tiles.clone()).is_some_and(|before| Rc::ptr_eq(&before, &tiles));
+        assert_eq!(same, partial, "{i}");
+    }
+}
