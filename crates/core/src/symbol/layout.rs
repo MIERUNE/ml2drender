@@ -961,12 +961,12 @@ impl Builder<'_> {
         self.ctx.layout(self.layer, name, f, tile)
     }
 
-    /// The label of any feature of a tile, whether or not the layer's filter selects it.
+    /// The label of any feature of a tile, whether or not the filters select it.
     #[cfg(feature = "label-reports")]
     pub fn label(&self, tf: &TileFeatures, index: usize) -> Option<LabelText> {
         use crate::expression::style::Layout;
         let style = LabelStyle::new(self.layer, self.ctx, &tf.tile);
-        let feature = self.ctx.prepare_feature(self.layer, tf, index, None)?;
+        let feature = self.ctx.prepare_feature(self.layer, tf, index, false)?;
         let row: Vec<Value> = [
             (Layout::TextField, style.has_text && style.text_field.is_none()),
             (Layout::TextFont, style.has_text && style.font.is_none()),

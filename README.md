@@ -68,7 +68,7 @@ canvas.getContext('2d')!.putImageData(new ImageData(image.data, image.width, ima
 
 ### Filtering a source
 
-`sourceFilters` hides features of a vector or GeoJSON source in every layer, without changing the layers' own filters. For example, draw [OpenHistoricalMap](https://www.openhistoricalmap.org/) in a given year:
+`sourceFilters` hides features of a vector or GeoJSON source in every layer, without changing the layers' own filters. The source and layer filters can each use either legacy syntax or expressions. A feature must pass both. For example, draw [OpenHistoricalMap](https://www.openhistoricalmap.org/) in a given year:
 
 ```ts
 const renderer = await MapRenderer.init(style, {
@@ -142,7 +142,7 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `symbolFadeDuration` | `0` | WASM only. Fade labels and icons between non-tiled views, in milliseconds. Use one persistent renderer per camera with a positive cache TTL. Draw sequentially and request another frame while `renderer.isFading` is true. The first view is settled. Rendering a tile or expiring the cache resets the history. |
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| ArrayBuffer \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Any other value rejects the render with a `TypeError`. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
 | `onResourceError` | unset (sessions: `console.warn`) | `({ url, kind, message }) => void`. Receives each downloaded resource that could not be read, such as an HTML page served instead of a tile. The map is still drawn, as if the resource were empty or missing. Throw to fail the renders that wait for it. Not called for `null` or for downloads that failed. |
-| `sourceFilters` | none | Filters of vector and GeoJSON sources by source ID, each added to the filter of every layer that draws the source. See [Filtering a source](#filtering-a-source). |
+| `sourceFilters` | none | Filters of vector and GeoJSON sources by source ID, evaluated independently of each layer's filter. See [Filtering a source](#filtering-a-source). |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `imageDecoder` | `'auto'` | `@ml2drender/wasm` only. Who decodes WebP and JPEG raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG raster tiles and image sources, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, non-RGB `VideoFrame` formats, and images the browser rejects use WASM in every mode. Other elevation tiles (PNG, JPEG, lossy or extended WebP) and sprites always do. |
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session, or a renderer with `onInvalidate`, keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
@@ -661,7 +661,7 @@ Each one fetches what it needs and resolves to a `RenderedImage` of all the styl
 
 All of them also accept two options:
 
-- `pixelRatio` (default 1): the output has CSS px × `pixelRatio` pixels.
+- `pixelRatio` (default 1): the output has CSS px × `pixelRatio` pixels. `@ml2drender/wasm` draws at most 2^29 − 1 pixels, about 23170 × 23170. Projected views are limited to 16384 pixels on each side, margin included.
 - `margin` (default 0): extra CSS px drawn on every side and then cropped, so that labels near the edge are placed as in a larger map. `renderTile` does not need it.
 
 The `renderTile` methods place labels so that tiles rendered separately join, like MapLibre Native's tile mode: a point label crossing a tile border is drawn whole in both tiles or in neither. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border. Each tile then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it (Planetiler's OpenMapTiles profile keeps 64–256 px for POIs and places). The other methods place labels for the image alone, as MapLibre GL JS does, so labels near a tile's border may differ from `renderView` of the same area.

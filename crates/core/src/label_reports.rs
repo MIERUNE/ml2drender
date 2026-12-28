@@ -50,7 +50,7 @@ pub enum LabelOutcome {
     NoRoom,
     /// `text-field` is empty for the feature.
     EmptyText,
-    /// The layer's filter does not select the feature.
+    /// The layer's or the source's filter does not select the feature.
     Filtered,
     /// The layer is not visible, or not at this zoom.
     LayerHidden,
@@ -341,7 +341,11 @@ mod tests {
 
     /// 2.8 px per degree of longitude, the image from -45 to 45 degrees.
     fn renderer(features: &[J], layers: &[J], projection: &str) -> Renderer {
-        let style = json!({"version":8,"glyphs":"/{fontstack}/{range}","projection":{"type":projection},
+        filtered_renderer(features, layers, projection, J::Null)
+    }
+
+    fn filtered_renderer(features: &[J], layers: &[J], projection: &str, source_filters: J) -> Renderer {
+        let style = json!({"version":8,crate::source_filters::PROPERTY:source_filters,"glyphs":"/{fontstack}/{range}","projection":{"type":projection},
             "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
             "layers":layers});
         let view = View { zoom: 1., width: 256, height: 256, tiled: false, ..View::tile(0, 0, 0, 256) };
@@ -385,6 +389,15 @@ mod tests {
         assert!(outcomes(&mut r, "ZZZ").is_empty());
         // Asking does not change what is drawn.
         assert_eq!(r.render().unwrap(), before);
+    }
+
+    #[test]
+    fn names_labels_hidden_by_a_source_filter() {
+        let features = [point("AAA", 0., "big"), point("BBB", 40., "small")];
+        let filters = json!({"s": ["==", ["get", "kind"], "big"]});
+        let mut r = filtered_renderer(&features, &[layer("l", json!({}))], "mercator", filters);
+        assert_eq!(outcomes(&mut r, "AAA")[0].1, LabelOutcome::Shown);
+        assert_eq!(outcomes(&mut r, "BBB")[0].1, LabelOutcome::Filtered);
     }
 
     #[test]

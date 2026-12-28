@@ -56,6 +56,22 @@ await checkSession(complete);
 await checkTransitions(complete);
 await checkResourceErrors((style, options) => MapRenderer.init(style, { ...options, wasm }), complete);
 
+// A picture beyond the 2 GiB of one Wasm allocation is rejected before it can crash the instance.
+{
+  const style: StyleSpecification = { version: 8, sources: {}, layers: [{ id: 'b', type: 'background' }] };
+  const view = { center: [0, 0] as [number, number], zoom: 1, width: 30_000, height: 30_000 };
+  const renderer = await MapRenderer.init(style, { wasm });
+  await assert.rejects(renderer.renderView(view), { name: 'RangeError', message: /30000 x 30000 device pixels/ });
+  await assert.rejects(renderer.renderView({ ...view, width: 11_586, height: 11_586, pixelRatio: 2 }), RangeError);
+  assert.equal((await renderer.renderView({ ...view, width: 8, height: 8 })).width, 8, 'the renderer still works');
+  const session = createMapSession({ wasm });
+  await session.submit({ style, view });
+  await assert.rejects(session.render(), RangeError);
+  await session.submit({ style, view: { ...view, width: 8, height: 8 } });
+  assert.equal((await session.render())?.image.width, 8);
+  session.dispose();
+}
+
 // A stationary pointer follows presentation even when only the resources changed.
 {
   const data = Promise.withResolvers<Uint8Array>();

@@ -5,6 +5,7 @@ mod filter;
 use crate::expression as ex;
 use crate::hash::HashMap;
 use crate::render::raster::LayerBlend;
+use crate::source_filters::{SourceFilter, SourceFilters};
 pub use ex::PropertyValue;
 use ex::style::Transition;
 use serde_json::Value as J;
@@ -32,6 +33,7 @@ pub struct Layer {
     pub icon_sort_plan: PlanSlot,
     pub text_field_plan: PlanSlot,
     pub spec: ex::style::Layer,
+    pub(crate) source_filter: Option<Rc<SourceFilter>>,
     pub filter_batch: Option<Rc<ex::plan::FilterGroup>>,
 }
 
@@ -40,6 +42,7 @@ impl Layer {
         index: usize,
         spec: ex::style::Layer,
         filter_batch: Option<Rc<ex::plan::FilterGroup>>,
+        filters: &SourceFilters,
     ) -> Self {
         // The opaque pass checks even hidden layers for a shader blend.
         let blend = match spec.layer_type().layer_blend_key() {
@@ -63,6 +66,7 @@ impl Layer {
             icon_sort_plan: Default::default(),
             text_field_plan: Default::default(),
             filter_batch,
+            source_filter: spec.source().and_then(|id| filters.get(id)).cloned(),
             spec,
         }
     }
@@ -92,7 +96,10 @@ impl std::ops::Deref for Layer {
 type StateReader = (usize, Option<ex::analysis::LayerGlobalStateKeys>);
 
 fn state_reader(index: usize, layer: &Layer) -> Option<StateReader> {
-    let keys = layer.global_state_keys();
+    let mut keys = layer.global_state_keys();
+    if let (Some(keys), Some(source)) = (&mut keys, &layer.source_filter) {
+        keys.filter.extend(source.state_keys.iter().cloned());
+    }
     keys.as_ref().is_none_or(|k| !k.is_empty()).then_some((index, keys))
 }
 
@@ -109,8 +116,7 @@ pub struct Style {
     pub(crate) next_bucket: usize,
     pub(crate) promote_ids: Rc<HashMap<String, crate::PromoteId>>,
     pub(crate) identity_proj: bool,
-    /// Already part of the layers' filters. Edits need them again.
-    pub(crate) source_filters: Option<Rc<crate::source_filters::SourceFilters>>,
+    pub(crate) source_filters: SourceFilters,
     // Only layers that read global state or could not be fully compiled.
     pub state_readers: Vec<StateReader>,
     // (layer index, placement group), in drawing order.
@@ -142,6 +148,10 @@ impl Style {
     }
 
     pub fn parse(json: J) -> Self {
+        Self::parse_with_filters(json, Default::default()).expect("no source filters")
+    }
+
+    pub(crate) fn parse_with_filters(json: J, filters: serde_json::Map<String, J>) -> Result<Self, crate::Error> {
         #[cfg(feature = "font-faces")]
         let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new);
         // The style VM reads the transitions of layer paint, but not those of `sky` and `light`.
@@ -150,10 +160,11 @@ impl Style {
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
         let (parsed, editor) = ex::style::Style::parse_lenient_with_editor(json);
         let parts = parsed.into_parts();
+        let source_filters = SourceFilters::compile(filters, parts.global_state)?;
         let atmosphere = parts
             .sky
             .map(|sky| Rc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light, atmosphere_timing)));
-        let (layers, symbols) = Self::prepare_layers(&parts.layers);
+        let (layers, symbols) = Self::prepare_layers(&parts.layers, &source_filters);
         let transition = parts.transition.unwrap_or_default();
         let state_readers = layers.iter().enumerate().filter_map(|(i, layer)| state_reader(i, layer)).collect();
         let sprites = parts
@@ -169,7 +180,7 @@ impl Style {
             .and_then(|root| root.get(ex::style::Projection::Type))
             .map(PropertyValue::global_state_keys)
             .unwrap_or_default();
-        Style {
+        Ok(Style {
             sprites,
             glyphs,
             #[cfg(feature = "font-faces")]
@@ -178,7 +189,7 @@ impl Style {
             next_bucket: layers.len(),
             promote_ids: Default::default(),
             identity_proj: false,
-            source_filters: None,
+            source_filters,
             layers,
             state_readers,
             symbols,
@@ -187,7 +198,7 @@ impl Style {
             atmosphere,
             editor,
             transition,
-        }
+        })
     }
 
     // Only the edited layer can change its inputs. Peers keep their indices
@@ -221,7 +232,7 @@ impl Style {
         }
         for &i in changes.inserted() {
             let spec = &editor.layers()[i];
-            let mut layer = Layer::prepare(self.next_layer, spec.clone(), None);
+            let mut layer = Layer::prepare(self.next_layer, spec.clone(), None, &self.source_filters);
             self.next_layer += 1;
             if let (Some(id), Some(name)) = (spec.source(), spec.source_layer()) {
                 layer.promote_id = self.promote_ids.get(id).map(|p| crate::promoted_key(p, name));
@@ -260,7 +271,10 @@ impl Style {
         self.layers.truncate(self.editor.as_ref().unwrap().layers().len());
     }
 
-    fn prepare_layers(compiled: &ex::style::CompiledLayers) -> (Vec<Layer>, Vec<(usize, usize)>) {
+    fn prepare_layers(
+        compiled: &ex::style::CompiledLayers,
+        filters: &SourceFilters,
+    ) -> (Vec<Layer>, Vec<(usize, usize)>) {
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         let filter_groups = compiled.filter_groups();
         let mut symbols = Vec::new();
@@ -268,7 +282,7 @@ impl Style {
             if spec.layer_type() == &ex::style::LayerType::Symbol {
                 symbols.push((index, spec.layout_zoom_group_index()));
             }
-            layers.push(Layer::prepare(index, spec, filter_batch.map(Rc::new)));
+            layers.push(Layer::prepare(index, spec, filter_batch.map(Rc::new), filters));
         }
         (layers, symbols)
     }
