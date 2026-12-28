@@ -1,8 +1,8 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   createCache, createMapSession, createMercatorMotion, fitMercatorBounds, MapRenderer, transformMercatorView,
-  type FeatureQueryResult, type InitOptions, type LayerEdit, type MapImage,
-  type RevisionToken, type SessionDiagnosticCode, type View,
+  type FeatureQueryResult, type FeatureState, type InitOptions, type LayerEdit, type MapImage, type RevisionToken,
+  type SessionDiagnosticCode, type View,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
@@ -65,6 +65,14 @@ async function pngResponse() {
 const utm = { type: 'ProjectedCRS', name: 'WGS 84 / UTM zone 54N' /* ... */ };
 // The CRS as registered with GL JS's `addProjection`, on the same tile grid.
 const crs = { name: 'EPSG:32654', projjson: utm, tileMatrixSet: { origin: [-2000000, 6000000] as [number, number], extentAtZoom0: 4000000 } };
+
+async function readonlyInputs(renderer: MapRenderer, center: readonly [number, number], featureState: readonly FeatureState[]) {
+  const utmRenderer = renderer.projected(crs);
+  const point = utmRenderer.project(center);
+  await renderer.renderTile({ z: 0, x: 0, y: 0 }, { featureState });
+  return point && utmRenderer.unproject(point);
+}
+void readonlyInputs;
 
 async function projectedPngs(renderer: MapRenderer): Promise<Uint8Array<ArrayBuffer>[]> {
   const utmRenderer = renderer.projected(crs);
