@@ -28,10 +28,12 @@ export type {
 } from '../../ml2drender/src/session.ts';
 export { type Attribution, projectedStyle } from '../../ml2drender/src/api.ts';
 export {
-  fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type MercatorTransform,
+  fitMercatorBounds, transformGlobeView, transformMercatorView,
+  type GlobeProjection, type GlobeTransform, type MercatorFitOptions, type MercatorTransform,
 } from '../../ml2drender/src/camera.ts';
 export {
-  createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
+  createGlobeMotion, createMercatorMotion,
+  type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
 } from '../../ml2drender/src/motion.ts';
 export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
 export {
