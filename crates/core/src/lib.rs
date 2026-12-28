@@ -3655,7 +3655,7 @@ impl Renderer {
     fn render_inner(
         &mut self,
         evict_before: Option<u64>,
-        animation: Option<(&mut symbol::fade::Fades, f64)>,
+        mut animation: Option<(&mut symbol::fade::Fades, f64)>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
         prepare: Option<(usize, OutputReservation)>,
     ) -> Result<FrameOutput, Error> {
@@ -3764,12 +3764,9 @@ impl Renderer {
                 }
             })
         };
-        // Reusing and replacing a frame require the same view and visible layers.
-        let can_retain = prepare.is_none()
-            && draw_warp.is_none()
-            && !capturing_scene
-            && settled_animations
-            && self.dirty_region_eligible(w, h);
+        // Check the view and visible layers once. Placement and drawing can still
+        // start fades, so only a settled result may become the next retained frame.
+        let can_retain = prepare.is_none() && settled_animations && self.dirty_region_eligible(w, h);
         if let Some(mut rf) = self.retained_frame.take()
             && can_retain
             && prefix.is_none()
@@ -3857,8 +3854,8 @@ impl Renderer {
             let (sw, sh) = out.as_ref().map_or((target.w, target.h), |o| (o.w, o.h));
             scene = Some(Scene::new(sw, sh));
         }
-        let mut retain_after = can_retain && target.px.len() == w * h;
-        let mut layer_max_pad: Vec<f64> = if retain_after {
+        let full_target = can_retain && target.px.len() == w * h;
+        let mut layer_max_pad = if full_target {
             let mut v = vec![0.0; self.style.layers.len()];
             for slot in v.iter_mut().take(start) {
                 *slot = f64::INFINITY;
@@ -3888,16 +3885,13 @@ impl Renderer {
                 .unwrap_or_else(|| self.place_symbols(placement_ctx.as_ref().unwrap_or(out_ctx), &mut frame))
         };
         let mut save = None;
-        if let Some((fades, time)) = animation {
+        if let Some((fades, time)) = &mut animation {
             // Keep the unfaded placement until a resource or the camera
             // changes. Fades::update still runs every frame.
             if (fades.stationary || (self.glyph_preview && fades.waiting_for_glyphs)) && fades.placed.is_none() {
                 fades.placed = Some(placed.clone());
             }
-            fades.update(time, out_ctx.transform.zoom, &self.style, &mut placed);
-            // Placement can start a fade on a previously settled view. A static
-            // draw immediately afterwards must not reuse its first frame.
-            retain_after &= !fades.pending;
+            fades.update(*time, out_ctx.transform.zoom, &self.style, &mut placed);
             // A direct Globe has no intermediate picture to restore. Other
             // warps and heatmaps can require extra compositing state.
             // Limit the saved premultiplied output to 16 MiB.
@@ -4331,9 +4325,8 @@ impl Renderer {
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }
-        // Only drawing the raster layers tells us whether a crossfade started.
-        // Reusing a snapshot of an active crossfade would freeze it.
-        let retain_after = retain_after && !raster_animation.as_ref().is_some_and(|(rf, _)| rf.pending);
+        let retain_after = full_target
+            && RetainedFrame::fades_settled(animation.map(|(f, _)| &*f), raster_animation.map(|(rf, _)| &*rf));
         if let Some(idx) = &mut index {
             idx.finish();
         }

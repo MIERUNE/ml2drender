@@ -313,6 +313,29 @@ fn starting_fade_clocks_on_a_retained_view_seeds_the_next_zoom() {
 }
 
 #[test]
+fn retention_waits_for_both_zoom_fades_in_either_order() {
+    for (raster_ms, symbol_ms) in [(100., 300.), (300., 100.)] {
+        let (mut r, zoomed, blue) = retained_zoom_fixture(raster_ms);
+        r.render_frame_ms(0, Some(0.), symbol_ms).unwrap();
+        r.set_view(zoomed);
+        r.needs();
+        r.provide("/tile/1/0/0", Some(&blue));
+        for ms in [100., 250.] {
+            let (_, pending) = r.render_frame_ms(0, Some(ms), symbol_ms).unwrap();
+            assert!(pending);
+            assert!(r.retained_rgba().is_none());
+        }
+        let (settled, pending) = r.render_frame_ms(0, Some(500.), symbol_ms).unwrap();
+        assert!(!pending);
+        // A draw entered during a symbol fade can require a further settled frame.
+        let (again, pending) = r.render_frame_ms(0, Some(550.), symbol_ms).unwrap();
+        assert!(!pending);
+        assert_eq!(again, settled);
+        assert_eq!(r.retained_rgba().unwrap().0, settled);
+    }
+}
+
+#[test]
 fn raster_crossfade_survives_retained_frames_and_offscreen_edits() {
     let (style, red, blue, view) = raster_fade_fixture(Some(300.0));
     let mut style: serde_json::Value = serde_json::from_str(&style).unwrap();
