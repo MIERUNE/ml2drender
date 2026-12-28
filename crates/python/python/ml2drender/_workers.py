@@ -300,6 +300,9 @@ class _Batch:
 
                 await worker.call(slot, deliver)
             finally:
+                # The core may need the URL again for another tile: that is a new request.
+                if slot.pending.get(url) is request:
+                    del slot.pending[url]
                 if download is not None:
                     await _release(self.downloads, [download])
 
@@ -351,7 +354,8 @@ async def _release(pending: dict[str, _Request[_T]], requests: list[_Request[_T]
     for request in requests:
         request.waiters -= 1
         if not request.waiters:
-            del pending[request.url]
+            if pending.get(request.url) is request:
+                del pending[request.url]
             if not request.task.done():
                 request.task.cancel()
                 abandoned.append(request.task)

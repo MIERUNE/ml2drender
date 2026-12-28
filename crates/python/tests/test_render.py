@@ -242,6 +242,37 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.data, second.data)
         self.assertEqual(first.data, (await renderer.render_view(view)).data)
 
+    async def test_tiles_of_one_url_do_not_wait_for_another_draw(self):
+        for max_workers in (0, 1, 2):
+            with self.subTest(max_workers=max_workers):
+                await self._draw_tiles_of_one_url(max_workers)
+
+    async def _draw_tiles_of_one_url(self, max_workers):
+        style = {
+            "version": 8,
+            "sources": {
+                "same": {"type": "vector", "tiles": ["test://same"]},
+                "own": {"type": "vector", "tiles": ["test://{z}/{x}/{y}"]},
+            },
+            "layers": [{"id": s, "type": "fill", "source": s, "source-layer": "a"} for s in ("same", "own")],
+        }
+        waiting = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def slow(url):
+            if url == "test://1/0/0":
+                waiting.set()
+                await proceed.wait()
+
+        renderer = ml2drender.MapRenderer(style, slow, max_workers=max_workers)
+        first = asyncio.create_task(renderer.render_tile(ml2drender.Tile(1, 0, 0, tile_size=512)))
+        await waiting.wait()
+        try:
+            await asyncio.wait_for(renderer.render_tile(ml2drender.Tile(1, 1, 1, tile_size=512)), 5)
+        finally:
+            proceed.set()
+            await first
+
     async def test_idle_core_moves_between_threads(self):
         style = copy.deepcopy(STYLE)
         style["sources"]["points"]["attribution"] = "© points"
