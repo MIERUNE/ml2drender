@@ -200,6 +200,23 @@ final class RenderTests: XCTestCase {
         await assertThrows({ try await invalid.render(box) }, renderFailed)
     }
 
+    func testAttributions() async throws {
+        let box = LngLatBox(west: 130, south: 32, east: 150, north: 42, size: 64)
+        let point: [String: Any] = ["type": "Point", "coordinates": [140, 37]]
+        for expected in [[], ["<b>点</b>\n& more"], ["a", "b"]] {
+            let ids = expected.indices.map(String.init)
+            let style = json([
+                "version": 8,
+                "sources": Dictionary(uniqueKeysWithValues: zip(ids, expected.map {
+                    ["type": "geojson", "data": point, "attribution": $0] as [String: Any]
+                })),
+                "layers": ids.map { ["id": $0, "type": "circle", "source": $0] },
+            ])
+            let image = try await MapRenderer(style: style).render(box)
+            XCTAssertEqual(image.attributions, expected)
+        }
+    }
+
     func testProjected() async throws {
         // Longitude/latitude: the point is in the middle of 130..150 E, 32..42 N.
         let datum: [String: Any] = ["ellipsoid": ["semi_major_axis": 6378137, "inverse_flattening": 298.257223563]]

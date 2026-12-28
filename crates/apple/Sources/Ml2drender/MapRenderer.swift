@@ -226,6 +226,10 @@ public struct RenderedImage: Sendable, Hashable {
     public let width: Int
     public let height: Int
     public let data: Data
+    /// Attributions of the sources that layers visible at the view's zoom draw, in drawing order: HTML or text, as the
+    /// style or the source's TileJSON declares it, so sanitize or escape it before adding it to a page. As in MapLibre
+    /// GL JS's attribution control, one that is part of another is left out.
+    public let attributions: [String]
 
     /// Lossless RGBA8 PNG.
     public func pngData() async throws -> Data {
@@ -445,12 +449,13 @@ public actor MapRenderer {
     }
 
     func draw(_ view: CoreView) async throws -> RenderedImage {
-        let data = try await run(view, exportSource: nil)
+        let (data, attributions) = try await run(view, exportSource: nil)
         let (width, height) = (jsRound(Double(view.width) * view.pixelRatio), jsRound(Double(view.height) * view.pixelRatio))
-        return RenderedImage(width: Int(width), height: Int(height), data: data)
+        return RenderedImage(width: Int(width), height: Int(height), data: data, attributions: attributions)
     }
 
-    func run(_ view: CoreView, exportSource: String?) async throws -> Data {
+    /// The image and its attributions, or the tile of `exportSource` and nothing.
+    func run(_ view: CoreView, exportSource: String?) async throws -> (Data, [String]) {
         try Task.checkCancellation()
         let slot = try acquire()
         lastTicket += 1
@@ -500,7 +505,9 @@ public actor MapRenderer {
             // Keep the tiles of every render in progress (the first ticket is the oldest).
             let oldest = tickets[0]
             coreFailed = true
-            return try exportSource == nil ? core.render(retaining: oldest) : core.exportTile(retaining: oldest)
+            guard exportSource == nil else { return (try core.exportTile(retaining: oldest), []) }
+            let attributions = try core.attributions()
+            return (try core.render(retaining: oldest), attributions)
         } catch {
             // Only discard the core if a native call itself failed and may have left it inconsistent.
             if coreFailed, current === slot { current = nil }
@@ -714,7 +721,7 @@ public struct ProjectedRenderer: Sendable {
     public func getTile(_ tile: SourceTile) async throws -> Data {
         guard !tile.source.isEmpty else { throw invalid("source must be a source id") }
         let box = try coreBox(projjson: projjson, bbox: self.tile(tile.z, tile.x, tile.y).bbox, width: 512, height: 512, pixelRatio: 1, margin: 0)
-        return try await renderer.run(box, exportSource: tile.source)
+        return try await renderer.run(box, exportSource: tile.source).0
     }
 
     /// The style (JSON) for MapLibre GL JS to draw in the CRS (registered with `addProjection` as `crs.name`) from

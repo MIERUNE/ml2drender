@@ -199,6 +199,16 @@ pub unsafe extern "C" fn ml2d_renderer_set_ticket(r: *mut Renderer, ticket: u64)
     unsafe { &mut *r }.set_ticket(ticket);
 }
 
+/// The attributions of the sources drawn in the view (see `Renderer::attributions`), separated by U+0000.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_attributions(r: *mut Renderer) -> Ml2dBytes {
+    let r = unsafe { &*r };
+    bytes_result(|| Ok(r.attributions().join("\0").into_bytes()))
+}
+
 /// The URLs still needed, newline-separated; empty when the renderer is ready.
 ///
 /// # Safety

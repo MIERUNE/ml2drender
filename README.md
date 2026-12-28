@@ -543,6 +543,7 @@ A `RenderedImage` has:
 
 - `width` and `height`.
 - `data`: row-major RGBA pixels in a `Uint8ClampedArray`.
+- `attributions`: the attributions of the sources that layers visible at the view's zoom draw, in drawing order, for you to show with the image. Each is the `attribution` of the source in the style, else of its TileJSON, and may be HTML: sanitize or escape it before adding it to a page. As in MapLibre GL JS's attribution control, one that is part of another is left out.
 - `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). WebP is about 30% smaller than PNG.
 - `toJpeg(quality)`: a promise of a JPEG. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
 

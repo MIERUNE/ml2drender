@@ -44,6 +44,7 @@ export type {
 interface NativeRenderer {
   setView(view: CoreView): void;
   screenCamera(): ScreenCamera | null;
+  attributions(): string[];
   enableFeatureQueries(): void;
   takeFeatureIndex(): FeatureIndex;
   /** Throws for a CRS the renderer does not support. */
@@ -135,15 +136,17 @@ class NativeBackend implements Backend {
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
     let camera: ScreenCamera | undefined;
     let index: FeatureIndex | undefined;
+    let attributions: string[] = [];
     const bytes = await this.#enqueue(
       view, null, state ?? { globalState: null, featureState: null }, signal, async (native) => {
         if (frame) camera = native.screenCamera() ?? undefined;
+        attributions = native.attributions();
         const pixels = await native.render(0);
         if (this.#queryable) index = native.takeFeatureIndex();
         return pixels;
       },
     );
-    return { bytes, isLoading: false, isFading: false, camera, index };
+    return { bytes, isLoading: false, isFading: false, attributions, camera, index };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {

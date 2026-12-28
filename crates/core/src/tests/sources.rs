@@ -689,3 +689,65 @@ fn coverage_limits_geojson_maxzoom_and_tile_size() {
     assert_eq!(tiles.iter().filter(|t| t.wrap == 0).count(), 2);
     assert_eq!(tiles.iter().filter(|t| t.wrap == 1).count(), 2);
 }
+
+#[test]
+fn attributions_are_those_of_the_layers_visible_at_the_zoom() {
+    let point = serde_json::json!({"type":"Point","coordinates":[0,0]});
+    let geojson = |attribution: &str| serde_json::json!({"type":"geojson","data":point,"attribution":attribution});
+    let circle = |id: &str, source: &str| serde_json::json!({"id":id,"type":"circle","source":source});
+    let line = |id: &str| serde_json::json!({"id":id,"type":"line","source":id,"source-layer":"a"});
+    let mut hidden = circle("hidden", "hidden");
+    hidden["layout"] = serde_json::json!({"visibility":"none"});
+    let mut close = circle("close", "close");
+    close["minzoom"] = 5.into();
+    let style = serde_json::json!({
+        "version": 8,
+        "sources": {
+            "part": geojson("OSM"), "whole": geojson(" <a href='x'>© OSM\n</a> "), "again": geojson("OSM"),
+            "blank": geojson(" "), "hidden": geojson("hidden"), "close": geojson("close"), "unused": geojson("unused"),
+            "doc": {"type":"vector","url":"/doc"},
+            "own": {"type":"vector","url":"/own","attribution":"style"},
+        },
+        "layers": [
+            {"id":"bg","type":"background"}, line("own"), circle("part", "part"), circle("whole", "whole"), line("doc"),
+            circle("again", "again"), circle("blank", "blank"), hidden, close, circle("whole2", "whole"),
+        ],
+    });
+    let mut r = Renderer::new(&style.to_string(), View::tile(1, 0, 0, 512)).unwrap();
+    assert_eq!(r.attributions(), ["<a href='x'>© OSM\n</a>"]);
+    for url in ["/doc", "/own"] {
+        r.provide(url, Some(br#"{"tiles":["/{z}/{x}/{y}"],"attribution":"TileJSON"}"#));
+    }
+    assert_eq!(r.attributions(), ["style", "<a href='x'>© OSM\n</a>", "TileJSON"]);
+    r.set_view(View::tile(5, 0, 0, 512));
+    assert_eq!(r.attributions(), ["style", "<a href='x'>© OSM\n</a>", "TileJSON", "close"]);
+}
+
+#[test]
+fn a_change_of_the_attribution_keeps_the_tiles() {
+    let layers = r#""layers":[{"id":"r","type":"raster","source":"r"}]"#;
+    let view = View::tile(0, 0, 0, 512);
+    let png = encode_png(&[255; 16], 2, 2).unwrap();
+    // In the style, beside inline tiles.
+    let style = |a: &str| {
+        format!(r#"{{"version":8,"sources":{{"r":{{"type":"raster","tiles":["/t"],"attribution":"{a}"}}}},{layers}}}"#)
+    };
+    let mut r = Renderer::new(&style("a"), view).unwrap();
+    assert_eq!(r.needs()[0].url, "/t");
+    r.provide("/t", Some(&png));
+    r.set_style(&style("b")).unwrap();
+    assert!(r.needs().is_empty());
+    assert_eq!(r.attributions(), ["b"]);
+    // In a refreshed TileJSON.
+    let style = format!(r#"{{"version":8,"sources":{{"r":{{"type":"raster","url":"/doc"}}}},{layers}}}"#);
+    let doc = |a: &str| format!(r#"{{"tiles":["/t"],"attribution":"{a}"}}"#);
+    let mut r = Renderer::new(&style, view).unwrap();
+    r.provide("/doc", Some(doc("a").as_bytes()));
+    assert_eq!(r.needs()[0].url, "/t");
+    r.provide("/t", Some(&png));
+    r.expire();
+    r.provide("/doc", Some(doc("b").as_bytes()));
+    assert!(r.needs().is_empty());
+    assert_eq!(r.stale(), [Resource { url: "/t".into() }]);
+    assert_eq!(r.attributions(), ["b"]);
+}

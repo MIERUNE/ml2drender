@@ -98,6 +98,11 @@ impl Renderer {
         self.0.set_ticket(ticket);
     }
 
+    /// The attributions of the sources drawn in the view (see `ml2drender::Renderer::attributions`).
+    fn attributions(&self) -> Vec<&str> {
+        self.0.attributions()
+    }
+
     /// URLs of the resources still needed before `render`.
     fn needs(&self) -> Vec<String> {
         self.0.needs().into_iter().map(|r| r.url).collect()

@@ -281,6 +281,13 @@ export interface RenderedImage {
   height: number;
   /** Row-major, 8-bit RGBA pixels. */
   data: Uint8ClampedArray<ArrayBuffer>;
+  /**
+   * Attributions of the sources that layers visible at the view's zoom draw, in drawing order: HTML or text, as the
+   * style or the source's TileJSON declares it, so sanitize or escape it before adding it to a page. As in MapLibre
+   * GL JS's attribution control, one that is part of another is left out.
+   * While `isLoading`, some can be missing.
+   */
+  readonly attributions: readonly string[];
   /** Whether this frame was drawn with missing resources (progressive mode with `onInvalidate`). */
   readonly isLoading: boolean;
   /** Whether this frame needs another render to advance symbol or raster fades. */
@@ -402,6 +409,7 @@ export interface RenderResult {
   bytes: Uint8Array<ArrayBuffer>;
   isLoading: boolean;
   isFading: boolean;
+  attributions: string[];
   camera?: ScreenCamera;
   index?: FeatureIndex;
 }
@@ -1041,12 +1049,12 @@ export abstract class BaseMapRenderer {
 }
 
 export function renderedImage(backend: Backend, view: CoreView | CoreBox, result: RenderResult): RenderedImage {
-  const { bytes, isLoading, isFading } = result;
+  const { bytes, isLoading, isFading, attributions } = result;
   const width = Math.round(view.width * view.pixelRatio);
   const height = Math.round(view.height * view.pixelRatio);
   const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return {
-    width, height, data, isLoading, isFading,
+    width, height, data, attributions, isLoading, isFading,
     toPng: async () => backend.encode(bytes, width, height, 'png'),
     toWebp: async () => backend.encode(bytes, width, height, 'webp'),
     toJpeg: async (quality) => {
