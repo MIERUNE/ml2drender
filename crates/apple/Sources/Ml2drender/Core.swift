@@ -87,6 +87,12 @@ final class Core {
         }
     }
 
+    /// Those of the sources drawn in the view, once no resources are needed.
+    func attributions() throws -> [String] {
+        let list = try take(ml2d_renderer_attributions(handle))
+        return list.isEmpty ? [] : list.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+    }
+
     /// Keeps the tiles of renders with tickets from `oldest` on.
     func render(retaining oldest: UInt64) throws -> Data { try take(ml2d_renderer_render(handle, oldest)) }
 

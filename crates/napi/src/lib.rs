@@ -285,6 +285,12 @@ impl Renderer {
         with(self.shared()?, |r| r.trim_tiles(keep_parent))
     }
 
+    /// The attributions of the sources drawn in the view (see `ml2drender::Renderer::attributions`).
+    #[napi]
+    pub fn attributions(&self) -> Result<Vec<String>> {
+        with(self.shared()?, |r| r.attributions().into_iter().map(str::to_owned).collect())
+    }
+
     /// URLs of the resources still needed before `render`.
     #[napi(ts_return_type = "Promise<string[]>")]
     pub fn needs(&self) -> Result<AsyncTask<Needs>> {

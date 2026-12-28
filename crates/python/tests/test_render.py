@@ -232,6 +232,14 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await ml2drender.MapRenderer(style, source_filters={"points": ["unknown"]}).render_view(view)
 
+    async def test_attributions(self):
+        style = copy.deepcopy(STYLE)
+        style["sources"]["points"]["data"] = {"type": "Point", "coordinates": [140, 37]}
+        view = ml2drender.View((140, 37), 3, 8, 8)
+        self.assertEqual((await ml2drender.MapRenderer(style).render_view(view)).attributions, ())
+        style["sources"]["points"]["attribution"] = "<b>点</b>\n& more"
+        self.assertEqual((await ml2drender.MapRenderer(style).render_view(view)).attributions, ("<b>点</b>\n& more",))
+
     async def test_projected(self):
         # Longitude/latitude: the point is in the middle of 130..150 E, 32..42 N.
         longlat = {

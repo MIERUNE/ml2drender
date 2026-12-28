@@ -177,6 +177,7 @@ interface WasmExports extends CacheExports {
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
+  renderer_attributions?(handle: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
@@ -650,6 +651,7 @@ class WasmBackend implements Backend {
     let index: FeatureIndex | undefined;
     let fading = false;
     let loading = false;
+    let attributions: string[] = [];
     const bytes = await this.run(
       view,
       new Uint8Array(),
@@ -660,6 +662,8 @@ class WasmBackend implements Backend {
         this.isLoading = isLoading;
       },
       (handle, oldest) => {
+        // Before the image takes the output buffer.
+        attributions = this.wasm.renderer_attributions?.(handle) ? outputText(this.wasm).split('\0') : [];
         const result = (this.onInvalidate || this.fadeDuration || nowMs !== undefined) && !view.tiled
           ? this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), this.fadeDuration)
             ?? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? (nowMs ?? performance.now()) / this.fadeDuration : NaN)
@@ -671,7 +675,7 @@ class WasmBackend implements Backend {
         return result;
       },
     );
-    return { bytes, isLoading: loading, isFading: fading, camera, index };
+    return { bytes, isLoading: loading, isFading: fading, attributions, camera, index };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {

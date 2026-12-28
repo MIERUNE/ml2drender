@@ -660,6 +660,18 @@ pub unsafe extern "C" fn renderer_provide_part(
     unsafe { &mut *r }.provide_part(&url, unsafe { bytes(data_ptr, data_len) }, total);
 }
 
+/// The attributions of the sources drawn in the view (see `Renderer::attributions`), separated by U+0000 in the
+/// output buffer. Returns their number.
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_attributions(r: *const Renderer) -> u32 {
+    let attributions = unsafe { &*r }.attributions();
+    set_out(attributions.join("\0").into_bytes());
+    attributions.len() as u32
+}
+
 /// Returns 1 with RGBA in the output buffer, or 0 with an error message. Keeps the tiles of
 /// tickets `oldest` and later (see `renderer_set_ticket`).
 ///
