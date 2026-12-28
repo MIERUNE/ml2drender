@@ -126,7 +126,7 @@ type HostMessage =
       readonly geometry?: QueryGeometry;
       readonly options?: FeatureQueryOptions;
     }
-  | { readonly type: 'resource'; readonly id: number; readonly bytes: Uint8Array<ArrayBuffer> | null; readonly error?: string }
+  | { readonly type: 'resource'; readonly id: number; readonly bytes: Awaited<ReturnType<ResourceLoader>>; readonly error?: string }
   | { readonly type: 'dispose' };
 
 type WorkerMessage =
