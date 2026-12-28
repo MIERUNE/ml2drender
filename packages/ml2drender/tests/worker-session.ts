@@ -237,4 +237,126 @@ const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0
   }
 }
 
+// The worker may have applied a submission before its reply reaches the host.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true }));
+  const worker = createWorkerSession(port1);
+  const first = { style: dotStyle(0), view };
+  const next = { style: dotStyle(20), view };
+  try {
+    await worker.submit(first);
+    const frame = (await worker.render())!;
+    const pending = worker.submit(next);
+    assert.equal(worker.presentFrame(frame, () => assert.fail('unconfirmed revision')), false);
+    await pending;
+    assert.equal(worker.presented.getSnapshot(), undefined);
+    const current = (await worker.render())!;
+    let wakes = 0;
+    worker.subscribe(() => { wakes++; });
+    for (const candidate of [next, { ...next, view: { ...view, width: -1 } }]) {
+      const before = wakes;
+      const result = worker.submit(candidate);
+      assert.equal(worker.presentFrame(current, () => assert.fail('await the reply')), false);
+      assert.equal((await result).status, candidate === next ? 'unchanged' : 'rejected');
+      assert.equal(wakes, before + 1);
+    }
+    let submitted: ReturnType<typeof worker.submit> | undefined;
+    assert.ok(worker.presentFrame(current, () => { submitted = worker.submit(first); }));
+    await submitted;
+    const shown = worker.presented.getSnapshot()!;
+    assert.deepEqual(await shown.project([0, 0]), [64, 32]);
+    assert.equal((await shown.queryRenderedFeatures([84, 32])).features.length, 1);
+
+    const off = worker.presented.subscribe(map => {
+      if (map && map !== shown) throw new Error('observer failed');
+    });
+    let observed;
+    worker.presented.subscribe(map => { observed = map; });
+    const latest = (await worker.render())!;
+    assert.throws(() => worker.presentFrame(latest, () => {}), /observer failed/);
+    assert.equal(observed, worker.presented.getSnapshot());
+    off();
+
+    const retry = (await worker.render())!;
+    const beforeThrow = worker.presented.getSnapshot()!;
+    assert.throws(() => worker.presentFrame(retry, () => {
+      submitted = worker.submit(next);
+      throw new Error('draw failed');
+    }), /draw failed/);
+    assert.equal((await submitted!).status, 'applied');
+    assert.equal(worker.presented.getSnapshot(), beforeThrow);
+    assert.equal((await beforeThrow.queryRenderedFeatures([64, 32])).features.length, 1);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Measure source reads at the structured clone boundary, not just inside Wasm.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, overlayErrorPolicy: 'retain-last-valid' }));
+  const worker = createWorkerSession(port1);
+  let reads = 0;
+  function counted(x: number) {
+    const style = dotStyle(x);
+    const source = style.sources.point;
+    assert.ok(source.type === 'geojson');
+    const data = source.data;
+    Object.defineProperty(source, 'data', { enumerable: true, get() { reads++; return data; } });
+    return style;
+  }
+  const token = Symbol('v1');
+  const sourceVersions = { point: token };
+  const snapshot = (x: number) => ({ style: counted(x), view, sourceVersions });
+  const overlay = (scope: string, x: number) => ({ scope, style: counted(x), sourceVersions });
+  try {
+    await worker.submit(snapshot(0));
+    assert.equal(reads, 1);
+    const result = await worker.submit({ ...snapshot(0), overlays: [overlay('a', 10), overlay('b', 20)] });
+    assert.equal(result.status, 'applied');
+    assert.equal(reads, 3, 'only the new scopes cross the port');
+    const reordered = { ...snapshot(0), overlays: [overlay('b', 20), overlay('a', 10)] };
+    await worker.submit(reordered);
+    assert.equal(reads, 3, 'same tokens follow scopes');
+    const pans = [1, 2, 3].map(lng => worker.submit({ ...reordered, view: { ...view, center: [lng, 0] } }));
+    await Promise.all(pans);
+    assert.equal(reads, 3, 'rapid pans can share the last confirmed sources');
+    const rejected = await worker.submit({ ...snapshot(10), sourceVersions: { point: 2 }, view: { ...view, width: -1 } });
+    assert.equal(rejected.status, 'rejected');
+    await worker.submit({ ...snapshot(10), sourceVersions: { point: 2 } });
+    assert.equal(reads, 5, 'a rejected token cannot vouch for data');
+    await worker.submit({ style: counted(20), view });
+    await worker.submit({ ...snapshot(20), sourceVersions: { point: 2 } });
+    assert.equal(reads, 7, 'omitting a token breaks reuse');
+    const removed = worker.submit({ style: { version: 8, sources: {}, layers: [] }, view });
+    const restored = worker.submit({ ...snapshot(-20), sourceVersions: { point: 2 } });
+    await Promise.all([removed, restored]);
+    assert.equal(reads, 8, 'a pending removal breaks reuse');
+    const frame = (await worker.render())!;
+    const red = (x: number) => frame.image.data[(32 * 128 + x) * 4];
+    assert.equal(red(44), 0x70);
+    assert.equal(red(84), 0xea);
+
+    const invalid = overlay('pins', 10);
+    invalid.style.layers = [{ id: 'marker', type: 'circle', source: 'point', paint: { 'circle-radius': -1 } }];
+    const base = { style: { version: 8 as const, sources: {}, layers: [] }, view };
+    const failure = await worker.submit({ ...base, overlays: [invalid] });
+    assert.ok(failure.status === 'applied' && failure.diagnostics[0]?.recovery === 'omitted');
+    const repaired = await worker.submit({ ...base, overlays: [overlay('pins', 10)] });
+    assert.ok(repaired.status === 'applied' && !repaired.diagnostics.length);
+    assert.equal(reads, 9, 'a repaired overlay can reuse its own captured source');
+    const fixed = (await worker.render())!;
+    assert.equal(fixed.image.data[(32 * 128 + 74) * 4], 0x70);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
 console.log('ok: worker-session');

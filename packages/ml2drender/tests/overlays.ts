@@ -143,6 +143,40 @@ async function checkRecovery(create: Create) {
   }
 }
 
+// A previously valid circle cannot be retained when the new base supplies raster tiles.
+async function checkBorrowedRecovery(create: Create) {
+  const session = create({ overlayErrorPolicy: 'retain-last-valid' });
+  const geo = { ...points(0, 'red'), layers: [] };
+  const raster: StyleSpecification = {
+    version: 8, sources: { points: { type: 'raster', tiles: ['test://r/{z}/{x}/{y}'] } }, layers: [],
+  };
+  const overlay = (color: string): MapOverlay => ({
+    scope: 'pins', baseSources: ['points'], style: { sources: {}, layers: [
+      { id: 'dot', type: 'circle', source: 'points', paint: { 'circle-color': color } },
+    ] },
+  });
+  try {
+    const initial = { view, style: geo, overlays: [overlay('red')] };
+    assert.equal((await session.submit(initial)).status, 'applied');
+    // A changed but compatible source still allows fallback.
+    const compatible = { ...points(11.25, 'red'), layers: [] };
+    const broken = { ...overlay('red'), featureState: [{ source: '', id: 1, state: {} }] };
+    const retained = await session.submit({ view, style: compatible, overlays: [broken] });
+    assert.ok(retained.status === 'applied' && retained.diagnostics[0]?.recovery === 'retained');
+    assert.deepEqual(await sample(session, 80), [red]);
+    for (const color of ['blue', 'red', 'red']) {
+      const result = await session.submit({ view, style: raster, overlays: [overlay(color)] });
+      assert.ok(result.status === 'applied' || result.status === 'unchanged');
+      assert.deepEqual(result.diagnostics.map(d => [d.scope, d.code, d.recovery]), [['pins', 'invalid', 'omitted']]);
+    }
+    const restored = await session.submit(initial);
+    assert.ok(restored.status === 'applied' && !restored.diagnostics.length);
+    assert.deepEqual(await sample(session, 64), [red]);
+  } finally {
+    session.dispose();
+  }
+}
+
 /** An overlay that stays invalid costs nothing while the rest of the map changes. */
 async function checkFailureReuse() {
   let checks = 0, reads = 0, trap = false;
@@ -238,6 +272,7 @@ export async function checkOverlays(create: Create) {
   await checkReorder();
   await checkFailureReuse();
   await checkRecovery(create);
+  await checkBorrowedRecovery(create);
   checkReuse();
   const session = create({ cache: { ttlMs: 0 } });
   const state = { selected: true };

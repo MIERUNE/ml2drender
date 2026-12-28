@@ -2,8 +2,8 @@ import { resourceBytes, type Attribution, type InitOptions, type ReadonlyView, t
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
 import type { MapOverlay } from './overlays.ts';
 import type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry } from './query.ts';
-import type {
-  DisplayFrame, MapFrame, MapSession, MapSnapshot, RevisionToken, SubmitOutcome,
+import {
+  notifyAll, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RevisionToken, type SubmitOutcome,
 } from './session.ts';
 
 type ResourceLoader = NonNullable<InitOptions['loadResource']>;
@@ -53,10 +53,14 @@ export interface WorkerPresentedMapStore {
  */
 export interface WorkerMapSession {
   readonly presented: WorkerPresentedMapStore;
+  /** Matching sourceVersions skip transfer of sources confirmed by the worker. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
   subscribe(invalidate: () => void): () => void;
   render(nowMs?: number): Promise<MapFrame | undefined>;
+  /** While a submission is unresolved, returns false without drawing and schedules
+   * another invalidation once the worker has confirmed the active revision. */
   presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
+  /** Same revision checks as presentFrame, with synchronous access to the software image. */
   present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
   /** Detach listeners, reject pending RPCs, and notify the worker to dispose its session.
    * Caller remains responsible for calling `worker.terminate()` or `port.close()`. Safe to repeat. */
@@ -166,7 +170,7 @@ function encodeVersions(
   symbols: Map<symbol, string>,
 ): Record<string, string | number> | undefined {
   if (!versions) return undefined;
-  const out: Record<string, string | number> = {};
+  const out: Record<string, string | number> = Object.create(null);
   for (const [k, v] of Object.entries(versions)) {
     if (typeof v === 'symbol') {
       let id = symbols.get(v);
@@ -184,26 +188,41 @@ function encodeVersions(
   return out;
 }
 
-function encodeSnapshot(snapshot: MapSnapshot, symbols: Map<symbol, string>): MapSnapshot {
-  const baseVersions = encodeVersions(snapshot.sourceVersions, symbols);
-  let overlays = snapshot.overlays;
-  if (overlays?.some(o => o.sourceVersions)) {
-    overlays = overlays.map((o): MapOverlay =>
-      o.sourceVersions ? { ...o, sourceVersions: encodeVersions(o.sourceVersions, symbols) } : o,
-    );
-  }
-  if (baseVersions === snapshot.sourceVersions && overlays === snapshot.overlays) return snapshot;
-  return {
-    ...snapshot,
-    ...(baseVersions ? { sourceVersions: baseVersions } : {}),
-    ...(overlays ? { overlays } : {}),
-  };
-}
+// Only the worker owns source data. The host remembers the tokens it acknowledged,
+// separately for the base (undefined) and each overlay scope.
+type SentVersions = Map<string | undefined, Map<string, string | number>>;
 
-function notifyAll<T extends unknown[]>(set: Set<(...args: T) => void>, ...args: T): void {
-  for (const fn of [...set]) {
-    if (set.has(fn)) fn(...args);
+function encodeSnapshot(snapshot: MapSnapshot, symbols: Map<symbol, string>, confirmed: SentVersions) {
+  const sent: SentVersions = new Map();
+  const shared: SentVersions = new Map();
+  function encode<T extends MapSnapshot | MapOverlay>(fragment: T, scope?: string): T {
+    const sourceVersions = encodeVersions(fragment.sourceVersions, symbols);
+    if (!sourceVersions) return fragment;
+    const sources = fragment.style?.sources;
+    const previous = confirmed.get(scope);
+    const versions = new Map<string, string | number>();
+    let compact: Record<string, unknown> | undefined;
+    if (sources && typeof sources === 'object' && !Array.isArray(sources)) {
+      for (const [id, token] of Object.entries(sourceVersions)) {
+        if (token === undefined || !Object.hasOwn(sources, id) || sources[id] === undefined) continue;
+        versions.set(id, token);
+        if (Object.is(previous?.get(id), token)) {
+          // Keep the source ID so captureStyle can resolve the token. If that fails,
+          // the non-finite placeholder makes capture reject the declaration.
+          compact ??= { ...sources };
+          compact[id] = NaN;
+          if (!shared.has(scope)) shared.set(scope, new Map());
+          shared.get(scope)!.set(id, token);
+        }
+      }
+    }
+    if (versions.size) sent.set(scope, versions);
+    return { ...fragment, sourceVersions, ...(compact && { style: { ...fragment.style, sources: compact } }) };
   }
+  const base = encode(snapshot);
+  const encoded = base.overlays?.some(o => o.sourceVersions)
+    ? { ...base, overlays: base.overlays.map(o => encode(o, o.scope)) } : base;
+  return { encoded, sent, shared };
 }
 
 function noWorkerEncode(): Promise<Uint8Array<ArrayBuffer>> {
@@ -231,11 +250,17 @@ export function createWorkerSession(
   let nextId = 0;
   let disposed = false;
   let presenting = false;
+  let submissions = 0;
+  let skipped = false;
+  let confirmed: SentVersions = new Map();
+  let duringCommit: Array<Extract<HostMessage, { id: number }>> | undefined;
   let latestRevision = 0;
   let displayed: WorkerPresentedMap | undefined;
 
-  function send(payload: HostMessage, transfer?: Transferable[]) {
-    if (transfer?.length) endpoint.postMessage(wrap(payload), transfer);
+  function send(payload: HostMessage) {
+    // A submit inside commit must reach the worker after the presentation.
+    // Capture even these reentrant calls synchronously, before user code can mutate them.
+    if (duringCommit && 'id' in payload) duringCommit.push(structuredClone(payload));
     else endpoint.postMessage(wrap(payload));
   }
 
@@ -414,19 +439,64 @@ export function createWorkerSession(
   endpoint.start?.();
   send({ type: 'init', hasHostLoader: !!loadResource });
 
+  async function submit(next: MapSnapshot): Promise<SubmitOutcome> {
+    if (disposed) return { status: 'disposed' };
+    const { encoded, sent, shared } = encodeSnapshot(next, symbols, confirmed);
+    // During a burst of pans, reuse only tokens shared by the last acknowledgement
+    // and every intervening submission. A removal or an unversioned source breaks it.
+    confirmed = shared;
+    submissions++;
+    try {
+      const outcome = await rpc<SubmitOutcome>(id => send({ type: 'submit', id, snapshot: encoded }));
+      if (submissions === 1 && (outcome.status === 'applied' || outcome.status === 'unchanged')) {
+        confirmed = sent;
+      }
+      return outcome;
+    } finally {
+      if (--submissions === 0 && skipped) {
+        skipped = false;
+        // Even unchanged and rejected declarations need a retry after a skipped draw.
+        queueMicrotask(() => notifyAll(listeners));
+      }
+    }
+  }
+
+  function flushDeferred() {
+    const deferred = duringCommit!;
+    duringCommit = undefined;
+    if (disposed) return;
+    for (const message of deferred) {
+      try {
+        send(message);
+      } catch (error) {
+        pending.get(message.id)?.reject(error);
+        pending.delete(message.id);
+      }
+    }
+  }
+
   function presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean {
     const meta = frames.get(frame);
     if (!meta || disposed || presenting || meta.revision !== latestRevision) return false;
     if (displayed && meta.sequence <= displayed.sequence) return false;
+    if (submissions) {
+      skipped = true;
+      return false;
+    }
     presenting = true;
     try {
-      const result: unknown = commit();
-      if (result != null && typeof (result as PromiseLike<unknown>).then === 'function') {
-        throw new TypeError('The display commit must be synchronous');
+      duringCommit = [];
+      try {
+        const result: unknown = commit();
+        if (result != null && typeof (result as PromiseLike<unknown>).then === 'function') {
+          throw new TypeError('The display commit must be synchronous');
+        }
+        if (disposed) return false;
+        send({ type: 'present', sequence: meta.sequence });
+        displayed = makePresented(frame);
+      } finally {
+        flushDeferred();
       }
-      if (disposed) return false;
-      displayed = makePresented(frame);
-      send({ type: 'present', sequence: meta.sequence });
       notifyAll(observers, displayed);
       return true;
     } finally {
@@ -449,11 +519,7 @@ export function createWorkerSession(
         return () => { observers.delete(notify); };
       },
     }),
-    submit(next) {
-      if (disposed) return Promise.resolve({ status: 'disposed' });
-      const encoded = encodeSnapshot(next, symbols);
-      return rpc<SubmitOutcome>(id => send({ type: 'submit', id, snapshot: encoded }));
-    },
+    submit,
     subscribe(invalidate) {
       const fn = () => invalidate();
       if (!disposed) listeners.add(fn);
@@ -476,6 +542,8 @@ export function createWorkerSession(
       endpoint.removeEventListener('messageerror', onEndpointError);
       listeners.clear();
       rejectAll(new Error('Worker session is disposed'));
+      confirmed.clear();
+      symbols.clear();
       seqToToken.clear();
       try {
         if (displayed) {
