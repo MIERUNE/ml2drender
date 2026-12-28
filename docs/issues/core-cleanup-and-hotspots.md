@@ -73,6 +73,29 @@ These refactors reduce ongoing maintenance cost and prepare the core for [ADR 00
 2. **Consolidate pixel-retention state machines and duplicated layer dispatch.** Four separate mechanisms hold premultiplied pixels or output reservations (`PreparedBase`, `Fades::background`, `RetainedFrame` and `FrameSpace`/`OutputReservation`) with inconsistent memory accounting. Likewise, `render_inner` (765 lines) and `render_dirty_regions` (278 lines) duplicate the `LayerType` draw switch and query/unpremultiply epilogues (including running `draw_raster` / `resolve_fades` per dirty rect), while `render/mod.rs` and `render/line.rs` duplicate `query_*` and `query_*_subset` loops and `render/dem.rs` duplicates scalar sampling loops.
 3. **Move shared host geometry and `toStyle` into `crates/core` and close binding parity gaps.** `tileView`, `fitLngLat`, `fitSize` and `toStyle` are hand-ported across TypeScript (`api.ts`), Python (`__init__.py`) and Swift (`MapRenderer.swift`), already producing behavioral drift (`ref` layers, `unitAtZoomZero` caching, error-handling semantics). Moving the pure calculations into `crates/core` keeps all four bindings aligned by construction. On the Node side, decoupling network fetches from the single `#queue` in `packages/ml2drender-node/src/index.ts` (L249-284) will restore concurrent fetch overlap matching Wasm, Python and Apple. Remaining binding parity gaps to track: Apple lacks `globalState` and `featureState`; Python and Apple lack `project`/`unproject`, `setStyle`/`editLayers`, `dispose`/`close` and `reuse_projected_views`.
 
+## Second audit
+
+A separate audit of the same revision `1c1751f` confirmed several items above. Three pull requests address some of them:
+
+| Pull request | Items | Result |
+| --- | --- | --- |
+| #424 | Progressive inline GeoJSON edits | Moving a point for 85 frames over loading tiles creates 1 Wasm instance instead of 85 and aborts no downloads instead of 336. Before the fix, loading never finished. |
+| #425 | Projection parsing in Node | Converting consecutive points of one CRS takes 0.46 µs per point instead of 11.6 µs. `TileMatrixSet` parsing is unchanged. |
+| #426 | Shared fill, line and circle dispatch, heatmaps with zero opacity, repeated DEM preparation | Redrawing one moved point over 512 px hillshade tiles takes 0.08 ms instead of 2.33 ms (native). Retained frames keep the prepared tiles. The buffers inside `Dem::prepare` are unchanged. |
+
+It also found these items by reading the code. None has been measured or reproduced:
+
+- **Node frees renderers only on garbage collection.** `Renderer` in `crates/napi/src/lib.rs` has no `dispose`, and the package only drops its reference. Tiles and buckets stay allocated after `dispose()`, cache expiry and every `ttlMs: 0` render. Measure resident memory over a few hundred renders first.
+- **Color-relief stops differ between views.** Flat Mercator rounds elevation stops through the DEM encoding. Direct drawing for globe and projected views (`render/dem.rs`) uses the raw values, so colors near a stop can differ. Check both against GL JS before changing either.
+- **Scene capture handles the globe antimeridian differently.** `capture_scene` (`render/line.rs`) drops points outside the tile on a globe and ignores `world_range` elsewhere. `capture` does the opposite. This affects only the `scene-capture` feature.
+- **`ThinLine` is almost unreachable.** `PathPainter` handles most thin lines first. Building a layout per feature for solid lines could remove about 400 lines, but it changes the edges of lines with data-driven joins or caps.
+- **`Warp::owners` is used only by tests.** Production code uses `for_each_owner_run`.
+- **Tiles that left the view still trigger redraws.** Progressive renders keep the subscription of a departed tile. A tile from the previous zoom can still improve a preview, so clear only subscriptions whose tile no longer overlaps the view.
+
+One suspicion was wrong. Dirty rectangles evaluate `line-miter-limit` at the map zoom and buckets at the tile zoom, but this leaves no stale pixels: the 8-bit extrusion limits a join to about 2.03 times the half width, and the padding always allows 2.05.
+
+Next, measure the `glyph_plan` and `GridIndex` items. Both run while a user edits or pans. `ensure_glyph_plan` already skips tiles with finished symbol buckets, so its cost may be smaller than a full label scan. Split `lib.rs` after #426 merges.
+
 ## Proposed execution batches and verification
 
 Execute the work in small, independently verifiable pull requests rather than one sweeping refactor:
