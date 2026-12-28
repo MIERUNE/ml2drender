@@ -3539,6 +3539,11 @@ impl Renderer {
             None => self.paint_transitions.settle(),
         }
         let paint_pending = now_ms.is_some() && !self.paint_transitions.is_empty();
+        // A retained draw can skip placement and raster tile selection entirely.
+        // Run both on the first frame of a new clock to seed the next zoom's fade.
+        if (symbol_time.is_some() && self.fades.is_none()) || (now_ms.is_some() && self.raster_fades.is_none()) {
+            self.retained_frame = None;
+        }
         let mut fades = self.fades.take();
         let animation = symbol_time.map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
         let mut raster_fades = self.raster_fades.take();
@@ -3782,7 +3787,7 @@ impl Renderer {
             let (sw, sh) = out.as_ref().map_or((target.w, target.h), |o| (o.w, o.h));
             scene = Some(Scene::new(sw, sh));
         }
-        let retain_after = can_retain && target.px.len() == w * h;
+        let mut retain_after = can_retain && target.px.len() == w * h;
         let mut layer_max_pad: Vec<f64> = if retain_after {
             let mut v = vec![0.0; self.style.layers.len()];
             for slot in v.iter_mut().take(start) {
@@ -3820,6 +3825,9 @@ impl Renderer {
                 fades.placed = Some(placed.clone());
             }
             fades.update(time, out_ctx.transform.zoom, &self.style, &mut placed);
+            // Placement can start a fade on a previously settled view. A static
+            // draw immediately afterwards must not reuse its first frame.
+            retain_after &= !fades.pending;
             // A direct Globe has no intermediate picture to restore. Other
             // warps and heatmaps can require extra compositing state.
             // Limit the saved premultiplied output to 16 MiB.
