@@ -4221,8 +4221,40 @@ pub(crate) fn dummy_tile() -> RenderTile {
     RenderTile { overscaled_z: 0, wrap: 0, canonical: crate::tile::TileId { z: 0, x: 0, y: 0 } }
 }
 
-pub fn query_fill(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize; 4], index: &mut crate::FeatureIndex) {
-    index.begin_layer(layer, clip);
+/// `(tile, source feature index)` pairs to index again, sorted by drawing order of the tile and
+/// then by feature. `None` indexes every feature.
+pub type Subset<'a> = Option<&'a [(RenderTile, usize)]>;
+
+fn subset_in_tile(subset: Subset, tile: RenderTile) -> Subset {
+    subset.map(|pairs| pairs.chunk_by(|a, b| a.0 == b.0).find(|run| run[0].0 == tile).unwrap_or_default())
+}
+
+/// Index the features of a fill, line or circle layer without drawing them, into the layer that
+/// `index` has already begun.
+pub fn query_vector_layer(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    clip: [usize; 4],
+    subset: Subset,
+    index: &mut crate::FeatureIndex,
+) {
+    match layer.layer_type() {
+        ex::style::LayerType::Fill => query_fill(layer, ctx, tiles, clip, subset, index),
+        ex::style::LayerType::Line => line::query_line(layer, ctx, tiles, clip, subset, index),
+        ex::style::LayerType::Circle => query_circle(layer, ctx, tiles, clip, subset, index),
+        _ => {}
+    }
+}
+
+fn query_fill(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    clip: [usize; 4],
+    subset: Subset,
+    index: &mut crate::FeatureIndex,
+) {
     let has_pattern = layer.paint_properties().is_set(crate::expression::style::Paint::FillPattern);
     let pattern_prop = layer.paint(crate::expression::style::Paint::FillPattern);
     let const_pattern_ok = (has_pattern && pattern_prop.is_feature_constant()).then(|| {
@@ -4235,6 +4267,10 @@ pub fn query_fill(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize
     }
     let mut screen = Vec::new();
     for tf in tiles {
+        let subset = subset_in_tile(subset, tf.tile);
+        if subset.is_some_and(<[_]>::is_empty) {
+            continue;
+        }
         let bucket = tf
             .cached_geometry(layer, ctx, 0.0, false)
             .unwrap_or_else(|| tf.store_geometry(layer, ctx, 0.0, false, FillBucket::new(layer, ctx, tf, 0.0)));
@@ -4250,17 +4286,17 @@ pub fn query_fill(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize
         };
         let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
         let tile_clip = TileClipInv::new(&to_screen, clip).and_then(|inv| inv.padded(2.0));
-        for (i, polygons) in &bucket.groups {
+        let mut add_feature = |(i, polygons): &(usize, std::ops::Range<usize>)| {
             if let Some(tc) = tile_clip
                 && !polygons.clone().any(|pi| bounds_overlap(bucket.polygons[pi].bounds, tc))
             {
-                continue;
+                return;
             }
             let f = &bucket.features[*i];
             if has_pattern && const_pattern_ok.is_none() {
                 let v = ctx.eval_paint(layer, pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64);
                 if pattern::image_name(&v).and_then(|n| ctx.images.get(n)).is_none() {
-                    continue;
+                    return;
                 }
             }
             for poly_idx in polygons.clone() {
@@ -4275,149 +4311,29 @@ pub fn query_fill(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], clip: [usize
                 index.fill_rings(&screen, ring_lens);
             }
             index.finish_feature(tf, f);
-        }
-    }
-}
-
-/// Index only `subset` (`(tile, feat_idx)` pairs in ascending `(tile_rank, feat_idx)` order)
-/// into an already-started delta `FeatureIndex` layer.
-pub fn query_fill_subset(
-    layer: &Layer,
-    ctx: &Ctx,
-    tiles: &[TileFeatures],
-    clip: [usize; 4],
-    subset: &[(RenderTile, usize)],
-    index: &mut crate::FeatureIndex,
-) {
-    let has_pattern = layer.paint_properties().is_set(crate::expression::style::Paint::FillPattern);
-    let pattern_prop = layer.paint(crate::expression::style::Paint::FillPattern);
-    let const_pattern_ok = (has_pattern && pattern_prop.is_feature_constant()).then(|| {
-        let dummy = dummy_tile();
-        let v = ctx.eval(pattern_prop, None, &dummy, ctx.transform.zoom.floor());
-        pattern::image_name(&v).and_then(|n| ctx.images.get(n)).is_some()
-    });
-    if const_pattern_ok == Some(false) {
-        return;
-    }
-    let mut screen = Vec::new();
-    for tf in tiles {
-        let mut feat_indices = subset.iter().filter(|&&(t, _)| t == tf.tile).map(|&(_, i)| i).peekable();
-        if feat_indices.peek().is_none() {
-            continue;
-        }
-        let bucket = tf
-            .cached_geometry(layer, ctx, 0.0, false)
-            .unwrap_or_else(|| tf.store_geometry(layer, ctx, 0.0, false, FillBucket::new(layer, ctx, tf, 0.0)));
-        if bucket.groups.is_empty() {
-            continue;
-        }
-        index.begin_tile(tf.mask);
-        let tr = ctx.translate(layer, "fill", &tf.tile);
-        let world = ctx.tile_to_world(&tf.tile);
-        let to_world = move |p| {
-            let w = world(p);
-            [w[0] + tr[0], w[1] + tr[1]]
         };
-        let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
-        let tile_clip = TileClipInv::new(&to_screen, clip).and_then(|inv| inv.padded(2.0));
-        for feat_idx in feat_indices {
-            let Ok(slot) = bucket.features.binary_search_by_key(&feat_idx, |f| f.index) else {
-                continue;
-            };
-            let Ok(gidx) = bucket.groups.binary_search_by_key(&slot, |(i, _)| *i) else {
-                continue;
-            };
-            let (_, polygons) = &bucket.groups[gidx];
-            if let Some(tc) = tile_clip
-                && !polygons.clone().any(|pi| bounds_overlap(bucket.polygons[pi].bounds, tc))
-            {
-                continue;
-            }
-            let f = &bucket.features[slot];
-            if has_pattern && const_pattern_ok.is_none() {
-                let v = ctx.eval_paint(layer, pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64);
-                if pattern::image_name(&v).and_then(|n| ctx.images.get(n)).is_none() {
-                    continue;
-                }
-            }
-            for poly_idx in polygons.clone() {
-                let polygon = &bucket.polygons[poly_idx];
-                let points = &bucket.points[polygon.points.clone()];
-                let ring_lens = &bucket.ring_lens[polygon.ring_lens.clone()];
-                screen.clear();
-                extend_screen(&mut screen, ctx.transform, points, &to_world, to_screen);
-                if outside_clip(&screen, clip) {
-                    continue;
-                }
-                index.fill_rings(&screen, ring_lens);
-            }
-            index.finish_feature(tf, f);
-        }
-    }
-}
-
-/// Index only `subset` (`(tile, feat_idx)` pairs in ascending `(tile_rank, feat_idx)` order)
-/// into an already-started delta `FeatureIndex` layer.
-pub fn query_circle_subset(
-    layer: &Layer,
-    ctx: &Ctx,
-    tiles: &[TileFeatures],
-    subset: &[(RenderTile, usize)],
-    index: &mut crate::FeatureIndex,
-) {
-    use ex::style::Paint;
-    let dpr = ctx.transform.pixel_ratio;
-    let const_size = (layer.paint(Paint::CircleRadius).is_feature_constant()
-        && layer.paint(Paint::CircleStrokeWidth).is_feature_constant())
-    .then(|| {
-        let dummy = dummy_tile();
-        let r = num(&ctx.eval(layer.paint(Paint::CircleRadius), None, &dummy, ctx.transform.zoom)) as f32;
-        let sw = num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, ctx.transform.zoom)) as f32;
-        (r, sw)
-    });
-    for tf in tiles {
-        let mut feat_indices = subset.iter().filter(|&&(t, _)| t == tf.tile).map(|&(_, i)| i).peekable();
-        if feat_indices.peek().is_none() {
+        let Some(subset) = subset else {
+            bucket.groups.iter().for_each(add_feature);
             continue;
-        }
-        let tr = ctx.translate(layer, "circle", &tf.tile);
-        let to_world = ctx.tile_to_world(&tf.tile);
-        for feat_idx in feat_indices {
-            let Some(bf) = ctx.prepare_bucket_feature(layer, tf, feat_idx) else {
-                continue;
-            };
-            let size = match const_size {
-                Some((r, sw)) => (r + sw) as f64 * dpr,
-                None => {
-                    let r = num(&ctx.paint(layer, Paint::CircleRadius, Some(&bf), &tf.tile)) as f32;
-                    let sw = num(&ctx.paint(layer, Paint::CircleStrokeWidth, Some(&bf), &tf.tile)) as f32;
-                    (r + sw) as f64 * dpr
-                }
-            };
-            for pt in tf.points_in_tile(feat_idx) {
-                let w = to_world(pt);
-                let Some(c) = ctx.transform.on_map(w) else {
-                    continue;
-                };
-                let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]) };
-                if !c[0].is_finite() {
-                    continue;
-                }
-                index.circle(c, size);
+        };
+        for (_, source_index) in subset {
+            if let Ok(feature) = bucket.features.binary_search_by_key(source_index, |f| f.index)
+                && let Ok(i) = bucket.groups.binary_search_by_key(&feature, |(i, _)| *i)
+            {
+                add_feature(&bucket.groups[i]);
             }
-            index.finish_feature(tf, &bf);
         }
     }
 }
 
-pub fn query_circle(
+fn query_circle(
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
     clip: [usize; 4],
+    subset: Subset,
     index: &mut crate::FeatureIndex,
 ) {
-    index.begin_layer(layer, clip);
     use ex::style::Paint;
     let dpr = ctx.transform.pixel_ratio;
     let sort_tiles =
@@ -4448,13 +4364,21 @@ pub fn query_circle(
         };
     let mut batches = Vec::new();
     for tf in tiles {
+        let subset = subset_in_tile(subset, tf.tile);
+        if subset.is_some_and(<[_]>::is_empty) {
+            continue;
+        }
         let tr = ctx.translate(layer, "circle", &tf.tile);
-        let raw_bounds = match const_pad.map(|pad| circle_raw_clip(ctx, tf, tr, clip, pad)) {
-            Some(RawTileClip::Empty) => continue,
-            Some(RawTileClip::Bounds(b)) => Some(b),
-            Some(RawTileClip::All) | None => None,
+        let features = if let Some(subset) = subset {
+            subset.iter().filter_map(|&(_, i)| ctx.prepare_bucket_feature(layer, tf, i)).collect()
+        } else {
+            let raw_bounds = match const_pad.map(|pad| circle_raw_clip(ctx, tf, tr, clip, pad)) {
+                Some(RawTileClip::Empty) => continue,
+                Some(RawTileClip::Bounds(b)) => Some(b),
+                Some(RawTileClip::All) | None => None,
+            };
+            ctx.bucket_features_in_bounds(layer, tf, Some("circle-sort-key"), raw_bounds)
         };
-        let features = ctx.bucket_features_in_bounds(layer, tf, Some("circle-sort-key"), raw_bounds);
         if features.is_empty() {
             continue;
         }
@@ -4738,7 +4662,7 @@ pub(crate) enum PaintPadHint<'a> {
     Clip(f64),
 }
 
-pub use line::{draw_line, query_line, query_line_subset};
+pub use line::draw_line;
 
 // A map-aligned circle on a globe uses the same subdivided tangent plane
 // for rasterization and picking. Omit any quad crossing the horizon.
