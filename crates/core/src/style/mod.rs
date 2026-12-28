@@ -8,8 +8,14 @@ use crate::render::raster::LayerBlend;
 pub use ex::PropertyValue;
 use ex::style::Transition;
 use serde_json::Value as J;
+use std::cell::OnceCell;
 use std::rc::Rc;
 
+// Detaching from a shared style clones only handles to initialized plans.
+// An edited layer is prepared afresh, with empty slots.
+type PlanSlot = OnceCell<Rc<ex::plan::PropertyPlan>>;
+
+#[derive(Clone)]
 pub struct Layer {
     // Stable slots in this renderer. Only the position in Style.layers denotes draw order.
     pub index: usize,
@@ -18,27 +24,15 @@ pub struct Layer {
     pub blend: Option<LayerBlend>,
     pub promote_id: Option<String>,
     // Compile after filtering finds drawable features. Layers sharing layout can have different paint.
-    pub line_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
-    pub fill_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
-    pub circle_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
-    pub text_paint_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
-    pub icon_paint_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
-    pub icon_sort_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
-    pub text_field_plan: std::sync::OnceLock<Box<ex::plan::PropertyPlan>>,
+    pub line_plan: PlanSlot,
+    pub fill_plan: PlanSlot,
+    pub circle_plan: PlanSlot,
+    pub text_paint_plan: PlanSlot,
+    pub icon_paint_plan: PlanSlot,
+    pub icon_sort_plan: PlanSlot,
+    pub text_field_plan: PlanSlot,
     pub spec: ex::style::Layer,
     pub filter_batch: Option<Rc<ex::plan::FilterGroup>>,
-}
-
-impl Clone for Layer {
-    // Detach a renderer from a shared CompiledStyle on the first successful edit.
-    // Compiled expressions and filter batches are shared, plans are filled lazily.
-    fn clone(&self) -> Self {
-        let mut layer = Self::with_metadata(self.index, self.spec.clone(), self.filter_batch.clone(), self.blend);
-        layer.bucket_id = self.bucket_id;
-        layer.filter_id = self.filter_id;
-        layer.promote_id = self.promote_id.clone();
-        layer
-    }
 }
 
 impl Layer {
@@ -55,15 +49,6 @@ impl Layer {
                 .input_independent_value()
                 .map(|v| v.as_str().and_then(LayerBlend::parse).unwrap_or(LayerBlend::Normal)),
         };
-        Self::with_metadata(index, spec, filter_batch, blend)
-    }
-
-    fn with_metadata(
-        index: usize,
-        spec: ex::style::Layer,
-        filter_batch: Option<Rc<ex::plan::FilterGroup>>,
-        blend: Option<LayerBlend>,
-    ) -> Self {
         Self {
             index,
             bucket_id: spec.layout_group_index(),
