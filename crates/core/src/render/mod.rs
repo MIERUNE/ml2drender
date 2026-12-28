@@ -1578,6 +1578,44 @@ struct FillPolygon {
     /// Only an outline certified intact during subdivision can use just the ring vertices.
     /// A later `boundary_lazy` scan can cache edges that reference new midpoints.
     ring_outline: bool,
+    /// The projected rings bound the projected polygon: `outline` is their edges, and `triangles`
+    /// come from the rings in the CRS, only when something needs them.
+    rings: bool,
+}
+
+/// The edges of `rings` as a boundary for `raster::Scan`, if the area between them projects to the
+/// area between their projections (`crs`). The projections are one-to-one, so a ring that stays on
+/// the map without a jump keeps its inside there as long as it keeps its direction: around a
+/// singularity (e.g. the antipode of an azimuthal projection) it turns over.
+fn projected_ring_outline(
+    points: &[[f64; 2]],
+    crs: &[[f64; 2]],
+    ring_lens: &[usize],
+    straight: impl Fn(usize, usize) -> bool,
+    out: &mut Vec<[u32; 2]>,
+) -> bool {
+    let base = out.len();
+    let mut start = 0;
+    for (k, &len) in ring_lens.iter().enumerate() {
+        let (ring, end) = (start..start + len, start + len);
+        let area = signed_area(&points[ring.clone()]);
+        // The CRS's y axis points up.
+        let ok = area * signed_area(&crs[ring.clone()]) < 0.0
+            && ring.clone().all(|i| {
+                let j = if i + 1 == end { start } else { i + 1 };
+                if points[i] == points[j] {
+                    return true;
+                }
+                out.push(if (area > 0.0) == (k == 0) { [i as u32, j as u32] } else { [j as u32, i as u32] });
+                straight(i, j)
+            });
+        if !ok {
+            out.truncate(base);
+            return false;
+        }
+        start = end;
+    }
+    true
 }
 
 impl FillPolygon {
@@ -1779,6 +1817,7 @@ impl FillBucket {
         let flat = smooth && ctx.flat_tile(&tf.tile);
         let globe = ctx.transform.warp().filter(|w| w.is_globe());
         let keep_crs = projection.is_some() && globe.is_none() && !smooth;
+        let one_to_one = keep_crs && ctx.transform.warp().is_some_and(|w| w.one_to_one());
         let pure_globe = globe.is_some_and(|w| w.globeness() >= 0.9999);
         let tile = tf.tile.canonical;
         let north = tile.y == 0 && globe.and_then(|w| w.north_pole()).is_some();
@@ -1826,6 +1865,7 @@ impl FillBucket {
                         triangles: Default::default(),
                         edge: false,
                         ring_outline: false,
+                        rings: false,
                     });
                     continue;
                 }
@@ -1876,8 +1916,36 @@ impl FillBucket {
                         triangles: tri_cell,
                         edge: true,
                         ring_outline: false,
+                        rings: false,
                     });
                     continue;
+                }
+                if one_to_one
+                    && !off_map
+                    && let Some((project, ..)) = &projection
+                {
+                    let (local, ol_start) = (&points[start..], outline_storage.len());
+                    let straight = |i: usize, j: usize| {
+                        let (a, b) = (local[i], local[j]);
+                        ortho.as_ref().is_some_and(|o| o.straight(a, b, crs[i], crs[j]))
+                            || !bent(project, a, b, crs[i], crs[j], 0.0)
+                    };
+                    if projected_ring_outline(local, &crs, &ring_lens[ring_start..], straight, &mut outline_storage) {
+                        let crs_start = bucket_crs.len() as u32;
+                        crs.iter().for_each(|&q| bucket_crs.push(q));
+                        polygons.push(FillPolygon {
+                            crs: crs_start,
+                            bounds: FillPolygon::bounds_of(local),
+                            outline: std::cell::OnceCell::from(ol_start..outline_storage.len()),
+                            points: start..points.len(),
+                            ring_lens: ring_start..ring_lens.len(),
+                            triangles: Default::default(),
+                            edge: false,
+                            ring_outline: false,
+                            rings: true,
+                        });
+                        continue;
+                    }
                 }
                 indices.clear();
                 earcut.get_or_insert_with(earcut::Earcut::new).earcut_slice(&points[start..], &holes, &mut indices);
@@ -1996,6 +2064,7 @@ impl FillBucket {
                     crs: crs_start,
                     bounds: FillPolygon::bounds_of(&points[start..]),
                     ring_outline: pre_outline.get().is_some(),
+                    rings: false,
                     outline: pre_outline,
                     points: start..points.len(),
                     ring_lens: ring_start..ring_lens.len(),
@@ -3178,6 +3247,13 @@ impl<'a> FillProjection<'a> {
         self.smoothness != TileSmooth::Rough && !polygon.edge && near(0) && near(1)
     }
 
+    /// Whether the polygon is cut and triangulated on screen. Its bucket checked `rings` without
+    /// `fill-translate`, and they can hold what the tile's buffer repeats of the world.
+    fn on_edge(&self, polygon: &FillPolygon) -> bool {
+        let repeats = |[lo, hi]: [f64; 2]| f64::from(polygon.bounds[0]) < lo || f64::from(polygon.bounds[2]) > hi;
+        polygon.edge || polygon.rings && (self.shift != [0.0; 2] || self.clip_tris.is_some_and(repeats))
+    }
+
     fn off_screen(
         &self,
         polygon: &FillPolygon,
@@ -3464,6 +3540,8 @@ pub fn draw_fill(
                 } else if projection.off_screen(polygon, is_smooth_poly, &to_screen, target.clip) {
                     continue;
                 }
+                let edge = projection.on_edge(polygon);
+                let rings = polygon.rings && !edge;
                 let points = &bucket.points[polygon.points.clone()];
                 let ring_lens = &bucket.ring_lens[polygon.ring_lens.clone()];
                 let globe_outline = if projection.pure_globe_untranslated
@@ -3477,7 +3555,7 @@ pub fn draw_fill(
                 let mut ring_only = 0usize;
                 let mut owned_edge: Option<EdgeMesh> = None;
                 let (active_screen, edge_tris): (&[[f64; 2]], Option<&[usize]>) =
-                    match ctx.transform.warp().filter(|_| polygon.edge) {
+                    match ctx.transform.warp().filter(|_| edge) {
                         Some(warp) => {
                             let edge_key = (poly_idx, tf.tile.wrap, tr_key);
                             let cache = edge_cache.as_mut().unwrap();
@@ -3527,7 +3605,9 @@ pub fn draw_fill(
                             (screen.as_slice(), None)
                         }
                     };
-                if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(active_screen, target.clip) {
+                if (!ctx.transform.is_projected() || is_smooth_poly || rings)
+                    && outside_clip(active_screen, target.clip)
+                {
                     continue;
                 }
                 #[cfg(feature = "scene-capture")]
@@ -3604,6 +3684,8 @@ pub fn draw_fill(
                 {
                     let boundary = if let Some(range) = globe_outline {
                         Some(&outline[range])
+                    } else if rings {
+                        polygon.outline.get().map(|range| &outline[range.clone()])
                     } else if !ctx.transform.is_projected() || is_smooth_poly {
                         polygon.boundary_lazy(
                             points,
@@ -3670,7 +3752,7 @@ pub fn draw_fill(
                         &mut vary,
                         tp.as_ref(),
                         pattern_size,
-                        if polygon.edge { active_screen } else { points },
+                        if edge { active_screen } else { points },
                         active_screen,
                     );
                 }
@@ -3715,10 +3797,16 @@ pub fn draw_fill(
                     raster::triangle(target, Some(tf.mask), p, v, &mut |v: &[f32; 2]| Some(paint.shade(*v, &g)));
                 };
                 if !scanned {
+                    // The rings' own triangles serve every camera of the CRS.
+                    let ring_crs: Vec<[f64; 2]> = if rings && polygon.triangles.get().is_none() {
+                        bucket.polygon_crs(polygon, points.len()).collect()
+                    } else {
+                        Vec::new()
+                    };
                     let triangles: &[usize] = match edge_tris {
                         Some(t) => t,
                         None => polygon.ensure_triangles(
-                            points,
+                            if rings { &ring_crs } else { points },
                             ring_lens,
                             &mut triangles_buf,
                             &mut earcut,
@@ -3726,9 +3814,10 @@ pub fn draw_fill(
                             &mut earcut_indices,
                         ),
                     };
-                    let clip_z0 = projection.clip_tris.filter(|_| !polygon.edge);
+                    let clip_z0 = projection.clip_tris.filter(|_| !edge && !rings);
                     let check_bent = ctx.transform.is_projected()
-                        && !polygon.edge
+                        && !edge
+                        && !rings
                         && !is_smooth_poly
                         && (!projection.pure_globe_untranslated || clip_z0.is_some());
                     if check_bent {
@@ -3902,9 +3991,11 @@ pub fn draw_fill(
                 }
                 let points = &bucket.points[polygon.points.clone()];
                 let rings = &bucket.ring_lens[polygon.ring_lens.clone()];
+                let edge = projection.on_edge(polygon);
+                let certified = polygon.rings && crs_warp.is_some();
                 // Subdivision appends vertices used only by interior triangles.
                 let points = &points[..rings.iter().sum()];
-                let screen = if !polygon.edge && !cache.is_empty() {
+                let screen = if !edge && !cache.is_empty() {
                     let (ring, rest) = cache.split_at(points.len());
                     cache = rest;
                     ring
@@ -3915,7 +4006,7 @@ pub fn draw_fill(
                     {
                         screen.extend(points.iter().map(|&p| q.eval(p)));
                     } else {
-                        if let Some(warp) = crs_warp.filter(|_| !polygon.edge) {
+                        if let Some(warp) = crs_warp.filter(|_| !edge) {
                             extend_from_crs(&mut screen, warp, bucket.polygon_crs(polygon, points.len()));
                         } else {
                             extend_screen(&mut screen, ctx.transform, points, &to_world, to_screen);
@@ -3923,18 +4014,18 @@ pub fn draw_fill(
                     }
                     screen.as_slice()
                 };
-                if (!ctx.transform.is_projected() || is_smooth_poly) && outside_clip(screen, target.clip) {
+                if (!ctx.transform.is_projected() || is_smooth_poly || certified) && outside_clip(screen, target.clip) {
                     continue;
                 }
                 vary_of(&mut vary, pattern.as_ref(), pattern_size, points, screen);
-                let pure_globe_outline = !polygon.edge && clip_z0.is_none() && projection.pure_globe_untranslated;
+                let pure_globe_outline = !edge && clip_z0.is_none() && projection.pure_globe_untranslated;
                 let mut start = 0;
                 for &len in rings {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
                     let open = len >= 2 && points[start] != points[start + len - 1];
                     // Solid Mercator, smooth projected, and on-map pure-globe outlines have no varyings, seams or bent edges.
                     if let Some(blender) = &solid_blender
-                        && (!ctx.transform.is_projected() || is_smooth_poly || pure_globe_outline)
+                        && (!ctx.transform.is_projected() || is_smooth_poly || certified || pure_globe_outline)
                     {
                         let ring = &screen[start..start + len];
                         #[cfg(feature = "scene-capture")]
@@ -3992,7 +4083,7 @@ pub fn draw_fill(
                             }
                         }
                         // Where the tile cuts a polygon that goes on to the pole.
-                        if polygon.edge
+                        if edge
                             && pa[1] == pb[1]
                             && !(0.0 < pa[1] && pa[1] < EXTENT)
                             && ctx.transform.warp().is_some_and(|w| !w.is_globe())
@@ -5273,6 +5364,7 @@ mod tests {
             bounds: FillPolygon::bounds_of(&points),
             edge: false,
             ring_outline: false,
+            rings: false,
         };
         let mut outline = Vec::new();
         let mut triangles = vec![9, 10, 11];
@@ -5315,6 +5407,7 @@ mod tests {
             bounds: [0.0, 0.0, 4096.0, 4096.0],
             edge: false,
             ring_outline: false,
+            rings: false,
         };
         let points = [[0., 0.], [8., 0.], [8., 8.], [0., 8.]];
         let mut storage = Vec::new();
@@ -5647,6 +5740,38 @@ mod tests {
     }
 
     #[test]
+    fn projected_rings_bound_a_polygon_unless_they_turn_over() {
+        // Tile units have y down, and the CRS has y up.
+        let flip = |p: &[[f64; 2]]| p.iter().map(|&[x, y]| [x, -y]).collect::<Vec<_>>();
+        let square = |[l, t, r, b]: [f64; 4]| vec![[l, t], [r, t], [r, b], [l, b], [l, t]];
+        let outer = square([0., 0., 8., 8.]);
+        let hole = square([2., 2., 4., 4.]);
+        let reversed = |p: &[[f64; 2]]| p.iter().rev().copied().collect::<Vec<_>>();
+        // Whatever the direction of either ring, the outline winds around the area between them once.
+        for outer in [outer.clone(), reversed(&outer)] {
+            for hole in [hole.clone(), reversed(&hole)] {
+                let points = [outer.clone(), hole].concat();
+                let mut outline = vec![[7, 7]];
+                assert!(projected_ring_outline(&points, &flip(&points), &[5, 5], |_, _| true, &mut outline));
+                let area: f64 = outline[1..]
+                    .iter()
+                    .map(|&[i, j]| {
+                        let (a, b) = (points[i as usize], points[j as usize]);
+                        a[0] * b[1] - a[1] * b[0]
+                    })
+                    .sum();
+                assert_eq!(area / 2., 64. - 4.);
+                assert_eq!(outline.len(), 1 + 8);
+            }
+        }
+        // A ring around a singularity turns over, and an edge can jump. Neither leaves edges behind.
+        let mut outline = vec![[7, 7]];
+        assert!(!projected_ring_outline(&outer, &outer, &[5], |_, _| true, &mut outline));
+        assert!(!projected_ring_outline(&outer, &flip(&outer), &[5], |i, _| i != 2, &mut outline));
+        assert_eq!(outline, [[7, 7]]);
+    }
+
+    #[test]
     fn buckets_keep_crs_points() {
         use crate::projection::test_crs::{WGS84, projected};
         use serde_json::json;
@@ -5667,10 +5792,10 @@ mod tests {
         });
         let layer = mvt::Layer { name: "p".into(), extent: 4096, features: features.into() };
         let images = crate::sprite::ImageMap::default();
-        for name in ["Robinson", "Orthographic", "Azimuthal Equidistant"] {
+        for name in ["Robinson", "Orthographic", "Azimuthal Equidistant", "Transverse Mercator"] {
             let crs = projected(name, WGS84, &[]);
             let view = crate::reproject::ProjectedView::fit(&crs, [-6e6, -6e6, 6e6, 6e6], 512, 1., 0);
-            let mut tests = 0;
+            let (mut tests, mut rings) = (0, 0);
             for (z, x, y) in [(0, 0, 0), (1, 1, 0), (9, 256, 200)] {
                 let base = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
                 let warp = Rc::new(crate::reproject::Warp::new(&view).unwrap().0);
@@ -5694,6 +5819,8 @@ mod tests {
                     }
                 }
                 let bucket = FillBucket::new(&style.layers[0], &ctx, &tf, 0.0);
+                rings += bucket.polygons.iter().filter(|p| p.rings).count();
+                assert!(bucket.polygons.iter().all(|p| !p.rings || !p.edge && p.triangles.get().is_none()));
                 let project = Ctx::tile_projector(&warp, &tile);
                 for p in bucket.polygons.iter().filter(|p| bucket.crs.len() > 0 && !p.edge) {
                     let points = &bucket.points[p.points.clone()];
@@ -5707,6 +5834,8 @@ mod tests {
                 assert!([0, stored].contains(&bucket.crs.len()));
             }
             assert!(tests > 100, "{name}: {tests}");
+            // The Transverse Mercator series folds over itself far from its center.
+            assert_eq!(rings > 0, name != "Transverse Mercator", "{name}: {rings}");
         }
     }
 

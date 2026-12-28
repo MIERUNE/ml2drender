@@ -453,6 +453,20 @@ impl Projection {
         [self.p.lon_0, lat]
     }
 
+    /// Whether no two places of the domain share a point of the map. Far from their center, some
+    /// methods made for one region fold over what they have drawn (e.g. the series of Cassini).
+    pub fn one_to_one(&self) -> bool {
+        !matches!(
+            self.method,
+            Method::Tmerc(_)
+                | Method::Omerc(_)
+                | Method::Krovak(_)
+                | Method::Cass(_)
+                | Method::Poly(_)
+                | Method::ColUrban(_)
+        )
+    }
+
     /// Radius in CRS units for a spherical orthographic projection with a
     /// conventional origin, for bounding chord errors near the horizon.
     pub fn orthographic_sphere_radius(&self) -> Option<f64> {

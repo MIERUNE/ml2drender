@@ -377,3 +377,23 @@ The base is `d13321c`. The MapLibre demo tiles at zoom 0 to 2 are drawn at 1400 
 Storing the tile points as `f32` saved less and changed 230 pixels in 92 of 1,001 frames. With `i16` all 1,001 frames matched byte for byte.
 
 Median paired time changes were −0.5 to +0.4% for Robinson and Azimuthal Equidistant, −0.9 to +0.3% for Berlin at zoom 15 in four projected CRSs and +0.1 to +0.2% for Berlin in the ordinary camera. Orthographic was 0.8% slower in two processes, but −0.1% for pans and +0.1% for center drags in a repeat with all four build orders. The module grew by 959 bytes with `gzip -9n` (1,840,470 to 1,841,429 bytes).
+
+## Filling projected polygons from their rings
+
+A projected fill triangulated each polygon, subdivided the triangles, checked their edges for bends and drew them one by one. Moving the center repeated all of it. A solid fill now scans the projected rings instead, as globes already do from a boundary that they take from the triangles. A pattern triangulates the projected rings when it is first drawn.
+
+This holds if the polygon's inside projects to the inside of its projected rings. The bucket requires that every ring point is on the map, that no ring edge jumps (the midpoint test the triangles had) and that every ring keeps its direction. A ring around a singularity, such as the antipode of an azimuthal projection, turns over. The projection also has to be one-to-one. Transverse Mercator, Oblique Mercator, Krovak, Cassini, polyconic and Colombia Urban keep the triangles: far from its center, a Cassini map folds over itself, and an earlier version filled too much there. Polygons cut by the edge of the map are still triangulated on screen. Those that reach into the part of the world a zoom 0 tile repeats, or that `fill-translate` moves, now take that path too.
+
+The table compares `b2c8622` with this change before it was rebased and patterns were adjusted, in median milliseconds over 16 frames. It uses the MapLibre demo tiles at zoom 0 to 2, 1400 × 800, without symbols. The opposite build order gave the same results within 1.1 ms.
+
+| World view | Still | Pan | Center drag |
+| --- | ---: | ---: | ---: |
+| Orthographic | 40.7 → 35.1 | 45.2 → 39.6 | 89.1 → 71.6 |
+| Robinson | 34.0 → 28.5 | 40.7 → 35.6 | 81.2 → 63.0 |
+| Azimuthal Equidistant | 27.3 → 25.9 | 43.3 → 41.7 | 72.9 → 65.1 |
+
+A repeat of the final version against `671f41c` on a busy machine showed similar gains for Orthographic and Robinson, but was too noisy for Azimuthal Equidistant and for the city views. Before the rebase, Berlin at zoom 15 changed by less than 2% in EPSG:3857 and by less than 1% in the ordinary camera, averaged over both orders. All city frames are identical.
+
+Wasm memory after still frames is 0.7 to 1.7 MiB lower. After pans and center drags it depends on when the heap grows, from 5.0 MiB lower (Azimuthal Equidistant) to 3.5 MiB higher (Robinson). The module grew by 2,008 bytes with `gzip -9n` (1,902,685 to 1,904,693 bytes).
+
+Every projection of the browser demo was drawn at two zooms and up to six centers, including near the poles and the antimeridian. In 530 frames of 600 × 500, 544 pixels changed, 54 of them by more than 32 of 255. With `fill-translate` at zoom 0, up to 848 pixels of a frame change beside the cut of the map, where moved polygons can leave a gap. Polygons that cross the cut already left one.

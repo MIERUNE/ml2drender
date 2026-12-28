@@ -207,6 +207,10 @@ impl Projection {
         }
     }
 
+    pub(crate) fn one_to_one(&self) -> bool {
+        matches!(&self.0, Method::Crs(p) if p.one_to_one())
+    }
+
     pub(crate) fn orthographic_sphere_radius(&self) -> Option<f64> {
         match &self.0 {
             Method::Crs(p) => p.orthographic_sphere_radius(),
