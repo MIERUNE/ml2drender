@@ -1,5 +1,8 @@
 import { mercatorLat, mercatorY, type ReadonlyView, type View } from './api.ts';
-import { clampZoom, constrainY, transformMercatorView, worldSize } from './camera.ts';
+import {
+  clampGlobeLat, clampZoom, constrainY, globeWeight, transformGlobeView, transformMercatorView, worldSize,
+  type GlobeProjection,
+} from './camera.ts';
 
 /** Target camera fields. Omitted fields retain their visible starting values. */
 export interface MercatorMotionOptions {
@@ -46,6 +49,23 @@ export interface MercatorMotion {
 /** Start each command from the host's accepted view. Starting a new one
  * interrupts the previous one. No timers, renderer or session are required. */
 export function createMercatorMotion(): MercatorMotion {
+  return createCameraMotion(() => 'mercator');
+}
+
+/**
+ * Interruptible animations (`easeTo`, `flyTo`, `panInertia`) for globe and vertical-perspective
+ * views (`pitch = 0`). Unlike {@link createMercatorMotion}, low-zoom globe centers are not squashed
+ * toward the equator and pan inertia glides around the sphere from the viewport center.
+ */
+export function createGlobeMotion(projection: GlobeProjection = 'globe'): MercatorMotion {
+  if (projection !== 'globe' && projection !== 'vertical-perspective') {
+    throw new TypeError(`Unsupported globe projection "${String(projection)}"`);
+  }
+  return createCameraMotion(() => projection);
+}
+
+/** Internal motion factory supporting dynamic Mercator/globe projection switching in `attachMapCanvas`. */
+export function createCameraMotion(getProjection: () => 'mercator' | GlobeProjection): MercatorMotion {
   let active: symbol | undefined;
   function begin(startMs: number, durationMs: number, at: (t: number) => View): MercatorAnimation {
     if (!Number.isFinite(startMs) || !Number.isFinite(durationMs) || durationMs < 0) {
@@ -72,24 +92,28 @@ export function createMercatorMotion(): MercatorMotion {
   }
 
   function move(view: ReadonlyView, target: MercatorMotionOptions, now: number, fly: boolean) {
-    const start = transformMercatorView(view, {});
+    const proj = getProjection();
+    const start = proj === 'mercator' ? transformMercatorView(view, {}) : transformGlobeView(view, { projection: proj });
     const { center: [lng, lat], zoom, bearing = 0, width, height } = start;
-    // A presented view retains the requested latitude. For a zoom in place,
-    // anchor to the center the user actually sees at the starting zoom.
-    const startY = mercatorY(lat);
-    const y = constrainY(startY, height, worldSize(zoom));
-    const visibleLat = y === startY ? lat : mercatorLat(y);
+    const constrain = (rawLat: number, z: number) => {
+      if (proj !== 'mercator' && globeWeight(z, proj) > 0) return clampGlobeLat(rawLat);
+      const rawY = mercatorY(rawLat);
+      const y = constrainY(rawY, height, worldSize(z));
+      return y === rawY ? rawLat : mercatorLat(y);
+    };
+    const visibleLat = constrain(lat, zoom);
     const { center: [endLng, endLat] = [lng, visibleLat], zoom: z = zoom, bearing: angle = bearing } = target;
     if (![endLng, endLat, z, angle].every(Number.isFinite)) throw new RangeError('Expected finite camera targets');
     const endZoom = clampZoom(z);
     const delta = shortest(endLng - lng), turn = shortest(angle - bearing);
-    const targetY = endLat === visibleLat ? y : mercatorY(endLat);
-    const endY = constrainY(targetY, height, worldSize(endZoom));
     const finalLng = delta === endLng - lng ? endLng : lng + delta;
-    const finalLat = endY === targetY ? endLat : mercatorLat(endY);
+    const finalLat = constrain(endLat, endZoom);
+    const y = mercatorY(visibleLat);
+    const endY = mercatorY(finalLat);
     const distance = Math.hypot(delta / 360, endY - y) * worldSize(zoom);
     const arc = fly ? flight(zoom, endZoom, distance, width, height) : undefined;
     const speed = 2 ** Math.max(-1, Math.min(1, endZoom - zoom));
+    const latDelta = finalLat - visibleLat;
     return begin(now, target.durationMs ?? arc?.durationMs ?? 500, t => {
       if (t === 0) return { ...start, center: [lng, lat] };
       // Preserve exact endpoints so a final declaration compares equal.
@@ -101,8 +125,13 @@ export function createMercatorMotion(): MercatorMotion {
       const k = ease(t, false);
       const { fraction, level } = arc?.at(k) ??
         { fraction: k * speed ** (1 - k), level: zoom + k * (endZoom - zoom) };
-      const nextY = constrainY(y + (endY - y) * fraction, height, worldSize(level));
-      const latitude = nextY === y ? visibleLat : mercatorLat(nextY);
+      let latitude: number;
+      if (proj !== 'mercator' && globeWeight(level, proj) > 0) {
+        latitude = clampGlobeLat(visibleLat + latDelta * fraction);
+      } else {
+        const nextY = constrainY(y + (endY - y) * fraction, height, worldSize(level));
+        latitude = nextY === y ? visibleLat : mercatorLat(nextY);
+      }
       const result: View = { ...start, center: [lng + delta * fraction, latitude], zoom: level };
       if (turn) result.bearing = bearing + k * turn;
       return result;
@@ -113,7 +142,8 @@ export function createMercatorMotion(): MercatorMotion {
     easeTo: (view, target, now) => move(view, target, now, false),
     flyTo: (view, target, now) => move(view, target, now, true),
     panInertia(view, [vx, vy], now) {
-      const start = transformMercatorView(view, {});
+      const proj = getProjection();
+      const start = proj === 'mercator' ? transformMercatorView(view, {}) : transformGlobeView(view, { projection: proj });
       const velocity = Math.hypot(vx, vy);
       if (!Number.isFinite(velocity)) throw new RangeError('Expected a finite pan velocity');
       // GL JS drag pan defaults. A constant deceleration determines the
@@ -121,9 +151,12 @@ export function createMercatorMotion(): MercatorMotion {
       const speed = Math.min(velocity * 0.3, 1400);
       const seconds = speed / (2500 * 0.3);
       const distance = speed * seconds / 2;
+      const cx = start.width / 2, cy = start.height / 2;
       return begin(now, seconds * 1000, t => {
-        const scale = velocity ? distance * ease(t, true) / velocity : 0;
-        return transformMercatorView(start, { from: [0, 0], to: [vx * scale, vy * scale] });
+        const s = velocity ? distance * ease(t, true) / velocity : 0;
+        return proj === 'mercator'
+          ? transformMercatorView(start, { from: [0, 0], to: [vx * s, vy * s] })
+          : transformGlobeView(start, { from: [cx, cy], to: [cx + vx * s, cy + vy * s], projection: proj });
       });
     },
     cancel() { active = undefined; },

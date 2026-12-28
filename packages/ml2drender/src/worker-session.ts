@@ -1,4 +1,6 @@
-import { resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type View } from './api.ts';
+import {
+  resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
+} from './api.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
 import type { MapOverlay } from './overlays.ts';
 import type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry } from './query.ts';
@@ -70,6 +72,9 @@ export interface WorkerSessionOptions {
   loadResource?: ResourceLoader;
   /** Receive progressive download errors forwarded from the worker. Defaults to `console.error`. */
   onError?: (error: unknown) => void;
+  /** Receive resources that the worker could not read. Defaults to `console.warn`. The worker does not wait for
+   * this callback, so throwing from it does not fail a render as it does without a worker. */
+  onResourceError?: (failure: ResourceFailure) => void;
 }
 
 /** Options passed to a {@link WorkerSessionFactory} inside {@link serveWorkerSession}. @experimental */
@@ -78,6 +83,8 @@ export interface WorkerServerContext {
   readonly loadResource?: ResourceLoader;
   /** Forward progressive download errors to the host's `onError` callback. */
   readonly onError: (error: unknown) => void;
+  /** Forward unreadable resources to the host's `onResourceError` callback. */
+  readonly onResourceError: (failure: ResourceFailure) => void;
 }
 
 /** Factory creating the worker-side {@link MapSession} inside {@link serveWorkerSession}. @experimental */
@@ -132,6 +139,7 @@ type HostMessage =
 type WorkerMessage =
   | { readonly type: 'invalidate' }
   | { readonly type: 'error'; readonly message: string }
+  | { readonly type: 'resourceError'; readonly failure: ResourceFailure }
   | { readonly type: 'submitResult'; readonly id: number; readonly outcome: SubmitOutcome }
   | { readonly type: 'renderResult'; readonly id: number; readonly frame?: WireFrame }
   | { readonly type: 'rpcResult'; readonly id: number; readonly value: unknown }
@@ -219,7 +227,7 @@ export function createWorkerSession(
   endpoint: WorkerEndpoint,
   options: WorkerSessionOptions = {},
 ): WorkerMapSession {
-  const { loadResource, onError = (error: unknown) => console.error(error) } = options;
+  const { loadResource, onError = (error: unknown) => console.error(error), onResourceError = warnFailure } = options;
   const listeners = new Set<() => void>();
   const observers = new Set<(map: WorkerPresentedMap | undefined) => void>();
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: unknown) => void }>();
@@ -335,6 +343,9 @@ export function createWorkerSession(
         return;
       case 'error':
         onError(new Error(msg.message));
+        return;
+      case 'resourceError':
+        onResourceError(msg.failure);
         return;
       case 'submitResult': {
         const entry = pending.get(msg.id);
@@ -539,6 +550,7 @@ export function serveWorkerSession(
       ? sessionOrFactory({
           loadResource: hasHostLoader ? hostLoader : undefined,
           onError: error => send({ type: 'error', message: errorMessage(error) }),
+          onResourceError: failure => send({ type: 'resourceError', failure }),
         })
       : sessionOrFactory;
     unsubscribe = session.subscribe(() => send({ type: 'invalidate' }));
