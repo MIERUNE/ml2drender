@@ -128,8 +128,7 @@ class ProjectedBox:
             width, height, _ = _size(self.width, self.height, 1.0)
             return width, height
         min_x, min_y, max_x, max_y = self.bbox
-        width, height, _ = _fit_size(max_x - min_x, max_y - min_y, self.size)
-        return width, height
+        return _native.fit_size(max_x - min_x, max_y - min_y, _long_side(self.size))
 
     @property
     def pixels(self) -> tuple[int, int]:
@@ -284,7 +283,6 @@ def _core_state(
     return _CoreState(global_json, feature_json)
 
 
-_MAX_LAT = 85.0511287798066
 _UINT32 = 0xFFFFFFFF
 
 
@@ -353,59 +351,34 @@ def _tile_view(tile: Tile) -> View:
     z, x, y = tile.z, tile.x, tile.y
     if not _int(z) or not 0 <= z <= 30:
         raise ValueError("z must be an integer in 0..=30")
-    n = 2**z
-    if not _int(x) or not _int(y) or not (0 <= x < n and 0 <= y < n):
-        raise ValueError("x and y must be integers in 0..2^z")
     if not _int(tile.tile_size) or tile.tile_size < 1:
         raise ValueError("tile_size must be a positive integer")
-    lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + 0.5) / n))))
-    return View(
-        center=((x + 0.5) / n * 360 - 180, lat),
-        # MapLibre's zoom puts the world in 512 CSS pixels at zoom 0.
-        zoom=z + math.log2(tile.tile_size / 512),
-        width=tile.tile_size,
-        height=tile.tile_size,
-        pixel_ratio=tile.pixel_ratio,
-        margin=tile.margin,
+    if tile.tile_size > _UINT32:
+        raise ValueError("width must be a positive uint32 integer")
+    camera = (
+        _native.tile_camera(z, x, y, tile.tile_size) if all(_int(v) and 0 <= v <= _UINT32 for v in (x, y)) else None
     )
+    if camera is None:
+        raise ValueError("x and y must be integers in 0..2^z")
+    return _camera_view(camera, tile.pixel_ratio, tile.margin)
 
 
-def _fit_size(dx: float, dy: float, size: int) -> tuple[int, int, float]:
-    """Width and height of a ``dx`` x ``dy`` box with ``size`` on the long side (at least 1 on the short one), and
-    the scale."""
+def _long_side(size: int) -> int:
     if not _int(size) or not 1 <= size <= _UINT32:
         raise ValueError("size must be a positive uint32 integer")
-    long = max(dx, dy)
-    scale = size / long if long > 0 else math.nan
-    # A side that is not finite is left for `_size` to reject.
-    width, height = (max(1, _round(d * scale)) if math.isfinite(d * scale) else d * scale for d in (dx, dy))
-    return width, height, scale
+    return size
 
 
 def _fit_lng_lat(box: LngLatBox) -> View:
-    west, south, east, north = box.bbox
-    if east < west:
-        east += 360
-    south, north = (max(-_MAX_LAT, min(_MAX_LAT, lat)) for lat in (south, north))
-    if not (east > west and north > south):
+    camera = _native.fit_lng_lat(box.bbox, _long_side(box.size))
+    if camera is None:
         raise ValueError("bbox must be (west, south, east, north) with a non-empty area")
+    return _camera_view(camera, box.pixel_ratio, box.margin)
 
-    def my(lat: float) -> float:
-        # Web Mercator y in world units (0 at the north edge, 1 at the south edge).
-        return (1 - math.log(math.tan(math.pi / 4 + lat * math.pi / 360)) / math.pi) / 2
 
-    y0, y1 = my(north), my(south)
-    width, height, scale = _fit_size((east - west) / 360, y1 - y0, box.size)
-    lng = (west + east) / 2
-    return View(
-        center=(lng - 360 if lng > 180 else lng, math.degrees(math.atan(math.sinh(math.pi * (1 - (y0 + y1)))))),
-        # `scale` is CSS pixels per world.
-        zoom=math.log2(scale / 512),
-        width=width,
-        height=height,
-        pixel_ratio=box.pixel_ratio,
-        margin=box.margin,
-    )
+def _camera_view(camera: tuple[float, float, float, int, int], pixel_ratio: float, margin: int) -> View:
+    lng, lat, zoom, width, height = camera
+    return View((lng, lat), zoom, width, height, pixel_ratio=pixel_ratio, margin=margin)
 
 
 class MapRenderer:
@@ -610,12 +583,11 @@ class ProjectedRenderer:
         # CRS units per CSS pixel.
         if self._unit_at_zoom_zero is None:
             self._unit_at_zoom_zero = self._tile(0, 0, 0)[2]
-        unit = self._unit_at_zoom_zero / 2**view.zoom
-        w, h = view.width / 2 * unit, view.height / 2 * unit
-        # The box at bearing 0, which the core turns around its center.
+        _size(view.width, view.height, view.pixel_ratio)
+        bbox = _native.camera_bbox(x, y, view.zoom, self._unit_at_zoom_zero, view.width, view.height)
         box = _core_box(
             self._projjson,
-            (x - w, y - h, x + w, y + h),
+            bbox,
             view.width,
             view.height,
             view.pixel_ratio,

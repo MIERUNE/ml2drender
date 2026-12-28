@@ -61,6 +61,30 @@ thread_local! {
     static LAST_PROJECTION: RefCell<Option<(String, ml2drender::Projection)>> = const { RefCell::new(None) };
 }
 
+fn camera(v: ml2drender::View) -> Vec<f64> {
+    vec![v.center[0], v.center[1], v.zoom, v.width.into(), v.height.into()]
+}
+
+#[napi]
+pub fn tile_camera(z: u32, x: u32, y: u32, size: u32) -> Option<Vec<f64>> {
+    ml2drender::View::checked_tile(z, x, y, size).map(camera)
+}
+
+#[napi]
+pub fn fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> Option<Vec<f64>> {
+    ml2drender::View::fit_lng_lat([west, south, east, north], size).map(camera)
+}
+
+#[napi]
+pub fn fit_size(dx: f64, dy: f64, size: u32) -> Vec<u32> {
+    ml2drender::reproject::ProjectedView::fit_size(dx, dy, size).into()
+}
+
+#[napi]
+pub fn camera_bbox(x: f64, y: f64, zoom: f64, unit: f64, width: u32, height: u32) -> Vec<f64> {
+    ml2drender::reproject::ProjectedView::camera_bbox([x, y], zoom, unit, width, height).into()
+}
+
 /// Tile `z/x/y` of the grid `grid` (JSON text, see `ml2drender::reproject::TileMatrixSet::parse`) of the CRS
 /// `projjson` (PROJJSON text): its box (min x, min y, max x, max y), its height over its width, and the grid's CRS
 /// units per CSS pixel of a camera at zoom 0. Throws for a grid it does not read or a tile not of it.

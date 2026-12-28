@@ -53,6 +53,7 @@ mod tile;
 mod transition;
 #[cfg(test)]
 mod vector_tests;
+mod view;
 pub use projection::Projection;
 pub use query::FeatureIndex;
 pub use render::TextQuality;
@@ -170,25 +171,6 @@ pub struct View {
     /// neighbor tiles instead, and the tile is the same as without when the buffers hold them.
     /// Otherwise labels are placed for the view alone, as GL JS does.
     pub tiled: bool,
-}
-
-impl View {
-    /// The XYZ tile `z/x/y` rendered as a `tile_size`-pixel square image (`tiled`).
-    pub fn tile(z: u8, x: u32, y: u32, tile_size: u32) -> Self {
-        let n = (1u64 << z) as f64;
-        let lng = (x as f64 + 0.5) / n * 360.0 - 180.0;
-        let lat = tile::mercator_lat((y as f64 + 0.5) / n);
-        Self {
-            center: [lng, lat],
-            zoom: z as f64 + (tile_size as f64 / 512.0).log2(),
-            bearing: 0.0,
-            width: tile_size,
-            height: tile_size,
-            pixel_ratio: 1.0,
-            margin: 0,
-            tiled: true,
-        }
-    }
 }
 
 /// The finest zoom of the tiles behind a projected view that shows nothing but a polar cap.
