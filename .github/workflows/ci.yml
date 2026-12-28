@@ -8,9 +8,11 @@ on:
 permissions:
   contents: read
 
+# A push to a pull request replaces its run. A run on main finishes, and only the newest push waits behind it.
+# ci-cancel.yml joins the group of a pull request when it closes.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
