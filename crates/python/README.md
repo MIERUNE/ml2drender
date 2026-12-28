@@ -79,10 +79,13 @@ async with httpx.AsyncClient(headers={"Authorization": "Bearer ..."}, follow_red
 | `TileMatrixSet(origin, extent_at_zoom0)` | MapLibre GL JS's tile grid for a CRS (`addProjection`): tile 0/0/0 is a square of side `extent_at_zoom0` whose top-left corner is `origin` (min x, max y), in CRS units. Each zoom level splits every tile into four. Use it when the tiles are shown by MapLibre GL JS (pass the grid given to `addProjection`). Use an OGC 2D TileMatrixSet `dict` for a published grid, or for one this form cannot describe: scales not halved at each level, tiles not square or not 2^z × 2^z, a fixed list of levels. |
 | `await projected.render(box)` | A `RenderedImage` of the `ProjectedBox` `box`. An unsupported CRS raises `RuntimeError`. |
 | `await projected.render_tile(tile)` | Tile `z/x/y` of the CRS's grid, `tile_size` CSS pixels wide and as high as the grid's tiles are. Its labels are placed so that tiles join (see below). In an OGC set, `z` is an index of its `tileMatrices`. Without a `tile_matrix_set` it raises `TypeError`. |
+| `projected.tile_pixels(tile)` | Output `(width, height)` before rendering a tile on this CRS's grid, including rectangular OGC tiles. Requires a tile matrix set. |
 | `await projected.render_view(view)` | The camera `view` in the CRS: the same area as MapLibre GL JS draws with that center, zoom and bearing once the CRS is registered with `addProjection`. At zoom 0, a tile of the grid's first level (tile 0/0/0 of a `TileMatrixSet`) is 512 CSS pixels wide. Without a `tile_matrix_set` it raises `TypeError`. |
 | `await projected.get_tile(SourceTile(source, z, x, y))` | The data of the style's source `source` in tile `z/x/y` of the CRS's grid, for MapLibre GL JS to draw the style in the CRS from: an MVT for vector and GeoJSON sources, a 512 px PNG for raster and image sources, a 512 px terrarium PNG for raster-dem sources. |
 | `projected.to_style(tiles)` | The style for MapLibre GL JS to draw in the CRS (registered as `crs.name`) from tiles of `get_tile`, whose URL templates `tiles(source)` gives. |
 | `ProjectedBox(bbox, size, pixel_ratio=1.0, margin=0)` | A box of a CRS. `bbox` is `(min_x, min_y, max_x, max_y)` in CRS units (degrees for longlat), easting first, with the CRS's y axis up. The image has the box's aspect ratio and `size` CSS pixels on its long side. The rest is as in `View`. For a rotated view, use `render_view`. |
+
+Read `.pixels` on a `View`, `Tile`, `LngLatBox` or `ProjectedBox` to get the output `(width, height)` without fetching resources or rendering. Dimensions include `pixel_ratio` and exclude the cropped margin. Box sides are rounded to whole CSS pixels (at least one) before applying `pixel_ratio`. Both steps round halves up. `Tile.pixels` assumes square tiles. Use `projected.tile_pixels(tile)` when the grid determines the aspect ratio.
 
 Tiles (`render_tile`) get their labels placed so that tiles rendered separately join, like MapLibre Native's tile mode: a point label crossing a tile border is drawn whole in both tiles or in neither. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border. Render tiles with no `margin`: each then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it. Other views place labels for the image alone, as MapLibre GL JS does.
 
@@ -97,7 +100,9 @@ In a projected CRS, vector layers are drawn with projected vertices; raster, hil
 utm = renderer.projected(ml2drender.Crs(utm54n, ml2drender.TileMatrixSet((-2_000_000, 6_000_000), 4_000_000)))
 
 # a box in CRS units
-image = await utm.render(ml2drender.ProjectedBox((300_000, 3_900_000, 500_000, 4_100_000), size=512))
+box = ml2drender.ProjectedBox((300_000, 3_900_000, 500_000, 4_100_000), size=512)
+width, height = box.pixels  # (512, 512)
+image = await utm.render(box)
 # a tile of the CRS's grid
 image = await utm.render_tile(ml2drender.Tile(3, 4, 2))
 # a camera
@@ -106,12 +111,12 @@ image = await utm.render_view(ml2drender.View((139.767, 35.681), zoom=6, width=8
 
 ## Migrating from 0.7
 
-| 0.7 | 0.8 |
+| 0.7 | 1.0 |
 |---|---|
 | `Renderer(style, load=None)` | `MapRenderer(style, load_resource=None, cache_ttl=300.0)` |
 | `await renderer.render_view(view)` → RGBA `bytes` | → `RenderedImage` (`.data` is the RGBA `bytes`) |
 | `View.tile(z, x, y, tile_size)` with `render_view` | `await renderer.render_tile(Tile(z, x, y, tile_size))` |
-| `view.pixels`, `box.pixels` | `image.width`, `image.height` |
+| `view.pixels`, `box.pixels` | `image.width`, `image.height` after rendering. The current API also supports `.pixels` before rendering. |
 | `encode_png(rgba, w, h)`, `encode_webp`, `encode_jpeg(..., quality)` | `await image.to_png()`, `to_webp()`, `to_jpeg(quality)` |
 | `renderer.projected(projjson, tile_matrix_set)` | `renderer.projected(Crs(projjson, tile_matrix_set))` |
 | `await projected.render_tile(z, x, y, tile_size, pixel_ratio, margin)` | `await projected.render_tile(Tile(z, x, y, tile_size, pixel_ratio, margin))` |
