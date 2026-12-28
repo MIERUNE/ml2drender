@@ -2038,7 +2038,7 @@ fn progressive_pan_reuses_pixels_with_empty_fade_histories() {
         let mut r = Renderer::new(&style.to_string(), view(0.0)).unwrap();
         r.render_frame_ms(0, Some(0.0), 180.0).unwrap();
         r.set_view(view(1.0));
-        assert!(!r.retain_for_pan);
+        assert!(!r.retain_for_view);
     }
 }
 

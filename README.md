@@ -71,12 +71,11 @@ canvas.getContext('2d')!.putImageData(new ImageData(image.data, image.width, ima
 `sourceFilters` hides features of a vector or GeoJSON source in every layer, without changing the layers' own filters. For example, draw [OpenHistoricalMap](https://www.openhistoricalmap.org/) in a given year:
 
 ```ts
-const year = ["global-state", "year"];
 const renderer = await MapRenderer.init(style, {
   sourceFilters: {
     osm: ["all", // the ID of the source in the style
-      ["any", ["!", ["has", "start_decdate"]], ["<=", ["get", "start_decdate"], year]],
-      ["any", ["!", ["has", "end_decdate"]], [">", ["get", "end_decdate"], year]],
+      ["any", ["!", ["has", "start_decdate"]], ["<=", ["get", "start_decdate"], ["global-state", "year"]]],
+      ["any", ["!", ["has", "end_decdate"]], [">", ["get", "end_decdate"], ["global-state", "year"]]],
     ],
   },
 });
@@ -141,7 +140,7 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `onInvalidate` | unset | WASM only. Opt into partial non-tiled views while resources load. Schedule a redraw in this callback, including when the camera is stationary. Check `renderer.isLoading` on each frame. After a successful style or layer edit, notifications and queued errors apply only to URLs the current view still needs. Use a persistent renderer per camera with `cache: { ttlMs: Infinity, tiles: "lru" }`. Tile renders still wait for all resources. |
 | `onError` | unset | WASM only. Receive background resource failures in progressive mode. Without this callback, the next progressive render rejects with the first relevant error. |
 | `symbolFadeDuration` | `0` | WASM only. Fade labels and icons between non-tiled views, in milliseconds. Use one persistent renderer per camera with a positive cache TTL. Draw sequentially and request another frame while `renderer.isFading` is true. The first view is settled. Rendering a tile or expiring the cache resets the history. |
-| `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
+| `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| ArrayBuffer \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Any other value rejects the render with a `TypeError`. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
 | `sourceFilters` | none | Filters of vector and GeoJSON sources by source ID, each added to the filter of every layer that draws the source. See [Filtering a source](#filtering-a-source). |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `imageDecoder` | `'auto'` | `@ml2drender/wasm` only. Who decodes WebP and JPEG raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG raster tiles and image sources, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, non-RGB `VideoFrame` formats, and images the browser rejects use WASM in every mode. Other elevation tiles (PNG, JPEG, lossy or extended WebP) and sprites always do. |
@@ -280,6 +279,35 @@ await update({ style, view, globalState: { selectedId } });
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 
+#### Draw on a canvas in the browser
+
+`attachMapCanvas` from `@ml2drender/wasm` replaces the drawing loop above. It also adds pan, zoom and rotation
+by pointer, touch, wheel and keyboard. Your application still owns the view and submits every change.
+Give the canvas a size in CSS.
+
+```ts
+import { attachMapCanvas, createMapSession, type View } from '@ml2drender/wasm';
+
+const session = createMapSession();
+let view: View = { center: [139.7, 35.7], zoom: 9, width: 1, height: 1 };
+
+async function setView(next: View) {
+  view = next;
+  const result = await session.submit({ style, view });
+  if (result.status === 'rejected') console.error(result.diagnostics);
+}
+
+const map = attachMapCanvas(session, canvas, {
+  getView: () => view,
+  onViewChange: setView,
+  onResize: size => setView({ ...view, ...size }), // Also called once at the start.
+});
+// In component cleanup, call map.dispose() and session.dispose().
+```
+
+Return the view you submitted last from `getView`. Without it, gestures start from the last displayed frame,
+which can still have the size from before a resize. Leave out `onViewChange` for a map without navigation.
+
 #### Skip unchanged sources
 
 Pass `sourceVersions: { points: version }` on a snapshot or an individual overlay to skip
@@ -323,6 +351,9 @@ effect on the next valid submission. Removing a scope forgets its previous conte
 Missing sources still suspend their layers. Invalid base styles, ambiguous scopes,
 capture errors such as non-finite numbers, and failures of the combined map still reject
 the whole submission. Separate validation can add work when changing large inline sources.
+If style validation fails, the session reuses that result while the style and its borrowed base sources stay unchanged.
+It still checks overlay placement and state on each retry.
+Give its large sources version tokens to skip scanning them too.
 
 #### Declare runtime images
 
@@ -640,7 +671,7 @@ A `RenderedImage` has:
 - `width` and `height`.
 - `data`: row-major RGBA pixels in a `Uint8ClampedArray`.
 - `attributions` holds individual `{ source, html }` entries for this image. A session overlay also supplies its `scope`.
-- `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). WebP is about 30% smaller than PNG.
+- `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). For vector maps WebP is about half the size of PNG.
 - `toJpeg(quality)`: a promise of a JPEG. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
 
 Don't modify `data` until an encoder's promise resolves.

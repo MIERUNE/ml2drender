@@ -2,7 +2,7 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, type PixelPan, cacheClock, cacheTiles, cacheTtl,
-  coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, sourceFiltersJson,
+  coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, resourceBytes, sourceFiltersJson,
   styleJson, StyleSnapshot, type View,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
@@ -11,8 +11,8 @@ import { Arrivals, glyphPattern } from './arrivals.ts';
 import { canDrawIdeographs, defaultLang, type IdeographFont, type Ideographs, loadIdeographs } from './ideographs.ts';
 import type { StyleEdit } from './snapshot.ts';
 import { HostImages, isSimpleLosslessWebp } from './host-images.ts';
-import { clearUpdate, patchPixelBuffer, readUpdate, recordUpdate } from './frame-update.ts';
-import { syncImages, type ImageSet } from './images.ts';
+import { clearUpdate, getUpdateToken, patchPixelBuffer, readUpdate, recordUpdate } from './frame-update.ts';
+import { equalBytes, syncImages, type ImageSet } from './images.ts';
 import { brokenInstances, type CacheExports, type CacheOptions, type SharedCache, Styles, WasmCache } from './shared-cache.ts';
 
 export { getFrameUpdate, type FrameUpdate } from './frame-update.ts';
@@ -36,6 +36,11 @@ export type { MapOverlay } from './overlays.ts';
 export {
   createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
 } from './collector.ts';
+export {
+  createWorkerSession, serveWorkerSession,
+  type WorkerEndpoint, type WorkerMapSession, type WorkerPresentedMap, type WorkerPresentedMapStore,
+  type WorkerServerContext, type WorkerServerOptions, type WorkerSessionFactory, type WorkerSessionOptions,
+} from './worker-session.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {
@@ -206,6 +211,7 @@ interface WasmExports extends CacheExports {
   encode_png(ptr: number, len: number, width: number, height: number): number;
   encode_webp(ptr: number, len: number, width: number, height: number): number;
   encode_jpeg(ptr: number, len: number, width: number, height: number, quality: number): number;
+  renderer_retained_rgba?(handle: number, width: number, height: number): number;
   renderer_free(handle: number): void;
   projection_new(ptr: number, len: number): number;
   projection_forward(handle: number, lng: number, lat: number): number;
@@ -729,9 +735,22 @@ class WasmBackend implements Backend {
   async encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
     return this.guardInstance(() => {
       const w = this.wasm;
-      const ok = this.withBytes(rgba, (ptr, len) => format === 'png'
+      const run = (ptr: number, len: number) => format === 'png'
         ? w.encode_png(ptr, len, width, height)
-        : format === 'webp' ? w.encode_webp(ptr, len, width, height) : w.encode_jpeg(ptr, len, width, height, format.quality));
+        : format === 'webp' ? w.encode_webp(ptr, len, width, height) : w.encode_jpeg(ptr, len, width, height, format.quality);
+      let retainedPtr = 0;
+      const live = this.idleCore();
+      if (
+        live && live.previousOutput !== undefined && w.renderer_retained_rgba
+        && rgba.byteLength === width * height * 4
+        && getUpdateToken(rgba.buffer) === live.previousOutput
+      ) {
+        const ptr = w.renderer_retained_rgba(live.handle, width, height) >>> 0;
+        if (ptr && equalBytes(rgba, new Uint8Array(w.memory.buffer, ptr, rgba.byteLength))) {
+          retainedPtr = ptr;
+        }
+      }
+      const ok = retainedPtr ? run(retainedPtr, rgba.byteLength) : this.withBytes(rgba, run);
       check(this.wasm, ok);
       return withOutput(this.wasm, bytes => bytes.slice());
     });
@@ -883,6 +902,24 @@ class WasmBackend implements Backend {
         // presents exactly the same snapshot of feature state.
         if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(live);
         this.refreshNotifications(live, edits);
+      }
+    });
+  }
+
+  prepare(): void {
+    this.guardWasm(() => {
+      if (this.idleCore()) return;
+      const core = this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], new Map(), new Set());
+      let keep = false;
+      try {
+        if (this.ttlMs > 0 && !this.core) {
+          this.core = core;
+          keep = true;
+        } else {
+          this.retire();
+        }
+      } finally {
+        if (!keep && !brokenInstances.has(this.wasm)) this.wasm.renderer_free(core.handle);
       }
     });
   }
@@ -1282,10 +1319,11 @@ class WasmBackend implements Backend {
       const created: PendingRequest = { waiters, controller, liveWaiters: 1, request: Promise.resolve() };
       const cached = glyphs?.lookup(url);
       const download = cached ? Promise.resolve(cached) : this.loadResource(url, controller.signal);
-      created.request = download.then(async (bytes) => {
+      created.request = download.then(async (loaded) => {
         const cancelled = () => controller.signal.aborted || brokenInstances.has(w) || this.disposed;
         // A custom loader may resolve even after its last waiter cancelled.
         if (cancelled()) return;
+        const bytes = resourceBytes(loaded, url);
         // A later tile may require more code points from the same range.
         if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
         const format = bytes && this.hostImages?.format(bytes);

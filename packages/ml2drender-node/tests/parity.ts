@@ -643,4 +643,31 @@ for (const suite of simdSuites) {
   }
 }
 
+// Loaders in plain JavaScript can return anything. A tile must never turn blank without an error.
+{
+  const view = { center: [0, 0] as [number, number], zoom: 0, width: 32, height: 32 };
+  const png = await (await (await WasmRenderer.init({
+    version: 8, sources: {}, layers: [{ id: 'b', type: 'background', paint: { 'background-color': '#0a0' } }],
+  }, { wasm })).renderView({ ...view, width: 256, height: 256 })).toPng();
+  const buffer = png.slice().buffer;
+  const style = {
+    version: 8 as const, sources: { s: { type: 'raster' as const, tiles: ['t/{z}/{x}/{y}'], tileSize: 512 } },
+    layers: [{ id: 'l', source: 's', type: 'raster' as const }],
+  };
+  for (const Renderer of [WasmRenderer, NodeRenderer]) {
+    const draw = async (body: unknown) =>
+      (await Renderer.init(style, { wasm, loadResource: async () => body as ArrayBuffer })).renderView(view);
+    const expected = (await draw(png)).data;
+    assert.deepEqual([...expected.slice(0, 4)], [0, 170, 0, 255]);
+    assert.deepEqual((await draw(buffer)).data, expected, 'ArrayBuffer');
+    assert.deepEqual((await draw(Buffer.from(png))).data, expected, 'Buffer');
+    assert.equal((await draw(null)).data[3], 0, 'null is a missing tile');
+    for (const [body, name] of [['abc', 'String'], [undefined, 'Undefined'], [new Blob([buffer]), 'Blob'], [new Response('x'), 'Response'], [new DataView(buffer), 'DataView']] as const) {
+      await assert.rejects(draw(body), {
+        name: 'TypeError', message: `loadResource must resolve to a Uint8Array, an ArrayBuffer or null, not ${name} (t/0/0/0)`,
+      });
+    }
+  }
+}
+
 console.log(`ok: @ml2drender/node and @ml2drender/wasm agree on ${cases.length} exact calls and ${simdSuites.length} SIMD suites`);

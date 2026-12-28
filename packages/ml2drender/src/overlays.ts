@@ -350,11 +350,14 @@ function renameSource<T extends { source: string }>(item: T, scope: string): T {
 export function composeState(
   input: MapSnapshot,
   parts: { global: boolean; feature: boolean } = { global: true, feature: true },
+  previous?: { input: MapSnapshot; entries: readonly FeatureState[] },
 ) {
   if (!input.overlays?.length) return input;
   const globalState: Record<string, unknown> | undefined = parts.global ? Object.create(null) : undefined;
   const featureState: FeatureState[] | undefined = parts.feature ? [] : undefined;
-  function add(scope: string, fragment: MapSnapshot | MapOverlay) {
+  // The prior selection is flat. Earlier fragments may have gained or lost entries.
+  let oldOffset = 0;
+  function add(scope: string, fragment: MapSnapshot | MapOverlay, before?: MapSnapshot | MapOverlay) {
     if (globalState && featureState) {
       validateState(fragment);
     } else if (globalState) {
@@ -364,15 +367,23 @@ export function composeState(
     }
     if (globalState) append(globalState, scope, fragment.globalState);
     if (featureState) {
-      for (const entry of fragment.featureState ?? []) {
-        featureState.push(scope || entry.source.startsWith('@') ? scoped(entry, scope, renameSource) : entry);
+      const entries = fragment.featureState ?? [];
+      const old = before?.featureState;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (previous && old?.[i] === entry) {
+          featureState.push(previous.entries[oldOffset + i]);
+        } else {
+          featureState.push(scope || entry.source.startsWith('@') ? scoped(entry, scope, renameSource) : entry);
+        }
       }
+      oldOffset += old?.length ?? 0;
     }
   }
-  add('', input);
+  add('', input, previous?.input);
   for (const [index, overlay] of input.overlays.entries()) {
     try {
-      add(overlay.scope, overlay);
+      add(overlay.scope, overlay, previous?.input.overlays?.[index]);
     } catch (error) {
       throw new OverlayError(`overlays[${index}]`, (error as Error).message);
     }
@@ -446,15 +457,27 @@ export function validateOverlays(backend: Backend, next: MapSnapshot, previous?:
   }
 }
 
-/** Resolve each scope against the last applied declaration before composing a single edit batch. */
-export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: MapSnapshot) {
+/** An overlay that failed in the latest submission. Kept apart from the applied declaration. */
+export interface FailedOverlay {
+  overlay: MapOverlay;
+  /** Why the backend refused its style, with the base sources seen by that check. */
+  style?: { error: Error; baseSources: StyleSpecification['sources'] };
+}
+
+/** Resolve each scope against the last applied declaration before composing a single edit batch.
+ * `failed` holds the invalid overlays of the latest submission. Checking a style can be slow, so
+ * an unchanged one keeps its verdict. */
+export function recoverOverlays(
+  backend: Backend, next: MapSnapshot, previous?: MapSnapshot, failed?: ReadonlyMap<string, FailedOverlay>,
+) {
   const slots = validateSlots(next.slots);
   const anchors = new Set(next.style.layers.map(layer => layer.id));
   const baseSources = next.style.sources ?? {};
   const prevBaseSources = previous?.style.sources ?? {};
   const old = new Map(previous?.overlays?.map(o => [o.scope, o]));
   const seen = new Set<string>();
-  const failures: (SessionDiagnostic & { scope: string })[] = [];
+  const failures = new Map<string, FailedOverlay>();
+  const diagnostics: SessionDiagnostic[] = [];
   const overlays: MapOverlay[] = [];
   const indices: number[] = [];
   for (const [index, overlay] of (next.overlays ?? []).entries()) {
@@ -466,6 +489,7 @@ export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: 
     seen.add(scope);
     const prior = old.get(scope);
     const sameBorrowed = sameBorrowedSources(overlay, prior, baseSources, prevBaseSources);
+    const known = failed?.get(scope);
     let field = path;
     try {
       if (overlay !== prior || !sameBorrowed) {
@@ -473,6 +497,8 @@ export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: 
         validateState(overlay);
         if (overlay.style !== prior?.style || !sameBorrowed) {
           field += '.style';
+          if (known?.style && known.overlay.style === overlay.style
+            && sameBorrowedSources(overlay, known.overlay, baseSources, known.style.baseSources)) throw known.style.error;
           checkStyle(backend, overlay, baseSources, prior?.style);
         }
       }
@@ -483,7 +509,8 @@ export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: 
       if (!(error instanceof Error)) throw error;
       if (field !== path && !error.message.startsWith('style error:')) throw error;
       const retainable = prior && (overlay !== prior || sameBorrowed);
-      failures.push(Object.freeze({
+      failures.set(scope, { overlay, style: field === path ? undefined : { error, baseSources } });
+      diagnostics.push(Object.freeze({
         code: 'invalid', scope, path: error instanceof OverlayError ? error.path : field,
         message: error.message, recovery: retainable ? 'retained' : 'omitted',
       }));
@@ -492,11 +519,11 @@ export function recoverOverlays(backend: Backend, next: MapSnapshot, previous?: 
     }
     indices.push(index);
   }
-  if (!failures.length) return { input: next, failures, indices };
+  if (!failures.size) return { input: next, failures, diagnostics, indices };
   const same = overlays.length === (previous?.overlays?.length ?? 0)
     && overlays.every((o, i) => o === previous?.overlays?.[i]);
   return {
     input: { ...next, overlays: same ? previous?.overlays : overlays.length ? overlays : undefined },
-    failures, indices,
+    failures, diagnostics, indices,
   };
 }

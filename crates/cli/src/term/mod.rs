@@ -16,7 +16,7 @@ mod input;
 #[cfg(not(target_os = "wasi"))]
 mod scene_render;
 #[cfg(not(target_os = "wasi"))]
-mod tty;
+pub(crate) mod tty;
 
 #[cfg(not(target_os = "wasi"))]
 use braille::{CellGrid, RenderMode, render_rgba_into_grid, write_diff_with_scratch, write_snapshot};

@@ -20,6 +20,40 @@ await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercator
 // The shared checks compare complete frames with those of the native package.
 const complete = (options?: InitOptions) => createMapSession({ ...options, progressive: false, wasm });
 await checkSession(complete);
+
+// During a pause, only the revision with a pending draw needs to be cancelled on resume.
+{
+  const started = Promise.withResolvers<void>();
+  const data = Promise.withResolvers<Uint8Array>();
+  let requests = 0;
+  const session = complete({ loadResource: async () => {
+    requests++;
+    started.resolve();
+    return data.promise;
+  } });
+  const style: StyleSpecification = {
+    version: 8, sources: { g: { type: 'geojson', data: 'test://pause' } },
+    layers: [{ id: 'pin', type: 'circle', source: 'g' }],
+  };
+  const submit = (zoom: number) => session.submit({ style, view: { center: [0, 0], zoom, width: 16, height: 16 } });
+  await submit(1);
+  const pending = session.render();
+  await started.promise;
+  const abort = mock.method(AbortController.prototype, 'abort');
+  try {
+    for (let i = 0; i < 100; i++) assert.equal((await submit(2 + i % 2)).status, 'applied');
+    assert.equal(abort.mock.callCount(), 0);
+    const resumed = session.render();
+    data.resolve(new TextEncoder().encode('{"type":"FeatureCollection","features":[]}'));
+    assert.equal(await pending, undefined);
+    assert.ok(await resumed);
+    assert.equal(requests, 1);
+    assert.equal(abort.mock.callCount(), 1);
+  } finally {
+    abort.mock.restore();
+    session.dispose();
+  }
+}
 await checkTransitions(complete);
 
 // Whole-pixel proposals can cross a structured clone and skip intermediate

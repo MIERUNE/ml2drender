@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import type { Backend } from '../src/api.ts';
 import type { InitOptions, MapOverlay, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
 import { composeStyle, recoverOverlays, validateOverlays } from '../src/overlays.ts';
-import { capture, planEdits } from '../src/snapshot.ts';
+import { createSession } from '../src/session.ts';
+import { capture, planEdits, type StyleEdit } from '../src/snapshot.ts';
 import { checkOverlayBindings } from './overlay-bindings.ts';
 
 const view: View = { center: [0, 0], zoom: 0, width: 128, height: 64 };
@@ -142,7 +143,100 @@ async function checkRecovery(create: Create) {
   }
 }
 
+/** An overlay that stays invalid costs nothing while the rest of the map changes. */
+async function checkFailureReuse() {
+  let checks = 0, reads = 0, trap = false;
+  const backend = {
+    snapshot: { revision: 0 }, validateStyle() {}, editLayers() {}, setStyle() {}, dispose() {},
+    validateOverlay(json: string) {
+      checks++;
+      if (trap) throw new WebAssembly.RuntimeError('unreachable');
+      if (json.includes('"bad')) throw new Error('style error: bad');
+    },
+  };
+  const style = background('red', 'bg');
+  const { sources: { points: source }, layers: [layer] } = points(0, 'red');
+  assert.ok(source.type === 'geojson');
+  const { data } = source;
+  const pins = (color: string, version?: number) => ({
+    scope: 'pins', sourceVersions: version === undefined ? undefined : { points: version },
+    style: { sources: { points: { type: 'geojson' as const, get data() {
+      reads++;
+      return data;
+    } } }, layers: [{ ...layer, paint: { 'circle-color': color } }] },
+  }) as MapOverlay;
+  for (const version of [undefined, 1]) {
+    for (const recovery of ['omitted', 'retained'] as const) {
+      const session = createSession(async () => backend as unknown as Backend, { overlayErrorPolicy: 'retain-last-valid' });
+      let x = 0;
+      const submit = async (...overlays: MapOverlay[]) => {
+        checks = reads = 0;
+        const outcome = await session.submit({ view: { ...view, center: [++x, 0] }, style, overlays });
+        assert.ok(outcome.status === 'applied', JSON.stringify(outcome));
+        return outcome.diagnostics.map(d => [d.path, d.recovery]);
+      };
+      if (recovery === 'retained') assert.deepEqual(await submit(pins('red', version)), []);
+      assert.deepEqual(await submit(pins('bad', version)), [['overlays[0].style', recovery]]);
+      assert.equal(checks, 1);
+
+      const other = { scope: 'other', style: points(0, 'red') };
+      assert.deepEqual(await submit(pins('bad', version)), [['overlays[0].style', recovery]]);
+      assert.equal(checks, 0, 'a camera move does not check the invalid overlay again');
+      if (version) assert.equal(reads, 0, 'its unchanged source is not scanned either');
+      assert.deepEqual(await submit(other, pins('bad', version)), [['overlays[1].style', recovery]]);
+      assert.equal(checks, 1, 'only the new overlay is checked');
+
+      assert.deepEqual(await submit(pins('bad2', version)), [['overlays[0].style', recovery]]);
+      assert.equal(checks, 1, 'a changed overlay is checked');
+      assert.deepEqual(await submit(pins('blue', version)), []);
+      assert.equal(checks, 1, 'a repaired overlay is checked');
+      if (version) assert.equal(reads, 0, 'the failed submission vouches for its own source');
+
+      // The verdict also depends on the borrowed base source.
+      const borrow = async (maxzoom: number) => {
+        checks = 0;
+        const outcome = await session.submit({
+          view: { ...view, center: [++x, 0] }, style: { ...style, sources: { shared: { ...source, maxzoom } as typeof source } },
+          overlays: [{ ...pins('bad', version), baseSources: ['shared'] }],
+        });
+        assert.ok(outcome.status === 'applied');
+        return [checks, outcome.diagnostics.length];
+      };
+      assert.deepEqual([await borrow(5), await borrow(5), await borrow(6)], [[1, 1], [0, 1], [1, 1]]);
+
+      // Only a declaration error belongs to the overlay.
+      trap = true;
+      const failed = await session.submit({ view, style, overlays: [pins('green', version)] });
+      trap = false;
+      assert.ok(failed.status === 'rejected' && failed.diagnostics[0].message === 'unreachable');
+      session.dispose();
+    }
+  }
+}
+
+/** Reordering overlays keeps their captured branches, with or without version tokens. */
+async function checkReorder() {
+  const edits: StyleEdit[][] = [];
+  const backend = {
+    snapshot: { revision: 0 }, validateStyle() {}, validateOverlay() {}, dispose() {},
+    editLayers(_: string, captured: StyleEdit[]) { edits.push(captured); },
+    setStyle() { assert.fail('unexpected replacement'); },
+  };
+  for (const sourceVersions of [undefined, { points: 1 }]) {
+    const session = createSession(async () => backend as unknown as Backend, {});
+    const overlay = (scope: string) => ({ scope, style: points(0, 'red'), sourceVersions });
+    const base = background('red', 'bg');
+    await session.submit({ view, style: base, overlays: [overlay('a'), overlay('b')] });
+    edits.length = 0;
+    assert.equal((await session.submit({ view, style: base, overlays: [overlay('b'), overlay('a')] })).status, 'applied');
+    assert.deepEqual(edits.flat().map(edit => edit.type), ['move-layer']);
+    session.dispose();
+  }
+}
+
 export async function checkOverlays(create: Create) {
+  await checkReorder();
+  await checkFailureReuse();
   await checkRecovery(create);
   checkReuse();
   const session = create({ cache: { ttlMs: 0 } });
@@ -180,6 +274,13 @@ export async function checkOverlays(create: Create) {
     await warm.submit(scoped);
     assert.deepEqual(await sample(warm, 32, 64, 96), [blue, green, blue]);
     await warm.submit({ ...scoped, featureState: [] });
+    assert.deepEqual(await sample(warm, 32, 64, 96), [red, green, blue]);
+    // A longer first fragment must not shift the reused state of the second.
+    // Duplicate IDs still merge in declaration order.
+    const expanded = { ...overlay, featureState: [...entry(false), ...entry(true)] };
+    await warm.submit({ ...scoped, overlays: [expanded, scoped.overlays[1]] });
+    assert.deepEqual(await sample(warm, 32, 64, 96), [blue, blue, blue]);
+    await warm.submit({ ...scoped, featureState: [], overlays: [scoped.overlays[1], overlay] });
     assert.deepEqual(await sample(warm, 32, 64, 96), [red, green, blue]);
     // Changing the anchor must keep both kinds of state in the same scope.
     const pin = { ...overlay, beforeId: 'points', globalState: { points: 'red' } };

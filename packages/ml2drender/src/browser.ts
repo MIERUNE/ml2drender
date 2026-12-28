@@ -47,7 +47,8 @@ export interface MapCanvasOptions {
   inertia?: boolean;
   /** Enable double-click zoom. Default true. */
   doubleClickZoom?: boolean;
-  /** Enable arrow and +/- keyboard navigation on a focused canvas. Default true. */
+  /** Enable arrow and +/- keyboard navigation on a focused canvas. Default true.
+   * Adds `tabindex="0"` until disposal, so that a click or Tab focuses the canvas, unless it has a `tabindex`. */
   keyboard?: boolean;
   /** Optional override for reduced-motion preference. Defaults to `matchMedia('(prefers-reduced-motion: reduce)')`. */
   reducedMotion?: () => boolean;
@@ -376,6 +377,7 @@ export function attachMapCanvas(
   }
 
   function beginPinch() {
+    pinchStart = undefined;
     const view = getView();
     if (!view || pointers.size < 2) return;
     const [[x0, y0], [x1, y1]] = [...pointers.values()];
@@ -394,6 +396,19 @@ export function attachMapCanvas(
     };
   }
 
+  /** Proposals keep the size of the view that the gesture started from, so start over after a resize. */
+  function followResize() {
+    const start = pinchStart?.view ?? dragStartView;
+    const view = start && getView();
+    if (!view || (view.width === start.width && view.height === start.height && view.pixelRatio === start.pixelRatio)) return;
+    if (pinchStart) {
+      beginPinch();
+    } else {
+      const [point] = pointers.values();
+      beginSingleDrag(point, rotating);
+    }
+  }
+
   function onPointerDown(event: PointerEvent) {
     if (disposed || !interactive) return;
     if (event.pointerType === 'mouse' && event.button !== 0 && event.button !== 2) return;
@@ -410,6 +425,7 @@ export function attachMapCanvas(
 
   function onPointerMove(event: PointerEvent) {
     if (disposed || !interactive || !pointers.has(event.pointerId)) return;
+    followResize(); // From where the pointers were before this move.
     const point = canvasPoint(canvas, event.clientX, event.clientY);
     pointers.set(event.pointerId, point);
     if (pointers.size >= 2 && pinchStart) {
@@ -444,7 +460,12 @@ export function attachMapCanvas(
     if (!pointers.has(event.pointerId)) return;
     pointers.delete(event.pointerId);
     try { canvas.releasePointerCapture?.(event.pointerId); } catch { /* already released */ }
-    if (pointers.size === 1 && pinchStart) {
+    // Go on with the pointers that are left, from the current view.
+    if (pointers.size >= 2) {
+      beginPinch();
+      return;
+    }
+    if (pointers.size === 1) {
       pinchStart = undefined;
       const [remaining] = pointers.values();
       beginSingleDrag(remaining, false);
@@ -558,6 +579,8 @@ export function attachMapCanvas(
 
   const ownsTouchAction = interactive && !canvas.style.touchAction;
   if (ownsTouchAction) canvas.style.touchAction = 'none';
+  const ownsTabIndex = interactive && keyboard && !canvas.hasAttribute('tabindex');
+  if (ownsTabIndex) canvas.tabIndex = 0;
   if (interactive) {
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
@@ -591,6 +614,7 @@ export function attachMapCanvas(
       ratioQuery?.removeEventListener('change', onPixelRatioChange);
       ratioQuery = undefined;
       if (ownsTouchAction) canvas.style.touchAction = '';
+      if (ownsTabIndex) canvas.removeAttribute('tabindex');
       if (interactive) {
         canvas.removeEventListener('pointerdown', onPointerDown);
         canvas.removeEventListener('pointermove', onPointerMove);

@@ -26,6 +26,10 @@ export function getFrameUpdate(image: RenderedImage): FrameUpdate | undefined {
   return updates.get(image.data.buffer);
 }
 
+export function getUpdateToken(buffer: ArrayBuffer): symbol | undefined {
+  return updates.get(buffer)?.token;
+}
+
 /** Raw update metadata decoded from Wasm linear memory while OUT is still alive. */
 export interface RawFrameUpdate {
   readonly dx: number;

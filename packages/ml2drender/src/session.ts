@@ -7,7 +7,7 @@ import { pixelPan, type SessionView } from './camera.ts';
 import { capture, captureStyle, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import { disabled, FrameQuery, type FeatureQueryOptions, type FeatureQueryResult, type QueryGeometry } from './query.ts';
-import { type MapOverlay, OverlayError, localName, composeState, composeStyle, recoverOverlays, validateBase, validateOverlays } from './overlays.ts';
+import { type FailedOverlay, type MapOverlay, OverlayError, localName, composeState, composeStyle, recoverOverlays, validateBase, validateOverlays } from './overlays.ts';
 
 /** Caller-managed token identifying one version of a source declaration. */
 export type RevisionToken = string | number | symbol;
@@ -252,7 +252,10 @@ function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Compo
   if (previous && sameGlobalState && sameFeatureState) {
     state = previous.state;
   } else if (previous && (sameGlobalState || sameFeatureState)) {
-    const partial = composeState(input, { global: !sameGlobalState, feature: !sameFeatureState });
+    // Both partial-update cases preserve scope order. Reuse only private, captured entries.
+    const prior = !sameFeatureState && overlays.length && Array.isArray(previous.state.featureState)
+      ? { input: previous.input, entries: previous.state.featureState } : undefined;
+    const partial = composeState(input, { global: !sameGlobalState, feature: !sameFeatureState }, prior);
     state = {
       globalState: sameGlobalState ? previous.state.globalState
         : coreState({ globalState: partial.globalState }, 'captured').globalState,
@@ -281,28 +284,29 @@ interface Pending {
 function prepare(request: Pending, backend: Backend, previous?: Applied) {
   const { versions, pitchUnsupported } = request;
   if (request.composed) return { composed: request.composed, versions, outcome: request.composed.diagnostics };
-  const { input, failures, indices } = recoverOverlays(backend, request.input, previous?.input);
+  const { input, failures, diagnostics, indices } = recoverOverlays(backend, request.input, previous?.input, previous?.failed);
   const composed = compose(input, pitchUnsupported, previous);
-  if (!failures.length) return { composed, versions, outcome: composed.diagnostics };
+  if (!failures.size) return { composed, versions, outcome: composed.diagnostics };
 
-  // Invalid tokens must never certify the retained source. Recovery diagnostics
-  // belong to this outcome only, even if the effective declaration is unchanged.
-  const overlays = new Map(versions.overlays);
-  for (const failure of failures) overlays.delete(failure.scope);
+  // An invalid overlay's tokens describe its own sources, never the retained ones. `submit` reads
+  // them together with `failed`. Recovery diagnostics belong to this outcome only, even if the
+  // effective declaration is unchanged.
   const remapped = composed.diagnostics.map(d => {
     const path = d.path.replace(/^overlays\[(\d+)\]/, (_, i) => `overlays[${indices[i]}]`);
     return path === d.path ? d : Object.freeze({ ...d, path });
   });
-  return { composed, versions: { ...versions, overlays }, outcome: Object.freeze([...remapped, ...failures]) };
+  return { composed, versions, failed: failures, outcome: Object.freeze([...remapped, ...diagnostics]) };
 }
 
 interface Applied extends Composition {
   images?: ImageSet;
+  /** Tokens of the latest submission. For a scope in `failed`, they describe the failed overlay. */
   versions: SourceVersions;
+  failed?: ReadonlyMap<string, FailedOverlay>;
   backend: Backend;
   revision: number;
   view: CoreView;
-  controller: AbortController;
+  controller?: AbortController;
   draws: number;
   loading: boolean;
 }
@@ -466,19 +470,23 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         ? captureStyle(style, base?.input.style, reuseBaseSource, immutable) as StyleSpecification
         : capture(style, base?.input.style, immutable) as StyleSpecification;
       const capturedSlots = capture(rawSlots, base?.input.slots, immutable) as MapSnapshot['slots'];
-      if (hasVersionedOverlay && Array.isArray(rawOverlays)) {
+      const failed = current?.failed;
+      if ((hasVersionedOverlay || failed?.size) && Array.isArray(rawOverlays)) {
         const prevList = base?.input.overlays;
         const prevByScope = prevList ? new Map(prevList.map(o => [o.scope, o])) : undefined;
         const priorOverlays = previous?.input.overlays;
         const tokenByScope = priorOverlays === prevList ? prevByScope
           : priorOverlays && new Map(priorOverlays.map(o => [o.scope, o]));
+        // A pending submission holds its overlays as declared. An applied one holds what it retained.
+        const tokenSources = (scope: string) =>
+          ((pending ? undefined : failed?.get(scope)?.overlay) ?? tokenByScope?.get(scope))?.style?.sources;
         const sameLen = !!prevList && prevList.length === rawOverlays.length;
         let copy: MapOverlay[] | undefined = sameLen ? undefined : new Array(rawOverlays.length);
         for (let i = 0; i < rawOverlays.length; i++) {
           const rawOv = rawOverlays[i];
           const scope = rawOv && typeof rawOv === 'object' && typeof rawOv.scope === 'string' ? rawOv.scope : undefined;
           const prevOv = scope !== undefined ? prevByScope?.get(scope) : prevList?.[i];
-          let ovItem: MapOverlay;
+          let captureOverlay: (old?: MapOverlay) => MapOverlay;
           if (rawOv && typeof rawOv === 'object' && !Array.isArray(rawOv) && rawOv.sourceVersions !== undefined) {
             let ovVers: SourceVersionMap | undefined;
             try {
@@ -488,21 +496,25 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
             }
             if (scope !== undefined && ovVers) (overlayVersions ??= new Map()).set(scope, ovVers);
             const reuseSource = scope === undefined ? undefined : sourceReuser(
-              ovVers, previous?.versions.overlays?.get(scope), tokenByScope?.get(scope)?.style.sources,
+              ovVers, previous?.versions.overlays?.get(scope), tokenSources(scope),
             );
             const { sourceVersions: _sv, style: ovStyle, ...rest } = rawOv;
-            const ownedStyle = captureStyle(ovStyle, prevOv?.style, reuseSource, immutable) as MapOverlay['style'];
-            const ownedRest = capture(rest, prevOv, immutable) as Record<string, unknown>;
-            if (prevOv && Object.hasOwn(prevOv, 'style') && ownedStyle === prevOv.style
-              && Object.keys(ownedRest).every(k => ownedRest[k] === (prevOv as unknown as Record<string, unknown>)[k])
-              && Object.keys(prevOv).length === Object.keys(ownedRest).length + 1) {
-              ovItem = prevOv;
-            } else {
-              ovItem = Object.assign(Object.create(null), ownedRest, { style: ownedStyle }) as MapOverlay;
-            }
+            captureOverlay = old => {
+              const ownedStyle = captureStyle(ovStyle, old?.style, reuseSource, immutable) as MapOverlay['style'];
+              const ownedRest = capture(rest, old, immutable) as Record<string, unknown>;
+              return old && Object.hasOwn(old, 'style') && ownedStyle === old.style
+                && Object.keys(ownedRest).every(k => ownedRest[k] === (old as unknown as Record<string, unknown>)[k])
+                && Object.keys(old).length === Object.keys(ownedRest).length + 1
+                ? old : Object.assign(Object.create(null), ownedRest, { style: ownedStyle }) as MapOverlay;
+            };
           } else {
-            ovItem = capture(rawOv, prevOv, immutable) as MapOverlay;
+            captureOverlay = old => capture(rawOv, old, immutable) as MapOverlay;
           }
+          // The same invalid overlay often comes back, for example while the camera moves. Recognize it
+          // to keep its verdict. Anything else is compared with the applied overlay as usual.
+          const broken = scope === undefined ? undefined : failed?.get(scope)?.overlay;
+          const again = broken && captureOverlay(broken);
+          const ovItem = again && again === broken ? again : captureOverlay(prevOv);
           if (sameLen) {
             if (!copy && ovItem !== prevList![i]) copy = prevList!.slice();
             if (copy) copy[i] = ovItem;
@@ -512,7 +524,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         }
         capturedOverlays = copy ?? prevList;
       } else {
-        capturedOverlays = capture(rawOverlays, base?.input.overlays, immutable) as readonly MapOverlay[] | undefined;
+        // Capture as a snapshot field so that reordered overlays are matched by scope.
+        capturedOverlays = (capture({ overlays: rawOverlays }, base?.input, immutable) as Partial<MapSnapshot>).overlays;
       }
       const capturedView = capture(view, base?.input.view, immutable) as SessionView;
       const capturedGlobalState = capture(globalState, base?.input.globalState, immutable) as Record<string, unknown> | undefined;
@@ -550,6 +563,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         // Returning to A while B is pending must also cancel B.
         cancel('superseded');
         current.versions = versions;
+        current.failed = undefined;
         return Promise.resolve({ status: 'unchanged', revision: current.revision, diagnostics: current.diagnostics });
       }
       path = 'view';
@@ -644,7 +658,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         ready = prepare(request, backend, previous);
       }
       const { view, images } = request;
-      const { composed, outcome, versions } = ready;
+      const { composed, outcome, versions, failed } = ready;
       const { input, style: next, state, styleDiagnostics, diagnostics, pitchUnsupported } = composed;
       if (!request.composed && previous && input.overlays === previous.input.overlays && input.style === previous.input.style
         && input.slots === previous.input.slots
@@ -653,6 +667,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         && pitchUnsupported === previous.pitchUnsupported) {
         staged?.dispose();
         previous.versions = versions;
+        previous.failed = failed;
         pending = undefined;
         request.resolve({ status: 'unchanged', revision: previous.revision, diagnostics: outcome });
         settle(request.fallback, 'superseded');
@@ -673,18 +688,21 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (request.composed && checkFragments) validateOverlays(backend, input, previous?.input);
       if (edits === null) {
         backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
-      } else if (edits.length || staged) {
-        // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
+      } else if (edits.length) {
         try {
-          backend.editLayers(edits.length ? serializeStylePatch(edits, backend.snapshot.revision) : '[]', edits);
+          backend.editLayers(serializeStylePatch(edits, backend.snapshot.revision), edits);
         } catch {
           // Edits also fail on a stale revision. Only the declaration itself may
           // decide the outcome, so check it as a new session would.
           // This also attributes the failure without validating it all on every paint change.
-          if (edits.length) checkBase();
+          checkBase();
           if (request.composed && !checkFragments) validateOverlays(backend, input, previous?.input);
           backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
         }
+      } else if (staged) {
+        // init() is lazy. Materialize a fresh core without fetching resources or invoking editLayers('[]').
+        if (backend.prepare) backend.prepare();
+        else backend.editLayers('[]', edits);
       }
       if (images !== (staged ? undefined : previous!.images)) {
         path = 'images';
@@ -693,8 +711,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const revision = (previous?.revision ?? 0) + 1;
       retireBefore(Infinity);
       current = {
-        input, style: next, view, state, images, versions, styleDiagnostics, diagnostics, pitchUnsupported,
-        backend, revision, controller: new AbortController(),
+        input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
+        backend, revision,
         draws: 0, loading: !staged && !!previous?.loading,
       };
       pending = undefined;
@@ -712,10 +730,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (pending) schedule();
     }
     if (previous && previous.backend === current?.backend) {
-      superseded.push(previous.controller);
+      if (previous.controller) superseded.push(previous.controller);
     } else if (previous) {
       abortSuperseded();
-      previous.controller.abort();
+      previous.controller?.abort();
       previous.backend.dispose();
     }
     notifyAll(listeners);
@@ -737,8 +755,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     const ticket = ++sequence;
     active.draws++;
     try {
-      // The backend requests resources before its first await.
-      const drawing = active.backend.render(active.view, active.state, active.controller.signal, { nowMs });
+      // A paused presentation loop can skip many revisions. Only draws need cancellation.
+      const controller = active.controller ??= new AbortController();
+      // Let the new draw join downloads before cancelling older draws.
+      const drawing = active.backend.render(active.view, active.state, controller.signal, { nowMs });
       if (active === current) abortSuperseded();
       const result = await drawing;
       if (active !== current) {
@@ -837,7 +857,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const active = current;
       current = undefined;
       abortSuperseded();
-      active?.controller.abort();
+      active?.controller?.abort();
       active?.backend.dispose();
       try {
         if (displayed) {

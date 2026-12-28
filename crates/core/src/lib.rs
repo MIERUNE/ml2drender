@@ -25,9 +25,13 @@ mod hash;
 mod image;
 #[cfg(not(target_arch = "wasm32"))]
 mod isolated;
+#[cfg(feature = "label-reports")]
+mod label_reports;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use isolated::IsolatedRenderer;
+#[cfg(feature = "label-reports")]
+pub use label_reports::{Blocker, LabelOutcome, LabelReport};
 mod mvt;
 mod pbf;
 mod projection;
@@ -615,6 +619,11 @@ pub struct Renderer {
     captured_scene: Option<Scene>,
     #[cfg(feature = "scene-capture")]
     text_cells: Option<TextCells>,
+    #[cfg(feature = "label-reports")]
+    label_reports: bool,
+    /// The label asked about while rendering for `explain_label`.
+    #[cfg(feature = "label-reports")]
+    label_query: std::cell::RefCell<Option<label_reports::LabelQuery>>,
     fades: Option<Box<symbol::fade::Fades>>,
     raster_fades: Option<Box<RasterFades>>,
     paint_transitions: transition::PaintTransitions,
@@ -651,8 +660,8 @@ pub struct Renderer {
     clock: u64,
     prepared_base: Option<Box<PreparedBase>>,
     seen_interactive_edit: bool,
-    // Unlike an edit, a pan only warrants retention while consecutive views overlap.
-    retain_for_pan: bool,
+    // A small pan or a filter state change opts in only until the camera is rebuilt.
+    retain_for_view: bool,
     retained_frame: Option<Box<RetainedFrame>>,
     pan_background: Option<Box<PanBackground>>,
     // Anchor and absolute offset for a demo pan.
@@ -1220,6 +1229,10 @@ impl Renderer {
             captured_scene: None,
             #[cfg(feature = "scene-capture")]
             text_cells: None,
+            #[cfg(feature = "label-reports")]
+            label_reports: false,
+            #[cfg(feature = "label-reports")]
+            label_query: Default::default(),
             fades: None,
             raster_fades: None,
             paint_transitions: Default::default(),
@@ -1234,7 +1247,7 @@ impl Renderer {
             clock: 0,
             prepared_base: None,
             seen_interactive_edit: false,
-            retain_for_pan: false,
+            retain_for_view: false,
             retained_frame: None,
             pan_background: None,
             pixel_pan: None,
@@ -1437,7 +1450,7 @@ impl Renderer {
     }
 
     fn rebuild_transform(&mut self) {
-        self.retain_for_pan = false;
+        self.retain_for_view = false;
         self.invalidate_frame();
         *self.glyph_plan.get_mut() = None;
         let v = self.view;
@@ -1607,7 +1620,7 @@ impl Renderer {
             && let Some(stop) = self.scrollable_layers()
         {
             if stop == self.style.layers.len() {
-                self.retain_for_pan = true;
+                self.retain_for_view = true;
                 if let Some(rf) = saved_rf
                     && let Some(scroll) = self.pan_scroll(&old_t, shift)
                 {
@@ -1673,11 +1686,15 @@ impl Renderer {
         for (index, state_keys) in &self.style.state_readers {
             let layer = &self.style.layers[*index];
             let (bucket_dirty, visibility_dirty, paint_dirty) = match state_keys {
-                Some(keys) => (
-                    intersects(&keys.filter) || intersects(&keys.layout),
-                    intersects(&keys.visibility),
-                    intersects(&keys.paint),
-                ),
+                Some(keys) => {
+                    let filter_changed = intersects(&keys.filter);
+                    // The first override can be a one-shot render. On a later filter
+                    // change keep the new settled pixels for repeat draws of this view.
+                    if filter_changed && self.global_state.is_some() {
+                        self.retain_for_view = true;
+                    }
+                    (filter_changed || intersects(&keys.layout), intersects(&keys.visibility), intersects(&keys.paint))
+                }
                 None => (true, true, true),
             };
             let is_symbol = *layer.layer_type() == LayerType::Symbol;
@@ -2931,6 +2948,10 @@ impl Renderer {
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         let mut ctx = render::Ctx::new(transform, self.sprites.images());
+        #[cfg(feature = "label-reports")]
+        {
+            ctx.keep_label_text = self.label_reports;
+        }
         ctx.text_quality = self.text_quality;
         #[cfg(feature = "scene-capture")]
         {
@@ -3539,6 +3560,11 @@ impl Renderer {
             None => self.paint_transitions.settle(),
         }
         let paint_pending = now_ms.is_some() && !self.paint_transitions.is_empty();
+        // A retained draw can skip placement and raster tile selection entirely.
+        // Run both on the first frame of a new clock to seed the next zoom's fade.
+        if (symbol_time.is_some() && self.fades.is_none()) || (now_ms.is_some() && self.raster_fades.is_none()) {
+            self.retained_frame = None;
+        }
         let mut fades = self.fades.take();
         let animation = symbol_time.map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
         let mut raster_fades = self.raster_fades.take();
@@ -3782,7 +3808,7 @@ impl Renderer {
             let (sw, sh) = out.as_ref().map_or((target.w, target.h), |o| (o.w, o.h));
             scene = Some(Scene::new(sw, sh));
         }
-        let retain_after = can_retain && target.px.len() == w * h;
+        let mut retain_after = can_retain && target.px.len() == w * h;
         let mut layer_max_pad: Vec<f64> = if retain_after {
             let mut v = vec![0.0; self.style.layers.len()];
             for slot in v.iter_mut().take(start) {
@@ -3820,6 +3846,9 @@ impl Renderer {
                 fades.placed = Some(placed.clone());
             }
             fades.update(time, out_ctx.transform.zoom, &self.style, &mut placed);
+            // Placement can start a fade on a previously settled view. A static
+            // draw immediately afterwards must not reuse its first frame.
+            retain_after &= !fades.pending;
             // A direct Globe has no intermediate picture to restore. Other
             // warps and heatmaps can require extra compositing state.
             // Limit the saved premultiplied output to 16 MiB.
@@ -4451,6 +4480,8 @@ impl Renderer {
             &mut self.collision.borrow_mut(),
             &mut queries,
         );
+        #[cfg(feature = "label-reports")]
+        self.report_labels(ctx, frame, &symbol_layers, &leaders, &placements);
         // The draw pass only reads the placements. In low-memory mode let
         // it reuse the grid's allocations before building the other layers.
         if !self.keep_buckets {

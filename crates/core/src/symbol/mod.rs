@@ -16,5 +16,7 @@ pub mod placement;
 mod projection;
 mod rtl_data;
 mod shaping;
+#[cfg(feature = "label-reports")]
+pub mod trace;
 mod unicode;
 pub(crate) use unicode::is_supported_script;

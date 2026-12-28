@@ -231,6 +231,87 @@ fn check_stationary_fades(globe: bool) {
     }
 }
 
+// A state edit enables retained frames. At zoom 1 the red parent gives way to
+// a blue child and a white icon appears at the center.
+fn retained_zoom_fixture(raster_ms: f64) -> (Renderer, View, Vec<u8>) {
+    let (style, red, blue, view) = raster_fade_fixture(Some(raster_ms));
+    let mut style: J = serde_json::from_str(&style).unwrap();
+    style["sprite"] = "/sheet".into();
+    style["sources"]["s"] = serde_json::json!({"type":"geojson","data":{
+        "type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":view.center}
+    }});
+    style["layers"].as_array_mut().unwrap().push(serde_json::json!({
+        "id":"i","type":"symbol","source":"s","minzoom":1,"layout":{"icon-image":"dot"}
+    }));
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.needs();
+    r.provide("/tile/0/0/0", Some(&red));
+    r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+    r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+    r.set_feature_states_json(Some(r#"[{"source":"s","id":1,"state":{"selected":true}}]"#)).unwrap();
+    (r, View { zoom: 1., ..view }, blue)
+}
+
+#[test]
+fn stopping_a_new_symbol_fade_draws_the_settled_icon() {
+    for static_render in [true, false] {
+        let (mut r, zoomed, blue) = retained_zoom_fixture(0.);
+        r.render_frame_ms(0, Some(0.), 200.).unwrap();
+        assert!(r.retained_frame.is_some());
+        r.set_view(zoomed);
+        r.needs();
+        r.provide("/tile/1/0/0", Some(&blue));
+        let (first, pending) = r.render_frame_ms(0, Some(100.), 200.).unwrap();
+        assert!(pending);
+        let center = |pixels: &[u8]| pixels.as_chunks::<4>().0[64 * 128 + 64];
+        assert_eq!(center(&first), [0, 0, 255, 255]);
+        assert!(r.retained_rgba().is_none());
+        let settled = if static_render {
+            r.render().unwrap()
+        } else {
+            let (pixels, pending) = r.render_frame_ms(0, Some(110.), 0.).unwrap();
+            assert!(!pending);
+            pixels
+        };
+        assert_eq!(center(&settled), [255; 4]);
+        assert_eq!(center(r.retained_rgba().unwrap().0), [255; 4]);
+    }
+}
+
+#[test]
+fn starting_fade_clocks_on_a_retained_view_seeds_the_next_zoom() {
+    for symbols in [false, true] {
+        let (mut r, zoomed, blue) = retained_zoom_fixture(if symbols { 0. } else { 300. });
+        // Start just one clock on the unchanged view.
+        if symbols {
+            r.render_frame_ms(0, Some(0.), 0.).unwrap();
+        } else {
+            r.render().unwrap();
+        }
+        assert!(r.retained_frame.is_some());
+        let duration = if symbols { 200. } else { 0. };
+        let (_, pending) = r.render_frame_ms(0, Some(10.), duration).unwrap();
+        assert!(!pending);
+        // Once the clock has started, unchanged frames can be reused as usual.
+        let (next, _) = r.render_frame_ms_output(0, Some(20.), duration).unwrap();
+        assert!(matches!(next, FrameOutput::Retained(_, Some(update)) if update.rects.is_empty()));
+        r.set_view(zoomed);
+        r.needs();
+        r.provide("/tile/1/0/0", Some(&blue));
+        let sample = |r: &mut Renderer, ms| {
+            let (pixels, pending) = r.render_frame_ms(0, Some(ms), duration).unwrap();
+            let index = if symbols { 64 * 128 + 64 } else { 0 };
+            (pixels.as_chunks::<4>().0[index], pending)
+        };
+        let (start, end, ms) =
+            if symbols { ([0, 0, 255, 255], [255; 4], duration) } else { ([255, 0, 0, 255], [0, 0, 255, 255], 300.) };
+        assert_eq!(sample(&mut r, 100.), (start, true));
+        let (mid, pending) = sample(&mut r, 100. + ms / 2.);
+        assert!(pending && mid != start && mid != end);
+        assert_eq!(sample(&mut r, 101. + ms), (end, false));
+    }
+}
+
 #[test]
 fn raster_crossfade_survives_retained_frames_and_offscreen_edits() {
     let (style, red, blue, view) = raster_fade_fixture(Some(300.0));

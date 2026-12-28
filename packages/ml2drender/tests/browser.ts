@@ -25,6 +25,9 @@ function mockCanvas(width = 200, height = 100) {
     width: 0,
     height: 0,
     style: { touchAction: '' },
+    tabIndex: -1,
+    hasAttribute(name: string) { return name === 'tabindex' && canvas.tabIndex !== -1; },
+    removeAttribute(name: string) { if (name === 'tabindex') canvas.tabIndex = -1; },
     getContext(kind: string) { return kind === '2d' ? ctx : null; },
     getBoundingClientRect() { return rect; },
     setRect(w: number, h: number) { rect = { left: 10, top: 20, width: w, height: h }; },
@@ -451,6 +454,40 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     canvas.style.touchAction = 'pan-y';
     attach().dispose();
     assert.equal(canvas.style.touchAction, 'pan-y', 'an application value is kept');
+
+    // A click focuses the canvas for the keyboard only if it has a tabindex.
+    canvas.tabIndex = 3;
+    attach().dispose();
+    assert.equal(canvas.tabIndex, 3, 'an application tabindex is kept');
+    canvas.tabIndex = -1;
+    const focusable = attach();
+    assert.equal(canvas.tabIndex, 0);
+
+    // A resize during a drag keeps the new size and goes on from the current view.
+    const at = (id: number, x: number, y: number) => ({ pointerId: id, pointerType: 'touch', button: 0, clientX: x, clientY: y });
+    view = start;
+    canvas.dispatch('pointerdown', at(1, 200, 150));
+    canvas.dispatch('pointermove', at(1, 210, 150));
+    const dragged = view.center[0];
+    view = { ...view, width: 600 };
+    canvas.dispatch('pointermove', at(1, 220, 150));
+    assert.equal(view.width, 600);
+    assert.ok(Math.abs(view.center[0] - 2 * dragged) < 1e-9);
+    canvas.dispatch('pointerup', at(1, 220, 150));
+
+    // Lifting one of three fingers does not turn or zoom the map.
+    view = start;
+    canvas.dispatch('pointerdown', at(1, 100, 150));
+    canvas.dispatch('pointerdown', at(2, 300, 150));
+    canvas.dispatch('pointerdown', at(3, 300, 250));
+    canvas.dispatch('pointerup', at(1, 100, 150));
+    canvas.dispatch('pointermove', at(2, 300, 150));
+    assert.ok(Math.abs(view.zoom - start.zoom) < 1e-9 && Math.abs(view.bearing!) < 1e-9);
+    // The two that are left still pinch.
+    canvas.dispatch('pointermove', at(2, 300, 50));
+    assert.ok(Math.abs(view.zoom - (start.zoom + 1)) < 1e-9);
+    focusable.dispose();
+    assert.equal(canvas.tabIndex, -1);
   } finally {
     Object.assign(globals, saved);
   }

@@ -12,6 +12,8 @@ An edit or a pan should cost what it changes, not what the map contains. The ren
 
 After the first interactive edit the renderer keeps the output pixels (straight RGBA), placed labels and query records of the settled frame. The next small edit marks the old and new footprints of the changed features as dirty rectangles. The renderer clears each rectangle before blending in premultiplied RGBA, replays the layers in style order and converts only that rectangle back to straight RGBA. The Wasm binding [shares the retained pixels](../measurements/edit-in-place.md#retained-output) until JavaScript copies the frame into an independent image. If a host keeps the Wasm output alive across a scroll, the renderer copies the pixels before modifying them.
 
+Changing a global state override read by a filter can make a large set of features appear or disappear. The renderer redraws the whole view on that change. Once a caller changes an existing state override, the renderer can keep the settled frame for repeated draws at the same camera, including its query records. The initial state alone does not enable retention. Rebuilding the camera clears this trigger. The usual eligibility checks still apply, including the limit of 4,194,304 pixels (16 MiB of RGBA).
+
 | Step | Pull request |
 | --- | --- |
 | Skip circles outside the clip before evaluating them | [#388](https://github.com/MIERUNE/ml2drender/pull/388) |

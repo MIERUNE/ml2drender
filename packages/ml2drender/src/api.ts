@@ -313,7 +313,7 @@ export type TileRetention = 'lru' | 'parent' | 'none';
 /** Options of `MapRenderer.init`. */
 export interface InitOptions {
   /** Load complete resource bytes, or null for a missing resource (HTTP 404). Other failures must reject. */
-  loadResource?: (url: string, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer> | null>;
+  loadResource?: (url: string, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer> | ArrayBuffer | null>;
   /**
    * Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept inside the
    * renderer and reused by later renders; the first render ttlMs or more after they started
@@ -466,6 +466,8 @@ export interface Backend extends CameraMath {
   readonly sourceFilters?: string;
   /** Apply a direct edit array or a revisioned session patch atomically. */
   editLayers(editsJson: string, captured?: readonly StyleEdit[]): void;
+  /** Materialize and validate a fresh lazy core without applying an empty edit batch. */
+  prepare?(): void;
   /** Apply a session's captured image set atomically and retain it for cache expiry. */
   setImages(images: ImageSet | undefined): void;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */
@@ -513,6 +515,19 @@ export async function fetchResource(url: string, signal?: AbortSignal): Promise<
     throw new Error(`Resource fetch failed: HTTP ${response.status} ${url}`);
   }
   return new Uint8Array(await response.arrayBuffer());
+}
+
+/** What a loader returned, as bytes. Plain JavaScript callers have no type check. */
+export function resourceBytes(value: unknown, url: string): Uint8Array<ArrayBuffer> | null {
+  if (value === null || value instanceof Uint8Array) return value as Uint8Array<ArrayBuffer> | null;
+  // Also buffers of another realm, such as a test environment's.
+  const tag = Object.prototype.toString.call(value).slice(8, -1);
+  if (tag === 'ArrayBuffer') return new Uint8Array(value as ArrayBuffer);
+  if (tag === 'Uint8Array') {
+    const { buffer, byteOffset, byteLength } = value as Uint8Array<ArrayBuffer>;
+    return new Uint8Array(buffer, byteOffset, byteLength);
+  }
+  throw new TypeError(`loadResource must resolve to a Uint8Array, an ArrayBuffer or null, not ${tag} (${url})`);
 }
 
 /** The style as JSON text. */
