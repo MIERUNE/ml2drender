@@ -317,8 +317,9 @@ private func tileView(_ tile: Tile) throws -> View {
 }
 
 private func cameraView(_ camera: Ml2dCamera, _ pixelRatio: Double, _ margin: Int) -> View {
-    View(
-        center: LngLat(camera.lng, camera.lat), zoom: camera.zoom, width: Int(camera.width), height: Int(camera.height),
+    let lat = atan(sinh(Double.pi * (1 - 2 * camera.y))) * 180 / .pi
+    return View(
+        center: LngLat(camera.lng, lat), zoom: camera.zoom, width: Int(camera.width), height: Int(camera.height),
         pixelRatio: pixelRatio, margin: margin
     )
 }

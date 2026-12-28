@@ -722,8 +722,8 @@ class WasmBackend implements Backend {
   private readCamera(ok: number): ReturnType<CameraMath['tileCamera']> {
     if (!ok) return null;
     const w = this.wasm;
-    const [lng, lat, zoom, width, height] = new Float64Array(w.memory.buffer, w.xy_ptr(), 5);
-    return [lng, lat, zoom, width, height];
+    const [lng, worldY, zoom, width, height] = new Float64Array(w.memory.buffer, w.xy_ptr(), 5);
+    return [lng, worldY, zoom, width, height];
   }
 
   tileCamera(z: number, x: number, y: number, size: number) {

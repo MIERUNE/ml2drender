@@ -380,7 +380,8 @@ def _fit_lng_lat(box: LngLatBox) -> View:
 
 
 def _camera_view(camera: tuple[float, float, float, int, int], pixel_ratio: float, margin: int) -> View:
-    lng, lat, zoom, width, height = camera
+    lng, y, zoom, width, height = camera
+    lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y))))
     return View((lng, lat), zoom, width, height, pixel_ratio=pixel_ratio, margin=margin)
 
 

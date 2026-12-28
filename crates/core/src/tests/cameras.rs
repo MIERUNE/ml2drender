@@ -14,6 +14,20 @@ fn tile_view() {
 }
 
 #[test]
+fn xyz_center_preserves_native_latitude_rounding() {
+    // These rows expose a one-ULP difference between multiplying by 180 / pi
+    // and multiplying by 180 then dividing by pi. Keep Rust's original operation.
+    for (z, x, y) in [(14, 8802, 5375), (16, 35208, 21497)] {
+        let world_y = (f64::from(y) + 0.5) / f64::from(1 << z);
+        let camera = MercatorCamera::checked_tile(z, x, y, 512).unwrap();
+        assert_eq!(camera.y, world_y);
+        let view = View::tile(z as u8, x, y, 512);
+        assert_eq!(view.center[1], tile::mercator_lat(world_y));
+        assert_eq!(View::checked_tile(z, x, y, 512), Some(view));
+    }
+}
+
+#[test]
 fn checked_xyz_bounds() {
     let last = (1 << 30) - 1;
     let v = View::checked_tile(30, last, last, 256).unwrap();
@@ -45,8 +59,32 @@ fn fit_lng_lat_matches_host_cameras() {
     assert!(View::fit_lng_lat([0., 0., 1., 1.], 0).is_none());
 }
 
+/// Mostly two tiles at an odd size, whose short side is exactly n.5. Every binding renders these too,
+/// as the platform's math library decides the last bits.
 #[test]
-fn fitted_sides_tolerate_projection_error_at_half_pixels() {
+fn box_sizes_do_not_depend_on_the_math_library() {
+    let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../tests/box-sizes.json")).unwrap();
+    for case in cases {
+        let bbox: [f64; 4] = serde_json::from_value(case["bbox"].clone()).unwrap();
+        let size = case["size"].as_u64().unwrap() as u32;
+        let [width, height] = if case["projected"] == true {
+            crate::reproject::ProjectedView::fit_size(bbox[2] - bbox[0], bbox[3] - bbox[1], size)
+        } else {
+            let v = View::fit_lng_lat(bbox, size).unwrap();
+            [v.width, v.height]
+        };
+        assert_eq!(case["width"], width, "{case}");
+        assert_eq!(case["height"], height, "{case}");
+    }
+    for i in 0..4 {
+        let mut bbox = [0., 0., 10., 10.];
+        bbox[i] = f64::NAN;
+        assert!(View::fit_lng_lat(bbox, 256).is_none());
+    }
+}
+
+#[test]
+fn fitted_sides_apply_tolerance_in_css_pixels_without_changing_zoom() {
     // One tile across and two down at z5. The width should round up from 63.5.
     let v = View::fit_lng_lat([-180., 48.92249926375824, -168.75, 61.60639637138627], 127).unwrap();
     assert_eq!((v.width, v.height), (64, 127));
@@ -54,8 +92,11 @@ fn fitted_sides_tolerate_projection_error_at_half_pixels() {
 
     // Preserve the scale and round normally outside the 0.001 CSS pixel tolerance.
     for (short, expected) in [(31.4989, 31), (31.4999, 32), (31.5, 32), (31.5001, 32)] {
-        assert_eq!(crate::view::fit_size(short, 63., 63), (expected, 63, 1.));
-        assert_eq!(crate::view::fit_size(63., short, 63), (63, expected, 1.));
+        for units in [0.125, 8.] {
+            let (dx, dy) = (short * units, 63. * units);
+            assert_eq!(crate::view::fit_size(dx, dy, 63), (expected, 63, 1. / units));
+            assert_eq!(crate::view::fit_size(dy, dx, 63), (63, expected, 1. / units));
+        }
     }
 }
 

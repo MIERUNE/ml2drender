@@ -202,6 +202,40 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(urls, ["test://points.geojson"])
     }
 
+    func testXYZLatitudeRounding() async throws {
+        // A one-ULP change in center latitude can change the rectangle's antialiasing.
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/tile-rounding.json")
+        let renderer = try MapRenderer(style: Data(contentsOf: url))
+        let y = 5375.5 / 16384.0
+        let lat = atan(sinh(Double.pi * (1 - 2 * y))) * 180 / .pi
+        let tile = try await renderer.renderTile(Tile(z: 14, x: 8802, y: 5375, tileSize: 512))
+        let view = try await renderer.renderView(View(center: LngLat(13.414306640625, lat), zoom: 14, width: 512, height: 512))
+        XCTAssertEqual(at(tile, 256, 256)[3], 255)
+        XCTAssertEqual(tile.data, view.data)
+    }
+
+    /// Sides of exactly n.5 px, which the platform's math library must not decide.
+    func testBoxSizes() async throws {
+        struct Case: Decodable {
+            let bbox: [Double]
+            let size, width, height: Int
+            let projected: Bool?
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/box-sizes.json")
+        let renderer = try MapRenderer(style: style, loadResource: loadPoints)
+        let ellipsoid = ["semi_major_axis": 6378137, "inverse_flattening": 298.257223563]
+        let longlat = try renderer.projected(Crs(projjson: json(["type": "GeographicCRS", "datum": ["ellipsoid": ellipsoid]] as [String: Any])))
+        for c in try JSONDecoder().decode([Case].self, from: Data(contentsOf: url)) {
+            let b = c.bbox
+            let image = c.projected == true
+                ? try await longlat.render(ProjectedBox(minX: b[0], minY: b[1], maxX: b[2], maxY: b[3], size: c.size))
+                : try await renderer.render(LngLatBox(west: b[0], south: b[1], east: b[2], north: b[3], size: c.size))
+            XCTAssertEqual([image.width, image.height], [c.width, c.height], "\(b) at \(c.size)")
+        }
+    }
+
     func testSharedCameras() async throws {
         struct Camera: Decodable {
             let bbox, center: [Double]

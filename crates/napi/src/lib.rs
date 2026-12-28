@@ -61,18 +61,18 @@ thread_local! {
     static LAST_PROJECTION: RefCell<Option<(String, ml2drender::Projection)>> = const { RefCell::new(None) };
 }
 
-fn camera(v: ml2drender::View) -> Vec<f64> {
-    vec![v.center[0], v.center[1], v.zoom, v.width.into(), v.height.into()]
+fn camera(v: ml2drender::MercatorCamera) -> Vec<f64> {
+    vec![v.lng, v.y, v.zoom, v.width.into(), v.height.into()]
 }
 
 #[napi]
 pub fn tile_camera(z: u32, x: u32, y: u32, size: u32) -> Option<Vec<f64>> {
-    ml2drender::View::checked_tile(z, x, y, size).map(camera)
+    ml2drender::MercatorCamera::checked_tile(z, x, y, size).map(camera)
 }
 
 #[napi]
 pub fn fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> Option<Vec<f64>> {
-    ml2drender::View::fit_lng_lat([west, south, east, north], size).map(camera)
+    ml2drender::MercatorCamera::fit_lng_lat([west, south, east, north], size).map(camera)
 }
 
 #[napi]

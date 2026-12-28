@@ -141,18 +141,18 @@ impl Renderer {
     }
 }
 
-fn camera(v: ml2drender::View) -> (f64, f64, f64, u32, u32) {
-    (v.center[0], v.center[1], v.zoom, v.width, v.height)
+fn camera(v: ml2drender::MercatorCamera) -> (f64, f64, f64, u32, u32) {
+    (v.lng, v.y, v.zoom, v.width, v.height)
 }
 
 #[pyfunction]
 fn tile_camera(z: u32, x: u32, y: u32, size: u32) -> Option<(f64, f64, f64, u32, u32)> {
-    ml2drender::View::checked_tile(z, x, y, size).map(camera)
+    ml2drender::MercatorCamera::checked_tile(z, x, y, size).map(camera)
 }
 
 #[pyfunction]
 fn fit_lng_lat(bbox: [f64; 4], size: u32) -> Option<(f64, f64, f64, u32, u32)> {
-    ml2drender::View::fit_lng_lat(bbox, size).map(camera)
+    ml2drender::MercatorCamera::fit_lng_lat(bbox, size).map(camera)
 }
 
 #[pyfunction]

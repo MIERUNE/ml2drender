@@ -260,29 +260,29 @@ pub unsafe extern "C" fn ml2d_renderer_export_tile(r: *mut Renderer, oldest: u64
     bytes_result(|| r.export_tile(oldest))
 }
 
-/// Static camera in degrees and CSS pixels. Zero width marks an invalid input.
+/// Static camera with longitude in degrees and normalized Mercator y. Zero width marks an invalid input.
 #[repr(C)]
 #[derive(Default)]
 pub struct Ml2dCamera {
     lng: f64,
-    lat: f64,
+    y: f64,
     zoom: f64,
     width: u32,
     height: u32,
 }
 
-fn camera(v: View) -> Ml2dCamera {
-    Ml2dCamera { lng: v.center[0], lat: v.center[1], zoom: v.zoom, width: v.width, height: v.height }
+fn camera(v: ml2drender::MercatorCamera) -> Ml2dCamera {
+    Ml2dCamera { lng: v.lng, y: v.y, zoom: v.zoom, width: v.width, height: v.height }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ml2d_tile_camera(z: u32, x: u32, y: u32, size: u32) -> Ml2dCamera {
-    View::checked_tile(z, x, y, size).map(camera).unwrap_or_default()
+    ml2drender::MercatorCamera::checked_tile(z, x, y, size).map(camera).unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ml2d_fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> Ml2dCamera {
-    View::fit_lng_lat([west, south, east, north], size).map(camera).unwrap_or_default()
+    ml2drender::MercatorCamera::fit_lng_lat([west, south, east, north], size).map(camera).unwrap_or_default()
 }
 
 /// # Safety

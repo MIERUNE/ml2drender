@@ -68,6 +68,7 @@ pub use symbol::{
     glyphs::Metrics as LocalGlyphMetrics,
     opentype::{LocalFont, LocalGlyphs},
 };
+pub use view::MercatorCamera;
 pub mod reproject;
 
 use hash::HashMap;

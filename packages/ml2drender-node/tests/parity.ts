@@ -152,7 +152,13 @@ const renderers = [await WasmRenderer.init(style, { wasm, loadResource }), await
 
 // Compare fitted images with explicit reference cameras shared with Rust, Python and Swift.
 const cameras = JSON.parse(readFileSync(new URL('../../../crates/core/tests/camera-cases.json', import.meta.url), 'utf8'));
+const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
+const boxSizes = JSON.parse(readFileSync(new URL('../../../crates/core/tests/box-sizes.json', import.meta.url), 'utf8'));
 for (const r of renderers) {
+  for (const { bbox, size, projected, width, height } of boxSizes) {
+    const image = await (projected ? r.projected({ projjson: longlat }) : r).render({ bbox, size });
+    assert.deepEqual([image.width, image.height], [width, height], `${bbox} at ${size}`);
+  }
   for (const { bbox, size, ...view } of cameras) {
     const options = { pixelRatio: 1.5, margin: 2 };
     const fitted = await r.render({ bbox, size, ...options });
@@ -162,6 +168,19 @@ for (const r of renderers) {
   }
   for (const tile of [{ x: 1 }, { x: 2 ** 32 }, { tileSize: 2 ** 32 }]) {
     await assert.rejects(r.renderTile({ z: 0, x: 0, y: 0, ...tile }), RangeError);
+  }
+}
+
+// In 14/8802/5375 this rectangle has edges at y=100 and 400. Moving the
+// center by one ULP changes their antialiasing. Match the original JS view.
+{
+  const rect = JSON.parse(readFileSync(new URL('../../../crates/core/tests/tile-rounding.json', import.meta.url), 'utf8'));
+  const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * 5375.5 / 16384))) * 180 / Math.PI;
+  for (const r of [await WasmRenderer.init(rect, { wasm }), await NodeRenderer.init(rect)]) {
+    const tile = await r.renderTile({ z: 14, x: 8802, y: 5375, tileSize: 512 });
+    const view = await r.renderView({ center: [13.414306640625, lat], zoom: 14, width: 512, height: 512 });
+    assert.equal(tile.data[(256 * 512 + 256) * 4 + 3], 255);
+    assert.ok(tile.data.every((value, i) => value === view.data[i]), 'XYZ latitude rounding');
   }
 }
 
@@ -194,7 +213,6 @@ for (const r of renderers) {
 }
 
 
-const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
 const lcc = {
   type: 'ProjectedCRS',
   base_crs: { datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257222101 } } },
