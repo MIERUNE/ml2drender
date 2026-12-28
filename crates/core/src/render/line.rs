@@ -9,7 +9,7 @@ use crate::style::Layer;
 use std::ops::Range;
 use std::rc::Rc;
 
-const EXTRUDE_SCALE: f64 = 63.0;
+pub(super) const EXTRUDE_SCALE: f64 = 63.0;
 const COS_HALF_SHARP_CORNER: f64 = 0.7933533402912352; // cos(75° / 2)
 const SHARP_CORNER_OFFSET: f64 = 15.0;
 const DEG_PER_TRIANGLE: f64 = 20.0;
@@ -1657,8 +1657,10 @@ pub fn draw_line(
                 && blur_px > 0.0
                 && (blur_px as f32).is_normal()
             {
+                let [a, b] = [[0.0, 0.0], [1.0, 0.0]].map(|p| ctx.transform.world_to_screen(p));
                 let shift = super::line_segment::Shift {
                     by: values.offset * dpr,
+                    axis: [(b[0] - a[0]) / dpr, (b[1] - a[1]) / dpr],
                     corner: sharp_corner_offset(overscaling(&tf.tile)) * ctx.tile_px(&tf.tile) * dpr / EXTENT,
                 };
                 Some(super::line_segment::PathPainter::new(
