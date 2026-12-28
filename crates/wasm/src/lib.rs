@@ -1148,6 +1148,16 @@ pub unsafe extern "C" fn renderer_screen_camera(r: *const Renderer) -> u32 {
     set_xy([camera.view.zoom, weight])
 }
 
+/// Effective center in degrees at `xy_ptr`, including any accepted pixel pan.
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_screen_center(r: *const Renderer) -> u32 {
+    let Some(camera) = (unsafe { &*r }).screen_camera() else { return 0 };
+    set_xy(camera.view.center)
+}
+
 /// Query a captured camera without keeping a renderer handle alive. The
 /// input and output use CSS pixels and degrees. Returns 0 outside the domain.
 #[unsafe(no_mangle)]

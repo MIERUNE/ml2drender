@@ -125,6 +125,12 @@ export interface PresentedMapStore {
   subscribe(listener: (map: PresentedMap | undefined) => void): () => void;
 }
 
+export interface RenderHints {
+  /** Start view of an active north-up Mercator drag. Backends may snap motion to whole
+   * output pixels. Omit the hint on release to draw the exact logical center. */
+  panOrigin?: ReadonlyView;
+}
+
 /** One application-controlled map. Creating it does not start a draw or fetch tiles.
  * @experimental
  */
@@ -136,8 +142,10 @@ export interface DisplaySession {
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
   /** Notify the host on publication and progressive resource arrival. Returns an unsubscribe function. */
   subscribe(invalidate: () => void): () => void;
-  /** Draw the applied revision. Supply nondecreasing milliseconds for reproducible Wasm fades. */
-  render(nowMs?: number): Promise<DisplayFrame | undefined>;
+  /** Draw the applied revision. Supply nondecreasing milliseconds for reproducible Wasm fades.
+   * During a north-up Mercator drag, pass the same panOrigin on each draw to allow snapping
+   * to whole output pixels. Omit it for a final draw at the exact requested center. */
+  render(nowMs?: number, hints?: RenderHints): Promise<DisplayFrame | undefined>;
   /**
    * After any asynchronous preparation, commit the display change synchronously.
    * Stale or foreign frames return false without calling commit. A throw leaves the
@@ -151,8 +159,8 @@ export interface DisplaySession {
 
 /** Software session with synchronous image access for existing drawing callbacks. */
 export interface MapSession extends DisplaySession {
-  /** Render a software frame, with optional nondecreasing time in milliseconds. */
-  render(nowMs?: number): Promise<MapFrame | undefined>;
+  /** Render a software frame. See {@link DisplaySession.render} for time and drag hints. */
+  render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined>;
   /** Draw synchronously. Return values, including promises, are ignored.
    * The camera and hits are published as soon as draw returns without throwing. */
   present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
@@ -747,7 +755,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     for (const controller of controllers) controller.abort();
   }
 
-  async function render(nowMs?: number): Promise<MapFrame | undefined> {
+  async function render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined> {
     const active = current;
     if (!active) return undefined;
     if (nowMs !== undefined) {
@@ -757,10 +765,12 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     const ticket = ++sequence;
     active.draws++;
     try {
+      const projection = active.style.projection;
+      const panOrigin = !projection || projection.type === 'mercator' ? hints?.panOrigin : undefined;
       // A paused presentation loop can skip many revisions. Only draws need cancellation.
       const controller = active.controller ??= new AbortController();
       // Let the new draw join downloads before cancelling older draws.
-      const drawing = active.backend.render(active.view, active.state, controller.signal, { nowMs });
+      const drawing = active.backend.render(active.view, active.state, controller.signal, { nowMs, panOrigin });
       if (active === current) abortSuperseded();
       const result = await drawing;
       if (active !== current) {

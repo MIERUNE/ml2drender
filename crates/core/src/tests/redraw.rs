@@ -1852,6 +1852,63 @@ fn pixel_pan_repaints_circles_from_arriving_and_departing_tiles() {
 }
 
 #[test]
+fn pixel_pan_draws_the_exact_view_if_no_pixels_can_be_reused() {
+    let layers = |order: [usize; 2]| {
+        let layers = [
+            serde_json::json!({"id":"road","type":"line","source":"s"}),
+            serde_json::json!({"id":"pin","type":"symbol","source":"s","layout":{"icon-image":"pin"}}),
+        ];
+        serde_json::json!({
+            "version": 8,
+            "sources": {"s":{"type":"geojson","data":{"type":"LineString","coordinates":[[-1,-1],[1,1]]}}},
+            "layers": order.map(|i| &layers[i])
+        })
+        .to_string()
+    };
+    let initial = View {
+        center: [0., 0.],
+        zoom: 8.,
+        bearing: 0.,
+        width: 128,
+        height: 96,
+        pixel_ratio: 1.5,
+        margin: 0,
+        tiled: false,
+    };
+    let lng = |x: f64| x * 360. / (512. * 512. * initial.pixel_ratio);
+    let moved = View { center: [lng(5.3), 0.], ..initial };
+    // A line above a symbol, query records with any symbol, or a large image needs a full redraw.
+    for (order, queries, width, snaps) in [
+        ([0, 1], false, 128, true),
+        ([1, 0], false, 128, false),
+        ([0, 1], true, 128, false),
+        ([0, 1], false, 20_000, false),
+    ] {
+        let [initial, moved] = [initial, moved].map(|v| View { width, zoom: 9., ..v });
+        let make = || {
+            let mut r = Renderer::new(&layers(order), initial).unwrap();
+            if queries {
+                r.enable_feature_queries();
+            }
+            r
+        };
+        let mut r = make();
+        r.render_frame_ms(0, Some(0.), 180.).unwrap();
+        r.set_pixel_pan(moved, initial.center, [5, 0]);
+        assert_eq!(r.pixel_pan.is_some(), snaps, "{order:?} {queries} {width}");
+        let clock = r.clock;
+        r.set_pixel_pan(moved, initial.center, [5, 0]);
+        assert_eq!(r.clock, clock, "the same sample changes nothing");
+        if !snaps {
+            let mut exact = make();
+            exact.set_view(moved);
+            assert_eq!(r.transform.center, exact.transform.center);
+            assert!(r.render().unwrap() == exact.render().unwrap());
+        }
+    }
+}
+
+#[test]
 fn pixel_pan_keeps_the_background_when_a_new_tile_only_needs_glyphs() {
     let initial = View {
         center: [0., 0.],
@@ -2214,6 +2271,22 @@ fn recolor_view() -> View {
 fn dirty_share(r: &Renderer) -> Option<f64> {
     let rects = r.retained_frame.as_ref()?.dirty.as_ref()?;
     Some(rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<usize>() as f64 / (160.0 * 160.0))
+}
+
+#[test]
+fn partial_redraw_restores_the_same_background_as_a_full_draw() {
+    for color in ["#345678", "rgba(12,34,56,0.5)"] {
+        let mut style = recolor_style(0.);
+        style["layers"][0]["paint"]["background-color"] = serde_json::json!(color);
+        let mut r = Renderer::new(&style.to_string(), recolor_view()).unwrap();
+        r.set_paint_property("area", "fill-color", "red").unwrap();
+        r.render().unwrap();
+        r.set_paint_property("area", "fill-opacity", 0.).unwrap();
+        let partial = r.render_output(0).unwrap();
+        assert!(matches!(&partial, FrameOutput::Retained(_, Some(update)) if !update.rects.is_empty()));
+        r.invalidate_frame();
+        assert!(partial.as_bytes() == r.render().unwrap(), "{color}");
+    }
 }
 
 #[test]

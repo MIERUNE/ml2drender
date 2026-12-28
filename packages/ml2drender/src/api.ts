@@ -341,8 +341,8 @@ export interface InitOptions {
    * For byte reuse across draws, rely on the HTTP cache or cache in `loadResource`.
    */
   /**
-   * Filters of vector and GeoJSON sources by source ID. Each is added to the filter of every layer that draws the
-   * source, also after `setStyle` and layer edits, so a condition on the data need not be repeated in the style.
+   * Filters of vector and GeoJSON sources by source ID. A feature must pass both the source filter and the layer filter.
+   * The two are evaluated independently, including after `setStyle` and layer edits.
    * To change it between renders, read `global-state` and pass `globalState` (a default can be declared in the
    * style's `state`): this rebuilds the layers of the source, but does not load or decode tiles again.
    *
@@ -416,6 +416,7 @@ export interface CoreState {
 /** A session captures the camera together with the pixels, before backend reuse. */
 export interface FrameOptions {
   nowMs?: number;
+  panOrigin?: ReadonlyView;
 }
 
 export interface ScreenCamera {

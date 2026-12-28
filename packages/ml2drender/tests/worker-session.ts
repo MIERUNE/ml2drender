@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
-  type StyleSpecification, type View, type WorkerPresentedMap,
+  type ResourceFailure, type StyleSpecification, type View, type WorkerPresentedMap,
 } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -158,6 +158,70 @@ const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0
     worker.dispose();
     stopServer();
     direct.dispose();
+    port1.close();
+    port2.close();
+  }
+}
+
+// View proposals stay exact across the worker boundary. Picking and projection
+// follow the displayed pixels until the final draw without a hint.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true }));
+  const worker = createWorkerSession(port1);
+  const style = dotStyle(0);
+  try {
+    await worker.submit({ style, view });
+    assert.ok(worker.present((await worker.render(0))!, () => {}));
+    for (const x of [1.4, 3.4]) {
+      const moved: View = { ...view, center: [x * degree, 0] };
+      await worker.submit({ style, view: moved });
+      const frame = (await worker.render(0, { panOrigin: view }))!;
+      assert.ok(worker.present(frame, () => {}));
+      const map = worker.presented.getSnapshot()!;
+      assert.deepEqual(map.view.center, moved.center);
+      const point = (await map.project(view.center))!;
+      assert.ok(Math.abs(point[0] - (64 - Math.round(x))) < 1e-6);
+      assert.equal((await map.queryRenderedFeatures(point)).features[0].id, 1);
+      if (x > 2) assert.equal(getFrameUpdate(frame.image)?.dx, -2);
+    }
+    const final = (await worker.render(0))!;
+    assert.ok(worker.present(final, () => {}));
+    const point = (await worker.presented.getSnapshot()!.project(view.center))!;
+    assert.ok(Math.abs(point[0] - (64 - 3.4)) < 1e-6);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Resources that the worker could not read reach the host, which warns by default.
+for (const explicit of [true, false]) {
+  const { port1, port2 } = new MessageChannel();
+  const stopServer = serveWorkerSession(port2, context => createMapSession({ ...context, wasm, progressive: false }));
+  const failures: ResourceFailure[] = [];
+  const warnings: unknown[] = [];
+  const { warn } = console;
+  console.warn = message => warnings.push(message);
+  const worker = createWorkerSession(port1, {
+    loadResource: async () => new TextEncoder().encode('<!doctype html>'),
+    ...(explicit && { onResourceError: failure => failures.push(failure) }),
+  });
+  try {
+    const style: StyleSpecification = {
+      version: 8, sources: { g: { type: 'geojson', data: 'g.json' } }, layers: [{ id: 'g', type: 'circle', source: 'g' }],
+    };
+    await worker.submit({ style, view });
+    assert.ok(await worker.render());
+    const message = 'Could not read GeoJSON g.json: the response is an HTML or XML document';
+    assert.deepEqual(failures, explicit ? [{ url: 'g.json', kind: 'geojson', message }] : []);
+    assert.deepEqual(warnings, explicit ? [] : [message]);
+  } finally {
+    console.warn = warn;
+    worker.dispose();
+    stopServer();
     port1.close();
     port2.close();
   }

@@ -29,6 +29,9 @@ impl Source {
         }
         let queryable = crate::query::supports_layer(layer.layer_type());
         let mut extra = if queries && queryable { PropertyKeys::All } else { PropertyKeys::for_layers([&layer.spec]) };
+        if let Some(filter) = &layer.source_filter {
+            filter.include_properties(&mut extra);
+        }
         if let (PropertyKeys::Known(keys), Some(id)) = (&mut extra, &layer.promote_id) {
             keys.extend([id.clone(), "cluster".into(), "cluster_id".into()]);
         }
@@ -157,14 +160,6 @@ impl Renderer {
                 .map(|_| ())
                 .ok_or_else(|| Error::Style("invalid layer declarations".into()));
         }
-        let filtered = match &self.style.source_filters {
-            Some(filters) => filters.apply_to_edits(edits, |id| {
-                let editor = self.style.editor.as_ref()?;
-                editor.layers()[editor.layer_index(id)?].source().map(str::to_owned)
-            })?,
-            None => None,
-        };
-        let edits = filtered.as_deref().unwrap_or(edits);
         // A failed or empty batch must leave the shared style attached.
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
@@ -239,6 +234,7 @@ impl Renderer {
             // The revision must include defaults hidden by a runtime override.
             // Do not read or replace the override while updating these programs.
             let defaults = editor.state_defaults();
+            style.source_filters.defaults = defaults.clone();
             if let Some(projection) = style.projection.as_ref().and_then(|p| p.rebind_state_defaults(defaults)) {
                 style.projection = Some(Rc::new(projection));
                 update_projection = true;
@@ -341,7 +337,7 @@ impl Renderer {
                     None
                 };
                 let filter_id = layer.filter_id;
-                *layer = style::Layer::prepare(layer.index, spec.clone(), filter_batch);
+                *layer = style::Layer::prepare(layer.index, spec.clone(), filter_batch, &style.source_filters);
                 layer.filter_id = filter_id;
                 layer.promote_id = promote_id;
             } else {
@@ -381,6 +377,21 @@ impl Renderer {
             style.update_state_reader(i);
         }
 
+        // The VM cannot report affected layers for a host-only condition.
+        let mut reset_symbols = moved;
+        if !changes.changed_defaults().is_empty() {
+            for layer in &style.layers {
+                if let Some(filter) = &layer.source_filter
+                    && changes.changed_defaults().iter().any(|k| filter.state_keys.contains(k))
+                    && let Some(id) = layer.source()
+                {
+                    let group = layer.bucket_id;
+                    dirty.entry(group).or_insert((self.bucket_inputs[&group], false)).1 = true;
+                    sources.insert(id.to_owned());
+                    reset_symbols |= *layer.layer_type() == LayerType::Symbol;
+                }
+            }
+        }
         // Membership counts may change while the required inputs stay identical.
         dirty.retain(|&group, (before, force)| {
             let after = &self.bucket_inputs[&group];
@@ -399,7 +410,6 @@ impl Renderer {
                     if Paint::from_name(property).is_some_and(transition::recolors))
             });
         let recolored = recolored.then(|| changes.edited().to_vec());
-        let mut reset_symbols = moved;
         for &i in changes.edited().iter().chain(changes.inserted()) {
             let layer = &style.layers[i];
             if !changes.is_paint_only(i) {

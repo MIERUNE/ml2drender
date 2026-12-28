@@ -1,9 +1,12 @@
-import { resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type View } from './api.ts';
+import {
+  resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
+} from './api.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
 import type { MapOverlay } from './overlays.ts';
 import type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry } from './query.ts';
 import {
-  notifyAll, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RevisionToken, type SubmitOutcome,
+  notifyAll, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints,
+  type RevisionToken, type SubmitOutcome,
 } from './session.ts';
 
 type ResourceLoader = NonNullable<InitOptions['loadResource']>;
@@ -56,7 +59,7 @@ export interface WorkerMapSession {
   /** Matching sourceVersions skip transfer of sources confirmed by the worker. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
   subscribe(invalidate: () => void): () => void;
-  render(nowMs?: number): Promise<MapFrame | undefined>;
+  render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined>;
   /** While a submission is unresolved, returns false without drawing and schedules
    * another invalidation once the worker has confirmed the active revision. */
   presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
@@ -74,6 +77,9 @@ export interface WorkerSessionOptions {
   loadResource?: ResourceLoader;
   /** Receive progressive download errors forwarded from the worker. Defaults to `console.error`. */
   onError?: (error: unknown) => void;
+  /** Receive resources that the worker could not read. Defaults to `console.warn`. The worker does not wait for
+   * this callback, so throwing from it does not fail a render as it does without a worker. */
+  onResourceError?: (failure: ResourceFailure) => void;
 }
 
 /** Options passed to a {@link WorkerSessionFactory} inside {@link serveWorkerSession}. @experimental */
@@ -82,6 +88,8 @@ export interface WorkerServerContext {
   readonly loadResource?: ResourceLoader;
   /** Forward progressive download errors to the host's `onError` callback. */
   readonly onError: (error: unknown) => void;
+  /** Forward unreadable resources to the host's `onResourceError` callback. */
+  readonly onResourceError: (failure: ResourceFailure) => void;
 }
 
 /** Factory creating the worker-side {@link MapSession} inside {@link serveWorkerSession}. @experimental */
@@ -119,7 +127,7 @@ interface WireFrame {
 type HostMessage =
   | { readonly type: 'init'; readonly hasHostLoader: boolean }
   | { readonly type: 'submit'; readonly id: number; readonly snapshot: MapSnapshot }
-  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number }
+  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints }
   | { readonly type: 'present'; readonly sequence: number }
   | { readonly type: 'project'; readonly id: number; readonly sequence: number; readonly lngLat: readonly [number, number] }
   | { readonly type: 'unproject'; readonly id: number; readonly sequence: number; readonly point: readonly [number, number] }
@@ -136,6 +144,7 @@ type HostMessage =
 type WorkerMessage =
   | { readonly type: 'invalidate' }
   | { readonly type: 'error'; readonly message: string }
+  | { readonly type: 'resourceError'; readonly failure: ResourceFailure }
   | { readonly type: 'submitResult'; readonly id: number; readonly outcome: SubmitOutcome }
   | { readonly type: 'renderResult'; readonly id: number; readonly frame?: WireFrame }
   | { readonly type: 'rpcResult'; readonly id: number; readonly value: unknown }
@@ -238,7 +247,7 @@ export function createWorkerSession(
   endpoint: WorkerEndpoint,
   options: WorkerSessionOptions = {},
 ): WorkerMapSession {
-  const { loadResource, onError = (error: unknown) => console.error(error) } = options;
+  const { loadResource, onError = (error: unknown) => console.error(error), onResourceError = warnFailure } = options;
   const listeners = new Set<() => void>();
   const observers = new Set<(map: WorkerPresentedMap | undefined) => void>();
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: unknown) => void }>();
@@ -360,6 +369,9 @@ export function createWorkerSession(
         return;
       case 'error':
         onError(new Error(msg.message));
+        return;
+      case 'resourceError':
+        onResourceError(msg.failure);
         return;
       case 'submitResult': {
         const entry = pending.get(msg.id);
@@ -525,9 +537,9 @@ export function createWorkerSession(
       if (!disposed) listeners.add(fn);
       return () => { listeners.delete(fn); };
     },
-    render(nowMs) {
+    render(nowMs, hints) {
       if (disposed) return Promise.resolve(undefined);
-      return rpc<MapFrame | undefined>(id => send({ type: 'render', id, nowMs }));
+      return rpc<MapFrame | undefined>(id => send({ type: 'render', id, nowMs, hints }));
     },
     presentFrame,
     present(frame, draw) {
@@ -607,6 +619,7 @@ export function serveWorkerSession(
       ? sessionOrFactory({
           loadResource: hasHostLoader ? hostLoader : undefined,
           onError: error => send({ type: 'error', message: errorMessage(error) }),
+          onResourceError: failure => send({ type: 'resourceError', failure }),
         })
       : sessionOrFactory;
     unsubscribe = session.subscribe(() => send({ type: 'invalidate' }));
@@ -663,7 +676,7 @@ export function serveWorkerSession(
       }
       case 'render': {
         const s = ensureSession(false);
-        void s.render(msg.nowMs).then(
+        void s.render(msg.nowMs, msg.hints).then(
           frame => {
             if (disposed) return;
             if (!frame) {
