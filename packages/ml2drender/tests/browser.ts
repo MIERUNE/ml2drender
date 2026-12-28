@@ -249,6 +249,26 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   assert.equal(errors.length, 1);
   assert.equal(scheduled.size, 0);
 
+  // A restored canvas is blank, so an idle map draws again and uploads every pixel.
+  const shown = makeImage(32, 32);
+  const token = attachUpdate(shown, [0, 0, 32, 32]);
+  controller.scheduleDraw();
+  runFrame();
+  nextResolve!({ revision: 1, sequence: ++seq, image: shown, needsRedraw: false });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(scheduled.size, 0);
+  canvas.dispatch('contextrestored');
+  assert.equal(scheduled.size, 1);
+  runFrame();
+  const restored = makeImage(32, 32);
+  attachUpdate(restored, [0, 0, 0, 0], token);
+  nextResolve!({ revision: 1, sequence: ++seq, image: restored, needsRedraw: false });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(canvas.puts.at(-1), { dx: 0, dy: 0 });
+  assert.equal(scheduled.size, 0);
+
   controller.dispose();
   assert.equal(subs.size, 0);
   assert.equal(canvas.listenerCount(), 0);
