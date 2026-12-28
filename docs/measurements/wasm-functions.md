@@ -6,15 +6,15 @@ status: stable
 
 # Wasm function sizes and symbol sorting
 
-The default SIMD Wasm build at `be3fda6` contains 3,469 function bodies. The largest single body is `Renderer::render_inner`. The easiest repetition to remove was in the smaller sorting functions generated for different symbol callbacks. The experiment at `c736525` keeps the original comparators and ties. It shares the ordering of bucket indices between drawing and picking and moves the other sorts outside the generic functions that select symbols and resolve source layers.
+The default SIMD Wasm build at `671f41c` contains 3,469 function bodies. The largest single body is `Renderer::render_inner`. The easiest repetition to remove was in the smaller sorting functions generated for different symbol callbacks. The experiment at `6927706` keeps the original comparators and ties. It shares the ordering of bucket indices between drawing and picking and moves the other sorts outside the generic functions that select symbols and resolve source layers.
 
 | Bytes | Before | Shared sorts | Change |
 | --- | ---: | ---: | ---: |
-| Wasm file | 5,458,242 | 5,396,891 | −61,351 |
-| gzip −9 | 1,899,524 | 1,896,600 | −2,924 |
-| Code section payload | 5,121,920 | 5,060,599 | −61,321 |
-| Function bodies | 5,115,379 | 5,054,118 | −61,261 |
-| Data section payload | 328,376 | 328,376 | 0 |
+| Wasm file | 5,464,131 | 5,402,716 | −61,415 |
+| gzip −9 | 1,902,647 | 1,899,856 | −2,791 |
+| Code section payload | 5,127,873 | 5,066,552 | −61,321 |
+| Function bodies | 5,121,331 | 5,060,070 | −61,261 |
+| Data section payload | 328,312 | 328,248 | −64 |
 | Bodies named under `core::slice::sort` | 475,812 | 429,213 | −46,599 |
 
 The last row is part of the function total. The remaining change includes inlining and code layout. All compressed sizes are whole files. Repeated machine code already compresses well.
@@ -23,18 +23,18 @@ The last row is part of the function total. The remaining change includes inlini
 
 | Linked function | Bytes |
 | --- | ---: |
-| `Renderer::render_inner` | 74,759 |
+| `Renderer::render_inner` | 74,959 |
 | `Renderer::apply_declarations` | 68,715 |
 | `render::draw_fill` | 57,305 |
-| `Renderer::update_dirty_symbols` | 49,656 |
+| `Renderer::update_dirty_symbols` | 50,195 |
 | `Renderer::set_compiled_style` | 37,920 |
 | `raster_layer::draw_direct_tiled` | 35,812 |
 | `line::draw_feature` | 35,142 |
 | `ml_style_vm::style::validation::check_with_cache` | 33,680 |
-| `Renderer::provide_resource` | 32,441 |
+| `Renderer::provide_resource` | 32,760 |
 | `i_overlay::Overlay::overlay` | 32,025 |
 
-A body includes local declarations and inlined instructions. Its size excludes the length prefix and separately linked callees. The top ten total 457,455 bytes. Splitting a large source function need not reduce that total after LTO.
+A body includes local declarations and inlined instructions. Its size excludes the length prefix and separately linked callees. The top ten total 458,513 bytes. Splitting a large source function need not reduce that total after LTO.
 
 ## Repeated implementations
 
@@ -73,10 +73,10 @@ awk '/4core5slice4sort/ { n++; bytes += $1 } END { print n, bytes }' "$out/funct
 
 | Node configuration | Warm-up pairs | Timed pairs per process | Median paired time change | Range of process results |
 | --- | ---: | ---: | ---: | ---: |
-| Default | 80 | 80 | +0.69% | −2.74% to +3.11% |
-| Eager compilation without Liftoff | 40 | 80 | +0.12% | −2.11% to +4.25% |
+| Default | 80 | 80 | +0.55% | −3.11% to +3.07% |
+| Eager compilation without Liftoff | 40 | 80 | −0.64% | −3.21% to +1.52% |
 
-All 2,240 pairs including warm-ups matched. Each result is the median of eight process-level medians of the per-frame percentage change. An earlier short run with only eight warm-ups showed +2.46% in 12 processes. In a control that used the same build twice, process medians spanned −10.78% to +6.14%. The longer runs above show a small positive median with variation in both directions. This experiment establishes a file size reduction. It cannot exclude a small slowdown or predict latency on a real map.
+All 2,240 pairs including warm-ups matched. Each result is the median of eight process-level medians of the per-frame percentage change. Other local builds and tests were active during part of the replay. Treat the timing as a smoke check. Small changes in steady-state performance need a dedicated run on an idle machine.
 
 Set `before` and `after` to the two stripped files from the build procedure above. Run from the checkout with both measurement scripts.
 
