@@ -7,7 +7,9 @@ import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, type LayerEdit, MapRenderer, type RenderedImage, type SessionOptions, transformMercatorView } from '../src/index.ts';
+import { createMapSession, createMercatorMotion, fitMercatorBounds, getFrameUpdate, type InitOptions, type LayerEdit,
+  MapRenderer, type MapSnapshot, type RenderedImage, type SessionOptions, transformMercatorView } from '../src/index.ts';
+import { pixelPan } from '../src/camera.ts';
 import { checkCamera } from './camera.ts';
 import { checkSession } from './session.ts';
 import { checkTransitions } from './transitions.ts';
@@ -19,6 +21,44 @@ await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercator
 const complete = (options?: InitOptions) => createMapSession({ ...options, progressive: false, wasm });
 await checkSession(complete);
 await checkTransitions(complete);
+
+// Whole-pixel proposals can cross a structured clone and skip intermediate
+// samples. A stale grid must never override a new subpixel center.
+for (const pixelRatio of [1.25, 1.5]) {
+  const start = { center: [0.003, 0.002] as [number, number], zoom: 10, width: 151, height: 101, pixelRatio };
+  const style: StyleSpecification = {
+    version: 8, sources: { s: { type: 'geojson', data: { type: 'Point', coordinates: start.center } } },
+    layers: [{ id: 'points', type: 'circle', source: 's' }],
+  };
+  const session = createMapSession({ wasm, progressive: true, queryable: true });
+  const draw = async (view: MapSnapshot['view']) => {
+    await session.submit({ style, view: structuredClone(view) });
+    const frame = await session.render(0);
+    assert.ok(frame && session.present(frame, () => {}));
+    const displayed = session.presented.getSnapshot()!;
+    const point = displayed.project(start.center)!;
+    assert.equal(displayed.queryRenderedFeatures(point).features.length, 1);
+    return { image: frame.image, point };
+  };
+  const pan = (px: number) => {
+    const view = transformMercatorView(start, { from: [0, 0], to: [-px, 0] });
+    const { center, dx } = pixelPan(view, start.center)!;
+    return { view: { ...view, center, pixelPanOrigin: start.center }, dx };
+  };
+  await draw(start); // The first move enables retention.
+  const first = pan(1.7), last = pan(11.2);
+  const a = await draw(first.view);
+  const b = await draw(last.view);
+  const update = getFrameUpdate(b.image);
+  assert.ok(update?.previous && update.previous === getFrameUpdate(a.image)?.token);
+  assert.equal(update.dx, first.dx - last.dx);
+  const exact = transformMercatorView(start, { from: [0, 0], to: [-11.4, 0] });
+  const constrained = await draw({ ...last.view, center: exact.center });
+  const settled = await draw(exact);
+  assert.deepEqual(constrained.point, settled.point);
+  assert.deepEqual(constrained.image.data, settled.image.data);
+  session.dispose();
+}
 
 // A stationary pointer follows presentation even when only the resources changed.
 {

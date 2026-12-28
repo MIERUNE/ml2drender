@@ -362,8 +362,11 @@ export interface InitOptions {
   };
 }
 
+export type PixelPan = { origin: View['center']; dx: number; dy: number };
+
 /** A Mercator camera, checked and with its defaults filled in; `tiled` for a tile of the grid (the core's `View::tiled`). */
 export interface CoreView {
+  pan?: PixelPan;
   lng: number;
   lat: number;
   zoom: number;

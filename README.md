@@ -391,6 +391,14 @@ chosen world copy. Padding reserves space inside the viewport. The separate
 through 22 and constrains the center near the poles, which can shift the
 anchor or limit the achievable fit. Both helpers assume flat Web Mercator.
 
+In the browser, set `snapPanToPixels: true` on `attachMapCanvas` to let Wasm
+reuse pixels during north-up drags and inertia with zero margin. Pass the
+whole view from `onViewChange` to `session.submit`, including the temporary
+`pixelPanOrigin` hint. Motion stays within half an output pixel per axis of
+the requested center, even at fractional pixel ratios. The final proposal
+restores the exact center. Reuse depends on the visible layers and frame
+state. Snapping is off by default.
+
 #### Animate a Web Mercator camera
 
 Keep one `createMercatorMotion()` per map. Start a command from the last

@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
-  abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
+  abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, type PixelPan, cacheClock, cacheTiles, cacheTtl,
   coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, sourceFiltersJson,
   styleJson, StyleSnapshot, type View,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
@@ -218,8 +218,6 @@ interface WasmExports extends CacheExports {
   tile_matrix(projjsonPtr: number, projjsonLen: number, gridPtr: number, gridLen: number, z: number, x: number, y: number): number;
   xy_ptr(): number;
 }
-
-type PixelPan = { origin: View['center']; dx: number; dy: number };
 
 /** `tiled`: 1 for a tile of a grid, whose labels are placed so that the tiles join (the core's `View::tiled`). */
 type ViewArgs = [lng: number, lat: number, zoom: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number];
@@ -1017,7 +1015,7 @@ class WasmBackend implements Backend {
   }
 
   /** Point a core at `view`. */
-  private setView(handle: number, view: (CoreView & { pan?: PixelPan }) | CoreBox, projjsonBytes?: Uint8Array) {
+  private setView(handle: number, view: CoreView | CoreBox, projjsonBytes?: Uint8Array) {
     if (!('projjson' in view)) {
       if (view.pan && this.wasm.renderer_set_pixel_pan) {
         const { origin, dx, dy } = view.pan;

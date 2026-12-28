@@ -38,6 +38,29 @@ export function constrainY(y: number, height: number, world: number) {
   return Math.max(edge, Math.min(1 - edge, y));
 }
 
+export type SessionView = View & {
+  /** Optional origin of a whole-output-pixel drag, in degrees. A reuse hint
+   * from attachMapCanvas. Ignored if the center is off the indicated grid. */
+  pixelPanOrigin?: View['center'];
+};
+
+// One grid per gesture. Project the cumulative displacement so a delayed
+// renderer can skip any number of samples without losing fractional motion.
+export function pixelPan(view: ReadonlyView, origin: ReadonlyView['center']) {
+  if (view.bearing || view.margin || view.zoom !== clampZoom(view.zoom)
+    || !Array.isArray(origin) || origin.length !== 2 || !origin.every(Number.isFinite)) return;
+  const world = worldSize(view.zoom);
+  const pixels = world * (view.pixelRatio ?? 1);
+  const y = mercatorY(origin[1]);
+  const dx = Math.round((view.center[0] - origin[0]) / 360 * pixels);
+  const dy = Math.round((mercatorY(view.center[1]) - y) * pixels);
+  const endY = y + dy / pixels;
+  if (dx !== (dx | 0) || dy !== (dy | 0) || y !== constrainY(y, view.height, world)
+    || endY !== constrainY(endY, view.height, world)) return;
+  const center: View['center'] = [dx ? origin[0] + dx / pixels * 360 : origin[0], dy ? mercatorLat(endY) : origin[1]];
+  return { center, dx, dy };
+}
+
 // Rotate a screen displacement back into world axes before changing zoom.
 function worldOffset(x: number, y: number, bearing: number, world: number): Point {
   const angle = bearing * (Math.PI / 180);

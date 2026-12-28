@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   attachMapCanvas, createCanvasPresenter,
   type MapFrame, type MapSession, type PresentedMap, type RenderedImage, type View,
+  transformMercatorView, type MapSnapshot,
 } from '../src/index.ts';
 import { recordUpdate } from '../src/frame-update.ts';
 
@@ -208,6 +209,82 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   controller.dispose();
   assert.equal(subs.size, 0);
   assert.equal(canvas.listenerCount(), 0);
+}
+
+// Fractional density and odd dimensions make the two CSS-to-output scales different.
+{
+  const start: View = { center: [0.003, 0.002], zoom: 10, width: 501, height: 325, pixelRatio: 1.5 };
+  const from: [number, number] = [200, 100];
+  const to: [number, number] = [193.2, 96.4];
+  const exact = transformMercatorView(start, { from, to });
+  function drag(snapPanToPixels: boolean, initial = start) {
+    const canvas = mockCanvas(initial.width, initial.height);
+    let view: MapSnapshot['view'] = initial;
+    let clock = 0;
+    let tick: FrameRequestCallback;
+    let resized: ResizeObserverCallback;
+    class Observer {
+      constructor(cb: ResizeObserverCallback) { resized = cb; }
+      observe() {}
+      disconnect() {}
+    }
+    const session = { subscribe: () => () => {}, render: async () => undefined } as unknown as MapSession;
+    const controller = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+      getView: () => view, onViewChange: v => { view = structuredClone(v); },
+      ResizeObserver: Observer as unknown as typeof ResizeObserver,
+      onResize: size => { view = { ...view, ...size }; }, pixelRatio: () => initial.pixelRatio!,
+      snapPanToPixels, reducedMotion: () => false, now: () => clock,
+      scheduleFrame: cb => { tick = cb; return 1; }, cancelFrame() {},
+    });
+    const pointer = (type: string, [x, y]: number[]) => canvas.dispatch(type, {
+      pointerId: 1, button: 0, clientX: x + 10, clientY: y + 20,
+    });
+    pointer('pointerdown', from);
+    clock = 10;
+    pointer('pointermove', [199.8, 99.8]);
+    clock = 20;
+    pointer('pointermove', to);
+    return {
+      get view() { return view; },
+      resize() {
+        resized([{ contentRect: { width: 777, height: 325 } } as ResizeObserverEntry], {} as ResizeObserver);
+        pointer('pointermove', [183.2, 96.4]);
+      },
+      release(cancel = false) { pointer(cancel ? 'pointercancel' : 'pointerup', to); },
+      advance(dt: number) { clock += dt; tick(clock); },
+      dispose: controller.dispose,
+    };
+  }
+  const normal = drag(false);
+  const snapped = drag(true);
+  assert.deepEqual(normal.view, exact);
+  assert.deepEqual(snapped.view.pixelPanOrigin, start.center);
+  const [x, y] = snapped.view.center;
+  const world = 512 * 2 ** start.zoom * start.pixelRatio!;
+  assert.ok(Math.abs((x - start.center[0]) * world / 360 - 10) < 1e-7);
+  const north = (lat: number) => Math.asinh(Math.tan(lat * Math.PI / 180)) / (2 * Math.PI);
+  assert.ok(Math.abs((north(start.center[1]) - north(y)) * world - 5) < 1e-7);
+  for (const d of [normal, snapped]) { d.release(); d.advance(24); }
+  assert.deepEqual(snapped.view.pixelPanOrigin, start.center, 'inertia keeps the drag grid');
+  for (const d of [normal, snapped]) { d.advance(2000); d.dispose(); }
+  assert.deepEqual(snapped.view, normal.view, 'inertia lands on the original trajectory');
+  const cancelled = drag(true);
+  cancelled.release(true);
+  assert.deepEqual(cancelled.view, exact);
+  cancelled.dispose();
+  const resized = drag(true);
+  const beforeResize = resized.view.center;
+  resized.resize();
+  assert.deepEqual(resized.view.pixelPanOrigin, beforeResize);
+  assert.ok(resized.view.center[0] > beforeResize[0], 'drag continues on the new grid');
+  resized.release(true);
+  assert.equal(resized.view.width, 777, 'release does not overwrite a host resize');
+  resized.dispose();
+  for (const initial of [{ ...start, bearing: 30 }, { ...start, margin: 1 }]) {
+    const d = drag(true, initial);
+    assert.deepEqual(d.view, transformMercatorView(initial, { from, to }));
+    d.dispose();
+  }
 }
 
 // 3. ResizeObserver, pointer drag + inertia, pinch, wheel, double-click, keyboard, and reduced motion.

@@ -1,5 +1,5 @@
 import type { ReadonlyView, RenderedImage, View } from './api.ts';
-import { transformMercatorView } from './camera.ts';
+import { pixelPan, type SessionView, transformMercatorView } from './camera.ts';
 import { getFrameUpdate } from './frame-update.ts';
 import { createMercatorMotion, type MercatorAnimation, type MercatorMotion } from './motion.ts';
 import type { MapSession } from './session.ts';
@@ -28,7 +28,11 @@ export interface MapCanvasOptions {
   getView?: () => ReadonlyView | undefined;
   /** Called when a user gesture or active motion proposes a new flat Web Mercator view.
    * Omit to disable built-in navigation gestures while keeping draw scheduling and resize tracking. */
-  onViewChange?: (view: View) => void;
+  onViewChange?: (view: SessionView) => void;
+  /** Round north-up drags and their inertia to whole output pixels to let the renderer
+   * reuse previous pixels. Pass the proposed view through to submit, including
+   * pixelPanOrigin. The last proposal restores the exact center. Default false. */
+  snapPanToPixels?: boolean;
   /** Called whenever the canvas CSS size or pixel ratio changes. */
   onResize?: (size: ViewportSize) => void;
   /** Called if `session.render()` rejects. Defaults to `console.error`. */
@@ -197,7 +201,16 @@ export function attachMapCanvas(
 ): MapCanvasController {
   const presenter = createCanvasPresenter(canvas);
   const motion = createMercatorMotion();
-  const getView = options.getView ?? (() => session.presented.getSnapshot()?.view);
+  function getView() {
+    const view = options.getView ? options.getView() : session.presented.getSnapshot()?.view;
+    // A gesture hint must not follow a spread into a zoom, rotation or new drag.
+    if (view && 'pixelPanOrigin' in view) {
+      const { pixelPanOrigin, ...camera } = view;
+      return camera;
+    }
+    return view;
+  }
+  const snapPan = options.snapPanToPixels === true;
   const onViewChange = options.onViewChange;
   const onResize = options.onResize;
   const onError = options.onError ?? ((error: unknown) => console.error(error));
@@ -218,7 +231,7 @@ export function attachMapCanvas(
   let dirty = false;
   let busy = false;
   let frameId: number | undefined;
-  let activeAnimation: MercatorAnimation | undefined;
+  let activeAnimation: { animation: MercatorAnimation; origin?: ReadonlyView['center'] } | undefined;
   let lastSize: ViewportSize | undefined;
 
   function requestFrame() {
@@ -231,13 +244,18 @@ export function attachMapCanvas(
     motion.cancel();
   }
 
-  function propose(view: View) {
+  function propose(view: SessionView) {
     if (!disposed) onViewChange?.(view);
   }
 
-  function animate(animation: MercatorAnimation) {
+  function panProposal(view: View, origin: ReadonlyView['center']): SessionView {
+    const pan = pixelPan(view, origin);
+    return pan ? { ...view, center: pan.center, pixelPanOrigin: [...origin] } : view;
+  }
+
+  function animate(animation: MercatorAnimation, origin?: ReadonlyView['center']) {
     if (disposed) return;
-    activeAnimation = animation;
+    activeAnimation = { animation, origin };
     requestFrame();
   }
 
@@ -274,12 +292,13 @@ export function attachMapCanvas(
     frameId = undefined;
     if (disposed) return;
     if (activeAnimation) {
-      const sample = activeAnimation.sample(now());
+      const { animation, origin } = activeAnimation;
+      const sample = animation.sample(now());
       if (!sample) {
         activeAnimation = undefined;
       } else {
         if (sample.done) activeAnimation = undefined;
-        propose(sample.view);
+        propose(origin && !sample.done ? panProposal(sample.view, origin) : sample.view);
         if (activeAnimation) requestFrame();
       }
     }
@@ -290,6 +309,20 @@ export function attachMapCanvas(
     dirty = true;
     requestFrame();
   });
+
+  // Gesture state for pointer drag, right/Ctrl rotate, and two-finger pinch.
+  const pointers = new Map<number, [number, number]>();
+  let dragStartView: ReadonlyView | undefined;
+  let exactDrag: View | undefined;
+  let dragStartPoint: [number, number] | undefined;
+  let rotating = false;
+  let samples: PointerSample[] = [];
+  let pinchStart: {
+    view: ReadonlyView;
+    center: [number, number];
+    distance: number;
+    angle: number;
+  } | undefined;
 
   // Track viewport size changes without forcing a layout if onResize is not requested.
   let observer: ResizeObserver | undefined;
@@ -303,6 +336,11 @@ export function attachMapCanvas(
     lastSize = size;
     stopMotion();
     onResize(size);
+    // Re-anchor a snapped drag on the resized camera at the current pointer.
+    if (exactDrag && pointers.size === 1) {
+      const [point] = pointers.values();
+      beginSingleDrag(point, false);
+    }
   }
   // `ResizeObserver` is silent when only the pixel ratio changes, such as on a move to another display.
   let ratioQuery: MediaQueryList | undefined;
@@ -327,22 +365,10 @@ export function attachMapCanvas(
     }
   }
 
-  // Gesture state for pointer drag, right/Ctrl rotate, and two-finger pinch.
-  const pointers = new Map<number, [number, number]>();
-  let dragStartView: ReadonlyView | undefined;
-  let dragStartPoint: [number, number] | undefined;
-  let rotating = false;
-  let samples: PointerSample[] = [];
-  let pinchStart: {
-    view: ReadonlyView;
-    center: [number, number];
-    distance: number;
-    angle: number;
-  } | undefined;
-
   function beginSingleDrag(point: [number, number], rotate: boolean) {
     const view = getView();
     if (!view) return;
+    exactDrag = undefined;
     dragStartView = view;
     dragStartPoint = point;
     rotating = rotate && dragRotate;
@@ -355,6 +381,7 @@ export function attachMapCanvas(
     const [[x0, y0], [x1, y1]] = [...pointers.values()];
     const distance = Math.hypot(x1 - x0, y1 - y0);
     if (!(distance > 0)) return;
+    exactDrag = undefined;
     dragStartView = undefined;
     dragStartPoint = undefined;
     rotating = false;
@@ -407,7 +434,10 @@ export function attachMapCanvas(
     samples.push({ t, x: point[0], y: point[1] });
     const cutoff = t - 100;
     while (samples.length > 2 && samples[0].t < cutoff) samples.shift();
-    propose(transformMercatorView(dragStartView, { from: dragStartPoint, to: point }));
+    const exact = transformMercatorView(dragStartView, { from: dragStartPoint, to: point });
+    const proposed = snapPan ? panProposal(exact, dragStartView.center) : exact;
+    exactDrag = proposed === exact ? undefined : exact;
+    propose(proposed);
   }
 
   function onPointerEnd(event: PointerEvent) {
@@ -422,24 +452,43 @@ export function attachMapCanvas(
     }
     if (pointers.size === 0) {
       const endedDrag = !!dragStartView && !rotating && !pinchStart;
+      const origin = dragStartView?.center;
+      const exact = exactDrag;
+      const history = samples;
+      samples = [];
+      exactDrag = undefined;
       dragStartView = undefined;
       dragStartPoint = undefined;
       rotating = false;
       pinchStart = undefined;
-      if (endedDrag && event.type === 'pointerup' && inertia && !isReducedMotion() && samples.length >= 2) {
-        const last = samples[samples.length - 1];
-        const first = samples[0];
+      // Inertia and settlement use the unrounded drag. Respect an application
+      // that rejected or constrained the proposal. Presentation alone may lag.
+      if (exact && origin && options.getView) {
+        const current = getView();
+        const proposed = panProposal(exact, origin);
+        if (!current || current.center[0] !== proposed.center[0] || current.center[1] !== proposed.center[1]
+          || current.zoom !== proposed.zoom || current.width !== proposed.width || current.height !== proposed.height
+          || (current.pixelRatio ?? 1) !== (proposed.pixelRatio ?? 1) || current.bearing || current.margin) {
+          return;
+        }
+      }
+      if (endedDrag && event.type === 'pointerup' && inertia && !isReducedMotion() && history.length >= 2) {
+        const last = history[history.length - 1];
+        const first = history[0];
         const dt = (last.t - first.t) / 1000;
         const dx = last.x - first.x;
         const dy = last.y - first.y;
-        const view = getView();
+        const view = exact ?? getView();
         if (view && dt > 0 && Math.hypot(dx, dy) > 2) {
           const vx = dx / dt;
           const vy = dy / dt;
-          if (Math.hypot(vx, vy) > 40) animate(motion.panInertia(view, [vx, vy], now()));
+          if (Math.hypot(vx, vy) > 40) {
+            animate(motion.panInertia(view, [vx, vy], now()), exact ? origin : undefined);
+            return;
+          }
         }
       }
-      samples = [];
+      if (exact) propose(exact);
     }
   }
 
@@ -526,7 +575,7 @@ export function attachMapCanvas(
   return {
     motion,
     presenter,
-    animate,
+    animate: animation => animate(animation),
     scheduleDraw,
     dispose() {
       if (disposed) return;

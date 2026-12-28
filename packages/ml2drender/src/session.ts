@@ -1,8 +1,9 @@
 import {
   type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ReadonlyView, type RenderedImage,
-  type RenderResult, type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, pixelSize, renderedImage,
+  type RenderResult, type ScreenCamera, type StyleSpecification, StyleSnapshot, coreState, coreView, pixelSize, renderedImage,
   serializeStylePatch, styleJson, validateState,
 } from './api.ts';
+import { pixelPan, type SessionView } from './camera.ts';
 import { capture, captureStyle, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import { disabled, FrameQuery, type FeatureQueryOptions, type FeatureQueryResult, type QueryGeometry } from './query.ts';
@@ -28,7 +29,7 @@ export interface MapSnapshot {
   /** Icons and patterns shared with overlays. A runtime image takes precedence
    * over a same-name sprite. Omitting it restores the sprite. */
   images?: Readonly<Record<string, MapImage>>;
-  view: View;
+  view: SessionView;
   globalState?: Record<string, unknown>;
   featureState?: readonly FeatureState[];
 }
@@ -434,7 +435,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (rawPitch !== undefined && !Number.isFinite(rawPitch)) throw new RangeError('pitch must be finite');
       const pitchUnsupported = rawPitch !== undefined && rawPitch !== 0;
       const { center, zoom, width, height, bearing = 0, pixelRatio = 1, margin = 0 } = next.view;
-      const view = { center, zoom, width, height, bearing, pixelRatio, margin };
+      const view: SessionView = { center, zoom, width, height, bearing, pixelRatio, margin };
+      if (next.view.pixelPanOrigin !== undefined) view.pixelPanOrigin = next.view.pixelPanOrigin;
       path = 'snapshot';
       const rawOverlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
       const rawSlots = next.slots && typeof next.slots === 'object' && !Array.isArray(next.slots)
@@ -512,7 +514,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       } else {
         capturedOverlays = capture(rawOverlays, base?.input.overlays, immutable) as readonly MapOverlay[] | undefined;
       }
-      const capturedView = capture(view, base?.input.view, immutable) as View;
+      const capturedView = capture(view, base?.input.view, immutable) as SessionView;
       const capturedGlobalState = capture(globalState, base?.input.globalState, immutable) as Record<string, unknown> | undefined;
       const capturedFeatureState = capture(featureState, base?.input.featureState, immutable) as readonly FeatureState[] | undefined;
       const input: MapSnapshot = base && capturedStyle === base.input.style
@@ -552,6 +554,14 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       }
       path = 'view';
       const camera = coreView(input.view, false);
+      const origin = input.view.pixelPanOrigin;
+      if (origin) {
+        // An application may constrain the proposal or copy a hint into a new camera.
+        const pan = pixelPan(input.view, origin);
+        if (pan && pan.center[0] === camera.lng && pan.center[1] === camera.lat) {
+          camera.pan = { origin, dx: pan.dx, dy: pan.dy };
+        }
+      }
       path = 'style';
       if (!Array.isArray(input.style?.layers)) throw new TypeError('Style must contain a layers array');
       path = 'state';
