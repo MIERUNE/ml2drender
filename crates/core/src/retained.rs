@@ -130,6 +130,12 @@ pub(super) struct RetainedFrame {
 }
 
 impl RetainedFrame {
+    /// A static draw can follow any animated draw without advancing either clock.
+    /// Never let it reuse an intermediate symbol or raster opacity.
+    pub(super) fn fades_settled(symbols: Option<&symbol::fade::Fades>, rasters: Option<&RasterFades>) -> bool {
+        !symbols.is_some_and(|f| f.pending) && !rasters.is_some_and(|rf| rf.pending)
+    }
+
     #[cfg(test)]
     pub(super) fn rgba(&self) -> &[u8] {
         self.pixels.as_flattened()
@@ -189,6 +195,15 @@ fn coalesce_dirty_rects(rects: &mut Vec<[usize; 4]>) {
             i += 1;
         }
     }
+}
+
+/// Repaint the common bounds of a recolored layer with more shapes in view than this.
+const MAX_RECOLORED_RECTS: usize = 32;
+
+fn bounding_rect(rects: &[[usize; 4]]) -> [usize; 4] {
+    rects
+        .iter()
+        .fold([usize::MAX, usize::MAX, 0, 0], |a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
 }
 
 /// Look for edited features by scanning tiles up to this many features. More use an ID index
@@ -291,6 +306,112 @@ impl Renderer {
         self.after_interactive_edit(|r| changed.is_some_and(|keys| r.record_feature_state_dirty(keys)));
     }
 
+    pub(super) fn can_retain_transitions(&self) -> bool {
+        self.paint_transitions.is_empty() || (!self.redraw_transitions && self.paint_transitions.keeps_extent())
+    }
+
+    /// Move the paint transitions to `now_ms`, or end them. A retained frame shows their previous
+    /// step, including the last one of a transition that ends now.
+    pub(super) fn step_paint_transitions(&mut self, now_ms: Option<f64>) {
+        let animated = match &self.retained_frame {
+            Some(_) => self.paint_transitions.animated_layers().clone(),
+            None => Default::default(),
+        };
+        match now_ms {
+            Some(ms) => self.paint_transitions.advance(ms),
+            None => self.paint_transitions.settle(),
+        }
+        if !animated.is_empty() {
+            let layers: Vec<usize> =
+                (0..self.style.layers.len()).filter(|&i| animated.contains(&self.style.layers[i].index)).collect();
+            if !self.record_recolor_dirty(&layers) {
+                self.redraw_transitions = true;
+                self.invalidate_frame();
+            }
+        }
+        if self.paint_transitions.is_empty() {
+            self.redraw_transitions = false;
+        }
+    }
+
+    /// Record where the fill, line and circle layers at `layers` paint, after a change that only
+    /// [recolors](transition::recolors) them. Returns `false` if the frame must be redrawn.
+    pub(super) fn record_recolor_dirty(&mut self, layers: &[usize]) -> bool {
+        let Some(mut rf) = self.retained_frame.take() else {
+            return false;
+        };
+        if !self.can_record_dirty_on(&rf) {
+            return false;
+        }
+        let (w, h) = (rf.w, rf.h);
+        let mut rects = rf.dirty.take().unwrap_or_default();
+        let t = &self.transform;
+        let ctx = self.ctx_for(t);
+        let vis_ctx = self.eval_context(t.zoom);
+        let dummy = render::dummy_tile();
+        let mut frame = FrameTiles::default();
+        for &i in layers {
+            let layer = &self.style.layers[i];
+            if layer.is_hidden(&vis_ctx) {
+                continue;
+            }
+            let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
+            let Some(tr) = render::layer_paint_translate(layer, &ctx, &dummy) else {
+                return false;
+            };
+            // Sizes do not change, not even while colors are in transition.
+            let const_pad = render::constant_layer_paint_extent(layer, &ctx, &dummy, false).map(|(pad, _)| pad);
+            let resolved = frame.get(self, name, src);
+            if const_pad.is_none() && self.feature_count(src, layer, resolved) > MAX_SCANNED_FEATURES {
+                return false;
+            }
+            let mut max_pad = const_pad.unwrap_or(0.0);
+            let mut painted: Vec<[usize; 4]> = Vec::new();
+            for (tile, layers, _) in &resolved.layers {
+                let Some(l) = self.source_layer(src, layer, layers.as_ref()).filter(|l| l.extent != 0) else {
+                    continue;
+                };
+                let scale = render::EXTENT / l.extent as f64;
+                let to_world = ctx.tile_to_world(tile);
+                for (fi, f) in l.features.iter().enumerate() {
+                    let pad_px = match const_pad {
+                        Some(pad) => pad,
+                        None => match render::feature_layer_paint_pad_px(layer, &ctx, tile, l.extent, fi, f, false) {
+                            Ok(Some(pad)) => pad,
+                            Ok(None) => continue,
+                            Err(()) => return false,
+                        },
+                    };
+                    max_pad = max_pad.max(pad_px);
+                    let Some((min, max)) = f.geometry.bounds() else { continue };
+                    let corners = [[min[0], min[1]], [max[0], min[1]], [max[0], max[1]], [min[0], max[1]]].map(|p| {
+                        let wp = to_world(p.map(|v| v as f64 * scale));
+                        [wp[0] + tr[0], wp[1] + tr[1]]
+                    });
+                    if !Self::push_world_dirty_rect(t, corners, pad_px, w, h, &mut painted) {
+                        return false;
+                    }
+                    // Many shapes can still be close together. Follow their common bounds instead.
+                    if painted.len() > MAX_RECOLORED_RECTS {
+                        let all = bounding_rect(&painted);
+                        if (all[2] - all[0]) * (all[3] - all[1]) > w * h / 2 {
+                            return false;
+                        }
+                        painted.clear();
+                        painted.push(all);
+                    }
+                }
+            }
+            rects.extend(painted);
+            // Shapes that were transparent so far may not have contributed their size.
+            if let Some(slot) = rf.layer_max_pad.get_mut(i) {
+                *slot = slot.max(max_pad);
+            }
+        }
+        self.pan_background = None;
+        self.finish_dirty_rects(rf, rects)
+    }
+
     // The caller has already checked eligibility for this view and its visible layers.
     // A failure after taking the frame discards it. The caller then does a full draw
     // with the original picking index and animation state.
@@ -321,7 +442,7 @@ impl Renderer {
     }
 
     pub(super) fn dirty_region_eligible(&self, w: usize, h: usize) -> bool {
-        (self.seen_interactive_edit || self.retain_for_pan) && self.can_retain_pixels(w, h)
+        (self.seen_interactive_edit || self.retain_for_view) && self.can_retain_pixels(w, h)
     }
 
     pub(super) fn can_retain_pixels(&self, w: usize, h: usize) -> bool {
@@ -338,7 +459,7 @@ impl Renderer {
             || w == 0
             || h == 0
             || w.saturating_mul(h) > 4 * 1024 * 1024
-            || !self.paint_transitions.is_empty()
+            || !self.can_retain_transitions()
         {
             return false;
         }
@@ -372,8 +493,7 @@ impl Renderer {
     /// Shared pre-check before recording dirty rectangles onto an existing retained frame.
     fn can_record_dirty_on(&self, rf: &RetainedFrame) -> bool {
         if !self.dirty_region_eligible(rf.w, rf.h)
-            || self.fades.as_ref().is_some_and(|f| f.pending)
-            || self.raster_fades.as_ref().is_some_and(|rf| rf.pending)
+            || !RetainedFrame::fades_settled(self.fades.as_deref(), self.raster_fades.as_deref())
         {
             return false;
         }
@@ -1284,7 +1404,7 @@ impl Renderer {
         mut rf: Box<RetainedFrame>,
         visible: &[bool],
         clear: Option<[u8; 4]>,
-        raster_animation: Option<(&mut RasterFades, f64)>,
+        mut raster_animation: Option<(&mut RasterFades, f64)>,
         index: Option<Box<FeatureIndex>>,
     ) -> FrameOutput {
         let rects = rf.dirty.take().unwrap_or_default();
@@ -1304,7 +1424,7 @@ impl Renderer {
             &rects,
             visible,
             clear,
-            raster_animation,
+            raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms)),
         );
         // Only completed frames contain straight RGBA. A scrolling background
         // still needs premultiplied pixels for the symbols drawn on top.
@@ -1425,7 +1545,10 @@ impl Renderer {
         let rgba = FrameOutput::Retained(Rc::clone(&rf.pixels), Some(update));
         rf.dirty_sources.clear();
         rf.dirty_query_layers.clear();
-        self.retained_frame = Some(rf);
+        // Partial redraws reuse settled placement, but repainting can resolve new raster tiles.
+        if RetainedFrame::fades_settled(None, raster_animation.map(|(rf, _)| &*rf)) {
+            self.retained_frame = Some(rf);
+        }
         self.last_frame_used_depth = false;
         rgba
     }

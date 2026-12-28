@@ -101,6 +101,8 @@ struct SheetSet {
     images: ImageMap,
     // Keep a hidden sheet entry per density so removing an override is synchronous.
     shadowed: HashMap<String, Rc<StyleImage>>,
+    /// See `Sprites::take_unreadable`.
+    unreadable: bool,
 }
 
 /// Images by name. The names are also kept on their own: `StyleImage` is not `Sync`,
@@ -230,6 +232,12 @@ impl Sprites {
         self.current.needs()
     }
 
+    /// Whether an index or image provided since the last call could not be read.
+    pub fn take_unreadable(&mut self) -> bool {
+        let other = self.other.as_mut().is_some_and(|o| std::mem::take(&mut o.unreadable));
+        std::mem::take(&mut self.current.unreadable) | other
+    }
+
     /// Return whether the current view acquired any new images.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) -> bool {
         let count = self.current.images.len();
@@ -258,6 +266,7 @@ impl SheetSet {
                 .collect(),
             images: ImageMap::default(),
             shadowed: HashMap::default(),
+            unreadable: false,
         }
     }
 
@@ -298,10 +307,12 @@ impl SheetSet {
         for s in &mut self.sources {
             if s.json.is_none() && s.json_url == url {
                 s.json = Some(bytes.and_then(|b| serde_json::from_slice(b).ok()));
+                self.unreadable |= bytes.is_some() && s.json == Some(None);
                 changed = true;
             }
             if s.png.is_none() && s.png_url == url {
                 s.png = Some(bytes.and_then(Image::decode).map(Rc::new));
+                self.unreadable |= bytes.is_some() && matches!(s.png, Some(None));
                 changed = true;
             }
         }

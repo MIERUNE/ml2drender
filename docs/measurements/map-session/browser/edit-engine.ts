@@ -1,10 +1,11 @@
+import type { Input } from './point-input.ts';
 import { createMapSession, getFrameUpdate, type MapFrame, type QueryPoint } from '../../../../packages/ml2drender/src/index.ts';
 
 export type Point = {
   type: 'Feature';
   id: number;
   geometry: { type: 'Point'; coordinates: [number, number] };
-  properties: Record<string, never>;
+  properties: Record<string, number | string>;
 };
 export type Change = { features: Point[] } | { replace: Point };
 export type Loader = (url: string, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer> | null>;
@@ -25,7 +26,8 @@ export function createEngine(loadResource: Loader) {
         if (features[replace.id]?.id !== replace.id) throw new Error('Unknown point');
         features = features.with(replace.id, replace);
       }
-      const result = await session.submit({
+      const start = performance.now();
+      const submission = session.submit({
         style: {
           version: 8,
           sources: {
@@ -43,7 +45,10 @@ export function createEngine(loadResource: Loader) {
         },
         view: { center: [0, 0], zoom: 10, width, height },
       });
+      const returned = performance.now();
+      const result = await submission;
       if (result.status === 'rejected') throw new Error(result.diagnostics[0].message);
+      const submitted = performance.now();
       pending = await session.render();
       if (!pending) throw new Error('No frame');
       const image = pending.image;
@@ -54,7 +59,10 @@ export function createEngine(loadResource: Loader) {
         ? last.sequence : undefined;
       const sequence = pending.sequence;
       last = update && { token: update.token, sequence };
-      return { sequence, data: image.data, base, rects: base === undefined ? undefined : update?.rects };
+      const phases = {
+        decode: 0, sync: returned - start, settle: submitted - returned, render: performance.now() - submitted,
+      };
+      return { sequence, data: image.data, base, rects: base === undefined ? undefined : update?.rects, phases };
     },
     shown(sequence: number) {
       if (!pending || pending.sequence !== sequence || !session.present(pending, () => {})) {
@@ -75,7 +83,7 @@ export type Engine = ReturnType<typeof createEngine>;
 export type Pixels = Awaited<ReturnType<Engine['draw']>>;
 export type Hits = ReturnType<Engine['pick']>;
 export type Request =
-  | { type: 'draw'; patchBase?: number; payload: Uint8Array<ArrayBuffer> }
+  | { type: 'draw'; patchBase?: number; payload: Input }
   | { type: 'resend' }
   | { type: 'shown'; sequence: number }
   | { type: 'pick'; id: number; sequence: number; point: QueryPoint }

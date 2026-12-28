@@ -46,6 +46,8 @@ pub struct GridIndex {
     height: f64,
     x_scale: f64,
     y_scale: f64,
+    #[cfg(feature = "label-reports")]
+    pub trace: super::trace::Trace,
 }
 
 impl GridIndex {
@@ -59,6 +61,8 @@ impl GridIndex {
         self.box_cells.iter_mut().chain(&mut self.circle_cells).for_each(Vec::clear);
         self.boxes.clear();
         self.circles.clear();
+        #[cfg(feature = "label-reports")]
+        self.trace.reset();
     }
 
     pub fn new(width: f64, height: f64, cell: f64) -> GridIndex {
@@ -74,6 +78,8 @@ impl GridIndex {
             height,
             x_scale: x_cells as f64 / width,
             y_scale: y_cells as f64 / height,
+            #[cfg(feature = "label-reports")]
+            trace: Default::default(),
         }
     }
 
@@ -91,6 +97,8 @@ impl GridIndex {
             self.box_cells[c].push(uid);
         }
         self.boxes.push((b, mode, group));
+        #[cfg(feature = "label-reports")]
+        self.trace.add_box();
     }
 
     pub fn insert_circle(&mut self, mode: Overlap, group: u32, x: f64, y: f64, r: f64) {
@@ -99,6 +107,8 @@ impl GridIndex {
             self.circle_cells[c].push(uid);
         }
         self.circles.push(([x, y, r], mode, group));
+        #[cfg(feature = "label-reports")]
+        self.trace.add_circle();
     }
 
     /// An entry that spans several cells may be tested once in each. That costs less than
@@ -125,6 +135,8 @@ impl GridIndex {
                     && (group == 0 || g == group)
                     && !overlap_allowed(mode, key)
                 {
+                    #[cfg(feature = "label-reports")]
+                    self.trace.hit_box(uid);
                     return true;
                 }
             }
@@ -134,6 +146,8 @@ impl GridIndex {
                     && (group == 0 || g == group)
                     && !overlap_allowed(mode, key)
                 {
+                    #[cfg(feature = "label-reports")]
+                    self.trace.hit_circle(uid);
                     return true;
                 }
             }
@@ -153,6 +167,8 @@ impl GridIndex {
                     && (group == 0 || g == group)
                     && !overlap_allowed(mode, key)
                 {
+                    #[cfg(feature = "label-reports")]
+                    self.trace.hit_box(uid);
                     return true;
                 }
             }
@@ -160,6 +176,8 @@ impl GridIndex {
                 let (c, key, g) = self.circles[uid];
                 let (dx, dy, rr) = (x - c[0], y - c[1], r + c[2]);
                 if rr * rr > dx * dx + dy * dy && (group == 0 || g == group) && !overlap_allowed(mode, key) {
+                    #[cfg(feature = "label-reports")]
+                    self.trace.hit_circle(uid);
                     return true;
                 }
             }
@@ -220,6 +238,30 @@ impl CollisionIndex {
         (index.screen_right, index.screen_bottom, index.grid_right, index.grid_bottom) =
             (width + padding, height + padding, w, h);
         index
+    }
+
+    #[cfg(feature = "label-reports")]
+    fn begin(&mut self, owner: super::trace::Owner) {
+        self.grid.trace.begin(owner);
+        self.ignored.trace.begin(owner);
+    }
+
+    /// The area a symbol instance takes, in CSS px of the image and its margin.
+    #[cfg(feature = "label-reports")]
+    pub fn bounds(&self, owner: super::trace::Owner) -> Option<[f64; 4]> {
+        let mut out: Option<[f64; 4]> = None;
+        for grid in [&self.grid, &self.ignored] {
+            let boxes = grid.trace.boxes_of(owner).map(|i| grid.boxes[i].0);
+            let circles = grid.trace.circles_of(owner).map(|i| {
+                let [x, y, r] = grid.circles[i].0;
+                [x - r, y - r, x + r, y + r]
+            });
+            for b in boxes.chain(circles) {
+                let b = b.map(|v| v - self.padding);
+                out = Some(out.map_or(b, |o| [o[0].min(b[0]), o[1].min(b[1]), o[2].max(b[2]), o[3].max(b[3])]));
+            }
+        }
+        out
     }
 
     fn inside_grid(&self, b: [f64; 4]) -> bool {
@@ -320,6 +362,25 @@ impl TileProjection {
         let persp_ratio = (0.5 + 0.5 * dist_ratio).clamp(0.0, 4.0);
         Some((dist_ratio, persp_ratio, occluded, corr))
     }
+}
+
+/// The corners and edge midpoints of a collision box scaled by `m` around `origin`, along an x axis
+/// given by its sine and cosine.
+fn box_outline(b: &CollisionBox, m: f64, origin: P, (sin, cos): (f64, f64), shift: Option<P>) -> [P; 8] {
+    let [mut x, mut y] = origin;
+    if let Some(s) = shift {
+        x += cos * s[0] * m - sin * s[1] * m;
+        y += sin * s[0] * m + cos * s[1] * m;
+    }
+    let (x1, x2, y1, y2) = (b.x1 * m, b.x2 * m, b.y1 * m, b.y2 * m);
+    let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+    [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]]
+        .map(|o| [x + cos * o[0] - sin * o[1], y + sin * o[0] + cos * o[1]])
+}
+
+fn bounds(points: impl IntoIterator<Item = P>) -> [f64; 4] {
+    let none = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    points.into_iter().fold(none, |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])
 }
 
 /// `calculateVariableLayoutShift`.
@@ -489,7 +550,7 @@ pub fn place(
                 }
             }
             if res.sort_by_key {
-                parts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                crate::sort_cold_by(&mut parts, |a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             }
             Some((res, parts))
         })
@@ -561,7 +622,7 @@ pub fn place(
                 (x, placers[&(li, bi)].proj.world(inst.anchor), text)
             })
             .collect();
-        keyed.sort_by(|(a, aa, at), (b, ba, bt)| {
+        crate::sort_cold_by(&mut keyed, |(a, aa, at), (b, ba, bt)| {
             a.0.cmp(&b.0)
                 .then(b.1.flags.cmp(&a.1.flags))
                 .then(b.1.min_section.cmp(&a.1.min_section))
@@ -578,6 +639,8 @@ pub fn place(
             let p = &placers[&(li, bi)];
             let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
             let query = queries.get_mut(li).map(|b| &mut b[bi]);
+            #[cfg(feature = "label-reports")]
+            index.begin((li, bi, i));
             let placed = p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, query, Some(ts));
             // Labels with variable anchors try their other anchors in the second pass.
             if !placed && p.has_variable_anchors {
@@ -595,6 +658,8 @@ pub fn place(
                 if !seen.contains(&(li, bi, i)) {
                     let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
                     let query = queries.get_mut(li).map(|b| &mut b[bi]);
+                    #[cfg(feature = "label-reports")]
+                    index.begin((li, bi, i));
                     p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, query, tile.as_ref());
                 }
             }
@@ -751,126 +816,65 @@ impl<'a> BucketPlacer<'a> {
 
     /// Returns `(aabb, occluded, perspective_ratio)`.
     fn project_box_with_status(&self, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> ([f64; 4], bool, f64) {
-        let x = b.anchor[0] + p.translation[0];
-        let y = b.anchor[1] + p.translation[1];
-        if let Some((dist_ratio, persp_ratio, anchor_occluded, pitched_corr)) = self.proj.globe_perspective([x, y]) {
-            if anchor_occluded {
-                return ([f64::NAN; 4], true, persp_ratio);
+        let anchor = [b.anchor[0] + p.translation[0], b.anchor[1] + p.translation[1]];
+        let mut persp_ratio = 1.0;
+        if let Some((dist_ratio, ratio, occluded, pitched_corr)) = self.proj.globe_perspective(anchor) {
+            if occluded {
+                return ([f64::NAN; 4], true, ratio);
             }
             if p.pitch_with_map {
-                let zoom_fraction = self.ctx.transform.zoom - self.bucket.tile.overscaled_z as f64;
-                let mut dist_mult = 2f64.powf(-zoom_fraction) * pitched_corr;
-                if shift.is_none() {
-                    let pitch_ratio = 1.0 / dist_ratio.max(1e-6);
-                    dist_mult *= (0.5 + 0.5 * pitch_ratio).clamp(0.0, 4.0);
-                }
-                let (ex, ey, sx, sy) = if p.rotate_with_map {
-                    (1.0, 0.0, 0.0, 1.0)
-                } else {
-                    let (s, c) = (-self.ctx.transform.bearing_rad).sin_cos();
-                    (c, s, -s, c)
-                };
-                let (mut bx, mut by) = (x, y);
-                if let Some(s) = shift {
-                    bx += ex * s[0] * dist_mult + sx * s[1] * dist_mult;
-                    by += ey * s[0] * dist_mult + sy * s[1] * dist_mult;
-                }
-                let (x1, x2, y1, y2) = (b.x1 * dist_mult, b.x2 * dist_mult, b.y1 * dist_mult, b.y2 * dist_mult);
-                let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-                let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
-                let mut any_visible = false;
-                let mut aabb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-                let pure_globe = self.proj.transform.warp().filter(|w| w.globeness() == 1.);
-                let inv_world = 1.0 / self.proj.transform.world_size;
-                let inv_dpr = 1.0 / self.proj.transform.pixel_ratio;
-                let pad = self.proj.padding;
-                for o in offsets {
-                    let tp = [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]];
-                    // GL JS tests visibility separately from the bounds of all eight points.
-                    let sp = if let Some(warp) = pure_globe {
-                        let w = self.proj.world(tp);
-                        let (s, visible) = warp.globe_pure_project_screen([w[0] * inv_world, w[1] * inv_world]);
-                        any_visible |= visible;
-                        [s[0] * inv_dpr + pad, s[1] * inv_dpr + pad]
-                    } else if let Some(s) = self.proj.transform.on_map(self.proj.world(tp)) {
-                        any_visible = true;
-                        [s[0] * inv_dpr + pad, s[1] * inv_dpr + pad]
-                    } else {
-                        continue;
-                    };
-                    if sp[0].is_finite() && sp[1].is_finite() {
-                        aabb[0] = aabb[0].min(sp[0]);
-                        aabb[1] = aabb[1].min(sp[1]);
-                        aabb[2] = aabb[2].max(sp[0]);
-                        aabb[3] = aabb[3].max(sp[1]);
-                    }
-                }
-                return (aabb, !any_visible, persp_ratio);
+                let (aabb, visible) = self.project_pitched_box(b, p, shift, anchor, dist_ratio, pitched_corr);
+                return (aabb, !visible, ratio);
             }
-            let pt = self.proj.project([x, y]);
-            let m = p.text_pixel_ratio * persp_ratio;
-            if !p.rotate_with_map {
-                let (sx, sy) = shift.map_or((0.0, 0.0), |s| (s[0] * m, s[1] * m));
-                let aabb = [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m];
-                return (aabb, false, persp_ratio);
-            }
-            let east = self.proj.project([x + 1.0, y]);
-            let (tx, ty) = (east[0] - pt[0], east[1] - pt[1]);
-            let angle = ty.atan2(tx);
-            let (sin, cos) = angle.sin_cos();
-            let (ex, ey, sx, sy) = (cos, sin, -sin, cos);
-            let (mut bx, mut by) = (pt[0], pt[1]);
-            if let Some(s) = shift {
-                bx += ex * s[0] * m + sx * s[1] * m;
-                by += ey * s[0] * m + sy * s[1] * m;
-            }
-            let (x1, x2, y1, y2) = (b.x1 * m, b.x2 * m, b.y1 * m, b.y2 * m);
-            let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-            let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
-            let pts = offsets.map(|o| [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]]);
-            let aabb = [
-                pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
-                pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
-                pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
-                pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
-            ];
+            persp_ratio = ratio;
+        }
+        let pt = self.proj.project(anchor);
+        let m = p.text_pixel_ratio * persp_ratio;
+        if !p.rotate_with_map {
+            let [sx, sy] = shift.map_or([0.0, 0.0], |s| [s[0] * m, s[1] * m]);
+            let aabb = [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m];
             return (aabb, false, persp_ratio);
         }
-        let pt = self.proj.project([x, y]);
-        let m = p.text_pixel_ratio;
-        if !p.rotate_with_map {
-            let (sx, sy) = shift.map_or((0.0, 0.0), |s| (s[0] * m, s[1] * m));
-            return (
-                [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m],
-                false,
-                1.0,
-            );
-        }
         // `_projectCollisionBox` with the screen direction of the tile's x axis.
-        let east = self.proj.project([x + 1.0, y]);
-        let (tx, ty) = (east[0] - pt[0], east[1] - pt[1]);
-        let angle = ty.atan2(tx);
-        let (sin, cos) = angle.sin_cos();
-        let (ex, ey, sx, sy) = (cos, sin, -sin, cos);
-        let (mut bx, mut by) = (pt[0], pt[1]);
-        if let Some(s) = shift {
-            bx += ex * s[0] * m + sx * s[1] * m;
-            by += ey * s[0] * m + sy * s[1] * m;
+        let east = self.proj.project([anchor[0] + 1.0, anchor[1]]);
+        let axis = (east[1] - pt[1]).atan2(east[0] - pt[0]).sin_cos();
+        (bounds(box_outline(b, m, pt, axis, shift)), false, persp_ratio)
+    }
+
+    /// A box that lies on the globe: its bounds on the screen, and whether any of it is visible.
+    fn project_pitched_box(
+        &self,
+        b: &CollisionBox,
+        p: &BoxParams,
+        shift: Option<P>,
+        anchor: P,
+        dist_ratio: f64,
+        pitched_corr: f64,
+    ) -> ([f64; 4], bool) {
+        let t = &self.proj.transform;
+        let zoom_fraction = self.ctx.transform.zoom - self.bucket.tile.overscaled_z as f64;
+        let mut scale = 2f64.powf(-zoom_fraction) * pitched_corr;
+        if shift.is_none() {
+            let pitch_ratio = 1.0 / dist_ratio.max(1e-6);
+            scale *= (0.5 + 0.5 * pitch_ratio).clamp(0.0, 4.0);
         }
-        let (x1, x2, y1, y2) = (b.x1 * m, b.x2 * m, b.y1 * m, b.y2 * m);
-        let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-        let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
-        let pts = offsets.map(|o| [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]]);
-        (
-            [
-                pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
-                pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
-                pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
-                pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
-            ],
-            false,
-            1.0,
-        )
+        let axis = if p.rotate_with_map { (0.0, 1.0) } else { (-self.ctx.transform.bearing_rad).sin_cos() };
+        let pure_globe = t.warp().filter(|w| w.globeness() == 1.);
+        let inv_world = 1.0 / t.world_size;
+        let inv_dpr = 1.0 / t.pixel_ratio;
+        let mut any_visible = false;
+        let points = box_outline(b, scale, anchor, axis, shift).into_iter().filter_map(|p| {
+            let w = self.proj.world(p);
+            // GL JS tests visibility separately from the bounds of all eight points.
+            let (s, visible) = match pure_globe {
+                Some(warp) => warp.globe_pure_project_screen([w[0] * inv_world, w[1] * inv_world]),
+                None => (t.on_map(w)?, true),
+            };
+            any_visible |= visible;
+            Some(s.map(|v| v * inv_dpr + self.proj.padding)).filter(|s| s[0].is_finite() && s[1].is_finite())
+        });
+        let aabb = bounds(points);
+        (aabb, any_visible)
     }
 
     /// `placeCollisionBox` at pitch 0. Returns (box, placeable, occluded).
@@ -884,6 +888,19 @@ impl<'a> BucketPlacer<'a> {
     ) -> ([f64; 4], bool, bool) {
         const PERSPECTIVE_RATIO_CUTOFF: f64 = 0.6;
         let (bx, occluded, persp_ratio) = self.project_box_with_status(b, p, shift);
+        #[cfg(feature = "label-reports")]
+        {
+            use super::trace::Reason;
+            let trace = &index.grid.trace;
+            trace.set_icon(std::ptr::eq(p, &self.icon_params));
+            if occluded || persp_ratio < PERSPECTIVE_RATIO_CUTOFF {
+                trace.reject(Reason::Hidden);
+            } else if self.avoid_edges.is_some_and(|e| !inside_tile(bx, e)) {
+                trace.reject(Reason::TileEdge);
+            } else if !index.inside_grid(bx) {
+                trace.reject(Reason::Outside);
+            }
+        }
         let placeable = !occluded
             && persp_ratio >= PERSPECTIVE_RATIO_CUTOFF
             && self.avoid_edges.is_none_or(|e| inside_tile(bx, e))
@@ -902,6 +919,8 @@ impl<'a> BucketPlacer<'a> {
         mode: Overlap,
         shift: Option<P>,
     ) -> ([f64; 4], bool, bool) {
+        #[cfg(feature = "label-reports")]
+        index.grid.trace.set_icon(false);
         #[cfg(feature = "scene-capture")]
         if let (Some(cells), Some(text)) = (self.ctx.cells, &_inst.cells) {
             return self.place_cells(index, b, mode, shift, cells, text);
@@ -1080,6 +1099,8 @@ impl<'a> BucketPlacer<'a> {
             if anchor_occluded {
                 place_text = false;
                 text_occluded = true;
+                #[cfg(feature = "label-reports")]
+                index.grid.trace.reject(super::trace::Reason::Hidden);
             } else {
                 let circle_persp = if tr == [0.0, 0.0] {
                     anchor_persp.map_or((1., 1.), |(_, pr, _, corr)| (pr, corr))
@@ -1214,9 +1235,9 @@ pub fn sorted_symbol_indexes(bucket: &SymbolBucket, angle: f64) -> Rc<[usize]> {
         .collect();
     let mut order: Rc<[usize]> = (0..bucket.instances.len()).collect();
     let source_index = |i: usize| bucket.features[bucket.instances[i].feature].f.index;
-    Rc::get_mut(&mut order)
-        .unwrap()
-        .sort_by(|&a, &b| ys[a].cmp(&ys[b]).then_with(|| source_index(b).cmp(&source_index(a))));
+    crate::sort_usize_by(Rc::get_mut(&mut order).unwrap(), |a, b| {
+        ys[a].cmp(&ys[b]).then_with(|| source_index(b).cmp(&source_index(a)))
+    });
     bucket.viewport_order.replace(Some((key, Rc::clone(&order))));
     order
 }
@@ -1273,6 +1294,8 @@ fn place_circles(
             let b = [cx - radius, cy - radius, cx + radius, cy + radius];
             in_grid |= index.inside_grid(b);
             if avoid_edges.is_some_and(|e| !inside_tile(b, e)) {
+                #[cfg(feature = "label-reports")]
+                index.grid.trace.reject(super::trace::Reason::TileEdge);
                 return (vec![], true);
             }
             if mode != Overlap::Always && index.grid.hit_test_circle(cx, cy, radius, mode, group) {

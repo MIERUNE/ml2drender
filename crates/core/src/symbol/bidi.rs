@@ -133,7 +133,7 @@ pub fn reorder_lines(chars: &[char], breaks: &[usize]) -> Vec<Vec<(char, usize)>
         breaks.iter().copied().chain(paragraphs.iter().map(|p| p.0)).filter(|&b| b > 0 && b < n).collect();
     bounds.push(0);
     bounds.push(n);
-    bounds.sort_unstable();
+    crate::sort_usize_by(&mut bounds, |a, b| a.cmp(&b));
     bounds.dedup();
 
     bounds

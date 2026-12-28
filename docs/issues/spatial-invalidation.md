@@ -12,6 +12,8 @@ An edit or a pan should cost what it changes, not what the map contains. The ren
 
 After the first interactive edit the renderer keeps the output pixels (straight RGBA), placed labels and query records of the settled frame. The next small edit marks the old and new footprints of the changed features as dirty rectangles. The renderer clears each rectangle before blending in premultiplied RGBA, replays the layers in style order and converts only that rectangle back to straight RGBA. The Wasm binding [shares the retained pixels](../measurements/edit-in-place.md#retained-output) until JavaScript copies the frame into an independent image. If a host keeps the Wasm output alive across a scroll, the renderer copies the pixels before modifying them.
 
+Changing a global state override read by a filter can make a large set of features appear or disappear. The renderer redraws the whole view on that change. Once a caller changes an existing state override, the renderer can keep the settled frame for repeated draws at the same camera, including its query records. The initial state alone does not enable retention. Rebuilding the camera clears this trigger. The usual eligibility checks still apply, including the limit of 4,194,304 pixels (16 MiB of RGBA).
+
 | Step | Pull request |
 | --- | --- |
 | Skip circles outside the clip before evaluating them | [#388](https://github.com/MIERUNE/ml2drender/pull/388) |
@@ -34,6 +36,12 @@ A moving marker can be a bare `Feature` without an ID. The session replaces its 
 
 Each version of the source must have at most 32 internal feature bounds, including world copies. Clustering or a symbol layer using the source forces a full redraw. The [usual fallback rules](#when-the-whole-frame-is-drawn) still apply. This limit applies only to whole-source replacements. A patch can change a few rows of a much larger collection.
 
+### Recoloring a layer
+
+Changing only the color or opacity of a fill, line or circle layer moves nothing. The renderer repaints the bounds of the layer's shapes in view. With more than 32 rectangles it follows their common bounds instead. During a `transition` it repaints the same area on each step, plus once more when the transition ends. If the layer covers too much of the frame, every step draws the whole frame and nothing is retained until the transition is over.
+
+This covers `*-color` and `*-opacity` of these layers and the circle stroke. Other paint properties, including `fill-outline-color`, still draw the whole frame.
+
 ## When the whole frame is drawn
 
 The renderer redraws everything when it cannot bound the change or when a partial redraw would save little.
@@ -42,7 +50,7 @@ The renderer redraws everything when it cannot bound the change or when a partia
 - **Style.** Any visible layer is a heatmap, has layer opacity below 1 or uses a blend mode other than normal.
 - **Edited layers.** The change reaches a symbol layer or a fill with rounded corners. GeoJSON edits also fall back when a circle or line varies in size by feature.
 - **Replaced sources.** Either version exceeds the [limit on internal bounds](#replacing-a-small-geojson-source), or the source is clustered.
-- **Animation.** A fade or paint transition is running.
+- **Animation.** A symbol or raster fade is running, or a paint transition that does more than [recolor layers](#recoloring-a-layer).
 - **Extent.** More than eight feature states changed at once, more than eight rectangles remain after merging, or they cover more than half of the frame.
 
 The first interactive edit also draws the whole frame unless an eligible pan has already retained it. Single images and tile servers keep no extra pixels. They do carry the code. The Wasm size deltas reported in #390, #391 and #392 add up to 54,721 bytes before compression.
@@ -85,7 +93,7 @@ The [first fractional DPR replay](../measurements/pan-regions.md#fractional-dpr-
 
 ### Labels, projections and output
 
-Moving a label can change collisions far from the edit, so symbol layers need a rule for how far placement changes spread. Projected views need painted bounds in output space, including both sides of a seam. A partial redraw still copies a complete RGBA image to the host. The [Canvas replay](../measurements/edit-in-place.md#canvas-updates) uses the changed rectangles to reduce uploads for stationary edits. The [continuous demo](../measurements/edit-in-place.md#continuous-pans) keeps bitmap transfers for navigation.
+Moving a label can change collisions far from the edit, so symbol layers need a rule for how far placement changes spread. Projected views need painted bounds in output space, including both sides of a seam. For stationary edits (`dx === 0 && dy === 0`), `#491` added opt-in `reusePixelBuffer` to patch only dirty rectangles into a retained host buffer; on pan frames (`dx != 0 || dy != 0`), reusing the host buffer via `out.set(bytes)` measured faster in V8 than shifting in place with `copyWithin` plus patching vertical strips. Wiring direct pixel-pan hints (`renderer_set_pixel_pan`) into `MapSession` and `attachMapCanvas` remains open. The [Canvas replay](../measurements/edit-in-place.md#canvas-updates) uses the changed rectangles to reduce uploads for stationary edits. The [continuous demo](../measurements/edit-in-place.md#continuous-pans) keeps bitmap transfers for navigation.
 
 ## Decision criteria
 

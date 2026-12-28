@@ -1,0 +1,20 @@
+# Stops the CI run of a pull request that was merged or closed, so that its jobs leave the runner queue.
+name: Cancel CI
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+# The group of the pull request in ci.yml. By number: github.ref of a merged pull request is its base branch.
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - run: echo "Closed. The concurrency group cancels the run."

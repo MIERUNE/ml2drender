@@ -83,44 +83,41 @@ pub(super) fn inner_dims(warp: &crate::reproject::Warp) -> Option<(usize, usize,
 pub(super) struct DirectTiles<T> {
     pub(super) zooms: Vec<u8>,
     pub(super) single_zoom: Option<u8>,
-    pub(super) by_id: HashMap<(u8, u32, u32), T>,
+    pub(super) by_id: HashMap<TileId, T>,
 }
 
 impl<T: Copy> DirectTiles<T> {
     pub(super) fn build<S>(tiles: &[(TileId, S)], mut value: impl FnMut(&S) -> T) -> Self {
         let mut zooms: Vec<u8> = tiles.iter().map(|(id, _)| id.z).collect();
-        zooms.sort_unstable();
-        zooms.reverse();
+        crate::sort_cold_by(&mut zooms, |a, b| b.cmp(a));
         zooms.dedup();
         let single_zoom = (zooms.len() == 1).then_some(zooms[0]);
-        let mut by_id: HashMap<(u8, u32, u32), T> = HashMap::default();
+        let mut by_id: HashMap<TileId, T> = HashMap::default();
         for (id, item) in tiles {
-            by_id.insert((id.z, id.x, id.y), value(item));
+            by_id.insert(*id, value(item));
         }
         Self { zooms, single_zoom, by_id }
     }
 }
 
 pub(super) struct TileHit<V> {
-    pub(super) z: u8,
+    pub(super) id: TileId,
     pub(super) scale: f64,
     pub(super) fx: f64,
     pub(super) fy: f64,
-    pub(super) tx: u32,
-    pub(super) ty: u32,
     pub(super) value: V,
 }
 
 impl<V> TileHit<V> {
     #[inline(always)]
     pub(super) fn uv(&self) -> (f32, f32) {
-        ((self.fx - self.tx as f64).clamp(0.0, 1.0) as f32, (self.fy - self.ty as f64).clamp(0.0, 1.0) as f32)
+        ((self.fx - self.id.x as f64).clamp(0.0, 1.0) as f32, (self.fy - self.id.y as f64).clamp(0.0, 1.0) as f32)
     }
 }
 
 /// One-entry tile lookup cache reused across consecutive pixels of a scanline.
 pub(super) struct TileCursor<V> {
-    last: Option<(u8, u32, u32, V)>,
+    last: Option<(TileId, V)>,
 }
 
 impl<V: Copy> TileCursor<V> {
@@ -132,7 +129,7 @@ impl<V: Copy> TileCursor<V> {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     #[inline(always)]
     pub(super) fn last(&self) -> Option<(u8, u32, u32, V)> {
-        self.last
+        self.last.map(|(id, value)| (id.z, id.x, id.y, value))
     }
 
     #[inline(always)]
@@ -142,7 +139,7 @@ impl<V: Copy> TileCursor<V> {
         z: u8,
         mx: f64,
         my: f64,
-        load: impl FnOnce(u8, T) -> V,
+        load: impl FnOnce(TileId, T) -> V,
     ) -> Option<TileHit<V>> {
         let n = 1u32 << z;
         let mask = n - 1;
@@ -151,16 +148,17 @@ impl<V: Copy> TileCursor<V> {
         let fy = my * scale;
         let tx = (fx as u32) & mask;
         let ty = (fy as u32).min(mask);
+        let id = TileId { z, x: tx, y: ty };
         let value = match self.last {
-            Some((lz, lx, ly, v)) if lz == z && lx == tx && ly == ty => v,
+            Some((last, v)) if last == id => v,
             _ => {
-                let raw = grid.by_id.get(&(z, tx, ty)).copied()?;
-                let v = load(z, raw);
-                self.last = Some((z, tx, ty, v));
+                let raw = grid.by_id.get(&id).copied()?;
+                let v = load(id, raw);
+                self.last = Some((id, v));
                 v
             }
         };
-        Some(TileHit { z, scale, fx, fy, tx, ty, value })
+        Some(TileHit { id, scale, fx, fy, value })
     }
 
     #[inline(always)]
@@ -169,7 +167,7 @@ impl<V: Copy> TileCursor<V> {
         grid: &DirectTiles<T>,
         mx: f64,
         my: f64,
-        mut load: impl FnMut(u8, T) -> V,
+        mut load: impl FnMut(TileId, T) -> V,
     ) -> Option<TileHit<V>> {
         if let Some(z) = grid.single_zoom {
             self.resolve_zoom(grid, z, mx, my, load)

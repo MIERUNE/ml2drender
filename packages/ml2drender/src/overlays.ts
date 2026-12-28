@@ -350,11 +350,14 @@ function renameSource<T extends { source: string }>(item: T, scope: string): T {
 export function composeState(
   input: MapSnapshot,
   parts: { global: boolean; feature: boolean } = { global: true, feature: true },
+  previous?: { input: MapSnapshot; entries: readonly FeatureState[] },
 ) {
   if (!input.overlays?.length) return input;
   const globalState: Record<string, unknown> | undefined = parts.global ? Object.create(null) : undefined;
   const featureState: FeatureState[] | undefined = parts.feature ? [] : undefined;
-  function add(scope: string, fragment: MapSnapshot | MapOverlay) {
+  // The prior selection is flat. Earlier fragments may have gained or lost entries.
+  let oldOffset = 0;
+  function add(scope: string, fragment: MapSnapshot | MapOverlay, before?: MapSnapshot | MapOverlay) {
     if (globalState && featureState) {
       validateState(fragment);
     } else if (globalState) {
@@ -364,15 +367,23 @@ export function composeState(
     }
     if (globalState) append(globalState, scope, fragment.globalState);
     if (featureState) {
-      for (const entry of fragment.featureState ?? []) {
-        featureState.push(scope || entry.source.startsWith('@') ? scoped(entry, scope, renameSource) : entry);
+      const entries = fragment.featureState ?? [];
+      const old = before?.featureState;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (previous && old?.[i] === entry) {
+          featureState.push(previous.entries[oldOffset + i]);
+        } else {
+          featureState.push(scope || entry.source.startsWith('@') ? scoped(entry, scope, renameSource) : entry);
+        }
       }
+      oldOffset += old?.length ?? 0;
     }
   }
-  add('', input);
+  add('', input, previous?.input);
   for (const [index, overlay] of input.overlays.entries()) {
     try {
-      add(overlay.scope, overlay);
+      add(overlay.scope, overlay, previous?.input.overlays?.[index]);
     } catch (error) {
       throw new OverlayError(`overlays[${index}]`, (error as Error).message);
     }

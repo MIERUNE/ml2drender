@@ -1,3 +1,4 @@
+import { decodeInput } from './point-input.ts';
 import { createEngine, width, type Pixels, type Request, type Reply } from './edit-engine.ts';
 
 const send = (message: Reply, transfer: Transferable[] = []) => self.postMessage(message, { transfer });
@@ -60,7 +61,11 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
         return reply({ ...retained, base: undefined, rects: undefined });
       case 'pick': return send({ type: 'hits', id: data.id, hits: engine.pick(data.sequence, data.point) });
       case 'draw': {
-        const frame = await engine.draw(JSON.parse(new TextDecoder().decode(data.payload)));
+        const start = performance.now();
+        const change = decodeInput(data.payload);
+        const decode = performance.now() - start;
+        const frame = await engine.draw(change);
+        frame.phases.decode = decode;
         reply(frame, data.patchBase);
       }
     }

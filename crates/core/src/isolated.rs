@@ -49,6 +49,7 @@ impl IsolatedRenderer {
         trim_tiles(keep_parent: bool);
         needs() -> Vec<Resource>;
         provide(url: &str, data: Option<&[u8]>);
+        take_failures_json() -> Option<String>;
         render_retaining(oldest: u64) -> Result<Vec<u8>, Error>;
         export_tile(oldest: u64) -> Result<Vec<u8>, Error>;
         attributions() -> Vec<Attribution<'_>>;

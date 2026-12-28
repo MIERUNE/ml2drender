@@ -195,3 +195,27 @@ node docs/measurements/map-session/overlays.mjs "$VM" "$ASSETS"
 | Americana | 182.0 | 742.3 |
 
 These are observations from one local run on the machine above. The base layer mappings are cached by captured object identity. The session still walks the layer order when a fragment's declarations change.
+
+## Resuming a paused session and changing one selection
+
+On 2026-12-28 we compared `8db8b41` with `f0d4d1e` on macOS arm64 and Node.js 26.13.0 using the same Wasm build. Both runs used immutable snapshots with progressive rendering disabled. Each number is the median of four fresh processes per revision, ordered ABBA BAAB with A as the baseline.
+
+| Operation | Baseline ms | Updated ms |
+| --- | ---: | ---: |
+| First render and presentation after 10,000 submissions without a draw | 15.700 | 0.132 |
+| Change one scoped selection, submit only | 5.216 | 3.040 |
+| Same selection, submit through RGBA | 5.970 | 3.795 |
+| Change one scoped selection with picking enabled, submit only | 6.132 | 2.574 |
+| Same selection with picking enabled, submit through RGBA | 6.964 | 3.275 |
+
+The paused case uses an empty 64×64 view. It warms up with 1,000 center changes, drawing every 100 submissions. It then awaits each of 10,000 submissions individually, requests GC and times the first draw and presentation. Deferring the cancellation controller until a revision renders avoids aborting thousands of unused controllers on resume. This is a stress test for a paused presentation loop.
+
+The selection case toggles one of 100,000 point features in a 512×512 overlay with 100,000 state entries. It keeps the other entry objects identical. Reusing their scoped versions still requires walking the state list. Each process reports the median of 35 changes after 10 warmups. Timings exclude caller array creation, presentation, pixel assertions and the optional point query. The two picking modes use independent processes and the small difference between their updated timings is noisy.
+
+Build Wasm in both checkouts, set `PROBE` to the absolute path of [paused-and-selected.mjs](paused-and-selected.mjs) in the updated checkout and run each mode from each repository root.
+
+```sh
+node --expose-gc "$PROBE" pause
+node --expose-gc "$PROBE" select
+node --expose-gc "$PROBE" query
+```

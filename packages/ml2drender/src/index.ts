@@ -2,9 +2,9 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, sourceFiltersJson,
+  coreView, fetchResource, type InitOptions as CommonInitOptions, renderedImage, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson,
   styleJson, StyleSnapshot, type View,
-  type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
+  type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention, warnFailure,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import { Arrivals, glyphPattern } from './arrivals.ts';
@@ -30,17 +30,22 @@ export {
 } from './motion.ts';
 export {
   attachMapCanvas, createCanvasPresenter,
-  type MapCanvasController, type MapCanvasOptions, type CanvasPresenter, type ViewportSize,
+  type MapCanvasController, type MapCanvasOptions, type CanvasPresenter, type DisplayPresenter, type ViewportSize,
 } from './browser.ts';
 export type { MapOverlay } from './overlays.ts';
 export {
   createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
 } from './collector.ts';
+export {
+  createWorkerSession, serveWorkerSession,
+  type WorkerEndpoint, type WorkerMapSession, type WorkerPresentedMap, type WorkerPresentedMapStore,
+  type WorkerServerContext, type WorkerServerOptions, type WorkerSessionFactory, type WorkerSessionOptions,
+} from './worker-session.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
 
 export type {
   Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
-  ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
+  ReadonlyView, RenderedImage, RenderOptions, ResourceFailure, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
 /** A horizontal GL JS-style SDF at 48 px/em with six texels of padding.
@@ -153,6 +158,7 @@ interface WasmExports extends CacheExports {
   style_free(handle: number): void;
   renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
+  renderer_new_checked?: WasmExports['renderer_new'];
   renderer_set_view(handle: number, ...view: ViewArgs): void;
   renderer_set_pixel_pan?(handle: number, lng: number, lat: number, zoom: number, width: number, height: number,
     pixelRatio: number, originLng: number, originLat: number, dx: number, dy: number): void;
@@ -194,6 +200,7 @@ interface WasmExports extends CacheExports {
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderer_attributions?(handle: number): number | void;
+  renderer_take_failures?(handle: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_set_export_source(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
@@ -610,6 +617,7 @@ class WasmBackend implements Backend {
   isLoading = false;
   private readonly onInvalidate?: () => void;
   private readonly onError?: (error: unknown) => void;
+  private readonly onResourceError?: InitOptions['onResourceError'];
   /** Set for a session. A failed download then neither asks for a redraw nor fails one. */
   private readonly onArrival?: () => void;
   private readonly clock: () => number;
@@ -661,6 +669,7 @@ class WasmBackend implements Backend {
     ideographs?: { font: IdeographFont; glyphs: Ideographs },
     sourceFilters?: string,
     reusePixelBuffer = false,
+    onResourceError?: InitOptions['onResourceError'],
   ) {
     this.reusePixelBuffer = reusePixelBuffer;
     this.sourceFilters = sourceFilters;
@@ -684,6 +693,7 @@ class WasmBackend implements Backend {
     this.queryable = queryable;
     this.onInvalidate = onInvalidate;
     this.onError = onError;
+    this.onResourceError = onResourceError;
     this.onArrival = onArrival;
     this.clock = clock;
   }
@@ -828,6 +838,13 @@ class WasmBackend implements Backend {
 
   validateOverlay(json: string): void {
     this.validate('validate_overlay', json);
+  }
+
+  initializeValidated(): boolean {
+    const create = this.wasm.renderer_new_checked;
+    if (!create || this.core || !this.ttlMs || this.sourceFilters || !(this.style instanceof Uint8Array)) return false;
+    this.core = this.guardWasm(() => this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], new Map(), new Set(), create));
+    return true;
   }
 
   validateStyle(json: string): void {
@@ -1316,10 +1333,11 @@ class WasmBackend implements Backend {
       const created: PendingRequest = { waiters, controller, liveWaiters: 1, request: Promise.resolve() };
       const cached = glyphs?.lookup(url);
       const download = cached ? Promise.resolve(cached) : this.loadResource(url, controller.signal);
-      created.request = download.then(async (bytes) => {
+      created.request = download.then(async (loaded) => {
         const cancelled = () => controller.signal.aborted || brokenInstances.has(w) || this.disposed;
         // A custom loader may resolve even after its last waiter cancelled.
         if (cancelled()) return;
+        const bytes = resourceBytes(loaded, url);
         // A later tile may require more code points from the same range.
         if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
         const format = bytes && this.hostImages?.format(bytes);
@@ -1356,6 +1374,7 @@ class WasmBackend implements Backend {
             deliver(w, waiters, handle => w.renderer_provide(handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1));
           });
         });
+        this.reportFailures(waiters.keys());
       }).finally(() => {
         if (core.pending.get(url) === created) core.pending.delete(url);
       });
@@ -1369,6 +1388,18 @@ class WasmBackend implements Backend {
       // An abort handler can start another draw before the loader settles.
       if (core.pending.get(url) === entry) core.pending.delete(url);
     });
+  }
+
+  /** Tell the host about unreadable resources, once for all cores that were given the same one. */
+  private reportFailures(cores: Iterable<Core>): void {
+    const { onResourceError, wasm: w } = this;
+    if (!onResourceError || !w.renderer_take_failures) return;
+    const failures = new Map<string, ResourceFailure>();
+    for (const core of cores) {
+      if (released(core) || !w.renderer_take_failures(core.handle)) continue;
+      for (const failure of JSON.parse(outputText(w)) as ResourceFailure[]) failures.set(failure.message, failure);
+    }
+    for (const failure of failures.values()) onResourceError(failure);
   }
 
   // Needs no I/O, so it happens as soon as a tile brings new text, often while other tiles are loading.
@@ -1472,13 +1503,15 @@ class WasmBackend implements Backend {
     return batches.map(batch => waitFor(batch, signal, () => core.pendingGlyphs.delete(batch)));
   }
 
-  private createCore(args: ViewArgs, pending: Requests, pendingGlyphs: GlyphRequests): Core {
+  private createCore(
+    args: ViewArgs, pending: Requests, pendingGlyphs: GlyphRequests, create = this.wasm.renderer_new,
+  ): Core {
     const style = this.style;
     const w = this.wasm;
     const scope = this.shared?.acquire(w, this.clock());
     let handle: number;
     if (style instanceof Uint8Array) {
-      handle = this.withBytes(style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
+      handle = this.withBytes(style, (ptr, len) => create(ptr, len, ...args));
     } else {
       // A local font table belongs to just this renderer. Composed overlays
       // that could not be replayed as edits must also stay out of shared storage.
@@ -1704,7 +1737,7 @@ async function createBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
     shared, options.loadGlyphs, options.cache?.reuseSprites, options.overlapGlyphs,
-    ideographs, sourceFilters, reusePixelBuffer,
+    ideographs, sourceFilters, reusePixelBuffer, options.onResourceError,
   );
 }
 
@@ -1731,12 +1764,14 @@ export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & Sna
 
 /** Create a declarative map session. Submissions can start before Wasm finishes loading. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
-  const { queryable, reusePixelBuffer = false, onError = (error: unknown) => console.error(error) } = options;
+  const {
+    queryable, reusePixelBuffer = false, onError = (error: unknown) => console.error(error), onResourceError = warnFailure,
+  } = options;
   if (typeof reusePixelBuffer !== 'boolean') throw new TypeError('reusePixelBuffer must be a boolean');
   return createSession(async (style, invalidate) => {
     const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
     return createBackend(
-      style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError }, queryable, invalidate,
+      style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError, onResourceError }, queryable, invalidate,
       reusePixelBuffer,
     );
   }, options, !!(options.cache?.shared || options.cache?.reuseStyle));

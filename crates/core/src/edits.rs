@@ -401,6 +401,15 @@ impl Renderer {
             }
             !before.empty() && (*force || !before.compatible(after))
         });
+        let recolored = !moved
+            && changes.changed_defaults().is_empty()
+            && changes.added_sources().is_empty()
+            && changes.removed_sources().is_empty()
+            && edits.iter().all(|edit| {
+                matches!(edit, LayerEdit::Paint { property, .. }
+                    if Paint::from_name(property).is_some_and(transition::recolors))
+            });
+        let recolored = recolored.then(|| changes.edited().to_vec());
         for &i in changes.edited().iter().chain(changes.inserted()) {
             let layer = &style.layers[i];
             if !changes.is_paint_only(i) {
@@ -428,11 +437,16 @@ impl Renderer {
             if membership {
                 self.glyph_urls.get_mut().clear();
             }
-        } else {
+        } else if recolored.is_none() {
             self.invalidate_frame();
         }
         if let Some(style) = detached {
             self.style = Rc::new(style);
+        }
+        if let Some(layers) = recolored
+            && !reset_symbols
+        {
+            self.after_interactive_edit(|r| r.record_recolor_dirty(&layers));
         }
         if update_projection {
             self.refresh_style_projection();

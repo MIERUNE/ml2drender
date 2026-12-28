@@ -367,7 +367,35 @@ pub unsafe extern "C" fn renderer_new(
     let style = String::from_utf8_lossy(unsafe { bytes(style_ptr, style_len) });
     clear_out_unless_aliased(style_ptr, style_len);
     let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin, tiled: tiled != 0 };
-    match Renderer::new(&style, view) {
+    renderer_result(Renderer::new(&style, view))
+}
+
+/// Create the first session core only after checking the original base declaration.
+///
+/// # Safety
+/// `style_ptr` and `style_len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_new_checked(
+    style_ptr: *const u8,
+    style_len: usize,
+    lng: f64,
+    lat: f64,
+    zoom: f64,
+    bearing: f64,
+    width: u32,
+    height: u32,
+    pixel_ratio: f64,
+    margin: u32,
+    tiled: u32,
+) -> *mut Renderer {
+    let style = String::from_utf8_lossy(unsafe { bytes(style_ptr, style_len) });
+    clear_out_unless_aliased(style_ptr, style_len);
+    let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin, tiled: tiled != 0 };
+    renderer_result(Renderer::new_checked(&style, view))
+}
+
+fn renderer_result(result: Result<Renderer, ml2drender::Error>) -> *mut Renderer {
+    match result {
         Ok(r) => Box::into_raw(Box::new(r)),
         Err(e) => {
             set_out(e.to_string().into_bytes());
@@ -1073,6 +1101,19 @@ pub extern "C" fn camera_bbox(x: f64, y: f64, zoom: f64, unit: f64, width: u32, 
 fn set_xy(p: [f64; 2]) -> u32 {
     XY.with(|xy| xy.borrow_mut()[..2].copy_from_slice(&p));
     (p[0].is_finite() && p[1].is_finite()) as u32
+}
+
+/// Provided resources that could not be read since the last call, as JSON in the output buffer.
+/// Returns the byte length (0 when there are none, leaving the output buffer untouched).
+///
+/// # Safety
+/// `r` must be a live renderer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_take_failures(r: *mut Renderer) -> u32 {
+    let Some(json) = unsafe { &mut *r }.take_failures_json() else { return 0 };
+    let len = json.len() as u32;
+    set_out(json.into_bytes());
+    len
 }
 
 /// Current source attributions as JSON in the output buffer. Returns the byte length (0 when empty,

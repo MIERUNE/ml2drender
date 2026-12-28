@@ -102,6 +102,10 @@ export interface PresentedMap {
   readonly sequence: number;
   /** The requested view with defaults filled in. Queries include the renderer's camera constraints. */
   readonly view: Required<ReadonlyView>;
+  /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
+  readonly attributions: readonly Attribution[];
+  /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
+  readonly isLoading: boolean;
   /** Degrees to CSS pixels from the top left. Offscreen points are valid. Hidden globe points return null. */
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /** CSS pixels to degrees. Returns null where the projection has no inverse. */
@@ -251,7 +255,10 @@ function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Compo
   if (previous && sameGlobalState && sameFeatureState) {
     state = previous.state;
   } else if (previous && (sameGlobalState || sameFeatureState)) {
-    const partial = composeState(input, { global: !sameGlobalState, feature: !sameFeatureState });
+    // Both partial-update cases preserve scope order. Reuse only private, captured entries.
+    const prior = !sameFeatureState && overlays.length && Array.isArray(previous.state.featureState)
+      ? { input: previous.input, entries: previous.state.featureState } : undefined;
+    const partial = composeState(input, { global: !sameGlobalState, feature: !sameFeatureState }, prior);
     state = {
       globalState: sameGlobalState ? previous.state.globalState
         : coreState({ globalState: partial.globalState }, 'captured').globalState,
@@ -302,7 +309,7 @@ interface Applied extends Composition {
   backend: Backend;
   revision: number;
   view: CoreView;
-  controller: AbortController;
+  controller?: AbortController;
   draws: number;
   loading: boolean;
 }
@@ -361,9 +368,10 @@ function softwareFrame(backend: Backend, input: CoreView, result: RenderResult, 
   });
 }
 
-function presentation({ revision, sequence, view }: DisplayFrame, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
+function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
+  const { revision, sequence, view, attributions, isLoading } = frame;
   return Object.freeze<PresentedMap>({
-    revision, sequence, view,
+    revision, sequence, view, attributions, isLoading,
     project: ([lng, lat]) => camera.project(lng, lat),
     unproject: ([x, y]) => camera.unproject(x, y),
     queryRenderedFeatures: query?.query ?? disabled,
@@ -671,9 +679,16 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         if (input.style !== previous?.input.style) validateBase(backend, input.style, previous?.input.style);
       };
       // Edits are checked as they apply. Anything else needs the whole declaration checked.
-      if (!edits?.length || editBase !== base) checkBase();
+      // Only the exact base used to initialize this backend can be checked in place.
+      // An overlay or a superseding submission may require a different declaration.
+      const initialized = !previous && !editBase && edits?.length === 0 && next === style && next === input.style
+        && typeof next.sources === 'object' && !Array.isArray(next.sources)
+        && !Object.hasOwn(next, 'ml2drender:source-filters') && staged?.initializeValidated?.();
+      if (!initialized && (!edits?.length || editBase !== base)) checkBase();
       if (request.composed && checkFragments) validateOverlays(backend, input, previous?.input);
-      if (edits === null) {
+      if (initialized) {
+        // The checked constructor has already installed the complete declaration.
+      } else if (edits === null) {
         backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
       } else if (edits.length) {
         try {
@@ -699,7 +714,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       retireBefore(Infinity);
       current = {
         input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
-        backend, revision, controller: new AbortController(),
+        backend, revision,
         draws: 0, loading: !staged && !!previous?.loading,
       };
       pending = undefined;
@@ -717,10 +732,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (pending) schedule();
     }
     if (previous && previous.backend === current?.backend) {
-      superseded.push(previous.controller);
+      if (previous.controller) superseded.push(previous.controller);
     } else if (previous) {
       abortSuperseded();
-      previous.controller.abort();
+      previous.controller?.abort();
       previous.backend.dispose();
     }
     notifyAll(listeners);
@@ -742,8 +757,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     const ticket = ++sequence;
     active.draws++;
     try {
-      // The backend requests resources before its first await.
-      const drawing = active.backend.render(active.view, active.state, active.controller.signal, { nowMs });
+      // A paused presentation loop can skip many revisions. Only draws need cancellation.
+      const controller = active.controller ??= new AbortController();
+      // Let the new draw join downloads before cancelling older draws.
+      const drawing = active.backend.render(active.view, active.state, controller.signal, { nowMs });
       if (active === current) abortSuperseded();
       const result = await drawing;
       if (active !== current) {
@@ -842,7 +859,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const active = current;
       current = undefined;
       abortSuperseded();
-      active?.controller.abort();
+      active?.controller?.abort();
       active?.backend.dispose();
       try {
         if (displayed) {

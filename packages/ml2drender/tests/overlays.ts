@@ -267,6 +267,11 @@ export async function checkOverlays(create: Create) {
       { scope: 'pins:/1', source: 'points', html: '© points' },
     ]);
     assert.equal((await credited.readImage()).attributions, credited.attributions);
+    // The store lists the credits of the picture on screen, not of a frame still being prepared.
+    assert.equal(warm.presented.getSnapshot(), undefined);
+    assert.ok(warm.present(credited, () => {}));
+    assert.equal(warm.presented.getSnapshot()?.attributions, credited.attributions);
+    assert.equal(warm.presented.getSnapshot()?.isLoading, false);
     state.selected = false;
     await warm.submit(scoped);
     assert.deepEqual(await sample(warm, 32, 64, 96), [blue, green, green]);
@@ -274,6 +279,13 @@ export async function checkOverlays(create: Create) {
     await warm.submit(scoped);
     assert.deepEqual(await sample(warm, 32, 64, 96), [blue, green, blue]);
     await warm.submit({ ...scoped, featureState: [] });
+    assert.deepEqual(await sample(warm, 32, 64, 96), [red, green, blue]);
+    // A longer first fragment must not shift the reused state of the second.
+    // Duplicate IDs still merge in declaration order.
+    const expanded = { ...overlay, featureState: [...entry(false), ...entry(true)] };
+    await warm.submit({ ...scoped, overlays: [expanded, scoped.overlays[1]] });
+    assert.deepEqual(await sample(warm, 32, 64, 96), [blue, blue, blue]);
+    await warm.submit({ ...scoped, featureState: [], overlays: [scoped.overlays[1], overlay] });
     assert.deepEqual(await sample(warm, 32, 64, 96), [red, green, blue]);
     // Changing the anchor must keep both kinds of state in the same scope.
     const pin = { ...overlay, beforeId: 'points', globalState: { points: 'red' } };

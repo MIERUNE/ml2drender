@@ -8,7 +8,7 @@ use super::{Ctx, EXTENT, color, num};
 use crate::expression::Value;
 use crate::image::{Decoded, Filter, Image, Texture};
 use crate::style::Layer;
-use crate::tile::RenderTile;
+use crate::tile::{RenderTile, TileId};
 use std::cell::OnceCell;
 use std::f32::consts::PI;
 
@@ -18,7 +18,9 @@ pub struct Dem {
     dim: usize,
     stride: usize,
     data: Vec<[u8; 4]>,
-    /// red, green, blue factors and base shift.
+    /// GL JS packs ramp stops with JS numbers before the shader samples in f32.
+    pack_factors: [f64; 4],
+    /// Red, green, blue factors and base shift for pixel sampling.
     unpack: [f32; 4],
 }
 
@@ -37,11 +39,12 @@ impl Dem {
         if w != h || w == 0 || rgba.len() != w * h * 4 {
             return None;
         }
-        let unpack = match encoding {
+        let pack_factors = match encoding {
             "terrarium" => [256.0, 1.0, 1.0 / 256.0, 32768.0],
-            "custom" => factors.map(|f| f as f32),
+            "custom" => factors,
             _ => [6553.6, 25.6, 0.1, 10000.0],
         };
+        let unpack = pack_factors.map(|f| f as f32);
         let dim = w;
         let stride = dim + 4;
         let mut data = Vec::with_capacity(stride * stride);
@@ -55,7 +58,7 @@ impl Dem {
                 data.push([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
             }
         }
-        Some(Dem { dim, stride, data, unpack })
+        Some(Dem { dim, stride, data, pack_factors, unpack })
     }
 
     fn idx(&self, x: isize, y: isize) -> usize {
@@ -632,7 +635,7 @@ impl ColorRamp {
                 let g = ctx.eval_context(ctx.transform.zoom).with_elevation(l);
                 let c = prop.evaluate_color(&g).unwrap_or(crate::expression::color::Color::TRANSPARENT);
                 // GL JS uploads the stops with the same encoding as the DEM.
-                let rgb = pack(l, dem.unpack).map(|b| b as f32 / 255.0);
+                let rgb = pack(l, dem.pack_factors).map(|b| b as f32 / 255.0);
                 elevations.push(dem.decode_rgb(rgb));
                 colors.push(ramp_texel(&c));
             }
@@ -720,13 +723,14 @@ impl Dem {
 }
 
 /// `packDEMData`: an elevation in the DEM's 8-bit encoding.
-fn pack(v: f64, u: [f32; 4]) -> [u8; 3] {
-    let f = u.map(|x| x as f64);
+fn pack(v: f64, f: [f64; 4]) -> [u8; 3] {
     let min = [f[0], f[1], f[2]].into_iter().filter(|&x| x != 0.0).fold(f64::INFINITY, f64::min);
     if min == f64::INFINITY {
         return [0; 3];
     }
-    let scaled = ((v + f[3]) / min).round();
+    let scaled = (v + f[3]) / min;
+    // Math.round chooses the higher integer even for negative ties.
+    let scaled = if scaled.fract() == -0.5 { scaled.ceil() } else { scaled.round() };
     let ch = |factor: f64| if factor == 0.0 { 0 } else { ((scaled * min / factor).floor() % 256.0) as i64 as u8 };
     [ch(f[0]), ch(f[1]), ch(f[2])]
 }
@@ -835,8 +839,8 @@ pub fn draw_direct_hillshade<'a>(
     }
     let cos_lut = mercator_cos_lat_lut();
     let mut cursor = TileCursor::<(&'a Texture, f32, f32)>::new();
-    let load_slope = |z: u8, dem: &'a DemTile| -> (&'a Texture, f32, f32) {
-        let tex = dem.slopes(z as f64, false);
+    let load_slope = |id: TileId, dem: &'a DemTile| -> (&'a Texture, f32, f32) {
+        let tex = dem.slopes(id.z as f64, false);
         let sw = (dem.dem.dim + 2) as f32;
         (tex, (sw - 2.0) / sw, 1.0 / sw)
     };
@@ -914,7 +918,7 @@ pub fn draw_direct_hillshade<'a>(
             use core::arch::wasm32::*;
             while col + 4 <= inner_w {
                 let mut ok = true;
-                let mut shared: Option<(u8, u32, u32, &'a Texture)> = None;
+                let mut shared: Option<(TileId, &'a Texture)> = None;
                 let mut tp0 = [0.0f32; 4];
                 let mut tp1 = [0.0f32; 4];
                 let mut inv = [0.0f32; 4];
@@ -928,20 +932,20 @@ pub fn draw_direct_hillshade<'a>(
                         break;
                     };
                     let (tex, a, b) = hit.value;
-                    if let Some((sz, sx, sy, _)) = shared {
-                        if sz != hit.z || sx != hit.tx || sy != hit.ty {
+                    if let Some((id, _)) = shared {
+                        if id != hit.id {
                             ok = false;
                             break;
                         }
                     } else {
-                        shared = Some((hit.z, hit.tx, hit.ty, tex));
+                        shared = Some((hit.id, tex));
                     }
                     let (u, v) = hit.uv();
                     tp0[j] = u * a + b;
                     tp1[j] = v * a + b;
                     inv[j] = 8.0 / mercator_cos_lat_with(cos_lut, my);
                 }
-                if ok && let Some((_, _, _, tex)) = shared {
+                if ok && let Some((_, tex)) = shared {
                     let rot = local_vp.then(|| {
                         let mut ct = [0.0f32; 4];
                         let mut st = [0.0f32; 4];
@@ -1028,7 +1032,7 @@ pub fn draw_direct_color_relief<'a>(
             let f = f32x4_splat;
             while col + 4 <= inner_w {
                 let mut ok = true;
-                let mut shared: Option<(u8, u32, u32, &Dem)> = None;
+                let mut shared: Option<(TileId, &Dem)> = None;
                 let mut su = [0.0f32; 4];
                 let mut sv = [0.0f32; 4];
                 for j in 0..4 {
@@ -1041,13 +1045,13 @@ pub fn draw_direct_color_relief<'a>(
                         break;
                     };
                     let dem = hit.value;
-                    if let Some((sz, sx, sy, _)) = shared {
-                        if sz != hit.z || sx != hit.tx || sy != hit.ty {
+                    if let Some((id, _)) = shared {
+                        if id != hit.id {
                             ok = false;
                             break;
                         }
                     } else {
-                        shared = Some((hit.z, hit.tx, hit.ty, dem));
+                        shared = Some((hit.id, dem));
                     }
                     let (u, v) = hit.uv();
                     let inv_stride = 1.0 / dem.stride as f32;
@@ -1055,7 +1059,7 @@ pub fn draw_direct_color_relief<'a>(
                     su[j] = (u * dim + 2.0) * inv_stride;
                     sv[j] = (v * dim + 2.0) * inv_stride;
                 }
-                if ok && let Some((_, _, _, dem)) = shared {
+                if ok && let Some((_, dem)) = shared {
                     let px = x4::sample_pixels_raw::<3>(
                         (&dem.data, dem.stride, dem.stride, ramp.filter),
                         f32x4(su[0], su[1], su[2], su[3]),
@@ -1100,6 +1104,14 @@ pub fn draw_direct_color_relief<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_dem_rounds_negative_half_steps_toward_positive_infinity() {
+        let factors = [0., 0., 1., 0.];
+        assert_eq!(pack(-1.5, factors), [0, 0, 255]);
+        assert_eq!(pack(-1.51, factors), [0, 0, 254]);
+        assert_eq!(pack(1.5, factors), [0, 0, 2]);
+    }
 
     #[test]
     fn flat_dem_has_no_slope() {

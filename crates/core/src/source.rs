@@ -162,26 +162,39 @@ pub(crate) enum PendingConfig {
 }
 
 impl PendingConfig {
-    /// The source data in a downloaded document. `None` means it is missing.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::TileJson(_) => "tilejson",
+            Self::GeoJson(_) => "geojson",
+        }
+    }
+
+    /// The source data in a downloaded document, and why it is of no use. `None` means it is missing.
     pub(crate) fn load(
         &self,
         bytes: Option<&[u8]>,
         check: &(dyn Fn(&str) -> bool + Sync),
         attribution: &mut Option<Rc<str>>,
-    ) -> Data {
+    ) -> (Data, Option<&'static str>) {
         let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else {
             if let Self::TileJson(overrides) = self {
                 *attribution = overrides.tile_json(None).attribution.map(Rc::from);
             }
-            return Data::Failed;
+            return (Data::Failed, bytes.map(|_| "it is not valid JSON"));
         };
         match self {
-            Self::GeoJson(config) => Data::GeoJson { index: Rc::new(config.build(doc, check, false)), inline: None },
+            Self::GeoJson(config) => {
+                // An API can answer with a JSON error message. It has no features.
+                let known = doc["type"].as_str().is_some_and(geojson::is_type);
+                let index = Rc::new(config.build(doc, check, false));
+                (Data::GeoJson { index, inline: None }, (!known).then_some("it has no GeoJSON type"))
+            }
             Self::TileJson(overrides) => {
                 let (tiles, resolved) = TileJson::resolve(overrides, Some(&doc));
                 // Metadata may change without invalidating any decoded tiles.
                 *attribution = resolved;
-                Data::Tiled(tiles)
+                let problem = tiles.tiles.is_empty().then_some("it lists no tile URLs");
+                (Data::Tiled(tiles), problem)
             }
         }
     }
@@ -584,7 +597,7 @@ pub(crate) fn evict_old<K: Copy + Ord + std::hash::Hash>(
     }
     let excess = last_used.len() - MAX_CACHED_TILES;
     let mut old: Vec<_> = last_used.iter().filter(|&(_, &t)| t < keep_since).map(|(&id, &t)| (t, id)).collect();
-    old.sort_unstable();
+    crate::sort_cold_by(&mut old, Ord::cmp);
     let evicted: hash::HashSet<_> = old.into_iter().take(excess).map(|(_, id)| id).collect();
     last_used.retain(|id, _| !evicted.contains(id));
     evicted

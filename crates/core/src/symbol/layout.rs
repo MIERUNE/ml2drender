@@ -805,7 +805,7 @@ pub fn glyph_dependencies(
             }
         }
         if !extra.is_empty() {
-            extra.sort_unstable();
+            crate::sort_cold_by(&mut extra, u32::cmp);
             extra.dedup();
             set.extend(extra);
         }
@@ -927,6 +927,16 @@ impl LayoutInputs<'_> {
     }
 }
 
+#[cfg(feature = "label-reports")]
+pub struct LabelText {
+    pub feature: BucketFeature,
+    /// The layer's filter selects the feature.
+    pub selected: bool,
+    pub text: String,
+    /// None of the text's glyphs is available.
+    pub missing_glyphs: bool,
+}
+
 pub struct Builder<'a> {
     pub layer: &'a Layer,
     pub ctx: &'a Ctx<'a>,
@@ -949,6 +959,35 @@ impl Builder<'_> {
         tile: &RenderTile,
     ) -> Value {
         self.ctx.layout(self.layer, name, f, tile)
+    }
+
+    /// The label of any feature of a tile, whether or not the filters select it.
+    #[cfg(feature = "label-reports")]
+    pub fn label(&self, tf: &TileFeatures, index: usize) -> Option<LabelText> {
+        use crate::expression::style::Layout;
+        let style = LabelStyle::new(self.layer, self.ctx, &tf.tile);
+        let feature = self.ctx.prepare_feature(self.layer, tf, index, false)?;
+        let row: Vec<Value> = [
+            (Layout::TextField, style.has_text && style.text_field.is_none()),
+            (Layout::TextFont, style.has_text && style.font.is_none()),
+            (Layout::TextTransform, style.has_text && style.transform.is_none()),
+        ]
+        .into_iter()
+        .filter(|(_, dynamic)| *dynamic)
+        .map(|(key, _)| self.lay(key, Some(&feature), &tf.tile))
+        .collect();
+        let label = feature_text(&style, &feature, &row);
+        let selected = self.ctx.prepare_bucket_feature(self.layer, tf, index).is_some();
+        let mut text = String::new();
+        let mut missing_glyphs = !self.glyphs.has_faces();
+        for s in label.iter().flat_map(|l| l.formatted.sections.iter().map(move |s| (s, l))) {
+            let (section, label) = s;
+            text += &section.text;
+            let stack = self.glyphs.stack(section.font_stack.as_deref().unwrap_or(&label.font_stack));
+            missing_glyphs &= section.image.is_none()
+                && section.text.chars().all(|c| c.is_whitespace() || stack.is_none_or(|s| s.get(c).is_none()));
+        }
+        Some(LabelText { feature, selected, text, missing_glyphs })
     }
 
     pub fn prepare_labels(&self, tf: &TileFeatures) -> Vec<SymbolFeature> {
@@ -1045,6 +1084,8 @@ impl Builder<'_> {
         let keep_text = self.tiled || self.retain_text;
         #[cfg(not(feature = "scene-capture"))]
         let keep_text = self.tiled;
+        #[cfg(feature = "label-reports")]
+        let keep_text = keep_text || self.ctx.keep_label_text;
         bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, keep_text)).collect();
         bucket.instances.shrink_to_fit();
         bucket.text.shrink_to_fit();
@@ -1827,7 +1868,7 @@ fn polygon_label_points(geometry: &[Vec<P>]) -> impl Iterator<Item = P> {
         .map(|polygon| anchors::pole_of_inaccessibility(&polygon, 16.0))
 }
 
-fn is_outside(p: P) -> bool {
+pub(crate) fn is_outside(p: P) -> bool {
     p[0] < 0.0 || p[0] >= EXTENT || p[1] < 0.0 || p[1] >= EXTENT
 }
 

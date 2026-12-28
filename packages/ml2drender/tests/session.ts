@@ -439,6 +439,7 @@ async function checkDisplay() {
   assert.equal(session.presented.getSnapshot(), undefined);
   assert.ok(session.presentFrame(frame, () => {}));
   assert.equal(session.presented.getSnapshot()?.view, frame.view);
+  assert.equal(session.presented.getSnapshot()?.isLoading, true);
   assert.equal(reads, 0);
   const image = await frame.readImage();
   assert.equal(image, frame.image);

@@ -43,3 +43,28 @@ Run from the renderer checkout under test with dependencies installed and Wasm b
 ```sh
 node docs/measurements/map-session/validation.ts /path/to/streets.json
 ```
+
+## First frame with inline points
+
+On 2026-12-28 the [initialization probe](initialization.ts) compared separate validation and renderer creation with a checked constructor on macOS arm64, Node 26.13.0 and VM 0.2.2. The new constructor checks the document and builds the index from the same parsed sources. It still runs the VM's document validation and layer compilation. This experiment measures the effect of sharing the JSON parse and source handling, including one fewer serialization and transfer from JS.
+
+The baseline Wasm was built at `d2d3dbef`. The candidate was based on `89cae385`, with no intervening changes to the Wasm or core crates. Both ran with the candidate JS host. Every pair used two fresh sessions and precompiled Wasm modules. The order alternated. The probe used an 800 × 480 view at zoom 10, immutable input, feature queries, inline circles and a local park loader. Named points also carried a string and a numeric rank. The 300-point case used 50 pairs after 10 warmups. Each larger case used 12 pairs after two warmups.
+
+| Points | Median submit, ms | Median through first render, ms | Maximum Wasm linear memory after render, MiB |
+| --- | ---: | ---: | ---: |
+| 300 | 1.37 → 1.06 | 2.07 → 1.73 | 3.81 → 3.81 |
+| 50,000 | 162.32 → 113.19 | 175.16 → 125.95 | 71.38 → 71.56 |
+| 50,000 with attributes | 199.96 → 140.75 | 216.89 → 157.87 | 92.88 → 93.25 |
+
+Both timers start immediately before submission. The second includes submission, resource loading and rendering. Neither includes generating points, sending them to a Worker, presenting the image or querying. All pairs matched byte for byte in RGBA and returned the same center query. Linear memory is the instance's buffer size and excludes the JS heap. The two large cases traded up to 0.38 MiB of extra linear memory for a 27–28% reduction in time through the first render.
+
+With the same candidate Wasm on both sides and the new export hidden on one side, the two large cases took 174.37 → 125.10 ms and 214.93 → 157.49 ms. The measured path applies to an unchanged initial base. Sessions that compose overlays or inject source filters still check the original declarations separately.
+
+Run the following from the checkout with dependencies installed. Omit the final argument to compare both paths in one build.
+
+```sh
+pnpm build:wasm
+node --expose-gc docs/measurements/map-session/initialization.ts /path/to/baseline.wasm
+```
+
+The columns give point count, presence of attributes, path, median submission time, median time through rendering and maximum linear memory in MiB after submission and rendering.

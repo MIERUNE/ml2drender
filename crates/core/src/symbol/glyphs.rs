@@ -152,6 +152,17 @@ pub fn parse(data: &[u8], wanted: &BTreeSet<u32>) -> HashMap<u32, Rc<Glyph>> {
     out
 }
 
+/// Whether `data` is a whole protobuf message, as a range file without any of the wanted glyphs also is.
+pub fn is_complete(data: &[u8]) -> bool {
+    let mut r = Reader { buf: data, pos: 0 };
+    while r.pos < data.len() {
+        if r.field().and_then(|(_, wire)| r.skip(wire)).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 const PRESENTATION_FORMS: std::ops::RangeInclusive<u32> = 0xFB50..=0xFEFF;
 
 /// The letters to draw instead of an Arabic presentation form.

@@ -310,10 +310,23 @@ export type { StyleSpecification };
 /** Tile retention when the last overlapping render finishes; see `InitOptions.cache.tiles`. */
 export type TileRetention = 'lru' | 'parent' | 'none';
 
+/** A resource that arrived but could not be read, such as an HTML page served instead of a tile. */
+export interface ResourceFailure {
+  readonly url: string;
+  readonly kind: 'vector' | 'raster' | 'raster-dem' | 'tilejson' | 'geojson' | 'image' | 'sprite' | 'glyphs';
+  /** What was wrong, with the URL. */
+  readonly message: string;
+}
+
+/** The default `onResourceError` of a session. */
+export function warnFailure({ message }: ResourceFailure): void {
+  console.warn(message);
+}
+
 /** Options of `MapRenderer.init`. */
 export interface InitOptions {
   /** Load complete resource bytes, or null for a missing resource (HTTP 404). Other failures must reject. */
-  loadResource?: (url: string, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer> | null>;
+  loadResource?: (url: string, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer> | ArrayBuffer | null>;
   /**
    * Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept inside the
    * renderer and reused by later renders; the first render ttlMs or more after they started
@@ -338,6 +351,13 @@ export interface InitOptions {
    * have are ignored. `getTile` and `toStyle` leave the data and the style as they are.
    */
   sourceFilters?: Readonly<Record<string, FilterSpecification>>;
+  /**
+   * Receive each downloaded resource that could not be read. The map is still drawn, as if the resource were
+   * empty or missing. Throw to fail the renders that wait for it instead. Not called for `null` (HTTP 404), nor
+   * for a download that failed, which rejects the render or goes to `onError`.
+   * `MapRenderer` ignores such resources by default. A session defaults to `console.warn`.
+   */
+  onResourceError?: (failure: ResourceFailure) => void;
   cache?: {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;
@@ -435,6 +455,8 @@ export interface Backend extends CameraMath {
   validateOverlay(json: string): void;
   /** Reject a complete style with any invalid declaration. `setStyle` skips those. */
   validateStyle(json: string): void;
+  /** Check and materialize the unmodified initial base, or return false for separate validation. */
+  initializeValidated?(): boolean;
   /** The initial declarations and successful edits for this style. */
   readonly snapshot: StyleSnapshot;
   /** The view's RGBA pixels, after loading the resources it needs. */
@@ -512,6 +534,19 @@ export async function fetchResource(url: string, signal?: AbortSignal): Promise<
     throw new Error(`Resource fetch failed: HTTP ${response.status} ${url}`);
   }
   return new Uint8Array(await response.arrayBuffer());
+}
+
+/** What a loader returned, as bytes. Plain JavaScript callers have no type check. */
+export function resourceBytes(value: unknown, url: string): Uint8Array<ArrayBuffer> | null {
+  if (value === null || value instanceof Uint8Array) return value as Uint8Array<ArrayBuffer> | null;
+  // Also buffers of another realm, such as a test environment's.
+  const tag = Object.prototype.toString.call(value).slice(8, -1);
+  if (tag === 'ArrayBuffer') return new Uint8Array(value as ArrayBuffer);
+  if (tag === 'Uint8Array') {
+    const { buffer, byteOffset, byteLength } = value as Uint8Array<ArrayBuffer>;
+    return new Uint8Array(buffer, byteOffset, byteLength);
+  }
+  throw new TypeError(`loadResource must resolve to a Uint8Array, an ArrayBuffer or null, not ${tag} (${url})`);
 }
 
 /** The style as JSON text. */

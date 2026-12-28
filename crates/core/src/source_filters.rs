@@ -185,6 +185,41 @@ mod tests {
     }
 
     #[test]
+    fn filter_state_changes_retain_only_the_current_view() {
+        let style = style(json!({"s": during_year()})).to_string();
+        let mut r = Renderer::new(&style, VIEW).unwrap();
+        r.enable_feature_queries();
+        let state = |year| Some(GlobalState::from_values(&json!({"year": year})).unwrap());
+        let query =
+            |r: &mut Renderer| r.take_feature_index().unwrap().query_json(r#"{"bounds":[0,0,256,64]}"#).unwrap();
+        r.set_global_state(state(1800));
+        assert_eq!(drawn(&mut r), [-60, -30, 0, 60]);
+        assert!(r.retained_frame.is_none(), "the initial override can be a one-shot render");
+        r.set_global_state_json(Some(r#"{"year":1800,"unused":true}"#)).unwrap();
+        assert_eq!(drawn(&mut r), [-60, -30, 0, 60]);
+        assert!(r.retained_frame.is_none(), "unrelated changes do not enable retention");
+        for year in [1900, 1700, 1800] {
+            r.set_global_state(state(year));
+            assert!(r.retained_frame.is_none());
+            let first = r.render_output(0).unwrap();
+            let first_hits = query(&mut r);
+            r.set_global_state(state(year));
+            let next = r.render_output(0).unwrap();
+            assert!(matches!(&next, crate::FrameOutput::Retained(_, Some(update)) if update.rects.is_empty()));
+            assert_eq!(first.as_bytes(), next.as_bytes());
+            assert_eq!(query(&mut r), first_hits);
+            let mut fresh = Renderer::new(&style, VIEW).unwrap();
+            fresh.enable_feature_queries();
+            fresh.set_global_state(state(year));
+            assert_eq!(next.as_bytes(), fresh.render().unwrap());
+            assert_eq!(query(&mut fresh), first_hits);
+        }
+        r.set_view(View { zoom: 1., ..VIEW });
+        r.render().unwrap();
+        assert!(r.retained_frame.is_none());
+    }
+
+    #[test]
     fn edits_keep_the_source_filter() {
         let mut r = Renderer::new(&style(json!({"s": during_year()})).to_string(), VIEW).unwrap();
         r.set_filter("a", J::Null).unwrap();

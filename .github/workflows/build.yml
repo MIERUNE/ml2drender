@@ -1,13 +1,18 @@
 # Lint, build and test every package on every runtime, and keep what would be published as artifacts:
 #   npm         @ml2drender/wasm (TypeScript + WASM) and @ml2drender/node (the addon's loader) tarballs
-#   napi-*      the Node-API addon of each platform
-#   wheel-*     the Python wheel of each platform (no sdist: installing never builds on the user's machine)
+#   napi-*      the Node-API addon of each platform (no Intel Mac on pull requests)
+#   wheel-*     the Python wheel of each platform (likewise; no sdist: installing never builds on the user's machine)
 #   apple       the Swift package's XCFramework (iOS, iOS simulator and macOS, arm64)
-# Called by ci.yml (pull requests, main) and publish.yml. Rust comes from rust-toolchain.toml.
+# Called by ci.yml (pull requests, main), ci-macos.yml (main) and publish.yml. Rust comes from rust-toolchain.toml.
 name: Build
 
 on:
   workflow_call:
+    inputs:
+      runners:
+        description: Jobs to run. "all", "macos" (those on macOS runners) or "other" (the rest).
+        type: string
+        default: all
 
 permissions:
   contents: read
@@ -18,6 +23,7 @@ env:
 
 jobs:
   lint:
+    if: inputs.runners != 'macos'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,6 +41,7 @@ jobs:
       - run: uv run --project crates/python --only-group dev ruff format --check crates/python
 
   rust:
+    if: inputs.runners != 'macos'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,6 +108,7 @@ jobs:
 
   # The WASM package on Node.js, Deno and a browser bundler (Vite), then packed as published.
   js:
+    if: inputs.runners != 'macos'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,6 +162,7 @@ jobs:
 
   # The Swift package: its XCFramework, tested on macOS and built for iOS devices and simulators.
   apple:
+    if: inputs.runners != 'other'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -183,13 +192,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, platform: linux, arch: x64 }
-          - { os: ubuntu-24.04-arm, platform: linux, arch: arm64 }
-          - { os: macos-15-intel, platform: darwin, arch: x64 }
-          - { os: macos-latest, platform: darwin, arch: arm64 }
-          - { os: windows-latest, platform: win32, arch: x64 }
-    runs-on: ${{ matrix.os }}
+        platform: ${{ fromJSON('{"all":["linux","darwin","win32"],"macos":["darwin"],"other":["linux","win32"]}')[inputs.runners] }}
+        arch: [x64, arm64]
+        exclude:
+          - { platform: win32, arch: arm64 }
+          # Pull requests skip Intel Macs, the slowest build on the scarcest runners. main and releases build them.
+          - { platform: darwin, arch: "${{ github.event_name == 'pull_request' && 'x64' || 'none' }}" }
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-latest","linux-arm64":"ubuntu-24.04-arm","darwin-x64":"macos-15-intel","darwin-arm64":"macos-latest","win32-x64":"windows-latest"}')[format('{0}-{1}', matrix.platform, matrix.arch)] }}
     defaults:
       run:
         shell: bash
