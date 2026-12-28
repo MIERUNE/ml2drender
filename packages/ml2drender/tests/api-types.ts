@@ -1,8 +1,10 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  createCache, createMapSession, createMercatorMotion, createOverlayCollector, fitMercatorBounds, MapRenderer, transformMercatorView,
-  type FeatureQueryResult, type FeatureState, type InitOptions, type LayerEdit, type MapImage, type OverlayCollector,
-  type OverlayRegistration, type RevisionToken, type SessionDiagnosticCode, type View,
+  attachMapCanvas, createCache, createCanvasPresenter, createMapSession, createMercatorMotion, createOverlayCollector,
+  fitMercatorBounds, MapRenderer, transformMercatorView,
+  type BrowserMapController, type CanvasPresenter, type FeatureQueryResult, type FeatureState, type InitOptions,
+  type LayerEdit, type MapImage, type OverlayCollector, type OverlayRegistration, type RevisionToken,
+  type SessionDiagnosticCode, type View,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
@@ -199,3 +201,17 @@ function collectedOverlays() {
   return overlays;
 }
 void collectedOverlays;
+
+function browserHost(canvas: HTMLCanvasElement) {
+  const session = createMapSession({ wasm });
+  const presenter: CanvasPresenter = createCanvasPresenter(canvas);
+  const controller: BrowserMapController = attachMapCanvas(session, canvas, {
+    onViewChange(next) { void next.zoom; },
+    onResize(size) { void size.pixelRatio; },
+  });
+  controller.scheduleDraw();
+  controller.dispose();
+  presenter.dispose();
+  session.dispose();
+}
+void browserHost;

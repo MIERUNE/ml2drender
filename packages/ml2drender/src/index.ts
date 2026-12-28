@@ -27,6 +27,10 @@ export { fitMercatorBounds, transformMercatorView, type MercatorFitOptions, type
 export {
   createMercatorMotion, type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
 } from './motion.ts';
+export {
+  attachMapCanvas, createCanvasPresenter,
+  type BrowserMapController, type BrowserMapOptions, type CanvasPresenter, type ViewportSize,
+} from './browser.ts';
 export type { MapOverlay } from './overlays.ts';
 export {
   createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
