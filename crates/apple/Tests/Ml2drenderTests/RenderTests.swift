@@ -215,6 +215,27 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(tile.data, view.data)
     }
 
+    /// Sides of exactly n.5 px, which the platform's math library must not decide.
+    func testBoxSizes() async throws {
+        struct Case: Decodable {
+            let bbox: [Double]
+            let size, width, height: Int
+            let projected: Bool?
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/box-sizes.json")
+        let renderer = try MapRenderer(style: style, loadResource: loadPoints)
+        let ellipsoid = ["semi_major_axis": 6378137, "inverse_flattening": 298.257223563]
+        let longlat = try renderer.projected(Crs(projjson: json(["type": "GeographicCRS", "datum": ["ellipsoid": ellipsoid]] as [String: Any])))
+        for c in try JSONDecoder().decode([Case].self, from: Data(contentsOf: url)) {
+            let b = c.bbox
+            let image = c.projected == true
+                ? try await longlat.render(ProjectedBox(minX: b[0], minY: b[1], maxX: b[2], maxY: b[3], size: c.size))
+                : try await renderer.render(LngLatBox(west: b[0], south: b[1], east: b[2], north: b[3], size: c.size))
+            XCTAssertEqual([image.width, image.height], [c.width, c.height], "\(b) at \(c.size)")
+        }
+    }
+
     func testSharedCameras() async throws {
         struct Camera: Decodable {
             let bbox, center: [Double]
