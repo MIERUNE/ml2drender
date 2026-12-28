@@ -666,9 +666,11 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         && !Object.hasOwn(next, 'ml2drender:source-filters') && staged?.initializeValidated?.();
       if (!initialized && (!edits?.length || editBase !== base)) checkBase();
       if (request.composed && checkFragments) validateOverlays(backend, input, previous?.input);
-      if (edits === null) {
+      if (initialized) {
+        // The checked constructor has already installed the complete declaration.
+      } else if (edits === null) {
         backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
-      } else if (edits.length || (staged && !initialized)) {
+      } else if (edits.length || staged) {
         // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
         try {
           backend.editLayers(edits.length ? serializeStylePatch(edits, backend.snapshot.revision) : '[]', edits);
