@@ -10,6 +10,8 @@ status: draft
 
 A tile server can render several independent views of one style at once. An interactive map has one camera over time. Its next declaration can arrive while resources are loading, and a click must still target the frame on screen.
 
+Both workflows use the [pure Rust software renderer](0001-pure-rust-sans-io-core.md) today. A future [GPU backend](../issues/rendering-backends.md) could support the same workflows. This decision leaves the choice of rendering backend open.
+
 ## Decision
 
 Keep two public APIs over a shared backend. `MapRenderer` produces independent, complete outputs without sharing camera or animation state between requests. `MapSession` owns one viewport, reconciles complete declarations and preserves visual continuity. The session composes scoped overlays into one style for the [evaluator](0003-style-evaluation-boundary.md). Framework adapters submit committed state and leave camera control to the host.
@@ -33,6 +35,10 @@ During progressive rendering, display available data and report individual resou
 Distinguish a failed request from a confirmed missing resource. Redrawing alone must not restart a failed request. Release obsolete demand and cancel a shared download only when its last consumer leaves. Ignore late results from cancelled requests.
 
 Applying a declaration advances the revision. Rendering can produce several frames for that revision as resources arrive or animations advance. Only successful presentation advances the visible frame, its coordinates and its hit tests together. Keep loading status separate and isolate subscriber failures.
+
+Keep presentation independent of CPU pixel access. A display frame identifies its revision, sequence, view, dimensions, source credits and redraw state. Consumers can explicitly request an image. The software renderer also offers synchronous RGBA access. A backend that draws to a surface should be able to present without a readback.
+
+Prepare asynchronously before committing. Check ownership and freshness immediately before the synchronous display operation. Publish the camera and hit index together when that operation returns successfully. This boundary records the host's acceptance of the frame. It makes no guarantee about physical display timing or recovery from a later device failure.
 
 Control memory residency independently of resource freshness. Refresh expired data in place while retaining usable content. Use a monotonic host clock for resource freshness, and a separate animation clock for deterministic playback.
 

@@ -1045,10 +1045,13 @@ export abstract class BaseMapRenderer {
   }
 }
 
+export function pixelSize(view: CoreView | CoreBox) {
+  return { width: Math.round(view.width * view.pixelRatio), height: Math.round(view.height * view.pixelRatio) };
+}
+
 export function renderedImage(backend: Backend, view: CoreView | CoreBox, result: RenderResult): RenderedImage {
   const { bytes, isLoading, isFading } = result;
-  const width = Math.round(view.width * view.pixelRatio);
-  const height = Math.round(view.height * view.pixelRatio);
+  const { width, height } = pixelSize(view);
   const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return {
     width, height, data, isLoading, isFading, attributions: result.attributions,

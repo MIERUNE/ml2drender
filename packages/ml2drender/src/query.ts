@@ -1,7 +1,7 @@
 import type { FilterSpecification } from '@maplibre/maplibre-gl-style-spec';
 import type { CoreView, FeatureIndex } from './api.ts';
 import { localName, name } from './overlays.ts';
-import type { MapFrame, PresentedMap } from './session.ts';
+import type { DisplayFrame, PresentedMap } from './session.ts';
 
 /** CSS pixels from the top left of the displayed map. */
 export type QueryPoint = readonly [x: number, y: number];
@@ -84,7 +84,7 @@ export class FrameQuery {
   #index?: FeatureIndex;
   readonly query: PresentedMap['queryRenderedFeatures'];
 
-  constructor(index: FeatureIndex, { revision, sequence }: MapFrame, { width, height }: CoreView, composed: boolean, pending: Pending) {
+  constructor(index: FeatureIndex, { revision, sequence }: DisplayFrame, { width, height }: CoreView, composed: boolean, pending: Pending) {
     this.#index = index;
     pending.set(sequence, new WeakRef(this));
     abandoned ??= new FinalizationRegistry(({ index, sequence, pending }) => {

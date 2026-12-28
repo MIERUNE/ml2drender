@@ -73,8 +73,13 @@ export async function checkQueries(create: CreateSession) {
   assert.deepEqual(hover, ['overlay']);
   assert.equal(session.present(stale!, () => assert.fail()), false);
   assert.throws(() => session.present(next, () => { throw new Error('draw'); }), /draw/);
+  assert.throws(() => session.presentFrame(next, () => { throw new Error('commit'); }), /commit/);
   assert.equal(query(center).features[0].properties.label, 'overlay');
-  assert.ok(session.present(next, () => assert.equal(query(center).sequence, a.sequence)));
+  assert.ok(session.presentFrame(next, () => {
+    assert.equal(query(center).sequence, a.sequence);
+    assert.equal(session.present(next, () => assert.fail()), false);
+  }));
+  assert.equal(session.present(next, () => assert.fail()), false);
   assert.deepEqual(hover, ['overlay', 'replacement']);
   assert.throws(() => query(center), /expired/);
   assert.deepEqual(a.project([0, 0]), center);
