@@ -8,9 +8,11 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, MapRenderer, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from '../../ml2drender/tests/camera.ts';
 import { checkSession } from '../../ml2drender/tests/session.ts';
+import { checkSourceFilters } from '../../ml2drender/tests/source-filters.ts';
 
 await checkCamera(createMapSession(), transformMercatorView, fitMercatorBounds, createMercatorMotion);
 await checkSession(createMapSession);
+await checkSourceFilters({ init: MapRenderer.init, createMapSession });
 
 const style: StyleSpecification = {
   version: 8,
@@ -52,6 +54,16 @@ const [moved, again] = await Promise.all([renderer.renderView(west), renderer.re
 assert.deepEqual(again.data, rgba);
 assert.deepEqual([...moved.data.subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [255, 255, 255, 255]);
 assert.deepEqual(loaded, ['test://points.geojson']);
+// Cancel after the queued render starts, while the worker is checking a warm core.
+{
+  const controller = new AbortController();
+  const pending = renderer.renderView(view, { signal: controller.signal });
+  queueMicrotask(() => controller.abort());
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.deepEqual((await renderer.renderView(view)).data, rgba);
+  assert.deepEqual(loaded, ['test://points.geojson']);
+}
+
 // With a TTL of 0, nothing is kept.
 const fresh = await MapRenderer.init(style, { cache: { ttlMs: 0 }, loadResource: async (url) => (loaded.push(url), points) });
 assert.deepEqual((await fresh.renderView(view)).data, rgba);
@@ -99,6 +111,18 @@ const offCenter = { ...lonLatBox, bbox: [133.125, 32, 153.125, 42] as [number, n
 const at = (rgba: Uint8ClampedArray, x: number, y: number) => [...rgba.subarray((y * 128 + x) * 4, (y * 128 + x) * 4 + 4)];
 const moved20 = (await crs.render(offCenter)).data;
 assert.deepEqual([at(moved20, 44, 32), at(moved20, 64, 32)], [[255, 0, 0, 255], [255, 255, 255, 255]]);
+// An image of another aspect ratio stretches the box, not the circle (10 px in radius).
+{
+  const { size: _, pixelRatio: __, ...box } = lonLatBox;
+  const tall = await crs.render({ ...box, width: 64, height: 128 });
+  assert.deepEqual([tall.width, tall.height], [64, 128]);
+  const at = (x: number, y: number) => [...tall.data.subarray((y * 64 + x) * 4, (y * 64 + x) * 4 + 4)];
+  assert.deepEqual([at(32, 64), at(32, 76), at(44, 64)], [[255, 0, 0, 255], [255, 255, 255, 255], [255, 255, 255, 255]]);
+  assert.deepEqual((await crs.render({ ...box, width: 64, height: 32, pixelRatio: 2 })).data, projected);
+  await assert.rejects(crs.render(box as any), TypeError);
+  await assert.rejects(crs.render({ ...lonLatBox, width: 64, height: 32 } as any), TypeError);
+  await assert.rejects(crs.render({ ...box, width: 64 } as any), RangeError);
+}
 // An unsupported CRS rejects, a first render in a CRS works, and Mercator views still draw afterwards.
 await assert.rejects(renderer.projected({ projjson: { type: 'ProjectedCRS', conversion: { method: { name: 'Bonne' } } } }).render(lonLatBox), /unsupported/);
 assert.throws(() => renderer.projected({ projjson: '+proj=longlat' as any }), TypeError);
@@ -201,6 +225,25 @@ try {
 // Cores are freed once no render needs them. V8 does not see their memory, so garbage collection comes late.
 {
   const addon = createRequire(import.meta.url)(`../native/ml2drender.${process.platform}-${process.arch}.node`);
+  // JS can reuse a buffer once the addon has queued the worker. Include an offset view.
+  const native = new addon.Renderer(JSON.stringify(style));
+  try {
+    native.setView({ lng: 140, lat: 37, zoom: 4, width: 64, height: 32, pixelRatio: 1, bearing: 0, margin: 0, tiled: false });
+    const [url] = await native.needs();
+    const input = new Uint8Array(points.length + 8).subarray(4, -4);
+    input.set(points);
+    const loading = native.provide(url, input);
+    input.fill(0);
+    await loading;
+    assert.deepEqual(new Uint8ClampedArray(await native.render(0)), rgba);
+    const pixels = new Uint8Array(rgba);
+    const encoding = addon.encodePng(pixels, 64, 32);
+    pixels.fill(0);
+    assert.deepEqual(await encoding, await image.toPng());
+  } finally {
+    native.dispose();
+  }
+
   const live = new Set<object>();
   const count = () => live.size;
   const { setView, setStyle, applyLayerEdits, dispose } = addon.Renderer.prototype;

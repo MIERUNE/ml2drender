@@ -45,7 +45,7 @@ jobs:
         working-directory: ../base
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo build -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --target-dir "$GITHUB_WORKSPACE/target/base"
+          cargo rustc -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --target-dir "$GITHUB_WORKSPACE/target/base" -- -C link-arg=--compress-relocations
       - name: Benchmark (Wasm)
         id: bench
         continue-on-error: true

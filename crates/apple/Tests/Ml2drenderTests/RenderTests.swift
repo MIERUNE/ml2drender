@@ -202,6 +202,19 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(urls, ["test://points.geojson"])
     }
 
+    func testSourceFilters() async throws {
+        let box = LngLatBox(west: 130, south: 32, east: 150, north: 42, size: 64)
+        let drawn = try await MapRenderer(style: style, loadResource: loadPoints).render(box)
+        for (filter, same) in [(true, true), (false, false)] {
+            let renderer = try MapRenderer(style: style, loadResource: loadPoints, sourceFilters: json(["points": filter]))
+            let image = try await renderer.render(box)
+            XCTAssertEqual(image.data == drawn.data, same)
+        }
+        XCTAssertThrowsError(try MapRenderer(style: style, sourceFilters: json([]))) { XCTAssert(invalidArgument($0)) }
+        let invalid = try MapRenderer(style: style, loadResource: loadPoints, sourceFilters: json(["points": ["unknown"]]))
+        await assertThrows({ try await invalid.render(box) }, renderFailed)
+    }
+
     func testProjected() async throws {
         // Longitude/latitude: the point is in the middle of 130..150 E, 32..42 N.
         let datum: [String: Any] = ["ellipsoid": ["semi_major_axis": 6378137, "inverse_flattening": 298.257223563]]
@@ -217,6 +230,10 @@ final class RenderTests: XCTestCase {
         image = try await crs.render(ProjectedBox(minX: 133.125, minY: 32, maxX: 153.125, maxY: 42, size: 64, pixelRatio: 2))
         XCTAssertEqual(at(image, 44, 32), red)
         XCTAssertEqual(at(image, 64, 32), white)
+        // An image of another aspect ratio stretches the box, not the circle (10 pixels in radius).
+        image = try await crs.render(ProjectedBox(minX: 130, minY: 32, maxX: 150, maxY: 42, width: 64, height: 128))
+        XCTAssertEqual([image.width, image.height], [64, 128])
+        XCTAssertEqual([at(image, 32, 64), at(image, 32, 76), at(image, 44, 64)], [red, white, white])
         // An unsupported CRS throws, and Mercator views still draw afterwards.
         let bonne = try renderer.projected(Crs(projjson: json(["type": "ProjectedCRS", "conversion": ["method": ["name": "Bonne"]]])))
         await assertThrows({ try await bonne.render(ProjectedBox(minX: 0, minY: 0, maxX: 1, maxY: 1, size: 64)) }, renderFailed)

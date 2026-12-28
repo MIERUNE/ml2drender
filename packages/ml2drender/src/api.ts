@@ -1,7 +1,7 @@
 // The public API of @ml2drender/wasm and @ml2drender/node: its types, and `BaseMapRenderer`, which both packages'
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
-import type { LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+import type { FilterSpecification, LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { planStructure, type SourceAdd, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
 import type { ImageSet } from './images.ts';
 
@@ -88,14 +88,32 @@ export interface Crs {
  * symbol) are drawn in it with projected vertices; raster, hillshade and color-relief are rendered in Web Mercator
  * and warped.
  */
-export interface ProjectedBox {
+export type ProjectedBox = ProjectedArea & (
+  | {
+    /** Positive integer CSS pixels of the image's long side; the image has the box's aspect ratio. */
+    size: number;
+    width?: undefined;
+    height?: undefined;
+  }
+  | {
+    size?: undefined;
+    /**
+     * Positive integer CSS pixels of the image. If its aspect ratio is not the box's, CRS units are scaled
+     * differently in x and y: shapes stretch, while line widths, circles, labels, icons and patterns do not. The style's
+     * zoom is that of the geometric mean of the two scales.
+     */
+    width: number;
+    height: number;
+  }
+);
+
+/** What a {@link ProjectedBox} covers, without the size of its image. */
+export interface ProjectedArea {
   /**
    * In CRS units (degrees for longlat), always easting/longitude first whatever the CRS's axis order; the CRS's y
    * axis is up. For a rotated view, use `renderView`.
    */
   bbox: [minX: number, minY: number, maxX: number, maxY: number];
-  /** Positive integer CSS pixels of the image's long side; the image has the box's aspect ratio. */
-  size: number;
   /** Output pixels per CSS pixel. Default: 1. */
   pixelRatio?: number;
   /** Non-negative integer CSS pixels of extra coverage, cropped from the output. Default: 0. */
@@ -309,6 +327,17 @@ export interface InitOptions {
    * (e.g. on Cloudflare Workers, whose 128 MB includes WASM memory, which never shrinks).
    * For byte reuse across draws, rely on the HTTP cache or cache in `loadResource`.
    */
+  /**
+   * Filters of vector and GeoJSON sources by source ID. Each is added to the filter of every layer that draws the
+   * source, also after `setStyle` and layer edits, so a condition on the data need not be repeated in the style.
+   * To change it between renders, read `global-state` and pass `globalState` (a default can be declared in the
+   * style's `state`): this rebuilds the layers of the source, but does not load or decode tiles again.
+   *
+   * A filter is an expression, or one in the older syntax. `pitch`, `bearing`, `distance-from-center` and
+   * `feature-state` are not available. Clusters are filtered like other features, once made. IDs the style does not
+   * have are ignored. `getTile` and `toStyle` leave the data and the style as they are.
+   */
+  sourceFilters?: Readonly<Record<string, FilterSpecification>>;
   cache?: {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;
@@ -420,6 +449,8 @@ export interface Backend {
   enqueueWrite?(write: () => void): Promise<void>;
   /** Apply synchronously so a session can publish the revision in the same turn. */
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
+  /** For `styleJson`. */
+  readonly sourceFilters?: string;
   /** Apply a direct edit array or a revisioned session patch atomically. */
   editLayers(editsJson: string, captured?: readonly StyleEdit[]): void;
   /** Apply a session's captured image set atomically and retain it for cache expiry. */
@@ -472,11 +503,21 @@ export async function fetchResource(url: string, signal?: AbortSignal): Promise<
 }
 
 /** The style as JSON text. */
-export function styleJson(style: StyleSpecification): string {
+/** `InitOptions.sourceFilters` as the member of the style that the core reads them from. */
+export function sourceFiltersJson({ sourceFilters }: Pick<InitOptions, 'sourceFilters'>): string | undefined {
+  if (sourceFilters === undefined) return undefined;
+  if (sourceFilters === null || typeof sourceFilters !== 'object' || Array.isArray(sourceFilters)) {
+    throw new TypeError('sourceFilters must be an object');
+  }
+  return `"ml2drender:source-filters":${JSON.stringify(sourceFilters)}`;
+}
+
+export function styleJson(style: StyleSpecification, sourceFilters?: string): string {
   if (!style || typeof style !== 'object' || !Array.isArray(style.layers)) {
     throw new Error('Style must contain a layers array');
   }
-  return JSON.stringify(style);
+  const json = JSON.stringify(style);
+  return sourceFilters ? `${json.slice(0, -1)},${sourceFilters}}` : json;
 }
 
 export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
@@ -490,7 +531,7 @@ export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
 }
 
 /** A box turned around its center by `bearing` degrees (`renderView`), at `width` x `height` CSS pixels. */
-type SizedBox = Omit<ProjectedBox, 'size'> & { bearing?: number; width: number; height: number; tiled?: boolean };
+type SizedBox = ProjectedArea & { bearing?: number; width: number; height: number; tiled?: boolean };
 
 function coreBox(projjson: string, view: SizedBox): CoreBox {
   const margin = marginArg(view.margin);
@@ -886,7 +927,7 @@ export abstract class BaseMapRenderer {
    * Throws without altering the current style if the new style is invalid.
    */
   async setStyle(style: StyleSpecification): Promise<void> {
-    const json = styleJson(style);
+    const json = styleJson(style, this.#backend.sourceFilters);
     const snapshot = new StyleSnapshot(style);
     await this.#write(() => this.#backend.setStyle(json, snapshot));
   }
@@ -964,9 +1005,13 @@ export abstract class BaseMapRenderer {
     const render = async (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options), options?.signal);
     return {
       crs,
-      render: async ({ bbox, size, pixelRatio, margin }, options) => {
+      render: async (box, options) => {
+        const { bbox, pixelRatio, margin } = box;
+        if ((box.size === undefined) === (box.width === undefined && box.height === undefined)) {
+          throw new TypeError('a box takes either size, or width and height');
+        }
         const [minX, minY, maxX, maxY] = bbox;
-        const [width, height] = fitSize(maxX - minX, maxY - minY, size);
+        const [width, height] = box.size === undefined ? [box.width, box.height] : fitSize(maxX - minX, maxY - minY, box.size);
         return render({ bbox, width, height, pixelRatio, margin }, options);
       },
       renderTile: async ({ tileSize = 256, pixelRatio, margin, ...zxy }, options) => {

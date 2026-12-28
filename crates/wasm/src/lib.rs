@@ -22,6 +22,7 @@ thread_local! {
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// Numeric results of point, camera and tile matrix queries, read via `xy_ptr`.
     static XY: RefCell<[f64; 6]> = const { RefCell::new([0.0; 6]) };
+    static LAST_TILE_MATRIX: RefCell<Option<(String, String, TileMatrixSet)>> = const { RefCell::new(None) };
 }
 
 struct Handles<T> {
@@ -1044,9 +1045,16 @@ pub unsafe extern "C" fn tile_matrix(
     x: u32,
     y: u32,
 ) -> u32 {
-    let text = |ptr, len| String::from_utf8_lossy(unsafe { bytes(ptr, len) }).into_owned();
-    let tile = TileMatrixSet::parse(&text(grid, grid_len), &text(projjson, projjson_len))
-        .and_then(|g| Ok((g.tile(z, x, y)?, g.unit_at_zoom0())));
+    let projjson = String::from_utf8_lossy(unsafe { bytes(projjson, projjson_len) });
+    let grid = String::from_utf8_lossy(unsafe { bytes(grid, grid_len) });
+    let tile = LAST_TILE_MATRIX.with_borrow_mut(|last| {
+        if last.as_ref().is_none_or(|(p, g, _)| p != projjson.as_ref() || g != grid.as_ref()) {
+            let parsed = TileMatrixSet::parse(&grid, &projjson)?;
+            *last = Some((projjson.into_owned(), grid.into_owned(), parsed));
+        }
+        let g = &last.as_ref().unwrap().2;
+        Ok::<_, ml2drender::Error>((g.tile(z, x, y)?, g.unit_at_zoom0()))
+    });
     match tile {
         Ok(((b, aspect), unit)) => {
             XY.with(|xy| *xy.borrow_mut() = [b[0], b[1], b[2], b[3], aspect, unit]);
@@ -1073,4 +1081,25 @@ pub unsafe extern "C" fn renderer_free(r: *mut Renderer) {
     // The host has copied the last result. Release it before the next renderer allocates its style.
     set_out(Vec::new());
     drop(unsafe { Box::from_raw(r) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_matrix_cache_reuses_and_switches_grids() {
+        let proj = r#"{"type":"GeographicCRS","name":"WGS 84","datum":{"type":"GeodeticReferenceFrame","name":"WGS 84","ellipsoid":{"name":"WGS 84","semi_major_axis":6378137,"inverse_flattening":298.257223563}},"coordinate_system":{"subtype":"ellipsoidal","axis":[{"name":"Longitude","abbreviation":"lon","direction":"east","unit":"degree"},{"name":"Latitude","abbreviation":"lat","direction":"north","unit":"degree"}]}}"#;
+        let grid_a = r#"{"origin":[-180,90],"extentAtZoom0":360}"#;
+        let grid_b = r#"{"origin":[-90,45],"extentAtZoom0":180}"#;
+        let bad = b"{}";
+
+        assert_eq!(unsafe { tile_matrix(proj.as_ptr(), proj.len(), grid_a.as_ptr(), grid_a.len(), 1, 0, 0) }, 1);
+        assert_eq!(XY.with(|xy| xy.borrow()[..4].to_vec()), vec![-180.0, -90.0, 0.0, 90.0]);
+        assert_eq!(unsafe { tile_matrix(proj.as_ptr(), proj.len(), grid_a.as_ptr(), grid_a.len(), 1, 1, 0) }, 1);
+        assert_eq!(XY.with(|xy| xy.borrow()[..4].to_vec()), vec![0.0, -90.0, 180.0, 90.0]);
+        assert_eq!(unsafe { tile_matrix(proj.as_ptr(), proj.len(), bad.as_ptr(), bad.len(), 0, 0, 0) }, 0);
+        assert_eq!(unsafe { tile_matrix(proj.as_ptr(), proj.len(), grid_b.as_ptr(), grid_b.len(), 0, 0, 0) }, 1);
+        assert_eq!(XY.with(|xy| xy.borrow()[..4].to_vec()), vec![-90.0, -135.0, 90.0, 45.0]);
+    }
 }

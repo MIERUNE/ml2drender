@@ -12,7 +12,7 @@ import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/featu
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions, type RenderResult, styleJson, StyleSnapshot, throwIfAborted,
+  fetchResource, type InitOptions, type RenderResult, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
   type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
@@ -35,7 +35,7 @@ export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
 export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from '../../ml2drender/src/query.ts';
 
 export type {
-  Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer,
+  Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
   QuadTileMatrixSet, ReadonlyView, RenderedImage, RenderOptions, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
   TileRetention, View,
 } from '../../ml2drender/src/api.ts';
@@ -62,7 +62,7 @@ interface NativeRenderer {
   trimTiles(keepParent: boolean): void;
   /** URLs still needed: sources, then tiles, then glyph ranges, each stage found from the last. */
   needs(): Promise<string[]>;
-  /** `null` is a missing resource. The bytes are read in place until this resolves. */
+  /** `null` is a missing resource. The native call snapshots the bytes before queuing work. */
   provide(url: string, bytes: Uint8Array | null): Promise<void>;
   /** `oldest` is the oldest ticket of renders in progress; 0 without tickets. */
   render(oldest: number): Promise<Uint8Array<ArrayBuffer>>;
@@ -115,13 +115,14 @@ class NativeBackend implements Backend {
   readonly #clock: () => number;
   readonly #tiles: TileRetention;
   readonly #queryable: boolean;
+  readonly sourceFilters?: string;
   /** The reused core (none with a TTL of 0). */
   #core: { native: NativeRenderer; createdAt: number; lastGlobalState?: string | null } | undefined;
   /** The core of the render in progress. */
   #running: NativeRenderer | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean) {
+  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, sourceFilters?: string) {
     this.#style = style;
     this.snapshot = snapshot;
     this.#loadResource = loadResource;
@@ -129,6 +130,7 @@ class NativeBackend implements Backend {
     this.#clock = clock;
     this.#tiles = tiles;
     this.#queryable = queryable;
+    this.sourceFilters = sourceFilters;
   }
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
@@ -271,9 +273,9 @@ class NativeBackend implements Backend {
     this.#assertUsable();
     throwIfAborted(signal);
     const native = this.#running = this.#acquire();
-    let coreTouched = false;
+    // An abort between successful native calls leaves the core reusable.
+    let inNativeCall = true;
     try {
-      coreTouched = true;
       if ('projjson' in view) native.setProjectedView(view);
       else native.setView(view);
       if (state !== undefined) {
@@ -292,27 +294,31 @@ class NativeBackend implements Backend {
       for (let round = 0; ; round++) {
         throwIfAborted(signal);
         this.#assertUsable();
+        inNativeCall = true;
         const urls = await native.needs();
-        if (urls.length === 0) break;
-        if (round >= 32) throw new Error('Resource requests did not settle');
-        coreTouched = false;
-        const resources = await Promise.all(urls.map((url) => this.#loadResource(url, signal)));
+        inNativeCall = false;
         throwIfAborted(signal);
         this.#assertUsable();
-        coreTouched = true;
-        // Only fetching overlaps: calls on the native renderer are awaited one at a time.
-        for (let i = 0; i < urls.length; i++) await native.provide(urls[i], resources[i]);
+        if (urls.length === 0) break;
+        if (round >= 32) throw new Error('Resource requests did not settle');
+        const resources = await Promise.all(urls.map((url) => this.#loadResource(url, signal)));
+        // Only fetching overlaps. Check for cancellation between worker tasks.
+        for (let i = 0; i < urls.length; i++) {
+          throwIfAborted(signal);
+          this.#assertUsable();
+          inNativeCall = true;
+          await native.provide(urls[i], resources[i]);
+          inNativeCall = false;
+        }
       }
-      throwIfAborted(signal);
-      this.#assertUsable();
+      inNativeCall = true;
       const result = await finish(native);
       // Renders take turns, so each is the last one in progress.
       if (this.#core?.native === native && this.#tiles !== 'lru') native.trimTiles(this.#tiles === 'parent');
       return result;
     } catch (error) {
       // A core whose call failed may be inconsistent (e.g. after a panic): the next render gets a new one.
-      // Aborting while waiting on JS resource fetches leaves the core intact.
-      if (coreTouched && this.#core?.native === native) this.#core = undefined;
+      if (inNativeCall && this.#core?.native === native) this.#core = undefined;
       throw error;
     } finally {
       this.#running = undefined;
@@ -374,7 +380,8 @@ export class MapRenderer extends BaseMapRenderer {
 
 function createBackend(style: StyleSpecification, options: InitOptions, queryable = false) {
   const ttlMs = cacheTtl(options);
-  return new NativeBackend(styleJson(style), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable);
+  const filters = sourceFiltersJson(options);
+  return new NativeBackend(styleJson(style, filters), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, filters);
 }
 
 /** Create a declarative map session. The first submission initializes the renderer. */

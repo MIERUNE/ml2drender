@@ -266,17 +266,31 @@ fn in_unit(value: f64, unit: &J) -> Result<f64, Error> {
     })
 }
 
-/// A PROJJSON geographic or projected CRS as the PROJ string `Projection::from_proj_string` takes.
-/// Of a bound CRS, its source CRS (the datum shift is ignored); of a compound CRS, its horizontal
-/// part.
-pub(super) fn proj_string(mut crs: &J) -> Result<String, Error> {
+/// Unwrap a `BoundCRS` (ignoring its datum shift) or `CompoundCRS` (keeping its horizontal part)
+/// to reach the underlying geographic or projected CRS JSON object.
+pub(super) fn unwrap_crs(mut crs: &J) -> &J {
     loop {
         crs = match crs["type"].as_str() {
             Some("BoundCRS") => &crs["source_crs"],
             Some("CompoundCRS") => &crs["components"][0],
-            _ => break,
+            _ => return crs,
         };
     }
+}
+
+/// Whether the PROJJSON's first horizontal coordinate axis points north or south.
+pub(super) fn northing_first(projjson: &str) -> bool {
+    let Ok(crs) = projjson.parse::<J>() else {
+        return false;
+    };
+    matches!(unwrap_crs(&crs)["coordinate_system"]["axis"][0]["direction"].as_str(), Some("north" | "south"))
+}
+
+/// A PROJJSON geographic or projected CRS as the PROJ string `Projection::from_proj_string` takes.
+/// Of a bound CRS, its source CRS (the datum shift is ignored); of a compound CRS, its horizontal
+/// part.
+pub(super) fn proj_string(crs: &J) -> Result<String, Error> {
+    let crs = unwrap_crs(crs);
     let (base, conversion) = match crs["type"].as_str() {
         Some("GeographicCRS") => (crs, None),
         Some("ProjectedCRS") => (&crs["base_crs"], Some(&crs["conversion"])),

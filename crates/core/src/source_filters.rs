@@ -1,0 +1,250 @@
+//! Filters of whole sources, added to the filters of the layers reading them.
+use crate::expression::{analysis::Dependencies, compile_filter_expression, style::migrate};
+use crate::{Error, J, LayerEdit};
+use serde_json::{Map, json};
+use std::collections::HashMap;
+
+/// Property of the style's root that hosts pass their source filters in. It is not part of the style specification.
+pub(crate) const PROPERTY: &str = "ml2drender:source-filters";
+
+/// Expressions by source ID.
+#[derive(Clone)]
+pub(crate) struct SourceFilters(Map<String, J>);
+
+/// `filter` as an expression, so that it can be combined with others. MapLibre reads a whole filter as either an
+/// expression or the older syntax, whose operators mean something else.
+fn expression(filter: J) -> Option<J> {
+    let mut style = json!({ "layers": [{ "type": "circle", "filter": filter }] });
+    migrate(&mut style).skipped.is_empty().then(|| style["layers"][0]["filter"].take())
+}
+
+impl SourceFilters {
+    /// Take the filters out of a style and add them to its layers.
+    pub fn apply(style: &mut J) -> Result<Option<Self>, Error> {
+        let filters = match style.as_object_mut().and_then(|root| root.shift_remove(PROPERTY)) {
+            None | Some(J::Null) => return Ok(None),
+            Some(J::Object(filters)) => filters,
+            Some(_) => return Err(Error::Style("source filters must be an object of filters by source ID".into())),
+        };
+        let filters = filters
+            .into_iter()
+            .map(|(id, filter)| {
+                let invalid = |reason: &str| Error::Style(format!("filter of source {id:?}: {reason}"));
+                if let Some(ty) = style["sources"][&id]["type"].as_str()
+                    && !matches!(ty, "vector" | "geojson")
+                {
+                    return Err(invalid(&format!("a {ty} source has no features")));
+                }
+                let filter = expression(filter).ok_or_else(|| invalid("unsupported legacy filter"))?;
+                let compiled = compile_filter_expression(&filter, None).map_err(|e| invalid(&e.to_string()))?;
+                let camera = Dependencies::PITCH | Dependencies::BEARING | Dependencies::DISTANCE_FROM_CAMERA;
+                if compiled.dependencies().intersects(camera | Dependencies::FEATURE_STATE) {
+                    return Err(invalid("pitch, bearing, distance-from-center and feature-state are not available"));
+                }
+                Ok((id, filter))
+            })
+            .collect::<Result<Map<_, _>, _>>()?;
+        if filters.is_empty() {
+            return Ok(None);
+        }
+        let filters = Self(filters);
+        // A layer with a `ref` takes the source and the filter of the layer it names.
+        for layer in style["layers"].as_array_mut().into_iter().flatten() {
+            filters.apply_to_layer(layer)?;
+        }
+        Ok(Some(filters))
+    }
+
+    fn apply_to_layer(&self, layer: &mut J) -> Result<(), Error> {
+        let Some(source) = layer["source"].as_str().map(str::to_owned) else { return Ok(()) };
+        if self.0.contains_key(&source) {
+            let id = layer["id"].as_str().unwrap_or_default().to_owned();
+            let filter = layer.get_mut("filter").map(J::take).unwrap_or_default();
+            layer["filter"] = self.combine(&source, &id, filter)?;
+        }
+        Ok(())
+    }
+
+    /// The filter of layer `layer`, given the one its style declares (or null).
+    fn combine(&self, source: &str, layer: &str, filter: J) -> Result<J, Error> {
+        let Some(own) = self.0.get(source) else { return Ok(filter) };
+        if filter.is_null() {
+            return Ok(own.clone());
+        }
+        let filter = expression(filter).ok_or_else(|| {
+            Error::Style(format!(
+                "filter of layer {layer:?} cannot be combined with that of source {source:?}: write it as an expression"
+            ))
+        })?;
+        // The layer's first: it is often a cheap comparison that few features pass.
+        Ok(json!(["all", filter, own]))
+    }
+
+    /// The edits to make for `edits` of the declared style. `source_of` a layer before them.
+    pub fn apply_to_edits<'a>(
+        &self,
+        edits: &[LayerEdit<'a>],
+        source_of: impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<LayerEdit<'a>>, Error> {
+        let mut added = HashMap::new();
+        let mut edits = edits.to_vec();
+        for edit in &mut edits {
+            match edit {
+                LayerEdit::AddLayer { layer, .. } => {
+                    self.apply_to_layer(layer)?;
+                    if let (Some(id), Some(source)) = (layer["id"].as_str(), layer["source"].as_str()) {
+                        added.insert(id.to_owned(), source.to_owned());
+                    }
+                }
+                LayerEdit::Filter { id, filter } => {
+                    if let Some(source) = added.get(*id).cloned().or_else(|| source_of(id)) {
+                        *filter = self.combine(&source, id, filter.take())?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(edits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CompiledStyle, Data, Renderer, View, expression::GlobalState};
+
+    const VIEW: View = View {
+        center: [0., 0.],
+        zoom: 0.,
+        bearing: 0.,
+        width: 256,
+        height: 64,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+
+    fn during_year() -> J {
+        json!([
+            "all",
+            ["any", ["!", ["has", "start"]], ["<=", ["get", "start"], ["global-state", "year"]]],
+            ["any", ["!", ["has", "end"]], [">", ["get", "end"], ["global-state", "year"]]]
+        ])
+    }
+
+    fn point(x: i32, class: &str, years: [Option<i32>; 2]) -> J {
+        let mut properties = json!({ "class": class });
+        for (key, year) in ["start", "end"].into_iter().zip(years) {
+            if let Some(year) = year {
+                properties[key] = year.into();
+            }
+        }
+        json!({"type":"Feature","properties":properties,"geometry":{"type":"Point","coordinates":[x, 0]}})
+    }
+
+    /// Points of two classes at longitudes from which `drawn` tells them apart.
+    fn style(filters: J) -> J {
+        let points = [
+            point(-60, "a", [None, None]),
+            point(-30, "a", [Some(1800), Some(1900)]),
+            point(0, "b", [Some(1800), Some(1900)]),
+            point(30, "a", [Some(1900), None]),
+            point(60, "b", [None, Some(1850)]),
+        ];
+        let source = json!({"type":"geojson","data":{"type":"FeatureCollection","features":points}});
+        let paint = json!({"circle-color":"red","circle-radius":4});
+        json!({"version":8, "state":{"year":{"default":1870}}, PROPERTY:filters, "sources":{"s":source,"other":source},
+        "layers":[
+            {"id":"a","type":"circle","source":"s","filter":["==","class","a"],"paint":paint},
+            {"id":"b","type":"circle","source":"s","filter":["==",["get","class"],"b"],"paint":paint}
+        ]})
+    }
+
+    fn drawn(r: &mut Renderer) -> Vec<i32> {
+        let image = r.render().unwrap();
+        [-60, -30, 0, 30, 60]
+            .into_iter()
+            .filter(|lng| {
+                let x = 128. + *lng as f64 * 512. / 360.;
+                image[(32 * 256 + x as usize) * 4 + 1] == 0 && image[(32 * 256 + x as usize) * 4 + 3] != 0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn layers_draw_what_passes_their_own_filter_and_the_source_filter() {
+        let mut r = Renderer::new(&style(J::Null).to_string(), VIEW).unwrap();
+        assert_eq!(drawn(&mut r), [-60, -30, 0, 30, 60]);
+        let mut r = Renderer::new(&style(json!({"s": during_year()})).to_string(), VIEW).unwrap();
+        assert_eq!(drawn(&mut r), [-60, -30, 0]);
+        for (year, expected) in [(1800, &[-60, -30, 0, 60][..]), (1900, &[-60, 30]), (1700, &[-60, 60])] {
+            r.set_global_state(Some(GlobalState::from_values(&json!({ "year": year })).unwrap()));
+            assert_eq!(drawn(&mut r), expected, "{year}");
+        }
+        // Another source, and a filter in the older syntax.
+        let mut r = Renderer::new(&style(json!({"other": false})).to_string(), VIEW).unwrap();
+        assert_eq!(drawn(&mut r).len(), 5);
+        let mut r = Renderer::new(&style(json!({"s": ["!has", "start"]})).to_string(), VIEW).unwrap();
+        assert_eq!(drawn(&mut r), [-60, 60]);
+    }
+
+    #[test]
+    fn edits_keep_the_source_filter() {
+        let mut r = Renderer::new(&style(json!({"s": during_year()})).to_string(), VIEW).unwrap();
+        r.set_filter("a", J::Null).unwrap();
+        r.set_filter("b", false).unwrap();
+        assert_eq!(drawn(&mut r), [-60, -30, 0]);
+        r.set_filter("a", json!(["==", "class", "b"])).unwrap();
+        assert_eq!(drawn(&mut r), [0]);
+        let layer = |id| json!({"id":id,"type":"circle","source":"s","paint":{"circle-color":"red","circle-radius":4}});
+        r.apply_layer_edits([LayerEdit::add_layer(layer("c"), None)]).unwrap();
+        assert_eq!(drawn(&mut r), [-60, -30, 0]);
+        let class = json!(["==", "class", "a"]);
+        r.apply_layer_edits([
+            LayerEdit::remove_layer("c"),
+            LayerEdit::add_layer(layer("d"), None),
+            LayerEdit::filter("d", class),
+        ])
+        .unwrap();
+        assert_eq!(drawn(&mut r), [-60, -30, 0]);
+        r.set_filter("a", false).unwrap();
+        assert_eq!(drawn(&mut r), [-60, -30]);
+        // The filters are the style's: another one has its own.
+        r.set_style(&style(J::Null).to_string()).unwrap();
+        assert_eq!(drawn(&mut r).len(), 5);
+    }
+
+    #[test]
+    fn vector_tiles_keep_the_attributes_the_source_filter_reads() {
+        let mut style = style(json!({"s": during_year()}));
+        style["sources"]["s"] = json!({"type":"vector","tiles":["t"]});
+        for layer in style["layers"].as_array_mut().unwrap() {
+            layer["source-layer"] = json!("places");
+        }
+        let r = Renderer::new(&style.to_string(), VIEW).unwrap();
+        assert!(matches!(r.sources["s"].data, Data::Tiled(_)));
+        let keys = &r.sources["s"].requirements["places"].keys;
+        assert!(["class", "start", "end"].iter().all(|key| keys.contains(key)));
+    }
+
+    #[test]
+    fn invalid_source_filters_are_rejected() {
+        let error =
+            |style: J| CompiledStyle::compile(&style.to_string()).err().map_or_else(String::new, |e| e.to_string());
+        for filters in [
+            json!([]),
+            json!({"s": ["unknown"]}),
+            json!({"s": ["==", "class", null]}),
+            json!({"s": ["<", ["pitch"], 10]}),
+            json!({"s": ["feature-state", "x"]}),
+        ] {
+            assert!(error(style(filters.clone())).contains("source"), "{filters}");
+        }
+        let mut raster = style(json!({"r": true}));
+        raster["sources"]["r"] = json!({"type":"raster","tiles":["t"]});
+        assert!(error(raster).contains("a raster source has no features"));
+        let mut legacy = style(json!({"s": true}));
+        legacy["layers"][0]["filter"] = json!(["==", "class", null]);
+        assert!(error(legacy).contains("layer \"a\""));
+    }
+}

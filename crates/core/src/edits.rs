@@ -152,6 +152,14 @@ impl Renderer {
     }
 
     fn apply_declarations(&mut self, edits: &[LayerEdit<'_>]) -> Result<(), Error> {
+        let filtered = match &self.style.source_filters {
+            Some(filters) => Some(filters.apply_to_edits(edits, |id| {
+                let editor = self.style.editor.as_ref()?;
+                editor.layers()[editor.layer_index(id)?].source().map(str::to_owned)
+            })?),
+            None => None,
+        };
+        let edits = filtered.as_deref().unwrap_or(edits);
         // A failed or empty batch must leave the shared style attached.
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());

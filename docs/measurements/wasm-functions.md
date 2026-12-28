@@ -86,3 +86,45 @@ for order in normal reverse reverse normal normal reverse reverse normal; do
   node docs/measurements/symbol-order.ts "$before" "$after" "$order" 80 80
 done
 ```
+
+## Compact relocation operands
+
+At `1b643d5` the Wasm linker could remove 222,936 bytes of padding from instruction operands after resolving relocations. The package, Pages demo and benchmark base builds pass `--compress-relocations` only to the final link of the stripped renderer. Debug builds keep their original code offsets. The benchmark builds both sides with the same flag, so the table below comes from a separate comparison at a single revision.
+
+| Bytes | Default link | Compact link | Saved |
+| --- | ---: | ---: | ---: |
+| Wasm file | 5,325,361 | 5,102,425 | 222,936 |
+| Code section payload | 4,988,322 | 4,765,386 | 222,936 |
+| gzip level 9 | 1,878,544 | 1,856,281 | 22,263 |
+| Brotli quality 11 | 1,351,762 | 1,343,831 | 7,931 |
+
+All sections except code matched byte for byte. LLVM disassembled all 3,422 function bodies identically when omitting addresses and raw bytes. The smaller file does not imply a smaller runtime heap.
+
+Use the same Rust and Node versions as above on macOS arm64. The gzip figures use macOS gzip. Run from the workspace root with LLVM tools on PATH.
+
+```sh
+out=$(mktemp -d)
+wasm=target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
+cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm
+cp "$wasm" "$out/base.wasm"
+cargo rustc --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm -- -C link-arg=--compress-relocations
+cp "$wasm" "$out/compact.wasm"
+for name in base compact; do
+  file="$out/$name.wasm"
+  wc -c < "$file"
+  gzip -9nc "$file" | wc -c
+  node -e 'console.log(require("node:zlib").brotliCompressSync(require("node:fs").readFileSync(process.argv[1])).length)' "$file"
+  llvm-objdump -d --no-show-raw-insn --no-leading-addr "$file" > "$out/$name.dump"
+  tail -n +3 "$out/$name.dump" > "$out/$name.txt"
+done
+cmp "$out/base.txt" "$out/compact.txt"
+```
+
+Run the symbol replay above with the default Node compiler, 80 warm-ups and 120 measured pairs. For Bright use the local render fixtures and `node scripts/bench.ts "base=.:$out/base.wasm" "compact=.:$out/compact.wasm" --paired --thread-cpu --samples 9 --filter 'new renderer each'`. Run each workload in eight processes, reversing the input order in processes 2, 3, 5 and 8. Express each process median as compact relative to base before taking the median across processes.
+
+| Workload | Median change | Process range |
+| --- | ---: | ---: |
+| Bright, fresh renderer for each of 20 XYZ tiles | 0.00% | −0.60% to +1.00% |
+| Symbol rendering | −0.18% | −0.37% to +0.19% |
+
+Bright's first-round RGBA hashes matched in every process. The Bright ratios use the benchmark's rounded percentages. All 1,600 symbol frame pairs including warm-ups had identical RGBA and ordered feature IDs. The timings show no consistent slowdown at this precision.

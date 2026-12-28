@@ -212,6 +212,34 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await renderer.render_view(view)).data, expected)
             self.assertEqual(factory.call_count, 2)
 
+    async def test_a_failed_draw_leaves_overlapping_ones_running(self):
+        for max_workers in (0, 1, 2):
+            with self.subTest(max_workers=max_workers):
+                await self._fail_between_draws(max_workers)
+
+    async def _fail_between_draws(self, max_workers):
+        projjson = {"type": "ProjectedCRS", "conversion": {"method": {"name": "unknown"}}}
+        loading = asyncio.Event()
+        failed = asyncio.Event()
+
+        async def slow(url):
+            loading.set()
+            await failed.wait()
+            return await load(url)
+
+        renderer = ml2drender.MapRenderer(STYLE, slow, max_workers=max_workers)
+
+        async def fail():
+            await loading.wait()
+            with self.assertRaisesRegex(RuntimeError, "PROJJSON"):
+                await renderer.projected(ml2drender.Crs(projjson)).render(ml2drender.ProjectedBox((0, 0, 1, 1), 8))
+            failed.set()
+
+        view = ml2drender.View((140, 37), 3, 8, 8)
+        first, _, second = await asyncio.gather(renderer.render_view(view), fail(), renderer.render_view(view))
+        self.assertEqual(first.data, second.data)
+        self.assertEqual(first.data, (await renderer.render_view(view)).data)
+
     async def test_idle_core_moves_between_threads(self):
         style = copy.deepcopy(STYLE)
         style["sources"]["points"]["attribution"] = "© points"
@@ -309,6 +337,27 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(moved[(16 * 64 + 32) * 4 :][:4], bytes([255, 255, 255, 255]))
         self.assertEqual(loaded, ["test://points.geojson"])
 
+    async def test_source_filters(self):
+        style = copy.deepcopy(STYLE)
+        style["sources"]["points"]["data"] = {
+            "type": "Feature",
+            "properties": {"start": 1900},
+            "geometry": {"type": "Point", "coordinates": [140, 37]},
+        }
+        style["layers"][1]["filter"] = ["has", "start"]
+        started = {"points": ["<=", ["get", "start"], ["global-state", "year"]]}
+        view = ml2drender.View((140, 37), 3, 8, 8)
+        plain = ml2drender.MapRenderer(style)
+        with_point = (await plain.render_view(view)).data
+        renderer = ml2drender.MapRenderer(style, source_filters=started)
+        for year, drawn in ((1899, False), (1900, True)):
+            image = await renderer.render_view(view, global_state={"year": year})
+            self.assertEqual(image.data == with_point, drawn)
+        with self.assertRaises(TypeError):
+            ml2drender.MapRenderer(style, source_filters=["has", "start"])
+        with self.assertRaises(RuntimeError):
+            await ml2drender.MapRenderer(style, source_filters={"points": ["unknown"]}).render_view(view)
+
     async def test_projected(self):
         # Longitude/latitude: the point is in the middle of 130..150 E, 32..42 N.
         longlat = {
@@ -339,6 +388,15 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         east = (133.125, 32, 153.125, 42)
         image = await crs.render(ml2drender.ProjectedBox(east, 64, pixel_ratio=2))
         self.assertEqual((at(image, 44, 32), at(image, 64, 32)), (red, white))
+        # An image of another aspect ratio stretches the box, not the circle (10 pixels in radius).
+        tall = ml2drender.ProjectedBox((130, 32, 150, 42), width=64, height=128)
+        image = await crs.render(tall)
+        self.assertEqual((image.width, image.height), (64, 128))
+        self.assertEqual(tall.pixels, (64, 128))
+        self.assertEqual((at(image, 32, 64), at(image, 32, 76), at(image, 44, 64)), (red, white, white))
+        for size in ({}, {"width": 64}, {"size": 64, "width": 64, "height": 64}):
+            with self.assertRaises((TypeError, ValueError)):
+                await crs.render(ml2drender.ProjectedBox((130, 32, 150, 42), **size))
         # An unsupported CRS raises, and Mercator views still draw afterwards.
         bonne = {"type": "ProjectedCRS", "conversion": {"method": {"name": "Bonne"}}}
         with self.assertRaises(RuntimeError):

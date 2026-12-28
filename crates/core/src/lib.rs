@@ -35,6 +35,7 @@ mod render;
 #[cfg(feature = "scene-capture")]
 mod scene;
 mod screen;
+mod source_filters;
 mod sprite;
 mod sprite_cache;
 #[cfg(test)]
@@ -104,6 +105,12 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<ml2d_projection::Error> for Error {
+    fn from(e: ml2d_projection::Error) -> Self {
+        Error::Unsupported(e.to_string())
+    }
+}
 
 /// A resource the host must fetch and hand back via [`Renderer::provide`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1521,6 +1528,10 @@ impl CompiledStyle {
     }
 
     /// Compile the style once without fetching any resources.
+    ///
+    /// Its root can have the host's filters of vector and GeoJSON sources, an object of filters by source ID, as
+    /// `ml2drender:source-filters`. A layer then draws the features passing both its own filter and its source's, also
+    /// after layer edits. Exported tiles are not filtered.
     pub fn compile(style_json: &str) -> Result<Self, Error> {
         Self::compile_using(style_json, style::Style::parse)
     }
@@ -1538,6 +1549,7 @@ impl CompiledStyle {
 
     fn compile_using(style_json: &str, parse: impl FnOnce(J) -> style::Style) -> Result<Self, Error> {
         let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+        let source_filters = source_filters::SourceFilters::apply(&mut json)?;
         let mut sources = HashMap::default();
         let mut promote_ids: HashMap<String, PromoteId> = HashMap::default();
         // Moved out of the style, which keeps only what layers need; raw source JSON and inline
@@ -1616,6 +1628,7 @@ impl CompiledStyle {
         }
         style.promote_ids = Rc::new(promote_ids);
         style.identity_proj = identity_proj;
+        style.source_filters = source_filters.map(Rc::new);
         Ok(Self { style: Rc::new(style), sources })
     }
 }

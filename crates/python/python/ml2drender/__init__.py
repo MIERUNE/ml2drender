@@ -11,8 +11,8 @@ import json
 import math
 import threading
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple, TypeVar
 
 import httpx
@@ -109,7 +109,10 @@ class ProjectedBox:
 
     ``bbox`` is (min x, min y, max x, max y) in CRS units (degrees for longlat), easting/longitude first whatever
     the CRS's axis order, with the CRS's y axis up. The image has the box's aspect ratio and ``size`` CSS pixels on
-    its long side. ``pixel_ratio`` and ``margin`` are those of :class:`View`. For a rotated view, use
+    its long side, or is ``width`` x ``height`` CSS pixels (give one or the other). If the aspect ratio of the
+    latter is not the box's, CRS units are scaled differently in x and y: shapes stretch, while line widths,
+    circles, labels, icons and patterns do not. The style's zoom is that of the geometric mean of the two scales.
+    ``pixel_ratio`` and ``margin`` are those of :class:`View`. For a rotated view, use
     :meth:`ProjectedRenderer.render_view`.
 
     Vector layers are drawn with projected vertices; raster, hillshade and color-relief are rendered in Web
@@ -117,11 +120,18 @@ class ProjectedBox:
     """
 
     bbox: tuple[float, float, float, float]
-    size: int
+    size: int | None = None
     pixel_ratio: float = 1.0
     margin: int = 0
+    width: int | None = field(default=None, kw_only=True)
+    height: int | None = field(default=None, kw_only=True)
 
     def _css_size(self) -> tuple[int, int]:
+        if (self.size is None) == (self.width is None and self.height is None):
+            raise TypeError("a box takes either size, or width and height")
+        if self.size is None:
+            width, height, _ = _size(self.width, self.height, 1.0)
+            return width, height
         min_x, min_y, max_x, max_y = self.bbox
         width, height, _ = _fit_size(max_x - min_x, max_y - min_y, self.size)
         return width, height
@@ -464,6 +474,15 @@ class MapRenderer:
     last two release layer buckets and keep the style, TileJSON, sprites and glyphs until ``cache_ttl`` expires.
     With ``cache_ttl=0`` everything is dropped, whatever ``cache_tiles`` is.
 
+    ``source_filters`` are filters of vector and GeoJSON sources by source ID. Each is added to the filter of every
+    layer that draws the source, so a condition on the data need not be repeated in the style. To change it between
+    renders, read ``global-state`` and pass ``global_state`` (a default can be declared in the style's ``state``):
+    this rebuilds the layers of the source, but does not load or decode tiles again. A filter is an expression, or
+    one in the older syntax; ``pitch``, ``bearing``, ``distance-from-center`` and ``feature-state`` are not available.
+    Clusters are filtered like other features, once made. IDs the style does not have are ignored.
+    :meth:`ProjectedRenderer.get_tile` and :meth:`ProjectedRenderer.to_style` leave the data and the style as they
+    are.
+
     Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
     renderer can overlap on the same asyncio event loop and share in-flight resource requests.
 
@@ -482,6 +501,7 @@ class MapRenderer:
         load_resource: Loader | None = None,
         cache_ttl: float = 300.0,
         cache_tiles: TileRetention = "lru",
+        source_filters: Mapping[str, Any] | None = None,
         *,
         max_workers: int = 0,
     ) -> None:
@@ -494,7 +514,10 @@ class MapRenderer:
         if not _int(max_workers) or max_workers < 0:
             raise ValueError("max_workers must be a non-negative integer")
         self._max_workers = max_workers
-        self._style_json = json.dumps(style)
+        if source_filters is not None and not isinstance(source_filters, Mapping):
+            raise TypeError("source_filters must be a mapping of filters by source ID")
+        filters = {"ml2drender:source-filters": dict(source_filters)} if source_filters else {}
+        self._style_json = json.dumps(style | filters)
         # A snapshot, for `to_style`.
         self._style = copy.deepcopy(style)
         self._load = load_resource
@@ -699,7 +722,7 @@ class MapRenderer:
                 data = await batch.fetch(url, load)
                 # A loader can swallow cancellation. A detached load must never
                 # write into a core that another loop may have acquired.
-                if slot.pending.get(url) is not shared or slot.failed:
+                if slot.pending.get(url) is not shared:
                     return
 
                 def deliver() -> None:
@@ -769,11 +792,11 @@ class _Worker:
 
     @staticmethod
     def _execute(slot: "_Slot", operation: Callable[[], _T]) -> _T:
-        if slot.failed:
-            raise RuntimeError("another render failed in the native renderer")
         try:
             return operation()
         except BaseException:
+            # It may have left the core inconsistent, or only had bad arguments: later renders get a new core, while
+            # those already on this one go on.
             slot.failed = True
             raise
 

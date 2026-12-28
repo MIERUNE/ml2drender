@@ -55,18 +55,26 @@ pub struct ProjectedView {
     pub tiled: bool,
 }
 
+thread_local! {
+    static LAST_TILE_MATRIX: RefCell<Option<(String, String, ml2drender::reproject::TileMatrixSet)>> =
+        const { RefCell::new(None) };
+    static LAST_PROJECTION: RefCell<Option<(String, ml2drender::Projection)>> = const { RefCell::new(None) };
+}
+
 /// Tile `z/x/y` of the grid `grid` (JSON text, see `ml2drender::reproject::TileMatrixSet::parse`) of the CRS
 /// `projjson` (PROJJSON text): its box (min x, min y, max x, max y), its height over its width, and the grid's CRS
 /// units per CSS pixel of a camera at zoom 0. Throws for a grid it does not read or a tile not of it.
 #[napi]
 pub fn tile_matrix(projjson: String, grid: String, z: u32, x: u32, y: u32) -> Result<Vec<f64>> {
-    let grid = ml2drender::reproject::TileMatrixSet::parse(&grid, &projjson).map_err(error)?;
-    let (b, aspect) = grid.tile(z, x, y).map_err(error)?;
-    Ok(vec![b[0], b[1], b[2], b[3], aspect, grid.unit_at_zoom0()])
-}
-
-thread_local! {
-    static LAST_PROJECTION: RefCell<Option<(String, ml2drender::Projection)>> = const { RefCell::new(None) };
+    LAST_TILE_MATRIX.with_borrow_mut(|last| {
+        if last.as_ref().is_none_or(|(p, g, _)| *p != projjson || *g != grid) {
+            let parsed = ml2drender::reproject::TileMatrixSet::parse(&grid, &projjson).map_err(error)?;
+            *last = Some((projjson, grid, parsed));
+        }
+        let parsed = &last.as_ref().unwrap().2;
+        let (b, aspect) = parsed.tile(z, x, y).map_err(error)?;
+        Ok(vec![b[0], b[1], b[2], b[3], aspect, parsed.unit_at_zoom0()])
+    })
 }
 
 /// Hosts convert many points of one CRS in a row. Parse its definition once.
@@ -106,8 +114,8 @@ pub fn validate_style(style: String) -> Result<()> {
     ml2drender::CompiledStyle::validate(&style).map_err(error)
 }
 
-fn error(e: ml2drender::Error) -> Error {
-    Error::from_reason(e.to_string())
+fn error(e: impl Into<ml2drender::Error>) -> Error {
+    Error::from_reason(e.into().to_string())
 }
 
 /// Small value copy. Point queries never need to wait for a render on the thread pool.
@@ -289,11 +297,10 @@ impl Renderer {
         Ok(AsyncTask::new(Needs(self.shared()?.clone())))
     }
 
-    /// The bytes of `url` (read in place, not copied: don't modify them until this resolves), or
-    /// null for a missing resource (HTTP 404).
+    /// Snapshot the bytes of `url` before returning to JS. Null means HTTP 404.
     #[napi(ts_return_type = "Promise<void>")]
-    pub fn provide(&self, url: String, bytes: Option<Uint8Array>) -> Result<AsyncTask<Provide>> {
-        Ok(AsyncTask::new(Provide { inner: self.shared()?.clone(), url, bytes }))
+    pub fn provide(&self, url: String, bytes: Option<&[u8]>) -> Result<AsyncTask<Provide>> {
+        Ok(AsyncTask::new(Provide { inner: self.shared()?.clone(), url, bytes: bytes.map(<[u8]>::to_vec) }))
     }
 
     /// RGBA8 pixels, keeping the tiles of renders with tickets from `oldest` on.
@@ -328,7 +335,7 @@ impl Task for Needs {
 pub struct Provide {
     inner: Shared,
     url: String,
-    bytes: Option<Uint8Array>,
+    bytes: Option<Vec<u8>>,
 }
 
 impl Task for Provide {
@@ -373,8 +380,8 @@ enum Format {
 }
 
 pub struct Encode {
-    /// Read in place (not copied): the caller must not modify it until the encode resolves.
-    rgba: Uint8Array,
+    /// The worker owns a snapshot. The image remains accessible to JS.
+    rgba: Vec<u8>,
     width: u32,
     height: u32,
     format: Format,
@@ -385,7 +392,7 @@ impl Task for Encode {
     type JsValue = Uint8Array;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let (rgba, w, h) = (&*self.rgba, self.width, self.height);
+        let (rgba, w, h) = (self.rgba.as_slice(), self.width, self.height);
         let format = self.format;
         std::panic::catch_unwind(|| match format {
             Format::Png => ml2drender::encode_png(rgba, w, h),
@@ -401,21 +408,21 @@ impl Task for Encode {
     }
 }
 
-fn encode(rgba: Uint8Array, width: u32, height: u32, format: Format) -> AsyncTask<Encode> {
-    AsyncTask::new(Encode { rgba, width, height, format })
+fn encode(rgba: &[u8], width: u32, height: u32, format: Format) -> AsyncTask<Encode> {
+    AsyncTask::new(Encode { rgba: rgba.to_vec(), width, height, format })
 }
 
 #[napi(ts_return_type = "Promise<Uint8Array>")]
-pub fn encode_png(rgba: Uint8Array, width: u32, height: u32) -> AsyncTask<Encode> {
+pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> AsyncTask<Encode> {
     encode(rgba, width, height, Format::Png)
 }
 
 #[napi(ts_return_type = "Promise<Uint8Array>")]
-pub fn encode_webp(rgba: Uint8Array, width: u32, height: u32) -> AsyncTask<Encode> {
+pub fn encode_webp(rgba: &[u8], width: u32, height: u32) -> AsyncTask<Encode> {
     encode(rgba, width, height, Format::Webp)
 }
 
 #[napi(ts_return_type = "Promise<Uint8Array>")]
-pub fn encode_jpeg(rgba: Uint8Array, width: u32, height: u32, quality: u32) -> AsyncTask<Encode> {
+pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u32) -> AsyncTask<Encode> {
     encode(rgba, width, height, Format::Jpeg(quality.min(100) as u8))
 }

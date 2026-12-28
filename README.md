@@ -64,6 +64,26 @@ In a browser, the pixels of a `RenderedImage` go straight onto a canvas:
 canvas.getContext('2d')!.putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
 ```
 
+### Filtering a source
+
+`sourceFilters` hides features of a vector or GeoJSON source in every layer, without changing the layers' own filters. For example, draw [OpenHistoricalMap](https://www.openhistoricalmap.org/) in a given year:
+
+```ts
+const year = ["global-state", "year"];
+const renderer = await MapRenderer.init(style, {
+  sourceFilters: {
+    osm: ["all", // the ID of the source in the style
+      ["any", ["!", ["has", "start_decdate"]], ["<=", ["get", "start_decdate"], year]],
+      ["any", ["!", ["has", "end_decdate"]], [">", ["get", "end_decdate"], year]],
+    ],
+  },
+});
+await renderer.renderView(view, { globalState: { year: 1900 } });
+await renderer.renderView(view, { globalState: { year: 1950 } }); // reuses the tiles
+```
+
+Without a value in `globalState` or in the style's `state`, the comparison fails and only undated features are drawn. The filter does not apply to `getTile` and `toStyle`.
+
 ### Images in a projected CRS
 
 ```ts
@@ -75,10 +95,13 @@ const utm = renderer.projected({
 
 await utm.renderView({ center: [139.767, 35.681], zoom: 6, bearing: 30, width: 800, height: 600 }); // a camera
 await utm.render({ bbox: [300_000, 3_900_000, 500_000, 4_100_000], size: 512 });                     // a box in CRS units
+await utm.render({ bbox: [300_000, 3_900_000, 500_000, 4_100_000], width: 800, height: 600 });      // stretched to an image size
 await utm.renderTile({ z: 3, x: 4, y: 2 });                                                         // a tile of the CRS's grid
 ```
 
 `renderView` takes `center` as lng/lat and a zoom of the `tileMatrixSet` grid. It draws the same area as MapLibre GL JS does with that `center`, `zoom` and `bearing` once the CRS is registered with `addProjection`.
+
+`render` keeps the box's aspect ratio with `size`. With `width` and `height`, the image can have another one: shapes stretch, while line widths, circles, labels, icons and patterns do not.
 
 ### MapLibre GL JS in any CRS
 
@@ -117,6 +140,7 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `onError` | unset | WASM only. Receive background resource failures in progressive mode. Without this callback, the next progressive render rejects with the first relevant error. |
 | `symbolFadeDuration` | `0` | WASM only. Fade labels and icons between non-tiled views, in milliseconds. Use one persistent renderer per camera with a positive cache TTL. Draw sequentially and request another frame while `renderer.isFading` is true. The first view is settled. Rendering a tile or expiring the cache resets the history. |
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
+| `sourceFilters` | none | Filters of vector and GeoJSON sources by source ID, each added to the filter of every layer that draws the source. See [Filtering a source](#filtering-a-source). |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `imageDecoder` | `'auto'` | `@ml2drender/wasm` only. Who decodes WebP and JPEG raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG raster tiles and image sources, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, non-RGB `VideoFrame` formats, and images the browser rejects use WASM in every mode. Other elevation tiles (PNG, JPEG, lossy or extended WebP) and sprites always do. |
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session, or a renderer with `onInvalidate`, keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
