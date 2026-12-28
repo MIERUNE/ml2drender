@@ -4,7 +4,7 @@ use crate::{
     RenderTile, mvt,
     render::raster::Mask,
     symbol::{
-        draw::{screen_scale, tile_draw_order},
+        draw::{screen_scale, sort_bucket_indices},
         layout::{BucketSymbol, SymbolBucket},
         placement::{QueryBoxes, sorted_symbol_indexes},
     },
@@ -50,6 +50,16 @@ struct Hit<'a> {
     shape: QueryBox,
 }
 
+// Share the sort implementations across full and partial redraws with different source accessors.
+fn sort_by_rank(hits: &mut [Hit<'_>]) {
+    hits.sort_unstable_by_key(|h| h.rank);
+}
+
+fn sort_by_key(hits: &mut [Hit<'_>]) {
+    let key = |h: &Hit| h.feature.sort_key.unwrap_or_default();
+    hits.sort_by(|a, b| key(a).total_cmp(&key(b)));
+}
+
 impl FeatureIndex {
     pub(crate) fn symbols<'a>(
         &mut self,
@@ -63,9 +73,8 @@ impl FeatureIndex {
         let x = |v: f64| width as f64 * 0.5 + v * sx;
         let y = |v: f64| height as f64 * 0.5 + v * sy;
         // Only current buckets have boxes. Fades can append old buckets for drawing.
-        let compare = tile_draw_order(ctx.transform);
         let mut order: Vec<_> = (0..boxes.len()).filter(|&i| !boxes[i].is_empty()).collect();
-        order.sort_by(|&a, &b| compare(&buckets[a].tile, &buckets[b].tile));
+        sort_bucket_indices(&mut order, buckets, ctx.transform);
         let mut hits = Vec::new();
         let mut by_key = false;
         for bi in order {
@@ -95,11 +104,10 @@ impl FeatureIndex {
                     });
                 }
             }
-            hits[start..].sort_unstable_by_key(|h| h.rank);
+            sort_by_rank(&mut hits[start..]);
         }
         if by_key {
-            let key = |h: &Hit| h.feature.sort_key.unwrap_or_default();
-            hits.sort_by(|a, b| key(a).total_cmp(&key(b)));
+            sort_by_key(&mut hits);
         }
         // One record covers the icon, text and any repeated anchors. Return
         // the original tile feature even when layout merged adjacent lines.
