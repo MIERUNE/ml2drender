@@ -220,16 +220,22 @@ public struct SourceTile: Sendable, Hashable {
     }
 }
 
+/// The attribution of a single source in a rendered image.
+public struct Attribution: Sendable, Hashable, Decodable {
+    /// Source ID in the style.
+    public let source: String
+    /// Original, unsanitized HTML from the style or TileJSON.
+    public let html: String
+}
+
 /// A rendered image: `width` x `height` pixels (CSS pixels times `pixelRatio`) of non-premultiplied RGBA8 `data`,
 /// row by row. The encoders run off the caller's actor.
 public struct RenderedImage: Sendable, Hashable {
     public let width: Int
     public let height: Int
     public let data: Data
-    /// Attributions of the sources that layers visible at the view's zoom draw, in drawing order: HTML or text, as the
-    /// style or the source's TileJSON declares it, so sanitize or escape it before adding it to a page. As in MapLibre
-    /// GL JS's attribution control, one that is part of another is left out.
-    public let attributions: [String]
+    /// One credit per attributed source in first visible layer order, independent of pixel coverage.
+    public let attributions: [Attribution]
 
     /// Lossless RGBA8 PNG.
     public func pngData() async throws -> Data {
@@ -454,8 +460,7 @@ public actor MapRenderer {
         return RenderedImage(width: Int(width), height: Int(height), data: data, attributions: attributions)
     }
 
-    /// The image and its attributions, or the tile of `exportSource` and nothing.
-    func run(_ view: CoreView, exportSource: String?) async throws -> (Data, [String]) {
+    func run(_ view: CoreView, exportSource: String?) async throws -> (Data, [Attribution]) {
         try Task.checkCancellation()
         let slot = try acquire()
         lastTicket += 1
@@ -505,9 +510,8 @@ public actor MapRenderer {
             // Keep the tiles of every render in progress (the first ticket is the oldest).
             let oldest = tickets[0]
             coreFailed = true
-            guard exportSource == nil else { return (try core.exportTile(retaining: oldest), []) }
-            let attributions = try core.attributions()
-            return (try core.render(retaining: oldest), attributions)
+            if exportSource != nil { return (try core.exportTile(retaining: oldest), []) }
+            return try (core.render(retaining: oldest), core.attributions())
         } catch {
             // Only discard the core if a native call itself failed and may have left it inconsistent.
             if coreFailed, current === slot { current = nil }

@@ -67,6 +67,21 @@ actor Calls {
 }
 
 final class RenderTests: XCTestCase {
+    func testAttributionsBelongToEachImage() async throws {
+        var object = styleObject
+        let html = "<b>© 地図</b>"
+        object["sources"] = ["points": ["type": "geojson", "data": "test://points.geojson", "attribution": html]]
+        var layer = pointsLayer
+        layer["minzoom"] = 2
+        object["layers"] = [layer]
+        let renderer = try MapRenderer(style: json(object), loadResource: loadPoints)
+        let near = try await renderer.renderTile(Tile(z: 4, x: 1, y: 1))
+        let far = try await renderer.renderTile(Tile(z: 1, x: 0, y: 0))
+        XCTAssertEqual(near.attributions.map { $0.source }, ["points"])
+        XCTAssertEqual(near.attributions.map { $0.html }, [html])
+        XCTAssert(far.attributions.isEmpty)
+    }
+
     func testRenderTile() async throws {
         let renderer = try MapRenderer(style: style, loadResource: loadPoints)
         let image = try await renderer.renderTile(Tile(z: 5, x: 28, y: 12, pixelRatio: 2))
@@ -198,23 +213,6 @@ final class RenderTests: XCTestCase {
         XCTAssertThrowsError(try MapRenderer(style: style, sourceFilters: json([]))) { XCTAssert(invalidArgument($0)) }
         let invalid = try MapRenderer(style: style, loadResource: loadPoints, sourceFilters: json(["points": ["unknown"]]))
         await assertThrows({ try await invalid.render(box) }, renderFailed)
-    }
-
-    func testAttributions() async throws {
-        let box = LngLatBox(west: 130, south: 32, east: 150, north: 42, size: 64)
-        let point: [String: Any] = ["type": "Point", "coordinates": [140, 37]]
-        for expected in [[], ["<b>点</b>\n& more"], ["a", "b"]] {
-            let ids = expected.indices.map(String.init)
-            let style = json([
-                "version": 8,
-                "sources": Dictionary(uniqueKeysWithValues: zip(ids, expected.map {
-                    ["type": "geojson", "data": point, "attribution": $0] as [String: Any]
-                })),
-                "layers": ids.map { ["id": $0, "type": "circle", "source": $0] },
-            ])
-            let image = try await MapRenderer(style: style).render(box)
-            XCTAssertEqual(image.attributions, expected)
-        }
     }
 
     func testProjected() async throws {

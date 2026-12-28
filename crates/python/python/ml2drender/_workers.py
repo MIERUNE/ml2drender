@@ -78,7 +78,7 @@ class RenderPool:
         view: _CoreView | _CoreBox,
         source: str | None,
         state: _CoreState | None = None,
-    ) -> tuple[bytes, tuple[str, ...]]:
+    ) -> tuple[bytes, list[tuple[str, str]]]:
         loop = asyncio.get_running_loop()
         with self._lock:
             batch = self._active.get(loop)
@@ -106,7 +106,7 @@ class RenderPool:
         state: _CoreState | None,
         ticket: int,
         oldest: int,
-    ) -> list[str] | tuple[bytes, tuple[str, ...]]:
+    ) -> list[str] | tuple[bytes, list[tuple[str, str]]]:
         """One exclusive core operation from restoring the view through needs or the final draw."""
         if slot.native is None:
             slot.native = _native.Renderer(self._style_json)
@@ -131,9 +131,8 @@ class RenderPool:
         if urls:
             return urls
         if source is not None:
-            return native.export_tile(oldest), ()
-        attributions = tuple(native.attributions())
-        return native.render(oldest), attributions
+            return native.export_tile(oldest), []
+        return native.render(oldest), native.attributions()
 
     async def _run_in_loop(
         self,
@@ -142,7 +141,7 @@ class RenderPool:
         view: _CoreView | _CoreBox,
         source: str | None,
         state: _CoreState | None,
-    ) -> tuple[bytes, tuple[str, ...]]:
+    ) -> tuple[bytes, list[tuple[str, str]]]:
         slot = worker.acquire(self._ttl)
         slot.uses += 1
         ticket = slot.uses
@@ -208,11 +207,10 @@ class _Worker:
 
     @staticmethod
     def _execute(slot: _Slot, operation: Callable[[], _T]) -> _T:
-        if slot.failed:
-            raise RuntimeError("another render failed in the native renderer")
         try:
             return operation()
         except BaseException:
+            # Retire the core for later draws. Overlapping draws can still finish.
             slot.failed = True
             raise
 
@@ -292,7 +290,7 @@ class _Batch:
             try:
                 data = await asyncio.shield(download.task) if download is not None else await self._load(url)
                 # A loader may swallow cancellation after its last waiter has left.
-                if not request.waiters or slot.failed:
+                if not request.waiters:
                     return
 
                 def deliver() -> None:

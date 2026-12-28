@@ -150,6 +150,35 @@ const loadResource = async (url: string) => {
 };
 const renderers = [await WasmRenderer.init(style, { wasm, loadResource }), await NodeRenderer.init(style, { loadResource })];
 
+// Capture metadata with the pixels even when a second draw changes the current view.
+{
+  const html = '<a href="https://example.org/">© 地図</a>';
+  const attributed: StyleSpecification = {
+    version: 8,
+    sources: { tiles: { type: 'raster', url: 'test://meta' } },
+    layers: [{ id: 'base', type: 'raster', source: 'tiles', minzoom: 2 }],
+  };
+  const loadResource = async (url: string) => url === 'test://meta'
+    ? new TextEncoder().encode(JSON.stringify({ tiles: ['test://tile'], attribution: html }))
+    : rasterTile;
+  for (const renderer of [
+    await WasmRenderer.init(attributed, { wasm, loadResource }),
+    await NodeRenderer.init(attributed, { loadResource }),
+  ]) {
+    try {
+      const [near, far] = await Promise.all([4, 1].map(zoom =>
+        renderer.renderView({ center: [0, 0], zoom, width: 32, height: 32 })));
+      assert.deepEqual(near.attributions, [{ source: 'tiles', html }]);
+      assert.deepEqual(far.attributions, []);
+      assert.equal(near.data.length, 32 * 32 * 4);
+      assert.ok(near.data.some(x => x !== 0));
+    } finally {
+      renderer.dispose();
+    }
+  }
+}
+
+
 const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
 const lcc = {
   type: 'ProjectedCRS',

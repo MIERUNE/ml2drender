@@ -203,6 +203,11 @@ impl Renderer {
     }
 
     #[napi]
+    pub fn attributions(&self) -> Result<String> {
+        with(self.shared()?, |r| r.attributions_json())
+    }
+
+    #[napi]
     pub fn screen_camera(&self) -> Result<Option<ScreenCamera>> {
         with(self.shared()?, |r| r.screen_camera().map(ScreenCamera))
     }
@@ -284,12 +289,6 @@ impl Renderer {
     #[napi]
     pub fn trim_tiles(&self, keep_parent: bool) -> Result<()> {
         with(self.shared()?, |r| r.trim_tiles(keep_parent))
-    }
-
-    /// The attributions of the sources drawn in the view (see `ml2drender::Renderer::attributions`).
-    #[napi]
-    pub fn attributions(&self) -> Result<Vec<String>> {
-        with(self.shared()?, |r| r.attributions().into_iter().map(str::to_owned).collect())
     }
 
     /// URLs of the resources still needed before `render`.

@@ -75,6 +75,10 @@ final class Core {
     /// Tiles needed or provided from now on are kept for render `ticket` (see ``render(retaining:)``).
     func setTicket(_ ticket: UInt64) { ml2d_renderer_set_ticket(handle, ticket) }
 
+    func attributions() throws -> [Attribution] {
+        try JSONDecoder().decode([Attribution].self, from: take(ml2d_renderer_attributions(handle)))
+    }
+
     func needs() throws -> [String] {
         let list = try take(ml2d_renderer_needs(handle))
         return list.isEmpty ? [] : String(decoding: list, as: UTF8.self).components(separatedBy: "\n")
@@ -85,12 +89,6 @@ final class Core {
             guard let data else { return ml2d_renderer_provide(handle, u, ul, nil, 0, false) }
             data.withUnsafeBytes { ml2d_renderer_provide(handle, u, ul, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, true) }
         }
-    }
-
-    /// Those of the sources drawn in the view, once no resources are needed.
-    func attributions() throws -> [String] {
-        let list = try take(ml2d_renderer_attributions(handle))
-        return list.isEmpty ? [] : list.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
     }
 
     /// Keeps the tiles of renders with tickets from `oldest` on.

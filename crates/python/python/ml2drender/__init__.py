@@ -18,6 +18,7 @@ from ._workers import RenderPool as _RenderPool
 from ._workers import TileRetention, _CoreBox, _CoreState, _CoreView
 
 __all__ = [
+    "Attribution",
     "Crs",
     "FeatureState",
     "LngLatBox",
@@ -214,18 +215,23 @@ class SourceTile:
 
 
 @dataclass(frozen=True)
+class Attribution:
+    """A source ID and its original, unsanitized attribution HTML from the style or TileJSON."""
+
+    source: str
+    html: str
+
+
+@dataclass(frozen=True)
 class RenderedImage:
     """A rendered image: ``width`` x ``height`` pixels (CSS pixels times ``pixel_ratio``) of non-premultiplied RGBA8
-    ``data``, row by row. The encoders run on a thread without the GIL.
-
-    ``attributions`` are those of the sources that layers visible at the view's zoom draw, in drawing order: HTML or
-    text, as the style or the source's TileJSON declares it, so sanitize or escape it before adding it to a page. As in
-    MapLibre GL JS's attribution control, one that is part of another is left out."""
+    ``data``, row by row. The encoders run on a thread without the GIL."""
 
     width: int
     height: int
     data: bytes
-    attributions: tuple[str, ...] = ()
+    attributions: tuple[Attribution, ...] = ()
+    """One credit per attributed source in first visible layer order, independent of pixel coverage."""
 
     async def to_png(self) -> bytes:
         """Lossless RGBA8 PNG."""
@@ -513,7 +519,7 @@ class MapRenderer:
     async def _draw(self, view: _CoreView | _CoreBox, state: _CoreState) -> RenderedImage:
         data, attributions = await self._pool.run(view, None, state)
         width, height = _pixels(view.width, view.height, view.pixel_ratio)
-        return RenderedImage(width, height, data, attributions)
+        return RenderedImage(width, height, data, tuple(Attribution(*entry) for entry in attributions))
 
 
 class ProjectedRenderer:

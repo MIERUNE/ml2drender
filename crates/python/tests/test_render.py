@@ -83,6 +83,18 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(request=request), self.assertRaises(ValueError):
                 _ = request.pixels
 
+    async def test_attributions_belong_to_each_image(self):
+        style = two_sources("test://points.geojson", "test://points.geojson")
+        html = "<b>© 地図</b>"
+        for source in style["sources"].values():
+            source["attribution"] = html
+        style["layers"][-1]["minzoom"] = 2
+        renderer = ml2drender.MapRenderer(style, load)
+        near, far = await asyncio.gather(renderer.render_tile(tile(4, 1, 1)), renderer.render_tile(tile(1, 0, 0)))
+        points = ml2drender.Attribution("points", html)
+        self.assertEqual(near.attributions, (points, ml2drender.Attribution("other", html)))
+        self.assertEqual(far.attributions, (points,))
+
     async def test_render_tile(self):
         renderer = ml2drender.MapRenderer(STYLE, load)
         image = await renderer.render_tile(ml2drender.Tile(5, 28, 12, pixel_ratio=2))
@@ -202,6 +214,34 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await renderer.render_view(view)).data, expected)
             self.assertEqual(factory.call_count, 2)
 
+    async def test_a_failed_draw_leaves_overlapping_ones_running(self):
+        for max_workers in (0, 1, 2):
+            with self.subTest(max_workers=max_workers):
+                await self._fail_between_draws(max_workers)
+
+    async def _fail_between_draws(self, max_workers):
+        projjson = {"type": "ProjectedCRS", "conversion": {"method": {"name": "unknown"}}}
+        loading = asyncio.Event()
+        failed = asyncio.Event()
+
+        async def slow(url):
+            loading.set()
+            await failed.wait()
+            return await load(url)
+
+        renderer = ml2drender.MapRenderer(STYLE, slow, max_workers=max_workers)
+
+        async def fail():
+            await loading.wait()
+            with self.assertRaisesRegex(RuntimeError, "PROJJSON"):
+                await renderer.projected(ml2drender.Crs(projjson)).render(ml2drender.ProjectedBox((0, 0, 1, 1), 8))
+            failed.set()
+
+        view = ml2drender.View((140, 37), 3, 8, 8)
+        first, _, second = await asyncio.gather(renderer.render_view(view), fail(), renderer.render_view(view))
+        self.assertEqual(first.data, second.data)
+        self.assertEqual(first.data, (await renderer.render_view(view)).data)
+
     async def test_idle_core_moves_between_threads(self):
         style = copy.deepcopy(STYLE)
         style["sources"]["points"]["attribution"] = "© points"
@@ -220,7 +260,7 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             first = await renderer.render_view(view)
             changed = await asyncio.to_thread(asyncio.run, renderer.render_view(view, global_state={"bg": "#112233"}))
             self.assertEqual(changed.data[:4], bytes([17, 34, 51, 255]))
-            self.assertEqual(changed.attributions, ("© points",))
+            self.assertEqual(changed.attributions, (ml2drender.Attribution("points", "© points"),))
             self.assertEqual(await renderer.render_view(view), first)
             self.assertEqual(len(loaded), count)
 
@@ -323,19 +363,11 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         images = await asyncio.gather(*(threaded.render_view(view, global_state={"year": year}) for year in years))
         for year, image in zip(years, images, strict=True):
             self.assertEqual(image.data == with_point, year >= 1900)
-            self.assertEqual(image.attributions, ("© points",))
+            self.assertEqual(image.attributions, (ml2drender.Attribution("points", "© points"),))
         with self.assertRaises(TypeError):
             ml2drender.MapRenderer(style, source_filters=["has", "start"])
         with self.assertRaises(RuntimeError):
             await ml2drender.MapRenderer(style, source_filters={"points": ["unknown"]}).render_view(view)
-
-    async def test_attributions(self):
-        style = copy.deepcopy(STYLE)
-        style["sources"]["points"]["data"] = {"type": "Point", "coordinates": [140, 37]}
-        view = ml2drender.View((140, 37), 3, 8, 8)
-        self.assertEqual((await ml2drender.MapRenderer(style).render_view(view)).attributions, ())
-        style["sources"]["points"]["attribution"] = "<b>点</b>\n& more"
-        self.assertEqual((await ml2drender.MapRenderer(style).render_view(view)).attributions, ("<b>点</b>\n& more",))
 
     async def test_projected(self):
         # Longitude/latitude: the point is in the middle of 130..150 E, 32..42 N.
