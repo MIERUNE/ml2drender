@@ -1,0 +1,23 @@
+{
+  "name": "demo-svelte",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/map.test.ts"
+  },
+  "dependencies": {
+    "@ml2drender/wasm": "workspace:*",
+    "svelte": "5.63.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
+    "@types/geojson": "7946.0.16",
+    "@types/node": "24.19.2",
+    "playwright-core": "1.66.1",
+    "typescript": "6.0.3",
+    "vite": "8.3.7"
+  }
+}
