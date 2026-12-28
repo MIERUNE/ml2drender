@@ -2652,6 +2652,15 @@ impl Renderer {
         let mut target = render::raster::Target::from_pixels(w, h, std::mem::take(&mut rf.pixels));
         let mut frame = FrameTiles::default();
         let clear_px = clear.unwrap_or_default();
+        // With no dirty pixels, the previous raster cover is still visible but
+        // no draw call will mark it for RasterFades::prune.
+        if rects.is_empty()
+            && let Some((fades, _)) = &mut raster_animation
+        {
+            for history in fades.rendered.values_mut() {
+                history.drawn = true;
+            }
+        }
         let start_layer = usize::from(clear.is_some());
         for rect in rects {
             let [x0, y0, x1, y1] = rect;
@@ -5197,9 +5206,8 @@ impl Renderer {
         let capturing_scene = self.scene_capture;
         #[cfg(not(feature = "scene-capture"))]
         let capturing_scene = false;
-        let settled_animations = !animation.as_ref().is_some_and(|(f, _)| f.pending)
-            && !raster_animation.as_ref().is_some_and(|(rf, _)| rf.pending)
-            && self.paint_transitions.is_empty();
+        let settled_animations =
+            !animation.as_ref().is_some_and(|(f, _)| f.pending) && self.paint_transitions.is_empty();
         let clear = {
             let ctx = self.ctx_for(t);
             let out_transform = draw_warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
@@ -5805,6 +5813,9 @@ impl Renderer {
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }
+        // Only drawing the raster layers tells us whether a crossfade started.
+        // Reusing a snapshot of an active crossfade would freeze it.
+        let retain_after = retain_after && !raster_animation.as_ref().is_some_and(|(rf, _)| rf.pending);
         if let Some(idx) = &mut index {
             idx.finish();
         }
@@ -12244,6 +12255,52 @@ mod tests {
             tiled: false,
         };
         (style, red, blue, view)
+    }
+
+    #[test]
+    fn raster_crossfade_survives_retained_frames_and_offscreen_edits() {
+        let (style, red, blue, view) = raster_fade_fixture(Some(300.0));
+        let mut style: serde_json::Value = serde_json::from_str(&style).unwrap();
+        let point = |lon: f64| {
+            serde_json::json!({
+                "type": "Feature", "id": 1, "properties": {},
+                "geometry": {"type": "Point", "coordinates": [lon, 60.0]}
+            })
+        };
+        style["sources"]["s"] = serde_json::json!({
+            "type": "geojson", "data": {"type": "FeatureCollection", "features": [point(50.0)]}
+        });
+        style["layers"].as_array_mut().unwrap().push(serde_json::json!({
+            "type": "circle", "source": "s", "id": "dot", "paint": {"circle-radius": 3}
+        }));
+
+        // Enable retention, then either zoom immediately or first redraw zero or two rectangles.
+        let style = style.to_string();
+        for (start, next) in [(60.0, None), (60.0, Some((70.0, 0))), (-115.0, Some((-65.0, 2)))] {
+            let mut r = Renderer::new(&style, view).unwrap();
+            assert_eq!(r.needs().len(), 1);
+            r.provide("/tile/0/0/0", Some(&red));
+            r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+            r.update_geojson("s", &[point(start)], &[]).unwrap();
+            r.render_frame_ms(0, Some(100.0), 0.0).unwrap();
+            assert!(r.retained_frame.is_some());
+            if let Some((lon, count)) = next {
+                r.update_geojson("s", &[point(lon)], &[]).unwrap();
+                assert_eq!(r.retained_frame.as_ref().unwrap().dirty.as_ref().unwrap().len(), count);
+                r.render_frame_ms(0, Some(200.0), 0.0).unwrap();
+            }
+            r.set_view(View { zoom: 1.0, ..view });
+            assert_eq!(r.needs().len(), 1);
+            r.provide("/tile/1/0/0", Some(&blue));
+            for (ms, expected, pending) in
+                [(500.0, [255, 0, 0, 255], true), (650.0, [128, 0, 128, 255], true), (801.0, [0, 0, 255, 255], false)]
+            {
+                let (pixels, animate) = r.render_frame_ms(0, Some(ms), 0.0).unwrap();
+                assert_eq!(pixels.as_chunks::<4>().0[64 * 128 + 64], expected, "next={next:?} ms={ms}");
+                assert_eq!(animate, pending, "next={next:?} ms={ms}");
+                assert_eq!(r.retained_frame.is_some(), !pending, "next={next:?} ms={ms}");
+            }
+        }
     }
 
     #[test]
