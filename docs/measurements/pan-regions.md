@@ -158,3 +158,61 @@ node docs/measurements/pan-symbols.ts "$BASE_WASM" "$CANDIDATE_WASM" --crossings
 node docs/measurements/pan-symbols.ts --direct "$CANDIDATE_WASM" --crossings
 node docs/measurements/pan-symbols.ts --direct "$CANDIDATE_WASM" --corners
 ```
+
+## MapSession and canvas drag replay
+
+On 2026-12-29, the opt-in session experiment used a fixed gesture origin in `attachMapCanvas` and sent each applied center as a cumulative displacement in physical pixels. Set `pixelPan: true` on the canvas controller to use it for north-up Mercator drags and their inertia. A host driving a direct or worker session can call `session.render(now, { panOrigin: startView })` while moving, then call `session.render(now)` once at rest even if the latest submission was unchanged.
+
+During the gesture, the displayed center may differ from the requested position by up to half an output pixel on each axis. The presented view retains the requested camera. Projection, unprojection and feature picking use the displayed camera. Rotation, margin, a changed zoom or viewport, other projections and older Wasm builds without the effective center export use the ordinary camera.
+
+### Measurements
+
+The [canvas replay](map-session/pixel-pan.mjs) uses 10,000 GeoJSON points without labels, a 496 × 384 CSS pixel canvas at z15.25 and a drag of (145.32, 56.27) CSS pixels over 63 pointer moves. Both modes enable immutable snapshots and host pixel buffer reuse. Tests used macOS arm64, headless Chrome 159 and the same local SIMD Wasm build based on `9695173`. Two ABBA runs per case gave four trials per mode. Each entry is the median of that mode's four per-trial percentiles, in milliseconds.
+
+| DPR | Picking | Ordinary p50 | Pixel pan p50 | Ordinary p95 | Pixel pan p95 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Off | 1.95 | 0.40 | 2.10 | 0.45 |
+| 1.5 | Off | 2.75 | 0.40 | 3.00 | 0.50 |
+| 2 | Off | 3.55 | 0.55 | 3.90 | 0.65 |
+| 2 | On | 4.05 | 1.30 | 4.45 | 1.55 |
+
+Each sample starts at synthetic pointer dispatch and ends after the session publishes the presented frame. The replay drives the controller's scheduled callback after submission within the same animation frame. It includes Wasm rendering, buffer transfer and the 2D canvas upload call. It excludes waiting for the next refresh, compositor work, the final exact draw and feature query calls. Picking enables index construction. The first moving frame establishes the grid. Each enabled trial reused the next 62 frames, compared with zero shifts in ordinary mode. All 32 settled canvas images matched fresh draws byte for byte. The Wasm export added 199 bytes before compression and 39 bytes with Node gzip level 9.
+
+### Reproduction
+
+Build the Wasm package, serve the repository root with TypeScript modules transpiled to JavaScript and open a blank page on that origin. Run the following in the browser console with the tab in the foreground. The page needs space for a 496 × 384 canvas.
+
+```js
+const { replay } = await import('/docs/measurements/map-session/pixel-pan.mjs');
+const wasm = await WebAssembly.compileStreaming(fetch('/packages/ml2drender/wasm/ml2drender_wasm.wasm'));
+for (let run = 0; run < 2; run++) {
+  for (const [ratio, picking] of [[2, false], [1.5, false], [1, false], [2, true]]) {
+    for (const enabled of [false, true, true, false]) {
+      console.log(await replay(wasm, ratio, enabled, picking));
+    }
+  }
+}
+```
+
+Run `node packages/ml2drender/tests/pixel-pan.ts` for retained versus fresh renders on the same grid, including fractional pixel ratios, picking, projection and the exact final camera. Run `node packages/ml2drender/tests/browser.ts` for drag, cancellation, lost capture, pinch and inertia handoff.
+
+## Labeled MapSession pans
+
+The point replay above can scroll the entire image even when picking is enabled. Berlin Bright has symbol layers above the vector map. The renderer places and draws the symbols on every move. It can scroll a separate background when queries are off. With queries on, the renderer needs the complete frame and its feature records and avoids retaining another copy. A missing canvas shift hint therefore does not tell us whether the renderer reused the background internally.
+
+The table gives median milliseconds from submission through synchronous presentation with an empty draw callback. It excludes the browser, GPU compositing, query calls and settlement. The last column measures the extra render without a pan hint when the drag ends. All 36 settled images matched the ordinary path byte for byte.
+
+| Berlin Bright | DPR | Queries | Ordinary | Pixel pan | Final exact render |
+| --- | ---: | --- | ---: | ---: | ---: |
+| All layers | 1 | Off | 1.61 | 0.65 | 1.44 |
+| All layers | 2 | Off | 3.52 | 1.18 | 3.44 |
+| All layers | 1 | On | 1.96 | 2.01 | 1.81 |
+| All layers | 2 | On | 3.98 | 4.07 | 3.72 |
+| No symbols | 1 | Off | 1.20 | 0.27 | 1.08 |
+| No symbols | 2 | Off | 2.74 | 0.44 | 2.66 |
+
+To reproduce the timing run at `72b7164`, use Node 26.13 on macOS arm64 with the SIMD Wasm build and the Berlin fixtures from [pan-symbols.ts](pan-symbols.ts). Use the same local tile URLs, Noto Sans Regular glyph fallback and 1× sprite fallback as that replay. For the controls, remove all symbol layers. Use two `createMapSession` instances per row with `immutable` and `reusePixelBuffer` enabled, `progressive` off, `symbolFadeDuration: 0` and `queryable` as listed.
+
+Start at the [Berlin center](../../examples/browser/replay/trajectory.ts) at z15.25 with a 496 × 384 CSS pixel viewport. Render the starting view once per pass. For each of the 63 moves in the [canvas replay](map-session/pixel-pan.mjs), derive the view with `transformMercatorView` from the starting view and the cumulative CSS displacement. Interleave the two sessions at each step, reversing their order on alternate passes. Advance each session clock by 16 ms per draw and supply `{ panOrigin: startView }` only for the moving frames of the pixel pan session. Render both again without a hint or submission and compare RGBA. Discard one warm-up pass and pool six passes (378 moves per mode and row).
+
+A separate Node CPU profile of the hinted DPR 2 runs used a Wasm build with function names (`CARGO_PROFILE_WASM_STRIP=false cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm`). Sample at 200 µs over 15 passes after warm-up, including the initial and final draws. With queries off, 29% of samples were in `draw_sdf_glyph_rot` and 7% included symbol placement. With queries on, 55% included `draw_fill`. These are sampling estimates for this scene. The two query modes use different rendering paths.

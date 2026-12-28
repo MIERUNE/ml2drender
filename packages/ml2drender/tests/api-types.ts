@@ -223,6 +223,7 @@ function browserHost(canvas: HTMLCanvasElement) {
   const session = createMapSession({ wasm });
   const presenter: CanvasPresenter = createCanvasPresenter(canvas);
   const controller: MapCanvasController = attachMapCanvas(session, canvas, {
+    pixelPan: true,
     onViewChange(next) { void next.zoom; },
     onResize(size) { void size.pixelRatio; },
   });

@@ -1634,7 +1634,13 @@ impl Renderer {
         let valid = center[1] >= h / 2.
             && center[1] <= start.world_size - h / 2.
             && (0..2).all(|i| ((center[i] - logical.center[i]) * ratio).abs() <= 0.5001);
-        self.set_view_inner(view, valid.then_some(pan));
+        // Snapped lines cost more to draw. Keep the exact view if no pixels could be reused.
+        let reusable = || {
+            let stop = self.scrollable_layers(view.zoom, true)?;
+            (stop == self.style.layers.len() || self.can_keep_background()).then_some(pan)
+        };
+        let fits = Self::fits_retained((w * ratio).round() as usize, (h * ratio).round() as usize);
+        self.set_view_inner(view, if valid && fits { reusable() } else { None });
     }
 
     fn set_view_inner(&mut self, view: View, pixel_pan: Option<tile::PixelPan>) {
@@ -1687,7 +1693,7 @@ impl Renderer {
         if let Some(old_t) = old_transform
             && self.projected.is_none()
             && let Some(shift) = self.scroll_blit_shift(&old_t)
-            && let Some(stop) = self.scrollable_layers()
+            && let Some(stop) = self.scrollable_layers(view.zoom, self.pixel_pan.is_some())
         {
             if stop == self.style.layers.len() {
                 self.retain_for_view = true;
@@ -1696,16 +1702,13 @@ impl Renderer {
                 {
                     let _ = self.try_scroll_blit(rf, scroll);
                 }
-            } else if !self.queries_enabled
-                && !self.seen_interactive_edit
+            } else if self.can_keep_background()
                 && (self.fades.is_some() || self.raster_fades.is_some())
                 && self.can_retain_pixels(
                     (view.width as f64 * view.pixel_ratio).round() as usize,
                     (view.height as f64 * view.pixel_ratio).round() as usize,
                 )
             {
-                // Edited and queryable maps need the full frame and its query
-                // records. Never pay for both copies.
                 let base = background
                     .filter(|b| b.stop == stop && b.pending.is_none())
                     .and_then(|mut b| {

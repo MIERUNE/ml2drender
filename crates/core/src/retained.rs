@@ -445,6 +445,11 @@ impl Renderer {
         (self.seen_interactive_edit || self.retain_for_view) && self.can_retain_pixels(w, h)
     }
 
+    /// At most 16 MiB of RGBA.
+    pub(super) fn fits_retained(w: usize, h: usize) -> bool {
+        w.saturating_mul(h) <= 4 * 1024 * 1024
+    }
+
     pub(super) fn can_retain_pixels(&self, w: usize, h: usize) -> bool {
         #[cfg(feature = "scene-capture")]
         if self.scene_capture {
@@ -458,7 +463,7 @@ impl Renderer {
             || self.active_warp().is_some()
             || w == 0
             || h == 0
-            || w.saturating_mul(h) > 4 * 1024 * 1024
+            || !Self::fits_retained(w, h)
             || !self.can_retain_transitions()
         {
             return false;
@@ -1082,10 +1087,10 @@ impl Renderer {
 
     /// How many layers can move with a whole-pixel pan. After the first
     /// symbol, only more symbols are allowed so a later opaque pass cannot
-    /// bake pixels into the background.
-    pub(super) fn scrollable_layers(&self) -> Option<usize> {
+    /// bake pixels into the background. `direct` pans are anchored to a gesture.
+    pub(super) fn scrollable_layers(&self, zoom: f64, direct: bool) -> Option<usize> {
         use expression::style::Paint;
-        let vis_ctx = self.eval_context(self.transform.zoom);
+        let vis_ctx = self.eval_context(zoom);
         let progressive = self.fades.is_some() || self.raster_fades.is_some();
         let mut stop = self.style.layers.len();
         let mut geometry = false;
@@ -1112,13 +1117,11 @@ impl Renderer {
                 }
                 LayerType::Circle => {}
                 LayerType::Fill => {
-                    if (self.transform.pan.is_none() && props.is_set(Paint::FillPattern))
-                        || props.is_set(Paint::FillRoundedCornerDistance)
-                    {
+                    if (!direct && props.is_set(Paint::FillPattern)) || props.is_set(Paint::FillRoundedCornerDistance) {
                         return None;
                     }
                     // Only direct pans anchor the outline tie break to the gesture.
-                    if progressive && self.transform.pan.is_none() {
+                    if progressive && !direct {
                         let aa = layer.paint(Paint::FillAntialias);
                         if !aa.is_constant() || aa.evaluate(&vis_ctx).is_truthy() {
                             return None;
@@ -1127,9 +1130,7 @@ impl Renderer {
                 }
                 LayerType::Line => {
                     // Direct pans compute stroke distances independently of clip edges.
-                    if (progressive && self.transform.pan.is_none())
-                        || props.is_set(Paint::LinePattern)
-                        || props.is_set(Paint::LineGradient)
+                    if (progressive && !direct) || props.is_set(Paint::LinePattern) || props.is_set(Paint::LineGradient)
                     {
                         return None;
                     }
@@ -1138,6 +1139,12 @@ impl Renderer {
             }
         }
         (geometry || stop == self.style.layers.len()).then_some(stop)
+    }
+
+    /// Whether pixels below the symbols may be kept apart from the frame. Edited and
+    /// queryable maps need the full frame and its query records. Never pay for both copies.
+    pub(super) fn can_keep_background(&self) -> bool {
+        !self.queries_enabled && !self.seen_interactive_edit
     }
 
     pub(super) fn pan_scroll(&self, old: &Transform, (sx, sy): (isize, isize)) -> Option<Scroll> {

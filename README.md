@@ -310,6 +310,15 @@ const map = attachMapCanvas(session, canvas, {
 Return the view you submitted last from `getView`. Without it, gestures start from the last displayed frame,
 which can still have the size from before a resize. Leave out `onViewChange` for a map without navigation.
 
+Set `pixelPan: true` in `attachMapCanvas` to reuse pixels during north-up Mercator drags and inertia.
+The application still receives the exact requested view. While moving, the displayed center can differ
+by up to half an output pixel per axis. Use the presented map for picking and projection. The controller
+redraws at the exact center when motion ends. The gain depends on the style. Pixels below the symbol
+layers are reused only if every symbol layer is above all other layers and feature queries are off.
+Otherwise a map with symbols is redrawn at its exact center, as without the option. So is an image of
+more than 4,194,304 output pixels, such as 1440 × 800 CSS pixels at a pixel ratio of 2.
+See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
+
 #### Skip unchanged sources
 
 Pass `sourceVersions: { points: version }` on a snapshot or an individual overlay to skip
