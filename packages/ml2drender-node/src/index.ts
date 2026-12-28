@@ -238,6 +238,11 @@ class NativeBackend implements Backend {
     if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(native);
   }
 
+  prepare(): void {
+    const native = this.#acquire();
+    this.#release(native);
+  }
+
   setImages(images: ImageSet | undefined): void {
     const native = this.#acquire();
     try {

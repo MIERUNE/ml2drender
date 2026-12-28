@@ -675,18 +675,21 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (request.composed && checkFragments) validateOverlays(backend, input, previous?.input);
       if (edits === null) {
         backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
-      } else if (edits.length || staged) {
-        // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
+      } else if (edits.length) {
         try {
-          backend.editLayers(edits.length ? serializeStylePatch(edits, backend.snapshot.revision) : '[]', edits);
+          backend.editLayers(serializeStylePatch(edits, backend.snapshot.revision), edits);
         } catch {
           // Edits also fail on a stale revision. Only the declaration itself may
           // decide the outcome, so check it as a new session would.
           // This also attributes the failure without validating it all on every paint change.
-          if (edits.length) checkBase();
+          checkBase();
           if (request.composed && !checkFragments) validateOverlays(backend, input, previous?.input);
           backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
         }
+      } else if (staged) {
+        // init() is lazy. Materialize a fresh core without fetching resources or invoking editLayers('[]').
+        if (backend.prepare) backend.prepare();
+        else backend.editLayers('[]', edits);
       }
       if (images !== (staged ? undefined : previous!.images)) {
         path = 'images';

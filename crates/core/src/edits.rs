@@ -149,6 +149,14 @@ impl Renderer {
     }
 
     fn apply_declarations(&mut self, edits: &[LayerEdit<'_>]) -> Result<(), Error> {
+        if edits.is_empty() {
+            return self
+                .style
+                .editor
+                .as_ref()
+                .map(|_| ())
+                .ok_or_else(|| Error::Style("invalid layer declarations".into()));
+        }
         let filtered = match &self.style.source_filters {
             Some(filters) => filters.apply_to_edits(edits, |id| {
                 let editor = self.style.editor.as_ref()?;
