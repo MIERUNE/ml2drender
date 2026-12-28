@@ -1350,7 +1350,9 @@ impl Renderer {
 
     /// Replace the style from a precompiled handle, reusing compatible cached resources.
     pub fn set_compiled_style(&mut self, compiled: &CompiledStyle) {
-        if self.style.sprites != compiled.style.sprites {
+        let sprites_changed = self.style.sprites != compiled.style.sprites;
+        let glyphs_changed = self.style.glyphs != compiled.style.glyphs;
+        if sprites_changed {
             // Match sync_pixel_ratio. An empty projected view leaves the
             // previous resource density active until the next usable camera.
             let cache = self.sprites.cache();
@@ -1395,9 +1397,18 @@ impl Renderer {
         self.glyph_urls.get_mut().clear();
         *self.glyph_plan.get_mut() = None;
         self.requested.get_mut().clear();
-        self.fades = None;
+        let mut symbol_fades = self.fades.take();
         let mut raster_fades = self.raster_fades.take();
         let mut transitions = std::mem::take(&mut self.paint_transitions);
+        let zoom = self.view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
+        let same_projection = self.style.globeness_with_state(zoom, self.global_state.as_ref())
+            == compiled.style.globeness_with_state(zoom, self.global_state.as_ref())
+            && self.style.is_identity_with_state(zoom, self.global_state.as_ref())
+                == compiled.style.is_identity_with_state(zoom, self.global_state.as_ref());
+        if sprites_changed || glyphs_changed || !same_projection {
+            symbol_fades = None;
+        }
+        let mut matched_layers: Option<HashMap<usize, usize>> = None;
         if transitions.clocked() {
             let ctx = self.eval_context(self.transform.zoom);
             let (layers, changes) = transition::style_changes(&self.style, &compiled.style, &ctx);
@@ -1413,10 +1424,33 @@ impl Renderer {
             transitions.replace_atmosphere(previous, next, compiled.style.transition, None, |a, b| {
                 a.evaluate(&ctx).structural_eq(&b.evaluate(&ctx))
             });
+            matched_layers = Some(layers);
         } else {
             transitions.settle();
             raster_fades = None;
         }
+        if let Some(fades) = &mut symbol_fades {
+            let ctx = self.eval_context(self.transform.zoom);
+            let layers = matched_layers.unwrap_or_else(|| {
+                let mut prev: HashMap<&str, &style::Layer> = HashMap::default();
+                for layer in &self.style.layers {
+                    prev.insert(layer.id(), layer);
+                }
+                let mut map = HashMap::default();
+                for layer in &compiled.style.layers {
+                    let Some(&before) = prev.get(layer.id()) else { continue };
+                    if before.layer_type() == layer.layer_type()
+                        && before.source() == layer.source()
+                        && before.source_layer() == layer.source_layer()
+                    {
+                        map.insert(before.index, layer.index);
+                    }
+                }
+                map
+            });
+            fades.remap(&self.style, &compiled.style, &layers, &retained_sources, &ctx);
+        }
+        self.fades = symbol_fades;
         self.paint_transitions = transitions;
         self.raster_fades = raster_fades;
         self.style = compiled.style.clone();
