@@ -148,7 +148,8 @@ class NativeBackend implements Backend {
       view, null, state ?? { globalState: null, featureState: null }, signal, async (native) => {
         if (frame) camera = native.screenCamera() ?? undefined;
         const pixels = await native.render(0);
-        attributions = JSON.parse(native.attributions());
+        const raw = native.attributions();
+        attributions = raw === '[]' ? [] : JSON.parse(raw);
         if (this.#queryable) index = native.takeFeatureIndex();
         return pixels;
       },
