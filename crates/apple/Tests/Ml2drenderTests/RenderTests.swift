@@ -187,6 +187,19 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(urls, ["test://points.geojson"])
     }
 
+    func testSourceFilters() async throws {
+        let box = LngLatBox(west: 130, south: 32, east: 150, north: 42, size: 64)
+        let drawn = try await MapRenderer(style: style, loadResource: loadPoints).render(box)
+        for (filter, same) in [(true, true), (false, false)] {
+            let renderer = try MapRenderer(style: style, loadResource: loadPoints, sourceFilters: json(["points": filter]))
+            let image = try await renderer.render(box)
+            XCTAssertEqual(image.data == drawn.data, same)
+        }
+        XCTAssertThrowsError(try MapRenderer(style: style, sourceFilters: json([]))) { XCTAssert(invalidArgument($0)) }
+        let invalid = try MapRenderer(style: style, loadResource: loadPoints, sourceFilters: json(["points": ["unknown"]]))
+        await assertThrows({ try await invalid.render(box) }, renderFailed)
+    }
+
     func testProjected() async throws {
         // Longitude/latitude: the point is in the middle of 130..150 E, 32..42 N.
         let datum: [String: Any] = ["ellipsoid": ["semi_major_axis": 6378137, "inverse_flattening": 298.257223563]]

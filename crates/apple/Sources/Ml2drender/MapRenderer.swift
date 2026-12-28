@@ -371,6 +371,7 @@ public actor MapRenderer {
 
     /// The style given to the renderer, for ``ProjectedRenderer/toStyle(tiles:)``.
     public nonisolated let style: Data
+    private let coreStyle: Data
     private let load: Loader
     private let ttl: TimeInterval
     private let tiles: TileRetention
@@ -382,13 +383,32 @@ public actor MapRenderer {
     private var lastTicket: UInt64 = 0
 
     /// Throws ``Ml2drenderError/invalidArgument(_:)`` if `style` is not a JSON object with a `layers` array.
-    public init(style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300, cacheTiles: TileRetention = .lru) throws {
+    /// `sourceFilters` is a JSON object of filters of vector and GeoJSON sources by source ID. Each is added to the
+    /// filter of every layer that draws the source, so a condition on the data need not be repeated in the style. A
+    /// filter is an expression, or one in the older syntax; `pitch`, `bearing`, `distance-from-center` and
+    /// `feature-state` are not available. Clusters are filtered like other features, once made. IDs the style does not
+    /// have are ignored. ``ProjectedRenderer/getTile(_:)`` and ``ProjectedRenderer/toStyle(tiles:)`` leave the data
+    /// and the style as they are.
+    public init(
+        style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300, cacheTiles: TileRetention = .lru,
+        sourceFilters: Data? = nil
+    ) throws {
         let json = try? JSONSerialization.jsonObject(with: style)
         guard let object = json as? [String: Any], object["layers"] is [Any] else {
             throw invalid("style must be a JSON object with a layers array")
         }
         guard cacheTTL == .infinity || (cacheTTL.isFinite && cacheTTL >= 0) else {
             throw invalid("cacheTTL must be a finite, non-negative number")
+        }
+        if let sourceFilters {
+            guard (try? JSONSerialization.jsonObject(with: sourceFilters)) is [String: Any] else {
+                throw invalid("sourceFilters must be a JSON object")
+            }
+            // A member of the style that the core reads them from. The style has at least `layers`.
+            let end = style.lastIndex(of: UInt8(ascii: "}"))!
+            coreStyle = style[..<end] + Data(#","ml2drender:source-filters":"#.utf8) + sourceFilters + Data("}".utf8)
+        } else {
+            coreStyle = style
         }
         self.style = style
         self.load = loadResource ?? defaultLoad
@@ -527,7 +547,7 @@ public actor MapRenderer {
         if let current {
             slot = current
         } else {
-            let core = try Core(style: String(decoding: style, as: UTF8.self))
+            let core = try Core(style: String(decoding: coreStyle, as: UTF8.self))
             // A core that discards buckets after each render drops them as soon as they are drawn.
             if ttl == 0 || tiles != .lru { core.setKeepBuckets(false) }
             slot = Slot(core: core, createdAt: now)

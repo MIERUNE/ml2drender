@@ -2,7 +2,7 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import {
   abortReason, type Backend, BaseMapRenderer, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions as CommonInitOptions, type RenderResult, styleJson, StyleSnapshot,
+  fetchResource, type InitOptions as CommonInitOptions, type RenderResult, sourceFiltersJson, styleJson, StyleSnapshot,
   type FeatureIndex, type FrameOptions, type ScreenCamera, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
@@ -580,6 +580,7 @@ class WasmBackend implements Backend {
   private readonly hostImages?: HostImages;
   private readonly shared?: WasmCache;
   private readonly reuseSprites: boolean;
+  readonly sourceFilters?: string;
   private readonly ttlMs: number;
   private readonly tiles: TileRetention;
   private readonly fadeDuration: number;
@@ -607,7 +608,9 @@ class WasmBackend implements Backend {
     reuseSprites = true,
     overlapGlyphs = false,
     ideographs?: { font: IdeographFont; glyphs: Ideographs },
+    sourceFilters?: string,
   ) {
+    this.sourceFilters = sourceFilters;
     this.shared = shared;
     this.reuseSprites = reuseSprites;
     this.loadGlyphs = loadGlyphs;
@@ -1473,7 +1476,8 @@ async function createBackend(
   if (shared !== undefined && !(shared instanceof WasmCache)) throw new TypeError('Use createCache() for cache.shared');
   // Renderers that keep resources have a WASM instance of their own.
   if (shared && ttlMs) throw new RangeError('cache.shared requires cache.ttlMs: 0');
-  const prepared = styleJson(style);
+  const sourceFilters = sourceFiltersJson(options);
+  const prepared = styleJson(style, sourceFilters);
   const snapshot = new StyleSnapshot(style);
   const reuseStyle = shared ? shared.reuseStyle && options.cache?.reuseStyle !== false : !!options.cache?.reuseStyle;
   const input = options.localGlyphs?.length
@@ -1501,7 +1505,7 @@ async function createBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
     shared, options.loadGlyphs, options.cache?.reuseSprites, options.overlapGlyphs,
-    ideographs,
+    ideographs, sourceFilters,
   );
 }
 

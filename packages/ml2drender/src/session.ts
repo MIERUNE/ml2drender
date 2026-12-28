@@ -336,7 +336,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (!edits?.length || editBase !== base) checkBase();
       if (checkFragments) validateOverlays(backend, input, previous?.input);
       if (edits === null) {
-        backend.setStyle(styleJson(next), new StyleSnapshot(next, !!input.overlays?.length));
+        backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
       } else if (edits.length || staged) {
         // init() is lazy. Even an empty batch validates a fresh core without fetching resources.
         try {
@@ -347,7 +347,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
           // This also attributes the failure without validating it all on every paint change.
           if (edits.length) checkBase();
           if (!checkFragments) validateOverlays(backend, input, previous?.input);
-          backend.setStyle(styleJson(next), new StyleSnapshot(next, !!input.overlays?.length));
+          backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
         }
       }
       if (images !== (staged ? undefined : previous!.images)) {
