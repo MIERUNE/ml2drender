@@ -251,7 +251,10 @@ function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Compo
   if (previous && sameGlobalState && sameFeatureState) {
     state = previous.state;
   } else if (previous && (sameGlobalState || sameFeatureState)) {
-    const partial = composeState(input, { global: !sameGlobalState, feature: !sameFeatureState });
+    // Both partial-update cases preserve scope order. Reuse only private, captured entries.
+    const prior = !sameFeatureState && overlays.length && Array.isArray(previous.state.featureState)
+      ? { input: previous.input, entries: previous.state.featureState } : undefined;
+    const partial = composeState(input, { global: !sameGlobalState, feature: !sameFeatureState }, prior);
     state = {
       globalState: sameGlobalState ? previous.state.globalState
         : coreState({ globalState: partial.globalState }, 'captured').globalState,
