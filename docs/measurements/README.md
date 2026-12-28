@@ -94,6 +94,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 ## Lines, fills, points and rasters
 
 - [Line drawing](line-drawing.md)
+- [Sampling repeated dashes on roads](dash-sampling.md)
 - [Wasm SIMD line profile on Americana](wasm-lines/README.md)
 - [Clipping thin line segments](thin-line-clipping.md)
 - [Skipping offscreen Mercator lines](mercator-line-clipping.md)
