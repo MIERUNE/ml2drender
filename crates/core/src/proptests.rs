@@ -573,6 +573,8 @@ proptest! {
                 radius: 40.0,
                 extent: 512.0,
                 generate_id: false,
+                identity: false,
+                promote_id: None,
                 properties: std::sync::Arc::from([]),
             },
         );

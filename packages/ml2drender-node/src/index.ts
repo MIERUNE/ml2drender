@@ -40,7 +40,10 @@ export type { MapOverlay } from '../../ml2drender/src/overlays.ts';
 export {
   createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
 } from '../../ml2drender/src/collector.ts';
-export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from '../../ml2drender/src/query.ts';
+export type {
+  ClusterFeature, ClusterLeavesOptions, FeatureGeometry, FeatureQueryOptions, FeatureQueryResult,
+  QueryGeometry, QueryPoint, RenderedFeature, SourceFeature, SourceQueryOptions, SourceQueryResult, SourceTarget,
+} from '../../ml2drender/src/query.ts';
 
 export type {
   Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,

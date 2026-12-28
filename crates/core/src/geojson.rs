@@ -86,7 +86,7 @@ type Parts = [Vec<GFeature>; 3];
 pub struct GeoJsonIndex {
     features: Rc<Parts>,
     options: Options,
-    cluster: Option<Rc<crate::supercluster::ClusterIndex>>,
+    cluster: Option<Arc<crate::supercluster::ClusterIndex>>,
     // Only features with no center-world geometry need a separately retained ID.
     hidden: Option<Rc<Vec<(usize, updates::Id)>>>,
     edits: Option<Box<updates::Rows>>,
@@ -261,13 +261,17 @@ impl GeoJsonIndex {
                     }
                 }
             }
-            Rc::new(crate::supercluster::ClusterIndex::new(points, o))
+            Arc::new(crate::supercluster::ClusterIndex::new(points, o))
         });
         GeoJsonIndex { features: Rc::new(features), options, cluster, hidden: None, edits: None }
     }
 
     pub fn maxzoom(&self) -> u8 {
         self.options.maxzoom
+    }
+
+    pub(crate) fn cluster(&self) -> Option<Arc<crate::supercluster::ClusterIndex>> {
+        self.cluster.as_ref().map(Arc::clone)
     }
 
     /// The tile `z/x/y` as a single vector tile layer with extent 8192.
