@@ -40,6 +40,20 @@ pub struct RasterParams {
 }
 
 impl RasterParams {
+    /// Default raster layer paint uniforms (`raster-opacity: 1`, neutral color, linear resampling).
+    pub const fn default_paint() -> RasterParams {
+        RasterParams {
+            opacity: 1.0,
+            brightness_low: 0.0,
+            brightness_high: 1.0,
+            saturation: 0.0,
+            contrast: 1.0,
+            spin: [1.0, 0.0, 0.0],
+            mag: Filter::Linear,
+            fade_duration: 300.0,
+        }
+    }
+
     pub fn new(layer: &Layer, ctx: &Ctx) -> Option<RasterParams> {
         let t = super::dummy_tile();
         let p = |n: crate::expression::style::Paint| ctx.paint(layer, n, None, &t);
@@ -1446,5 +1460,30 @@ mod tests {
                 assert!(std::ptr::eq(l1, l2) && f1 == f2, "mismatch at rho2={rho2}");
             }
         }
+    }
+
+    #[test]
+    fn default_paint_matches_parsed_raster_layer() {
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version": 8,
+            "sources": { "r": { "type": "raster", "tiles": ["https://example.invalid/{z}/{x}/{y}.png"] } },
+            "layers": [{ "id": "r", "type": "raster", "source": "r" }]
+        }));
+        let r = crate::Renderer::new(
+            r#"{"version":8,"sources":{"r":{"type":"raster","tiles":["https://example.invalid/{z}/{x}/{y}.png"]}},"layers":[{"id":"r","type":"raster","source":"r"}]}"#,
+            crate::View::tile(0, 0, 0, 256),
+        )
+        .unwrap();
+        let parsed = RasterParams::new(&style.layers[0], &r.ctx()).unwrap();
+        let default = RasterParams::default_paint();
+        assert_eq!(default.opacity, parsed.opacity);
+        assert_eq!(default.brightness_low, parsed.brightness_low);
+        assert_eq!(default.brightness_high, parsed.brightness_high);
+        assert_eq!(default.saturation, parsed.saturation);
+        assert_eq!(default.contrast, parsed.contrast);
+        assert_eq!(default.spin, parsed.spin);
+        assert!(matches!((default.mag, parsed.mag), (Filter::Linear, Filter::Linear)));
+        assert_eq!(default.fade_duration, parsed.fade_duration);
+        assert!(default.neutral_color());
     }
 }
