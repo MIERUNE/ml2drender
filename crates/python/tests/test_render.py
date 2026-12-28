@@ -552,6 +552,91 @@ class TestStateOverrides(unittest.IsolatedAsyncioTestCase):
                 view, feature_state=[ml2drender.FeatureState(source="g", id=float("nan"), state={})]
             )
 
+    async def test_fetch_error_and_cancellation_preserve_cached_tiles(self):
+        calls: list[str] = []
+        fail_next = False
+        cancel_gate = asyncio.Event()
+        started = asyncio.Event()
+
+        async def loader(url: str):
+            calls.append(url)
+            if url == "test://1/1/0":
+                if fail_next:
+                    raise OSError("transient 500")
+                started.set()
+                await cancel_gate.wait()
+
+        style = copy.deepcopy(STYLE)
+        style["sources"]["points"] = {"type": "vector", "tiles": ["test://{z}/{x}/{y}"]}
+        style["layers"] = [{**STYLE["layers"][1], "source-layer": "points"}]
+        renderer = ml2drender.MapRenderer(style, loader)
+
+        # Warm tile 1/0/0 into the live renderer cache.
+        await renderer.render_tile(tile(1, 0, 0, 512))
+        self.assertEqual(calls, ["test://1/0/0"])
+
+        # A transient loader error on tile 1/1/0 must not evict tile 1/0/0.
+        fail_next = True
+        with self.assertRaises(OSError):
+            await renderer.render_tile(tile(1, 1, 0, 512))
+        await renderer.render_tile(tile(1, 0, 0, 512))
+        self.assertEqual(calls, ["test://1/0/0", "test://1/1/0"])
+
+        # Cancelling tile 1/1/0 mid-flight must not evict tile 1/0/0 either.
+        fail_next = False
+        task = asyncio.create_task(renderer.render_tile(tile(1, 1, 0, 512)))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await renderer.render_tile(tile(1, 0, 0, 512))
+        self.assertEqual(calls, ["test://1/0/0", "test://1/1/0", "test://1/1/0"])
+
+    async def test_to_style_resolves_ref_layers_and_optional_sources(self):
+        datum = {
+            "type": "GeodeticReferenceFrame",
+            "name": "WGS 84",
+            "ellipsoid": {"name": "WGS 84", "semi_major_axis": 6378137, "inverse_flattening": 298.257223563},
+        }
+        longlat = {"type": "GeographicCRS", "name": "WGS 84", "datum": datum}
+        style = {
+            "version": 8,
+            "sources": {
+                "pts": {"type": "geojson", "data": {"type": "FeatureCollection", "features": []}},
+                "vid": {
+                    "type": "video",
+                    "urls": ["https://example.com/v.mp4"],
+                    "coordinates": [[0, 1], [1, 1], [1, 0], [0, 0]],
+                },
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#fff"}},
+                {"id": "parent", "type": "circle", "source": "pts", "paint": {"circle-color": "#f00"}},
+                {"id": "child", "ref": "parent", "paint": {"circle-color": "#00f"}},
+                {"id": "vid-parent", "type": "raster", "source": "vid"},
+                {"id": "vid-child", "ref": "vid-parent", "paint": {"raster-opacity": 0.5}},
+            ],
+        }
+        out = (
+            ml2drender.MapRenderer(style)
+            .projected(ml2drender.Crs(longlat, name="longlat"))
+            .to_style(lambda src: f"https://example.com/{src}/{{z}}/{{x}}/{{y}}.pbf")
+        )
+        ids = [layer["id"] for layer in out["layers"]]
+        self.assertEqual(ids, ["bg", "parent", "child"])
+        self.assertEqual(out["layers"][2]["source"], "pts")
+        self.assertEqual(out["layers"][2]["source-layer"], "pts")
+        self.assertNotIn("ref", out["layers"][2])
+        self.assertEqual(out["layers"][2]["paint"], {"circle-color": "#00f"})
+
+        no_sources = {"version": 8, "layers": [{"id": "bg", "type": "background"}]}
+        out_empty = (
+            ml2drender.MapRenderer(no_sources)
+            .projected(ml2drender.Crs(longlat, name="longlat"))
+            .to_style(lambda src: src)
+        )
+        self.assertEqual(out_empty["sources"], {})
+
 
 if __name__ == "__main__":
     unittest.main()
