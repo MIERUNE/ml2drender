@@ -1,0 +1,19 @@
+# The macOS jobs of main, apart from ci.yml because macOS runners can take an hour to start.
+name: CI (macOS)
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A run finishes, and only the newest push waits behind it.
+concurrency:
+  group: ci-macos
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      runners: macos
