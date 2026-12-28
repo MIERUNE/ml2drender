@@ -189,15 +189,26 @@ function renameSource<T extends { source: string }>(item: T, scope: string): T {
   return { ...item, source: name(scope, item.source) };
 }
 
-export function composeState(input: MapSnapshot) {
+export function composeState(
+  input: MapSnapshot,
+  parts: { global: boolean; feature: boolean } = { global: true, feature: true },
+) {
   if (!input.overlays?.length) return input;
-  const globalState: Record<string, unknown> = Object.create(null);
-  const featureState: FeatureState[] = [];
+  const globalState: Record<string, unknown> | undefined = parts.global ? Object.create(null) : undefined;
+  const featureState: FeatureState[] | undefined = parts.feature ? [] : undefined;
   function add(scope: string, fragment: MapSnapshot | MapOverlay) {
-    validateState(fragment);
-    append(globalState, scope, fragment.globalState);
-    for (const entry of fragment.featureState ?? []) {
-      featureState.push(scope || entry.source.startsWith('@') ? scoped(entry, scope, renameSource) : entry);
+    if (globalState && featureState) {
+      validateState(fragment);
+    } else if (globalState) {
+      validateState({ globalState: fragment.globalState });
+    } else if (featureState) {
+      validateState({ featureState: fragment.featureState });
+    }
+    if (globalState) append(globalState, scope, fragment.globalState);
+    if (featureState) {
+      for (const entry of fragment.featureState ?? []) {
+        featureState.push(scope || entry.source.startsWith('@') ? scoped(entry, scope, renameSource) : entry);
+      }
     }
   }
   add('', input);
