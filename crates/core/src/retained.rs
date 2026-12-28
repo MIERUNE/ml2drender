@@ -321,7 +321,7 @@ impl Renderer {
     }
 
     pub(super) fn dirty_region_eligible(&self, w: usize, h: usize) -> bool {
-        (self.seen_interactive_edit || self.retain_for_pan) && self.can_retain_pixels(w, h)
+        (self.seen_interactive_edit || self.retain_for_view) && self.can_retain_pixels(w, h)
     }
 
     pub(super) fn can_retain_pixels(&self, w: usize, h: usize) -> bool {
