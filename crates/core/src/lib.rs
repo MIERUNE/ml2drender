@@ -71,7 +71,7 @@ pub use symbol::{
 pub mod reproject;
 
 use hash::HashMap;
-use retained::{PanBackground, RetainedFrame, scroll_pixels};
+use retained::{PanBackground, RetainedFrame, Scroll};
 use serde_json::Value as J;
 use source::{
     CompiledSource, Data, LayerRequirements, Source, SourceKind, TileData, TileJson, promoted_key, property_keys_cover,
@@ -1626,13 +1626,9 @@ impl Renderer {
             if stop == self.style.layers.len() {
                 self.retain_for_pan = true;
                 if let Some(rf) = saved_rf
-                    && ((self.fades.is_none()
-                        && self.raster_fades.is_none()
-                        && old_t.pan.is_none()
-                        && self.transform.pan.is_none())
-                        || self.progressive_pan_matches(&old_t, shift))
+                    && let Some(scroll) = self.pan_scroll(&old_t, shift)
                 {
-                    let _ = self.try_scroll_blit(rf, shift);
+                    let _ = self.try_scroll_blit(rf, scroll);
                 }
             } else if !self.queries_enabled
                 && !self.seen_interactive_edit
@@ -1644,10 +1640,15 @@ impl Renderer {
             {
                 // Edited and queryable maps need the full frame and its query
                 // records. Never pay for both copies.
-                let mut base = background
-                    .filter(|b| b.stop == stop && b.shift.is_none() && self.progressive_pan_matches(&old_t, shift))
-                    .unwrap_or_else(|| Box::new(PanBackground { stop, pixels: Vec::new(), shift: None }));
-                base.shift = Some(shift);
+                let base = background
+                    .filter(|b| b.stop == stop && b.pending.is_none())
+                    .and_then(|mut b| {
+                        b.pending = Some(self.pan_scroll(&old_t, shift)?);
+                        Some(b)
+                    })
+                    .unwrap_or_else(|| {
+                        Box::new(PanBackground { stop, pixels: Vec::new(), pending: Some(Scroll::new(shift)) })
+                    });
                 self.pan_background = Some(base);
             }
         }
@@ -3492,7 +3493,13 @@ impl Renderer {
                     l.layer_type() == &LayerType::Raster && !l.is_hidden(&self.eval_context(self.transform.zoom))
                 });
         if self.preview && !(glyph_wait && self.fades.as_ref().is_some_and(|f| f.waiting_for_glyphs)) {
+            // A new tile can introduce labels while all geometry is already
+            // available. Only the pixels below those labels remain valid.
+            let pan = self.pan_background.take();
             self.invalidate_frame();
+            if glyph_wait && self.transform.pan.is_some() {
+                self.pan_background = pan.filter(|base| !base.pixels.is_empty());
+            }
         }
         match now_ms {
             Some(ms) => self.paint_transitions.advance(ms),
@@ -3558,8 +3565,8 @@ impl Renderer {
             rf.pending = false;
         }
         let mut pan = self.pan_background.take().filter(|base| {
-            base.shift.is_some()
-                && !self.preview
+            base.pending.is_some()
+                && (!self.preview || self.glyph_preview)
                 && prepare.is_none()
                 && prefix.is_none()
                 && (animation.is_some() || raster_animation.is_some())
@@ -3669,11 +3676,11 @@ impl Renderer {
         let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
         let mut frame = FrameTiles::default();
         if let Some(base) = &mut pan
-            && let Some((sx, sy)) = base.shift.take()
+            && let Some(scroll) = base.pending.take()
             && !base.pixels.is_empty()
         {
             debug_assert_eq!(base.pixels.len(), w * h);
-            let dirty = scroll_pixels(&mut base.pixels, w, h, sx, sy);
+            let dirty = scroll.apply(&mut base.pixels, w, h);
             let mut surface = render::raster::Target::from_pixels(w, h, std::mem::take(&mut base.pixels));
             self.paint_regions(
                 &mut surface,
