@@ -115,4 +115,51 @@ try {
   ref.dispose();
   reused.dispose();
 }
+
+// 6. Encoding a clean retained frame reads straight from Wasm linear memory without
+//    growing it by another framebuffer, while falling back if JS mutates the pixels or
+//    if a later frame / disposal supersedes it.
+{
+  let lastMem: WebAssembly.Memory | undefined;
+  const origInst = WebAssembly.instantiate;
+  WebAssembly.instantiate = (async (mod: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+    const res = await (origInst as unknown as (m: WebAssembly.Module, i?: WebAssembly.Imports) => Promise<WebAssembly.Instance>)(mod, imports);
+    lastMem = res.exports.memory as WebAssembly.Memory;
+    return res;
+  }) as typeof WebAssembly.instantiate;
+  const encSession = createMapSession({ wasm, immutable: true, cache: { ttlMs: Infinity } });
+  try {
+    const view: View = { center: [0, 0], zoom: 12, width: 1024, height: 1024, margin: 0 };
+    assert.equal((await encSession.submit({ style: dotStyle(0), view })).status, 'applied');
+    await encSession.render();
+    assert.equal((await encSession.submit({ style: dotStyle(10), view })).status, 'applied');
+    const f1 = await encSession.render();
+    assert.ok(f1 && lastMem);
+
+    const beforePng = lastMem.buffer.byteLength;
+    const png1 = await f1.image.toPng();
+    assert.equal(lastMem.buffer.byteLength, beforePng, 'retained toPng must not grow Wasm memory by another 4 MiB');
+    const webp1 = await f1.image.toWebp();
+    const jpeg1 = await f1.image.toJpeg(80);
+    assert.ok(png1.byteLength > 0 && webp1.byteLength > 0 && jpeg1.byteLength > 0);
+
+    // Mutating JS pixels must bypass the retained fast path and encode the mutated image.
+    const saved = f1.image.data[0]!;
+    f1.image.data[0] = saved ^ 0xff;
+    const pngMut = await f1.image.toPng();
+    assert.notDeepEqual(pngMut, png1);
+    f1.image.data[0] = saved;
+    assert.deepEqual(await f1.image.toPng(), png1);
+
+    // After rendering a newer frame, encoding the older frame still produces f1's exact bytes.
+    assert.equal((await encSession.submit({ style: dotStyle(25), view })).status, 'applied');
+    const f2 = await encSession.render();
+    assert.ok(f2);
+    assert.deepEqual(await f1.image.toPng(), png1);
+    assert.notDeepEqual(await f2.image.toPng(), png1);
+  } finally {
+    encSession.dispose();
+    WebAssembly.instantiate = origInst;
+  }
+}
 console.log('ok: reuse-pixel-buffer');
