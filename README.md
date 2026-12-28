@@ -71,12 +71,11 @@ canvas.getContext('2d')!.putImageData(new ImageData(image.data, image.width, ima
 `sourceFilters` hides features of a vector or GeoJSON source in every layer, without changing the layers' own filters. For example, draw [OpenHistoricalMap](https://www.openhistoricalmap.org/) in a given year:
 
 ```ts
-const year = ["global-state", "year"];
 const renderer = await MapRenderer.init(style, {
   sourceFilters: {
     osm: ["all", // the ID of the source in the style
-      ["any", ["!", ["has", "start_decdate"]], ["<=", ["get", "start_decdate"], year]],
-      ["any", ["!", ["has", "end_decdate"]], [">", ["get", "end_decdate"], year]],
+      ["any", ["!", ["has", "start_decdate"]], ["<=", ["get", "start_decdate"], ["global-state", "year"]]],
+      ["any", ["!", ["has", "end_decdate"]], [">", ["get", "end_decdate"], ["global-state", "year"]]],
     ],
   },
 });
@@ -635,7 +634,7 @@ A `RenderedImage` has:
 - `width` and `height`.
 - `data`: row-major RGBA pixels in a `Uint8ClampedArray`.
 - `attributions` holds individual `{ source, html }` entries for this image. A session overlay also supplies its `scope`.
-- `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). WebP is about 30% smaller than PNG.
+- `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). For vector maps WebP is about half the size of PNG.
 - `toJpeg(quality)`: a promise of a JPEG. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
 
 Don't modify `data` until an encoder's promise resolves.
