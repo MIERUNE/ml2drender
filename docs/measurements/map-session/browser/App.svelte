@@ -160,7 +160,7 @@
     <div><h2>Frame timings <span>ms</span></h2><p>90 frames per thread · 800 × 480 px · pan, zoom and switch base</p></div>
     <button class="compare" disabled={testing || failed || status !== 'Ready'} onclick={compare}>{testing ? 'Measuring…' : 'Compare threads'}</button>
   </section>
-  <p><a href="?edits">Run the single-point edit benchmark →</a></p>
+  <p><a href="?edits">Single-point edits</a> · <a href="?startup">First-frame transfer</a></p>
   <div class="results">
     <table><thead><tr>{#each ['Thread','Submit','Render','Other','Upload','Total p50','Total p95','UI p95'] as label}<th>{label}</th>{/each}</tr></thead>
       <tbody>

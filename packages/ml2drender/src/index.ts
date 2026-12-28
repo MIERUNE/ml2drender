@@ -158,6 +158,7 @@ interface WasmExports extends CacheExports {
   style_free(handle: number): void;
   renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
+  renderer_new_checked?: WasmExports['renderer_new'];
   renderer_set_view(handle: number, ...view: ViewArgs): void;
   renderer_set_pixel_pan?(handle: number, lng: number, lat: number, zoom: number, width: number, height: number,
     pixelRatio: number, originLng: number, originLat: number, dx: number, dy: number): void;
@@ -835,6 +836,13 @@ class WasmBackend implements Backend {
     this.validate('validate_overlay', json);
   }
 
+  initializeValidated(): boolean {
+    const create = this.wasm.renderer_new_checked;
+    if (!create || this.core || !this.ttlMs || this.sourceFilters || !(this.style instanceof Uint8Array)) return false;
+    this.core = this.guardWasm(() => this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], new Map(), new Set(), create));
+    return true;
+  }
+
   validateStyle(json: string): void {
     this.validate('validate_style', json);
   }
@@ -1478,13 +1486,15 @@ class WasmBackend implements Backend {
     return batches.map(batch => waitFor(batch, signal, () => core.pendingGlyphs.delete(batch)));
   }
 
-  private createCore(args: ViewArgs, pending: Requests, pendingGlyphs: GlyphRequests): Core {
+  private createCore(
+    args: ViewArgs, pending: Requests, pendingGlyphs: GlyphRequests, create = this.wasm.renderer_new,
+  ): Core {
     const style = this.style;
     const w = this.wasm;
     const scope = this.shared?.acquire(w, this.clock());
     let handle: number;
     if (style instanceof Uint8Array) {
-      handle = this.withBytes(style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
+      handle = this.withBytes(style, (ptr, len) => create(ptr, len, ...args));
     } else {
       // A local font table belongs to just this renderer. Composed overlays
       // that could not be replayed as edits must also stay out of shared storage.
