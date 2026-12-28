@@ -7,14 +7,22 @@ func lastError() -> String { String(cString: ml2d_last_error()) }
 
 /// The bytes of `text` for a call that takes a pointer and a length.
 func withUTF8<T>(_ text: String, _ body: (UnsafePointer<UInt8>?, Int) throws -> T) rethrows -> T {
-    try Array(text.utf8).withUnsafeBufferPointer { try body($0.baseAddress, $0.count) }
+    var text = text
+    return try text.withUTF8 { try body($0.baseAddress, $0.count) }
 }
 
 /// Takes ownership of `bytes`; a null pointer is the error `ml2d_last_error` names.
 func take(_ bytes: Ml2dBytes, _ error: (String) -> Ml2drenderError = Ml2drenderError.renderFailed) throws -> Data {
     guard let ptr = bytes.ptr else { throw error(lastError()) }
-    defer { ml2d_bytes_free(bytes) }
-    return Data(bytes: ptr, count: bytes.len)
+    // Empty Rust slices can have a dangling, non-null pointer.
+    guard bytes.len > 0 else {
+        ml2d_bytes_free(bytes)
+        return Data()
+    }
+    // The boxed slice belongs to this result independently of the renderer.
+    return Data(bytesNoCopy: ptr, count: bytes.len, deallocator: .custom { buffer, count in
+        ml2d_bytes_free(Ml2dBytes(ptr: buffer.assumingMemoryBound(to: UInt8.self), len: count))
+    })
 }
 
 /// A checked view, as the core takes it: a Mercator camera, or a box of a CRS (`projected`) turned around its

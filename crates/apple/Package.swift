@@ -9,6 +9,6 @@ let package = Package(
     targets: [
         .binaryTarget(name: "Ml2drenderFFI", path: "Ml2drenderFFI.xcframework"),
         .target(name: "Ml2drender", dependencies: ["Ml2drenderFFI"]),
-        .testTarget(name: "Ml2drenderTests", dependencies: ["Ml2drender"]),
+        .testTarget(name: "Ml2drenderTests", dependencies: ["Ml2drender", "Ml2drenderFFI"]),
     ]
 )
