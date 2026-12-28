@@ -6,13 +6,43 @@ status: draft
 
 # Core cleanup, hotspots and binding drift
 
-After a series of rapid interactive-rendering and optimization changes, where have correctness hazards, avoidable allocations, redundant evaluations and cross-binding drift accumulated across the codebase, and in what order should they be cleaned up without regressing cold rendering or Wasm size?
+Which renderer and binding changes still need a correctness check or a measurement before the next refactor?
 
-This issue records a codebase-wide audit conducted at revision `1c1751f` (and updated against `671f41c` after `#418` and `#423`) across `crates/core`, `crates/wasm`, `packages/ml2drender`, `crates/napi`, `crates/python` and `crates/apple`. It complements [spatial invalidation](spatial-invalidation.md), [source abstraction](source-abstraction.md) and [ADR 0007](../decisions/0007-host-bindings.md) with concrete, locally verifiable cleanup batches. Line numbers below refer to `1c1751f`.
+## Current status
 
-## Priority 0: correctness and cache-integrity hazards
+The original audit covered `1c1751f` and `671f41c`. The table tracks the changes merged through `e574407`. The historical findings below use the old line numbers and describe behavior at the time of the audit.
 
-These items can silently discard caches, produce wrong occlusion or leave stale entries behind today and should be fixed before further feature work lands on top of them.
+| Area | Landed | Remaining work |
+| --- | --- | --- |
+| Frame retention | #418 added integer pans, #423 preserved raster fades on empty redraws, #426 shared vector drawing and reused DEM inputs, and #442 moved renderer tests out of `lib.rs`. | Keep the full draw and partial redraw paths in agreement when extending a layer type. Check both picking modes. |
+| Source lifetime | #424 kept downloads across inline edits. #438 fixed stale export geometry and #439 removed stale expiry and slice records. | Track the typed source and tile invalidation work in [#459](https://github.com/MIERUNE/ml2drender/pull/459) separately from frame reuse. Check tile retention across source replacement. |
+| Drawing and picking | #429 fixed projected DEM occlusion and reduced scratch storage. #435 shared symbol ordering, #443 unified full and subset indexing, and #448 shared projected tile lookup and Jacobian helpers. | Verify packed and unpacked paths against the same edited-line query cases. Check color-relief stops and scene capture at the antimeridian separately. |
+| Bindings | #431 added Node disposal. #437 addressed Python and Apple cancellation and ref layers. #457 fixed Node worker lifetime and cancellation. #425 and #454 reused projection parsing. | Compare the camera helpers across bindings on the same extents, rounding boundaries and margins before moving them. |
+| Runtime cost | #428 reduced allocations and constant evaluation. #430 kept unrelated glyph plans, #445 deferred heatmap buffers, #447 reduced boundary copies, and #452 reused scratch and streamed query JSON. | Measure symbol layout scan creation across tiles before changing the lifetime of a scan. Check whether departed tiles still contribute to progressive previews. |
+| Structure and size | #451 split reprojection code and moved `TileMatrixSet` into the projection crate. #434 and #446 reduced Wasm size. | Use the [Wasm measurements](../measurements/wasm-functions.md) and paired render times to evaluate further changes. |
+
+## Frame invalidation
+
+After #464 the settled frame shares straight RGBA pixels with the host. The next edit copies them only if another owner still holds a snapshot. The scroll shift and dirty rectangles describe changes since the previous output.
+
+`crates/core/src/retained.rs` owns the settled frame, bounded edit bookkeeping, integer scroll reuse and partial redraw. The caller still controls the camera, resource delivery and the full draw. [ADR 0004](../decisions/0004-reactivity.md) describes the host contract.
+
+- A camera or scene change discards the prepared base, retained pixels and placement. An eligible integer pan can save the old frame and reuse the overlap after the camera change.
+- A glyph delivery keeps an eligible base below the first symbol. A URL that also changes scene content requires full invalidation.
+- GeoJSON and feature-state edits share the fallback to a full draw when any edit cannot be bounded. A state-dependent size requires both the old and the new painted extent.
+- A partial draw requires compatible dimensions, animation state and picking data. If symbol placement cannot be updated safely, the renderer discards the old frame and draws again.
+
+The [paired Wasm replay](../measurements/vector-draw.md) covers full redraws, integer pans and geometry edits. The native tests also exercise the rectangle budget, the query index fallback and stale feature-state revisions.
+
+## Next check
+
+`RawLines` stores plain points and an optional packed path. A projected bucket with packed points leaves the plain vector empty. Keep unpacking behind a common path reader and verify that rendering and indexing see the same edited vertices, including exceptional coordinates. Compare ordinary Mercator timing as well as projected views before adopting a new representation.
+
+## Historical audit
+
+### Priority 0: correctness and cache-integrity hazards
+
+The initial review flagged silent cache loss, wrong occlusion and stale entries.
 
 - **Progressive inline GeoJSON edits reinstantiate the Wasm module.** In `packages/ml2drender/src/session.ts` (L317-326), `previous.loading && base?.sources !== style.sources` compares the whole `sources` map by reference. Editing an inline GeoJSON source while remote tiles or glyphs are still arriving triggers `initialize()`, throwing away the live Wasm instance and every cached tile, glyph range and sprite. Check only whether remote (URL-backed) sources were removed or had their fetch configuration changed.
 - **Five missed cache clears across nine manual `Source` invalidation sites.** `Source` (`crates/core/src/lib.rs`, L273-308) exposes seven cache fields directly and dispatches on `ty: String` in 37 places. Call sites routinely omit subsets: `set_export_source` (L3558-3567) and `set_compiled_style` (L1732-1738) miss `buckets`, `last_used`, `slice_last_used` and `stale_tiles`; `Source::include_layer_inputs` (`crates/core/src/edits.rs`, L51-65) and `enable_feature_queries` (`crates/core/src/query.rs`, L48-56) miss `last_used` and `stale_tiles`; stale-tile refresh in `provide_resource` (`lib.rs`, L4797-4803) misses `slice_last_used`; and `Source::reuse_from` (`lib.rs`, L368-392) preserves `old.stale_tiles` even when `!can_reuse_tiles`. Replace `ty: String` with a typed enum and centralize invalidation into `clear_tiles()`, `clear_derived()` and `invalidate_tile(id)`.
@@ -20,11 +50,11 @@ These items can silently discard caches, produce wrong occlusion or leave stale 
 - **Python and Apple bindings drop the entire cached renderer on any fetch error or cancellation.** Unlike the Wasm and Node backends, `crates/python/python/ml2drender/__init__.py` (L604-608) and `crates/apple/Sources/Ml2drender/MapRenderer.swift` (L470-474) unconditionally reset `_current = None` / `current = nil` in their outer exception handlers. A single cancelled tile request during panning or a transient HTTP 500 evicts the compiled style and all cached tiles, glyphs and sprites. In the same two bindings, `toStyle()` also omits `ref` layer resolution (`api.ts`, L670-687), leaving child layers of replaced sources broken.
 - **Resolved in `#423` (`671f41c`):** `render_dirty_regions` previously dropped `RasterFades` history on offscreen edits (`rects.is_empty()`) and could retain frames during active raster crossfades. `#423` fixed both; the remaining redundant per-rect `resolve_fades` call when `rects.len() >= 2` is tracked under the dispatch cleanup in Priority 2.
 
-## Priority 1: clear CPU, allocation and memory hotspots
+### Priority 1: clear CPU, allocation and memory hotspots
 
 These are localized inefficiencies with straightforward fixes and no architectural ambiguity.
 
-### Rendering and geometry hot paths
+#### Rendering and geometry hot paths
 
 - **`GridIndex` O(N^2) per-query allocations.** `GridIndex::hit_test` and `hit_test_circle` (`crates/core/src/symbol/placement.rs`, L115-116, L154-155) allocate and zero-fill `vec![false; self.boxes.len()]` and `vec![false; self.circles.len()]` on every single collision query. Measured in #430: removing the lists makes no measurable difference with 24 label layers. Testing an entry twice has no side effects, so #430 drops them without a replacement.
 - **Feature-constant properties re-evaluated inside per-feature loops.**
@@ -43,7 +73,7 @@ These are localized inefficiencies with straightforward fixes and no architectur
   - `transition::state_changes` (`crates/core/src/transition.rs`, L477-493, L532-553) re-parses paint property names, deduplicates in O(K^2) and allocates a fresh `BTreeSet<String>` per property per layer instead of reusing `style.state_readers`.
   - `query.rs` (L95-99, L460-489) calls `Properties::to_object()` + `v.to_json()` and builds nested `Vec` geometries per hit solely to stream into `serde_json::Serializer`.
 
-### Wasm linear-memory and host-boundary overhead
+#### Wasm linear-memory and host-boundary overhead
 
 Wasm linear memory never shrinks, so transient multi-megabyte peaks permanently raise isolate footprint under the 128 MB Cloudflare Workers limit.
 
@@ -65,7 +95,7 @@ Wasm linear memory never shrinks, so transient multi-megabyte peaks permanently 
   - All four bindings call `TileMatrixSet::parse` from scratch on every `tileMatrix()` call (`crates/wasm/src/lib.rs`, L1029; `crates/napi/src/lib.rs`, L58; `crates/python/src/lib.rs`, L124; `crates/apple/src/lib.rs`, L274), and Python/Apple do not cache `unitAtZoomZero` or `Projection` handles.
   - Apple's `withUTF8` (`Core.swift`, L10-19) and Rust `text()` (`crates/apple/src/lib.rs`, L62-64) allocate two copies for every string argument, while `take()` copies full rendered/encoded buffers instead of using `Data(bytesNoCopy:deallocator:)`. Python (`__init__.py`, L570-571) re-sends and re-parses `set_global_state` and `set_feature_states` JSON on every fetch round.
 
-### Wasm binary size and monomorphization bloat
+#### Wasm binary size and monomorphization bloat
 
 At revision `1c1751f`, the production `wasm32-unknown-unknown` binary (`cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm`, with `+simd128` from `.cargo/config.toml` and `strip = true`) is **5,460,189 B raw / 1,900,728 B `gzip -9`**: `Code` accounts for 5,123,937 B (93.84% raw, 1,738,502 B `gzip -9`) and `Data` for 328,316 B (6.01% raw, 157,752 B `gzip -9`). A matching unstripped SIMD build (`CARGO_PROFILE_WASM_STRIP=none`, `Code` 5,123,987 B across 3,471 functions) breaks down by owning crate as `ml2drender` 37.2% (1,903 KB), `ml_style_vm` 18.8% (960 KB), `core` 15.7% (803 KB, dominated by `core::slice::sort` at 475.8 KB raw / ~131 KB gz across 390 functions and `core::ptr::drop_glue` at 163.6 KB), `hashbrown` 5.3% (269 KB, 107 `reserve_rehash` copies), `alloc` 4.3% (220 KB), image codecs (`image_webp`, `zune_jpeg`, `jpeg_encoder`, `png`, `miniz_oxide`, `fdeflate`, ~409 KB raw; `extra-encoders` ~91 KB raw / ~28 KB gz is already feature-gated), `serde_json` (~220 KB raw including generics) and `i_overlay` (190.2 KB raw / ~62.4 KB gz including 87 dedicated sort functions, used only by `crate::union` at `crates/core/src/lib.rs`, L1302).
 
@@ -74,7 +104,7 @@ At revision `1c1751f`, the production `wasm32-unknown-unknown` binary (`cargo bu
 - **Upstream `ml-style-vm` monomorphizations.** In [ml-style-vm](https://github.com/MIERUNE/ml-style-vm), `MatcherScan::evaluate_many` invokes `LayerScan::evaluate_batch` with two distinct closure pairs, emitting two ~29 KB copies of `LayerScan::batch_with_host` (67.9 KB raw / ~20 KB gz including closures), and `intl::nfd::decomposed` expands 5.4 KB of driftsort to sort combining marks (typically 2–4 elements, where a tiny insertion sort with `O(n)` counting-sort fallback is both smaller and faster). Tracked in `#434` (−154,488 B raw / −29,861 B `gzip -9` on `ml2drender_wasm.wasm`) and [ml-style-vm#220](https://github.com/MIERUNE/ml-style-vm/pull/220) (an additional −43,658 B raw / −12,126 B `gzip -9`; combined −198,146 B raw / −41,987 B `gzip -9`).
 - **Measured non-targets to leave alone.** Keep hot SIMD rasterization kernels (`x4::triangle`/`quad` 59 KB, `draw_sdf_glyph_*` 29.5 KB, `line::draw_feature` 35 KB) monomorphized, and let `render_inner` (75 KB), `render_dirty_regions` (53 KB) and `with_tiles` (15.8 KB) shrink naturally through Batch 4 dispatch unification. Keep `serde_json`'s `float_roundtrip` feature (`serde_json::lexical`, 33.2 KB raw / ~6.8 KB gz): it is also required by `ml-style-vm`, and disabling it fails the upstream `to-number/2-ary` and `to-number/basic` expression tests (`6.02e-23` parses as `6.019999999999999e-23`). Two other suspected dependency issues measured benign: `unicode-normalization` contributes only 79 B (`is_combining_mark`, no large table), and `miniz_oxide` 0.8 and 0.9 split cleanly across inflate (0.8) and deflate (0.9) without duplicating functions.
 
-## Priority 2: structural refactoring
+### Priority 2: structural refactoring
 
 These refactors reduce ongoing maintenance cost and prepare the core for [ADR 0008](../decisions/0008-source-access.md) and [ADR 0007](../decisions/0007-host-bindings.md) without introducing speculative public traits.
 
@@ -82,7 +112,7 @@ These refactors reduce ongoing maintenance cost and prepare the core for [ADR 00
 2. **Consolidate pixel-retention state machines and duplicated layer dispatch.** Four separate mechanisms hold premultiplied pixels or output reservations (`PreparedBase`, `Fades::background`, `RetainedFrame` and `FrameSpace`/`OutputReservation`) with inconsistent memory accounting. Likewise, `render_inner` (765 lines) and `render_dirty_regions` (278 lines) duplicate the `LayerType` draw switch and query/unpremultiply epilogues (including running `draw_raster` / `resolve_fades` per dirty rect), while `render/mod.rs` and `render/line.rs` duplicate `query_*` and `query_*_subset` loops and `render/dem.rs` duplicates scalar sampling loops.
 3. **Move shared host geometry and `toStyle` into `crates/core` and close binding parity gaps.** `tileView`, `fitLngLat`, `fitSize` and `toStyle` are hand-ported across TypeScript (`api.ts`), Python (`__init__.py`) and Swift (`MapRenderer.swift`), already producing behavioral drift (`ref` layers, `unitAtZoomZero` caching, error-handling semantics). Moving the pure calculations into `crates/core` keeps all four bindings aligned by construction. On the Node side, decoupling network fetches from the single `#queue` in `packages/ml2drender-node/src/index.ts` (L249-284) will restore concurrent fetch overlap matching Wasm, Python and Apple. Remaining binding parity gaps to track: Apple lacks `globalState` and `featureState`; Python and Apple lack `project`/`unproject`, `setStyle`/`editLayers`, `dispose`/`close` and `reuse_projected_views`.
 
-## Second audit
+### Second audit
 
 A separate audit of the same revision `1c1751f` confirmed several items above. Four pull requests address some of them:
 
@@ -103,21 +133,3 @@ It also found these items by reading the code. None has been measured or reprodu
 - **Tiles that left the view still trigger redraws.** Progressive renders keep the subscription of a departed tile. A tile from the previous zoom can still improve a preview, so clear only subscriptions whose tile no longer overlaps the view.
 
 One suspicion was wrong. Dirty rectangles evaluate `line-miter-limit` at the map zoom and buckets at the tile zoom, but this leaves no stale pixels: the 8-bit extrusion limits a join to about 2.03 times the half width, and the padding always allows 2.05.
-
-Next, split `lib.rs` after #426 merges.
-
-## Proposed execution batches and verification
-
-Execute the work in small, independently verifiable pull requests rather than one sweeping refactor:
-
-| Batch | Scope | Verification |
-| --- | --- | --- |
-| 1. Correctness & cache hygiene | `session.ts` progressive-load check, `SourceKind` + unified `Source` clear methods, `dem.rs` scalar occlusion check, Python/Apple cancellation & `toStyle` fixes (`RasterFades` offscreen/retention already landed in `#423`) | Regression unit tests for each bug, full `cargo test --locked`, JS/Python/Apple test suites |
-| 2. Core hot-path & memory wins | constant-paint hoisting (`draw_fill`, `LineBucket::capture`, patterns, thin lines), stack triangle clipping, `geojson.rs` Y-cull/`sqrt`, `Target::composite` clip, zero-clone unpremultiply, `Dem`/`heatmap`/`Mask` memory cuts, `Rc<PropertyPlan>`, `export_tile` / `transition` / `query` alloc cuts | Zero pixel diff across render-tests and interactive replays, paired Wasm timing & peak linear-memory comparison, cold first-render non-regression |
-| 3. Host boundary & session overhead | `withBytes` zero-len short-circuit, `provide_decoded` single-copy, `images.ts` dirty tracking, queued `submit()` capture fix, `overlays.ts` caching & fallback fixes, `CompiledStyle::check` single source parse, `TileMatrixSet`/`Projection` caching, Apple/Python FFI copy fixes | Paired session/tile replays, Wasm binary size check (raw and `gzip -9`), `pnpm -r typecheck` |
-| 4. Structural decomposition | Move `lib.rs` inline tests to submodules, extract `retained.rs` and `source.rs`, unify `render_inner`/`render_dirty_regions` dispatch, move shared binding geometry/`toStyle` into `crates/core`, Node concurrent fetches | Behavior-preserving diffs, full workspace + `wasm32-unknown-unknown` clippy `-D warnings`, cross-binding parity tests |
-| 5. Wasm binary size cuts | Erase closure generics in `collect_dirty_rects`/`collect_pass_items`/`FeatureIndex::symbols` and consolidate cold `core::slice::sort` instantiations (`#434`), plus upstream `ml-style-vm` (`LayerScan::batch_with_host` deduplication and `intl::nfd` small sort in `ml-style-vm#220`) | Stripped `ml2drender_wasm.wasm` raw and `gzip -9` diff, zero pixel diff across render-tests, paired Wasm render timing non-regression |
-
-## Next check
-
-Start with Batch 1 regression tests and fixes (progressive inline GeoJSON edits, `Source` cache clearing, projected DEM scalar occlusion, and Python/Apple cancellation/`toStyle`), then measure Batch 2's CPU and Wasm linear-memory savings on paired city-tile and 100k-feature replays before landing the structural splits in Batch 4. Batch 5's `symbol/draw.rs`, `query/symbol.rs`, cold-sort and upstream `ml-style-vm` Wasm size cuts do not conflict with Batch 4's `lib.rs` dispatch work and can proceed independently.

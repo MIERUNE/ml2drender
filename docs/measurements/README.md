@@ -28,6 +28,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 ## Map sessions and runtime changes
 
+- [Retained frames and partial redraws](vector-draw.md)
 - [Reactive map updates and React and Svelte bindings](reactive-map/README.md)
 - [Style updates at the TypeScript session boundary](structural-edits/session.md)
 - [Inline GeoJSON submissions and frame timings](structural-edits/geojson-submit.md)

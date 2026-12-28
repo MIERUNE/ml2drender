@@ -12,11 +12,11 @@ import type { StyleEdit } from './snapshot.ts';
 import { HostImages, isSimpleLosslessWebp } from './host-images.ts';
 import { recordUpdate } from './frame-update.ts';
 import { syncImages, type ImageSet } from './images.ts';
-import { brokenInstances, type CacheExports, type SharedCache, Styles, WasmCache } from './shared-cache.ts';
+import { brokenInstances, type CacheExports, type CacheOptions, type SharedCache, Styles, WasmCache } from './shared-cache.ts';
 
 export { getFrameUpdate, type FrameUpdate } from './frame-update.ts';
 export type { MapImage } from './images.ts';
-export { type CacheOptions, createCache, type SharedCache } from './shared-cache.ts';
+export type { CacheOptions, SharedCache } from './shared-cache.ts';
 
 export type {
   MapFrame, MapSession, MapSnapshot, PresentedMap, PresentedMapStore, SessionDiagnostic, SnapshotOptions, SubmitOutcome,
@@ -505,6 +505,20 @@ function sharedWasm(module: WebAssembly.Module | undefined): Promise<WasmExports
     instance = loading;
   }
   return instance;
+}
+
+/** Create a cache for renderers with `cache.ttlMs: 0`. Share one only when loaders return the same
+ * glyph and sprite bytes for the same URL. Use separate caches for different resource scopes. */
+export function createCache(options?: CacheOptions): SharedCache {
+  return new WasmCache(options, async (cache, glyphs, { font, codepoints }, pbf, module) => {
+    cache.assertOpen();
+    const w = await sharedWasm(module);
+    const contents = cache.acquire(w, performance.now());
+    if (!contents.glyphs) return false;
+    return withBytes(w, encoder.encode(glyphs), (urlPtr, urlLen) => withBytes(w, encoder.encode(font), (fontPtr, fontLen) =>
+      withBytes(w, packCodepoints(codepoints), (cpsPtr, cpsLen) => withBytes(w, pbf, (ptr, len) =>
+        !!w.glyph_cache_preload(contents.glyphs, urlPtr, urlLen, fontPtr, fontLen, cpsPtr, cpsLen, ptr, len)))));
+  });
 }
 
 /** Later loads get a new instance. */
