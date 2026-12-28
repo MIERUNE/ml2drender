@@ -463,6 +463,8 @@ export interface Backend extends CameraMath {
   readonly sourceFilters?: string;
   /** Apply a direct edit array or a revisioned session patch atomically. */
   editLayers(editsJson: string, captured?: readonly StyleEdit[]): void;
+  /** Materialize and validate a fresh lazy core without applying an empty edit batch. */
+  prepare?(): void;
   /** Apply a session's captured image set atomically and retain it for cache expiry. */
   setImages(images: ImageSet | undefined): void;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */

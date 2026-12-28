@@ -889,6 +889,24 @@ class WasmBackend implements Backend {
     });
   }
 
+  prepare(): void {
+    this.guardWasm(() => {
+      if (this.idleCore()) return;
+      const core = this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], new Map(), new Set());
+      let keep = false;
+      try {
+        if (this.ttlMs > 0 && !this.core) {
+          this.core = core;
+          keep = true;
+        } else {
+          this.retire();
+        }
+      } finally {
+        if (!keep && !brokenInstances.has(this.wasm)) this.wasm.renderer_free(core.handle);
+      }
+    });
+  }
+
   setImages(images: ImageSet | undefined): void {
     this.guardWasm(() => {
       const core = this.acquire([0, 0, 0, 0, 256, 256, 1, 0, 0]);
