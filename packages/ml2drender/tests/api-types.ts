@@ -1,8 +1,8 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  createCache, createMapSession, createMercatorMotion, fitMercatorBounds, MapRenderer, transformMercatorView,
-  type FeatureQueryResult, type FeatureState, type InitOptions, type LayerEdit, type MapImage, type RevisionToken,
-  type SessionDiagnosticCode, type View,
+  createCache, createMapSession, createMercatorMotion, createOverlayCollector, fitMercatorBounds, MapRenderer, transformMercatorView,
+  type FeatureQueryResult, type FeatureState, type InitOptions, type LayerEdit, type MapImage, type OverlayCollector,
+  type OverlayRegistration, type RevisionToken, type SessionDiagnosticCode, type View,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
@@ -183,3 +183,19 @@ async function sharedRender(style: StyleSpecification) {
     r.dispose();
   }
 }
+
+function collectedOverlays() {
+  const collector: OverlayCollector = createOverlayCollector();
+  const reg: OverlayRegistration = collector.register(
+    { scope: 'pins', style: { sources: {}, layers: [] } },
+    { order: 1, key: 'pins' },
+  );
+  const stop = collector.subscribe(list => { void list.length; });
+  reg.set({ scope: 'pins', style: { sources: {}, layers: [] } });
+  const overlays = collector.getSnapshot();
+  stop();
+  reg.dispose();
+  collector.dispose();
+  return overlays;
+}
+void collectedOverlays;
