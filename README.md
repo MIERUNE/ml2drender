@@ -1005,8 +1005,13 @@ It uses the same glyph substitutions as the other street benchmarks.
 
 `node scripts/compare-wasm.ts before.wasm after.wasm` compares RGBA between
 two builds. It replays untimed camera and state updates on one renderer per
-build and compares each wait, including intermediate views. Use
-`--filter 'real-world/|feature-state/|zoom-history/'` to narrow the run.
+build and compares each wait, including intermediate views. The last view of
+each case is also drawn rotated, on a globe and in four map projections, and
+generated styles are redrawn while the state of a few features changes.
+Views that both builds reject with the same error are counted as `unsupported`.
+Cases run in parallel, by default on half of the CPU cores and at most six.
+Set `--jobs 2` to use less memory, and `--filter 'real-world/|redraw/'` to
+narrow the run.
 The GL JS reference images are checked separately by `pnpm test:render`.
 
 CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
