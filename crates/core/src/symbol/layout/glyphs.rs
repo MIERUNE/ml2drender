@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::hash::{FxHasher, HashMap};
 
 use super::super::arabic;
+use super::super::glyphs::Dependencies;
 use super::super::unicode;
 use super::bucket::{Resolved, SymbolFeature};
 use crate::expression::Value;
@@ -31,7 +32,7 @@ fn font_stack(font: &Value) -> Rc<str> {
     }
 }
 
-/// Text inputs shared by all features in a tile. Feature-dependent values are resolved later.
+/// Text inputs shared by all features at one layout zoom. Feature-dependent values are resolved later.
 #[derive(Default)]
 pub(super) struct LabelStyle {
     pub(super) has_text: bool,
@@ -201,7 +202,7 @@ impl<'a> IconInput<'a> {
 #[derive(Default)]
 pub struct GlyphPlan {
     pub previewed: bool,
-    pub dependencies: super::super::glyphs::Dependencies,
+    pub dependencies: Dependencies,
     pub labels: HashMap<(usize, RenderTile), Vec<SymbolFeature>>,
 }
 
@@ -245,27 +246,55 @@ pub(super) fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style:
         .collect()
 }
 
-/// Glyph ranges a tile's features need: `(font stack, range)`.
-pub fn glyph_dependencies(
-    layer: &Layer,
-    ctx: &Ctx,
-    tf: &TileFeatures,
-    out: &mut crate::symbol::glyphs::Dependencies,
-) -> Option<Vec<SymbolFeature>> {
-    let style = LabelStyle::new(layer, ctx, &tf.tile);
-    if !style.has_text || tf.layer.features.is_empty() {
-        return None;
+/// One layer's inputs for glyph collection. Adjacent tiles often share a layout
+/// zoom, but fallback tiles can change it during a single pass.
+pub(crate) struct GlyphScan<'a> {
+    layer: &'a Layer,
+    ctx: &'a Ctx<'a>,
+    zoom: Option<u8>,
+    style: LabelStyle,
+    check_vertical: bool,
+}
+
+impl<'a> GlyphScan<'a> {
+    pub(crate) fn new(layer: &'a Layer, ctx: &'a Ctx<'a>) -> Self {
+        Self { layer, ctx, zoom: None, style: LabelStyle::default(), check_vertical: false }
     }
-    let res = Resolved::new(layer, ctx, &tf.tile);
-    let keep_upright = ctx.layout(layer, crate::expression::style::Layout::TextKeepUpright, None, &tf.tile).is_truthy();
-    let allow_vertical = res.placement == "point"
-        && matches!(ctx.layout(layer, crate::expression::style::Layout::TextWritingMode, None, &tf.tile), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")));
-    let labels = prepare_labels(layer, ctx, tf, &style);
+
+    pub(crate) fn collect(&mut self, tf: &TileFeatures, out: &mut Dependencies) -> Option<Vec<SymbolFeature>> {
+        if tf.layer.features.is_empty() {
+            return None;
+        }
+        if self.zoom != Some(tf.tile.overscaled_z) {
+            self.zoom = Some(tf.tile.overscaled_z);
+            self.style = LabelStyle::new(self.layer, self.ctx, &tf.tile);
+            self.check_vertical = self.style.has_text && self.needs_vertical_forms(&tf.tile);
+        }
+        if !self.style.has_text {
+            return None;
+        }
+        let labels = prepare_labels(self.layer, self.ctx, tf, &self.style);
+        collect_codepoints(&labels, self.check_vertical, out);
+        Some(labels)
+    }
+
+    fn needs_vertical_forms(&self, tile: &RenderTile) -> bool {
+        use crate::expression::style::Layout;
+        let layout = |key: Layout| self.ctx.layout(self.layer, key, None, tile);
+        if layout(Layout::SymbolPlacement).as_str() == Some("point") {
+            // Point labels only need writing modes, independent of rotation and pitch.
+            matches!(layout(Layout::TextWritingMode), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")))
+        } else {
+            layout(Layout::TextKeepUpright).is_truthy() && Resolved::new(self.layer, self.ctx, tile).text_along_line()
+        }
+    }
+}
+
+fn collect_codepoints(labels: &[SymbolFeature], check_vertical: bool, out: &mut Dependencies) {
     // Code points by font stack: Latin-1 (0..256) in a 256-bit mask and higher code points
     // deduplicated by sort before updating the BTreeSets.
     let mut found: Vec<(&str, [u64; 4], Vec<u32>)> = Vec::new();
-    let check_vertical = (res.text_along_line() && keep_upright) || allow_vertical;
-    for ft in &labels {
+    for ft in labels {
         let Some(FeatureText { formatted: text, font_stack }) = &ft.text else { continue };
         // Vertical labels may swap punctuation for its vertical form.
         let vertical_forms =
@@ -323,5 +352,4 @@ pub fn glyph_dependencies(
             set.extend(extra);
         }
     }
-    Some(labels)
 }
