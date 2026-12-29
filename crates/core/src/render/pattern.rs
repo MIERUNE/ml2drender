@@ -1,8 +1,8 @@
 //! Image patterns (`*-pattern`): MapLibre's `get_pattern_pos` and pattern texture lookups.
 
-use super::{Ctx, EXTENT};
+use super::{Ctx, EXTENT, raster};
 use crate::expression::Value;
-use crate::image::Filter;
+use crate::image::{Filter, Level, Texture};
 use crate::sprite::StyleImage;
 use crate::tile::RenderTile;
 
@@ -84,11 +84,329 @@ pub fn display_size(img: &StyleImage) -> [f32; 2] {
 
 /// `texture(u_image, mix(tl / texsize, br / texsize, mod(v_pos, 1)))` on the padded image.
 pub fn sample_fill(img: &StyleImage, v_pos: [f32; 2]) -> [f32; 4] {
-    let (pw, ph) = img.pattern().size();
-    let (w, h) = (img.w as f32, img.h as f32);
-    let u = (1.0 + gmod(v_pos[0], 1.0) * w) / pw as f32;
-    let v = (1.0 + gmod(v_pos[1], 1.0) * h) / ph as f32;
-    img.pattern().sample(u, v, Filter::Linear, Filter::Linear, 0.0)
+    FillSampler::new(img, 1.0).sample_raw(v_pos)
+}
+
+/// Hoisted fill-pattern texture sampler: resolves the padded mip level and dimensions once per
+/// draw instead of per pixel.
+#[derive(Clone, Copy)]
+pub(super) struct FillSampler<'a> {
+    level: (&'a Level, Filter),
+    w: f32,
+    h: f32,
+    pw: f32,
+    ph: f32,
+    opacity: f32,
+}
+
+impl<'a> FillSampler<'a> {
+    #[inline]
+    pub(super) fn new(img: &'a StyleImage, opacity: f32) -> Self {
+        let tex = img.pattern();
+        let (pw, ph) = tex.size();
+        let level = tex.level(Filter::Linear, Filter::Linear, 0.0);
+        Self { level, w: img.w as f32, h: img.h as f32, pw: pw as f32, ph: ph as f32, opacity }
+    }
+
+    #[inline(always)]
+    pub(super) fn sample_raw(&self, v_pos: [f32; 2]) -> [f32; 4] {
+        let u = (1.0 + gmod(v_pos[0], 1.0) * self.w) / self.pw;
+        let v = (1.0 + gmod(v_pos[1], 1.0) * self.h) / self.ph;
+        Texture::sample_level(self.level.0, self.level.1, u, v)
+    }
+
+    #[inline(always)]
+    pub(super) fn shade(&self, v_pos: [f32; 2]) -> [f32; 4] {
+        let c = self.sample_raw(v_pos);
+        if self.opacity == 1.0 { c } else { c.map(|k| k * self.opacity) }
+    }
+
+    /// Shade a scanline run `xs` on row `y` with an affine pattern coordinate plane
+    /// `v(x, y) = row_v + gx * (x + 0.5 - p0x)`, repeating `count` times for overlapping polygons.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_run(
+        &self,
+        target: &mut raster::Target,
+        mask: Option<&raster::Mask>,
+        y: usize,
+        xs: std::ops::Range<usize>,
+        row_v: [f64; 2],
+        gx: [f64; 2],
+        p0x: f64,
+        count: usize,
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] simd: &SimdFillSampler<'a>,
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] k: &super::x4::K,
+    ) {
+        let (xs, mask) = match mask.and_then(|m| m.clip_run(y, xs.start, xs.end)) {
+            Some(run) => (run, None),
+            None => (xs, mask),
+        };
+        if xs.is_empty() || count == 0 {
+            return;
+        }
+        let row_base = y * target.w;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let row0_u = f64x2_splat(row_v[0]);
+            let gx0 = f64x2_splat(gx[0]);
+            let p0x_v = f64x2_splat(p0x);
+            let dx_lo_off = f64x2(0.5, std::hint::black_box(1.5));
+            let dx_hi_off = f64x2(2.5, std::hint::black_box(3.5));
+            let layer_v = u32x4_splat(target.layer as u32);
+            let mut x = xs.start;
+            let x1 = xs.end;
+            if gx[1] == 0.0 && simd.pw >= 2 && simd.ph >= 2 && simd.px.len() >= simd.pw * simd.ph {
+                // North-up scanline: vertical pattern coordinate is constant across the whole row.
+                let v_s = row_v[1] as f32;
+                let frac_v = v_s - v_s.floor();
+                let ty = 0.5 + frac_v * self.h;
+                let ty0 = ty.floor();
+                let fy = f32x4_splat(ty - ty0);
+                let yi = (ty0 as i32).clamp(0, simd.ph as i32 - 2) as usize;
+                let px_row0 = &simd.px[yi * simd.pw..(yi + 1) * simd.pw];
+                let px_row1 = &simd.px[(yi + 1) * simd.pw..(yi + 2) * simd.pw];
+                while x < x1 && row_base + x + 4 <= target.px.len() {
+                    let i = row_base + x;
+                    let n = (x1 - x).min(4) as u32;
+                    let mut keep = if n == 4 { simd.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
+                    if target.cull {
+                        let occ = super::x4::occlusion4(target, i);
+                        keep = v128_and(keep, u32x4_le(occ, layer_v));
+                    }
+                    if let Some(m) = mask {
+                        let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
+                        keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
+                    }
+                    if v128_any_true(keep) {
+                        let left = f64x2_splat(x as f64);
+                        let dx_lo = f64x2_sub(f64x2_add(left, dx_lo_off), p0x_v);
+                        let dx_hi = f64x2_sub(f64x2_add(left, dx_hi_off), p0x_v);
+                        let u_lo = f32x4_demote_f64x2_zero(f64x2_add(row0_u, f64x2_mul(gx0, dx_lo)));
+                        let u_hi = f32x4_demote_f64x2_zero(f64x2_add(row0_u, f64x2_mul(gx0, dx_hi)));
+                        let u = u32x4_shuffle::<0, 1, 4, 5>(u_lo, u_hi);
+                        let c = simd.sample_const_row4(u, px_row0, px_row1, fy, k);
+                        for _ in 0..count {
+                            super::x4::blend(target, i, c, keep);
+                        }
+                    }
+                    x += 4;
+                }
+            } else {
+                let row1_v = f64x2_splat(row_v[1]);
+                let gx1 = f64x2_splat(gx[1]);
+                while x < x1 && row_base + x + 4 <= target.px.len() {
+                    let i = row_base + x;
+                    let n = (x1 - x).min(4) as u32;
+                    let mut keep = if n == 4 { simd.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
+                    if target.cull {
+                        let occ = super::x4::occlusion4(target, i);
+                        keep = v128_and(keep, u32x4_le(occ, layer_v));
+                    }
+                    if let Some(m) = mask {
+                        let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
+                        keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
+                    }
+                    if v128_any_true(keep) {
+                        let left = f64x2_splat(x as f64);
+                        let dx_lo = f64x2_sub(f64x2_add(left, dx_lo_off), p0x_v);
+                        let dx_hi = f64x2_sub(f64x2_add(left, dx_hi_off), p0x_v);
+                        let u_lo = f32x4_demote_f64x2_zero(f64x2_add(row0_u, f64x2_mul(gx0, dx_lo)));
+                        let u_hi = f32x4_demote_f64x2_zero(f64x2_add(row0_u, f64x2_mul(gx0, dx_hi)));
+                        let v_lo = f32x4_demote_f64x2_zero(f64x2_add(row1_v, f64x2_mul(gx1, dx_lo)));
+                        let v_hi = f32x4_demote_f64x2_zero(f64x2_add(row1_v, f64x2_mul(gx1, dx_hi)));
+                        let vary = [u32x4_shuffle::<0, 1, 4, 5>(u_lo, u_hi), u32x4_shuffle::<0, 1, 4, 5>(v_lo, v_hi)];
+                        let s = simd.shade4(&vary, k);
+                        for _ in 0..count {
+                            super::x4::blend(target, i, s.c, keep);
+                        }
+                    }
+                    x += 4;
+                }
+            }
+            for x in x..x1 {
+                if mask.is_some_and(|m| !m.get(x, y)) || !target.visible(row_base + x) {
+                    continue;
+                }
+                let dx = x as f64 + 0.5 - p0x;
+                let c = self.shade([(row_v[0] + gx[0] * dx) as f32, (row_v[1] + gx[1] * dx) as f32]);
+                for _ in 0..count {
+                    target.blend(row_base + x, c);
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            for x in xs {
+                let i = row_base + x;
+                if !target.visible(i) || mask.is_some_and(|m| !m.get(x, y)) {
+                    continue;
+                }
+                let dx = x as f64 + 0.5 - p0x;
+                let c = self.shade([(row_v[0] + gx[0] * dx) as f32, (row_v[1] + gx[1] * dx) as f32]);
+                for _ in 0..count {
+                    target.blend(i, c);
+                }
+            }
+        }
+    }
+}
+
+/// WASM SIMD four-lane fill-pattern sampler matching `FillSampler::shade`.
+///
+/// Padded pattern textures have `pw = img.w + 2 >= 3` and `ph = img.h + 2 >= 3`, with wrapped
+/// 1px borders. Computing texel coordinates `tx = 1 + frac(u) * w` directly avoids `/ pw * pw`
+/// divisions and lets every bilinear 2x2 footprint stay strictly inside `0..pw-1` x `0..ph-1`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[derive(Clone, Copy)]
+pub(super) struct SimdFillSampler<'a> {
+    px: &'a [[u8; 4]],
+    pw: usize,
+    ph: usize,
+    w: core::arch::wasm32::v128,
+    h: core::arch::wasm32::v128,
+    half: core::arch::wasm32::v128,
+    wmax_m1: core::arch::wasm32::v128,
+    hmax_m1: core::arch::wasm32::v128,
+    wi: core::arch::wasm32::v128,
+    inv255: core::arch::wasm32::v128,
+    opacity: core::arch::wasm32::v128,
+    full_opacity: bool,
+    all_ones: core::arch::wasm32::v128,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl<'a> SimdFillSampler<'a> {
+    #[inline]
+    pub(super) fn new(sampler: &FillSampler<'a>) -> Self {
+        use core::arch::wasm32::*;
+        let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+        let l = sampler.level.0;
+        let pw = l.w;
+        let ph = l.h;
+        Self {
+            px: &l.px,
+            pw,
+            ph,
+            w: f(sampler.w),
+            h: f(sampler.h),
+            half: f(0.5),
+            wmax_m1: i32x4_splat(std::hint::black_box((pw as i32 - 2).max(0))),
+            hmax_m1: i32x4_splat(std::hint::black_box((ph as i32 - 2).max(0))),
+            wi: i32x4_splat(std::hint::black_box(pw as i32)),
+            inv255: f(1.0 / 255.0),
+            opacity: f(sampler.opacity),
+            full_opacity: sampler.opacity == 1.0,
+            all_ones: u32x4_splat(std::hint::black_box(u32::MAX)),
+        }
+    }
+
+    #[inline(always)]
+    fn blend_rows(
+        &self,
+        [g00, g10, g01, g11]: [core::arch::wasm32::v128; 4],
+        fx: core::arch::wasm32::v128,
+        fy: core::arch::wasm32::v128,
+        k: &super::x4::K,
+    ) -> [core::arch::wasm32::v128; 4] {
+        use core::arch::wasm32::*;
+        let (t00, t10, t01, t11) =
+            (k.channels_raw::<4>(g00), k.channels_raw::<4>(g10), k.channels_raw::<4>(g01), k.channels_raw::<4>(g11));
+        let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
+        let scale = if self.full_opacity { self.inv255 } else { f32x4_mul(self.inv255, self.opacity) };
+        std::array::from_fn(|c| {
+            let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
+            let bot = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
+            f32x4_mul(f32x4_add(f32x4_mul(top, gy), f32x4_mul(bot, fy)), scale)
+        })
+    }
+
+    /// Sample four pixels along a north-up scanline where `v` (and therefore `row0`, `row1`, `fy`)
+    /// is constant across the whole row.
+    #[inline(always)]
+    fn sample_const_row4(
+        &self,
+        u: core::arch::wasm32::v128,
+        row0: &[[u8; 4]],
+        row1: &[[u8; 4]],
+        fy: core::arch::wasm32::v128,
+        k: &super::x4::K,
+    ) -> [core::arch::wasm32::v128; 4] {
+        use core::arch::wasm32::*;
+        let frac_u = f32x4_sub(u, f32x4_floor(u));
+        let x = f32x4_add(self.half, f32x4_mul(frac_u, self.w));
+        let x0 = f32x4_floor(x);
+        let fx = f32x4_sub(x, x0);
+        let xi = i32x4_max(i32x4_min(i32x4_trunc_sat_f32x4(x0), self.wmax_m1), k.zero);
+        let p0 = row0.as_ptr() as *const u8;
+        let p1 = row1.as_ptr() as *const u8;
+        // SAFETY: `row0` and `row1` each have length `pw >= 2`, and `0 <= xi <= pw - 2`.
+        let pair = |ptr: *const u8, idx: u32| unsafe {
+            let v = (ptr.add(idx as usize * 4) as *const u64).read_unaligned();
+            (v as u32, (v >> 32) as u32)
+        };
+        let (i0, i1, i2, i3) = (
+            u32x4_extract_lane::<0>(xi),
+            u32x4_extract_lane::<1>(xi),
+            u32x4_extract_lane::<2>(xi),
+            u32x4_extract_lane::<3>(xi),
+        );
+        let ((a0, b0), (a1, b1), (a2, b2), (a3, b3)) = (pair(p0, i0), pair(p0, i1), pair(p0, i2), pair(p0, i3));
+        let ((c0, d0), (c1, d1), (c2, d2), (c3, d3)) = (pair(p1, i0), pair(p1, i1), pair(p1, i2), pair(p1, i3));
+        self.blend_rows(
+            [u32x4(a0, a1, a2, a3), u32x4(b0, b1, b2, b3), u32x4(c0, c1, c2, c3), u32x4(d0, d1, d2, d3)],
+            fx,
+            fy,
+            k,
+        )
+    }
+
+    #[inline]
+    pub(super) fn shade4(&self, v: &[core::arch::wasm32::v128; 2], k: &super::x4::K) -> super::x4::Shaded {
+        use core::arch::wasm32::*;
+        if self.pw < 2 || self.ph < 2 || self.px.len() < self.pw * self.ph {
+            let frac_u = f32x4_sub(v[0], f32x4_floor(v[0]));
+            let frac_v = f32x4_sub(v[1], f32x4_floor(v[1]));
+            let u = f32x4_div(f32x4_add(k.one, f32x4_mul(frac_u, self.w)), f32x4_splat(self.pw as f32));
+            let vv = f32x4_div(f32x4_add(k.one, f32x4_mul(frac_v, self.h)), f32x4_splat(self.ph as f32));
+            let c = super::x4::sample_pixels((self.px, self.pw, self.ph, Filter::Linear), u, vv, k);
+            let c = if self.full_opacity { c } else { c.map(|x| f32x4_mul(x, self.opacity)) };
+            return super::x4::Shaded { draw: self.all_ones, c, uniform: None };
+        }
+        let frac_u = f32x4_sub(v[0], f32x4_floor(v[0]));
+        let frac_v = f32x4_sub(v[1], f32x4_floor(v[1]));
+        // `tx - 0.5 = (1.0 + frac_u * w) - 0.5 = 0.5 + frac_u * w`.
+        let x = f32x4_add(self.half, f32x4_mul(frac_u, self.w));
+        let y = f32x4_add(self.half, f32x4_mul(frac_v, self.h));
+        let (x0, y0) = (f32x4_floor(x), f32x4_floor(y));
+        let (fx, fy) = (f32x4_sub(x, x0), f32x4_sub(y, y0));
+        let xi = i32x4_max(i32x4_min(i32x4_trunc_sat_f32x4(x0), self.wmax_m1), k.zero);
+        let yi = i32x4_max(i32x4_min(i32x4_trunc_sat_f32x4(y0), self.hmax_m1), k.zero);
+        let top = i32x4_add(i32x4_mul(yi, self.wi), xi);
+        let ptr = self.px.as_ptr() as *const u8;
+        // SAFETY: `self.pw >= 2`, `self.ph >= 2`, `self.px.len() >= pw * ph`,
+        // and `0 <= xi <= pw - 2`, `0 <= yi <= ph - 2` in every lane.
+        let pair = |idx: u32| unsafe {
+            let v = (ptr.add(idx as usize * 4) as *const u64).read_unaligned();
+            (v as u32, (v >> 32) as u32)
+        };
+        let (i0, i1, i2, i3) = (
+            u32x4_extract_lane::<0>(top),
+            u32x4_extract_lane::<1>(top),
+            u32x4_extract_lane::<2>(top),
+            u32x4_extract_lane::<3>(top),
+        );
+        let ((a0, b0), (a1, b1), (a2, b2), (a3, b3)) = (pair(i0), pair(i1), pair(i2), pair(i3));
+        let wu = self.pw as u32;
+        let ((c0, d0), (c1, d1), (c2, d2), (c3, d3)) = (pair(i0 + wu), pair(i1 + wu), pair(i2 + wu), pair(i3 + wu));
+        let c = self.blend_rows(
+            [u32x4(a0, a1, a2, a3), u32x4(b0, b1, b2, b3), u32x4(c0, c1, c2, c3), u32x4(d0, d1, d2, d3)],
+            fx,
+            fy,
+            k,
+        );
+        super::x4::Shaded { draw: self.all_ones, c, uniform: None }
+    }
 }
 
 /// The line pattern lookup spans the padding: normalized `(x, y)` over the padded image.
@@ -105,10 +423,10 @@ pub(super) fn globe_background(
     world_px: f64,
     opacity: f32,
 ) -> bool {
-    use super::raster;
     let Some(grid) = world.pattern_grid() else { return false };
     use crate::projection::PatternVertex as Vertex;
     let size = display_size(img);
+    let sampler = FillSampler::new(img, opacity);
     let n = grid.cells();
     let mut upper = Vec::with_capacity(n + 1);
     let mut lower = Vec::with_capacity(n + 1);
@@ -148,10 +466,11 @@ pub(super) fn globe_background(
                 let w = v.clip[2];
                 [(v.uv[0] * world_px / w) as f32, (v.uv[1] * world_px / w) as f32, (1. / w) as f32]
             });
-            raster::triangle(target, None, p, v, &mut |v| {
+            let mut shade = |v: &[f32; 3]| {
                 let pos = [v[0] / v[2] / size[0], v[1] / v[2] / size[1]];
-                Some(sample_fill(img, pos).map(|x| x * opacity))
-            });
+                Some(sampler.shade(pos))
+            };
+            raster::triangle(target, None, p, v, &mut shade);
         }
     };
     for j in 1..=n {
@@ -163,4 +482,67 @@ pub(super) fn globe_background(
         std::mem::swap(&mut upper, &mut lower);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::raster::Target;
+
+    #[test]
+    fn fill_sampler_draw_run_matches_scalar_triangles() {
+        let img = crate::sprite::StyleImage::solid_for_test(4, 4, 1.0);
+        for (opacity, gx, gy, count, cull) in
+            [(1.0f32, [0.25, 0.0], [0.0, 0.25], 1usize, false), (0.6f32, [0.17, 0.09], [-0.09, 0.17], 2usize, true)]
+        {
+            let (w, h) = (16, 12);
+            let mut actual = Target::cleared(w, h, [20, 40, 60, 200]);
+            let mut expected = Target::cleared(w, h, [20, 40, 60, 200]);
+            if cull {
+                for t in [&mut actual, &mut expected] {
+                    t.cull = true;
+                    t.layer = 1;
+                    t.occ = vec![0; w * h];
+                    t.occ[3 * w + 5] = 2;
+                    t.occ[7 * w + 9] = 2;
+                }
+            }
+            let p0 = [2.0, 1.0];
+            let v0 = [0.1f64, 0.2];
+            let sampler = FillSampler::new(&img, opacity);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let (simd, k) = (SimdFillSampler::new(&sampler), crate::render::x4::K::new());
+            for y in 2..10 {
+                let dy = y as f64 + 0.5 - p0[1];
+                let row_v = [v0[0] + gy[0] * dy, v0[1] + gy[1] * dy];
+                sampler.draw_run(
+                    &mut actual,
+                    None,
+                    y,
+                    3..13,
+                    row_v,
+                    gx,
+                    p0[0],
+                    count,
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    &simd,
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    &k,
+                );
+                for x in 3..13 {
+                    let i = y * w + x;
+                    if !expected.visible(i) {
+                        continue;
+                    }
+                    let dx = x as f64 + 0.5 - p0[0];
+                    let c = sample_fill(&img, [(row_v[0] + gx[0] * dx) as f32, (row_v[1] + gx[1] * dx) as f32])
+                        .map(|v| v * opacity);
+                    for _ in 0..count {
+                        expected.blend(i, c);
+                    }
+                }
+            }
+            assert_eq!(actual.px, expected.px);
+        }
+    }
 }
