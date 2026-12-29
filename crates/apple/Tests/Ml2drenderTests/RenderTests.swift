@@ -67,6 +67,21 @@ actor Calls {
 }
 
 final class RenderTests: XCTestCase {
+    func testAttributionsBelongToEachImage() async throws {
+        var object = styleObject
+        let html = "<b>© 地図</b>"
+        object["sources"] = ["points": ["type": "geojson", "data": "test://points.geojson", "attribution": html]]
+        var layer = pointsLayer
+        layer["minzoom"] = 2
+        object["layers"] = [layer]
+        let renderer = try MapRenderer(style: json(object), loadResource: loadPoints)
+        let near = try await renderer.renderTile(Tile(z: 4, x: 1, y: 1))
+        let far = try await renderer.renderTile(Tile(z: 1, x: 0, y: 0))
+        XCTAssertEqual(near.attributions.map { $0.source }, ["points"])
+        XCTAssertEqual(near.attributions.map { $0.html }, [html])
+        XCTAssert(far.attributions.isEmpty)
+    }
+
     func testRenderTile() async throws {
         let renderer = try MapRenderer(style: style, loadResource: loadPoints)
         let image = try await renderer.renderTile(Tile(z: 5, x: 28, y: 12, pixelRatio: 2))
@@ -154,7 +169,13 @@ final class RenderTests: XCTestCase {
             let calls = Calls()
             let renderer = try MapRenderer(
                 style: remote,
-                loadResource: { await calls.add($0); return $0 == "metadata" ? metadata : tile },
+                loadResource: {
+                    await calls.add($0)
+                    guard $0 == "metadata" else { return tile }
+                    // Long enough for the second render to start, so that the two overlap.
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                    return metadata
+                },
                 cacheTiles: tiles
             )
             async let first = renderer.renderTile(child(0))
@@ -168,6 +189,42 @@ final class RenderTests: XCTestCase {
             XCTAssertEqual(urls.filter { $0 == "t/1/0/0" }.count, parentLoads, "\(tiles)")
             XCTAssertEqual(urls.filter { $0 == "t/1/1/0" }.count, 1, "\(tiles)")
         }
+    }
+
+    func testUnreadableResources() async throws {
+        final class Failures: @unchecked Sendable {
+            private let lock = NSLock()
+            private var list: [ResourceFailure] = []
+            var all: [ResourceFailure] { lock.withLock { list } }
+            func add(_ failure: ResourceFailure) { lock.withLock { list.append(failure) } }
+        }
+        let html: MapRenderer.Loader = { _ in Data("<!doctype html>".utf8) }
+        let view = View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32)
+        let missing = Failures()
+        let expected = try await MapRenderer(style: style, loadResource: { _ in nil }, onResourceError: { missing.add($0) })
+            .renderView(view)
+        XCTAssertEqual(missing.all, [])
+        let silent = try await MapRenderer(style: style, loadResource: html).renderView(view)
+        XCTAssertEqual(silent.data, expected.data)
+
+        let failures = Failures()
+        let reported = try await MapRenderer(style: style, loadResource: html, onResourceError: { failures.add($0) })
+            .renderView(view)
+        XCTAssertEqual(reported.data, expected.data)
+        XCTAssertEqual(failures.all.map(\.url), ["test://points.geojson"])
+        XCTAssertEqual(failures.all.map(\.kind), [.geojson])
+        XCTAssertEqual(failures.all.map(\.message), [
+            "Could not read GeoJSON test://points.geojson: the response is an HTML or XML document",
+        ])
+
+        // Every kind of the core decodes, and an error of the handler fails the render.
+        let raster = json([
+            "version": 8,
+            "sources": ["d": ["type": "raster-dem", "tiles": ["d/{z}/{x}/{y}"], "tileSize": 512]],
+            "layers": [["id": "h", "type": "hillshade", "source": "d"]],
+        ])
+        let strict = try MapRenderer(style: raster, loadResource: html, onResourceError: { throw Rejected(kind: $0.kind) })
+        await assertThrows({ try await strict.renderView(view) }) { ($0 as? Rejected)?.kind == .rasterDEM }
     }
 
     func testReuse() async throws {
@@ -187,6 +244,77 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(urls, ["test://points.geojson"])
     }
 
+    func testXYZLatitudeRounding() async throws {
+        // A one-ULP change in center latitude can change the rectangle's antialiasing.
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/tile-rounding.json")
+        let renderer = try MapRenderer(style: Data(contentsOf: url))
+        let y = 5375.5 / 16384.0
+        let lat = atan(sinh(Double.pi * (1 - 2 * y))) * 180 / .pi
+        let tile = try await renderer.renderTile(Tile(z: 14, x: 8802, y: 5375, tileSize: 512))
+        let view = try await renderer.renderView(View(center: LngLat(13.414306640625, lat), zoom: 14, width: 512, height: 512))
+        XCTAssertEqual(at(tile, 256, 256)[3], 255)
+        XCTAssertEqual(tile.data, view.data)
+    }
+
+    /// Sides of exactly n.5 px, which the platform's math library must not decide.
+    func testBoxSizes() async throws {
+        struct Case: Decodable {
+            let bbox: [Double]
+            let size, width, height: Int
+            let projected: Bool?
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/box-sizes.json")
+        let renderer = try MapRenderer(style: style, loadResource: loadPoints)
+        let ellipsoid = ["semi_major_axis": 6378137, "inverse_flattening": 298.257223563]
+        let longlat = try renderer.projected(Crs(projjson: json(["type": "GeographicCRS", "datum": ["ellipsoid": ellipsoid]] as [String: Any])))
+        for c in try JSONDecoder().decode([Case].self, from: Data(contentsOf: url)) {
+            let b = c.bbox
+            let image = c.projected == true
+                ? try await longlat.render(ProjectedBox(minX: b[0], minY: b[1], maxX: b[2], maxY: b[3], size: c.size))
+                : try await renderer.render(LngLatBox(west: b[0], south: b[1], east: b[2], north: b[3], size: c.size))
+            XCTAssertEqual([image.width, image.height], [c.width, c.height], "\(b) at \(c.size)")
+        }
+    }
+
+    func testSharedCameras() async throws {
+        struct Camera: Decodable {
+            let bbox, center: [Double]
+            let size, width, height: Int
+            let zoom: Double
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/camera-cases.json")
+        let renderer = try MapRenderer(style: style, loadResource: loadPoints)
+        for c in try JSONDecoder().decode([Camera].self, from: Data(contentsOf: url)) {
+            let fitted = try await renderer.render(LngLatBox(
+                west: c.bbox[0], south: c.bbox[1], east: c.bbox[2], north: c.bbox[3], size: c.size, pixelRatio: 1.5, margin: 2
+            ))
+            let explicit = try await renderer.renderView(View(
+                center: LngLat(c.center[0], c.center[1]), zoom: c.zoom, width: c.width, height: c.height, pixelRatio: 1.5, margin: 2
+            ))
+            XCTAssertEqual([fitted.width, fitted.height], [explicit.width, explicit.height])
+            XCTAssertEqual(fitted.data, explicit.data)
+        }
+        for tile in [Tile(z: 0, x: 1, y: 0), Tile(z: 0, x: 1 << 32, y: 0), Tile(z: 0, x: 0, y: 0, tileSize: 1 << 32)] {
+            await assertThrows({ try await renderer.renderTile(tile) }, invalidArgument)
+        }
+    }
+
+    func testSourceFilters() async throws {
+        let box = LngLatBox(west: 130, south: 32, east: 150, north: 42, size: 64)
+        let drawn = try await MapRenderer(style: style, loadResource: loadPoints).render(box)
+        for (filter, same) in [(true, true), (false, false)] {
+            let renderer = try MapRenderer(style: style, loadResource: loadPoints, sourceFilters: json(["points": filter]))
+            let image = try await renderer.render(box)
+            XCTAssertEqual(image.data == drawn.data, same)
+        }
+        XCTAssertThrowsError(try MapRenderer(style: style, sourceFilters: json([]))) { XCTAssert(invalidArgument($0)) }
+        let invalid = try MapRenderer(style: style, loadResource: loadPoints, sourceFilters: json(["points": ["unknown"]]))
+        await assertThrows({ try await invalid.render(box) }, renderFailed)
+    }
+
     func testProjected() async throws {
         // Longitude/latitude: the point is in the middle of 130..150 E, 32..42 N.
         let datum: [String: Any] = ["ellipsoid": ["semi_major_axis": 6378137, "inverse_flattening": 298.257223563]]
@@ -202,6 +330,14 @@ final class RenderTests: XCTestCase {
         image = try await crs.render(ProjectedBox(minX: 133.125, minY: 32, maxX: 153.125, maxY: 42, size: 64, pixelRatio: 2))
         XCTAssertEqual(at(image, 44, 32), red)
         XCTAssertEqual(at(image, 64, 32), white)
+        // An image of another aspect ratio stretches the box, not the circle (10 pixels in radius).
+        image = try await crs.render(ProjectedBox(minX: 130, minY: 32, maxX: 150, maxY: 42, width: 64, height: 128))
+        XCTAssertEqual([image.width, image.height], [64, 128])
+        XCTAssertEqual([at(image, 32, 64), at(image, 32, 76), at(image, 44, 64)], [red, white, white])
+        for (maxX, maxY) in [(Double.nan, 1.0), (.infinity, 1), (0, 0), (1, 0), (-1, 1)] {
+            await assertThrows({ try await crs.render(ProjectedBox(minX: 0, minY: 0, maxX: maxX, maxY: maxY, size: 64)) }, invalidArgument)
+        }
+        await assertThrows({ try await crs.render(ProjectedBox(minX: -1e308, minY: 0, maxX: 1e308, maxY: 1, size: 64)) }, invalidArgument)
         // An unsupported CRS throws, and Mercator views still draw afterwards.
         let bonne = try renderer.projected(Crs(projjson: json(["type": "ProjectedCRS", "conversion": ["method": ["name": "Bonne"]]])))
         await assertThrows({ try await bonne.render(ProjectedBox(minX: 0, minY: 0, maxX: 1, maxY: 1, size: 64)) }, renderFailed)
@@ -419,4 +555,97 @@ final class RenderTests: XCTestCase {
         let expected = try await MapRenderer(style: style, loadResource: loadPoints).renderView(view)
         XCTAssertEqual(image.data, expected.data)
     }
+
+    func testFetchErrorAndCancellationPreserveCachedTiles() async throws {
+        struct TransientError: Error {}
+        actor State {
+            var calls: [String] = []
+            var failNext = false
+            var started: CheckedContinuation<Void, Never>?
+            func record(_ url: String) -> Bool {
+                calls.append(url)
+                return failNext
+            }
+            func setFail(_ v: Bool) { failNext = v }
+            func waitForStart() async {
+                await withCheckedContinuation { started = $0 }
+            }
+            func signalStart() {
+                started?.resume()
+                started = nil
+            }
+        }
+        let state = State()
+        var object = styleObject
+        object["sources"] = ["points": ["type": "vector", "tiles": ["test://{z}/{x}/{y}"]]]
+        var layer = pointsLayer
+        layer["source-layer"] = "points"
+        object["layers"] = [layer]
+        let renderer = try MapRenderer(style: json(object), loadResource: { url in
+            let shouldFail = await state.record(url)
+            if url == "test://1/1/0" {
+                if shouldFail { throw TransientError() }
+                await state.signalStart()
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+            }
+            return nil
+        })
+
+        // Warm tile 1/0/0 into the live renderer cache.
+        _ = try await renderer.renderTile(Tile(z: 1, x: 0, y: 0, tileSize: 512))
+        var calls = await state.calls
+        XCTAssertEqual(calls, ["test://1/0/0"])
+
+        // A transient fetch error on tile 1/1/0 must not evict tile 1/0/0.
+        await state.setFail(true)
+        await assertThrows({ try await renderer.renderTile(Tile(z: 1, x: 1, y: 0, tileSize: 512)) }, { $0 is TransientError })
+        _ = try await renderer.renderTile(Tile(z: 1, x: 0, y: 0, tileSize: 512))
+        calls = await state.calls
+        XCTAssertEqual(calls, ["test://1/0/0", "test://1/1/0"])
+
+        // Cancelling tile 1/1/0 mid-flight must not evict tile 1/0/0 either.
+        await state.setFail(false)
+        let started = Task { await state.waitForStart() }
+        let render = Task { try await renderer.renderTile(Tile(z: 1, x: 1, y: 0, tileSize: 512)) }
+        await started.value
+        render.cancel()
+        await assertThrows({ try await render.value }, { $0 is CancellationError })
+        _ = try await renderer.renderTile(Tile(z: 1, x: 0, y: 0, tileSize: 512))
+        calls = await state.calls
+        XCTAssertEqual(calls, ["test://1/0/0", "test://1/1/0", "test://1/1/0"])
+    }
+
+    func testToStyleResolvesRefLayers() throws {
+        let datum: [String: Any] = [
+            "type": "GeodeticReferenceFrame", "name": "WGS 84",
+            "ellipsoid": ["name": "WGS 84", "semi_major_axis": 6_378_137, "inverse_flattening": 298.257223563],
+        ]
+        let longlat = json(["type": "GeographicCRS", "name": "WGS 84", "datum": datum])
+        let refStyle = json([
+            "version": 8,
+            "sources": [
+                "pts": ["type": "geojson", "data": ["type": "FeatureCollection", "features": []]],
+                "vid": ["type": "video", "urls": ["https://example.com/v.mp4"], "coordinates": [[0, 1], [1, 1], [1, 0], [0, 0]]],
+            ],
+            "layers": [
+                ["id": "bg", "type": "background", "paint": ["background-color": "#fff"]],
+                ["id": "parent", "type": "circle", "source": "pts", "paint": ["circle-color": "#f00"]],
+                ["id": "child", "ref": "parent", "paint": ["circle-color": "#00f"]],
+                ["id": "vid-parent", "type": "raster", "source": "vid"],
+                ["id": "vid-child", "ref": "vid-parent", "paint": ["raster-opacity": 0.5]],
+            ],
+        ])
+        let outData = try MapRenderer(style: refStyle).projected(Crs(projjson: longlat, name: "longlat")).toStyle {
+            "https://example.com/\($0)/{z}/{x}/{y}.pbf"
+        }
+        let out = try JSONSerialization.jsonObject(with: outData) as! [String: Any]
+        let layers = out["layers"] as! [[String: Any]]
+        XCTAssertEqual(layers.compactMap { $0["id"] as? String }, ["bg", "parent", "child"])
+        XCTAssertEqual(layers[2]["source"] as? String, "pts")
+        XCTAssertEqual(layers[2]["source-layer"] as? String, "pts")
+        XCTAssertNil(layers[2]["ref"])
+        XCTAssertEqual((layers[2]["paint"] as? [String: String])?["circle-color"], "#00f")
+    }
 }
+
+struct Rejected: Error { let kind: ResourceFailure.Kind }

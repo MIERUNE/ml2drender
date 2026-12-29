@@ -20,7 +20,7 @@ fn wide_filters_distinguish_the_last_property_and_geometry() {
             (props(count), GeometryType::Point),
         ];
         let hits = selection.evaluate_many(&Environment::default(), &rows, |(p, t)| (p, *t));
-        assert_eq!(hits.features(0), [0, 3]);
+        assert_eq!(hits.features_for(selection), [0, 3]);
     }
 }
 
@@ -40,6 +40,6 @@ fn repeated_tag_ids_use_the_last_valid_value_in_each_dictionary() {
         Arc::new(TagTable::new(vec!["class".into()], vec![Value::from("road"), Value::from("street")], vec![0, 1]));
     let rows = [Properties::tags(table.clone(), 0..8), Properties::tags(table, 8..12), Properties::tags(other, 0..2)];
     let hits = selection.evaluate_many(&Environment::default(), &rows, |p| (p, GeometryType::Point));
-    assert_eq!(hits.features(0), [0, 1]);
-    assert_eq!(hits.features(1), [1]);
+    assert_eq!(hits.features_for(selection), [0, 1]);
+    assert_eq!(hits.features_for(style.layers[1].filter_batch.as_ref().unwrap()), [1]);
 }

@@ -7,6 +7,35 @@ fn view() -> View {
 }
 
 #[test]
+fn projection_and_atmosphere_refresh_when_defaults_change() {
+    let mut doc = json!({"version":8,"sources":{},
+        "state":{"p":{"default":"mercator"},"amount":{"default":0}},
+        "projection":{"type":["global-state","p"]},
+        "sky":{"atmosphere-blend":["global-state","amount"]},
+        "light":{"anchor":"viewport","position":[1.5,0,180]},
+        "layers":[{"id":"bg","type":"background","paint":{"background-color":"black"}}]
+    });
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let flat = r.render().unwrap();
+    r.set_global_state_json(Some(r#"{"p":"mercator"}"#)).unwrap();
+    r.apply_layer_edits([crate::LayerEdit::set_state_default("p", "globe")]).unwrap();
+    assert!(r.render().unwrap() == flat);
+    doc["state"]["p"]["default"] = json!("globe");
+    r.set_global_state(None);
+    let globe = r.render().unwrap();
+    assert!(r.active_warp().is_some());
+    assert!(globe == Renderer::new(&doc.to_string(), view()).unwrap().render().unwrap());
+    let warp = r.active_warp().unwrap().clone();
+    r.apply_layer_edits([crate::LayerEdit::set_state_default("amount", 1)]).unwrap();
+    doc["state"]["amount"]["default"] = json!(1);
+    let lit = r.render().unwrap();
+    assert!(std::rc::Rc::ptr_eq(r.active_warp().unwrap(), &warp));
+    assert!(lit != globe && lit == Renderer::new(&doc.to_string(), view()).unwrap().render().unwrap());
+    r.apply_layer_edits([crate::LayerEdit::remove_state_declaration("p")]).unwrap();
+    assert!(r.active_warp().is_none());
+}
+
+#[test]
 fn unrelated_state_preserves_globe_and_explicit_crs_takes_precedence() {
     let doc = json!({"version":8,"sources":{},"state":{"p":{"default":"mercator"}},
         "projection":{"type":["global-state","p"]},

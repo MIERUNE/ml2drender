@@ -8,6 +8,22 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// Whether `name` is the `type` of a GeoJSON object.
+pub(crate) fn is_type(name: &str) -> bool {
+    matches!(
+        name,
+        "FeatureCollection"
+            | "Feature"
+            | "Point"
+            | "MultiPoint"
+            | "LineString"
+            | "MultiLineString"
+            | "Polygon"
+            | "MultiPolygon"
+            | "GeometryCollection"
+    )
+}
+
 mod updates;
 pub(super) use updates::Update;
 
@@ -70,9 +86,9 @@ type Parts = [Vec<GFeature>; 3];
 pub struct GeoJsonIndex {
     features: Rc<Parts>,
     options: Options,
-    cluster: Option<Rc<crate::supercluster::ClusterIndex>>,
+    cluster: Option<Arc<crate::supercluster::ClusterIndex>>,
     // Only features with no center-world geometry need a separately retained ID.
-    hidden: Option<Rc<Vec<(usize, String)>>>,
+    hidden: Option<Rc<Vec<(usize, updates::Id)>>>,
     edits: Option<Box<updates::Rows>>,
 }
 
@@ -140,6 +156,41 @@ fn sq_seg_dist(px: f64, py: f64, mut x: f64, mut y: f64, bx: f64, by: f64) -> f6
 
 fn position(v: &J) -> Option<[f64; 2]> {
     Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?])
+}
+
+/// Check the structure the tiler consumes before replacing a working source.
+/// The full style parser is lenient and can otherwise turn malformed data into
+/// an empty index. The patch has already passed serde_json's nesting limit.
+pub(crate) fn valid_update(data: &J) -> bool {
+    fn coordinates(value: &J, depth: u8) -> bool {
+        if depth == 0 {
+            return position(value).is_some();
+        }
+        value.as_array().is_some_and(|items| items.iter().all(|v| coordinates(v, depth - 1)))
+    }
+    fn geometry(g: &J) -> bool {
+        let depth = match g["type"].as_str() {
+            Some("Point") => 0,
+            Some("LineString" | "MultiPoint") => 1,
+            Some("Polygon" | "MultiLineString") => 2,
+            Some("MultiPolygon") => 3,
+            Some("GeometryCollection") => {
+                return g["geometries"].as_array().is_some_and(|items| items.iter().all(geometry));
+            }
+            _ => return false,
+        };
+        coordinates(&g["coordinates"], depth)
+    }
+    fn feature(f: &J) -> bool {
+        f["type"] == "Feature"
+            && (f["properties"].is_null() || f["properties"].is_object())
+            && f.get("geometry").is_some_and(|g| g.is_null() || geometry(g))
+    }
+    match data["type"].as_str() {
+        Some("FeatureCollection") => data["features"].as_array().is_some_and(|items| items.iter().all(feature)),
+        Some("Feature") => feature(data),
+        _ => geometry(data),
+    }
 }
 
 fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool, identity: bool) -> Option<Slice> {
@@ -210,13 +261,17 @@ impl GeoJsonIndex {
                     }
                 }
             }
-            Rc::new(crate::supercluster::ClusterIndex::new(points, o))
+            Arc::new(crate::supercluster::ClusterIndex::new(points, o))
         });
         GeoJsonIndex { features: Rc::new(features), options, cluster, hidden: None, edits: None }
     }
 
     pub fn maxzoom(&self) -> u8 {
         self.options.maxzoom
+    }
+
+    pub(crate) fn cluster(&self) -> Option<Arc<crate::supercluster::ClusterIndex>> {
+        self.cluster.as_ref().map(Arc::clone)
     }
 
     /// The tile `z/x/y` as a single vector tile layer with extent 8192.
@@ -234,19 +289,124 @@ impl GeoJsonIndex {
             }
             return layer;
         }
+        let clip = TileClip::new(z, x, y, &self.options);
         match &self.edits {
-            None => self.tile_features(z, x, y, self.features.iter().flatten()),
-            Some(rows) => self.tile_features(z, x, y, rows.features(&self.features)),
+            None => clip.layer(self.features.iter().flatten()),
+            Some(rows) => clip.layer(rows.features(&self.features)),
         }
     }
 
-    fn tile_features<'a>(&self, z: u8, x: u32, y: u32, input: impl Iterator<Item = &'a GFeature>) -> Layer {
+    /// The tile `z/x/y` as a single vector tile layer with extent 8192, plus an optional
+    /// per-feature `(world, row)` ordinal table when edits are active on a large non-clustered tile
+    /// (enabling O(log N) in-place tile patching on subsequent `update_geojson` calls without
+    /// adding any allocation to cold or small renders).
+    pub(crate) fn tile_with_rows(&self, z: u8, x: u32, y: u32) -> (Layer, Option<Vec<(u8, usize)>>) {
+        if self.cluster.is_none()
+            && !self.options.line_metrics
+            && let Some(rows) = &self.edits
+        {
+            let clip = TileClip::new(z, x, y, &self.options);
+            let mut ordinals = Vec::new();
+            let mut features = Vec::new();
+            for (ord, source) in rows.features_with_ordinals(&self.features) {
+                clip.emit(source, |f| {
+                    features.push(f);
+                    ordinals.push(ord);
+                });
+            }
+            let layer = Layer { name: String::new(), extent: EXTENT as u32, features };
+            let ordinals = (layer.features.len() > 256).then_some(ordinals);
+            return (layer, ordinals);
+        }
+        (self.tile(z, x, y), None)
+    }
+
+    /// Attempt to patch `changed_rows` in place inside an existing cached tile `layer`.
+    /// Succeeds only when every changed `(world, row)` produces the exact same number of clipped
+    /// tile features as before (preserving every other feature's `feat_idx` in `layer.features`).
+    /// On success, appends each patched `(tile, feat_idx)` to `patched_out` and returns `true`.
+    /// On failure, leaves `layer` completely unmodified and returns `false`.
+    pub(crate) fn try_patch_tile(
+        &self,
+        tile: crate::tile::TileId,
+        layer: &mut Layer,
+        ordinals: &[(u8, usize)],
+        changed_rows: &[usize],
+        patched_out: &mut Vec<(crate::tile::TileId, usize)>,
+    ) -> bool {
+        let (Some(rows), true) = (&self.edits, self.cluster.is_none() && !self.options.line_metrics) else {
+            return false;
+        };
+        if ordinals.len() != layer.features.len() {
+            return false;
+        }
+        let clip = TileClip::new(tile.z, tile.x, tile.y, &self.options);
+        let mut replacements: Vec<(usize, Feature)> = Vec::new();
+        for &row in changed_rows {
+            for world in 0..3usize {
+                let key = (world as u8, row);
+                let start = ordinals.partition_point(|&o| o < key);
+                let end = start + ordinals[start..].partition_point(|&o| o == key);
+                let mut next = start;
+                for source in rows.row_features(world, row, &self.features) {
+                    clip.emit(source, |f| {
+                        replacements.push((next, f));
+                        next += 1;
+                    });
+                }
+                if next != end {
+                    return false;
+                }
+            }
+        }
+        for (idx, f) in replacements {
+            layer.features[idx] = f;
+            patched_out.push((tile, idx));
+        }
+        true
+    }
+}
+
+struct TileClip {
+    x: u32,
+    y: u32,
+    z2: f64,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    tolerance: f64,
+    sq: f64,
+    line_metrics: bool,
+}
+
+impl TileClip {
+    fn new(z: u8, x: u32, y: u32, options: &Options) -> Self {
         let z2 = (1u64 << z.min(crate::tile::MAX_TILE_ZOOM)) as f64;
-        let b = self.options.buffer / EXTENT;
+        let b = options.buffer / EXTENT;
         let (x0, x1) = ((x as f64 - b) / z2, (x as f64 + 1.0 + b) / z2);
         let (y0, y1) = ((y as f64 - b) / z2, (y as f64 + 1.0 + b) / z2);
-        let tolerance = if z == self.options.maxzoom { 0.0 } else { self.options.tolerance / (z2 * EXTENT) };
-        let sq = tolerance * tolerance;
+        let tolerance = if z == options.maxzoom { 0.0 } else { options.tolerance / (z2 * EXTENT) };
+        Self { x, y, z2, x0, x1, y0, y1, tolerance, sq: tolerance * tolerance, line_metrics: options.line_metrics }
+    }
+
+    fn layer<'a>(&self, input: impl Iterator<Item = &'a GFeature>) -> Layer {
+        let mut features = Vec::new();
+        for source in input {
+            self.emit(source, |f| features.push(f));
+        }
+        Layer { name: String::new(), extent: EXTENT as u32, features }
+    }
+
+    // Only measured lines emit more than one feature per clipped geometry.
+    fn emit(&self, source: &GFeature, mut emit: impl FnMut(Feature)) {
+        if source.max_y < self.y0 || source.min_y >= self.y1 {
+            return;
+        }
+        let Some(horizontal) = clip(source, self.x0, self.x1, Axis::X, self.line_metrics) else { return };
+        let Some(f) = clip(&horizontal, self.y0, self.y1, Axis::Y, self.line_metrics) else { return };
+
+        let Self { x, y, z2, tolerance, sq, .. } = *self;
         let tp = |p: &[f64; 3]| -> [i32; 2] {
             [(EXTENT * (p[0] * z2 - x as f64)).round() as i32, (EXTENT * (p[1] * z2 - y as f64)).round() as i32]
         };
@@ -263,66 +423,60 @@ impl GeoJsonIndex {
                 out.push(points.map(tp));
             }
         };
-        let mut features = Vec::new();
-        for source in input {
-            let Some(horizontal) = clip(source, x0, x1, Axis::X) else { continue };
-            let Some(f) = clip(&horizontal, y0, y1, Axis::Y) else { continue };
-            let (ty, geometry) = match &f.geom {
-                Geom::Points(ps) => match ps.as_slice() {
-                    [] => continue,
-                    [p] => (GeomType::Point, Geometry::Point(tp(p))),
-                    _ => (GeomType::Point, Geometry::Ready(ps.iter().map(|p| [tp(p)]).collect())),
-                },
-                Geom::Lines(lines) if self.options.line_metrics => {
-                    for l in lines {
-                        let mut g = crate::mvt::PathBuilder::default();
-                        add_line(&mut g, l, false, false);
-                        let g = g.finish();
-                        if g.is_empty() {
-                            continue;
-                        }
-                        let mut props = (*f.props).clone();
-                        // At zero tolerance a repeated point can survive simplification.
-                        let (start, end) = if l.size == 0.0 { (0.0, 0.0) } else { (l.start / l.size, l.end / l.size) };
-                        props.insert(CLIP_START.into(), Value::Number(start));
-                        props.insert(CLIP_END.into(), Value::Number(end));
-                        features.push(Feature {
-                            id: f.id.clone().map(Into::into),
-                            ty: GeomType::LineString,
-                            properties: Properties::Object(Arc::new(props)),
-                            geometry: Geometry::Ready(g),
-                        });
-                    }
-                    continue;
-                }
-                Geom::Lines(lines) => {
+        let (ty, geometry) = match &f.geom {
+            Geom::Points(ps) => match ps.as_slice() {
+                [] => return,
+                [p] => (GeomType::Point, Geometry::Point(tp(p))),
+                _ => (GeomType::Point, Geometry::Ready(ps.iter().map(|p| [tp(p)]).collect())),
+            },
+            Geom::Lines(lines) if self.line_metrics => {
+                for l in lines {
                     let mut g = crate::mvt::PathBuilder::default();
-                    for l in lines {
-                        add_line(&mut g, l, false, false);
+                    add_line(&mut g, l, false, false);
+                    let g = g.finish();
+                    if g.is_empty() {
+                        continue;
                     }
-                    (GeomType::LineString, Geometry::Ready(g.finish()))
+                    let mut props = (*f.props).clone();
+                    // At zero tolerance a repeated point can survive simplification.
+                    let (start, end) = if l.size == 0.0 { (0.0, 0.0) } else { (l.start / l.size, l.end / l.size) };
+                    props.insert(CLIP_START.into(), Value::Number(start));
+                    props.insert(CLIP_END.into(), Value::Number(end));
+                    emit(Feature {
+                        id: f.id.clone().map(Into::into),
+                        ty: GeomType::LineString,
+                        properties: Properties::Object(Arc::new(props)),
+                        geometry: Geometry::Ready(g),
+                    });
                 }
-                Geom::Polygons(polys) => {
-                    let mut g = crate::mvt::PathBuilder::default();
-                    for poly in polys {
-                        for (i, r) in poly.iter().enumerate() {
-                            add_line(&mut g, r, true, i == 0);
-                        }
-                    }
-                    (GeomType::Polygon, Geometry::Ready(g.finish()))
-                }
-            };
-            if matches!(&geometry, Geometry::Ready(paths) if paths.is_empty()) {
-                continue;
+                return;
             }
-            features.push(Feature {
-                id: f.id.clone().map(Into::into),
-                ty,
-                properties: Properties::Object(f.props.clone()),
-                geometry,
-            });
+            Geom::Lines(lines) => {
+                let mut g = crate::mvt::PathBuilder::default();
+                for l in lines {
+                    add_line(&mut g, l, false, false);
+                }
+                (GeomType::LineString, Geometry::Ready(g.finish()))
+            }
+            Geom::Polygons(polys) => {
+                let mut g = crate::mvt::PathBuilder::default();
+                for poly in polys {
+                    for (i, r) in poly.iter().enumerate() {
+                        add_line(&mut g, r, true, i == 0);
+                    }
+                }
+                (GeomType::Polygon, Geometry::Ready(g.finish()))
+            }
+        };
+        if matches!(&geometry, Geometry::Ready(paths) if paths.is_empty()) {
+            return;
         }
-        Layer { name: String::new(), extent: EXTENT as u32, features }
+        emit(Feature {
+            id: f.id.clone().map(Into::into),
+            ty,
+            properties: Properties::Object(f.props.clone()),
+            geometry,
+        });
     }
 }
 
@@ -436,10 +590,11 @@ fn with_bbox(row: usize, id: Option<Value>, geom: Geom, props: Arc<Object>) -> G
 fn wrap(features: Vec<GFeature>, options: &Options) -> Parts {
     if !options.identity {
         let b = options.buffer / EXTENT;
+        let metrics = options.line_metrics;
         let copies = |start, end, dx| {
             features
                 .iter()
-                .filter_map(|f| clip(f, start, end, Axis::X))
+                .filter_map(|f| clip(f, start, end, Axis::X, metrics))
                 .map(|f| shift(f.into_owned(), dx))
                 .collect::<Vec<_>>()
         };
@@ -448,7 +603,7 @@ fn wrap(features: Vec<GFeature>, options: &Options) -> Parts {
         if !left.is_empty() || !right.is_empty() {
             let center = features
                 .into_iter()
-                .filter_map(|f| match clip(&f, -b, 1.0 + b, Axis::X)? {
+                .filter_map(|f| match clip(&f, -b, 1.0 + b, Axis::X, metrics)? {
                     Cow::Borrowed(_) => Some(f),
                     Cow::Owned(clipped) => Some(clipped),
                 })
@@ -478,7 +633,7 @@ enum Axis {
 }
 
 /// Borrow geometry fully inside the interval. Only crossing features need new coordinates.
-fn clip(f: &GFeature, start: f64, end: f64, axis: Axis) -> Option<Cow<'_, GFeature>> {
+fn clip(f: &GFeature, start: f64, end: f64, axis: Axis, track_metrics: bool) -> Option<Cow<'_, GFeature>> {
     let (min, max) = if axis == Axis::X { (f.min_x, f.max_x) } else { (f.min_y, f.max_y) };
     if min >= start && max < end {
         return Some(Cow::Borrowed(f));
@@ -492,7 +647,7 @@ fn clip(f: &GFeature, start: f64, end: f64, axis: Axis) -> Option<Cow<'_, GFeatu
         Geom::Lines(ls) => {
             let mut nl = Vec::new();
             for l in ls {
-                clip_line(l, &mut nl, start, end, axis, false);
+                clip_line(l, &mut nl, start, end, axis, false, track_metrics);
             }
             Geom::Lines(nl)
         }
@@ -501,7 +656,7 @@ fn clip(f: &GFeature, start: f64, end: f64, axis: Axis) -> Option<Cow<'_, GFeatu
                 .map(|poly| {
                     let mut np = Vec::new();
                     for r in poly {
-                        clip_line(r, &mut np, start, end, axis, true);
+                        clip_line(r, &mut np, start, end, axis, true, false);
                     }
                     np
                 })
@@ -517,7 +672,7 @@ fn clip(f: &GFeature, start: f64, end: f64, axis: Axis) -> Option<Cow<'_, GFeatu
     (!empty).then(|| Cow::Owned(with_bbox(f.row, f.id.clone(), geom, f.props.clone())))
 }
 
-fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, is_polygon: bool) {
+fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, is_polygon: bool, track_metrics: bool) {
     let new_slice = || Slice { points: vec![], size: g.size, start: g.start, end: g.end };
     let mut slice = new_slice();
     let pts = &g.points;
@@ -533,22 +688,27 @@ fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, 
             t
         }
     };
+    let measure = track_metrics && !is_polygon;
     let mut len = g.start;
     let mut t = 0.0;
     for i in 0..pts.len().saturating_sub(1) {
         let (p, q) = (&pts[i], &pts[i + 1]);
         let (a, b) = (ax_of(p), ax_of(q));
-        let seg_len = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt();
+        let seg_len = if measure { ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() } else { 0.0 };
         let mut exited = false;
         if a < start {
             if b >= start {
                 t = intersect(&mut slice, p, q, start);
-                slice.start = len + seg_len * t;
+                if measure {
+                    slice.start = len + seg_len * t;
+                }
             }
         } else if a > end {
             if b <= end {
                 t = intersect(&mut slice, p, q, end);
-                slice.start = len + seg_len * t;
+                if measure {
+                    slice.start = len + seg_len * t;
+                }
             }
         } else {
             slice.points.push(*p);
@@ -562,10 +722,14 @@ fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, 
             exited = true;
         }
         if !is_polygon && exited {
-            slice.end = len + seg_len * t;
+            if measure {
+                slice.end = len + seg_len * t;
+            }
             out.push(std::mem::replace(&mut slice, new_slice()));
         }
-        len += seg_len;
+        if measure {
+            len += seg_len;
+        }
     }
     if let Some(last) = pts.last() {
         let a = ax_of(last);
@@ -613,6 +777,52 @@ mod tests {
             let Properties::Object(props) = &feature.properties else { panic!() };
             assert!(Arc::ptr_eq(props, &index.features[1][0].props));
         }
+    }
+
+    #[test]
+    fn measured_lines_split_at_tile_exits_without_changing_other_geometry() {
+        let data = json!({"type":"Feature", "id":7, "properties":{}, "geometry":{
+            "type":"GeometryCollection","geometries":[
+                {"type":"Point","coordinates":[-45,45]},
+                {"type":"LineString","coordinates":[[-90,45],[90,45],[-90,45]]},
+                {"type":"Polygon","coordinates":[[[-90,10],[10,10],[10,50],[-90,50],[-90,10]]]}
+            ]
+        }});
+        let tile = |metrics| geojson_index(&data, &json!({"lineMetrics":metrics,"buffer":0})).tile(1, 0, 0);
+        let plain = tile(false).features;
+        let measured = tile(true).features;
+        assert_eq!(plain.len(), 3);
+        assert_eq!(measured.len(), 4);
+        assert_eq!(plain[0].geometry.to_vec(), measured[0].geometry.to_vec());
+        assert_eq!(plain[2].geometry.to_vec(), measured[3].geometry.to_vec());
+        let paths = plain[1].geometry.to_vec();
+        assert_eq!(paths.len(), 2);
+        for (i, (start, end)) in [(0.0, 0.25), (0.75, 1.0)].into_iter().enumerate() {
+            let f = &measured[1 + i];
+            assert_eq!(f.geometry.to_vec(), &paths[i..=i]);
+            assert_eq!(f.id.as_ref().unwrap().wire_id(), Some(7));
+            let Properties::Object(props) = &f.properties else { panic!() };
+            assert_eq!(props[CLIP_START].as_f64(), Some(start));
+            assert_eq!(props[CLIP_END].as_f64(), Some(end));
+        }
+    }
+
+    #[test]
+    fn failed_patch_keeps_earlier_rows_and_output_intact() {
+        let point = |id: i32, x: i32| {
+            json!({"type":"Feature","id":id,"properties":{},
+            "geometry":{"type":"Point","coordinates":[x,45]}})
+        };
+        let data = json!({"type":"FeatureCollection","features":[point(1,-90),point(2,-80)]});
+        let mut index = geojson_index(&data, &json!({"buffer":0}));
+        index.enable_updates(&data);
+        let mut layer = index.tile(1, 0, 0);
+        index.commit_update(index.prepare_update(&[point(1, -45), point(2, 90)], &[]).unwrap());
+        let tile = crate::tile::TileId { z: 1, x: 0, y: 0 };
+        let mut patched = vec![(tile, 42)];
+        assert!(!index.try_patch_tile(tile, &mut layer, &[(1, 0), (1, 1)], &[0, 1], &mut patched));
+        assert_eq!(patched, [(tile, 42)]);
+        assert!(matches!(layer.features[0].geometry, Geometry::Point([4096, _])));
     }
 
     #[test]

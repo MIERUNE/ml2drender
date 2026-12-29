@@ -9,7 +9,10 @@ class MockWorker {
   constructor() { workers.push(this); }
   postMessage(message: WorkerRequest) { this.posted.push(message); }
   finish(id: number) {
-    this.onmessage({ data: { kind: 'source', generation: 0, id, data: new ArrayBuffer(0), renderMs: id } });
+    const request = this.posted.find(m => 'id' in m && m.id === id);
+    this.onmessage({ data: request?.kind === 'render' || request?.kind === 'view'
+      ? { kind: 'image', generation: 0, id, bitmap: { close() {} } as ImageBitmap, renderMs: id }
+      : { kind: 'source', generation: 0, id, data: new ArrayBuffer(0), renderMs: id } });
   }
 }
 
@@ -58,4 +61,51 @@ test('continuous mode initializes only worker zero and clears idle workers until
   a.onmessage({ data: { kind: 'ready', generation: 2 } });
   b.onmessage({ data: { kind: 'ready', generation: 2 } });
   await tiledInit;
+});
+
+test('Mercator tiles start in pairs and refill up to four on the same desktop worker', async () => {
+  workers.length = 0;
+  const pool = new TileWorker();
+  const signal = new AbortController().signal;
+  const tiles = Array.from({ length: 12 }, (_, x) => pool.render({ z: 4, x, y: 0 }, undefined, signal));
+  assert.deepEqual(workers.map(w => w.posted.length), [2, 2]);
+  const [first, second] = workers;
+  first.finish(first.posted[0].id);
+  assert.deepEqual(workers.map(w => w.posted.length), [5, 2]);
+  first.finish(first.posted[1].id);
+  assert.equal(first.posted.length, 6);
+  for (const request of first.posted.slice(2)) first.finish(request.id);
+  for (const request of second.posted) second.finish(request.id);
+  await Promise.all(tiles);
+});
+
+test('a projected tile in flight keeps the worker at two jobs', async () => {
+  workers.length = 0;
+  const pool = new TileWorker(1);
+  const [worker] = workers;
+  const signal = new AbortController().signal;
+  const projected = pool.render({ z: 4, x: 0, y: 0 }, { projjson: {} }, signal);
+  const tiles = [1, 2, 3, 4].map(x => pool.render({ z: 4, x, y: 0 }, undefined, signal));
+  worker.finish(2);
+  assert.equal(worker.posted.length, 3);
+  worker.finish(1);
+  assert.equal(worker.posted.length, 4);
+  for (const id of [3, 4, 5]) worker.finish(id);
+  await Promise.all([projected, ...tiles]);
+});
+
+test('cancelled images do not increase desktop concurrency', async () => {
+  workers.length = 0;
+  const pool = new TileWorker(1);
+  const [worker] = workers;
+  const controller = new AbortController();
+  const first = pool.render({ z: 4, x: 0, y: 0 }, undefined, controller.signal);
+  const signal = new AbortController().signal;
+  const tiles = [1, 2, 3, 4].map(x => pool.render({ z: 4, x, y: 0 }, undefined, signal));
+  controller.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  worker.finish(1);
+  assert.equal(worker.posted.filter(m => m.kind === 'render').length, 3);
+  for (const id of [2, 3, 4, 5]) worker.finish(id);
+  await Promise.all(tiles);
 });

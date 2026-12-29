@@ -1,0 +1,735 @@
+// Framework-neutral browser host controller and 2D canvas presenter tests.
+// Run: node tests/browser.ts
+import assert from 'node:assert/strict';
+import {
+  attachMapCanvas, createCanvasPresenter,
+  type DisplayFrame, type DisplayPresenter, type DisplaySession, type MapCanvasOptions,
+  type MapFrame, type MapSession, type PresentedMap, type RenderedImage, type View,
+  type WorkerMapSession, type WorkerPresentedMap,
+} from '../src/index.ts';
+import { recordUpdate } from '../src/frame-update.ts';
+
+type Listener = (event: any) => void;
+
+function mockCanvas(width = 200, height = 100) {
+  const listeners = new Map<string, Set<Listener>>();
+  const puts: { dx: number; dy: number; dirty?: [number, number, number, number] }[] = [];
+  const images: ImageData[] = [];
+  let rect = { left: 10, top: 20, width, height };
+  const ctx = {
+    putImageData(img: ImageData, dx: number, dy: number, sx?: number, sy?: number, sw?: number, sh?: number) {
+      images.push(img);
+      puts.push(sx !== undefined ? { dx, dy, dirty: [sx, sy!, sw!, sh!] } : { dx, dy });
+    },
+  };
+  const canvas = {
+    width: 0,
+    height: 0,
+    style: { touchAction: '' },
+    tabIndex: -1,
+    hasAttribute(name: string) { return name === 'tabindex' && canvas.tabIndex !== -1; },
+    removeAttribute(name: string) { if (name === 'tabindex') canvas.tabIndex = -1; },
+    getContext(kind: string) { return kind === '2d' ? ctx : null; },
+    getBoundingClientRect() { return rect; },
+    setRect(w: number, h: number) { rect = { left: 10, top: 20, width: w, height: h }; },
+    addEventListener(type: string, fn: Listener) {
+      let set = listeners.get(type);
+      if (!set) listeners.set(type, set = new Set());
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: Listener) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type: string, event: Record<string, unknown> = {}) {
+      let prevented = false;
+      const full = { type, preventDefault() { prevented = true; }, ...event };
+      for (const fn of [...(listeners.get(type) ?? [])]) fn(full);
+      return prevented;
+    },
+    listenerCount(type?: string) {
+      if (type) return listeners.get(type)?.size ?? 0;
+      let total = 0;
+      for (const set of listeners.values()) total += set.size;
+      return total;
+    },
+    puts,
+    images,
+  };
+  return canvas;
+}
+
+function makeImage(w: number, h: number, data = new Uint8ClampedArray(w * h * 4)): RenderedImage {
+  return {
+    width: w,
+    height: h,
+    data,
+    attributions: [],
+    isLoading: false,
+    isFading: false,
+    async toPng() { return new Uint8Array(); },
+    async toWebp() { return new Uint8Array(); },
+    async toJpeg() { return new Uint8Array(); },
+  };
+}
+
+const defaultView: Required<View> = {
+  center: [0, 0], zoom: 4, bearing: 0, width: 64, height: 64, pixelRatio: 1, margin: 0,
+};
+
+function makeDisplayFrame(sequence: number, image: RenderedImage, needsRedraw = false): DisplayFrame {
+  return {
+    revision: 1,
+    sequence,
+    view: defaultView,
+    width: image.width,
+    height: image.height,
+    attributions: [],
+    isLoading: false,
+    needsRedraw,
+    readImage: async () => image,
+  };
+}
+
+function makeMapFrame(sequence: number, image: RenderedImage, needsRedraw = false): MapFrame {
+  return { ...makeDisplayFrame(sequence, image, needsRedraw), image };
+}
+
+function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx = 0, dy = 0): symbol {
+  return recordUpdate(img.data.buffer, { dx, dy, count: rects.length / 4, rects: new Uint32Array(rects) }, previous);
+}
+
+// 1. CanvasPresenter patches dirty rects on stationary updates and resets on contextrestored or throw.
+{
+  const canvas = mockCanvas();
+  const presenter = createCanvasPresenter(canvas as unknown as HTMLCanvasElement);
+  const img1 = makeImage(64, 64);
+  const t1 = attachUpdate(img1, [0, 0, 64, 64]);
+  presenter.draw(img1);
+  assert.equal(canvas.width, 64);
+  assert.equal(canvas.height, 64);
+  assert.deepEqual(canvas.puts, [{ dx: 0, dy: 0 }]);
+
+  // Stationary dirty-rect patch uses putImageData with dirty rect arguments.
+  const img2 = makeImage(64, 64);
+  const t2 = attachUpdate(img2, [4, 8, 20, 24], t1);
+  presenter.draw(img2);
+  assert.deepEqual(canvas.puts[1], { dx: 0, dy: 0, dirty: [4, 8, 16, 16] });
+
+  // contextrestored forces a full upload even when tokens match.
+  canvas.dispatch('contextrestored');
+  const img3 = makeImage(64, 64);
+  attachUpdate(img3, [0, 0, 8, 8], t2);
+  presenter.draw(img3);
+  assert.deepEqual(canvas.puts[2], { dx: 0, dy: 0 });
+  assert.notEqual(canvas.images[0], canvas.images[1]);
+
+  // Reusing the same backing ArrayBuffer (as with SessionOptions.reusePixelBuffer) reuses ImageData.
+  const sharedBuf = new ArrayBuffer(64 * 32 * 4);
+  const reused1 = makeImage(64, 32, new Uint8ClampedArray(sharedBuf));
+  const reused2 = makeImage(64, 32, new Uint8ClampedArray(sharedBuf));
+  const tr1 = attachUpdate(reused1, [0, 0, 64, 32]);
+  presenter.draw(reused1);
+  attachUpdate(reused2, [2, 4, 12, 16], tr1);
+  presenter.draw(reused2);
+  assert.equal(canvas.images[3], canvas.images[4]);
+  assert.deepEqual(canvas.puts[4], { dx: 0, dy: 0, dirty: [2, 4, 10, 12] });
+
+  // Swapping dimensions with the same byte length allocates a fresh ImageData wrapper.
+  const swapped = makeImage(32, 64, new Uint8ClampedArray(sharedBuf));
+  presenter.draw(swapped);
+  assert.notEqual(canvas.images[4], canvas.images[5]);
+
+  presenter.dispose();
+  assert.equal(canvas.listenerCount(), 0);
+}
+
+// 2. Coalesced rAF draw loop, mid-render invalidation preservation, fade stop, and error isolation.
+{
+  const canvas = mockCanvas();
+  let clock = 1000;
+  const scheduled = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  const runFrame = () => {
+    const entries = [...scheduled.entries()];
+    scheduled.clear();
+    for (const [, cb] of entries) cb(clock);
+  };
+
+  const subs = new Set<() => void>();
+  let renderCalls = 0;
+  let presentedCount = 0;
+  let nextResolve: ((frame: MapFrame | undefined) => void) | undefined;
+  let failNext = false;
+  let nextFading = false;
+  let seq = 0;
+
+  const session: MapSession = {
+    presented: { getSnapshot: () => undefined, subscribe: () => () => {} },
+    async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+    subscribe(fn) { subs.add(fn); return () => { subs.delete(fn); }; },
+    render() {
+      renderCalls++;
+      if (failNext) {
+        failNext = false;
+        return Promise.reject(new Error('render-boom'));
+      }
+      return new Promise(resolve => { nextResolve = resolve; });
+    },
+    presentFrame(_frame, commit) {
+      presentedCount++;
+      commit();
+      return true;
+    },
+    present(frame, draw) {
+      presentedCount++;
+      draw(frame.image);
+      return true;
+    },
+    dispose() {},
+  };
+
+  const errors: unknown[] = [];
+  const controller = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    now: () => clock,
+    scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+    cancelFrame: id => { scheduled.delete(id); },
+    onError: err => errors.push(err),
+  });
+
+  // Multiple notifications coalesce into one scheduled rAF.
+  for (const fn of subs) fn();
+  for (const fn of subs) fn();
+  assert.equal(scheduled.size, 1);
+
+  runFrame();
+  assert.equal(renderCalls, 1);
+
+  // An invalidation arriving mid-render must schedule a follow-up draw after completion.
+  for (const fn of subs) fn();
+  nextResolve!(makeMapFrame(++seq, makeImage(32, 32), false));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(presentedCount, 1);
+  assert.equal(scheduled.size, 1);
+
+  // Follow-up frame with needsRedraw: true schedules one more animation frame; then stops when false.
+  runFrame();
+  assert.equal(renderCalls, 2);
+  nextFading = true;
+  nextResolve!(makeMapFrame(++seq, makeImage(32, 32), nextFading));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(scheduled.size, 1);
+
+  runFrame();
+  assert.equal(renderCalls, 3);
+  nextResolve!(makeMapFrame(++seq, makeImage(32, 32), false));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(scheduled.size, 0, 'idle session must not keep polling rAF');
+
+  // Render errors report to onError and do not trigger an infinite retry loop.
+  failNext = true;
+  controller.scheduleDraw();
+  runFrame();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(errors.length, 1);
+  assert.equal(scheduled.size, 0);
+
+  // A restored canvas is blank, so an idle map draws again and uploads every pixel.
+  const shown = makeImage(32, 32);
+  const token = attachUpdate(shown, [0, 0, 32, 32]);
+  controller.scheduleDraw();
+  runFrame();
+  nextResolve!({ revision: 1, sequence: ++seq, image: shown, needsRedraw: false });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(scheduled.size, 0);
+  canvas.dispatch('contextrestored');
+  assert.equal(scheduled.size, 1);
+  runFrame();
+  const restored = makeImage(32, 32);
+  attachUpdate(restored, [0, 0, 0, 0], token);
+  nextResolve!({ revision: 1, sequence: ++seq, image: restored, needsRedraw: false });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(canvas.puts.at(-1), { dx: 0, dy: 0 });
+  assert.equal(scheduled.size, 0);
+
+  controller.dispose();
+  assert.equal(subs.size, 0);
+  assert.equal(canvas.listenerCount(), 0);
+}
+
+// 3. ResizeObserver, pointer drag + inertia, pinch, wheel, double-click, keyboard, and reduced motion.
+{
+  const canvas = mockCanvas(400, 300);
+  let clock = 0;
+  let reduced = false;
+  let dpr = 2;
+  const scheduled = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  const step = (dt: number) => {
+    clock += dt;
+    const entries = [...scheduled.entries()];
+    scheduled.clear();
+    for (const [, cb] of entries) cb(clock);
+  };
+
+  let currentView: View = { center: [0, 0], zoom: 4, bearing: 0, width: 400, height: 300, pixelRatio: 2 };
+  const proposals: View[] = [];
+  const resizes: { width: number; height: number; pixelRatio: number }[] = [];
+  let roCallback: ((entries: any[]) => void) | undefined;
+  let roDisconnected = false;
+  class MockRO {
+    constructor(cb: (entries: any[]) => void) { roCallback = cb; }
+    observe() {}
+    unobserve() {}
+    disconnect() { roDisconnected = true; }
+  }
+
+  const fakeSession: MapSession = {
+    presented: { getSnapshot: () => ({ view: currentView } as unknown as PresentedMap), subscribe: () => () => {} },
+    async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+    subscribe: () => () => {},
+    async render() { return undefined; },
+    presentFrame: () => false,
+    present: () => false,
+    dispose() {},
+  };
+
+  const controller = attachMapCanvas(fakeSession, canvas as unknown as HTMLCanvasElement, {
+    getView: () => currentView,
+    onViewChange: v => { currentView = v; proposals.push(v); },
+    onResize: size => { resizes.push(size); currentView = { ...currentView, ...size }; },
+    now: () => clock,
+    reducedMotion: () => reduced,
+    pixelRatio: () => dpr,
+    scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+    cancelFrame: id => { scheduled.delete(id); },
+    ResizeObserver: MockRO as unknown as typeof ResizeObserver,
+  });
+
+  // Initial resize reported once.
+  assert.deepEqual(resizes, [{ width: 400, height: 300, pixelRatio: 2 }]);
+  roCallback!([{ contentRect: { width: 400, height: 300 } }]);
+  assert.equal(resizes.length, 1, 'duplicate size is ignored');
+  dpr = 1;
+  roCallback!([{ contentRect: { width: 500, height: 300 } }]);
+  assert.deepEqual(resizes[1], { width: 500, height: 300, pixelRatio: 1 });
+
+  // Pointer drag pans east when dragging left, and releases with inertia animation.
+  const startLng = currentView.center[0];
+  canvas.dispatch('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 210, clientY: 170 });
+  clock += 16;
+  canvas.dispatch('pointermove', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 160, clientY: 170 });
+  assert.ok(currentView.center[0] > startLng, 'dragging left pans east');
+  const lngAtRelease = currentView.center[0];
+  clock += 16;
+  canvas.dispatch('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 160, clientY: 170 });
+  step(50);
+  assert.ok(currentView.center[0] > lngAtRelease, 'inertia continues panning after release');
+
+  // Wheel zooms in around cursor and prevents default scrolling.
+  const zoomBeforeWheel = currentView.zoom;
+  const wheelPrevented = canvas.dispatch('wheel', { deltaMode: 0, deltaY: -150, clientX: 260, clientY: 170 });
+  assert.equal(wheelPrevented, true);
+  assert.ok(currentView.zoom > zoomBeforeWheel);
+
+  // Two-finger pinch doubles zoom when distance doubles.
+  const zoomBeforePinch = currentView.zoom;
+  canvas.dispatch('pointerdown', { pointerId: 10, pointerType: 'touch', button: 0, clientX: 210, clientY: 170 });
+  canvas.dispatch('pointerdown', { pointerId: 11, pointerType: 'touch', button: 0, clientX: 310, clientY: 170 });
+  canvas.dispatch('pointermove', { pointerId: 11, pointerType: 'touch', button: 0, clientX: 410, clientY: 170 });
+  assert.ok(Math.abs(currentView.zoom - (zoomBeforePinch + 1)) < 1e-6);
+  canvas.dispatch('pointerup', { pointerId: 10, pointerType: 'touch', button: 0, clientX: 210, clientY: 170 });
+  canvas.dispatch('pointerup', { pointerId: 11, pointerType: 'touch', button: 0, clientX: 410, clientY: 170 });
+
+  // Reduced motion: double-click and keyboard jump immediately without animation frames.
+  reduced = true;
+  scheduled.clear();
+  const zoomBeforeDbl = currentView.zoom;
+  canvas.dispatch('dblclick', { clientX: 260, clientY: 170, shiftKey: false });
+  assert.ok(Math.abs(currentView.zoom - (zoomBeforeDbl + 1)) < 1e-6);
+  assert.equal(scheduled.size, 0);
+
+  const keyPrevented = canvas.dispatch('keydown', { key: '-', shiftKey: false });
+  assert.equal(keyPrevented, true);
+  assert.ok(Math.abs(currentView.zoom - zoomBeforeDbl) < 1e-6);
+
+  // Teardown removes every listener and disconnects ResizeObserver.
+  controller.dispose();
+  controller.dispose();
+  assert.equal(roDisconnected, true);
+  assert.equal(canvas.listenerCount(), 0);
+}
+
+// A paused or cancelled drag needs an exact final render even without a new submission.
+for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia', 'pinch']) {
+  const canvas = mockCanvas();
+  const start: View = { center: [5, 10], zoom: 5, width: 200, height: 100 };
+  let view = start;
+  let proposals = 0;
+  let projection: 'mercator' | 'globe' | 'vertical-perspective' = 'mercator';
+  let tick: FrameRequestCallback | undefined;
+  let clock = 0;
+  const hints: unknown[] = [];
+  const session = {
+    subscribe() { return () => {}; },
+    async render(_time, hint) { hints.push(hint?.panOrigin); return undefined; },
+  } as MapSession;
+  const host = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    getView: () => view,
+    onViewChange(v) { proposals++; view = v; host.scheduleDraw(); },
+    projection: () => projection, pixelPan: true, inertia: end === 'inertia', reducedMotion: () => false,
+    now: () => clock,
+    scheduleFrame(cb) { tick = cb; return 1; },
+    cancelFrame() { tick = undefined; },
+  });
+  async function run() {
+    const cb = tick;
+    tick = undefined;
+    assert.ok(cb);
+    cb(clock);
+    await Promise.resolve();
+  }
+  try {
+    await run();
+    const pointer = { pointerId: 1, button: 0, clientX: 55, clientY: 55 };
+    canvas.dispatch('pointerdown', pointer);
+    clock = 20;
+    canvas.dispatch('pointermove', { ...pointer, clientX: 60.4 });
+    await run();
+    assert.deepEqual(hints.at(-1), start);
+    // The 5.4 px gesture must reach the application without rounding.
+    assert.ok(Math.abs((start.center[0] - view.center[0]) * (512 * 2 ** start.zoom) / 360 - 5.4) < 1e-9);
+    if (end === 'pointerup') {
+      // A controlled host can change the viewport without an onResize callback.
+      let x = 60.4;
+      for (const change of [{ width: 240 }, { height: 120 }, { pixelRatio: 1.5 }]) {
+        view = { ...view, ...change };
+        const origin = view;
+        for (const dx of [2.1, 3.3]) {
+          x += dx;
+          canvas.dispatch('pointermove', { ...pointer, clientX: x });
+          await run();
+          assert.deepEqual(hints.at(-1), origin, 'keep the new grid for subsequent moves');
+        }
+      }
+    }
+    if (end === 'pointercancel') {
+      // A host can switch projections before the next draw of an active gesture.
+      for (const mode of ['globe', 'vertical-perspective'] as const) {
+        projection = mode;
+        host.scheduleDraw();
+        await run();
+        assert.equal(hints.at(-1), undefined, mode);
+      }
+    }
+    const beforeRelease = proposals;
+    if (end === 'pinch') canvas.dispatch('pointerdown', { ...pointer, pointerId: 2 });
+    else canvas.dispatch(end === 'inertia' ? 'pointerup' : end, pointer);
+    if (end === 'inertia') {
+      clock = 36;
+      await run();
+      assert.deepEqual(hints.at(-1), start);
+      clock = 2500;
+    }
+    await run();
+    assert.equal(hints.at(-1), undefined, end);
+    if (end !== 'inertia') assert.equal(proposals, beforeRelease, 'settlement only needs a draw');
+  } finally { host.dispose(); }
+}
+
+// 4. Pixel ratio changes without a resize, border and padding, and touch-action.
+{
+  const globals = globalThis as any;
+  const saved = { matchMedia: globals.matchMedia, getComputedStyle: globals.getComputedStyle, devicePixelRatio: globals.devicePixelRatio };
+  const queries: { media: string; listeners: Set<() => void> }[] = [];
+  globals.matchMedia = (media: string) => {
+    const query = { media, listeners: new Set<() => void>() };
+    queries.push(query);
+    return {
+      matches: false,
+      addEventListener: (_: string, fn: () => void) => query.listeners.add(fn),
+      removeEventListener: (_: string, fn: () => void) => query.listeners.delete(fn),
+    };
+  };
+  globals.getComputedStyle = () => ({
+    borderLeftWidth: '10px', borderTopWidth: '20px', borderRightWidth: '10px', borderBottomWidth: '20px',
+    paddingLeft: '5px', paddingTop: '6px', paddingRight: '5px', paddingBottom: '4px',
+  });
+  globals.devicePixelRatio = 1;
+  try {
+    const session: MapSession = {
+      presented: { getSnapshot: () => undefined, subscribe: () => () => {} },
+      async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+      subscribe: () => () => {},
+      async render() { return undefined; },
+      presentFrame: () => false,
+      present: () => false,
+      dispose() {},
+    };
+    const start: View = { center: [0, 0], zoom: 4, bearing: 0, width: 400, height: 300, pixelRatio: 1 };
+    let view = start;
+    const resizes: unknown[] = [];
+    const canvas = mockCanvas(430, 350);
+    const attach = () => attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+      getView: () => view,
+      onViewChange: v => { view = v; },
+      onResize: size => resizes.push(size),
+      scheduleFrame: () => 1,
+      cancelFrame: () => {},
+    });
+    const controller = attach();
+    assert.deepEqual(resizes, [{ width: 400, height: 300, pixelRatio: 1 }], 'border and padding are not part of the map');
+    for (const ratio of [2, 1.5]) {
+      globals.devicePixelRatio = ratio;
+      for (const fn of [...queries.at(-1)!.listeners]) fn();
+      assert.deepEqual(resizes.at(-1), { width: 400, height: 300, pixelRatio: ratio });
+      assert.equal(queries.at(-1)!.media, `(resolution: ${ratio}dppx)`);
+    }
+    assert.equal(resizes.length, 3);
+
+    // The canvas starts at (10, 20), so its content center is (225, 196). Zooming there keeps the center.
+    canvas.dispatch('wheel', { deltaMode: 0, deltaY: -150, clientX: 225, clientY: 196 });
+    assert.ok(view.zoom > start.zoom);
+    assert.ok(Math.abs(view.center[0]) < 1e-9 && Math.abs(view.center[1]) < 1e-9);
+
+    assert.equal(canvas.style.touchAction, 'none');
+    controller.dispose();
+    assert.equal(canvas.style.touchAction, '');
+    assert.equal(queries.reduce((n, q) => n + q.listeners.size, 0), 0);
+
+    canvas.style.touchAction = 'pan-y';
+    attach().dispose();
+    assert.equal(canvas.style.touchAction, 'pan-y', 'an application value is kept');
+
+    // A click focuses the canvas for the keyboard only if it has a tabindex.
+    canvas.tabIndex = 3;
+    attach().dispose();
+    assert.equal(canvas.tabIndex, 3, 'an application tabindex is kept');
+    canvas.tabIndex = -1;
+    const focusable = attach();
+    assert.equal(canvas.tabIndex, 0);
+
+    // A resize during a drag keeps the new size and goes on from the current view.
+    const at = (id: number, x: number, y: number) => ({ pointerId: id, pointerType: 'touch', button: 0, clientX: x, clientY: y });
+    view = start;
+    canvas.dispatch('pointerdown', at(1, 200, 150));
+    canvas.dispatch('pointermove', at(1, 210, 150));
+    const dragged = view.center[0];
+    view = { ...view, width: 600 };
+    canvas.dispatch('pointermove', at(1, 220, 150));
+    assert.equal(view.width, 600);
+    assert.ok(Math.abs(view.center[0] - 2 * dragged) < 1e-9);
+    canvas.dispatch('pointerup', at(1, 220, 150));
+
+    // Lifting one of three fingers does not turn or zoom the map.
+    view = start;
+    canvas.dispatch('pointerdown', at(1, 100, 150));
+    canvas.dispatch('pointerdown', at(2, 300, 150));
+    canvas.dispatch('pointerdown', at(3, 300, 250));
+    canvas.dispatch('pointerup', at(1, 100, 150));
+    canvas.dispatch('pointermove', at(2, 300, 150));
+    assert.ok(Math.abs(view.zoom - start.zoom) < 1e-9 && Math.abs(view.bearing!) < 1e-9);
+    // The two that are left still pinch.
+    canvas.dispatch('pointermove', at(2, 300, 50));
+    assert.ok(Math.abs(view.zoom - (start.zoom + 1)) < 1e-9);
+    focusable.dispose();
+    assert.equal(canvas.tabIndex, -1);
+  } finally {
+    Object.assign(globals, saved);
+  }
+}
+
+// 5. Pure DisplaySession (async readImage + presentFrame) and custom presenters.
+{
+  // 5a. Pure DisplaySession (no .present() and no frame.image) works with the default 2D CanvasPresenter.
+  {
+    const canvas = mockCanvas();
+    const scheduled = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const runFrame = () => {
+      const entries = [...scheduled.entries()];
+      scheduled.clear();
+      for (const [, cb] of entries) cb(0);
+    };
+    let readCalls = 0;
+    let presentFrameCalls = 0;
+    const img = makeImage(32, 32);
+    const displaySession: DisplaySession = {
+      presented: { getSnapshot: () => undefined, subscribe: () => () => {} },
+      async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+      subscribe: () => () => {},
+      async render() {
+        return {
+          ...makeDisplayFrame(1, img),
+          async readImage() { readCalls++; return img; },
+        };
+      },
+      presentFrame(_frame, commit) {
+        presentFrameCalls++;
+        commit();
+        return true;
+      },
+      retryFailed: () => false,
+      dispose() {},
+    };
+    const controller = attachMapCanvas(displaySession, canvas as unknown as HTMLCanvasElement, {
+      scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+      cancelFrame: id => { scheduled.delete(id); },
+    });
+    runFrame();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert.equal(readCalls, 1);
+    assert.equal(presentFrameCalls, 1);
+    assert.equal(canvas.puts.length, 1);
+    assert.equal(canvas.width, 32);
+    controller.dispose();
+    assert.equal(canvas.listenerCount(), 0);
+  }
+
+  // 5b. A custom presenter: accepted, stale and skipped frames, errors, disposal and ownership.
+  {
+    const canvas = mockCanvas();
+    const scheduled = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const runFrame = async () => {
+      const entries = [...scheduled.values()];
+      scheduled.clear();
+      for (const cb of entries) cb(0);
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+    let seq = 0;
+    let fading = false;
+    let accept = true;
+    let commits = 0;
+    let drawn = 0;
+    let disposals = 0;
+    const errors: unknown[] = [];
+    const session: DisplaySession = {
+      presented: { getSnapshot: () => undefined, subscribe: () => () => {} },
+      async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+      subscribe: () => () => {},
+      async render() { return makeDisplayFrame(++seq, makeImage(48, 24), fading); },
+      presentFrame(_frame, commit) {
+        commits++;
+        if (accept) commit();
+        return accept;
+      },
+      retryFailed: () => false,
+      dispose() {},
+    };
+    let present: DisplayPresenter['present'] = (_frame, commit) => commit(() => { drawn++; });
+    const presenter: DisplayPresenter = {
+      present: (frame, commit) => present(frame, commit),
+      reset() {},
+      dispose() { disposals++; },
+    };
+    const options: MapCanvasOptions = {
+      presenter,
+      onError: error => errors.push(error),
+      scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+      cancelFrame: id => { scheduled.delete(id); },
+    };
+    const controller = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, options);
+    assert.equal(controller.presenter, presenter);
+    await runFrame();
+    assert.deepEqual([commits, drawn, scheduled.size], [1, 1, 0]);
+
+    // A frame of a fade that was not shown, stale or skipped by the presenter, still asks for the next one.
+    fading = true;
+    accept = false;
+    controller.scheduleDraw();
+    await runFrame();
+    assert.deepEqual([commits, drawn, scheduled.size], [2, 1, 1]);
+    accept = true;
+    const commitNow = present;
+    present = () => false;
+    await runFrame();
+    assert.deepEqual([commits, drawn, scheduled.size], [2, 1, 1]);
+    present = commitNow;
+    fading = false;
+    await runFrame();
+    assert.deepEqual([commits, drawn, scheduled.size], [3, 2, 0]);
+
+    // A failure is reported once, without retrying on every animation frame.
+    fading = true;
+    present = async () => { throw new Error('present-boom'); };
+    controller.scheduleDraw();
+    await runFrame();
+    assert.deepEqual([errors.length, scheduled.size], [1, 0]);
+
+    // A commit after disposal does not reach the session.
+    let prepared: (() => void) | undefined;
+    let committed: boolean | undefined;
+    present = async (_frame, commit) => {
+      await new Promise<void>(resolve => { prepared = resolve; });
+      return committed = commit(() => { drawn++; });
+    };
+    controller.scheduleDraw();
+    await runFrame();
+    controller.dispose();
+    prepared!();
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    assert.deepEqual([committed, commits, drawn, scheduled.size], [false, 3, 2, 0]);
+    assert.equal(disposals, 0, 'controller must not dispose a caller-supplied presenter');
+  }
+}
+
+// 6. WorkerMapSession attaches directly to attachMapCanvas without adapters.
+{
+  const canvas = mockCanvas(320, 240);
+  const scheduled = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  const runFrame = async () => {
+    const entries = [...scheduled.entries()];
+    scheduled.clear();
+    for (const [, cb] of entries) cb(0);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  let view: Required<View> = {
+    center: [10, 20], zoom: 2, bearing: 0, width: 320, height: 240, pixelRatio: 1, margin: 0,
+  };
+  let displayed: WorkerPresentedMap | undefined;
+  let seq = 0;
+  const workerSession: WorkerMapSession = {
+    presented: { getSnapshot: () => displayed, subscribe: () => () => {} },
+    async submit() { return { status: 'unchanged', revision: 1, diagnostics: [] }; },
+    subscribe: () => () => {},
+    async render() { return makeMapFrame(++seq, makeImage(320, 240)); },
+    presentFrame(frame, commit) {
+      commit();
+      displayed = {
+        revision: frame.revision,
+        sequence: frame.sequence,
+        view,
+        async project() { return null; },
+        async unproject() { return null; },
+        async queryRenderedFeatures() { return { features: [], truncated: false }; },
+      };
+      return true;
+    },
+    present(frame, draw) { return this.presentFrame(frame, () => draw(frame.image)); },
+    dispose() {},
+  };
+
+  let proposed: View | undefined;
+  const controller = attachMapCanvas(workerSession, canvas as unknown as HTMLCanvasElement, {
+    projection: 'globe',
+    onViewChange: v => { proposed = v; view = { ...view, ...v }; },
+    scheduleFrame: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+    cancelFrame: id => { scheduled.delete(id); },
+  });
+  await runFrame();
+  assert.equal(canvas.puts.length, 1);
+  assert.equal(displayed?.sequence, 1);
+  canvas.dispatch('wheel', { deltaMode: 0, deltaY: -150, clientX: 200, clientY: 100 });
+  assert.ok(proposed && proposed.zoom > 2, 'gestures read view from WorkerMapSession.presented');
+  controller.dispose();
+  assert.equal(canvas.listenerCount(), 0);
+}
+
+console.log('ok: browser canvas presenter, rAF scheduling, resize, gestures, inertia and teardown');

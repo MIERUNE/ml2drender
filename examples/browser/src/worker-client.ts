@@ -1,6 +1,6 @@
-import type { Crs, SourceTile, Tile, View } from '@ml2drender/wasm';
+import type { Crs, SourceTile, Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
-import type { WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
+import type { ContinuousView, GlyphOptions, WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
 
 type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 'renderMs' | 'loading' | 'fading'>;
 type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 'renderMs'>;
@@ -15,10 +15,14 @@ const CACHE = TOUCH ? { ttlMs: 0, reuseStyle: true } : { ttlMs: Infinity };
 const WORKER_COUNT = Math.min(MAX_WORKERS, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 
 interface Job {
-  request: Exclude<WorkerRequest, { kind: 'init' | 'clear' }>;
+  request: Exclude<WorkerRequest, { kind: 'init' | 'clear' | 'cancel' }>;
   signal: AbortSignal;
   resolve: (tile: TileImage | SourceData) => void;
   reject: (error: unknown) => void;
+}
+
+function isMercatorTile({ request }: Job) {
+  return request.kind === 'render' && !request.crs;
 }
 
 interface Slot {
@@ -33,22 +37,26 @@ interface Slot {
 export class TileWorker {
   /** Worker messages arrive in order, so the module is available before the first style. */
   setModule(wasm: WebAssembly.Module) {
+    const params = new URLSearchParams(globalThis.location?.search);
+    const trace = params.get('trace') === '1';
+    const sharedGlyphs = params.get('sharedGlyphs') === '1';
     for (const slot of this.slots) {
-      slot.worker.postMessage({ kind: 'module', wasm } satisfies WorkerModule);
+      slot.worker.postMessage({ kind: 'module', wasm, trace, sharedGlyphs } satisfies WorkerModule);
     }
   }
 
-  private readonly slots: Slot[] = Array.from({ length: WORKER_COUNT }, () => ({
-    active: new Map(),
-    waiting: new Set(),
-    draining: false,
-    worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
-  }));
+  private readonly slots: Slot[];
   onInvalidate?: () => void;
   private generation = 0;
   private nextId = 0;
 
-  constructor() {
+  constructor(workers = WORKER_COUNT) {
+    this.slots = Array.from({ length: Math.min(workers, WORKER_COUNT) }, () => ({
+      active: new Map(),
+      waiting: new Set(),
+      draining: false,
+      worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
+    }));
     for (const slot of this.slots) {
       slot.worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
         const response = event.data;
@@ -78,7 +86,7 @@ export class TileWorker {
           } else {
             job.resolve(response);
           }
-          this.dispatch(slot);
+          this.dispatch(slot, response.kind === 'image' && !job.signal.aborted && isMercatorTile(job));
         }
       };
       slot.worker.onerror = (event) => {
@@ -97,7 +105,15 @@ export class TileWorker {
     slot.active.clear();
   }
 
-  async init(style: StyleSpecification, continuous = false): Promise<void> {
+  /** Stops the workers and frees their memory. The object cannot be used again. */
+  dispose() {
+    for (const slot of this.slots) {
+      this.rejectAll(slot, new Error('Disposed'));
+      slot.worker.terminate();
+    }
+  }
+
+  async init(style: StyleSpecification, continuous = false, glyphs?: GlyphOptions): Promise<void> {
     const replaced = new Error('Style changed');
 
     const generation = ++this.generation;
@@ -115,7 +131,7 @@ export class TileWorker {
       const progressive = continuous && index === 0;
       const animate = progressive && !matchMedia('(prefers-reduced-motion: reduce)').matches;
       const cache = progressive ? { ttlMs: Infinity } : CACHE;
-      slot.worker.postMessage({ kind: 'init', generation, style, cache, continuous: progressive, symbolFadeDuration: animate ? 180 : 0 } satisfies WorkerRequest);
+      slot.worker.postMessage({ kind: 'init', generation, style, cache, glyphs, continuous: progressive, symbolFadeDuration: animate ? 180 : 0 } satisfies WorkerRequest);
     })));
   }
 
@@ -124,7 +140,7 @@ export class TileWorker {
     return this.request({ kind: 'render', tile, crs }, signal) as Promise<TileImage>;
   }
 
-  renderView(view: View, crs: Crs | undefined, signal: AbortSignal): Promise<TileImage> {
+  renderView(view: ContinuousView, crs: Crs | undefined, signal: AbortSignal): Promise<TileImage> {
     return this.request({ kind: 'view', view, crs }, signal) as Promise<TileImage>;
   }
 
@@ -133,7 +149,7 @@ export class TileWorker {
     return this.request({ kind: 'source', tile, crs }, signal) as Promise<SourceData>;
   }
 
-  private async request(body: { kind: 'view'; view: View; crs?: Crs } | { kind: 'render'; tile: Tile; crs?: Crs } | { kind: 'source'; tile: SourceTile; crs: Crs }, signal: AbortSignal) {
+  private async request(body: { kind: 'view'; view: ContinuousView; crs?: Crs } | { kind: 'render'; tile: Tile; crs?: Crs } | { kind: 'source'; tile: SourceTile; crs: Crs }, signal: AbortSignal) {
     signal.throwIfAborted();
     const { promise, resolve, reject } = Promise.withResolvers<TileImage | SourceData>();
     const job = { request: { ...body, generation: this.generation, id: ++this.nextId }, signal, resolve, reject };
@@ -149,6 +165,10 @@ export class TileWorker {
     const abort = () => {
       // A running render still owns its slot until the worker replies.
       slot.waiting.delete(job);
+      if (slot.active.has(job.request.id)) {
+        const { generation, id } = job.request;
+        slot.worker.postMessage({ kind: 'cancel', generation, id } satisfies WorkerRequest);
+      }
       reject(signal.reason);
     };
     signal.addEventListener('abort', abort, { once: true });
@@ -162,18 +182,23 @@ export class TileWorker {
   }
 
   /** Bound overlapping renders. A single projected tile can fill a touch device's memory. */
-  private dispatch(slot: Slot) {
+  private dispatch(slot: Slot, refilling = false) {
     if (!slot.active.size) slot.draining = false;
-    if (slot.draining || slot.active.size >= 2) return;
+    if (slot.draining) return;
+    // Start with a pair. Only a successful desktop Mercator tile can open
+    // two more slots, and only while all jobs on this worker are Mercator tiles.
+    let expand = refilling && !TOUCH && Array.from(slot.active.values()).every(isMercatorTile);
     for (const job of slot.waiting) {
+      expand &&= isMercatorTile(job);
+      if (slot.active.size >= (expand ? 4 : 2)) return;
       if (TOUCH && slot.active.size && job.request.crs) return;
       slot.waiting.delete(job);
       try {
         slot.worker.postMessage(job.request);
         slot.active.set(job.request.id, job);
-        if ((TOUCH && job.request.crs) || slot.active.size === 2) {
+        if (TOUCH && (job.request.crs || slot.active.size === 2)) {
           // Drain the touch renderer so its zero-TTL resources can be released.
-          slot.draining = TOUCH;
+          slot.draining = true;
           return;
         }
       } catch (error) {

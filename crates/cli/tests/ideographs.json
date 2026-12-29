@@ -1,0 +1,27 @@
+{
+  "text-local-glyphs/cjk": {
+    "max_diff_pixels": 55,
+    "max_hyab_rmse": 0.009823,
+    "reason": "Host fallback outlines differ from the platform rasterizer at antialiased edges."
+  },
+  "text-local-glyphs/missing": {
+    "max_diff_pixels": 46,
+    "max_hyab_rmse": 0.008503,
+    "reason": "Host fallback outlines differ from the platform rasterizer at antialiased edges."
+  },
+  "text-local-glyphs/no-glyphs": {
+    "max_diff_pixels": 50,
+    "max_hyab_rmse": 0.010652,
+    "reason": "Host fallback outlines differ from the platform rasterizer at antialiased edges."
+  },
+  "text-local-ideographs/cjk-symbols": {
+    "max_diff_pixels": 55,
+    "max_hyab_rmse": 0.003939,
+    "reason": "Host fallback outlines differ from the platform rasterizer at antialiased edges."
+  },
+  "text-local-ideographs/font-fallback": {
+    "max_diff_pixels": 214,
+    "max_hyab_rmse": 0.016987,
+    "reason": "Host fallback outlines differ from the platform rasterizer at antialiased edges."
+  }
+}

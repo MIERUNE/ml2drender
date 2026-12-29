@@ -1,0 +1,575 @@
+// End-to-end WorkerMapSession proxy tests over MessageChannel with real Wasm rendering.
+// Run: node tests/worker-session.ts
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
+  type ResourceFailure, type StyleSpecification, type View, type WorkerPresentedMap,
+} from '../src/index.ts';
+
+const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+
+const degree = 360 / (512 * 2 ** 12);
+const dotStyle = (x: number, color = '#70eece', id = 1): StyleSpecification => ({
+  version: 8,
+  sources: {
+    point: {
+      type: 'geojson',
+      data: {
+        type: 'Feature',
+        id,
+        properties: { name: `p-${id}` },
+        geometry: { type: 'Point', coordinates: [x * degree, 0] },
+      },
+    },
+  },
+  layers: [
+    { id: 'bg', type: 'background', paint: { 'background-color': '#ea7437' } },
+    { id: 'marker', type: 'circle', source: 'point', paint: { 'circle-color': color, 'circle-radius': 10 } },
+  ],
+});
+
+const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0 };
+
+// 1. Byte-exact rendering, dirty-rect FrameUpdate preservation, Symbol sourceVersions,
+//    synchronous presentation, and async project/unproject/queryRenderedFeatures over MessageChannel.
+{
+  const { port1, port2 } = new MessageChannel();
+  const direct = createMapSession({ wasm, queryable: true, cache: { ttlMs: Infinity } });
+  const stopServer = serveWorkerSession(port2, ({ loadResource, onError }) =>
+    createMapSession({ wasm, queryable: true, loadResource, onError, cache: { ttlMs: Infinity } }),
+  );
+  const worker = createWorkerSession(port1);
+
+  const observed: (WorkerPresentedMap | undefined)[] = [];
+  const unsubPresented = worker.presented.subscribe(m => observed.push(m));
+  let invalidations = 0;
+  const unsubInv = worker.subscribe(() => { invalidations++; });
+
+  const puts: { dirty?: [number, number, number, number] }[] = [];
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      putImageData(_img: ImageData, _dx: number, _dy: number, sx?: number, sy?: number, sw?: number, sh?: number) {
+        puts.push(sx !== undefined ? { dirty: [sx, sy!, sw!, sh!] } : {});
+      },
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  } as unknown as HTMLCanvasElement;
+  const presenter = createCanvasPresenter(fakeCanvas);
+
+  try {
+    // Initial submission with a Symbol revision token (must cross postMessage cleanly).
+    const sym1 = Symbol('v1');
+    const s0 = dotStyle(0, '#70eece', 101);
+    assert.equal((await direct.submit({ style: s0, view, sourceVersions: { point: sym1 } })).status, 'applied');
+    const out1 = await worker.submit({ style: s0, view, sourceVersions: { point: sym1 } });
+    assert.equal(out1.status, 'applied');
+
+    const df0 = await direct.render();
+    const wf0 = await worker.render();
+    assert.ok(df0 && wf0);
+    assert.deepEqual(wf0.image.data, df0.image.data);
+    assert.equal(await wf0.readImage(), wf0.image);
+
+    assert.equal(direct.present(df0, () => {}), true);
+    assert.equal(worker.present(wf0, presenter.draw), true);
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].dirty, undefined);
+
+    // Presented map queries match the direct session.
+    const dMap0 = direct.presented.getSnapshot()!;
+    const wMap0 = worker.presented.getSnapshot()!;
+    assert.equal(wMap0.revision, wf0.revision);
+    assert.equal(wMap0.sequence, wf0.sequence);
+    assert.deepEqual(await wMap0.project([0, 0]), dMap0.project([0, 0]));
+    assert.deepEqual(await wMap0.unproject([64, 32]), dMap0.unproject([64, 32]));
+    const dHits0 = dMap0.queryRenderedFeatures([64, 32]);
+    const wHits0 = await wMap0.queryRenderedFeatures([64, 32]);
+    assert.equal(wHits0.features.length, 1);
+    assert.deepEqual(wHits0.features.map(f => f.id), dHits0.features.map(f => f.id));
+
+    // Second render: first edit establishes retained base; third render hits dirty-rect patch over MessageChannel!
+    const sym2 = Symbol('v2');
+    const s1 = dotStyle(10, '#70eece', 101);
+    assert.equal((await direct.submit({ style: s1, view, sourceVersions: { point: sym2 } })).status, 'applied');
+    assert.equal((await worker.submit({ style: s1, view, sourceVersions: { point: sym2 } })).status, 'applied');
+    const df1 = await direct.render();
+    const wf1 = await worker.render();
+    assert.ok(df1 && wf1);
+    assert.deepEqual(wf1.image.data, df1.image.data);
+    const u1 = getFrameUpdate(wf1.image);
+    assert.ok(u1 && u1.previous === undefined);
+    assert.equal(direct.present(df1, () => {}), true);
+    assert.equal(worker.present(wf1, presenter.draw), true);
+
+    const sym3 = Symbol('v3');
+    const s2 = dotStyle(20, '#70eece', 101);
+    assert.equal((await direct.submit({ style: s2, view, sourceVersions: { point: sym3 } })).status, 'applied');
+    assert.equal((await worker.submit({ style: s2, view, sourceVersions: { point: sym3 } })).status, 'applied');
+    const df2 = await direct.render();
+    const wf2 = await worker.render();
+    assert.ok(df2 && wf2);
+    assert.deepEqual(wf2.image.data, df2.image.data);
+    const u2 = getFrameUpdate(wf2.image);
+    assert.ok(u2 && u2.previous === u1.token && u2.rects.length > 0);
+    assert.equal(direct.present(df2, () => {}), true);
+    assert.equal(worker.present(wf2, presenter.draw), true);
+    assert.ok(puts[2].dirty !== undefined, 'createCanvasPresenter should patch dirty rects across worker boundary');
+
+    // Old presented map rejects queries after replacement.
+    await assert.rejects(() => wMap0.queryRenderedFeatures([64, 32]), /no longer active/);
+    await assert.rejects(() => wMap0.project([0, 0]), /no longer active/);
+
+    // Stale frame cannot be presented; commit is not invoked.
+    let staleCalled = false;
+    assert.equal(worker.presentFrame(wf1, () => { staleCalled = true; }), false);
+    assert.equal(staleCalled, false);
+
+    // Failed commit leaves the previous presentation intact.
+    const sym4 = Symbol('v4');
+    const s3 = dotStyle(-20, '#2244ff', 101);
+    assert.equal((await worker.submit({ style: s3, view, sourceVersions: { point: sym4 } })).status, 'applied');
+    const wf3 = await worker.render();
+    assert.ok(wf3);
+    const beforeThrow = worker.presented.getSnapshot();
+    assert.throws(() => worker.presentFrame(wf3, () => { throw new Error('upload-failed'); }), /upload-failed/);
+    assert.equal(worker.presented.getSnapshot(), beforeThrow);
+
+    // Presenting again after a failed commit succeeds and updates the displayed frame.
+    assert.equal(worker.present(wf3, presenter.draw), true);
+    const wMap3 = worker.presented.getSnapshot()!;
+    assert.equal(wMap3.sequence, wf3.sequence);
+    const hitsAtNew = await wMap3.queryRenderedFeatures([64 - 20, 32]);
+    assert.equal(hitsAtNew.features.length, 1);
+    assert.equal(hitsAtNew.features[0].id, 101);
+
+    // Worker frames explicitly reject image encoding instead of detaching or returning garbage.
+    await assert.rejects(() => wf3.image.toPng(), /not supported/);
+
+    assert.ok(observed.length >= 4);
+    assert.ok(invalidations >= 1);
+  } finally {
+    unsubPresented();
+    unsubInv();
+    presenter.dispose();
+    worker.dispose();
+    stopServer();
+    direct.dispose();
+    port1.close();
+    port2.close();
+  }
+}
+
+// View proposals stay exact across the worker boundary. Picking and projection
+// follow the displayed pixels until the final draw without a hint.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true }));
+  const worker = createWorkerSession(port1);
+  const style = dotStyle(0);
+  try {
+    await worker.submit({ style, view });
+    assert.ok(worker.present((await worker.render(0))!, () => {}));
+    for (const x of [1.4, 3.4]) {
+      const moved: View = { ...view, center: [x * degree, 0] };
+      await worker.submit({ style, view: moved });
+      const frame = (await worker.render(0, { panOrigin: view }))!;
+      assert.ok(worker.present(frame, () => {}));
+      const map = worker.presented.getSnapshot()!;
+      assert.deepEqual(map.view.center, moved.center);
+      const point = (await map.project(view.center))!;
+      assert.ok(Math.abs(point[0] - (64 - Math.round(x))) < 1e-6);
+      assert.equal((await map.queryRenderedFeatures(point)).features[0].id, 1);
+      if (x > 2) assert.equal(getFrameUpdate(frame.image)?.dx, -2);
+    }
+    const final = (await worker.render(0))!;
+    assert.ok(worker.present(final, () => {}));
+    const point = (await worker.presented.getSnapshot()!.project(view.center))!;
+    assert.ok(Math.abs(point[0] - (64 - 3.4)) < 1e-6);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Resources that the worker could not read reach the host, which warns by default.
+for (const explicit of [true, false]) {
+  const { port1, port2 } = new MessageChannel();
+  const stopServer = serveWorkerSession(port2, context => createMapSession({ ...context, wasm, progressive: false }));
+  const failures: ResourceFailure[] = [];
+  const warnings: unknown[] = [];
+  const { warn } = console;
+  console.warn = message => warnings.push(message);
+  const worker = createWorkerSession(port1, {
+    loadResource: async () => new TextEncoder().encode('<!doctype html>'),
+    ...(explicit && { onResourceError: failure => failures.push(failure) }),
+  });
+  try {
+    const style: StyleSpecification = {
+      version: 8, sources: { g: { type: 'geojson', data: 'g.json' } }, layers: [{ id: 'g', type: 'circle', source: 'g' }],
+    };
+    await worker.submit({ style, view });
+    assert.ok(await worker.render());
+    const message = 'Could not read GeoJSON g.json: the response is an HTML or XML document';
+    assert.deepEqual(failures, explicit ? [{ url: 'g.json', kind: 'geojson', message }] : []);
+    assert.deepEqual(warnings, explicit ? [] : [message]);
+  } finally {
+    console.warn = warn;
+    worker.dispose();
+    stopServer();
+    port1.close();
+    port2.close();
+  }
+}
+
+// 2. Host loadResource bridge + cancellation on disposal.
+{
+  const { port1, port2 } = new MessageChannel();
+  const fetched: string[] = [];
+  let cached: ArrayBuffer | undefined;
+  let aborted = false;
+  let releasePending: (() => void) | undefined;
+
+  const stopServer = serveWorkerSession(port2, ({ loadResource, onError }) =>
+    createMapSession({ wasm, loadResource, onError, progressive: false }),
+  );
+  const worker = createWorkerSession(port1, {
+    loadResource(url, signal) {
+      fetched.push(url);
+      if (url === 'https://example.test/invalid.geojson') return Promise.resolve(() => {}) as never;
+      if (url === 'https://example.test/data.geojson' || url === 'https://example.test/buffer.geojson') {
+        const bytes = new TextEncoder().encode(JSON.stringify({
+          type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [0, 0] },
+        }));
+        if (url.endsWith('/buffer.geojson')) {
+          cached = bytes.buffer;
+          return Promise.resolve(cached);
+        }
+        return Promise.resolve(bytes);
+      }
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); }, { once: true });
+        releasePending = () => reject(new Error('late'));
+      });
+    },
+  });
+
+  try {
+    const remoteStyle = (url: string): StyleSpecification => ({
+      version: 8,
+      sources: { remote: { type: 'geojson', data: url } },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#112233' } },
+        { id: 'pts', type: 'circle', source: 'remote', paint: { 'circle-color': '#ffffff', 'circle-radius': 6 } },
+      ],
+    });
+    assert.equal((await worker.submit({ style: remoteStyle('https://example.test/data.geojson'), view })).status, 'applied');
+    const frame = await worker.render();
+    assert.ok(frame);
+    assert.deepEqual(fetched, ['https://example.test/data.geojson']);
+
+    assert.equal((await worker.submit({ style: remoteStyle('https://example.test/buffer.geojson'), view })).status, 'applied');
+    const buffered = await worker.render();
+    assert.ok(buffered);
+    assert.deepEqual(buffered.image.data, frame.image.data);
+    assert.ok(cached && cached.byteLength > 0, 'the host retains its ArrayBuffer');
+
+    assert.equal((await worker.submit({ style: remoteStyle('https://example.test/invalid.geojson'), view })).status, 'applied');
+    await assert.rejects(() => worker.render(), /loadResource must resolve/);
+
+    // Start a render against a hanging URL, then dispose the worker session: the host loader signal aborts.
+    assert.equal((await worker.submit({ style: remoteStyle('https://example.test/hang.geojson'), view })).status, 'applied');
+    const hanging = worker.render();
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(fetched.includes('https://example.test/hang.geojson'));
+    worker.dispose();
+    await assert.rejects(() => hanging, /disposed/i);
+    assert.equal(aborted, true, 'disposing worker session must abort in-flight host loadResource calls');
+    assert.equal(worker.presented.getSnapshot(), undefined);
+    assert.equal((await worker.submit({ style: dotStyle(0), view })).status, 'disposed');
+  } finally {
+    releasePending?.();
+    worker.dispose();
+    stopServer();
+    port1.close();
+    port2.close();
+  }
+}
+
+// The worker may have applied a submission before its reply reaches the host.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true }));
+  const worker = createWorkerSession(port1);
+  const first = { style: dotStyle(0), view };
+  const next = { style: dotStyle(20), view };
+  try {
+    await worker.submit(first);
+    const frame = (await worker.render())!;
+    const pending = worker.submit(next);
+    assert.equal(worker.presentFrame(frame, () => assert.fail('unconfirmed revision')), false);
+    await pending;
+    assert.equal(worker.presented.getSnapshot(), undefined);
+    const current = (await worker.render())!;
+    let wakes = 0;
+    worker.subscribe(() => { wakes++; });
+    for (const candidate of [next, { ...next, view: { ...view, width: -1 } }]) {
+      const before = wakes;
+      const result = worker.submit(candidate);
+      assert.equal(worker.presentFrame(current, () => assert.fail('await the reply')), false);
+      assert.equal((await result).status, candidate === next ? 'unchanged' : 'rejected');
+      assert.equal(wakes, before + 1);
+    }
+    let submitted: ReturnType<typeof worker.submit> | undefined;
+    assert.ok(worker.presentFrame(current, () => { submitted = worker.submit(first); }));
+    await submitted;
+    const shown = worker.presented.getSnapshot()!;
+    assert.deepEqual(await shown.project([0, 0]), [64, 32]);
+    assert.equal((await shown.queryRenderedFeatures([84, 32])).features.length, 1);
+
+    const off = worker.presented.subscribe(map => {
+      if (map && map !== shown) throw new Error('observer failed');
+    });
+    let observed;
+    worker.presented.subscribe(map => { observed = map; });
+    const latest = (await worker.render())!;
+    assert.throws(() => worker.presentFrame(latest, () => {}), /observer failed/);
+    assert.equal(observed, worker.presented.getSnapshot());
+    off();
+
+    const retry = (await worker.render())!;
+    const beforeThrow = worker.presented.getSnapshot()!;
+    assert.throws(() => worker.presentFrame(retry, () => {
+      submitted = worker.submit(next);
+      throw new Error('draw failed');
+    }), /draw failed/);
+    assert.equal((await submitted!).status, 'applied');
+    assert.equal(worker.presented.getSnapshot(), beforeThrow);
+    assert.equal((await beforeThrow.queryRenderedFeatures([64, 32])).features.length, 1);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Measure source reads at the structured clone boundary, not just inside Wasm.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, overlayErrorPolicy: 'retain-last-valid' }));
+  const worker = createWorkerSession(port1);
+  let reads = 0;
+  function counted(x: number) {
+    const style = dotStyle(x);
+    const source = style.sources.point;
+    assert.ok(source.type === 'geojson');
+    const data = source.data;
+    Object.defineProperty(source, 'data', { enumerable: true, get() { reads++; return data; } });
+    return style;
+  }
+  const token = Symbol('v1');
+  const sourceVersions = { point: token };
+  const snapshot = (x: number) => ({ style: counted(x), view, sourceVersions });
+  const overlay = (scope: string, x: number) => ({ scope, style: counted(x), sourceVersions });
+  try {
+    await worker.submit(snapshot(0));
+    assert.equal(reads, 1);
+    const result = await worker.submit({ ...snapshot(0), overlays: [overlay('a', 10), overlay('b', 20)] });
+    assert.equal(result.status, 'applied');
+    assert.equal(reads, 3, 'only the new scopes cross the port');
+    const reordered = { ...snapshot(0), overlays: [overlay('b', 20), overlay('a', 10)] };
+    await worker.submit(reordered);
+    assert.equal(reads, 3, 'same tokens follow scopes');
+    const pans = [1, 2, 3].map(lng => worker.submit({ ...reordered, view: { ...view, center: [lng, 0] } }));
+    await Promise.all(pans);
+    assert.equal(reads, 3, 'rapid pans can share the last confirmed sources');
+    const rejected = await worker.submit({ ...snapshot(10), sourceVersions: { point: 2 }, view: { ...view, width: -1 } });
+    assert.equal(rejected.status, 'rejected');
+    await worker.submit({ ...snapshot(10), sourceVersions: { point: 2 } });
+    assert.equal(reads, 5, 'a rejected token cannot vouch for data');
+    await worker.submit({ style: counted(20), view });
+    await worker.submit({ ...snapshot(20), sourceVersions: { point: 2 } });
+    assert.equal(reads, 7, 'omitting a token breaks reuse');
+    const removed = worker.submit({ style: { version: 8, sources: {}, layers: [] }, view });
+    const restored = worker.submit({ ...snapshot(-20), sourceVersions: { point: 2 } });
+    await Promise.all([removed, restored]);
+    assert.equal(reads, 8, 'a pending removal breaks reuse');
+    const frame = (await worker.render())!;
+    const red = (x: number) => frame.image.data[(32 * 128 + x) * 4];
+    assert.equal(red(44), 0x70);
+    assert.equal(red(84), 0xea);
+
+    const invalid = overlay('pins', 10);
+    invalid.style.layers = [{ id: 'marker', type: 'circle', source: 'point', paint: { 'circle-radius': -1 } }];
+    const base = { style: { version: 8 as const, sources: {}, layers: [] }, view };
+    const failure = await worker.submit({ ...base, overlays: [invalid] });
+    assert.ok(failure.status === 'applied' && failure.diagnostics[0]?.recovery === 'omitted');
+    const repaired = await worker.submit({ ...base, overlays: [overlay('pins', 10)] });
+    assert.ok(repaired.status === 'applied' && !repaired.diagnostics.length);
+    assert.equal(reads, 9, 'a repaired overlay can reuse its own captured source');
+    const fixed = (await worker.render())!;
+    assert.equal(fixed.image.data[(32 * 128 + 74) * 4], 0x70);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// 5. Source queries, cluster inspection, stale-frame rejection, and retryFailed() over MessageChannel.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true, cache: { ttlMs: Infinity } }));
+  const worker = createWorkerSession(port1);
+  try {
+    const style: StyleSpecification = {
+      version: 8,
+      sources: {
+        clusters: {
+          type: 'geojson',
+          cluster: true,
+          clusterMaxZoom: 14,
+          clusterRadius: 50,
+          clusterProperties: { sum: ['+', ['get', 'w']] },
+          data: {
+            type: 'FeatureCollection',
+            features: [
+              { type: 'Feature', id: 1, properties: { w: 2 }, geometry: { type: 'Point', coordinates: [0, 0] } },
+              { type: 'Feature', id: 2, properties: { w: 3 }, geometry: { type: 'Point', coordinates: [0.01, 0] } },
+              { type: 'Feature', id: 3, properties: { w: 5 }, geometry: { type: 'Point', coordinates: [1, 0] } },
+            ],
+          },
+        },
+      },
+      layers: [{ id: 'c', type: 'circle', source: 'clusters', layout: { visibility: 'none' } }],
+    };
+    const overlay = {
+      scope: 'search',
+      style: {
+        sources: {
+          pts: {
+            type: 'geojson' as const,
+            data: {
+              type: 'FeatureCollection' as const,
+              features: [
+                { type: 'Feature' as const, id: 10, properties: { ok: false }, geometry: { type: 'Point' as const, coordinates: [0, 0] } },
+                { type: 'Feature' as const, id: 11, properties: { ok: true }, geometry: { type: 'Point' as const, coordinates: [2, 0] } },
+              ],
+            },
+          },
+        },
+        layers: [{ id: 'dots', type: 'circle' as const, source: 'pts', filter: ['==', ['get', 'ok'], true] as const }],
+      },
+    };
+    const wide = { center: [0, 0] as [number, number], zoom: 0, width: 128, height: 128 };
+    await worker.submit({ style, overlays: [overlay], view: wide });
+    const f1 = (await worker.render())!;
+    assert.equal(worker.presentFrame(f1, () => {}), true);
+    const map1 = worker.presented.getSnapshot()!;
+
+    const srcBase = await map1.querySourceFeatures('clusters');
+    assert.equal(srcBase.features.length, 1);
+    assert.equal(srcBase.features[0].properties.point_count, 3);
+    assert.equal(srcBase.features[0].properties.sum, 10);
+    const clusterId = Number(srcBase.features[0].properties.cluster_id);
+
+    const expZoom = await map1.getClusterExpansionZoom('clusters', clusterId);
+    assert.ok(Number.isInteger(expZoom) && expZoom > 0 && expZoom <= 15);
+    const children = await map1.getClusterChildren('clusters', clusterId);
+    assert.equal(children.length, 2);
+    const allLeaves = await map1.getClusterLeaves('clusters', clusterId, { limit: Infinity });
+    assert.equal(allLeaves.length, 3);
+    const page = await map1.getClusterLeaves('clusters', clusterId, { limit: 2, offset: 1 });
+    assert.deepEqual(page.map(f => f.id), allLeaves.slice(1, 3).map(f => f.id));
+
+    const ovHits = await map1.querySourceFeatures({ scope: 'search', id: 'pts' }, { filter: ['==', ['get', 'ok'], false] });
+    assert.deepEqual(ovHits.features.map(f => [f.scope, f.source, f.id]), [['search', 'pts', 10]]);
+
+    // Presenting a newer frame retires the old WorkerPresentedMap across all source/cluster RPCs.
+    await worker.submit({ style: { version: 8, sources: {}, layers: [] }, view: wide });
+    const f2 = (await worker.render())!;
+    assert.equal(worker.presentFrame(f2, () => {}), true);
+    await assert.rejects(() => map1.querySourceFeatures('clusters'), /no longer active/);
+    await assert.rejects(() => map1.getClusterExpansionZoom('clusters', clusterId), /no longer active/);
+    await assert.rejects(() => map1.getClusterChildren('clusters', clusterId), /no longer active/);
+    await assert.rejects(() => map1.getClusterLeaves('clusters', clusterId), /no longer active/);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+{
+  // Worker retryFailed() recovers a manual-retry progressive session without a camera gesture.
+  const seed = createMapSession({ wasm });
+  await seed.submit({
+    view: { center: [0, 0], zoom: 0, width: 64, height: 64 },
+    style: { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#00ff00' } }] },
+  });
+  const tilePng = await (await seed.render())!.image.toPng();
+  seed.dispose();
+
+  const { port1, port2 } = new MessageChannel();
+  let attempts = 0;
+  const errors: unknown[] = [];
+  const stop = serveWorkerSession(port2, ({ loadResource, onError }) =>
+    createMapSession({ wasm, progressive: true, retryPolicy: 'manual', loadResource, onError }),
+  );
+  const worker = createWorkerSession(port1, {
+    onError: e => errors.push(e),
+    loadResource: async () => {
+      attempts++;
+      if (attempts === 1) throw new Error('worker-503');
+      return tilePng;
+    },
+  });
+  let invalidations = 0;
+  worker.subscribe(() => { invalidations++; });
+  try {
+    const raster: StyleSpecification = {
+      version: 8,
+      sources: { r: { type: 'raster', tiles: ['w/{z}/{x}/{y}'], tileSize: 512 } },
+      layers: [{ id: 'r', type: 'raster', source: 'r', paint: { 'raster-fade-duration': 0 } }],
+    };
+    await worker.submit({ style: raster, view: { center: [0, 0], zoom: 0, width: 64, height: 64 } });
+    const f0 = (await worker.render())!;
+    assert.equal(f0.isLoading, true);
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    assert.equal(attempts, 1);
+    assert.equal(errors.length, 1);
+
+    // Manual policy does not retry on render alone.
+    await worker.render();
+    assert.equal(attempts, 1);
+
+    // retryFailed() clears failure state once, coalesces the second call, and notifies.
+    const before = invalidations;
+    assert.equal(await worker.retryFailed(), true);
+    assert.equal(await worker.retryFailed(), false);
+    assert.ok(invalidations >= before + 1);
+    await worker.render();
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    assert.equal(attempts, 2);
+    const fDone = (await worker.render())!;
+    assert.equal(fDone.isLoading, false);
+    assert.equal(await worker.retryFailed(), false);
+    worker.dispose();
+    assert.equal(await worker.retryFailed(), false);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+console.log('ok: worker-session');

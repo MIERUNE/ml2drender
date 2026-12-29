@@ -27,6 +27,7 @@ const wasi = new WASI({
   env: {
     ML2D_VERIFY_REUSE: '1',
     ...(metal && { ML2D_METAL_DIR: '/metal' }),
+    ...(process.env.ML2D_IDEOGRAPHS === '1' && { ML2D_IDEOGRAPHS: '1' }),
     ...glyphs,
   },
   preopens: {

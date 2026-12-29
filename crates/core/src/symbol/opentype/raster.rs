@@ -1,6 +1,7 @@
 use super::super::glyphs::{Glyph, Metrics};
 use super::{EM, MAX_SIDE, light, sdf};
 use harfrust::{Buffer, Feature, Font, ShapeOptions, ShaperFont, shape};
+use skrifa::{MetadataProvider, Tag, instance::Location};
 use std::sync::Arc;
 use swash::{
     scale::{ScaleContext, image::Image},
@@ -40,20 +41,50 @@ pub(super) struct Face {
     font: Font,
     key: swash::CacheKey,
     light: Option<light::Rasterizer>,
+    /// Selected position on the axes of a variable font.
+    location: Location,
+    #[cfg(feature = "render-tests")]
+    pub fixture: Option<FixtureRaster>,
+}
+
+#[cfg(feature = "render-tests")]
+pub(super) struct FixtureRaster {
+    pub scale: f32,
+    pub bold: bool,
+    pub last_resort: bool,
 }
 
 impl Face {
-    pub fn new(bytes: Vec<u8>) -> Option<Self> {
-        let bytes = Arc::new(bytes);
+    pub fn new(bytes: Arc<Vec<u8>>, variations: &[([u8; 4], u32)]) -> Option<Self> {
         let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = bytes.clone();
         let font = Font::new(shared, 0)?;
         if !(16..=16384).contains(&font.units_per_em()) {
             return None;
         }
+        // GL JS loads a face without a weight, which the browser draws at 400. The
+        // default of a variable font can differ (Noto Sans JP starts at 100).
+        let axes = skrifa::FontRef::from_index(&bytes, 0).ok()?.axes();
+        let location = axes.location(
+            std::iter::once((Tag::new(b"wght"), 400.))
+                .chain(variations.iter().map(|(tag, v)| (Tag::new(tag), f32::from_bits(*v)))),
+        );
+        let font = if axes.is_empty() {
+            font
+        } else {
+            font.instance_builder().normalized_coords(location.coords().iter().copied()).build()
+        };
         let key = swash::FontRef::from_index(&bytes, 0)?.key;
         // CFF, or TrueType the autohinter rejects, uses the swash outline path.
-        let light = if bytes.starts_with(b"OTTO") { None } else { light::Rasterizer::new(&bytes) };
-        Some(Self { bytes, font, key, light })
+        let light = if bytes.starts_with(b"OTTO") { None } else { light::Rasterizer::new(&bytes, &location) };
+        Some(Self {
+            bytes,
+            font,
+            key,
+            light,
+            location,
+            #[cfg(feature = "render-tests")]
+            fixture: None,
+        })
     }
 
     pub fn host_rasterizer(&mut self) -> &mut light::Rasterizer {
@@ -81,7 +112,12 @@ impl Face {
         if buffer.glyph_infos().len() > 64 {
             return None;
         }
-        let scale = EM as f64 / f64::from(self.font.units_per_em());
+        #[cfg(feature = "render-tests")]
+        let (em, bold, last_resort) =
+            self.fixture.as_ref().map_or((EM, false, false), |f| (EM * f.scale, f.bold, f.last_resort));
+        #[cfg(not(feature = "render-tests"))]
+        let (em, bold, last_resort) = (EM, false, false);
+        let scale = em as f64 / f64::from(self.font.units_per_em());
         let mut layers = Vec::new();
         let (mut x, mut y) = (0., 0.);
         let mut left = i64::MAX;
@@ -90,7 +126,7 @@ impl Face {
         let mut bottom = i64::MAX;
         for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
             let id = u16::try_from(info.glyph_id).ok()?;
-            if id == 0 {
+            if id == 0 && !last_resort {
                 return None;
             }
             // Snap only the raster origin. Retain the fractional advances of the shaped run.
@@ -102,13 +138,28 @@ impl Face {
                 return None;
             }
             let offset = Vector::new(dx.fract() as f32, 0.);
-            let image = if let Some(light) = &self.light {
-                light.raster(&self.bytes, id, offset)?
+            let image = if let Some(light) = &self.light
+                && !bold
+                && em == EM
+            {
+                light.raster(&self.bytes, &self.location, id, offset)?
             } else {
                 let font = swash::FontRef { data: &self.bytes, offset: 0, key: self.key };
-                let outline = ctx.builder(font).size(EM).hint(true).build().scale_outline(id)?;
+                let mut outline = ctx
+                    .builder(font)
+                    .size(em)
+                    .hint(true)
+                    .normalized_coords(self.location.coords().iter().map(|c| c.to_bits()))
+                    .build()
+                    .scale_outline(id)?;
                 if outline.is_empty() {
                     continue;
+                }
+                if bold {
+                    // Center a 1/32 em stroke without changing the shaped advance.
+                    let s = em / 64.;
+                    outline.embolden(s, s);
+                    outline.transform(&swash::zeno::Transform::translation(-s, -s));
                 }
                 light::swash_mask(&outline, offset)?
             };

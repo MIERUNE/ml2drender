@@ -1,0 +1,481 @@
+run,points,properties,pair,execution,build,bytes,send_ms,decode_ms,submit_sync_ms,settle_ms,render_ms,first_ms
+paired,300,empty,1,worker,base,38411,0,0,1,20.3,15.4,41.6
+paired,300,empty,1,worker,current,38411,0.3,0.1,0.8,7.8,2.1,15.1
+paired,300,empty,1,worker-flat,base,7200,0,0.1,0.9,20.5,14.9,40.7
+paired,300,empty,1,worker-flat,current,7200,0,0,0.9,7.3,2,14.9
+paired,300,empty,2,worker-flat,current,7200,0.1,0.1,0.9,8,1.9,15.4
+paired,300,empty,2,worker-flat,base,7200,0.1,0,0.8,19.1,14.4,38.7
+paired,300,empty,2,worker,current,38411,0.1,0.1,0.8,7.4,2,14.8
+paired,300,empty,2,worker,base,38411,0.1,0.1,1,20.2,14.8,40.4
+paired,300,empty,3,worker-flat,base,7200,0,0.1,1,20,15.2,40.8
+paired,300,empty,3,worker-flat,current,7200,0.1,0,1,7.6,2,14.8
+paired,300,empty,3,worker,base,38411,0.1,0.1,0.9,21.7,14.7,41.7
+paired,300,empty,3,worker,current,38411,0.1,0,1,8,2.1,15.8
+paired,300,empty,4,worker,current,38411,0.1,0.1,0.9,8.1,2.1,15.7
+paired,300,empty,4,worker,base,38411,0.1,0.1,1,19.5,14.7,39.5
+paired,300,empty,4,worker-flat,current,7200,0,0,0.9,7.8,2,15.5
+paired,300,empty,4,worker-flat,base,7200,0,0.1,0.9,19.5,15,40
+paired,300,empty,5,worker,base,38411,0.1,0.1,1,19.6,15.2,40.5
+paired,300,empty,5,worker,current,38411,0,0.1,0.9,7.5,2,14.9
+paired,300,empty,5,worker-flat,base,7200,0,0.1,0.9,19.7,14.9,39.7
+paired,300,empty,5,worker-flat,current,7200,0,0.1,0.8,7.6,2,15.4
+paired,300,empty,6,worker-flat,current,7200,0,0,0.9,8,2.1,15.6
+paired,300,empty,6,worker-flat,base,7200,0,0.1,0.9,19.8,14.9,40.1
+paired,300,empty,6,worker,current,38411,0.1,0.1,0.9,7.6,2,14.9
+paired,300,empty,6,worker,base,38411,0.1,0.2,0.9,20.5,14.9,40.8
+paired,300,empty,7,worker-flat,base,7200,0.1,0.1,0.9,20.1,15.3,41.2
+paired,300,empty,7,worker-flat,current,7200,0.1,0.1,1,8.3,1.9,15.4
+paired,300,empty,7,worker,base,38411,0.2,0,0.9,21.2,15.1,41.9
+paired,300,empty,7,worker,current,38411,0.2,0.1,1,8.6,2,16.6
+paired,300,empty,8,worker,current,38411,0.2,0.1,0.9,8.2,2.1,15.6
+paired,300,empty,8,worker,base,38411,0,0.1,0.8,19.4,14.9,39.3
+paired,300,empty,8,worker-flat,current,7200,0,0,0.9,7.9,2.1,15.2
+paired,300,empty,8,worker-flat,base,7200,0.1,0.1,1,19.6,14.8,39.7
+paired,300,empty,9,worker,base,38411,0,0.1,0.9,20.2,15.3,41
+paired,300,empty,9,worker,current,38411,0.1,0,1,7.8,2,15.2
+paired,300,empty,9,worker-flat,base,7200,0,0,0.9,20.6,14.7,40.7
+paired,300,empty,9,worker-flat,current,7200,0.1,0.1,0.9,8,2.1,15.5
+paired,300,empty,10,worker-flat,current,7200,0,0,0.9,8.9,2.1,16.4
+paired,300,empty,10,worker-flat,base,7200,0,0,0.9,19.6,14.8,39.5
+paired,300,empty,10,worker,current,38411,0.2,0.1,1,7.9,2.1,15.8
+paired,300,empty,10,worker,base,38411,0.1,0.1,0.9,20.4,14.7,40.4
+paired,300,name + rank,1,worker,base,46401,0.1,0.1,1,20.5,14.9,41.2
+paired,300,name + rank,1,worker,current,46401,0.2,0.2,0.9,7.9,2.3,15.5
+paired,300,name + rank,1,worker-flat,base,16091,0.1,0.1,0.9,20.9,14.2,40.5
+paired,300,name + rank,1,worker-flat,current,16091,0,0.1,1,8.7,2.1,16.6
+paired,300,name + rank,2,worker-flat,current,16091,0,0.1,1,8.4,2,16.2
+paired,300,name + rank,2,worker-flat,base,16091,0,0.1,0.9,20.2,14.5,40.2
+paired,300,name + rank,2,worker,current,46401,0.1,0.1,1,8.1,2,15.6
+paired,300,name + rank,2,worker,base,46401,0.1,0.2,0.9,20,14.9,40.2
+paired,300,name + rank,3,worker-flat,base,16091,0,0.2,1,20.8,15.2,42
+paired,300,name + rank,3,worker-flat,current,16091,0.1,0.1,1,8.3,2,15.4
+paired,300,name + rank,3,worker,base,46401,0.2,0.1,0.9,20.8,14.8,41.6
+paired,300,name + rank,3,worker,current,46401,0.1,0.1,0.9,8.4,1.9,16.4
+paired,300,name + rank,4,worker,current,46401,0.1,0.2,1,8.6,2.1,16.3
+paired,300,name + rank,4,worker,base,46401,0.1,0.1,1,20.1,14.9,40.4
+paired,300,name + rank,4,worker-flat,current,16091,0.1,0.1,1,8.2,2,16.2
+paired,300,name + rank,4,worker-flat,base,16091,0.1,0.1,1,20.7,14.6,41.4
+paired,300,name + rank,5,worker,base,46401,0.2,0.2,0.9,20.7,15.3,41.6
+paired,300,name + rank,5,worker,current,46401,0.2,0.1,1,8.3,2.2,15.9
+paired,300,name + rank,5,worker-flat,base,16091,0,0.1,0.9,21.3,14.9,41.7
+paired,300,name + rank,5,worker-flat,current,16091,0,0,1,9,2.2,17
+paired,300,name + rank,6,worker-flat,current,16091,0,0,0.9,8.6,1.9,16.3
+paired,300,name + rank,6,worker-flat,base,16091,0.3,0.1,1,20.4,15,40.7
+paired,300,name + rank,6,worker,current,46401,0.1,0.1,1,7.9,2.2,15.8
+paired,300,name + rank,6,worker,base,46401,0.1,0.2,1,20.3,14.7,40.7
+paired,300,name + rank,7,worker-flat,base,16091,0.3,0,1,20.4,14.7,41
+paired,300,name + rank,7,worker-flat,current,16091,0.1,0.1,1,8.3,1.9,17.1
+paired,300,name + rank,7,worker,base,46401,0.2,0.1,1,20.5,14.5,40.7
+paired,300,name + rank,7,worker,current,46401,0.1,0.1,0.9,7.9,2,15.5
+paired,300,name + rank,8,worker,current,46401,0.1,0.2,0.9,8.1,2,15.7
+paired,300,name + rank,8,worker,base,46401,0.1,0.1,1,19.6,14.6,39.2
+paired,300,name + rank,8,worker-flat,current,16091,0,0,1,7.9,2,15.5
+paired,300,name + rank,8,worker-flat,base,16091,0.1,0.1,1,20.4,14.5,40.4
+paired,300,name + rank,9,worker,base,46401,0.1,0,0.9,20.6,14.8,40.9
+paired,300,name + rank,9,worker,current,46401,0.1,0.1,0.9,8.1,2,15.5
+paired,300,name + rank,9,worker-flat,base,16091,0.1,0.1,0.8,20,14.9,40.4
+paired,300,name + rank,9,worker-flat,current,16091,0.1,0.1,0.9,7.8,2.1,15.6
+paired,300,name + rank,10,worker-flat,current,16091,0.1,0.1,1,8,1.9,15.3
+paired,300,name + rank,10,worker-flat,base,16091,0.2,0,1,19.7,14.9,39.7
+paired,300,name + rank,10,worker,current,46401,0.1,0.1,1.1,7.9,2,15.6
+paired,300,name + rank,10,worker,base,46401,0.1,0.1,0.9,21,14.7,41.2
+paired,50000,empty,1,worker,base,6512033,11.6,10.8,27.6,164.3,30.5,248.7
+paired,50000,empty,1,worker,current,6512033,11.3,11.1,28.4,140.9,33,227.9
+paired,50000,empty,1,worker-flat,base,1200000,0.7,1.9,30.1,161.7,33.1,231.3
+paired,50000,empty,1,worker-flat,current,1200000,0.6,1.9,29.7,143,33,218.2
+paired,50000,empty,2,worker-flat,current,1200000,0.6,2,29.1,139.7,34.9,210.6
+paired,50000,empty,2,worker-flat,base,1200000,0.7,1.9,28.9,161.7,32.1,229.3
+paired,50000,empty,2,worker,current,6512033,11.3,10.9,28.4,143,32.6,230
+paired,50000,empty,2,worker,base,6512033,12.2,11.1,27.9,166.6,31,251.9
+paired,50000,empty,3,worker-flat,base,1200000,0.6,2.1,29.4,160.8,33.2,230.2
+paired,50000,empty,3,worker-flat,current,1200000,0.7,2,30.8,143.1,35.7,216.4
+paired,50000,empty,3,worker,base,6512033,11.7,11.3,29.2,168.3,30.3,253.9
+paired,50000,empty,3,worker,current,6512033,11.3,11.1,27.8,191,33,278.2
+paired,50000,empty,4,worker,current,6512033,11.8,11.1,28,144,32.8,231.2
+paired,50000,empty,4,worker,base,6512033,12,10.9,27.1,164.6,29.8,247.6
+paired,50000,empty,4,worker-flat,current,1200000,0.6,2.2,31,143.5,35,216.5
+paired,50000,empty,4,worker-flat,base,1200000,0.6,2.1,29.6,166.1,46.1,248.8
+paired,50000,empty,5,worker,base,6512033,12,11.2,27.7,159.6,30,243.7
+paired,50000,empty,5,worker,current,6512033,11.5,10.6,27.2,146.6,38.2,237.4
+paired,50000,empty,5,worker-flat,base,1200000,0.7,2.1,31.1,162.4,33.5,233.7
+paired,50000,empty,5,worker-flat,current,1200000,0.6,2.1,30.6,143.7,34.9,220
+paired,50000,empty,6,worker-flat,current,1200000,0.6,2,29.7,143.8,32.4,212.6
+paired,50000,empty,6,worker-flat,base,1200000,0.6,2.1,29.8,162,32.8,231.1
+paired,50000,empty,6,worker,current,6512033,11.3,10.1,26.5,140.7,32,224.7
+paired,50000,empty,6,worker,base,6512033,11.7,10.4,27.4,158.1,29.4,240.1
+paired,50000,empty,7,worker-flat,base,1200000,0.7,2,29,158.9,32,227
+paired,50000,empty,7,worker-flat,current,1200000,0.7,2,31.3,140.8,33.3,212.5
+paired,50000,empty,7,worker,base,6512033,11.4,10.3,26.9,157.4,29.1,238.3
+paired,50000,empty,7,worker,current,6512033,10.9,10.2,26.7,134.4,31.5,217.5
+paired,50000,empty,8,worker,current,6512033,11.4,10.2,26.5,138.5,32.4,222.3
+paired,50000,empty,8,worker,base,6512033,11.3,10.4,28.3,165.1,29.8,247.8
+paired,50000,empty,8,worker-flat,current,1200000,0.6,2.1,29.4,138.1,31.8,206.2
+paired,50000,empty,8,worker-flat,base,1200000,0.7,2.1,28.8,159,31.9,229.4
+paired,50000,empty,9,worker,base,6512033,11.1,10.3,27.6,156.6,29.7,239
+paired,50000,empty,9,worker,current,6512033,11,10.2,28.2,139.5,32.5,224.9
+paired,50000,empty,9,worker-flat,base,1200000,0.7,2.1,29.5,162.6,34,232.8
+paired,50000,empty,9,worker-flat,current,1200000,0.7,2.2,30.5,140.4,31.9,209.8
+paired,50000,empty,10,worker-flat,current,1200000,0.6,2.1,29.2,139.8,35,210.7
+paired,50000,empty,10,worker-flat,base,1200000,0.7,2,28.6,159.5,32.4,227.2
+paired,50000,empty,10,worker,current,6512033,11.2,10.4,25.7,136.9,32.2,219.9
+paired,50000,empty,10,worker,base,6512033,11.5,10.4,26.9,158.9,30,241
+paired,50000,name + rank,1,worker,base,7950923,13.7,13,31.2,192.3,33.4,287
+paired,50000,name + rank,1,worker,current,7950923,12.8,12.9,31.5,169,35.4,265
+paired,50000,name + rank,1,worker-flat,base,2788891,4.1,4,29.9,198.7,33.6,273.4
+paired,50000,name + rank,1,worker-flat,current,2788891,3.7,4.4,28.1,174.4,37.1,250.8
+paired,50000,name + rank,2,worker-flat,current,2788891,3.3,4,28.2,172.7,35.6,247.2
+paired,50000,name + rank,2,worker-flat,base,2788891,3.3,4,28.7,193.8,35.5,268.3
+paired,50000,name + rank,2,worker,current,7950923,13,12.8,30.2,171.1,36,266.4
+paired,50000,name + rank,2,worker,base,7950923,13.4,12.5,30.9,193.7,35.4,289.1
+paired,50000,name + rank,3,worker-flat,base,2788891,3.5,4.3,29,194,33.2,267.5
+paired,50000,name + rank,3,worker-flat,current,2788891,3.2,4.2,29.1,171.1,36.7,247.7
+paired,50000,name + rank,3,worker,base,7950923,13.5,13,31,191.9,34.6,286.9
+paired,50000,name + rank,3,worker,current,7950923,13.6,13,30.1,168.9,35.8,265.5
+paired,50000,name + rank,4,worker,current,7950923,13.9,12.5,31.7,171,37.1,269.8
+paired,50000,name + rank,4,worker,base,7950923,13.7,12.9,31.7,194.2,34.9,290.8
+paired,50000,name + rank,4,worker-flat,current,2788891,3.5,4.1,29.2,173.6,37.8,251.4
+paired,50000,name + rank,4,worker-flat,base,2788891,3.3,4.4,31.2,201.9,36.2,280.4
+paired,50000,name + rank,5,worker,base,7950923,13.2,13.4,33.2,194.1,35.6,292.8
+paired,50000,name + rank,5,worker,current,7950923,13.1,13,31.5,174.1,37.4,272.4
+paired,50000,name + rank,5,worker-flat,base,2788891,3.3,4.3,30.2,199.2,37.6,277.8
+paired,50000,name + rank,5,worker-flat,current,2788891,3.3,4.1,29.8,174.4,38,253.2
+paired,50000,name + rank,6,worker-flat,current,2788891,3.2,4,29.5,170.1,38.3,248.4
+paired,50000,name + rank,6,worker-flat,base,2788891,3.3,4.3,30.9,200,35.7,277.7
+paired,50000,name + rank,6,worker,current,7950923,13.2,13.3,30.7,176.9,38.5,277.1
+paired,50000,name + rank,6,worker,base,7950923,14,13.3,36.4,211.8,42.1,330.3
+paired,50000,name + rank,7,worker-flat,base,2788891,3.6,4.6,33.2,198.6,36.8,289.6
+paired,50000,name + rank,7,worker-flat,current,2788891,3.3,4.1,32.5,171.9,41.4,256.6
+paired,50000,name + rank,7,worker,base,7950923,13.7,12.6,31.8,195.6,34.1,291.2
+paired,50000,name + rank,7,worker,current,7950923,13.1,12.8,31.6,175.6,37.3,273.8
+paired,50000,name + rank,8,worker,current,7950923,13.8,12.9,32.2,169.7,35.5,267.5
+paired,50000,name + rank,8,worker,base,7950923,13.6,13.1,31.9,193.4,33.9,289.2
+paired,50000,name + rank,8,worker-flat,current,2788891,3.3,4.9,28.7,168.4,38.7,247.1
+paired,50000,name + rank,8,worker-flat,base,2788891,3.6,4.8,32.7,202.6,37.7,284.9
+paired,50000,name + rank,9,worker,base,7950923,13.2,13.1,34.5,191.7,35,291.1
+paired,50000,name + rank,9,worker,current,7950923,12.8,13,29.9,171.2,36.7,268.5
+paired,50000,name + rank,9,worker-flat,base,2788891,3.4,4.1,31.4,200.3,36.8,278.9
+paired,50000,name + rank,9,worker-flat,current,2788891,3.2,4.4,31.4,173.1,39.7,255.3
+paired,50000,name + rank,10,worker-flat,current,2788891,3.4,4.3,31.4,176,40.6,259.3
+paired,50000,name + rank,10,worker-flat,base,2788891,3.2,4.2,31.4,205,36.4,283.7
+paired,50000,name + rank,10,worker,current,7950923,13.8,13.5,35.8,181.4,37.7,285.6
+paired,50000,name + rank,10,worker,base,7950923,13.9,13.4,34.6,208.2,38,311.4
+shared,300,empty,1,worker,base,38411,0.1,0.1,0.9,8,2.1,15.3
+shared,300,empty,1,worker,current,38411,0.2,0,0.9,7.4,1.9,14.7
+shared,300,empty,1,worker-flat,base,7200,0,0.1,1,7.6,1.9,14.9
+shared,300,empty,1,worker-flat,current,7200,0.1,0.1,0.9,7.5,1.9,14.6
+shared,300,empty,2,worker-flat,current,7200,0,0,1,7.2,2,14.6
+shared,300,empty,2,worker-flat,base,7200,0.1,0.1,1,8.4,2,15.5
+shared,300,empty,2,worker,current,38411,0,0,1,7.2,2.1,14.8
+shared,300,empty,2,worker,base,38411,0.1,0.2,0.9,7.7,2.1,15.1
+shared,300,empty,3,worker-flat,base,7200,0.1,0.1,1,8.1,1.9,15.6
+shared,300,empty,3,worker-flat,current,7200,0.1,0,0.9,7.2,2.1,14.6
+shared,300,empty,3,worker,base,38411,0.1,0,1,7.6,2.1,15
+shared,300,empty,3,worker,current,38411,0.1,0.1,1,7.5,2.1,14.7
+shared,300,empty,4,worker,current,38411,0,0.1,0.9,7.2,2,14.4
+shared,300,empty,4,worker,base,38411,0.1,0.1,0.9,7.5,2.1,14.7
+shared,300,empty,4,worker-flat,current,7200,1.7,0.1,1,7.1,2.1,15
+shared,300,empty,4,worker-flat,base,7200,0,0.1,0.9,7.7,2,14.7
+shared,300,empty,5,worker,base,38411,0.1,0,1,8.2,2,15.5
+shared,300,empty,5,worker,current,38411,0.1,0.1,0.9,7.4,2,14.8
+shared,300,empty,5,worker-flat,base,7200,0.3,0.1,0.9,8,1.9,15.1
+shared,300,empty,5,worker-flat,current,7200,0.1,0.1,0.9,7.2,1.8,14.1
+shared,300,empty,6,worker-flat,current,7200,0.1,0.1,0.9,7,2.1,14.3
+shared,300,empty,6,worker-flat,base,7200,0,0.2,0.8,8.2,1.9,14.9
+shared,300,empty,6,worker,current,38411,0.1,0.1,0.9,7.1,2.1,14.3
+shared,300,empty,6,worker,base,38411,0.1,0.1,0.9,8,2.1,15.3
+shared,300,empty,7,worker-flat,base,7200,0,0,0.8,7.8,2,14.9
+shared,300,empty,7,worker-flat,current,7200,0,0.1,0.9,7,1.9,14.2
+shared,300,empty,7,worker,base,38411,0,0,0.8,8.6,2.6,16.3
+shared,300,empty,7,worker,current,38411,0,0,0.9,7.8,2.1,20.6
+shared,300,empty,8,worker,current,38411,0.1,0.1,1,7.6,2.1,15.2
+shared,300,empty,8,worker,base,38411,0.1,0.1,0.9,7.9,2,14.9
+shared,300,empty,8,worker-flat,current,7200,0.1,0.1,0.9,7.5,2,14.6
+shared,300,empty,8,worker-flat,base,7200,0,0,0.9,8.2,2,15.2
+shared,300,empty,9,worker,base,38411,0,0,1,7.9,2.1,15.3
+shared,300,empty,9,worker,current,38411,0.1,0,1,7.4,1.8,14.4
+shared,300,empty,9,worker-flat,base,7200,0,0,0.9,8,2,15.1
+shared,300,empty,9,worker-flat,current,7200,0,0.1,0.8,7.4,2.1,14.6
+shared,300,empty,10,worker-flat,current,7200,0.1,0.1,0.9,7.5,2,14.9
+shared,300,empty,10,worker-flat,base,7200,0,0.1,0.9,7.8,2.1,15.1
+shared,300,empty,10,worker,current,38411,0.1,0.1,1,7.4,2.1,14.8
+shared,300,empty,10,worker,base,38411,0.1,0.1,0.9,7.9,2,15.1
+shared,300,name + rank,1,worker,base,46401,0.1,0.1,1,8.2,1.9,15.7
+shared,300,name + rank,1,worker,current,46401,0.1,0.1,1,7.5,2.1,15.2
+shared,300,name + rank,1,worker-flat,base,16091,0.1,0.1,0.9,8.6,1.9,15.8
+shared,300,name + rank,1,worker-flat,current,16091,0.1,0.1,1,7.4,2,14.8
+shared,300,name + rank,2,worker-flat,current,16091,0.1,0.2,0.8,7.9,2,15.1
+shared,300,name + rank,2,worker-flat,base,16091,0.3,0.1,0.8,8.6,2,15.7
+shared,300,name + rank,2,worker,current,46401,0,0.2,1,7.7,2,15.3
+shared,300,name + rank,2,worker,base,46401,0,0.1,0.9,8,2,15
+shared,300,name + rank,3,worker-flat,base,16091,0.3,0.1,1,8.1,2.1,15.5
+shared,300,name + rank,3,worker-flat,current,16091,0.1,0.1,0.8,8.1,1.9,15.2
+shared,300,name + rank,3,worker,base,46401,0.1,0.1,1,8.4,1.8,15.4
+shared,300,name + rank,3,worker,current,46401,0.1,0.1,0.9,7.8,1.8,15.2
+shared,300,name + rank,4,worker,current,46401,0.1,0.2,1,7.7,1.8,15.2
+shared,300,name + rank,4,worker,base,46401,0.1,0.1,1,8.5,1.8,15.7
+shared,300,name + rank,4,worker-flat,current,16091,0.1,0,0.9,7.9,1.9,15.1
+shared,300,name + rank,4,worker-flat,base,16091,0.1,0.1,1.1,9,1.9,16.5
+shared,300,name + rank,5,worker,base,46401,0.1,0.1,1,8.2,2.1,15.9
+shared,300,name + rank,5,worker,current,46401,0.1,0,1,7.2,2.2,14.5
+shared,300,name + rank,5,worker-flat,base,16091,0.1,0,1,8.3,2,15.7
+shared,300,name + rank,5,worker-flat,current,16091,0.1,0.1,1,7.8,1.9,15.2
+shared,300,name + rank,6,worker-flat,current,16091,0,0.1,1,7.5,1.9,14.9
+shared,300,name + rank,6,worker-flat,base,16091,0,0,0.9,8.2,1.9,15.4
+shared,300,name + rank,6,worker,current,46401,0.1,0.1,0.9,7.9,2,15.1
+shared,300,name + rank,6,worker,base,46401,0,0,1,8.3,2,15.6
+shared,300,name + rank,7,worker-flat,base,16091,0.1,0.1,0.8,8.3,2,17.3
+shared,300,name + rank,7,worker-flat,current,16091,0,0.1,0.9,7.4,2,14.3
+shared,300,name + rank,7,worker,base,46401,0,0.1,0.8,8.2,2.1,15.4
+shared,300,name + rank,7,worker,current,46401,0.1,0.2,1,7.3,2.1,14.7
+shared,300,name + rank,8,worker,current,46401,0.1,0.1,1.1,7.6,2.1,15
+shared,300,name + rank,8,worker,base,46401,0.1,0.1,0.8,7.9,2.1,14.9
+shared,300,name + rank,8,worker-flat,current,16091,0.3,0,0.9,7.3,2.1,14.2
+shared,300,name + rank,8,worker-flat,base,16091,0.2,0.1,0.9,8.2,2,15.2
+shared,300,name + rank,9,worker,base,46401,0.2,0.1,0.9,8.9,1.9,16.1
+shared,300,name + rank,9,worker,current,46401,0.2,0.1,1,7.6,1.9,14.8
+shared,300,name + rank,9,worker-flat,base,16091,0.1,0.1,0.9,8,2.1,15.3
+shared,300,name + rank,9,worker-flat,current,16091,0,0.1,0.8,7.6,2.1,14.6
+shared,300,name + rank,10,worker-flat,current,16091,0,0.1,0.9,7.9,1.8,15
+shared,300,name + rank,10,worker-flat,base,16091,0,0,1,8.4,2.1,15.9
+shared,300,name + rank,10,worker,current,46401,0.1,0.2,0.9,8.4,2,15.8
+shared,300,name + rank,10,worker,base,46401,0.1,0,1,8.7,2.1,16.1
+shared,50000,empty,1,worker,base,6512033,12.2,10.6,29.1,225.4,32.8,313.4
+shared,50000,empty,1,worker,current,6512033,11.8,10.3,29.3,140.7,32.8,228.2
+shared,50000,empty,1,worker-flat,base,1200000,0.7,2,30.5,225.6,32.8,295.4
+shared,50000,empty,1,worker-flat,current,1200000,0.7,2,29.7,143.1,34.4,214
+shared,50000,empty,2,worker-flat,current,1200000,0.6,2.1,30.1,140.8,35.6,213.3
+shared,50000,empty,2,worker-flat,base,1200000,0.7,2.1,30,228.5,34.9,300.2
+shared,50000,empty,2,worker,current,6512033,12,10.4,28.3,141.7,32.6,228.2
+shared,50000,empty,2,worker,base,6512033,11.9,10.3,27.4,226.5,32.4,311.8
+shared,50000,empty,3,worker-flat,base,1200000,0.7,2.1,30.5,224.2,35.3,296.8
+shared,50000,empty,3,worker-flat,current,1200000,0.6,2,30.7,139.9,33.2,210.7
+shared,50000,empty,3,worker,base,6512033,11.8,10.3,28.3,225.4,32.9,311.9
+shared,50000,empty,3,worker,current,6512033,11.9,10.4,29.5,140.9,32.5,228.4
+shared,50000,empty,4,worker,current,6512033,11.6,10.3,27.4,142.5,33.3,228.5
+shared,50000,empty,4,worker,base,6512033,12,10.7,28.1,222.8,32.4,309.3
+shared,50000,empty,4,worker-flat,current,1200000,0.7,2,29.9,143.3,34.9,214.7
+shared,50000,empty,4,worker-flat,base,1200000,0.7,2.1,28.6,225.2,35.3,297.8
+shared,50000,empty,5,worker,base,6512033,11.9,11,28.1,222.1,32.9,309.5
+shared,50000,empty,5,worker,current,6512033,11.9,10.5,26.8,142.1,32.4,227.1
+shared,50000,empty,5,worker-flat,base,1200000,0.7,1.9,30.1,225.4,34.8,296.6
+shared,50000,empty,5,worker-flat,current,1200000,0.7,2,30.9,143.4,34.5,215.8
+shared,50000,empty,6,worker-flat,current,1200000,0.6,2.1,30.5,146.9,34.9,219.2
+shared,50000,empty,6,worker-flat,base,1200000,0.7,2,31.1,234.4,35.9,307.9
+shared,50000,empty,6,worker,current,6512033,12.5,11.2,28.3,143.8,32.8,232.2
+shared,50000,empty,6,worker,base,6512033,11.9,10.3,30.5,229.3,32.9,318.6
+shared,50000,empty,7,worker-flat,base,1200000,0.7,2,30.9,225.6,36.6,300
+shared,50000,empty,7,worker-flat,current,1200000,0.6,2.1,29.5,143.1,35.3,214.3
+shared,50000,empty,7,worker,base,6512033,12.1,10.5,28.2,227.3,33.4,314.8
+shared,50000,empty,7,worker,current,6512033,12,10.8,27.5,143.5,33.3,230.3
+shared,50000,empty,8,worker,current,6512033,11.5,10.4,27.6,138.3,33,225.6
+shared,50000,empty,8,worker,base,6512033,11.6,10.5,27.9,223,32.7,308.9
+shared,50000,empty,8,worker-flat,current,1200000,0.7,2,30.1,139.6,36.3,212.6
+shared,50000,empty,8,worker-flat,base,1200000,0.7,2,30,225.2,35.2,296.9
+shared,50000,empty,9,worker,base,6512033,12.2,10.5,26.6,223.2,32.6,308.6
+shared,50000,empty,9,worker,current,6512033,11.6,10.5,27.5,144.3,32.3,229.7
+shared,50000,empty,9,worker-flat,base,1200000,0.8,1.9,29.7,226,35.1,297.2
+shared,50000,empty,9,worker-flat,current,1200000,0.7,2,29.7,138.7,32.1,207
+shared,50000,empty,10,worker-flat,current,1200000,0.7,2.1,28.9,139.7,34.3,209.6
+shared,50000,empty,10,worker-flat,base,1200000,0.6,1.9,29.5,224.6,34.7,295.2
+shared,50000,empty,10,worker,current,6512033,12,10.4,28.5,140,32.9,227.2
+shared,50000,empty,10,worker,base,6512033,11.6,10.4,27.4,223.9,33.2,309.8
+shared,50000,name + rank,1,worker,base,7950923,13.8,13.3,30.7,277.3,37.3,375.9
+shared,50000,name + rank,1,worker,current,7950923,13.8,12.5,32.4,179,36.8,277.9
+shared,50000,name + rank,1,worker-flat,base,2788891,3.5,4,29.5,280.4,37.6,357.9
+shared,50000,name + rank,1,worker-flat,current,2788891,3.4,3.9,29.9,179.7,37.1,257.2
+shared,50000,name + rank,2,worker-flat,current,2788891,3.5,4.4,30.4,172.7,37.3,251.6
+shared,50000,name + rank,2,worker-flat,base,2788891,3.3,4.3,29.6,278.3,37.5,356.1
+shared,50000,name + rank,2,worker,current,7950923,14,12.9,34.9,177.7,38.5,281.4
+shared,50000,name + rank,2,worker,base,7950923,14.2,13.6,34.6,291.3,37.5,397.4
+shared,50000,name + rank,3,worker-flat,base,2788891,3.5,4.1,30.2,281.2,37.6,360.1
+shared,50000,name + rank,3,worker-flat,current,2788891,3.3,4.3,30,174.9,38.1,253.7
+shared,50000,name + rank,3,worker,base,7950923,13.6,12.7,31.8,277.4,36.4,375.4
+shared,50000,name + rank,3,worker,current,7950923,13.8,12.7,31.3,177,36.9,274.9
+shared,50000,name + rank,4,worker,current,7950923,13.8,13.2,31.4,173.4,36.9,272.1
+shared,50000,name + rank,4,worker,base,7950923,13.9,12.8,31.3,280.1,36.8,378.1
+shared,50000,name + rank,4,worker-flat,current,2788891,3.3,4.2,32.8,177.5,44.5,265.6
+shared,50000,name + rank,4,worker-flat,base,2788891,3.4,3.9,29.7,287.2,37.9,365.4
+shared,50000,name + rank,5,worker,base,7950923,13.9,13.5,31.9,276.6,36.8,376.2
+shared,50000,name + rank,5,worker,current,7950923,13.7,12.8,31.6,172.6,36.7,270.7
+shared,50000,name + rank,5,worker-flat,base,2788891,3.3,4.1,29.3,283.8,39.8,363.6
+shared,50000,name + rank,5,worker-flat,current,2788891,3.3,4.5,29.1,180,37.1,259.3
+shared,50000,name + rank,6,worker-flat,current,2788891,3.5,4.2,30,170.8,36.3,248.3
+shared,50000,name + rank,6,worker-flat,base,2788891,3.3,4,29,277.5,37,354.1
+shared,50000,name + rank,6,worker,current,7950923,13.9,12.8,30.9,173.3,37.1,271.2
+shared,50000,name + rank,6,worker,base,7950923,14.1,13.5,32.8,285,36.6,385.5
+shared,50000,name + rank,7,worker-flat,base,2788891,3.5,4.3,30.6,282.9,39.9,364.8
+shared,50000,name + rank,7,worker-flat,current,2788891,3.4,4.3,31.5,174.2,37.1,263
+shared,50000,name + rank,7,worker,base,7950923,13.8,12.7,31.2,279.7,36.8,377.5
+shared,50000,name + rank,7,worker,current,7950923,13.8,12.8,31.4,174.5,36.7,272.7
+shared,50000,name + rank,8,worker,current,7950923,13.7,13.1,32.3,172.2,37.1,272
+shared,50000,name + rank,8,worker,base,7950923,13.8,12.7,32.3,280.2,36.2,380.2
+shared,50000,name + rank,8,worker-flat,current,2788891,3.4,4.1,29.5,174.1,37.1,251.4
+shared,50000,name + rank,8,worker-flat,base,2788891,3.3,4,29.8,284.1,37.1,361.5
+shared,50000,name + rank,9,worker,base,7950923,14.3,13.5,33,282.5,37.1,384.3
+shared,50000,name + rank,9,worker,current,7950923,13.8,13,32,174.3,37.5,273.9
+shared,50000,name + rank,9,worker-flat,base,2788891,3.3,4.1,29.5,278.6,37.7,356.4
+shared,50000,name + rank,9,worker-flat,current,2788891,3.3,4,30.4,174.9,38.2,253.9
+shared,50000,name + rank,10,worker-flat,current,2788891,3.4,4.3,28.6,174.9,37.9,252.4
+shared,50000,name + rank,10,worker-flat,base,2788891,3.3,3.8,30.4,277.3,37.5,355.6
+shared,50000,name + rank,10,worker,current,7950923,13.5,12.7,31.1,172.5,36.9,270.1
+shared,50000,name + rank,10,worker,base,7950923,13.6,12.9,31.8,280.2,36.5,378.4
+fresh,300,empty,1,worker,base,38411,0,0.1,0.9,21.1,15.5,42.8
+fresh,300,empty,1,worker,current,38411,0.1,0,0.9,18.2,15.2,39.1
+fresh,300,empty,1,worker-flat,base,7200,0,0,0.9,21.4,15.8,42.8
+fresh,300,empty,1,worker-flat,current,7200,0.1,0,1,19.2,15.5,41.5
+fresh,300,empty,2,worker-flat,current,7200,0.1,0.1,1,17.2,15.2,39
+fresh,300,empty,2,worker-flat,base,7200,0,0,1,20.9,14.8,41.2
+fresh,300,empty,2,worker,current,38411,0.1,0,0.9,16.8,15.5,38.5
+fresh,300,empty,2,worker,base,38411,0.1,0.1,0.9,20.2,14.9,41.1
+fresh,300,empty,3,worker-flat,base,7200,0,0.2,0.9,20.5,15.5,42.2
+fresh,300,empty,3,worker-flat,current,7200,0,0.1,1,18,15.5,39.2
+fresh,300,empty,3,worker,base,38411,0.1,0.1,0.9,20.5,14.6,41.7
+fresh,300,empty,3,worker,current,38411,0,0.2,1,17,15.2,38.4
+fresh,300,empty,4,worker,current,38411,0,0.1,0.9,18.9,14.9,39.8
+fresh,300,empty,4,worker,base,38411,0.1,0.1,1,20.4,15,41.6
+fresh,300,empty,4,worker-flat,current,7200,0.1,0,1,17.2,15.6,39.1
+fresh,300,empty,4,worker-flat,base,7200,0,0.1,0.9,21.1,15.4,42.7
+fresh,300,empty,5,worker,base,38411,0.2,0.1,0.8,21,15.2,42.1
+fresh,300,empty,5,worker,current,38411,0.3,0.1,0.9,17.6,15.3,38.5
+fresh,300,empty,5,worker-flat,base,7200,0.1,0,0.9,20.4,15.4,49.9
+fresh,300,empty,5,worker-flat,current,7200,0.1,0.1,0.9,17.6,15.1,39.2
+fresh,300,empty,6,worker-flat,current,7200,0.1,0,0.9,17.3,15.3,38.6
+fresh,300,empty,6,worker-flat,base,7200,0.1,0.1,0.9,21.7,15.1,42.7
+fresh,300,empty,6,worker,current,38411,0.1,0.1,0.9,17.8,15.5,39.8
+fresh,300,empty,6,worker,base,38411,0.2,0.1,1,20.4,15,41.6
+fresh,300,empty,7,worker-flat,base,7200,0,0,0.9,20.8,15,41.7
+fresh,300,empty,7,worker-flat,current,7200,0.1,0.1,0.9,18,14.9,38.6
+fresh,300,empty,7,worker,base,38411,0.1,0.1,0.9,21.4,14.7,41.9
+fresh,300,empty,7,worker,current,38411,0,0.1,1,18.9,15.2,40.4
+fresh,300,empty,8,worker,current,38411,0.1,0.1,0.9,17.3,15.6,41.9
+fresh,300,empty,8,worker,base,38411,0.1,0.1,1,22.8,15.4,44.3
+fresh,300,empty,8,worker-flat,current,7200,0,0,1.1,17.6,15.7,39.6
+fresh,300,empty,8,worker-flat,base,7200,0.1,0.1,0.9,21.3,15.3,42.4
+fresh,300,empty,9,worker,base,38411,0.1,0.1,0.9,21.5,14.7,42.2
+fresh,300,empty,9,worker,current,38411,0.1,0.2,1,18.5,15.4,39.3
+fresh,300,empty,9,worker-flat,base,7200,0.1,0.1,0.9,21.3,15.4,42.9
+fresh,300,empty,9,worker-flat,current,7200,0,0.1,1,17.2,15.2,38.3
+fresh,300,empty,10,worker-flat,current,7200,0,0,1,17.3,15.2,38.7
+fresh,300,empty,10,worker-flat,base,7200,0.1,0.1,0.9,20.3,14.7,40.6
+fresh,300,empty,10,worker,current,38411,0.1,0.1,1,17.1,15.3,38.5
+fresh,300,empty,10,worker,base,38411,0,0,0.9,19.9,15.1,40.8
+fresh,300,name + rank,1,worker,base,46401,0.1,0.1,0.9,22.3,14.6,42.9
+fresh,300,name + rank,1,worker,current,46401,0.1,0.2,0.9,17.7,15.4,39.3
+fresh,300,name + rank,1,worker-flat,base,16091,0.1,0,1,20.6,15.2,42
+fresh,300,name + rank,1,worker-flat,current,16091,0.2,0.2,0.9,17.5,15.4,39.2
+fresh,300,name + rank,2,worker-flat,current,16091,0.1,0.1,1.1,19.5,15.3,41.3
+fresh,300,name + rank,2,worker-flat,base,16091,0,0.2,1,21.5,16.5,44.6
+fresh,300,name + rank,2,worker,current,46401,0.1,0.2,0.9,18.1,15.8,40.2
+fresh,300,name + rank,2,worker,base,46401,0.2,0.2,1,22.4,15,44.6
+fresh,300,name + rank,3,worker-flat,base,16091,0.1,0.1,1,22.8,15.3,44.4
+fresh,300,name + rank,3,worker-flat,current,16091,0.1,0,0.9,17.6,15.1,39.6
+fresh,300,name + rank,3,worker,base,46401,0.2,0.1,0.9,21.1,14.8,41.5
+fresh,300,name + rank,3,worker,current,46401,0,0.1,1,18.3,15,39.5
+fresh,300,name + rank,4,worker,current,46401,0,0.1,0.9,18.4,16,40.8
+fresh,300,name + rank,4,worker,base,46401,0.1,0.1,0.9,21.8,15.9,43.7
+fresh,300,name + rank,4,worker-flat,current,16091,0,0.2,0.9,21.3,16.5,44.7
+fresh,300,name + rank,4,worker-flat,base,16091,0.1,0.1,1.1,25.1,17,49.5
+fresh,300,name + rank,5,worker,base,46401,0,0.2,1,22.2,15.5,46.1
+fresh,300,name + rank,5,worker,current,46401,0.1,0.1,0.9,19.3,15.5,41.8
+fresh,300,name + rank,5,worker-flat,base,16091,0.1,0.1,1,26.7,16.4,49.7
+fresh,300,name + rank,5,worker-flat,current,16091,0.2,0.1,0.9,20.6,16.1,43.4
+fresh,300,name + rank,6,worker-flat,current,16091,0.1,0.1,1,19.2,15.5,40.9
+fresh,300,name + rank,6,worker-flat,base,16091,0,0.1,1,22.2,15.3,43.7
+fresh,300,name + rank,6,worker,current,46401,0.2,0.1,0.9,18.3,15.5,39.8
+fresh,300,name + rank,6,worker,base,46401,0.2,0.1,1,21.5,15.9,43.2
+fresh,300,name + rank,7,worker-flat,base,16091,0,0.1,0.9,21.3,16.1,43.2
+fresh,300,name + rank,7,worker-flat,current,16091,0,0.1,1,17.7,15.5,39.1
+fresh,300,name + rank,7,worker,base,46401,0.1,0.1,1,21.2,14.9,42.3
+fresh,300,name + rank,7,worker,current,46401,0.1,0.1,1,18.8,15.3,39.9
+fresh,300,name + rank,8,worker,current,46401,0.1,0.1,0.9,18.6,15.4,39.9
+fresh,300,name + rank,8,worker,base,46401,0.2,0.2,1,21.6,15.6,43
+fresh,300,name + rank,8,worker-flat,current,16091,0.1,0.1,1,17.4,15.6,38.8
+fresh,300,name + rank,8,worker-flat,base,16091,0.1,0.1,1,20.4,15.7,42
+fresh,300,name + rank,9,worker,base,46401,0.1,0.1,1,21.2,15.5,42.6
+fresh,300,name + rank,9,worker,current,46401,0.1,0.1,0.9,18.2,15.6,39.5
+fresh,300,name + rank,9,worker-flat,base,16091,0.1,0,0.9,22.3,16.3,48.1
+fresh,300,name + rank,9,worker-flat,current,16091,0.1,0.1,0.9,18,15.8,41.2
+fresh,300,name + rank,10,worker-flat,current,16091,0.1,0.1,1,22.7,16.2,45.8
+fresh,300,name + rank,10,worker-flat,base,16091,0.1,0.1,0.9,27.5,16.5,50.3
+fresh,300,name + rank,10,worker,current,46401,0.1,0.1,1.1,18.5,15.8,43.6
+fresh,300,name + rank,10,worker,base,46401,0.1,0.2,0.9,23.6,16.1,46.2
+fresh,50000,empty,1,worker,base,6512033,12.7,11.2,32.8,176.2,31.2,277
+fresh,50000,empty,1,worker,current,6512033,11.7,11.6,31.1,117.4,33.8,209
+fresh,50000,empty,1,worker-flat,base,1200000,0.6,2.2,33.4,168.8,37.4,247
+fresh,50000,empty,1,worker-flat,current,1200000,0.7,2.1,35.2,113.7,32.8,188.9
+fresh,50000,empty,2,worker-flat,current,1200000,0.6,2.3,34.4,121.5,36.1,199.9
+fresh,50000,empty,2,worker-flat,base,1200000,0.7,2.3,34.5,189.8,34.3,271.1
+fresh,50000,empty,2,worker,current,6512033,13.3,11.5,30.7,115.4,31,206
+fresh,50000,empty,2,worker,base,6512033,11.5,11.1,30.2,177.6,33.6,267.5
+fresh,50000,empty,3,worker-flat,base,1200000,0.5,2.3,32.3,172.9,35,248.3
+fresh,50000,empty,3,worker-flat,current,1200000,0.7,2.2,33.2,111.5,33.7,185.9
+fresh,50000,empty,3,worker,base,6512033,12.9,11,29.4,167.4,31.2,255.4
+fresh,50000,empty,3,worker,current,6512033,12.1,11.9,30.6,119,32,209.2
+fresh,50000,empty,4,worker,current,6512033,12.4,12.2,31.4,113.8,31.3,205.1
+fresh,50000,empty,4,worker,base,6512033,11.6,11,30.4,168.8,32.9,258.8
+fresh,50000,empty,4,worker-flat,current,1200000,0.7,2.1,32.2,116.3,35.4,191.3
+fresh,50000,empty,4,worker-flat,base,1200000,0.7,2.2,32.3,169.9,36.8,246.6
+fresh,50000,empty,5,worker,base,6512033,11.8,10.8,30.5,170.7,32.1,259.7
+fresh,50000,empty,5,worker,current,6512033,12.1,11.2,31,109.5,31.6,200.4
+fresh,50000,empty,5,worker-flat,base,1200000,0.7,2,31.6,169.1,33.4,241.1
+fresh,50000,empty,5,worker-flat,current,1200000,0.7,2,29.9,110,33.4,180.8
+fresh,50000,empty,6,worker-flat,current,1200000,0.7,2.3,33.5,114.2,36.3,192.4
+fresh,50000,empty,6,worker-flat,base,1200000,0.8,2.3,35.3,179.3,34.9,258.4
+fresh,50000,empty,6,worker,current,6512033,12.3,11.3,31.2,114.9,35.7,209.7
+fresh,50000,empty,6,worker,base,6512033,12,11.7,31.8,173.9,31.2,263.9
+fresh,50000,empty,7,worker-flat,base,1200000,0.7,2.2,31.6,164.5,33.2,236.6
+fresh,50000,empty,7,worker-flat,current,1200000,0.7,2.1,29.9,107.6,33.1,178
+fresh,50000,empty,7,worker,base,6512033,11.3,10.6,28.4,163.6,30.3,247.6
+fresh,50000,empty,7,worker,current,6512033,11.2,10.6,26.6,111.1,30.6,193.4
+fresh,50000,empty,8,worker,current,6512033,11.1,10.7,29.2,107.9,29.7,192.8
+fresh,50000,empty,8,worker,base,6512033,11.2,11.9,26.5,159.5,30.3,242.7
+fresh,50000,empty,8,worker-flat,current,1200000,0.7,2,29.6,106.3,33,175.7
+fresh,50000,empty,8,worker-flat,base,1200000,0.5,2,29,160.3,33,228.9
+fresh,50000,empty,9,worker,base,6512033,11.1,10.6,28,164,30.3,247.4
+fresh,50000,empty,9,worker,current,6512033,11.3,10.6,28.1,109.7,30.4,193.9
+fresh,50000,empty,9,worker-flat,base,1200000,0.6,1.9,29.4,161.8,32.3,230.5
+fresh,50000,empty,9,worker-flat,current,1200000,0.6,2.1,31,106.3,32.3,176.4
+fresh,50000,empty,10,worker-flat,current,1200000,0.7,2,29.4,105.9,32.2,174.2
+fresh,50000,empty,10,worker-flat,base,1200000,0.7,2.1,30.4,165.9,33.1,236.2
+fresh,50000,empty,10,worker,current,6512033,11.5,10.6,28.2,106.7,29.3,189.4
+fresh,50000,empty,10,worker,base,6512033,11.1,10.2,27,163,29.6,245.1
+fresh,50000,name + rank,1,worker,base,7950923,13.1,12.9,33,197.9,34.3,294.6
+fresh,50000,name + rank,1,worker,current,7950923,13.2,12.9,32.9,129.3,34.6,228.2
+fresh,50000,name + rank,1,worker-flat,base,2788891,3.5,4.7,28.6,198.2,35.5,273.7
+fresh,50000,name + rank,1,worker-flat,current,2788891,3.4,4.3,29.7,131.1,35.3,207.1
+fresh,50000,name + rank,2,worker-flat,current,2788891,3.3,4.6,31.1,131.4,35.9,209.7
+fresh,50000,name + rank,2,worker-flat,base,2788891,3.3,4.8,30.5,197.2,33.9,273.2
+fresh,50000,name + rank,2,worker,current,7950923,12.8,12.9,31.6,128.8,33.3,223.6
+fresh,50000,name + rank,2,worker,base,7950923,13.1,12.8,30.6,196,34,289.9
+fresh,50000,name + rank,3,worker-flat,base,2788891,3.5,4.2,28.9,200,35.3,275.5
+fresh,50000,name + rank,3,worker-flat,current,2788891,3.7,4.1,29.2,135.4,36,211.8
+fresh,50000,name + rank,3,worker,base,7950923,13.4,13.4,32.3,203.6,34.8,301
+fresh,50000,name + rank,3,worker,current,7950923,14,13.9,33.6,138.4,35.4,239
+fresh,50000,name + rank,4,worker,current,7950923,13.5,13.7,38.4,153.3,36.1,258.9
+fresh,50000,name + rank,4,worker,base,7950923,15.1,13.7,38.7,227.4,36.4,340.3
+fresh,50000,name + rank,4,worker-flat,current,2788891,3.8,4.4,33.1,156,37.5,249.7
+fresh,50000,name + rank,4,worker-flat,base,2788891,3.5,4.5,35.7,222.2,36.7,320.6
+fresh,50000,name + rank,5,worker,base,7950923,14.4,16.8,37.8,222.3,36.2,335.7
+fresh,50000,name + rank,5,worker,current,7950923,14.3,14.2,36.6,138.6,36.1,253.1
+fresh,50000,name + rank,5,worker-flat,base,2788891,3.8,4.4,33.5,216.6,37.3,299.3
+fresh,50000,name + rank,5,worker-flat,current,2788891,3.6,4.7,31.3,139,36.5,218.4
+fresh,50000,name + rank,6,worker-flat,current,2788891,3.6,4.8,32.1,132.6,35.9,212.7
+fresh,50000,name + rank,6,worker-flat,base,2788891,4.5,4.3,31.8,238.2,45.8,328.2
+fresh,50000,name + rank,6,worker,current,7950923,16.4,13.6,34.5,153.4,36,269.2
+fresh,50000,name + rank,6,worker,base,7950923,14.4,14.2,36.5,217.1,38,326.1
+fresh,50000,name + rank,7,worker-flat,base,2788891,3.8,4.6,35.1,226.5,37.6,315.2
+fresh,50000,name + rank,7,worker-flat,current,2788891,3.9,4.6,34.2,154.1,38.7,239.4
+fresh,50000,name + rank,7,worker,base,7950923,15.3,13.9,37.9,237.7,36.8,354.9
+fresh,50000,name + rank,7,worker,current,7950923,14.4,14.5,39.8,167.5,38.3,279.2
+fresh,50000,name + rank,8,worker,current,7950923,14.6,14.9,35.7,161.1,38.9,279
+fresh,50000,name + rank,8,worker,base,7950923,13.9,16.1,39.8,221.3,42.4,340.5
+fresh,50000,name + rank,8,worker-flat,current,2788891,3.9,4.7,35,151.9,42.3,250.4
+fresh,50000,name + rank,8,worker-flat,base,2788891,3.7,5.7,34.8,233.1,38.1,320
+fresh,50000,name + rank,9,worker,base,7950923,14.3,14.1,34,206.3,35.5,308
+fresh,50000,name + rank,9,worker,current,7950923,15.2,13.4,34.8,146.3,34.9,249.9
+fresh,50000,name + rank,9,worker-flat,base,2788891,3.6,4.2,32.6,215.4,34.6,302.8
+fresh,50000,name + rank,9,worker-flat,current,2788891,3.3,4,29.8,135.8,35.6,211.7
+fresh,50000,name + rank,10,worker-flat,current,2788891,3.4,4.4,30.4,131.2,33.5,208.7
+fresh,50000,name + rank,10,worker-flat,base,2788891,3.6,4.2,30,197.8,34.3,273.9
+fresh,50000,name + rank,10,worker,current,7950923,13.5,12.8,31.7,129,33.3,223.5
+fresh,50000,name + rank,10,worker,base,7950923,12.9,12.5,31.4,198.2,36.4,294.7

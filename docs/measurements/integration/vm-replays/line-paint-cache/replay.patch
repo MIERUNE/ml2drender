@@ -1,0 +1,21 @@
+--- a/crates/core/src/render/line.rs
++++ b/crates/core/src/render/line.rs
+@@ -745,8 +745,17 @@
+                 .get_or_init(|| layer.try_property_plan(keys).ok().map(Box::new))
+                 .as_ref()
+-                .map(|plan| plan.scan(&env));
++                .map(|plan| {
++                    if crate::probe::capturing() {
++                        crate::probe::begin(layer.property_plan(keys), ctx.transform.zoom);
++                    }
++                    plan.scan(&env)
++                });
+         }
+         if let Some(scan) = &mut scan {
+             scan.set_tile(Ctx::canonical(&tf.tile));
++            if crate::probe::capturing() {
++                let features = bucket.lines.iter().map(|(i, _)| bucket.features[*i].feature.clone()).collect();
++                crate::probe::tile(Ctx::canonical(&tf.tile), features);
++            }
+         }
+         for (i, b) in &bucket.lines {

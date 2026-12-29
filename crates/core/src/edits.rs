@@ -1,10 +1,10 @@
 //! Layer edits use the same renderer and resource loop as the initial draw.
 use super::{
-    Data, Error, J, LayerEdit, LayerType, Layout, Paint, PropertyKeys, PropertyName, Renderer, Source,
+    Data, Error, J, LayerEdit, LayerType, Layout, Paint, PropertyKeys, PropertyName, Renderer, Source, SourceKind,
     expression::style::Key,
     hash::{HashMap, HashSet},
     style,
-    transition::{PartialTransition, is_transitionable},
+    transition::{self, PaintChange, is_transitionable},
 };
 use std::rc::Rc;
 
@@ -15,77 +15,255 @@ fn resolve_property<'a, K: Key>(name: impl PropertyName<'a, K>) -> &'a str {
     }
 }
 
+/// A replaced source with more features than this redraws the frame. Its rectangles rarely stay
+/// within the dirty-region budget.
+const MAX_REPLACED_FEATURES: usize = 32;
+
 impl Source {
     // The decoder may already have discarded keys. Widen the selection only
     // when the edit needs them. The host can satisfy needs() from its tile cache.
-    fn include_layer_inputs(&mut self, layer: &style::Layer) -> bool {
+    fn include_layer_inputs(&mut self, layer: &style::Layer, queries: bool) -> bool {
         let Some(name) = layer.source_layer() else { return false };
-        let Some(old) = self.requirements.get(name) else { return false };
-        if self.all_layers {
+        if self.kind != SourceKind::Vector || self.all_layers {
             return false;
         }
-        let extra = PropertyKeys::for_layers([&layer.spec]);
-        let more_keys = match (&old.keys, &extra) {
-            (PropertyKeys::All, _) => false,
-            (_, PropertyKeys::All) => true,
-            (PropertyKeys::Known(keys), PropertyKeys::Known(extra)) => !extra.is_subset(keys),
-        };
-        if !more_keys && old.max_zoom >= layer.max_zoom() {
+        let queryable = crate::query::supports_layer(layer.layer_type());
+        let mut extra = if queries && queryable { PropertyKeys::All } else { PropertyKeys::for_layers([&layer.spec]) };
+        if let Some(filter) = &layer.source_filter {
+            filter.include_properties(&mut extra);
+        }
+        if let (PropertyKeys::Known(keys), Some(id)) = (&mut extra, &layer.promote_id) {
+            keys.extend([id.clone(), "cluster".into(), "cluster_id".into()]);
+        }
+        let old = self.requirements.get(name);
+        let more_keys = old.is_none_or(|req| !crate::property_keys_cover(&req.keys, &extra));
+        let more_zoom = old.is_none_or(|req| req.max_zoom < layer.max_zoom());
+        if !more_keys && !more_zoom && (!queryable || old.is_some_and(|r| r.queryable)) {
             return false;
         }
-        let req = Rc::make_mut(&mut self.requirements).get_mut(name).unwrap();
+        let req =
+            Rc::make_mut(&mut self.requirements).entry(name.to_owned()).or_insert_with(|| crate::LayerRequirements {
+                keys: PropertyKeys::Known(Default::default()),
+                max_zoom: f64::NEG_INFINITY,
+                queryable,
+            });
+        req.queryable |= queryable;
         if more_keys {
             match (&mut req.keys, extra) {
                 (PropertyKeys::Known(keys), PropertyKeys::Known(extra)) => keys.extend(extra),
                 _ => req.keys = PropertyKeys::All,
             }
-            self.tiles.clear();
-            self.other_density.clear();
+        }
+        if !more_zoom && !more_keys {
+            return false;
         }
         // A cached overzoom slice can omit entire layers beyond their old maximum.
         req.max_zoom = req.max_zoom.max(layer.max_zoom());
-        self.vector_layers.get_mut().clear();
-        self.slice_last_used.get_mut().clear();
-        self.buckets.get_mut().clear();
+        if more_keys {
+            self.clear_tiles();
+        } else {
+            self.clear_derived();
+        }
         true
     }
 }
 
+fn invalid_source(id: &str) -> Error {
+    Error::Style(format!("invalid or unsupported source {id:?}"))
+}
+
+/// The VM validates declarations and compiles expressions. Geometry
+/// validation stays with the renderer, before it builds a local index.
+pub(crate) fn check_source(id: &str, source: J) -> Result<crate::VmSource, Error> {
+    if source["type"] == "geojson" && !source["data"].is_string() && !crate::geojson::valid_update(&source["data"]) {
+        return Err(invalid_source(id));
+    }
+    crate::VmSource::parse(id, source).map_err(Error::StyleDiagnostics)
+}
+
 impl Renderer {
+    fn stage_source<'a>(
+        &self,
+        id: &'a str,
+        source: J,
+    ) -> Result<(LayerEdit<'a>, Source, Option<crate::PromoteId>), Error> {
+        let parsed = check_source(id, source)?;
+        let edit = LayerEdit::add_source(id, &parsed).ok_or_else(|| invalid_source(id))?;
+        let (def, promote) =
+            crate::CompiledSource::from_source(parsed, self.style.identity_proj, self.style.script_check());
+        Ok((edit, Source::from_compiled(def), promote))
+    }
+
+    fn stage_source_data(&self, id: &str, data: J) -> Result<Rc<crate::geojson::GeoJsonIndex>, Error> {
+        let Some(crate::Data::GeoJson { inline: Some(config), .. }) = self.sources.get(id).map(|s| &s.data) else {
+            return Err(Error::Style(format!("expected an existing inline GeoJSON source {id:?}")));
+        };
+        if !crate::geojson::valid_update(&data) {
+            return Err(Error::Style(format!("invalid GeoJSON data for source {id:?}")));
+        }
+        Ok(Rc::new(config.build(data, self.style.script_check(), true)))
+    }
+
+    /// Whether a symbol layer, hidden or not, reads one of these sources.
+    fn has_labels_from(&self, source: impl Fn(&str) -> bool) -> bool {
+        self.style.symbols.iter().any(|&(i, _)| self.style.layers[i].source().is_some_and(&source))
+    }
+
+    // Validation and indexing have already succeeded. Membership edits and data
+    // swaps for the same ID cannot coexist in this patch.
+    fn publish_source_data(&mut self, updates: HashMap<&str, Rc<crate::geojson::GeoJsonIndex>>) {
+        if updates.is_empty() {
+            return;
+        }
+        let affects_symbols = self.has_labels_from(|id| updates.contains_key(id));
+        // A replaced source has no row to compare. When it is small, like a marker declared as a
+        // bare Feature without an ID, redraw where its features were and where they are now.
+        let mut dirty = Vec::new();
+        for (id, replacement) in updates {
+            let src = self.sources.get_mut(id).unwrap();
+            let crate::Data::GeoJson { index, .. } = &mut src.data else { unreachable!() };
+            let bounds = index.all_bounds(MAX_REPLACED_FEATURES).zip(replacement.all_bounds(MAX_REPLACED_FEATURES));
+            dirty.push(bounds.map(|(old, new)| (id, [old, new].concat())));
+            *index = replacement;
+            src.clear_tiles();
+        }
+        if affects_symbols {
+            self.reset_symbol_layout();
+            self.glyph_urls.get_mut().clear();
+            return;
+        }
+        let dirty: Option<Vec<_>> = dirty.into_iter().collect();
+        let Some(dirty) = dirty else {
+            self.invalidate_frame();
+            return;
+        };
+        self.after_interactive_edit(|r| dirty.iter().all(|(id, bounds)| r.record_geojson_dirty(id, bounds)));
+    }
+
     /// Apply a batch atomically and in order. Each edited layer compiles once.
     /// Other renderers sharing a CompiledStyle are unaffected. Check needs()
     /// after the batch for any newly required attributes or glyphs.
     pub fn apply_layer_edits<'a>(&mut self, edits: impl IntoIterator<Item = LayerEdit<'a>>) -> Result<(), Error> {
         let edits: Vec<LayerEdit<'a>> = edits.into_iter().collect();
+        if edits.iter().any(|edit| matches!(edit, LayerEdit::AddSource { .. } | LayerEdit::RemoveSource { .. })) {
+            return Err(Error::Style("source changes require a renderer patch with a payload".into()));
+        }
+        self.apply_declarations(&edits)
+    }
+
+    fn apply_declarations(&mut self, edits: &[LayerEdit<'_>]) -> Result<(), Error> {
+        if edits.is_empty() {
+            return self
+                .style
+                .editor
+                .as_ref()
+                .map(|_| ())
+                .ok_or_else(|| Error::Style("invalid layer declarations".into()));
+        }
         // A failed or empty batch must leave the shared style attached.
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
+        // Reserve enough ID space for every possible insertion and new group
+        // before publishing the VM revision. usize is 32-bit in Wasm.
+        if style.next_layer.checked_add(edits.len()).is_none()
+            || style.next_bucket.checked_add(style.layers.len()).and_then(|n| n.checked_add(edits.len())).is_none()
+        {
+            return Err(Error::Style("style identity space exhausted".into()));
+        }
         let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
         let changes = editor.apply_edits(edits.iter().cloned()).map_err(Error::StyleDiagnostics)?;
-        // Apply per-property `*-transition` updates even when no paint values changed.
-        let mut transition_edits = false;
-        let mut paint_targets: Vec<(usize, Paint)> = Vec::new();
-        let mut pending_transitions: Vec<(usize, Paint, Option<PartialTransition>)> = Vec::new();
-        for edit in &edits {
-            if let LayerEdit::Paint { id, property, value } = edit
-                && let Some(i) = editor.layer_index(id)
-            {
-                if let Some(base) = property.strip_suffix("-transition") {
-                    if let Some(key) = Paint::from_name(base) {
-                        let parsed = (!value.is_null()).then(|| PartialTransition::parse(value)).flatten();
-                        pending_transitions.push((i, key, parsed));
-                        transition_edits = true;
-                    }
-                } else if let Some(key) = Paint::from_name(property)
-                    && is_transitionable(key)
-                    && !paint_targets.contains(&(i, key))
-                {
-                    paint_targets.push((i, key));
+        let membership = !changes.inserted().is_empty() || !changes.removed().is_empty();
+        let moved = changes.order_changed();
+        let mut dirty = HashMap::default();
+        let mut sources = HashSet::default();
+        let mut filter_dirty = changes.inserted().to_vec();
+        if moved {
+            let mut retired = HashSet::default();
+            let mut retired_filters = HashSet::default();
+            for &i in changes.removed() {
+                let layer = &style.layers[i];
+                retired.insert(layer.index);
+                if layer.filter_batch.is_some() {
+                    retired_filters.insert(layer.filter_id);
+                }
+                let inputs = self.bucket_inputs.get_mut(&layer.bucket_id).unwrap();
+                dirty.entry(layer.bucket_id).or_insert((*inputs, false));
+                inputs.remove(layer);
+                if let Some(id) = layer.source() {
+                    sources.insert(id.to_owned());
                 }
             }
+            self.paint_transitions.remove_layers(&retired);
+            let destination = style.prepare_order(&changes);
+            if let Some(fades) = &mut self.raster_fades {
+                fades.reorder(&destination, style.editor.as_ref().unwrap().layers().len());
+            }
+            style.permute(destination);
+            if !retired_filters.is_empty() {
+                filter_dirty.extend(style.layers.iter().enumerate().filter_map(|(i, l)| {
+                    (l.filter_batch.is_some() && retired_filters.contains(&l.filter_id)).then_some(i)
+                }));
+            }
         }
-        if changes.edited.is_empty() && !transition_edits {
+        let editor = style.editor.as_ref().unwrap();
+        // The VM stores timing overrides on the edited layer. Only edits to
+        // a paint value on a surviving layer can start a new transition.
+        let mut paint_targets: Vec<(usize, Paint)> = Vec::new();
+        for edit in edits {
+            if let LayerEdit::Paint { id, property, .. } = edit
+                && let Some(i) = editor.layer_index(id)
+                && changes.previous_index(i).is_some()
+                && let Some(key) = Paint::from_name(property)
+                && is_transitionable(key)
+                && !paint_targets.contains(&(i, key))
+            {
+                paint_targets.push((i, key));
+            }
+        }
+        if changes.edited().is_empty()
+            && !moved
+            && changes.changed_defaults().is_empty()
+            && changes.added_sources().is_empty()
+            && changes.removed_sources().is_empty()
+        {
             return Ok(());
+        }
+        let mut update_projection = false;
+        let atmosphere = style.atmosphere.clone();
+        if !changes.changed_defaults().is_empty() {
+            // The revision must include defaults hidden by a runtime override.
+            // Do not read or replace the override while updating these programs.
+            let defaults = editor.state_defaults();
+            style.source_filters.defaults = defaults.clone();
+            if let Some(projection) = style.projection.as_ref().and_then(|p| p.rebind_state_defaults(defaults)) {
+                style.projection = Some(Rc::new(projection));
+                update_projection = true;
+            }
+            if let Some(sky) = style.atmosphere.as_ref().and_then(|a| a.rebind_state_defaults(defaults)) {
+                style.atmosphere = Some(Rc::new(sky));
+            }
+        }
+
+        // A default hidden by a runtime override does not change what is drawn.
+        let mut default_targets = Vec::new();
+        if self.paint_transitions.clocked() {
+            let hidden = |key: &str| {
+                self.global_state.as_ref().and_then(|s| s.values().get(key)).is_some_and(|value| !value.is_null())
+            };
+            let visible: Vec<&str> =
+                changes.changed_defaults().iter().map(String::as_str).filter(|key| !hidden(key)).collect();
+            let next = style.atmosphere.as_ref();
+            self.paint_transitions.replace_atmosphere(atmosphere.as_ref(), next, style.transition, None, |a, _| {
+                !transition::reads_state(a, &visible)
+            });
+            for &i in changes.edited().iter().filter(|&&i| !visible.is_empty() && changes.previous_index(i).is_some()) {
+                default_targets.extend(transition::state_keys(&style.layers[i], &visible).map(|key| (i, key)));
+            }
+            for &target in &default_targets {
+                if !paint_targets.contains(&target) {
+                    paint_targets.push(target);
+                }
+            }
         }
 
         let mut old_specs: HashMap<usize, crate::expression::style::Layer> = HashMap::default();
@@ -93,126 +271,185 @@ impl Renderer {
             old_specs.entry(i).or_insert_with(|| style.layers[i].spec.clone());
         }
 
-        let mut dirty = HashMap::default();
-        let mut filter_dirty = Vec::new();
-        for &i in &changes.affected {
+        let regroup = membership
+            || !changes.filter_edited().is_empty()
+            || !changes.layout_edited().is_empty()
+            || !changes.zoom_edited().is_empty();
+        // Only a surviving member with unchanged layout and filter can transfer a
+        // cache ID. The VM resolves group membership by exact syntax.
+        let mut buckets = Vec::new();
+        if regroup {
+            buckets.resize(style.layers.len(), usize::MAX);
+            for (i, (layer, spec)) in style.layers.iter().zip(editor.layers()).enumerate() {
+                if changes.previous_index(i).is_some()
+                    && changes.layout_edited().binary_search(&i).is_err()
+                    && changes.filter_edited().binary_search(&i).is_err()
+                {
+                    buckets[spec.layout_group_index()] = layer.bucket_id;
+                }
+            }
+        }
+        let affected = if regroup { changes.affected() } else { changes.edited() };
+        for &i in affected {
             let layer = &mut style.layers[i];
             let spec = &editor.layers()[i];
-            let old = layer.layout_group_index();
-            let new = spec.layout_group_index();
+            let old = layer.bucket_id;
+            let new = if regroup {
+                let slot = &mut buckets[spec.layout_group_index()];
+                if *slot == usize::MAX {
+                    *slot = style.next_bucket;
+                    style.next_bucket += 1;
+                }
+                *slot
+            } else {
+                old
+            };
+            let inserted = changes.previous_index(i).is_none();
             let paint_only = changes.is_paint_only(i);
-            // Rounding changes the mesh even for a constant paint value. A layout
-            // edit can also move an unchanged peer into or out of a group.
             let rounded = |layer: &crate::expression::style::Layer| {
                 layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
             };
-            let rebuild = !paint_only || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
-            for group in [old, new] {
-                let (_, force) = dirty.entry(group).or_insert((self.bucket_inputs[group], false));
-                *force |= rebuild;
+            let edited = changes.edited().binary_search(&i).is_ok();
+            if !inserted && (edited || old != new) {
+                let inputs = self.bucket_inputs.get_mut(&old).unwrap();
+                let (before, force) = dirty.entry(old).or_insert((*inputs, false));
+                *force |= !paint_only
+                    || before.per_feature()
+                    || !matches!(spec.layer_type(), LayerType::Fill | LayerType::Line)
+                    || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
+                inputs.remove(layer);
             }
-            self.bucket_inputs[old].remove(layer);
-            self.bucket_inputs[new].add(spec);
-            if changes.edited.binary_search(&i).is_ok() {
+            if inserted || edited || old != new {
+                let inputs = self.bucket_inputs.entry(new).or_default();
+                let (_, force) = dirty.entry(new).or_insert((*inputs, false));
+                *force |= !inserted && old != new;
+                inputs.add(spec);
+                if let Some(id) = spec.source() {
+                    sources.insert(id.to_owned());
+                }
+            }
+            if edited {
                 let promote_id = layer.promote_id.take();
-                let paint_transitions = std::mem::take(&mut layer.paint_transitions);
                 let filter_batch = if paint_only {
                     layer.filter_batch.take()
                 } else {
                     filter_dirty.push(i);
                     None
                 };
-                *layer = style::Layer::prepare(i, spec.clone(), filter_batch);
+                let filter_id = layer.filter_id;
+                *layer = style::Layer::prepare(layer.index, spec.clone(), filter_batch, &style.source_filters);
+                layer.filter_id = filter_id;
                 layer.promote_id = promote_id;
-                layer.paint_transitions = paint_transitions;
             } else {
                 // Peers keep their compiled plans. Only the group indices changed.
                 layer.spec = spec.clone();
             }
+            layer.bucket_id = new;
         }
-        for (i, key, parsed) in pending_transitions {
-            match parsed {
-                Some(tr) => {
-                    style.layers[i].paint_transitions.insert(key, tr);
-                }
-                None => {
-                    style.layers[i].paint_transitions.remove(&key);
+        if moved {
+            // Peers can have new positional group indices even if no declaration changed.
+            for (layer, spec) in style.layers.iter_mut().zip(editor.layers()) {
+                if layer.layout_group_index() != spec.layout_group_index()
+                    || layer.layout_zoom_group_index() != spec.layout_zoom_group_index()
+                {
+                    layer.spec = spec.clone();
                 }
             }
         }
-        let base_transition = style.transition;
         for (i, key) in paint_targets {
             if let Some(old_spec) = old_specs.get(&i)
-                && changes.paint_edited.binary_search(&i).is_ok()
+                && (changes.paint_edited().binary_search(&i).is_ok() || default_targets.contains(&(i, key)))
             {
-                let timing = if !style.layers[i].paint(key).is_feature_constant() {
-                    crate::transition::TransitionTiming { duration: 0.0, delay: 0.0 }
-                } else {
-                    style.layers[i].paint_transitions.get(&key).copied().unwrap_or_default().resolve(base_transition)
-                };
-                // GL JS keeps an unset `fill-outline-color` tied to `fill-color` until `now > end`.
-                let old_prop = if key == Paint::FillOutlineColor && !old_spec.paint_properties().is_set(key) {
-                    None
-                } else {
-                    Some(old_spec.paint(key).clone())
-                };
-                let target_unset = key == Paint::FillOutlineColor && !style.layers[i].paint_properties().is_set(key);
-                self.paint_transitions.record(i, key, old_prop, target_unset, timing);
+                let change = PaintChange::new(style, &style.layers[i], old_spec, key);
+                self.paint_transitions.record_change(change);
             }
         }
         if !filter_dirty.is_empty() {
             for (i, group) in editor.layers().filter_groups_for_layers(&filter_dirty) {
+                // Unchanged batches may still use their original slot after a move.
+                if let Some(g) = &group {
+                    style.layers[i].filter_id = style.layers[g.index()].index;
+                }
                 style.layers[i].filter_batch = group.map(Rc::new);
             }
         }
-        for &i in &changes.edited {
+        for &i in changes.edited() {
             style.update_state_reader(i);
         }
 
-        // Reuse a constant mesh only if every member still needs the same inputs.
+        // The VM cannot report affected layers for a host-only condition.
+        let mut reset_symbols = moved;
+        if !changes.changed_defaults().is_empty() {
+            for layer in &style.layers {
+                if let Some(filter) = &layer.source_filter
+                    && changes.changed_defaults().iter().any(|k| filter.state_keys.contains(k))
+                    && let Some(id) = layer.source()
+                {
+                    let group = layer.bucket_id;
+                    dirty.entry(group).or_insert((self.bucket_inputs[&group], false)).1 = true;
+                    sources.insert(id.to_owned());
+                    reset_symbols |= *layer.layer_type() == LayerType::Symbol;
+                }
+            }
+        }
+        // Membership counts may change while the required inputs stay identical.
         dirty.retain(|&group, (before, force)| {
-            *force
-                || before.per_feature()
-                || *before != self.bucket_inputs[group]
-                || !matches!(style.layers[group].layer_type(), LayerType::Fill | LayerType::Line)
+            let after = &self.bucket_inputs[&group];
+            if after.empty() {
+                self.bucket_inputs.remove(&group);
+                return true;
+            }
+            !before.empty() && (*force || !before.compatible(after))
         });
-
-        let mut sources = HashSet::default();
-        let mut reset_symbols = false;
-        for &i in &changes.edited {
+        let recolored = !moved
+            && changes.changed_defaults().is_empty()
+            && changes.added_sources().is_empty()
+            && changes.removed_sources().is_empty()
+            && edits.iter().all(|edit| {
+                matches!(edit, LayerEdit::Paint { property, .. }
+                    if Paint::from_name(property).is_some_and(transition::recolors))
+            });
+        let recolored = recolored.then(|| changes.edited().to_vec());
+        for &i in changes.edited().iter().chain(changes.inserted()) {
             let layer = &style.layers[i];
-            let paint_only = changes.is_paint_only(i);
-            if !paint_only {
+            if !changes.is_paint_only(i) {
                 reset_symbols |= *layer.layer_type() == LayerType::Symbol;
             }
             if let Some(id) = layer.source()
                 && let Some(source) = self.sources.get_mut(id)
             {
-                if !dirty.is_empty() {
-                    sources.insert(id);
-                }
-                reset_symbols |= source.include_layer_inputs(layer);
+                reset_symbols |= source.include_layer_inputs(layer, self.queries_enabled);
             }
+        }
+        if dirty.is_empty() {
+            sources.clear();
         }
         // All final requirements are known. Visit each source's bucket cache once.
         for id in sources {
-            self.sources.get_mut(id).unwrap().buckets.get_mut().retain(|_, tile| {
-                let mut buckets = tile.borrow_mut();
-                buckets.retain(|k, _| !dirty.contains_key(&k.layout_group()));
-                !buckets.is_empty()
-            });
+            let Some(source) = self.sources.get_mut(&id) else { continue };
+            source.retain_buckets(&mut |k| !dirty.contains_key(&k.layout_group()));
         }
         if reset_symbols {
             for (i, group) in &mut style.symbols {
                 *group = style.layers[*i].layout_zoom_group_index();
             }
-            self.fades = None;
-            *self.glyph_plan.get_mut() = None;
-        } else {
+            self.reset_symbol_layout();
+            if membership {
+                self.glyph_urls.get_mut().clear();
+            }
+        } else if recolored.is_none() {
             self.invalidate_frame();
         }
         if let Some(style) = detached {
             self.style = Rc::new(style);
+        }
+        if let Some(layers) = recolored
+            && !reset_symbols
+        {
+            self.after_interactive_edit(|r| r.record_recolor_dirty(&layers));
+        }
+        if update_projection {
+            self.refresh_style_projection();
         }
         Ok(())
     }
@@ -267,7 +504,7 @@ impl Renderer {
     }
 
     fn prepare_geojson(&self, id: &str, upsert: &[J], remove: &[J]) -> Result<super::geojson::Update, Error> {
-        let Some(Data::GeoJson(index)) = self.sources.get(id).map(|s| &s.data) else {
+        let Some(Data::GeoJson { index, .. }) = self.sources.get(id).map(|s| &s.data) else {
             return Err(Error::Style(format!("Expected an inline GeoJSON source {id:?}")));
         };
         index.prepare_update(upsert, remove)
@@ -275,48 +512,164 @@ impl Renderer {
 
     fn commit_geojson(&mut self, id: &str, update: super::geojson::Update) {
         let source = self.sources.get_mut(id).unwrap();
-        let Data::GeoJson(index) = &mut source.data else { unreachable!() };
-        let dirty = Rc::make_mut(index).commit_update(update);
-        source.vector_layers.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
+        let Data::GeoJson { index, .. } = &mut source.data else { unreachable!() };
+        let index = Rc::make_mut(index);
+        let dirty = index.commit_update(update);
+        let mut patched: Vec<(crate::TileId, usize)> = Vec::new();
+        let mut all_dirty = dirty.had_removals()
+            || dirty.changed_rows().is_empty()
+            || dirty.changed_rows().len() > super::MAX_DIRTY_CHANGES;
+        let vector_layers = source.vector_layers.get_mut();
+        let tile_rows = source.geojson_tile_rows.get_mut();
+        vector_layers.retain(|&(_, t, _), layers| {
+            if !dirty.touches(t) {
+                return true;
+            }
+            if !all_dirty
+                && let Some(ordinals) = tile_rows.get(&t)
+                && let super::VectorLayers::Ready(arc) = layers
+                && let Some(layer) = std::sync::Arc::make_mut(arc).first_mut()
+                && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
+            {
+                return true;
+            }
+            tile_rows.remove(&t);
+            all_dirty = true;
+            false
+        });
         source.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
-        self.glyph_urls.get_mut().clear();
-        *self.glyph_plan.get_mut() = None;
-        // Refresh placement and pixels but retain cross-tile matching and
-        // independent raster transitions during a stream of point updates.
-        self.invalidate_frame();
+        if self.has_labels_from(|source| source == id) {
+            self.glyph_urls.get_mut().clear();
+            *self.glyph_plan.get_mut() = None;
+        }
+        self.after_interactive_edit(|r| {
+            if all_dirty || patched.is_empty() {
+                r.record_geojson_dirty(id, dirty.bounds())
+            } else {
+                r.record_patched_geojson_dirty(id, dirty.bounds(), Some(patched))
+            }
+        });
     }
 
-    /// Parse a JSON array of layer edits and apply them atomically.
+    /// Apply a JSON array of layer edits or a revisioned session patch atomically.
     ///
     /// Each entry is an object with `"type"` set to `"paint"`, `"layout"`, `"filter"`,
-    /// `"zoom-range"` or `"update-geojson"`. Supply at most one update per source.
+    /// `"zoom-range"`, or `"move-layer"` (optional string `before`).
+    /// Both forms accept one `"update-geojson"` per source.
+    /// Session patches also accept add-layer (layer and optional before), remove-layer,
+    /// add-source (GeoJSON, tile or image sources) and remove-source.
+    /// A session patch may also contain `"update-source-data"` with an existing
+    /// inline GeoJSON source `id` and a replacement `data` object.
+    /// `"set-state-default"` requires a `key` and a literal `value` (including
+    /// null). Use `"remove-state-declaration"` with a `key` to remove it.
     pub fn apply_layer_edits_json(&mut self, json: &str) -> Result<(), Error> {
-        let root: J = serde_json::from_str(json).map_err(|e| Error::Style(format!("invalid layer edits JSON: {e}")))?;
-        let items = root.as_array().ok_or_else(|| Error::Style("layer edits must be a JSON array".into()))?;
+        let mut root: J =
+            serde_json::from_str(json).map_err(|e| Error::Style(format!("invalid layer edits JSON: {e}")))?;
+        // Legacy edit arrays still serve direct callers. Sessions can also replay a
+        // compacted patch against a newly constructed handle (revision zero).
+        let (items, revision) = if root.is_object() {
+            let base = root["baseRevision"].as_u64().ok_or_else(|| Error::Style("invalid base revision".into()))?;
+            if base != self.style_revision {
+                return Err(Error::Style("stale style revision".into()));
+            }
+            let next = root["revision"]
+                .as_u64()
+                .filter(|&r| r > base)
+                .ok_or_else(|| Error::Style("invalid target revision".into()))?;
+            (&mut root["edits"], Some(next))
+        } else {
+            (&mut root, None)
+        };
+        let items = items.as_array_mut().ok_or_else(|| Error::Style("layer edits must be a JSON array".into()))?;
         let mut edits = Vec::with_capacity(items.len());
         let mut updates = HashMap::default();
-        for (index, item) in items.iter().enumerate() {
-            let obj =
-                item.as_object().ok_or_else(|| Error::Style(format!("layer edit[{index}] must be a JSON object")))?;
+        let mut feature_updates = HashMap::default();
+        let mut sources: HashMap<&str, Option<Source>> = HashMap::default();
+        let mut promotions = HashMap::default();
+        let mut retired = HashSet::default();
+        for (index, item) in items.iter_mut().enumerate() {
+            let obj = item
+                .as_object_mut()
+                .ok_or_else(|| Error::Style(format!("layer edit[{index}] must be a JSON object")))?;
+            // Move large feature collections out of the parsed request without cloning.
+            let data = obj.shift_remove("data");
+            let source = obj.shift_remove("source");
+            let layer = obj.shift_remove("layer");
             let kind = obj
                 .get("type")
                 .and_then(J::as_str)
                 .ok_or_else(|| Error::Style(format!("layer edit[{index}] missing string 'type'")))?;
+            if revision.is_some() && matches!(kind, "set-state-default" | "remove-state-declaration") {
+                let key = obj
+                    .get("key")
+                    .and_then(J::as_str)
+                    .ok_or_else(|| Error::Style(format!("state edit[{index}] missing string 'key'")))?;
+                edits.push(if kind == "set-state-default" {
+                    let value =
+                        obj.get("value").ok_or_else(|| Error::Style(format!("state edit[{index}] missing 'value'")))?;
+                    LayerEdit::set_state_default(key, value.clone())
+                } else {
+                    LayerEdit::remove_state_declaration(key)
+                });
+                continue;
+            }
             let id = obj
                 .get("id")
                 .and_then(J::as_str)
                 .ok_or_else(|| Error::Style(format!("layer edit[{index}] missing string 'id'")))?;
             let edit = match kind {
                 "update-geojson" => {
+                    if sources.contains_key(id) || updates.contains_key(id) {
+                        return Err(Error::Style("conflicting source edits".into()));
+                    }
                     let list = |name: &str| match obj.get(name) {
                         None => Ok(&[][..]),
                         Some(J::Array(values)) => Ok(values.as_slice()),
                         _ => Err(Error::Style(format!("Expected an array for {name}"))),
                     };
-                    let update = self.prepare_geojson(id, list("upsert")?, list("remove")?)?;
-                    if updates.insert(id, update).is_some() {
+                    let upsert = list("upsert")?;
+                    if revision.is_some() && !upsert.iter().all(crate::geojson::valid_update) {
+                        return Err(Error::Style(format!("invalid GeoJSON data for source {id:?}")));
+                    }
+                    let update = self.prepare_geojson(id, upsert, list("remove")?)?;
+                    if feature_updates.insert(id, update).is_some() {
                         return Err(Error::Style(format!("More than one GeoJSON update for {id:?}")));
                     }
+                    continue;
+                }
+                "add-source" if revision.is_some() => {
+                    if updates.contains_key(id)
+                        || feature_updates.contains_key(id)
+                        || sources.get(id).map_or_else(|| self.sources.contains_key(id), Option::is_some)
+                    {
+                        return Err(Error::Style(format!("duplicate source {id:?}")));
+                    }
+                    let source = source.unwrap_or(J::Null);
+                    let (edit, staged, promote) = self.stage_source(id, source)?;
+                    if let Some(promote) = promote {
+                        promotions.insert(id, promote);
+                    }
+                    sources.insert(id, Some(staged));
+                    edit
+                }
+                "remove-source" if revision.is_some() => {
+                    if updates.contains_key(id)
+                        || feature_updates.contains_key(id)
+                        || !sources.get(id).map_or_else(|| self.sources.contains_key(id), Option::is_some)
+                    {
+                        return Err(Error::Style(format!("expected an existing source {id:?}")));
+                    }
+                    sources.insert(id, None);
+                    promotions.remove(id);
+                    retired.insert(id);
+                    LayerEdit::remove_source(id)
+                }
+                "update-source-data" if revision.is_some() => {
+                    if sources.contains_key(id) || feature_updates.contains_key(id) || updates.contains_key(id) {
+                        return Err(Error::Style("conflicting source edits".into()));
+                    }
+                    let replacement = self.stage_source_data(id, data.unwrap_or(J::Null))?;
+                    updates.insert(id, replacement);
                     continue;
                 }
                 "paint" | "layout" => {
@@ -332,6 +685,22 @@ impl Renderer {
                     }
                 }
                 "filter" => LayerEdit::Filter { id, filter: obj.get("filter").cloned().unwrap_or(J::Null) },
+                "remove-layer" if revision.is_some() => LayerEdit::remove_layer(id),
+                "move-layer" | "add-layer" if kind == "move-layer" || revision.is_some() => {
+                    let before = match obj.get("before") {
+                        None | Some(J::Null) => None,
+                        Some(J::String(id)) => Some(id.as_str()),
+                        Some(_) => return Err(Error::Style(format!("layer edit[{index}] invalid 'before'"))),
+                    };
+                    if kind == "add-layer" {
+                        let layer = layer
+                            .filter(|l| l["id"].as_str() == Some(id))
+                            .ok_or_else(|| Error::Style(format!("layer edit[{index}] invalid layer ID")))?;
+                        LayerEdit::add_layer(layer, before)
+                    } else {
+                        LayerEdit::MoveLayer { id, before }
+                    }
+                }
                 "zoom-range" => {
                     let bound = |key: &str| -> Result<Option<f64>, Error> {
                         match obj.get(key) {
@@ -347,19 +716,67 @@ impl Renderer {
             };
             edits.push(edit);
         }
-        if updates.is_empty() {
-            return self.apply_layer_edits(edits);
+        // Preserve the initialization check for an empty array. A data-only
+        // patch needs no editor, no VM validation and no shared style detach.
+        if !edits.is_empty() || (updates.is_empty() && feature_updates.is_empty()) {
+            self.apply_declarations(&edits)?;
         }
-        // Validate and apply the style before installing any prepared data.
-        if !edits.is_empty() {
-            self.apply_layer_edits(edits)?;
+        // All checks are complete. Dispose the old generation even on a same-ID replacement.
+        if !sources.is_empty() {
+            for id in &retired {
+                self.feature_states.remove(*id);
+            }
+            if !retired.is_empty() {
+                self.advance_feature_state();
+            }
+            // The editor validated the final graph. Bind promoted IDs and decoder
+            // inputs to the new generation, including layers added in this batch.
+            let style = Rc::make_mut(&mut self.style);
+            for id in &retired {
+                if style.promote_ids.contains_key(*id) {
+                    Rc::make_mut(&mut style.promote_ids).remove(*id);
+                }
+            }
+            for (id, promote) in promotions {
+                Rc::make_mut(&mut style.promote_ids).insert(id.to_owned(), promote);
+            }
+            if sources.values().flatten().any(|s| s.kind == SourceKind::Vector) {
+                for layer in &mut style.layers {
+                    if let (Some(id), Some(name)) = (layer.source(), layer.source_layer())
+                        && let Some(Some(source)) = sources.get_mut(id)
+                        && source.kind == SourceKind::Vector
+                    {
+                        layer.promote_id = style.promote_ids.get(id).map(|p| crate::promoted_key(p, name));
+                        source.include_layer_inputs(layer, self.queries_enabled);
+                    }
+                }
+            }
+            for (id, next) in sources {
+                if let Some(source) = next {
+                    self.sources.insert(id.to_owned(), source);
+                } else {
+                    self.sources.remove(id);
+                    if self.export.as_deref() == Some(id) {
+                        self.export = None;
+                    }
+                }
+            }
+            self.reset_symbol_layout();
+            self.glyph_urls.get_mut().clear();
         }
-        for (id, update) in updates {
+        for (id, update) in feature_updates {
             self.commit_geojson(id, update);
+        }
+        self.publish_source_data(updates);
+        if let Some(revision) = revision {
+            self.style_revision = revision;
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod source_tests;
 
 #[cfg(test)]
 mod tests {
@@ -406,7 +823,7 @@ mod tests {
         for x in [1, 3] {
             assert!(!src.vector_layers.borrow().contains_key(&(id(x), id(x), false)));
         }
-        assert!(Rc::ptr_eq(&unchanged, &src.vector_layers.borrow()[&(id(6), id(6), false)]));
+        assert!(unchanged.shares_storage(&src.vector_layers.borrow()[&(id(6), id(6), false)]));
         assert!(src.buckets.borrow().values().any(|v| Rc::ptr_eq(&mesh, v)));
         for x in [1, 3, 6] {
             r.set_view(view(x));
@@ -440,12 +857,45 @@ mod tests {
             }
             let actual = r.render().unwrap();
             assert!(actual == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
-            let Data::GeoJson(index) = &r.sources["s"].data else { panic!() };
+            let Data::GeoJson { index, .. } = &r.sources["s"].data else { panic!() };
             let ids: Vec<_> =
                 index.tile(0, 0, 0).features.iter().map(|f| f.id.as_ref().unwrap().wire_id().unwrap()).collect();
             assert_eq!(ids, if remove.is_empty() { [1, 2, 3] } else { [1, 3, 2] });
             assert_eq!(actual[inside..inside + 4], if remove.is_empty() { [0, 255, 0, 255] } else { [0, 0, 255, 255] });
         }
+    }
+
+    #[test]
+    fn revisioned_feature_patches_are_atomic_and_cannot_mix_data_generations() {
+        let mut doc = patch_style(vec![point(1, 0., "red"), point(2, 25., "blue")]);
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let original = r.render().unwrap();
+        let patch = |edits: J| json!({"baseRevision":0,"revision":1,"edits":edits}).to_string();
+        let update = json!({"type":"update-geojson","id":"s","remove":["2"],"upsert":[point(1,30.,"blue")]});
+        for conflict in [
+            update.clone(),
+            json!({"type":"update-source-data","id":"s","data":doc["sources"]["s"]["data"]}),
+            json!({"type":"remove-source","id":"s"}),
+            json!({"type":"paint","id":"points","property":"circle-radius","value":-1}),
+        ] {
+            for edits in [json!([update, conflict]), json!([conflict, update])] {
+                assert!(r.apply_layer_edits_json(&patch(edits)).is_err());
+                assert_eq!(r.style_revision, 0);
+                assert!(r.render().unwrap() == original);
+            }
+        }
+        let malformed = json!({"type":"Feature","id":1,"geometry":{"type":"LineString","coordinates":[[0]]}});
+        assert!(
+            r.apply_layer_edits_json(&patch(json!([{"type":"update-geojson","id":"s","upsert":[malformed]}]))).is_err()
+        );
+        let valid = patch(json!([update, {"type":"paint","id":"points","property":"circle-radius","value":5}]));
+        r.apply_layer_edits_json(&valid).unwrap();
+        assert!(r.apply_layer_edits_json(&valid).is_err());
+        doc["sources"]["s"]["data"]["features"] = update["upsert"].clone();
+        doc["layers"][1]["paint"]["circle-radius"] = json!(5);
+        assert_eq!(r.style_revision, 1);
+        assert!(r.render().unwrap() == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
     }
 
     #[test]
@@ -524,6 +974,156 @@ mod tests {
             {"id":"b","ref":"a","paint":{"fill-color":"blue"}},
             {"id":"border","type":"line","source":"s","paint":{"line-width":2}}
         ]})
+    }
+
+    #[test]
+    fn state_defaults_follow_filter_visibility_and_runtime_overrides() {
+        let mut doc = example();
+        doc["layers"] = json!([{"id":"a","type":"fill","source":"s",
+            "filter":["global-state","keep"],
+            "layout":{"visibility":["global-state","show"]},
+            "paint":{"fill-color":["global-state","ink"]}}]);
+        doc["state"] = json!({"keep":{"default":true},"show":{"default":"visible"},"ink":{"default":"red"}});
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 128) };
+        let compiled = CompiledStyle::compile(&doc.to_string()).unwrap();
+        let mut r = Renderer::from_style(&compiled, view);
+        let red = r.render().unwrap();
+        let bucket = |r: &Renderer| {
+            r.sources["s"].buckets.borrow().values().next().unwrap().borrow().values().next().unwrap().clone()
+        };
+        let mesh = bucket(&r);
+        r.set_global_state_json(Some(r#"{"ink":"lime"}"#)).unwrap();
+        let lime = r.render().unwrap();
+        assert!(lime != red);
+        r.apply_layer_edits([LayerEdit::set_state_default("ink", "blue")]).unwrap();
+        assert!(r.render().unwrap() == lime);
+        r.set_global_state(None);
+        doc["state"]["ink"]["default"] = json!("blue");
+        let blue = r.render().unwrap();
+        assert!(blue != red && blue == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        assert!(Rc::ptr_eq(&mesh, &bucket(&r)));
+        assert!(Renderer::from_style(&compiled, view).render().unwrap() == red);
+        for (key, value) in
+            [("keep", json!(false)), ("keep", json!(true)), ("show", json!("none")), ("show", json!("visible"))]
+        {
+            doc["state"][key]["default"] = value.clone();
+            r.apply_layer_edits([LayerEdit::set_state_default(key, value)]).unwrap();
+            assert!(r.render().unwrap() == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        }
+    }
+
+    #[test]
+    fn defaults_are_atomic_with_inline_data_and_other_edits() {
+        let mut doc = example();
+        doc["state"] = json!({"ink":{"default":"blue"}});
+        doc["layers"][1]["paint"]["fill-color"] = json!(["global-state", "ink"]);
+        let view = View::tile(0, 0, 0, 128);
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let blue = r.render().unwrap();
+        let patch = |last: J| {
+            json!({"baseRevision":0,"revision":1,"edits":[
+                {"type":"set-state-default","key":"ink","value":"red"},
+                {"type":"update-source-data","id":"s","data":{"type":"FeatureCollection","features":[]}},
+                last
+            ]})
+            .to_string()
+        };
+        for bad in [
+            json!({"type":"set-state-default","key":"k"}),
+            json!({"type":"move-layer","id":"missing"}),
+            json!({"type":"filter","id":"a","filter":["=="]}),
+        ] {
+            assert!(r.apply_layer_edits_json(&patch(bad)).is_err());
+            assert_eq!(r.style_revision, 0);
+            assert!(r.render().unwrap() == blue);
+        }
+        r.apply_layer_edits_json(&patch(json!({"type":"set-state-default","key":"k","value":null}))).unwrap();
+        let state = r.style.editor.as_ref().unwrap().state_defaults().values();
+        assert!(state.get("k").unwrap().is_null());
+        assert_eq!(state.get("ink").unwrap().as_str(), Some("red"));
+        assert!(r.render().unwrap() != blue);
+    }
+
+    #[test]
+    fn moves_retain_buckets_across_leader_changes_and_match_fresh_pixels() {
+        let mut doc = example();
+        doc["layers"][1] = json!({"id":"b","source":"s","type":"fill","paint":{"fill-color":"blue"}});
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 128) };
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let original = r.render().unwrap();
+        let meshes = |r: &Renderer| {
+            let mut out = Vec::new();
+            for tile in r.sources["s"].buckets.borrow().values() {
+                for bucket in tile.borrow().values() {
+                    out.push(bucket.clone());
+                }
+            }
+            out
+        };
+        let warm = meshes(&r);
+        assert!(warm.len() >= 2);
+        r.apply_layer_edits([LayerEdit::move_layer("a", None)]).unwrap();
+        doc["layers"].as_array_mut().unwrap().rotate_left(1);
+        let after = r.render().unwrap();
+        assert!(original != after);
+        assert!(after == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        let current = meshes(&r);
+        assert_eq!(warm.len(), current.len());
+        assert!(warm.iter().all(|old| current.iter().any(|new| Rc::ptr_eq(old, new))));
+        // Split and merge the relocated group, then paint its current leader.
+        for filter in [Some(false), None] {
+            r.set_filter("a", json!(filter)).unwrap();
+            if let Some(value) = filter {
+                doc["layers"][2]["filter"] = json!(value);
+            } else {
+                doc["layers"][2].as_object_mut().unwrap().shift_remove("filter");
+            }
+            assert!(r.render().unwrap() == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        }
+        r.apply_layer_edits([LayerEdit::paint("b", Paint::FillColor, "green"), LayerEdit::move_layer("b", None)])
+            .unwrap();
+        doc["layers"][0]["paint"]["fill-color"] = json!("green");
+        doc["layers"].as_array_mut().unwrap().rotate_left(1);
+        let b = &r.style.layers[2];
+        assert_eq!(b.id(), "b");
+        assert_eq!(b.index, 1);
+        assert!(r.paint_transitions.has_layer(b.index));
+        let (start, _) = r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
+        let (middle, _) = r.render_frame_ms(0, Some(150.0), 0.0).unwrap();
+        assert!(start != middle);
+        r.apply_layer_edits([LayerEdit::move_layer("b", Some("border"))]).unwrap();
+        assert!(r.paint_transitions.has_layer(r.style.layers[0].index));
+        assert!(!r.paint_transitions.has_layer(r.style.layers[2].index));
+        r.apply_layer_edits([LayerEdit::move_layer("b", None)]).unwrap();
+        let (same_time, _) = r.render_frame_ms(0, Some(150.0), 0.0).unwrap();
+        assert!(middle == same_time);
+        let (end, _) = r.render_frame_ms(0, Some(500.0), 0.0).unwrap();
+        assert!(end == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+    }
+
+    #[test]
+    fn invalid_or_stale_move_patches_cannot_publish_partial_edits() {
+        let mut r = Renderer::new(&example().to_string(), View::tile(0, 0, 0, 128)).unwrap();
+        let before = r.render().unwrap();
+        let patch = |base, anchor: J| {
+            json!({"baseRevision":base,"revision":base+1,"edits":[
+                {"type":"paint","id":"a","property":"fill-color","value":"green"},
+                {"type":"move-layer","id":"a","before":anchor}
+            ]})
+            .to_string()
+        };
+        for bad in [patch(1, J::Null), patch(0, json!(23)), patch(0, json!("missing"))] {
+            assert!(r.apply_layer_edits_json(&bad).is_err());
+            assert_eq!(r.style_revision, 0);
+            assert!(before == r.render().unwrap());
+        }
+        let good = patch(0, J::Null);
+        r.apply_layer_edits_json(&good).unwrap();
+        assert_eq!(r.style_revision, 1);
+        assert_eq!(r.style.layers[2].id(), "a");
+        assert!(r.apply_layer_edits_json(&good).is_err());
+        r.set_style(&example().to_string()).unwrap();
+        assert_eq!(r.style_revision, 0);
     }
 
     #[test]
@@ -828,6 +1428,32 @@ mod tests {
             fresh.set_global_state_json(Some(&state)).unwrap();
             assert!(r.render().unwrap() == fresh.render().unwrap());
         }
+    }
+
+    #[test]
+    fn detaching_a_style_keeps_only_unchanged_property_plans() {
+        let mut doc = example();
+        doc["sources"]["s"]["data"]["properties"] = json!({"tone":"blue","other":"green"});
+        for i in 0..2 {
+            doc["layers"][i]["paint"]["fill-color"] = json!(["get", "tone"]);
+        }
+        let view = View::tile(0, 0, 0, 128);
+        let compiled = CompiledStyle::compile(&doc.to_string()).unwrap();
+        let mut r = Renderer::from_style(&compiled, view);
+        let original = r.render().unwrap();
+        let unchanged = compiled.style.layers[0].fill_plan.get().unwrap();
+        let edited = compiled.style.layers[1].fill_plan.get().unwrap();
+
+        let color = json!(["get", "other"]);
+        r.set_paint_property("b", "fill-color", color.clone()).unwrap();
+        assert!(Rc::ptr_eq(unchanged, r.style.layers[0].fill_plan.get().unwrap()));
+        assert!(r.style.layers[1].fill_plan.get().is_none());
+        let updated = r.render().unwrap();
+        assert!(!Rc::ptr_eq(edited, r.style.layers[1].fill_plan.get().unwrap()));
+        doc["layers"][1]["paint"]["fill-color"] = color;
+        assert!(updated != original);
+        assert!(updated == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
+        assert!(original == Renderer::from_style(&compiled, view).render().unwrap());
     }
 
     #[test]

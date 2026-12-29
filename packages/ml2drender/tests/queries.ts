@@ -30,6 +30,7 @@ export async function checkQueries(create: CreateSession) {
   await checkSymbols(create);
   await checkLines(create);
   await checkFills(create);
+  await checkSourceAndClusterQueries(create);
   const session = create({ queryable: true, cache: { ttlMs: 0 } });
   const first = await render(session, {
     view, style: dots('base'), overlays: [{
@@ -73,8 +74,13 @@ export async function checkQueries(create: CreateSession) {
   assert.deepEqual(hover, ['overlay']);
   assert.equal(session.present(stale!, () => assert.fail()), false);
   assert.throws(() => session.present(next, () => { throw new Error('draw'); }), /draw/);
+  assert.throws(() => session.presentFrame(next, () => { throw new Error('commit'); }), /commit/);
   assert.equal(query(center).features[0].properties.label, 'overlay');
-  assert.ok(session.present(next, () => assert.equal(query(center).sequence, a.sequence)));
+  assert.ok(session.presentFrame(next, () => {
+    assert.equal(query(center).sequence, a.sequence);
+    assert.equal(session.present(next, () => assert.fail()), false);
+  }));
+  assert.equal(session.present(next, () => assert.fail()), false);
   assert.deepEqual(hover, ['overlay', 'replacement']);
   assert.throws(() => query(center), /expired/);
   assert.deepEqual(a.project([0, 0]), center);
@@ -465,4 +471,146 @@ async function checkLines(create: CreateSession) {
   }
   dispose();
   console.log('ok: line queries, widths, offsets, endpoints, joins, cached state, scopes and mixed order');
+}
+
+// Source feature queries and cluster inspection (Wasm and Node).
+async function checkSourceAndClusterQueries(create: CreateSession) {
+  const unqueryable = create({ queryable: false });
+  await unqueryable.submit({
+    view,
+    style: {
+      version: 8,
+      sources: { pts: { type: 'geojson', data: { type: 'Point', coordinates: [0, 0] } } },
+      layers: [{ id: 'dots', type: 'circle', source: 'pts' }],
+    },
+  });
+  const f = (await unqueryable.render())!;
+  unqueryable.present(f, () => {});
+  const mapOff = unqueryable.presented.getSnapshot()!;
+  assert.throws(() => mapOff.querySourceFeatures('pts'), /queryable/);
+  assert.throws(() => mapOff.getClusterExpansionZoom('pts', 1), /queryable/);
+  assert.throws(() => mapOff.getClusterChildren('pts', 1), /queryable/);
+  assert.throws(() => mapOff.getClusterLeaves('pts', 1), /queryable/);
+  unqueryable.dispose();
+
+  const session = create({ queryable: true, cache: { ttlMs: 0 } });
+  const present = async (input: MapSnapshot) => {
+    const frame = await render(session, input);
+    assert.equal(session.present(frame, () => {}), true);
+    return { frame, map: session.presented.getSnapshot()! };
+  };
+  const dispose = () => session.dispose();
+  const baseClusters = {
+    type: 'geojson' as const,
+    cluster: true,
+    clusterMaxZoom: 14,
+    clusterRadius: 50,
+    clusterProperties: { total: ['+', ['get', 'weight']] },
+    data: {
+      type: 'FeatureCollection' as const,
+      features: [
+        { type: 'Feature' as const, id: 1, properties: { weight: 2, tag: 'a' }, geometry: { type: 'Point' as const, coordinates: [0, 0] } },
+        { type: 'Feature' as const, id: 2, properties: { weight: 3, tag: 'b' }, geometry: { type: 'Point' as const, coordinates: [0.01, 0] } },
+        { type: 'Feature' as const, id: 3, properties: { weight: 5, tag: 'c' }, geometry: { type: 'Point' as const, coordinates: [1, 0] } },
+      ],
+    },
+  };
+  const overlayPts = {
+    type: 'geojson' as const,
+    data: {
+      type: 'FeatureCollection' as const,
+      features: [
+        { type: 'Feature' as const, id: 10, properties: { visible: false }, geometry: { type: 'Point' as const, coordinates: [0, 0] } },
+        { type: 'Feature' as const, id: 11, properties: { visible: true }, geometry: { type: 'Point' as const, coordinates: [5, 0] } },
+      ],
+    },
+  };
+  const { map: first } = await present({
+    view: { center: [0, 0], zoom: 0, width: 128, height: 128 },
+    style: {
+      version: 8,
+      sources: { clusters: baseClusters },
+      layers: [{ id: 'c', type: 'circle', source: 'clusters', layout: { visibility: 'none' } }],
+    },
+    overlays: [{
+      scope: 'search',
+      style: {
+        sources: {
+          clusters: {
+            type: 'geojson',
+            cluster: true,
+            clusterMaxZoom: 14,
+            clusterRadius: 50,
+            data: {
+              type: 'FeatureCollection',
+              features: [
+                { type: 'Feature', id: 21, properties: { label: 'ov-1' }, geometry: { type: 'Point', coordinates: [10, 0] } },
+                { type: 'Feature', id: 22, properties: { label: 'ov-2' }, geometry: { type: 'Point', coordinates: [10.01, 0] } },
+              ],
+            },
+          },
+          pts: overlayPts,
+        },
+        layers: [{ id: 'dots', type: 'circle', source: 'pts', filter: ['==', ['get', 'visible'], true] }],
+      },
+    }],
+  });
+
+  // Hidden base layer yields no rendered hits, yet querySourceFeatures returns the cluster.
+  assert.equal(first.queryRenderedFeatures(undefined, { layers: ['c'] }).features.length, 0);
+  const srcBase = first.querySourceFeatures('clusters');
+  assert.equal(srcBase.revision, first.revision);
+  assert.equal(srcBase.sequence, first.sequence);
+  assert.equal(srcBase.features.length, 1);
+  assert.equal(srcBase.features[0].scope, undefined);
+  assert.equal(srcBase.features[0].source, 'clusters');
+  assert.equal(srcBase.features[0].properties.point_count, 3);
+  assert.equal(srcBase.features[0].properties.total, 10);
+  assert.equal(typeof srcBase.features[0].key, 'string');
+
+  const clusterId = Number(srcBase.features[0].properties.cluster_id);
+  const expZoom = first.getClusterExpansionZoom('clusters', clusterId);
+  assert.ok(Number.isInteger(expZoom) && expZoom > 0 && expZoom <= 15);
+  const children = first.getClusterChildren('clusters', clusterId);
+  assert.equal(children.length, 2);
+  assert.ok(children.every(c => c.scope === undefined && c.source === 'clusters' && c.geometry.type === 'Point'));
+  const allLeaves = first.getClusterLeaves('clusters', clusterId, { limit: Infinity });
+  assert.equal(allLeaves.length, 3);
+  const page = first.getClusterLeaves('clusters', clusterId, { limit: 2, offset: 1 });
+  assert.deepEqual(page.map(f => f.id), allLeaves.slice(1, 3).map(f => f.id));
+
+  // Overlay source queries and cluster inspection resolve scope and local source IDs.
+  const srcOverlayPts = first.querySourceFeatures({ scope: 'search', id: 'pts' });
+  assert.equal(srcOverlayPts.features.length, 2);
+  assert.ok(srcOverlayPts.features.every(f => f.scope === 'search' && f.source === 'pts'));
+  const filteredOverlay = first.querySourceFeatures({ scope: 'search', id: 'pts' }, { filter: ['==', ['get', 'visible'], false] });
+  assert.deepEqual(filteredOverlay.features.map(f => f.id), [10]);
+
+  const srcOverlayClusters = first.querySourceFeatures({ scope: 'search', id: 'clusters' });
+  assert.equal(srcOverlayClusters.features.length, 1);
+  assert.equal(srcOverlayClusters.features[0].scope, 'search');
+  assert.equal(srcOverlayClusters.features[0].source, 'clusters');
+  const ovClusterId = Number(srcOverlayClusters.features[0].properties.cluster_id);
+  const ovLeaves = first.getClusterLeaves({ scope: 'search', id: 'clusters' }, ovClusterId);
+  assert.equal(ovLeaves.length, 2);
+  assert.ok(ovLeaves.every(f => f.scope === 'search' && f.source === 'clusters'));
+
+  // Validation and error handling.
+  assert.throws(() => first.getClusterExpansionZoom({ scope: 'search', id: 'pts' }, clusterId), /not a clustered/);
+  assert.throws(() => first.getClusterChildren('clusters', 999999), /No cluster/);
+  assert.throws(() => first.getClusterLeaves('clusters', clusterId, { limit: -1 }), RangeError);
+  assert.throws(() => first.getClusterLeaves('clusters', clusterId, { offset: 1.5 }), RangeError);
+  assert.throws(() => first.getClusterExpansionZoom('clusters', 1.5), TypeError);
+
+  // Presenting a new frame retires the previous frame's source and cluster queries.
+  await present({
+    view: { center: [0, 0], zoom: 0, width: 128, height: 128 },
+    style: { version: 8, sources: {}, layers: [] },
+  });
+  assert.throws(() => first.querySourceFeatures('clusters'), /expired/);
+  assert.throws(() => first.getClusterExpansionZoom('clusters', clusterId), /expired/);
+  assert.throws(() => first.getClusterChildren('clusters', clusterId), /expired/);
+  assert.throws(() => first.getClusterLeaves('clusters', clusterId), /expired/);
+  dispose();
+  console.log('ok: source feature queries and cluster inspection');
 }

@@ -5,17 +5,35 @@ use crate::{
     hash::{HashMap, HashSet},
     tile::TileId,
 };
-use std::{collections::BTreeMap, ops::Range, rc::Rc};
+use std::{collections::BTreeMap, rc::Rc};
 
-fn numeric_key(n: f64) -> Option<String> {
-    (n.fract() == 0. && n.abs() <= 9_007_199_254_740_991.).then(|| (n as i64).to_string())
+// Match feature-state ID equivalence without allocating a decimal string for
+// every numeric ID. "7" aliases 7, while "07", "+7" and "-0" remain distinct.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum Id {
+    Integer(i64),
+    Text(String),
 }
 
-fn key(id: &J) -> Option<String> {
-    id.as_str().map(str::to_owned).or_else(|| numeric_key(id.as_f64()?))
+fn text_key(s: &str) -> Id {
+    if let Ok(i) = s.parse::<i64>()
+        && i.to_string() == s
+    {
+        Id::Integer(i)
+    } else {
+        Id::Text(s.to_owned())
+    }
 }
 
-fn feature_key(f: &J, o: &Options) -> Option<String> {
+fn numeric_key(n: f64) -> Option<Id> {
+    (n.fract() == 0. && n.abs() <= 9_007_199_254_740_991.).then_some(Id::Integer(n as i64))
+}
+
+fn key(id: &J) -> Option<Id> {
+    id.as_str().map(text_key).or_else(|| numeric_key(id.as_f64()?))
+}
+
+fn feature_key(f: &J, o: &Options) -> Option<Id> {
     if f["type"] != "Feature" {
         return None;
     }
@@ -27,33 +45,22 @@ fn feature_key(f: &J, o: &Options) -> Option<String> {
     key(id)
 }
 
-#[derive(Clone)]
-enum Row {
-    Base(Range<usize>),
-    Changed(Vec<GFeature>),
-}
-
-impl Row {
-    fn get<'a>(&'a self, base: &'a [GFeature]) -> &'a [GFeature] {
-        match self {
-            Self::Base(range) => &base[range.clone()],
-            Self::Changed(features) => features,
-        }
-    }
-}
-
-// Stable ordinals preserve source order. Empty geometries have a position too.
-// World copies sort before/after all center fragments, including after an edit.
+// The projected features already form a sorted row table. Keep just the edited
+// rows here. An empty replacement hides the original, including its world copies.
 #[derive(Clone)]
 pub(super) struct Rows {
-    positions: HashMap<String, usize>,
-    fragments: BTreeMap<(usize, usize), Row>,
+    positions: HashMap<Id, usize>,
+    changes: BTreeMap<usize, Parts>,
     next: usize,
 }
 
 impl Rows {
-    fn new(hidden: &[(usize, String)], base: &Parts) -> Result<Self, Error> {
+    fn new(hidden: &[(usize, Id)], base: &Parts) -> Result<Self, Error> {
         let mut positions = HashMap::default();
+        // Several projected geometries can come from a single input feature.
+        let groups = base[1].chunk_by(|a, b| a.row == b.row);
+        let last = base[1].last().map(|f| f.row).max(hidden.last().map(|(row, _)| *row));
+        positions.reserve(last.map_or(0, |i| i + 1));
         let mut insert = |id, row| {
             if positions.insert(id, row).is_some() {
                 return Err(Error::Style("GeoJSON updates require unique feature IDs".into()));
@@ -63,57 +70,99 @@ impl Rows {
         for (row, id) in hidden {
             insert(id.clone(), *row)?;
         }
-        let mut fragments = BTreeMap::new();
-        for (world, features) in base.iter().enumerate() {
-            let mut start = 0;
-            for group in features.chunk_by(|a, b| a.row == b.row) {
-                if world == 1 {
-                    let id = group[0]
-                        .id
-                        .as_ref()
-                        .and_then(|v| v.as_str().map(str::to_owned).or_else(|| numeric_key(v.as_f64()?)))
-                        .ok_or_else(|| Error::Style("GeoJSON updates require stable IDs".into()))?;
-                    insert(id, group[0].row)?;
-                }
-                let end = start + group.len();
-                fragments.insert((world, group[0].row), Row::Base(start..end));
-                start = end;
-            }
+        for group in groups {
+            let id = group[0]
+                .id
+                .as_ref()
+                .and_then(|v| v.as_str().map(text_key).or_else(|| numeric_key(v.as_f64()?)))
+                .ok_or_else(|| Error::Style("GeoJSON updates require stable IDs".into()))?;
+            insert(id, group[0].row)?;
         }
-        Ok(Self { next: positions.len(), positions, fragments })
+        Ok(Self { next: positions.len(), positions, changes: BTreeMap::new() })
     }
 
     pub(super) fn features<'a>(&'a self, base: &'a Parts) -> impl Iterator<Item = &'a GFeature> {
-        self.fragments.iter().flat_map(|(&(world, _), row)| row.get(&base[world]))
+        self.features_with_ordinals(base).map(|(_, f)| f)
+    }
+
+    // Merge in source order, independently for each world. Prefer the replacement
+    // on equal ordinals, even when the replacement has no geometry in this world.
+    pub(super) fn features_with_ordinals<'a>(
+        &'a self,
+        base: &'a Parts,
+    ) -> impl Iterator<Item = ((u8, usize), &'a GFeature)> {
+        base.iter().enumerate().flat_map(|(world, features)| {
+            let mut original = features.chunk_by(|a, b| a.row == b.row).peekable();
+            let mut edits = self.changes.iter().peekable();
+            std::iter::from_fn(move || {
+                let next = original.peek().map(|group| group[0].row);
+                if let Some(&(&row, parts)) = edits.peek()
+                    && next.is_none_or(|i| row <= i)
+                {
+                    if next == Some(row) {
+                        original.next();
+                    }
+                    edits.next();
+                    return Some((row, parts[world].as_slice()));
+                }
+                original.next().map(|group| (group[0].row, group))
+            })
+            .flat_map(move |(row, group)| group.iter().map(move |f| ((world as u8, row), f)))
+        })
+    }
+
+    pub(super) fn row_features<'a>(&'a self, world: usize, ordinal: usize, base: &'a Parts) -> &'a [GFeature] {
+        if let Some(parts) = self.changes.get(&ordinal) {
+            return &parts[world];
+        }
+        let features = &base[world];
+        let start = features.partition_point(|f| f.row < ordinal);
+        let count = features[start..].partition_point(|f| f.row == ordinal);
+        &features[start..start + count]
     }
 
     fn replace(&mut self, i: usize, parts: Parts, base: &Parts, dirty: &mut Dirty) {
-        for (world, features) in parts.into_iter().enumerate() {
-            if let Some(old) = self.fragments.remove(&(world, i)) {
-                dirty.add(old.get(&base[world]));
-            }
-            if !features.is_empty() {
-                dirty.add(&features);
-                self.fragments.insert((world, i), Row::Changed(features));
-            }
+        for (world, features) in parts.iter().enumerate() {
+            dirty.add(self.row_features(world, i, base));
+            dirty.add(features);
+        }
+        // A removed insertion has no base geometry to mask.
+        if parts.iter().all(Vec::is_empty) && base.iter().all(|fs| fs.binary_search_by_key(&i, |f| f.row).is_err()) {
+            self.changes.remove(&i);
+        } else {
+            self.changes.insert(i, parts);
         }
     }
 }
 
 pub(crate) struct Update {
     initial: Option<Box<Rows>>,
-    remove: Vec<String>,
-    upsert: Vec<(String, Parts)>,
+    remove: Vec<Id>,
+    upsert: Vec<(Id, Parts)>,
 }
 
 pub(crate) struct Dirty {
     buffer: f64,
     bounds: Vec<[f64; 4]>,
+    changed_rows: Vec<usize>,
+    had_removals: bool,
 }
 
 impl Dirty {
     fn add(&mut self, features: &[GFeature]) {
         self.bounds.extend(features.iter().map(|f| [f.min_x, f.min_y, f.max_x, f.max_y]));
+    }
+
+    pub(crate) fn bounds(&self) -> &[[f64; 4]] {
+        &self.bounds
+    }
+
+    pub(crate) fn changed_rows(&self) -> &[usize] {
+        &self.changed_rows
+    }
+
+    pub(crate) fn had_removals(&self) -> bool {
+        self.had_removals
     }
 
     pub(crate) fn touches(&self, tile: TileId) -> bool {
@@ -144,6 +193,20 @@ impl GeoJsonIndex {
             next = i + 1;
         }
         self.hidden = Some(Rc::new(hidden));
+    }
+
+    /// The bounds of every feature, unless there are more than `limit`. Clusters depend on the zoom
+    /// and have no fixed bounds.
+    pub(crate) fn all_bounds(&self, limit: usize) -> Option<Vec<[f64; 4]>> {
+        if self.cluster.is_some() {
+            return None;
+        }
+        let bounds = |f: &GFeature| [f.min_x, f.min_y, f.max_x, f.max_y];
+        let bounds: Vec<_> = match &self.edits {
+            None => self.features.iter().flatten().take(limit + 1).map(bounds).collect(),
+            Some(rows) => rows.features(&self.features).take(limit + 1).map(bounds).collect(),
+        };
+        (bounds.len() <= limit).then_some(bounds)
     }
 
     pub(crate) fn prepare_update(&self, upsert: &[J], remove: &[J]) -> Result<Update, Error> {
@@ -195,9 +258,15 @@ impl GeoJsonIndex {
             self.hidden = None;
         }
         let rows = self.edits.as_mut().unwrap();
-        let mut dirty = Dirty { buffer: self.options.buffer / EXTENT, bounds: Vec::new() };
+        let mut dirty = Dirty {
+            buffer: self.options.buffer / EXTENT,
+            bounds: Vec::new(),
+            changed_rows: Vec::new(),
+            had_removals: false,
+        };
         for id in update.remove {
             if let Some(i) = rows.positions.remove(&id) {
+                dirty.had_removals = true;
                 rows.replace(i, Parts::default(), &self.features, &mut dirty);
             }
         }
@@ -207,8 +276,57 @@ impl GeoJsonIndex {
                 rows.next += 1;
                 i
             });
+            if !dirty.changed_rows.contains(&i) {
+                dirty.changed_rows.push(i);
+            }
             rows.replace(i, parts, &self.features, &mut dirty);
         }
         dirty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn numeric_keys_match_only_canonical_strings() {
+        assert!(key(&json!(7)) == key(&json!("7")));
+        assert!(key(&json!(-0.0)) == key(&json!("0")));
+        assert!(key(&json!(0)) != key(&json!("-0")));
+        for s in ["07", "+7", "7.0", "7e0"] {
+            assert!(key(&json!(s)) != key(&json!(7)));
+        }
+        assert!(key(&json!(9007199254740992i64)).is_none());
+        assert!(key(&json!("9007199254740992")).is_some());
+    }
+
+    #[test]
+    fn sparse_changes_mask_original_world_copies_and_keep_source_order() {
+        let point = |id: i32, lon: i32| {
+            json!({"type":"Feature","id":id,"properties":{},
+            "geometry":{"type":"Point","coordinates":[lon,0]}})
+        };
+        let data = json!({"type":"FeatureCollection","features":[point(1,-179),
+            {"type":"Feature","id":2,"properties":{},"geometry":null}, point(3,179)]});
+        let mut index = crate::geojson_index(&data, &json!({}));
+        index.enable_updates(&data);
+        let ordinals = |idx: &GeoJsonIndex| {
+            idx.edits.as_ref().unwrap().features_with_ordinals(&idx.features).map(|(key, _)| key).collect::<Vec<_>>()
+        };
+        index.commit_update(index.prepare_update(&[], &[]).unwrap());
+        assert!(index.edits.as_ref().unwrap().changes.is_empty());
+        assert_eq!(ordinals(&index), [(0, 0), (1, 0), (1, 2), (2, 2)]);
+
+        index.commit_update(index.prepare_update(&[point(1, 0), point(2, 1), point(4, 2)], &[]).unwrap());
+        assert_eq!(ordinals(&index), [(1, 0), (1, 1), (1, 2), (1, 3), (2, 2)]);
+        index.commit_update(index.prepare_update(&[], &[json!("3"), json!(4)]).unwrap());
+        assert_eq!(ordinals(&index), [(1, 0), (1, 1)]);
+        let rows = index.edits.as_ref().unwrap();
+        assert!(rows.changes.contains_key(&2) && !rows.changes.contains_key(&3));
+        assert!(rows.row_features(2, 2, &index.features).is_empty());
+        index.commit_update(index.prepare_update(&[point(3, -179)], &[]).unwrap());
+        assert_eq!(ordinals(&index), [(0, 4), (1, 0), (1, 1), (1, 4)]);
     }
 }

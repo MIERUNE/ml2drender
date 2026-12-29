@@ -33,6 +33,9 @@ struct Section<'a> {
     /// `verticalAlign` factor: top 0, center 0.5, bottom 1.
     valign: f64,
     kind: SectionKind<'a>,
+    /// Stands for text of one column count in character cells.
+    #[cfg(feature = "scene-capture")]
+    cell: Option<Rc<Glyph>>,
     #[cfg(feature = "font-faces")]
     stack: &'a str,
     #[cfg(feature = "font-faces")]
@@ -90,6 +93,127 @@ pub struct Shaping {
     pub text: String,
     pub icons_in_text: bool,
     pub verticalizable: bool,
+}
+
+/// Everything but the text that decides the shaping of a label without images. Text size only
+/// scales images, so labels of any size and zoom share their shaping.
+#[derive(Hash, PartialEq)]
+pub(super) struct ShapeKey<S> {
+    /// The section's font, or the default.
+    pub font: S,
+    pub anchor: S,
+    pub justify: S,
+    /// Bits of the width, line height, spacing and offset.
+    pub numbers: [u64; 5],
+    pub vertical: bool,
+    pub allow_vertical: bool,
+}
+
+impl ShapeKey<&str> {
+    fn to_owned(&self) -> ShapeKey<Box<str>> {
+        let Self { numbers, vertical, allow_vertical, .. } = *self;
+        let [font, anchor, justify] = [self.font, self.anchor, self.justify].map(Box::from);
+        ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical }
+    }
+
+    fn matches(&self, k: &ShapeKey<Box<str>>) -> bool {
+        let ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical } = k;
+        let (numbers, vertical, allow_vertical) = (*numbers, *vertical, *allow_vertical);
+        *self == ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical }
+    }
+}
+
+/// Shaped labels by layout inputs and text. Neighboring tiles, and tiles cut from the same parent,
+/// repeat most labels. Shaping reads only glyph metrics, which stay as they are once loaded.
+#[derive(Default)]
+pub struct Shaped(std::cell::RefCell<ShapedTexts>);
+
+type Texts = crate::HashMap<String, Option<Rc<Shaping>>>;
+
+#[derive(Default)]
+struct ShapedTexts {
+    /// By hash of the key, to look up without copying its strings.
+    styles: crate::HashMap<u64, (ShapeKey<Box<str>>, Texts)>,
+    bytes: usize,
+    /// Labels stored and found since the cache last started over.
+    stored: usize,
+    found: usize,
+    /// Labels to shape without the cache, after it filled up with ones that did not repeat.
+    skip: usize,
+}
+
+impl Shaped {
+    /// Glyph bitmaps are shared with the font, so a label costs its positions and strings.
+    const MAX_BYTES: usize = 2 << 20;
+
+    pub(super) fn clear(&mut self) {
+        self.0 = Default::default();
+    }
+
+    pub(super) fn get(
+        &self,
+        key: ShapeKey<&str>,
+        text: &str,
+        shape: impl FnOnce() -> Option<Shaping>,
+    ) -> Option<Rc<Shaping>> {
+        use std::hash::BuildHasher;
+        let mut cache = self.0.borrow_mut();
+        let ShapedTexts { styles, bytes, stored, found, skip } = &mut *cache;
+        if *skip > 0 {
+            *skip -= 1;
+            return shape().map(Rc::new);
+        }
+        let hash = styles.hasher().hash_one(&key);
+        let known = styles.get(&hash);
+        if let Some((k, texts)) = known {
+            if !key.matches(k) {
+                return shape().map(Rc::new);
+            }
+            if let Some(shaped) = texts.get(text) {
+                *found += 1;
+                return shaped.clone();
+            }
+        }
+        let shaped = shape().map(Rc::new);
+        let mut added = Self::entry_bytes(text, shaped.as_deref());
+        if known.is_none() {
+            // The first label of a style also allocates a small table.
+            added += 2 * size_of::<(u64, ShapeKey<Box<str>>, Texts)>() + key.font.len() + 256;
+        }
+        if *bytes + added > Self::MAX_BYTES {
+            // Start over rather than track use: the tiles on screen fill it again in one pass.
+            // Storing unique labels costs more than shaping them, so then try only now and again.
+            let skip = if *found < *stored / 4 { *stored * 16 } else { 0 };
+            *cache = ShapedTexts { skip, ..Default::default() };
+            return shaped;
+        }
+        *bytes += added;
+        *stored += 1;
+        let (_, texts) = styles.entry(hash).or_insert_with(|| (key.to_owned(), Texts::default()));
+        texts.insert(text.to_string(), shaped.clone());
+        shaped
+    }
+
+    /// An upper estimate: a hash table that just grew has two slots or more per entry.
+    fn entry_bytes(text: &str, shaped: Option<&Shaping>) -> usize {
+        let slot = size_of::<(String, Option<Rc<Shaping>>)>() + 1;
+        let shaping = shaped.map_or(0, |s| {
+            let glyphs: usize = s.lines.iter().map(|l| l.glyphs.capacity()).sum();
+            2 * size_of::<usize>()
+                + size_of::<Shaping>()
+                + s.text.capacity()
+                + s.lines.capacity() * size_of::<PositionedLine>()
+                + glyphs * size_of::<PositionedGlyph>()
+        });
+        // Allocator headers and rounding of the four or so blocks.
+        slot * 16 / 7 + text.len() + shaping + 64
+    }
+
+    #[cfg(test)]
+    pub(super) fn stats(&self) -> (usize, usize, usize) {
+        let c = self.0.borrow();
+        (c.styles.len(), c.styles.values().map(|(_, t)| t.len()).sum(), c.bytes)
+    }
 }
 
 /// `getAnchorAlignment`: (horizontal, vertical) in 0..1.
@@ -171,6 +295,10 @@ impl Section<'_> {
     }
 
     fn glyph(&self, c: char, _vertical: bool) -> Option<&Rc<Glyph>> {
+        #[cfg(feature = "scene-capture")]
+        if self.cell.is_some() {
+            return self.cell.as_ref();
+        }
         #[cfg(feature = "font-faces")]
         if let Some(g) = &self.local {
             if _vertical && let Some(alt) = &g.alternate {
@@ -202,10 +330,16 @@ impl Section<'_> {
 
 #[cfg(feature = "font-faces")]
 pub(super) fn clusters(text: &str) -> Vec<&str> {
-    use unicode_segmentation::UnicodeSegmentation;
+    use icu_segmenter::GraphemeClusterSegmenter;
     let mut groups: Vec<&str> = Vec::new();
     let mut start = 0;
-    for (i, part) in text.grapheme_indices(true) {
+    let segmenter = GraphemeClusterSegmenter::new();
+    let mut bounds = segmenter.segment_str(text);
+    let mut prev = bounds.next().unwrap_or(0);
+    for end in bounds {
+        let i = prev;
+        let part = &text[i..end];
+        prev = end;
         use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
         let spacing_mark = part.chars().next().unwrap().general_category() == GeneralCategory::SpacingMark;
         if groups.last().is_some_and(|prev| {
@@ -262,6 +396,8 @@ impl Ctx<'_> {
             scale: sec.scale,
             valign: sec.valign,
             kind: SectionKind::Text { font: None },
+            #[cfg(feature = "scene-capture")]
+            cell: None,
             stack: sec.stack,
             local: Some(LocalGlyph { section: index, normal, alternate, punctuation }),
         });
@@ -430,7 +566,7 @@ impl Ctx<'_> {
     }
 }
 
-fn justification(text_justify: &str) -> f64 {
+pub(super) fn justification(text_justify: &str) -> f64 {
     match text_justify {
         "right" => 1.0,
         "left" => 0.0,
@@ -635,6 +771,8 @@ pub fn shape_text(
             scale,
             valign,
             kind,
+            #[cfg(feature = "scene-capture")]
+            cell: None,
             #[cfg(feature = "font-faces")]
             stack: s.font_stack.as_deref().unwrap_or(default_font_stack),
             #[cfg(feature = "font-faces")]
@@ -716,6 +854,93 @@ pub fn shape_text(
         return None;
     }
     Some(shaping)
+}
+
+/// `shape_text` in character cells: the same line breaking and alignment, with the output's column
+/// counts for advances. Rows are one em high. Text keeps its logical order, as terminals reorder it.
+#[cfg(feature = "scene-capture")]
+pub fn shape_cells(
+    text: &Formatted,
+    cells: &crate::scene::TextCells,
+    max_width: f64,
+    text_anchor: &str,
+    text_justify: &str,
+    translate: [f64; 2],
+) -> Option<(Shaping, crate::scene::CellText)> {
+    let column = ONE_EM * cells.size[0] / cells.size[1];
+    // One section for each column count.
+    let sections = (0..=2)
+        .map(|n| Section {
+            scale: 1.0,
+            valign: 1.0,
+            kind: SectionKind::Text { font: None },
+            cell: Some(Rc::new(Glyph {
+                bitmap: Vec::new(),
+                bw: 0,
+                bh: 0,
+                metrics: Metrics { width: 0.0, height: 0.0, left: 0.0, top: 0.0, advance: n as f64 * column },
+                double: false,
+            })),
+            #[cfg(feature = "font-faces")]
+            stack: "",
+            #[cfg(feature = "font-faces")]
+            local: None,
+        })
+        .collect();
+    let mut ctx = Ctx {
+        sections,
+        #[cfg(feature = "font-faces")]
+        has_pbf: false,
+    };
+    let mut parts: Vec<(&str, char, usize)> = Vec::new();
+    for s in text.sections.iter().filter(|s| s.image.is_none()) {
+        let mut rest = s.text.as_str();
+        for (len, columns) in (cells.measure)(rest) {
+            let (part, tail) = rest.split_at(len);
+            rest = tail;
+            if let Some(c) = part.chars().next() {
+                parts.push((part, c, usize::from(columns.min(2))));
+            }
+        }
+    }
+    let trim = |parts: &[(&str, char, usize)]| {
+        let space = |p: &(&str, char, usize)| unicode::is_whitespace(p.1);
+        let end = parts.iter().rposition(|p| !space(p)).map_or(0, |i| i + 1);
+        parts[..end].iter().position(|p| !space(p)).unwrap_or(end)..end
+    };
+    let parts = &parts[trim(&parts)];
+    if parts.iter().all(|p| p.2 == 0) {
+        return None;
+    }
+    let tagged = |parts: &[(&str, char, usize)]| Tagged {
+        chars: parts.iter().map(|p| p.1).collect(),
+        section: parts.iter().map(|p| p.2).collect(),
+    };
+    let mut lines = Vec::new();
+    let mut out = crate::scene::CellText::default();
+    let mut start = 0;
+    for end in ctx.line_breaks(&tagged(parts), 0.0, max_width, ONE_EM, &[]) {
+        let line = &parts[start..end];
+        start = end;
+        let line = &line[trim(line)];
+        let width = line.iter().map(|p| p.2).sum();
+        out.width = out.width.max(width);
+        out.lines.push((line.iter().filter(|p| p.2 > 0).map(|p| p.0).collect(), width));
+        lines.push(tagged(line));
+    }
+    let mut shaping = Shaping {
+        lines: Vec::with_capacity(lines.len()),
+        top: translate[1],
+        bottom: translate[1],
+        left: translate[0],
+        right: translate[0],
+        text: parts.iter().map(|p| p.0).collect(),
+        icons_in_text: false,
+        verticalizable: false,
+    };
+    let mode = WritingMode::Horizontal;
+    shape_lines(&mut shaping, &mut ctx, lines, ONE_EM, text_anchor, text_justify, mode, false, 0.0, ONE_EM);
+    Some((shaping, out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1031,6 +1256,49 @@ mod tests {
             glyphs.insert("f", c, Metrics { width, height: 10.0, left: 1.0, top: 0.0, advance });
         }
         glyphs
+    }
+
+    #[test]
+    fn shaped_labels_stay_within_the_budget() {
+        let cache = Shaped::default();
+        let shaping = |text: &str| Shaping {
+            lines: vec![PositionedLine { glyphs: Vec::with_capacity(16), line_offset: 0. }],
+            top: 0.,
+            bottom: 0.,
+            left: 0.,
+            right: 0.,
+            text: text.into(),
+            icons_in_text: false,
+            verticalizable: false,
+        };
+        let key = |n: u64| ShapeKey {
+            font: "Test",
+            anchor: "center",
+            justify: "center",
+            numbers: [n; 5],
+            vertical: false,
+            allow_vertical: false,
+        };
+        let mut most = 0;
+        for i in 0..10_000 {
+            let (text, n) = (format!("label {i}"), i % 5);
+            let made = cache.get(key(n), &text, || Some(shaping(&text))).unwrap();
+            assert_eq!(made.text, text);
+            let (styles, labels, bytes) = cache.stats();
+            assert!(styles <= 5 && bytes <= Shaped::MAX_BYTES);
+            most = most.max(labels);
+        }
+        // None repeated, so it soon stopped storing them.
+        assert!((100..5_000).contains(&most));
+        assert_eq!(cache.stats(), (0, 0, 0));
+        // It tries again later, and keeps a set of labels that does repeat.
+        for i in 0..200_000 {
+            let text = format!("label {}", i % 50);
+            cache.get(key(0), &text, || Some(shaping(&text)));
+        }
+        assert_eq!(cache.stats().1, 50);
+        cache.get(key(9), "kept", || None);
+        assert!(cache.get(key(9), "kept", || panic!("shaped twice")).is_none());
     }
 
     #[test]
@@ -1496,5 +1764,18 @@ mod tests {
         assert!((img_glyph.metrics.advance - 16.0).abs() < 1e-9);
         // Total advance along column = 24 ('東') + 16 (wide image height) + 24 ('京') = 64.
         assert!((vert.right - vert.left - 64.0).abs() < 1e-9);
+    }
+
+    #[cfg(feature = "font-faces")]
+    #[test]
+    fn clusters_group_graphemes_spacing_marks_and_viramas() {
+        assert!(clusters("").is_empty());
+        assert_eq!(clusters("e\u{0301}東京"), vec!["e\u{0301}", "東", "京"]);
+        assert_eq!(
+            clusters("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"),
+            vec!["\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"]
+        );
+        // Khmer coeng (U+17D2) joins the following consonant into one cluster.
+        assert_eq!(clusters("\u{1780}\u{17D2}\u{179A}"), vec!["\u{1780}\u{17D2}\u{179A}"]);
     }
 }

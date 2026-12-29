@@ -52,8 +52,15 @@ impl Policy {
             let mut policy = policy;
             // The Wasm font test also reads font-faces.json. Each of those
             // styles must request a declared font and is skipped by default.
-            let faces: BTreeMap<String, Exception> =
+            let mut faces: BTreeMap<String, Exception> =
                 serde_json::from_str(include_str!("../tests/font-faces.json")).unwrap();
+            if crate::render_tests::ideographs_enabled() {
+                let extra: BTreeMap<String, Exception> =
+                    serde_json::from_str(include_str!("../tests/ideographs.json")).unwrap();
+                for (id, limit) in extra {
+                    assert!(faces.insert(id, limit).is_none());
+                }
+            }
             for id in faces.keys() {
                 assert!(!policy.known_failures.contains_key(id));
                 policy.font_ids.push(id.clone());

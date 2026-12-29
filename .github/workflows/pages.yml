@@ -35,7 +35,7 @@ jobs:
       # published package needs the JPEG and WebP encoding exports.
       - name: Build the demo Wasm module
         run: |
-          cargo build --locked -p ml2drender-wasm --no-default-features --target wasm32-unknown-unknown --profile wasm
+          cargo rustc --locked -p ml2drender-wasm --no-default-features --target wasm32-unknown-unknown --profile wasm -- -C link-arg=--compress-relocations
           mkdir -p packages/ml2drender/wasm
           cp target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm packages/ml2drender/wasm/
       - run: pnpm --filter demo-browser build

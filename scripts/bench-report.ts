@@ -1,5 +1,6 @@
 // Classify the workload by what the style exercises, regardless of runtime or viewport size.
 export function workload(style: string): 'realistic' | 'micro' {
+  if (style.startsWith('real-world/')) return 'realistic';
   switch (style) {
     case 'bright':
     case 'basic':
@@ -38,6 +39,15 @@ export function pairedChanges(base: number[], head: number[]): number[] {
   return head.map((time, i) => time / base[i] - 1);
 }
 
+// A retry replaces the initial timing samples. Only warm, independent draws
+// can repeat inside one timer without changing the workload.
+export function retryRepeats(ratio: number, threshold: number, warm: boolean, medians: number[]): number {
+  if (!(ratio > threshold)) return 0;
+  if (!warm) return 1;
+  // Target 50 ms on the slower variant, even if a coarse clock reported zero.
+  return Math.max(1, Math.round(50 / Math.max(1, ...medians)));
+}
+
 const percentOf = (ratio: number) => Number((ratio * 100).toFixed(1));
 
 export function isConclusive(ratio: number, pairs: number[]): boolean {
@@ -46,11 +56,6 @@ export function isConclusive(ratio: number, pairs: number[]): boolean {
   // Compare adjacent runs in each round. Ties provide no evidence in either direction.
   const agreeing = pairs.filter((d) => Math.sign(percent) * percentOf(d) >= 1).length;
   return pairs.length >= 5 && agreeing >= Math.ceil(pairs.length * 0.8);
-}
-
-// Re-measure noisy spikes above the regression threshold without weakening the gate.
-export function needsRetry(ratio: number, pairs: number[], threshold: number): boolean {
-  return ratio > threshold && !isConclusive(ratio, pairs);
 }
 
 // Use the displayed precision for labels. The CI gate uses the unrounded ratio.

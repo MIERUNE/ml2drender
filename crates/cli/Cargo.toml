@@ -4,6 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [[bin]]
 name = "ml2drender"
@@ -13,10 +14,14 @@ path = "src/main.rs"
 font-faces = ["ml2drender/font-faces"]
 
 [dependencies]
-ml2drender = { path = "../core", features = ["render-tests"] }
+ml2drender = { path = "../core", features = ["label-reports", "render-tests", "scene-capture"] }
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
 png = "0.18"
+
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
 
 [lints]
 workspace = true

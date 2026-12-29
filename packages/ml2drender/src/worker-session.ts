@@ -1,0 +1,839 @@
+import {
+  resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
+} from './api.ts';
+import { getFrameUpdate, recordUpdate } from './frame-update.ts';
+import type { MapOverlay } from './overlays.ts';
+import type {
+  ClusterFeature, ClusterLeavesOptions, FeatureQueryOptions, FeatureQueryResult, QueryGeometry,
+  SourceQueryOptions, SourceQueryResult, SourceTarget,
+} from './query.ts';
+import {
+  notifyAll, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints,
+  type RevisionToken, type SubmitOutcome,
+} from './session.ts';
+
+type ResourceLoader = NonNullable<InitOptions['loadResource']>;
+
+/**
+ * Minimal message-passing endpoint satisfied by Web `Worker`, `DedicatedWorkerGlobalScope` (`self`),
+ * and `MessagePort` (including Node `MessageChannel` ports).
+ * @experimental
+ */
+export interface WorkerEndpoint {
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  addEventListener(type: string, listener: (event: any) => void): void;
+  removeEventListener(type: string, listener: (event: any) => void): void;
+  start?(): void;
+}
+
+/**
+ * Identity, view, and asynchronous coordinate/feature queries for the displayed worker frame.
+ * @experimental
+ */
+export interface WorkerPresentedMap {
+  readonly revision: number;
+  readonly sequence: number;
+  /** The requested view with defaults filled in. */
+  readonly view: Required<ReadonlyView>;
+  /** Degrees to CSS pixels from the top left. Rejects if this frame was replaced or the session disposed. */
+  project(lngLat: readonly [lng: number, lat: number]): Promise<[x: number, y: number] | null>;
+  /** CSS pixels to degrees. Rejects if this frame was replaced or the session disposed. */
+  unproject(point: readonly [x: number, y: number]): Promise<[lng: number, lat: number] | null>;
+  /** Query rendered features on this displayed frame inside the worker.
+   * Rejects if `queryable` was off, the frame was replaced, or the session was disposed. */
+  queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): Promise<FeatureQueryResult>;
+  /** Query features from loaded tiles of a vector or GeoJSON source on this displayed frame inside the worker.
+   * Rejects if `queryable` was off, the frame was replaced, or the session was disposed. */
+  querySourceFeatures(source: SourceTarget, options?: SourceQueryOptions): Promise<SourceQueryResult>;
+  /** Lowest zoom level at which a cluster splits into multiple children on this displayed frame inside the worker. */
+  getClusterExpansionZoom(source: SourceTarget, clusterId: number): Promise<number>;
+  /** Immediate children (sub-clusters or leaf points) of a cluster on this displayed frame inside the worker. */
+  getClusterChildren(source: SourceTarget, clusterId: number): Promise<ClusterFeature[]>;
+  /** Original leaf points belonging to a cluster on this displayed frame inside the worker. */
+  getClusterLeaves(source: SourceTarget, clusterId: number, options?: ClusterLeavesOptions): Promise<ClusterFeature[]>;
+}
+
+/** Readable store of the currently displayed worker frame, usable with Svelte and React `useSyncExternalStore`. @experimental */
+export interface WorkerPresentedMapStore {
+  getSnapshot(): WorkerPresentedMap | undefined;
+  subscribe(listener: (map: WorkerPresentedMap | undefined) => void): () => void;
+}
+
+/**
+ * Main-thread proxy for a {@link MapSession} running in a Web Worker or across a `MessagePort`.
+ * Transfers rendered RGBA buffers zero-copy, preserves {@link getFrameUpdate} dirty-rectangle hints,
+ * commits presentation synchronously on the main thread, and runs picking/projection queries asynchronously
+ * in the worker against the exact displayed frame.
+ * @experimental
+ */
+export interface WorkerMapSession {
+  readonly presented: WorkerPresentedMapStore;
+  /** Matching sourceVersions skip transfer of sources confirmed by the worker. */
+  submit(next: MapSnapshot): Promise<SubmitOutcome>;
+  subscribe(invalidate: () => void): () => void;
+  render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined>;
+  /** While a submission is unresolved, returns false without drawing and schedules
+   * another invalidation once the worker has confirmed the active revision. */
+  presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
+  /** Same revision checks as presentFrame, with synchronous access to the software image. */
+  present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
+  /** Clear failure backoff for failed progressive downloads in the worker and request a redraw
+   * if any can be retried. Resolves to false when disposed or when no failed downloads exist. */
+  retryFailed(): Promise<boolean>;
+  /** Detach listeners, reject pending RPCs, and notify the worker to dispose its session.
+   * Caller remains responsible for calling `worker.terminate()` or `port.close()`. Safe to repeat. */
+  dispose(): void;
+}
+
+/** Host options for {@link createWorkerSession}. @experimental */
+export interface WorkerSessionOptions {
+  /** Optional resource loader executed on the host thread and bridged to the worker when requested.
+   * Omit to let the worker fetch resources directly with its own `fetch` or custom loader. */
+  loadResource?: ResourceLoader;
+  /** Receive progressive download errors forwarded from the worker. Defaults to `console.error`. */
+  onError?: (error: unknown) => void;
+  /** Receive resources that the worker could not read. Defaults to `console.warn`. The worker does not wait for
+   * this callback, so throwing from it does not fail a render as it does without a worker. */
+  onResourceError?: (failure: ResourceFailure) => void;
+}
+
+/** Options passed to a {@link WorkerSessionFactory} inside {@link serveWorkerSession}. @experimental */
+export interface WorkerServerContext {
+  /** Bridged host loader when the host supplied `loadResource`, or `undefined` to use the worker's default loader. */
+  readonly loadResource?: ResourceLoader;
+  /** Forward progressive download errors to the host's `onError` callback. */
+  readonly onError: (error: unknown) => void;
+  /** Forward unreadable resources to the host's `onResourceError` callback. */
+  readonly onResourceError: (failure: ResourceFailure) => void;
+}
+
+/** Factory creating the worker-side {@link MapSession} inside {@link serveWorkerSession}. @experimental */
+export type WorkerSessionFactory = (context: WorkerServerContext) => MapSession;
+
+/** Options for {@link serveWorkerSession}. @experimental */
+export interface WorkerServerOptions {
+  /** Transfer rendered RGBA `ArrayBuffer`s zero-copy (default `true`). Set to `false` if the
+   * worker session enables `reusePixelBuffer: true` so the worker's retained buffer is not detached. */
+  transfer?: boolean;
+}
+
+interface WireUpdate {
+  readonly dx: number;
+  readonly dy: number;
+  readonly count: number;
+  readonly rects: Uint32Array<ArrayBuffer>;
+  readonly previousSequence?: number;
+}
+
+interface WireFrame {
+  readonly revision: number;
+  readonly sequence: number;
+  readonly view: Required<ReadonlyView>;
+  readonly width: number;
+  readonly height: number;
+  readonly data: Uint8ClampedArray<ArrayBuffer>;
+  readonly attributions: readonly Attribution[];
+  readonly isLoading: boolean;
+  readonly isFading: boolean;
+  readonly needsRedraw: boolean;
+  readonly update?: WireUpdate;
+}
+
+type HostMessage =
+  | { readonly type: 'init'; readonly hasHostLoader: boolean }
+  | { readonly type: 'submit'; readonly id: number; readonly snapshot: MapSnapshot }
+  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints }
+  | { readonly type: 'present'; readonly sequence: number }
+  | { readonly type: 'project'; readonly id: number; readonly sequence: number; readonly lngLat: readonly [number, number] }
+  | { readonly type: 'unproject'; readonly id: number; readonly sequence: number; readonly point: readonly [number, number] }
+  | {
+      readonly type: 'query';
+      readonly id: number;
+      readonly sequence: number;
+      readonly geometry?: QueryGeometry;
+      readonly options?: FeatureQueryOptions;
+    }
+  | {
+      readonly type: 'querySource';
+      readonly id: number;
+      readonly sequence: number;
+      readonly source: SourceTarget;
+      readonly options?: SourceQueryOptions;
+    }
+  | {
+      readonly type: 'clusterExpansionZoom';
+      readonly id: number;
+      readonly sequence: number;
+      readonly source: SourceTarget;
+      readonly clusterId: number;
+    }
+  | {
+      readonly type: 'clusterChildren';
+      readonly id: number;
+      readonly sequence: number;
+      readonly source: SourceTarget;
+      readonly clusterId: number;
+    }
+  | {
+      readonly type: 'clusterLeaves';
+      readonly id: number;
+      readonly sequence: number;
+      readonly source: SourceTarget;
+      readonly clusterId: number;
+      readonly options?: ClusterLeavesOptions;
+    }
+  | { readonly type: 'retryFailed'; readonly id: number }
+  | { readonly type: 'resource'; readonly id: number; readonly bytes: Awaited<ReturnType<ResourceLoader>>; readonly error?: string }
+  | { readonly type: 'dispose' };
+
+type WorkerMessage =
+  | { readonly type: 'invalidate' }
+  | { readonly type: 'error'; readonly message: string }
+  | { readonly type: 'resourceError'; readonly failure: ResourceFailure }
+  | { readonly type: 'submitResult'; readonly id: number; readonly outcome: SubmitOutcome }
+  | { readonly type: 'renderResult'; readonly id: number; readonly frame?: WireFrame }
+  | { readonly type: 'rpcResult'; readonly id: number; readonly value: unknown }
+  | { readonly type: 'rpcError'; readonly id: number; readonly message: string }
+  | { readonly type: 'load'; readonly id: number; readonly url: string }
+  | { readonly type: 'cancel'; readonly id: number };
+
+const PROTOCOL = '__ml2drender_worker_session__';
+
+interface Envelope<T> {
+  readonly [PROTOCOL]: 1;
+  readonly payload: T;
+}
+
+function wrap<T>(payload: T): Envelope<T> {
+  return { [PROTOCOL]: 1, payload };
+}
+
+function unwrap<T>(data: unknown): T | undefined {
+  if (data && typeof data === 'object' && (data as Record<string, unknown>)[PROTOCOL] === 1) {
+    return (data as Envelope<T>).payload;
+  }
+  return undefined;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function encodeVersions(
+  versions: Readonly<Record<string, RevisionToken>> | undefined,
+  symbols: Map<symbol, string>,
+): Record<string, string | number> | undefined {
+  if (!versions) return undefined;
+  const out: Record<string, string | number> = Object.create(null);
+  for (const [k, v] of Object.entries(versions)) {
+    if (typeof v === 'symbol') {
+      let id = symbols.get(v);
+      if (!id) {
+        id = `y:${symbols.size + 1}`;
+        symbols.set(v, id);
+      }
+      out[k] = id;
+    } else if (typeof v === 'string') {
+      out[k] = `s:${v}`;
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+// Only the worker owns source data. The host remembers the tokens it acknowledged,
+// separately for the base (undefined) and each overlay scope.
+type SentVersions = Map<string | undefined, Map<string, string | number>>;
+
+function encodeSnapshot(snapshot: MapSnapshot, symbols: Map<symbol, string>, confirmed: SentVersions) {
+  const sent: SentVersions = new Map();
+  const shared: SentVersions = new Map();
+  function encode<T extends MapSnapshot | MapOverlay>(fragment: T, scope?: string): T {
+    const sourceVersions = encodeVersions(fragment.sourceVersions, symbols);
+    if (!sourceVersions) return fragment;
+    const sources = fragment.style?.sources;
+    const previous = confirmed.get(scope);
+    const versions = new Map<string, string | number>();
+    let compact: Record<string, unknown> | undefined;
+    if (sources && typeof sources === 'object' && !Array.isArray(sources)) {
+      for (const [id, token] of Object.entries(sourceVersions)) {
+        if (token === undefined || !Object.hasOwn(sources, id) || sources[id] === undefined) continue;
+        versions.set(id, token);
+        if (Object.is(previous?.get(id), token)) {
+          // Keep the source ID so captureStyle can resolve the token. If that fails,
+          // the non-finite placeholder makes capture reject the declaration.
+          compact ??= { ...sources };
+          compact[id] = NaN;
+          if (!shared.has(scope)) shared.set(scope, new Map());
+          shared.get(scope)!.set(id, token);
+        }
+      }
+    }
+    if (versions.size) sent.set(scope, versions);
+    return { ...fragment, sourceVersions, ...(compact && { style: { ...fragment.style, sources: compact } }) };
+  }
+  const base = encode(snapshot);
+  const encoded = base.overlays?.some(o => o.sourceVersions)
+    ? { ...base, overlays: base.overlays.map(o => encode(o, o.scope)) } : base;
+  return { encoded, sent, shared };
+}
+
+function noWorkerEncode(): Promise<Uint8Array<ArrayBuffer>> {
+  return Promise.reject(new Error('Image encoding is not supported on transferred worker frames'));
+}
+
+/**
+ * Create a main-thread {@link WorkerMapSession} proxy connected to {@link serveWorkerSession}
+ * on the other end of `endpoint`.
+ * @experimental
+ */
+export function createWorkerSession(
+  endpoint: WorkerEndpoint,
+  options: WorkerSessionOptions = {},
+): WorkerMapSession {
+  const { loadResource, onError = (error: unknown) => console.error(error), onResourceError = warnFailure } = options;
+  const listeners = new Set<() => void>();
+  const observers = new Set<(map: WorkerPresentedMap | undefined) => void>();
+  const pending = new Map<number, { resolve: (v: any) => void; reject: (e: unknown) => void }>();
+  const loaders = new Map<number, AbortController>();
+  const symbols = new Map<symbol, string>();
+  const seqToToken = new Map<number, symbol>();
+  const frames = new WeakMap<DisplayFrame, { revision: number; sequence: number }>();
+
+  let nextId = 0;
+  let disposed = false;
+  let presenting = false;
+  let submissions = 0;
+  let skipped = false;
+  let confirmed: SentVersions = new Map();
+  let duringCommit: Array<Extract<HostMessage, { id: number }>> | undefined;
+  let latestRevision = 0;
+  let displayed: WorkerPresentedMap | undefined;
+
+  function send(payload: HostMessage) {
+    // A submit inside commit must reach the worker after the presentation.
+    // Capture even these reentrant calls synchronously, before user code can mutate them.
+    if (duringCommit && 'id' in payload) duringCommit.push(structuredClone(payload));
+    else endpoint.postMessage(wrap(payload));
+  }
+
+  function rejectAll(error: Error) {
+    for (const entry of pending.values()) entry.reject(error);
+    pending.clear();
+    for (const controller of loaders.values()) controller.abort();
+    loaders.clear();
+  }
+
+  function rpc<T>(sendRequest: (id: number) => void): Promise<T> {
+    if (disposed) return Promise.reject(new Error('Worker session is disposed'));
+    const id = ++nextId;
+    return new Promise<T>((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      try {
+        sendRequest(id);
+      } catch (error) {
+        pending.delete(id);
+        reject(error);
+      }
+    });
+  }
+
+  function makePresented(frame: DisplayFrame): WorkerPresentedMap {
+    const { revision, sequence, view } = frame;
+    const ensureActive = () => {
+      if (disposed || displayed?.sequence !== sequence) {
+        throw new Error('Presented frame is no longer active');
+      }
+    };
+    return Object.freeze<WorkerPresentedMap>({
+      revision,
+      sequence,
+      view,
+      async project(lngLat) {
+        ensureActive();
+        return rpc<[number, number] | null>(id => send({ type: 'project', id, sequence, lngLat }));
+      },
+      async unproject(point) {
+        ensureActive();
+        return rpc<[number, number] | null>(id => send({ type: 'unproject', id, sequence, point }));
+      },
+      async queryRenderedFeatures(geometry, queryOptions) {
+        ensureActive();
+        return rpc<FeatureQueryResult>(id => send({ type: 'query', id, sequence, geometry, options: queryOptions }));
+      },
+      async querySourceFeatures(source, queryOptions) {
+        ensureActive();
+        return rpc<SourceQueryResult>(id => send({ type: 'querySource', id, sequence, source, options: queryOptions }));
+      },
+      async getClusterExpansionZoom(source, clusterId) {
+        ensureActive();
+        return rpc<number>(id => send({ type: 'clusterExpansionZoom', id, sequence, source, clusterId }));
+      },
+      async getClusterChildren(source, clusterId) {
+        ensureActive();
+        return rpc<ClusterFeature[]>(id => send({ type: 'clusterChildren', id, sequence, source, clusterId }));
+      },
+      async getClusterLeaves(source, clusterId, leavesOptions) {
+        ensureActive();
+        return rpc<ClusterFeature[]>(id => send({ type: 'clusterLeaves', id, sequence, source, clusterId, options: leavesOptions }));
+      },
+    });
+  }
+
+  function materializeFrame(wire: WireFrame): MapFrame {
+    if (wire.revision > latestRevision) latestRevision = wire.revision;
+    if (wire.update) {
+      const prevToken = wire.update.previousSequence !== undefined
+        ? seqToToken.get(wire.update.previousSequence)
+        : undefined;
+      const token = recordUpdate(wire.data.buffer, wire.update, prevToken);
+      seqToToken.set(wire.sequence, token);
+      for (const seq of seqToToken.keys()) {
+        if (seq < wire.sequence - 16) seqToToken.delete(seq);
+      }
+    }
+    const image: RenderedImage = {
+      width: wire.width,
+      height: wire.height,
+      data: wire.data,
+      attributions: wire.attributions,
+      isLoading: wire.isLoading,
+      isFading: wire.isFading,
+      toPng: noWorkerEncode,
+      toWebp: noWorkerEncode,
+      toJpeg: noWorkerEncode,
+    };
+    const frame: MapFrame = {
+      revision: wire.revision,
+      sequence: wire.sequence,
+      view: wire.view,
+      width: wire.width,
+      height: wire.height,
+      attributions: wire.attributions,
+      isLoading: wire.isLoading,
+      needsRedraw: wire.needsRedraw,
+      image,
+      readImage: () => Promise.resolve(image),
+    };
+    frames.set(frame, { revision: wire.revision, sequence: wire.sequence });
+    return frame;
+  }
+
+  function onMessage(event: MessageEvent) {
+    if (disposed) return;
+    const msg = unwrap<WorkerMessage>(event.data);
+    if (!msg) return;
+    switch (msg.type) {
+      case 'invalidate':
+        notifyAll(listeners);
+        return;
+      case 'error':
+        onError(new Error(msg.message));
+        return;
+      case 'resourceError':
+        onResourceError(msg.failure);
+        return;
+      case 'submitResult': {
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        pending.delete(msg.id);
+        if ((msg.outcome.status === 'applied' || msg.outcome.status === 'unchanged') && msg.outcome.revision > latestRevision) {
+          latestRevision = msg.outcome.revision;
+        }
+        entry.resolve(msg.outcome);
+        return;
+      }
+      case 'renderResult': {
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        pending.delete(msg.id);
+        entry.resolve(msg.frame ? materializeFrame(msg.frame) : undefined);
+        return;
+      }
+      case 'rpcResult': {
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        pending.delete(msg.id);
+        entry.resolve(msg.value);
+        return;
+      }
+      case 'rpcError': {
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        pending.delete(msg.id);
+        entry.reject(new Error(msg.message));
+        return;
+      }
+      case 'cancel':
+        loaders.get(msg.id)?.abort();
+        loaders.delete(msg.id);
+        return;
+      case 'load': {
+        if (!loadResource) {
+          send({ type: 'resource', id: msg.id, bytes: null, error: 'Host loader is not configured' });
+          return;
+        }
+        const controller = new AbortController();
+        loaders.set(msg.id, controller);
+        // Validate before posting so even a non-cloneable loader result goes
+        // through the normal error response rather than stranding the request.
+        const load = async () => resourceBytes(await loadResource(msg.url, controller.signal), msg.url);
+        void load().then(
+          bytes => {
+            loaders.delete(msg.id);
+            if (!disposed && !controller.signal.aborted) {
+              // Structured clone keeps host-cached bytes intact if loadResource caches them.
+              send({ type: 'resource', id: msg.id, bytes });
+            }
+          },
+          error => {
+            loaders.delete(msg.id);
+            if (!disposed && !controller.signal.aborted) {
+              send({ type: 'resource', id: msg.id, bytes: null, error: errorMessage(error) });
+            }
+          },
+        );
+      }
+    }
+  }
+
+  function onEndpointError(event: Event) {
+    if (disposed) return;
+    const message = 'message' in event && typeof event.message === 'string' && event.message
+      ? event.message
+      : 'Worker endpoint error';
+    onError(new Error(message));
+  }
+
+  endpoint.addEventListener('message', onMessage);
+  endpoint.addEventListener('error', onEndpointError);
+  endpoint.addEventListener('messageerror', onEndpointError);
+  endpoint.start?.();
+  send({ type: 'init', hasHostLoader: !!loadResource });
+
+  async function submit(next: MapSnapshot): Promise<SubmitOutcome> {
+    if (disposed) return { status: 'disposed' };
+    const { encoded, sent, shared } = encodeSnapshot(next, symbols, confirmed);
+    // During a burst of pans, reuse only tokens shared by the last acknowledgement
+    // and every intervening submission. A removal or an unversioned source breaks it.
+    confirmed = shared;
+    submissions++;
+    try {
+      const outcome = await rpc<SubmitOutcome>(id => send({ type: 'submit', id, snapshot: encoded }));
+      if (submissions === 1 && (outcome.status === 'applied' || outcome.status === 'unchanged')) {
+        confirmed = sent;
+      }
+      return outcome;
+    } finally {
+      if (--submissions === 0 && skipped) {
+        skipped = false;
+        // Even unchanged and rejected declarations need a retry after a skipped draw.
+        queueMicrotask(() => notifyAll(listeners));
+      }
+    }
+  }
+
+  function flushDeferred() {
+    const deferred = duringCommit!;
+    duringCommit = undefined;
+    if (disposed) return;
+    for (const message of deferred) {
+      try {
+        send(message);
+      } catch (error) {
+        pending.get(message.id)?.reject(error);
+        pending.delete(message.id);
+      }
+    }
+  }
+
+  function presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean {
+    const meta = frames.get(frame);
+    if (!meta || disposed || presenting || meta.revision !== latestRevision) return false;
+    if (displayed && meta.sequence <= displayed.sequence) return false;
+    if (submissions) {
+      skipped = true;
+      return false;
+    }
+    presenting = true;
+    try {
+      duringCommit = [];
+      try {
+        const result: unknown = commit();
+        if (result != null && typeof (result as PromiseLike<unknown>).then === 'function') {
+          throw new TypeError('The display commit must be synchronous');
+        }
+        if (disposed) return false;
+        send({ type: 'present', sequence: meta.sequence });
+        displayed = makePresented(frame);
+      } finally {
+        flushDeferred();
+      }
+      notifyAll(observers, displayed);
+      return true;
+    } finally {
+      presenting = false;
+    }
+  }
+
+  return {
+    presented: Object.freeze<WorkerPresentedMapStore>({
+      getSnapshot: () => displayed,
+      subscribe(listener) {
+        const notify = (map: WorkerPresentedMap | undefined) => listener(map);
+        if (!disposed) observers.add(notify);
+        try {
+          notify(displayed);
+        } catch (error) {
+          observers.delete(notify);
+          throw error;
+        }
+        return () => { observers.delete(notify); };
+      },
+    }),
+    submit,
+    subscribe(invalidate) {
+      const fn = () => invalidate();
+      if (!disposed) listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    },
+    render(nowMs, hints) {
+      if (disposed) return Promise.resolve(undefined);
+      return rpc<MapFrame | undefined>(id => send({ type: 'render', id, nowMs, hints }));
+    },
+    presentFrame,
+    present(frame, draw) {
+      return presentFrame(frame, () => { draw(frame.image); });
+    },
+    retryFailed() {
+      if (disposed) return Promise.resolve(false);
+      return rpc<boolean>(id => send({ type: 'retryFailed', id }));
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      try { send({ type: 'dispose' }); } catch { /* endpoint already closed */ }
+      endpoint.removeEventListener('message', onMessage);
+      endpoint.removeEventListener('error', onEndpointError);
+      endpoint.removeEventListener('messageerror', onEndpointError);
+      listeners.clear();
+      rejectAll(new Error('Worker session is disposed'));
+      confirmed.clear();
+      symbols.clear();
+      seqToToken.clear();
+      try {
+        if (displayed) {
+          displayed = undefined;
+          notifyAll(observers, undefined);
+        }
+      } finally {
+        observers.clear();
+      }
+    },
+  };
+}
+
+/**
+ * Bind a worker-side {@link MapSession} (or factory) to `endpoint` so a host
+ * {@link createWorkerSession} can drive it over `postMessage`.
+ * Returns a `dispose()` function to detach listeners and dispose the session manually.
+ * @experimental
+ */
+export function serveWorkerSession(
+  endpoint: WorkerEndpoint,
+  sessionOrFactory: MapSession | WorkerSessionFactory,
+  options: WorkerServerOptions = {},
+): () => void {
+  const transfer = options.transfer !== false;
+  const pendingFrames = new Map<number, MapFrame>();
+  const tokenToSeq = new Map<symbol, number>();
+  const resourceRequests = new Map<number, (msg: Extract<HostMessage, { type: 'resource' }>) => void>();
+  let nextLoadId = 0;
+  let disposed = false;
+  let session: MapSession | undefined;
+  let unsubscribe: (() => void) | undefined;
+
+  function send(payload: WorkerMessage, transfers?: Transferable[]) {
+    if (disposed) return;
+    if (transfers?.length) endpoint.postMessage(wrap(payload), transfers);
+    else endpoint.postMessage(wrap(payload));
+  }
+
+  const hostLoader: ResourceLoader = (url, signal) => new Promise((resolve, reject) => {
+    if (disposed) return reject(new Error('Worker session is disposed'));
+    const id = ++nextLoadId;
+    const cancel = () => {
+      if (resourceRequests.delete(id)) send({ type: 'cancel', id });
+      reject(signal?.reason ?? new Error('Aborted'));
+    };
+    if (signal?.aborted) return cancel();
+    signal?.addEventListener('abort', cancel, { once: true });
+    resourceRequests.set(id, response => {
+      resourceRequests.delete(id);
+      signal?.removeEventListener('abort', cancel);
+      if (response.error !== undefined) reject(new Error(response.error));
+      else resolve(response.bytes);
+    });
+    send({ type: 'load', id, url });
+  });
+
+  function ensureSession(hasHostLoader: boolean): MapSession {
+    if (session) return session;
+    session = typeof sessionOrFactory === 'function'
+      ? sessionOrFactory({
+          loadResource: hasHostLoader ? hostLoader : undefined,
+          onError: error => send({ type: 'error', message: errorMessage(error) }),
+          onResourceError: failure => send({ type: 'resourceError', failure }),
+        })
+      : sessionOrFactory;
+    unsubscribe = session.subscribe(() => send({ type: 'invalidate' }));
+    return session;
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    endpoint.removeEventListener('message', onMessage);
+    unsubscribe?.();
+    unsubscribe = undefined;
+    for (const finish of resourceRequests.values()) {
+      finish({ type: 'resource', id: 0, bytes: null, error: 'Worker session is disposed' });
+    }
+    resourceRequests.clear();
+    pendingFrames.clear();
+    tokenToSeq.clear();
+    session?.dispose();
+    session = undefined;
+  }
+
+  function onMessage(event: MessageEvent) {
+    if (disposed) return;
+    const msg = unwrap<HostMessage>(event.data);
+    if (!msg) return;
+    switch (msg.type) {
+      case 'init':
+        ensureSession(msg.hasHostLoader);
+        return;
+      case 'resource':
+        resourceRequests.get(msg.id)?.(msg);
+        return;
+      case 'dispose':
+        dispose();
+        return;
+      case 'present': {
+        const s = session;
+        if (!s) return;
+        const frame = pendingFrames.get(msg.sequence);
+        for (const seq of pendingFrames.keys()) {
+          if (seq <= msg.sequence) pendingFrames.delete(seq);
+        }
+        if (frame) s.presentFrame(frame, () => {});
+        return;
+      }
+      case 'submit': {
+        const s = ensureSession(false);
+        void s.submit(msg.snapshot).then(
+          outcome => send({ type: 'submitResult', id: msg.id, outcome }),
+          error => send({ type: 'rpcError', id: msg.id, message: errorMessage(error) }),
+        );
+        return;
+      }
+      case 'render': {
+        const s = ensureSession(false);
+        void s.render(msg.nowMs, msg.hints).then(
+          frame => {
+            if (disposed) return;
+            if (!frame) {
+              send({ type: 'renderResult', id: msg.id });
+              return;
+            }
+            // Drop stale unpresented frames from earlier revisions.
+            for (const [seq, prev] of pendingFrames) {
+              if (prev.revision < frame.revision) pendingFrames.delete(seq);
+            }
+            pendingFrames.set(frame.sequence, frame);
+            const rawData = frame.image.data;
+            const owned = rawData.byteOffset === 0 && rawData.byteLength === rawData.buffer.byteLength;
+            const data = transfer && !owned ? rawData.slice() : rawData;
+            const transfers: Transferable[] = [];
+            if (transfer) transfers.push(data.buffer);
+            const hint = getFrameUpdate(frame.image);
+            let update: WireUpdate | undefined;
+            if (hint) {
+              tokenToSeq.set(hint.token, frame.sequence);
+              if (tokenToSeq.size > 16) {
+                for (const [tok, seq] of tokenToSeq) {
+                  if (seq < frame.sequence - 16) tokenToSeq.delete(tok);
+                }
+              }
+              const rects = hint.rects.slice();
+              update = {
+                dx: hint.dx,
+                dy: hint.dy,
+                count: hint.previous ? rects.length / 4 : -1,
+                rects,
+                previousSequence: hint.previous ? tokenToSeq.get(hint.previous) : undefined,
+              };
+              if (transfer) transfers.push(rects.buffer);
+            }
+            const wire: WireFrame = {
+              revision: frame.revision,
+              sequence: frame.sequence,
+              view: frame.view,
+              width: frame.width,
+              height: frame.height,
+              data,
+              attributions: frame.attributions,
+              isLoading: frame.isLoading,
+              isFading: frame.image.isFading,
+              needsRedraw: frame.needsRedraw,
+              update,
+            };
+            send({ type: 'renderResult', id: msg.id, frame: wire }, transfers);
+          },
+          error => send({ type: 'rpcError', id: msg.id, message: errorMessage(error) }),
+        );
+        return;
+      }
+      case 'retryFailed': {
+        send({ type: 'rpcResult', id: msg.id, value: session ? session.retryFailed() : false });
+        return;
+      }
+      case 'project':
+      case 'unproject':
+      case 'query':
+      case 'querySource':
+      case 'clusterExpansionZoom':
+      case 'clusterChildren':
+      case 'clusterLeaves': {
+        const cur = session?.presented.getSnapshot();
+        if (!cur || cur.sequence !== msg.sequence) {
+          send({ type: 'rpcError', id: msg.id, message: 'Presented frame is no longer active' });
+          return;
+        }
+        try {
+          let value: unknown;
+          switch (msg.type) {
+            case 'project': value = cur.project(msg.lngLat); break;
+            case 'unproject': value = cur.unproject(msg.point); break;
+            case 'query': value = cur.queryRenderedFeatures(msg.geometry, msg.options); break;
+            case 'querySource': value = cur.querySourceFeatures(msg.source, msg.options); break;
+            case 'clusterExpansionZoom': value = cur.getClusterExpansionZoom(msg.source, msg.clusterId); break;
+            case 'clusterChildren': value = cur.getClusterChildren(msg.source, msg.clusterId); break;
+            case 'clusterLeaves': value = cur.getClusterLeaves(msg.source, msg.clusterId, msg.options); break;
+          }
+          send({ type: 'rpcResult', id: msg.id, value });
+        } catch (error) {
+          send({ type: 'rpcError', id: msg.id, message: errorMessage(error) });
+        }
+      }
+    }
+  }
+
+  endpoint.addEventListener('message', onMessage);
+  endpoint.start?.();
+  // If an already-created session was supplied, subscribe immediately.
+  if (typeof sessionOrFactory !== 'function') ensureSession(false);
+  return dispose;
+}

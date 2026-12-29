@@ -150,7 +150,69 @@ const loadResource = async (url: string) => {
 };
 const renderers = [await WasmRenderer.init(style, { wasm, loadResource }), await NodeRenderer.init(style, { loadResource })];
 
+// Compare fitted images with explicit reference cameras shared with Rust, Python and Swift.
+const cameras = JSON.parse(readFileSync(new URL('../../../crates/core/tests/camera-cases.json', import.meta.url), 'utf8'));
 const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
+const boxSizes = JSON.parse(readFileSync(new URL('../../../crates/core/tests/box-sizes.json', import.meta.url), 'utf8'));
+for (const r of renderers) {
+  for (const { bbox, size, projected, width, height } of boxSizes) {
+    const image = await (projected ? r.projected({ projjson: longlat }) : r).render({ bbox, size });
+    assert.deepEqual([image.width, image.height], [width, height], `${bbox} at ${size}`);
+  }
+  for (const { bbox, size, ...view } of cameras) {
+    const options = { pixelRatio: 1.5, margin: 2 };
+    const fitted = await r.render({ bbox, size, ...options });
+    const explicit = await r.renderView({ ...view, ...options });
+    assert.deepEqual([fitted.width, fitted.height], [explicit.width, explicit.height]);
+    assert.deepEqual(fitted.data, explicit.data, JSON.stringify(bbox));
+  }
+  for (const tile of [{ x: 1 }, { x: 2 ** 32 }, { tileSize: 2 ** 32 }]) {
+    await assert.rejects(r.renderTile({ z: 0, x: 0, y: 0, ...tile }), RangeError);
+  }
+}
+
+// In 14/8802/5375 this rectangle has edges at y=100 and 400. Moving the
+// center by one ULP changes their antialiasing. Match the original JS view.
+{
+  const rect = JSON.parse(readFileSync(new URL('../../../crates/core/tests/tile-rounding.json', import.meta.url), 'utf8'));
+  const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * 5375.5 / 16384))) * 180 / Math.PI;
+  for (const r of [await WasmRenderer.init(rect, { wasm }), await NodeRenderer.init(rect)]) {
+    const tile = await r.renderTile({ z: 14, x: 8802, y: 5375, tileSize: 512 });
+    const view = await r.renderView({ center: [13.414306640625, lat], zoom: 14, width: 512, height: 512 });
+    assert.equal(tile.data[(256 * 512 + 256) * 4 + 3], 255);
+    assert.ok(tile.data.every((value, i) => value === view.data[i]), 'XYZ latitude rounding');
+  }
+}
+
+// Capture metadata with the pixels even when a second draw changes the current view.
+{
+  const html = '<a href="https://example.org/">© 地図</a>';
+  const attributed: StyleSpecification = {
+    version: 8,
+    sources: { tiles: { type: 'raster', url: 'test://meta' } },
+    layers: [{ id: 'base', type: 'raster', source: 'tiles', minzoom: 2 }],
+  };
+  const loadResource = async (url: string) => url === 'test://meta'
+    ? new TextEncoder().encode(JSON.stringify({ tiles: ['test://tile'], attribution: html }))
+    : rasterTile;
+  for (const renderer of [
+    await WasmRenderer.init(attributed, { wasm, loadResource }),
+    await NodeRenderer.init(attributed, { loadResource }),
+  ]) {
+    try {
+      const [near, far] = await Promise.all([4, 1].map(zoom =>
+        renderer.renderView({ center: [0, 0], zoom, width: 32, height: 32 })));
+      assert.deepEqual(near.attributions, [{ source: 'tiles', html }]);
+      assert.deepEqual(far.attributions, []);
+      assert.equal(near.data.length, 32 * 32 * 4);
+      assert.ok(near.data.some(x => x !== 0));
+    } finally {
+      renderer.dispose();
+    }
+  }
+}
+
+
 const lcc = {
   type: 'ProjectedCRS',
   base_crs: { datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257222101 } } },
@@ -179,6 +241,7 @@ const cases: [string, (r: R) => Promise<unknown>][] = [
   ['render', (r) => r.render({ bbox: [-40, 10, 40, 65], size: 256 })],
   ['render across the antimeridian', (r) => r.render({ bbox: [170, -10, -170, 10], size: 128 })],
   ['projected render', (r) => r.projected({ projjson: lcc }).render({ bbox: [-3e6, -1e6, 3e6, 4e6], size: 256 })],
+  ['projected render, stretched', (r) => r.projected({ projjson: lcc }).render({ bbox: [-3e6, -1e6, 3e6, 4e6], width: 150, height: 250 })],
   ['projected renderTile', (r) => r.projected({ projjson: lcc, tileMatrixSet: grid }).renderTile({ z: 1, x: 1, y: 0 })],
   ['projected renderView', (r) => r.projected({ projjson: lcc, tileMatrixSet: grid }).renderView({ center: [0, 40], zoom: 1, bearing: -20, width: 200, height: 150 })],
   ['projected project/unproject round-trip', async (r) => {
@@ -577,6 +640,33 @@ for (const suite of simdSuites) {
   assert.ok(wi.data.some((v, i) => i % 4 !== 3 && v !== wi.data[i % 4]), `${suite.name}: rendered flat image`);
   if (diff.changed > 0) {
     console.log(`  ${suite.name}: ${diff.changed} px within tolerance (maxPremul=${diff.maxPremul}, maxRgba=${diff.maxRgba})`);
+  }
+}
+
+// Loaders in plain JavaScript can return anything. A tile must never turn blank without an error.
+{
+  const view = { center: [0, 0] as [number, number], zoom: 0, width: 32, height: 32 };
+  const png = await (await (await WasmRenderer.init({
+    version: 8, sources: {}, layers: [{ id: 'b', type: 'background', paint: { 'background-color': '#0a0' } }],
+  }, { wasm })).renderView({ ...view, width: 256, height: 256 })).toPng();
+  const buffer = png.slice().buffer;
+  const style = {
+    version: 8 as const, sources: { s: { type: 'raster' as const, tiles: ['t/{z}/{x}/{y}'], tileSize: 512 } },
+    layers: [{ id: 'l', source: 's', type: 'raster' as const }],
+  };
+  for (const Renderer of [WasmRenderer, NodeRenderer]) {
+    const draw = async (body: unknown) =>
+      (await Renderer.init(style, { wasm, loadResource: async () => body as ArrayBuffer })).renderView(view);
+    const expected = (await draw(png)).data;
+    assert.deepEqual([...expected.slice(0, 4)], [0, 170, 0, 255]);
+    assert.deepEqual((await draw(buffer)).data, expected, 'ArrayBuffer');
+    assert.deepEqual((await draw(Buffer.from(png))).data, expected, 'Buffer');
+    assert.equal((await draw(null)).data[3], 0, 'null is a missing tile');
+    for (const [body, name] of [['abc', 'String'], [undefined, 'Undefined'], [new Blob([buffer]), 'Blob'], [new Response('x'), 'Response'], [new DataView(buffer), 'DataView']] as const) {
+      await assert.rejects(draw(body), {
+        name: 'TypeError', message: `loadResource must resolve to a Uint8Array, an ArrayBuffer or null, not ${name} (t/0/0/0)`,
+      });
+    }
   }
 }
 

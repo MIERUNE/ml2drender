@@ -1,0 +1,221 @@
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -27,6 +27,7 @@
+ mod proptests;
+ mod query;
+ mod render;
++mod trial;
+ mod screen;
+ mod sprite;
+ mod sprite_cache;
+--- a/crates/core/src/geojson.rs
++++ b/crates/core/src/geojson.rs
+@@ -68,6 +68,7 @@
+ 
+ #[derive(Clone)]
+ pub struct GeoJsonIndex {
++    trial: Rc<std::cell::OnceCell<crate::trial::Grid>>,
+     features: Rc<Parts>,
+     options: Options,
+     cluster: Option<Rc<crate::supercluster::ClusterIndex>>,
+@@ -247,7 +248,7 @@
+             }
+             Rc::new(crate::supercluster::ClusterIndex::new(points, o))
+         });
+-        GeoJsonIndex { features: Rc::new(features), options, cluster, hidden: None, edits: None }
++        GeoJsonIndex { trial: Default::default(), features: Rc::new(features), options, cluster, hidden: None, edits: None }
+     }
+ 
+     pub fn maxzoom(&self) -> u8 {
+@@ -268,6 +269,30 @@
+                 }
+             }
+             return layer;
++        }
++        let mode = crate::trial::MODE.get();
++        if (4..=5).contains(&mode) {
++            assert!(self.edits.is_none() && self.features[0].is_empty() && self.features[2].is_empty());
++            let rows = &self.features[1];
++            let build = || {
++                let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
++                for f in rows {
++                    assert!(f.min_x == f.max_x && f.min_y == f.max_y);
++                    bounds[0] = bounds[0].min(f.min_x);
++                    bounds[1] = bounds[1].min(f.min_y);
++                    bounds[2] = bounds[2].max(f.max_x);
++                    bounds[3] = bounds[3].max(f.max_y);
++                }
++                crate::trial::Grid::build(rows.len(), bounds, |i| [rows[i].min_x, rows[i].min_y])
++            };
++            let tmp;
++            let grid = if mode == 5 { tmp = build(); &tmp } else { self.trial.get_or_init(build) };
++            let scale = (1u64 << z) as f64;
++            let pad = self.options.buffer / EXTENT;
++            let ids = grid.select([x, y].map(|v| (v as f64 - pad) / scale),
++                                  [x, y].map(|v| (v as f64 + 1. + pad) / scale));
++            crate::trial::COUNT.set(crate::trial::COUNT.get() + ids.len() as u32);
++            return self.tile_features(z, x, y, ids.iter().map(|&i| &rows[i as usize]));
+         }
+         match &self.edits {
+             None => self.tile_features(z, x, y, self.features.iter().flatten()),
+--- a/crates/core/src/render/mod.rs
++++ b/crates/core/src/render/mod.rs
+@@ -2316,6 +2316,10 @@
+     /// Filter at the tile's zoom and sort by `sort_key_prop` if set.
+     /// Each bucket reads the selected geometry in the form it needs.
+     pub fn bucket_features(&self, layer: &Layer, tf: &TileFeatures, sort_key_prop: Option<&str>) -> Vec<BucketFeature> {
++        self.trial_features(layer, tf, sort_key_prop, None)
++    }
++
++    fn trial_features(&self, layer: &Layer, tf: &TileFeatures, sort_key_prop: Option<&str>, candidates: Option<&[u32]>) -> Vec<BucketFeature> {
+         if tf.layer.features.is_empty() {
+             return Vec::new();
+         }
+@@ -2366,7 +2370,10 @@
+             });
+             result.features_for(batch)
+         });
+-        if let Some(indices) = matched {
++        if let Some(ids) = candidates {
++            assert!(matched.is_none());
++            for &i in ids { prepare(i as usize, false); }
++        } else if let Some(indices) = matched {
+             for &index in indices {
+                 prepare(index, true);
+             }
+@@ -3768,7 +3775,42 @@
+     };
+     let mut batches = Vec::new();
+     for tf in tiles {
+-        let features = ctx.bucket_features(layer, tf, Some("circle-sort-key"));
++        let mode = crate::trial::MODE.get();
++        let candidates = if (1..=3).contains(&mode) {
++            // Only for these controlled fixtures, with 3px circles and no translation.
++            assert!(ctx.transform.warp().is_none() && ctx.transform.bearing_rad == 0. && tf.layer.extent == 8192);
++            let origin = ctx.tile_origin(&tf.tile);
++            let local = |p| {
++                let w = ctx.transform.screen_to_world(p);
++                [0, 1].map(|i| (w[i] - origin[i]) * EXTENT / ctx.tile_px(&tf.tile))
++            };
++            let [x0, y0, x1, y1] = target.clip.map(|v| v as f64);
++            let lo = local([x0 - 4., y0 - 4.]);
++            let hi = local([x1 + 4., y1 + 4.]);
++            let n = tf.layer.features.len();
++            let point = |i: usize| {
++                let points = tf.layer.features[i].geometry.points();
++                assert_eq!(points.len(), 1);
++                points[0].map(f64::from)
++            };
++            let inside = |i| {
++                let [x,y] = point(i);
++                lo[0] <= x && x <= hi[0] && lo[1] <= y && y <= hi[1]
++            };
++            let ids = if mode == 1 {
++                (0..n).filter(|&i| inside(i)).map(|i| i as u32).collect::<Vec<_>>()
++            } else {
++                let build = || crate::trial::Grid::build(n, [0., 0., EXTENT, EXTENT], point);
++                let grid = if mode == 3 { Rc::new(build()) }
++                    else { tf.bucket_keyed(BucketKey::geometry(layer, ctx), build) };
++                let mut ids = grid.select(lo, hi);
++                ids.retain(|&i| inside(i as usize));
++                ids
++            };
++            crate::trial::COUNT.set(crate::trial::COUNT.get() + ids.len() as u32);
++            Some(ids)
++        } else { None };
++        let features = ctx.trial_features(layer, tf, Some("circle-sort-key"), candidates.as_deref());
+         if features.is_empty() {
+             continue;
+         }
+--- /dev/null
++++ b/crates/core/src/trial.rs
+@@ -0,0 +1,76 @@
++// Temporary single-point benchmark only. No production API.
++use std::cell::Cell;
++thread_local! {
++    pub static MODE: Cell<u32> = const { Cell::new(0) };
++    pub static COUNT: Cell<u32> = const { Cell::new(0) };
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn trial_mode(mode: u32) -> u32 {
++    MODE.set(mode);
++    COUNT.replace(0)
++}
++
++const N: usize = 32;
++pub struct Grid {
++    origin: [f64; 2],
++    scale: [f64; 2],
++    offsets: Vec<u32>,
++    rows: Vec<u32>,
++}
++
++impl Grid {
++    pub fn build(n: usize, limits: [f64; 4], point: impl Fn(usize) -> [f64; 2]) -> Self {
++        let mut grid = Self {
++            origin: [limits[0], limits[1]],
++            scale: std::array::from_fn(|i| N as f64 / (limits[i + 2] - limits[i]).max(1e-12)),
++            offsets: vec![0; N * N + 1],
++            rows: vec![0; n],
++        };
++        let mut keys = Vec::with_capacity(n);
++        for i in 0..n {
++            let [x, y] = grid.cell(point(i));
++            let key = y * N + x;
++            keys.push(key as u16);
++            grid.offsets[key] += 1;
++        }
++        let mut sum = 0;
++        for end in &mut grid.offsets {
++            sum += *end;
++            *end = sum;
++        }
++        for (i, key) in keys.into_iter().enumerate().rev() {
++            let offset = &mut grid.offsets[key as usize];
++            *offset -= 1;
++            grid.rows[*offset as usize] = i as u32;
++        }
++        grid
++    }
++
++    fn cell(&self, p: [f64; 2]) -> [usize; 2] {
++        std::array::from_fn(|i| (((p[i] - self.origin[i]) * self.scale[i]) as usize).min(N - 1))
++    }
++
++    pub fn select(&self, lo: [f64; 2], hi: [f64; 2]) -> Vec<u32> {
++        let [x0, y0] = self.cell(lo);
++        let [x1, y1] = self.cell(hi);
++        let mut bits = vec![0u32; self.rows.len().div_ceil(32)];
++        let mut count = 0;
++        for y in y0..=y1 {
++            let a = self.offsets[y * N + x0] as usize;
++            let b = self.offsets[y * N + x1 + 1] as usize;
++            count += b - a;
++            for &i in &self.rows[a..b] {
++                bits[(i / 32) as usize] |= 1 << (i % 32);
++            }
++        }
++        let mut ids = Vec::with_capacity(count);
++        for (i, mut word) in bits.into_iter().enumerate() {
++            while word != 0 {
++                ids.push(i as u32 * 32 + word.trailing_zeros());
++                word &= word - 1;
++            }
++        }
++        ids
++    }
++}
+--- a/packages/ml2drender/src/index.ts
++++ b/packages/ml2drender/src/index.ts
+@@ -254,6 +254,10 @@
+     module = await bundled;
+   }
+   const instance = await WebAssembly.instantiate(module);
++  // Benchmark only. The untouched reference module has no trial export.
++  if (typeof instance.exports.trial_mode === 'function') {
++    instance.exports.trial_mode(Number(process.env.TRIAL_MODE ?? 0));
++  }
+   return instance.exports as unknown as WasmExports;
+ }
+ 

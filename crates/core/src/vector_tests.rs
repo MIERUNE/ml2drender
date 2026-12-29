@@ -17,6 +17,21 @@ fn tile(ty: mvt::GeomType, path: Vec<[i32; 2]>, props: &[(&str, Value)]) -> Vec<
     }])
 }
 
+/// One tile layer with a feature for each point.
+pub(crate) fn points(layer: &str, points: &[[i32; 2]]) -> Vec<u8> {
+    let feature = |(i, &p): (usize, &[i32; 2])| mvt::Feature {
+        ty: mvt::GeomType::Point,
+        id: Some(mvt::FeatureId::Mvt(i as u64)),
+        geometry: mvt::Geometry::from_paths(vec![vec![p]]),
+        properties: Properties::default(),
+    };
+    mvt::encode(&[mvt::Layer {
+        name: layer.into(),
+        extent: 4096,
+        features: points.iter().enumerate().map(feature).collect(),
+    }])
+}
+
 fn request(r: &Renderer) -> String {
     let needs = r.needs();
     assert_eq!(needs.len(), 1, "{needs:?}");
@@ -401,9 +416,9 @@ fn filters_and_sort_keys_use_wire_id_but_paint_uses_promoted_id() {
         let source = &r.sources["s"];
         let tiles = r.tile_layers(source);
         let (rt, Some(layers), _) = &tiles[0] else { panic!() };
-        assert_eq!(layers[0].features[0].id.as_ref().unwrap().wire_id(), Some(7));
-        let tf =
-            render::TileFeatures { tile: *rt, mask: &render::raster::Mask::empty(), layer: &layers[0], buckets: None };
+        let layer = layers.iter().next().unwrap();
+        assert_eq!(layer.features[0].id.as_ref().unwrap().wire_id(), Some(7));
+        let tf = render::TileFeatures { tile: *rt, mask: &render::raster::Mask::empty(), layer, buckets: None };
         assert_eq!(r.ctx().bucket_features(&r.style.layers[0], &tf, Some("circle-sort-key"))[0].sort_key, 7.);
     }
 }
@@ -428,7 +443,10 @@ fn sparse_parent_is_sliced_to_the_child_and_keeps_cluster_attributes() {
     assert_eq!(rgba.as_chunks::<4>().0[256 * 512 + 256], [0, 255, 0, 255]);
     let tiles = r.tile_layers(&r.sources["s"]);
     assert_eq!(tiles[0].0.canonical, TileId { z: 4, x: 2, y: 2 });
-    assert_eq!(tiles[0].1.as_ref().unwrap()[0].features[0].geometry.to_vec(), vec![vec![[4096, 4096]]]);
+    assert_eq!(
+        tiles[0].1.as_ref().unwrap().iter().next().unwrap().features[0].geometry.to_vec(),
+        vec![vec![[4096, 4096]]]
+    );
 }
 
 #[test]
@@ -768,5 +786,198 @@ fn editing_widens_mvt_key_selection_only_when_needed() {
         let actual = r.render().unwrap();
         assert!(actual == fresh.render().unwrap());
         assert_eq!(actual == initial, rank == 5);
+    }
+}
+
+fn stale(r: &Renderer) -> Vec<String> {
+    r.stale().into_iter().map(|n| n.url).collect()
+}
+
+#[test]
+fn refreshing_a_parent_drops_only_its_slice_tickets() {
+    let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1}},
+        "layers":[{"type":"circle","id":"dots","source":"s","source-layer":"p"}]}"#;
+    // One view straddles two parents at z1. Both contribute slices at z3.
+    let view = View { center: [0., 55.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
+    let mut r = Renderer::new(style, view).unwrap();
+    let bytes = points("p", &[[512, 2560], [3584, 2560]]);
+    for need in r.needs() {
+        r.provide(&need.url, Some(&bytes));
+    }
+    r.render().unwrap();
+    assert_eq!(r.sources["s"].slice_last_used.borrow().len(), 2);
+    r.expire();
+    assert_eq!(stale(&r), ["/1/0/0", "/1/1/0"]);
+    r.provide("/1/0/0", Some(&bytes));
+    // Only the eastern parent still has slices from the current frame.
+    r.trim_tiles(true);
+    assert_eq!(request(&r), "/1/0/0");
+    assert_eq!(stale(&r), ["/1/1/0"]);
+    r.trim_tiles(false);
+    assert!(r.sources["s"].stale_tiles.is_empty());
+}
+
+#[test]
+fn eviction_removes_expiry_markers_with_their_tiles() {
+    let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"type":"circle","id":"dots","source":"s","source-layer":"p"}]}"#;
+    let view = |x| View { pixel_ratio: 0.125, ..View::tile(5, x, 0, 512) };
+    let mut r = Renderer::new(style, view(0)).unwrap();
+    let bytes = points("p", &[[2048, 2048]]);
+    for i in 0..=MAX_CACHED_TILES {
+        r.set_view(view(i as u32));
+        r.provide(&request(&r), Some(&bytes));
+        if i == MAX_CACHED_TILES {
+            r.expire();
+        }
+        r.render().unwrap();
+    }
+    let src = &r.sources["s"];
+    assert_eq!(src.tiles.len(), MAX_CACHED_TILES);
+    assert_eq!(src.stale_tiles.len(), src.tiles.len());
+    assert!(src.tiles.keys().all(|id| src.stale_tiles.contains(id)));
+}
+
+/// A renderer with refreshed content must match a new one, and must never lose the old picture.
+#[test]
+fn expired_resources_stay_until_their_replacement_arrives() {
+    let layers = json!([
+        {"id": "remote", "type": "circle", "source": "v", "source-layer": "p", "paint": {"circle-radius": 12, "circle-color": "red"}},
+        {"id": "points", "type": "circle", "source": "g", "paint": {"circle-radius": 6, "circle-color": "blue"}},
+        {"id": "picture", "type": "raster", "source": "i", "paint": {"raster-opacity": 0.5}}
+    ]);
+    let style = json!({
+        "version": 8, "layers": layers,
+        "sources": {
+            "v": {"type": "vector", "url": "/tj"},
+            "g": {"type": "geojson", "data": "/points"},
+            "i": {"type": "image", "url": "/image", "coordinates": [[0, 60], [60, 60], [60, 0], [0, 0]]}
+        }
+    })
+    .to_string();
+    let view = View::tile(0, 0, 0, 128);
+    let dot = |x| tile(mvt::GeomType::Point, vec![[x, 2048]], &[]);
+    let point = |x: f64| json!({"type": "Point", "coordinates": [x, 0]}).to_string().into_bytes();
+    let image = |c: [u8; 4]| encode_png(&c.repeat(16), 4, 4).unwrap();
+    let tj = |path: &str| json!({"tiles": [path], "maxzoom": 0}).to_string().into_bytes();
+    let load = |files: &[(&str, Vec<u8>)]| {
+        let mut r = Renderer::new(&style, view).unwrap();
+        while !r.needs().is_empty() {
+            for need in r.needs() {
+                r.provide(&need.url, Some(&files.iter().find(|(url, _)| *url == need.url).unwrap().1));
+            }
+        }
+        r
+    };
+    let old = [("/tj", tj("/a")), ("/a", dot(1000)), ("/points", point(-90.0)), ("/image", image([0, 255, 0, 255]))];
+    let new = [("/tj", tj("/b")), ("/b", dot(3000)), ("/points", point(90.0)), ("/image", image([9, 9, 9, 255]))];
+    let (before, after) = (load(&old).render().unwrap(), load(&new).render().unwrap());
+    assert_ne!(before, after);
+
+    let mut r = load(&old);
+    assert_eq!(r.render().unwrap(), before);
+    assert!(stale(&r).is_empty());
+    r.expire();
+    assert!(r.needs().is_empty());
+    assert_eq!(r.render().unwrap(), before);
+    // The document comes first because it can change the tile URLs.
+    assert_eq!(stale(&r), ["/image", "/points", "/tj"]);
+    r.provide("/tj", Some(&new[0].1));
+    assert_eq!(r.render().unwrap(), before);
+    assert_eq!(stale(&r), ["/b", "/image", "/points"]);
+    for (url, bytes) in &new[1..] {
+        r.provide(url, Some(bytes));
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
+    }
+    assert!(stale(&r).is_empty());
+    assert_eq!(r.render().unwrap(), after);
+
+    // An unchanged document keeps its tiles. A style replacement keeps their age.
+    r.expire();
+    r.set_style(&style.replace("red", "lime")).unwrap();
+    r.provide("/tj", Some(&new[0].1));
+    assert!(stale(&r).contains(&"/b".to_owned()));
+    // A different grid cannot reuse them.
+    r.expire();
+    r.provide("/tj", Some(&json!({"tiles": ["/c"], "maxzoom": 0, "scheme": "tms"}).to_string().into_bytes()));
+    assert!(r.needs().iter().any(|n| n.url == "/c"));
+}
+
+/// A tile that was missing can appear, and one that existed can go away.
+#[test]
+fn expired_tiles_follow_changes_in_availability() {
+    let style = json!({
+        "version": 8, "sources": {"r": {"type": "raster", "tiles": ["/{z}/{x}/{y}"], "tileSize": 256}},
+        "layers": [{"id": "r", "type": "raster", "source": "r"}]
+    });
+    let view = View { center: [90.0, 45.0], zoom: 1.0, width: 64, height: 64, ..View::tile(0, 0, 0, 64) };
+    let view = View { tiled: false, zoom: 0.0, ..view };
+    let png = |c: [u8; 4]| encode_png(&c.repeat(16), 4, 4).unwrap();
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    let pixel = |r: &mut Renderer| r.render().unwrap().as_chunks::<4>().0[32 * 64 + 32];
+    let tiles: Vec<String> = r.needs().into_iter().map(|n| n.url).collect();
+    for url in &tiles {
+        r.provide(url, None);
+    }
+    r.provide(&request(&r), Some(&png([255, 0, 0, 255])));
+    assert_eq!(pixel(&mut r), [255, 0, 0, 255]);
+    r.expire();
+    let expired = stale(&r);
+    assert!(tiles.iter().all(|url| expired.contains(url)) && expired.contains(&"/0/0/0".to_owned()));
+    for url in &tiles {
+        r.provide(url, Some(&png([0, 0, 255, 255])));
+    }
+    assert_eq!(pixel(&mut r), [0, 0, 255, 255]);
+    r.expire();
+    assert_eq!(stale(&r).len(), tiles.len());
+    for url in &tiles {
+        r.provide(url, None);
+    }
+    assert_eq!(pixel(&mut r), [255, 0, 0, 255]);
+}
+
+/// A missing ancestor between the wanted tile and the one drawn can appear too.
+#[test]
+fn expired_missing_ancestors_are_requested_again() {
+    let style = json!({
+        "version": 8, "sources": {"r": {"type": "raster", "tiles": ["/{z}/{x}/{y}"], "tileSize": 64}},
+        "layers": [{"id": "r", "type": "raster", "source": "r"}]
+    });
+    let mut r = Renderer::new(&style.to_string(), View::tile(2, 0, 0, 64)).unwrap();
+    let png = |c: [u8; 4]| encode_png(&c.repeat(16), 4, 4).unwrap();
+    while let Some(need) = r.needs().first() {
+        r.provide(&need.url, (need.url == "/0/0/0").then(|| png([255, 0, 0, 255])).as_deref());
+    }
+    assert_eq!(r.render().unwrap()[..4], [255, 0, 0, 255]);
+    r.expire();
+    assert!(stale(&r).contains(&"/1/0/0".to_owned()));
+    r.provide("/1/0/0", Some(&png([0, 0, 255, 255])));
+    assert_eq!(r.render().unwrap()[..4], [0, 0, 255, 255]);
+}
+
+#[test]
+fn a_tile_reloaded_for_export_replaces_what_was_built_from_the_last_one() {
+    let square = |x: i32| vec![[x, 1024], [x + 512, 1024], [x + 512, 1536], [x, 1536], [x, 1024]];
+    for (kind, layer) in [("fill", "p"), ("line", "p"), ("circle", "p")] {
+        let paint = json!({format!("{kind}-color"): ["match", ["get", "c"], "a", "red", "blue"]});
+        let style = json!({"version":8,"sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+            "layers":[{"id":"a","type":kind,"source":"s","source-layer":layer,"paint":paint}]})
+        .to_string();
+        let data = |x: i32, c: &str| tile(mvt::GeomType::Polygon, square(x), &[("c", Value::from(c))]);
+        let view = View::tile(0, 0, 0, 256);
+        let mut r = Renderer::new(&style, view).unwrap();
+        r.provide(&request(&r), Some(&data(512, "a")));
+        let old = r.render().unwrap();
+        // The export needs layers the style does not use, so the tile is requested again.
+        r.set_export_source(Some("s")).unwrap();
+        r.provide(&request(&r), Some(&data(2560, "b")));
+        r.set_export_source(None).unwrap();
+        assert!(r.needs().is_empty());
+        let mut fresh = Renderer::new(&style, view).unwrap();
+        fresh.provide(&request(&fresh), Some(&data(2560, "b")));
+        let expected = fresh.render().unwrap();
+        assert!(old != expected);
+        assert!(r.render().unwrap() == expected, "{kind}");
     }
 }

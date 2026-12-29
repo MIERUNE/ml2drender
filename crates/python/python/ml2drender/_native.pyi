@@ -7,7 +7,7 @@ them; the package's ``MapRenderer`` drives it.
 class Renderer:
     """A style (JSON string) fixed at creation, drawn for a view once the resources it needs are provided.
 
-    Raises ``RuntimeError`` on an invalid style. Not thread-safe: use it from the thread that created it.
+    Raises ``RuntimeError`` on an invalid style. Calls must be exclusive. Only move the core between loops when idle.
     """
 
     def __init__(self, style: str) -> None: ...
@@ -53,21 +53,38 @@ class Renderer:
     def set_ticket(self, ticket: int) -> None:
         """For renders overlapping on one renderer, each with an increasing ticket set before each of its calls:
         tiles needed or provided from now on are kept for render ``ticket``."""
+    def attributions(self) -> list[tuple[str, str]]:
+        """Source IDs and raw attribution HTML for the current view."""
     def needs(self) -> list[str]:
         """URLs still needed before :meth:`render`.
 
         Resources come in stages, each found from the last (style sources, then tiles, then glyph ranges), so repeat
         :meth:`needs` and :meth:`provide` until this is empty.
         """
-    def provide(self, url: str, data: bytes | None) -> None:
+    def provide(self, url: str, data: bytes | None) -> list[tuple[str, str, str]]:
         """The bytes of ``url``, or None for a missing resource (like HTTP 404: a missing vector tile is empty, a
-        missing raster tile is replaced by its parent)."""
+        missing raster tile is replaced by its parent). Returns the URL, kind and message of each resource that could
+        not be read."""
     def render(self, oldest: int) -> bytes:
         """Non-premultiplied RGBA8 pixels of the view, row by row, keeping the tiles of renders with tickets from
         ``oldest`` on (the oldest in progress; 0 for none). Raises ``RuntimeError`` while resources are still
         needed."""
     def export_tile(self, oldest: int) -> bytes:
         """The export source's data in the view's box (an MVT or a PNG), keeping tiles like :meth:`render`."""
+
+def tile_camera(z: int, x: int, y: int, size: int) -> tuple[float, float, float, int, int] | None:
+    """Longitude, normalized Mercator y, zoom and CSS dimensions of an XYZ tile."""
+
+def fit_lng_lat(bbox: tuple[float, float, float, float], size: int) -> tuple[float, float, float, int, int] | None:
+    """Same values as tile_camera for a geographic box, or None for an empty extent."""
+
+def fit_size(dx: float, dy: float, size: int) -> tuple[int, int]:
+    """CSS dimensions of a projected extent with size on the longer side."""
+
+def camera_bbox(
+    x: float, y: float, zoom: float, unit: float, width: int, height: int
+) -> tuple[float, float, float, float]:
+    """Unrotated projected bounds around a CRS point."""
 
 def tile_matrix(
     projjson: str, grid: str, z: int, x: int, y: int

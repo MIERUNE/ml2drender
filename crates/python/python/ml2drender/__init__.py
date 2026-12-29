@@ -6,19 +6,19 @@ Python names; this module is a port of their ``api.ts``.
 
 import asyncio
 import copy
-import functools
 import json
 import math
-import time
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from typing import Any, Literal, NamedTuple
-
-import httpx
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple
 
 from . import _native
+from ._workers import Loader as Loader
+from ._workers import OnResourceError, ResourceFailure, TileRetention, _CoreBox, _CoreState, _CoreView
+from ._workers import RenderPool as _RenderPool
 
 __all__ = [
+    "Attribution",
     "Crs",
     "FeatureState",
     "LngLatBox",
@@ -26,15 +26,13 @@ __all__ = [
     "ProjectedBox",
     "ProjectedRenderer",
     "RenderedImage",
+    "ResourceFailure",
     "SourceTile",
     "Tile",
     "TileMatrixSet",
     "TileRetention",
     "View",
 ]
-
-Loader = Callable[[str], Awaitable[bytes | None]]
-TileRetention = Literal["lru", "parent", "none"]
 
 
 @dataclass(frozen=True)
@@ -56,6 +54,11 @@ class View:
     pixel_ratio: float = 1.0
     margin: int = 0
 
+    @property
+    def pixels(self) -> tuple[int, int]:
+        """Output (width, height) in device pixels after cropping the margin."""
+        return _pixels(*_size(self.width, self.height, self.pixel_ratio))
+
 
 @dataclass(frozen=True)
 class Tile:
@@ -68,6 +71,12 @@ class Tile:
     tile_size: int = 256
     pixel_ratio: float = 1.0
     margin: int = 0
+
+    @property
+    def pixels(self) -> tuple[int, int]:
+        """Output (width, height) on a square grid, in device pixels after cropping the margin.
+        For a non-square grid use :meth:`ProjectedRenderer.tile_pixels`."""
+        return _pixels(*_size(self.tile_size, self.tile_size, self.pixel_ratio))
 
 
 @dataclass(frozen=True)
@@ -84,6 +93,11 @@ class LngLatBox:
     pixel_ratio: float = 1.0
     margin: int = 0
 
+    @property
+    def pixels(self) -> tuple[int, int]:
+        """Output (width, height) in device pixels after fitting in Web Mercator and cropping the margin."""
+        return _fit_lng_lat(self).pixels
+
 
 @dataclass(frozen=True)
 class ProjectedBox:
@@ -91,7 +105,10 @@ class ProjectedBox:
 
     ``bbox`` is (min x, min y, max x, max y) in CRS units (degrees for longlat), easting/longitude first whatever
     the CRS's axis order, with the CRS's y axis up. The image has the box's aspect ratio and ``size`` CSS pixels on
-    its long side. ``pixel_ratio`` and ``margin`` are those of :class:`View`. For a rotated view, use
+    its long side, or is ``width`` x ``height`` CSS pixels (give one or the other). If the aspect ratio of the
+    latter is not the box's, CRS units are scaled differently in x and y: shapes stretch, while line widths,
+    circles, labels, icons and patterns do not. The style's zoom is that of the geometric mean of the two scales.
+    ``pixel_ratio`` and ``margin`` are those of :class:`View`. For a rotated view, use
     :meth:`ProjectedRenderer.render_view`.
 
     Vector layers are drawn with projected vertices; raster, hillshade and color-relief are rendered in Web
@@ -99,9 +116,32 @@ class ProjectedBox:
     """
 
     bbox: tuple[float, float, float, float]
-    size: int
+    size: int | None = None
     pixel_ratio: float = 1.0
     margin: int = 0
+    width: int | None = field(default=None, kw_only=True)
+    height: int | None = field(default=None, kw_only=True)
+
+    def _css_size(self) -> tuple[int, int]:
+        if (self.size is None) == (self.width is None and self.height is None):
+            raise TypeError("a box takes either size, or width and height")
+        if self.size is None:
+            width, height, _ = _size(self.width, self.height, 1.0)
+            return width, height
+        min_x, min_y, max_x, max_y = self.bbox
+        dx, dy = max_x - min_x, max_y - min_y
+        if not (dx > 0 and dy > 0 and math.isfinite(dx) and math.isfinite(dy)):
+            raise ValueError("bbox must be (min_x, min_y, max_x, max_y) with a finite, non-empty area")
+        return _native.fit_size(dx, dy, _long_side(self.size))
+
+    @property
+    def pixels(self) -> tuple[int, int]:
+        """Output (width, height) in device pixels after fitting in CRS units and cropping the margin."""
+        min_x, min_y, max_x, max_y = self.bbox
+        if not (max_x > min_x and max_y > min_y):
+            raise ValueError("bbox must be (min_x, min_y, max_x, max_y) with a non-empty area")
+        width, height = self._css_size()
+        return _pixels(*_size(width, height, self.pixel_ratio))
 
 
 class TileMatrixSet(NamedTuple):
@@ -129,10 +169,12 @@ class Crs:
 
     ``projjson`` is the PROJJSON (a dict) of a geographic or projected CRS (or of a bound or compound CRS of one).
     Supported methods: Transverse Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers Equal Area,
-    Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated),
-    Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical
-    Equal Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth,
-    Winkel Tripel, Miller Cylindrical and PROJ's Geostationary Satellite, without datum shifts.
+    Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak, Colombia Urban,
+    Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal
+    Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel
+    Tripel, Aitoff, Hammer, Eckert IV and VI, Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's
+    Geostationary Satellite, without datum shifts. Coordinates are east and north: negate those of a CRS that counts to
+    the west or south.
 
     ``tile_matrix_set`` is the CRS's tile grid, which a CRS does not have by itself: a :class:`TileMatrixSet` or an
     OGC 2D TileMatrixSet dict. Required by ``render_tile``, ``get_tile`` and ``render_view`` (whose zoom is the
@@ -176,6 +218,14 @@ class SourceTile:
 
 
 @dataclass(frozen=True)
+class Attribution:
+    """A source ID and its original, unsanitized attribution HTML from the style or TileJSON."""
+
+    source: str
+    html: str
+
+
+@dataclass(frozen=True)
 class RenderedImage:
     """A rendered image: ``width`` x ``height`` pixels (CSS pixels times ``pixel_ratio``) of non-premultiplied RGBA8
     ``data``, row by row. The encoders run on a thread without the GIL."""
@@ -183,6 +233,8 @@ class RenderedImage:
     width: int
     height: int
     data: bytes
+    attributions: tuple[Attribution, ...] = ()
+    """One credit per attributed source in first visible layer order, independent of pixel coverage."""
 
     async def to_png(self) -> bytes:
         """Lossless RGBA8 PNG."""
@@ -198,41 +250,6 @@ class RenderedImage:
             raise ValueError("quality must be finite")
         quality = min(100, max(1, _round(quality)))
         return await asyncio.to_thread(_native.encode_jpeg, self.data, self.width, self.height, quality)
-
-
-class _CoreView(NamedTuple):
-    """A Mercator camera, checked, as ``_native.Renderer.set_view`` takes it; ``tiled`` for a tile of the grid."""
-
-    lng: float
-    lat: float
-    zoom: float
-    bearing: float
-    width: int
-    height: int
-    pixel_ratio: float
-    margin: int
-    tiled: bool
-
-
-class _CoreBox(NamedTuple):
-    """A box of a CRS (PROJJSON text) turned around its center by ``bearing``, checked, as
-    ``_native.Renderer.set_projected_view`` takes it."""
-
-    projjson: str
-    bbox: tuple[float, float, float, float]
-    bearing: float
-    width: int
-    height: int
-    pixel_ratio: float
-    margin: int
-    tiled: bool
-
-
-class _CoreState(NamedTuple):
-    """Serialized per-render state overrides (None restores defaults / clears)."""
-
-    global_state: str | None
-    feature_state: str | None
 
 
 def _core_state(
@@ -270,7 +287,6 @@ def _core_state(
     return _CoreState(global_json, feature_json)
 
 
-_MAX_LAT = 85.0511287798066
 _UINT32 = 0xFFFFFFFF
 
 
@@ -304,6 +320,11 @@ def _size(width: int, height: int, pixel_ratio: float) -> tuple[int, int, float]
     return width, height, pixel_ratio
 
 
+def _pixels(width: int, height: int, pixel_ratio: float) -> tuple[int, int]:
+    """Apply the pixel ratio to the already rounded CSS dimensions, excluding the cropped margin."""
+    return _round(width * pixel_ratio), _round(height * pixel_ratio)
+
+
 def _core_view(view: View, tiled: bool) -> _CoreView:
     lng, lat = view.center
     for name, value in (("lng", lng), ("lat", lat), ("zoom", view.zoom), ("bearing", view.bearing)):
@@ -334,67 +355,35 @@ def _tile_view(tile: Tile) -> View:
     z, x, y = tile.z, tile.x, tile.y
     if not _int(z) or not 0 <= z <= 30:
         raise ValueError("z must be an integer in 0..=30")
-    n = 2**z
-    if not _int(x) or not _int(y) or not (0 <= x < n and 0 <= y < n):
-        raise ValueError("x and y must be integers in 0..2^z")
     if not _int(tile.tile_size) or tile.tile_size < 1:
         raise ValueError("tile_size must be a positive integer")
-    lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + 0.5) / n))))
-    return View(
-        center=((x + 0.5) / n * 360 - 180, lat),
-        # MapLibre's zoom puts the world in 512 CSS pixels at zoom 0.
-        zoom=z + math.log2(tile.tile_size / 512),
-        width=tile.tile_size,
-        height=tile.tile_size,
-        pixel_ratio=tile.pixel_ratio,
-        margin=tile.margin,
+    if tile.tile_size > _UINT32:
+        raise ValueError("width must be a positive uint32 integer")
+    camera = (
+        _native.tile_camera(z, x, y, tile.tile_size) if all(_int(v) and 0 <= v <= _UINT32 for v in (x, y)) else None
     )
+    if camera is None:
+        raise ValueError("x and y must be integers in 0..2^z")
+    return _camera_view(camera, tile.pixel_ratio, tile.margin)
 
 
-def _fit_size(dx: float, dy: float, size: int) -> tuple[int, int, float]:
-    """Width and height of a ``dx`` x ``dy`` box with ``size`` on the long side (at least 1 on the short one), and
-    the scale."""
+def _long_side(size: int) -> int:
     if not _int(size) or not 1 <= size <= _UINT32:
         raise ValueError("size must be a positive uint32 integer")
-    long = max(dx, dy)
-    scale = size / long if long > 0 else math.nan
-    # A side that is not finite is left for `_size` to reject.
-    width, height = (max(1, _round(d * scale)) if math.isfinite(d * scale) else d * scale for d in (dx, dy))
-    return width, height, scale
+    return size
 
 
 def _fit_lng_lat(box: LngLatBox) -> View:
-    west, south, east, north = box.bbox
-    if east < west:
-        east += 360
-    south, north = (max(-_MAX_LAT, min(_MAX_LAT, lat)) for lat in (south, north))
-    if not (east > west and north > south):
+    camera = _native.fit_lng_lat(box.bbox, _long_side(box.size))
+    if camera is None:
         raise ValueError("bbox must be (west, south, east, north) with a non-empty area")
-
-    def my(lat: float) -> float:
-        # Web Mercator y in world units (0 at the north edge, 1 at the south edge).
-        return (1 - math.log(math.tan(math.pi / 4 + lat * math.pi / 360)) / math.pi) / 2
-
-    y0, y1 = my(north), my(south)
-    width, height, scale = _fit_size((east - west) / 360, y1 - y0, box.size)
-    lng = (west + east) / 2
-    return View(
-        center=(lng - 360 if lng > 180 else lng, math.degrees(math.atan(math.sinh(math.pi * (1 - (y0 + y1)))))),
-        # `scale` is CSS pixels per world.
-        zoom=math.log2(scale / 512),
-        width=width,
-        height=height,
-        pixel_ratio=box.pixel_ratio,
-        margin=box.margin,
-    )
+    return _camera_view(camera, box.pixel_ratio, box.margin)
 
 
-async def _fetch(client: httpx.AsyncClient, url: str) -> bytes | None:
-    response = await client.get(url)
-    if response.status_code == 404:
-        return None
-    response.raise_for_status()
-    return response.content
+def _camera_view(camera: tuple[float, float, float, int, int], pixel_ratio: float, margin: int) -> View:
+    lng, y, zoom, width, height = camera
+    lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y))))
+    return View((lng, lat), zoom, width, height, pixel_ratio=pixel_ratio, margin=margin)
 
 
 class MapRenderer:
@@ -402,23 +391,43 @@ class MapRenderer:
 
     ``load_resource`` is an async ``load_resource(url)`` returning bytes, or None for a missing resource (HTTP 404);
     its exceptions propagate out of the render. By default resources are fetched with HTTPX, one
-    ``httpx.AsyncClient`` shared by the renders in progress, with redirects enabled; HTTP and network errors other
+    ``httpx.AsyncClient`` shared by renders on the same event loop, with redirects enabled; HTTP and network errors other
     than 404 propagate. URLs are passed through as written in the style; use absolute URLs.
 
     Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept and reused by later renders; the
     first render ``cache_ttl`` seconds or more after they started being kept drops them. 0 disables reuse (and
-    drops each layer bucket once drawn, lowering peak memory), ``math.inf`` never expires. Fetched bytes are not
-    cached.
+    drops each layer bucket once drawn, lowering peak memory), ``math.inf`` never expires. Only overlapping
+    draws can share fetched bytes.
 
     ``cache_tiles`` is the tile retention when the last overlapping render finishes: ``"lru"`` (default) keeps the
     tile cache, ``"parent"`` keeps at most one overzoom vector parent per source, ``"none"`` drops all tiles. The
     last two release layer buckets and keep the style, TileJSON, sprites and glyphs until ``cache_ttl`` expires.
     With ``cache_ttl=0`` everything is dropped, whatever ``cache_tiles`` is.
 
+    ``source_filters`` are filters of vector and GeoJSON sources by source ID. A feature must pass both the source
+    filter and the layer filter. Each filter is evaluated independently. To change the source filter's value between
+    renders, read ``global-state`` and pass ``global_state`` (a default can be declared in the style's ``state``):
+    this rebuilds the layers of the source, but does not load or decode tiles again. A filter is an expression, or
+    one in the older syntax; ``pitch``, ``bearing``, ``distance-from-center`` and ``feature-state`` are not available.
+    Clusters are filtered like other features, once made. IDs the style does not have are ignored.
+    :meth:`ProjectedRenderer.get_tile` and :meth:`ProjectedRenderer.to_style` leave the data and the style as they
+    are.
+
+    ``on_resource_error`` is called on the event loop with a :class:`ResourceFailure` for each downloaded resource that
+    could not be read. The map is still drawn, as if the resource were empty or missing. Raise to fail the renders that
+    wait for it. It is not called for None (HTTP 404) or for downloads that failed. With ``max_workers`` above 1, each
+    worker reads its resources and reports them itself.
+
     Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
-    renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them need is
-    fetched once. Not thread-safe: use it from one thread. Requires asyncio. Decoding and drawing run
-    synchronously on the calling thread; the asynchronous API covers resource I/O and encoding.
+    renderer can overlap on the same asyncio event loop and share in-flight resource requests.
+
+    Native work releases the GIL. By default (``max_workers=0``) it runs on the calling thread. Set
+    ``max_workers=1`` to keep the event loop responsive or use a larger integer to draw in parallel.
+    The limit applies per renderer per loop, using the loop's default executor. Each worker keeps
+    its own decoded resources. Cancellation waits for a running native operation to finish.
+
+    Concurrent event loops use independent cores and HTTP clients. Idle cores can be reused on any
+    thread. A custom loader runs on the calling event loop and must support all calling loops.
     """
 
     def __init__(
@@ -426,7 +435,11 @@ class MapRenderer:
         style: dict[str, Any],
         load_resource: Loader | None = None,
         cache_ttl: float = 300.0,
+        *,
         cache_tiles: TileRetention = "lru",
+        source_filters: Mapping[str, Any] | None = None,
+        max_workers: int = 0,
+        on_resource_error: OnResourceError | None = None,
     ) -> None:
         if not isinstance(style, dict) or not isinstance(style.get("layers"), list):
             raise TypeError("style must be a dict with a layers list")
@@ -434,22 +447,15 @@ class MapRenderer:
             _nonnegative(cache_ttl, "cache_ttl")
         if cache_tiles not in ("lru", "parent", "none"):
             raise TypeError("cache_tiles must be 'lru', 'parent' or 'none'")
-        self._style_json = json.dumps(style)
-        # A snapshot, for `to_style`.
-        self._style = copy.deepcopy(style)
-        self._load = load_resource
-        self._ttl = cache_ttl
-        self._tiles = cache_tiles
-        # The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
-        # `_OVERLAP_RENDERS` renders).
-        self._current: _Slot | None = None
-        # Tickets of the renders in progress, increasing (a dict keeps their order): the core keeps the tiles they
-        # need.
-        self._tickets: dict[int, None] = {}
-        self._last_ticket = 0
-        # The default loader's client, shared by the renders in progress.
-        self._client: httpx.AsyncClient | None = None
-        self._running = 0
+        if not _int(max_workers) or max_workers < 0:
+            raise ValueError("max_workers must be a non-negative integer")
+        if source_filters is not None and not isinstance(source_filters, Mapping):
+            raise TypeError("source_filters must be a mapping of filters by source ID")
+        filters = {"ml2drender:source-filters": dict(source_filters)} if source_filters else {}
+        self._pool = _RenderPool(
+            json.dumps(style | filters), load_resource, cache_ttl, cache_tiles, max_workers, on_resource_error
+        )
+        self._style = copy.deepcopy(style)  # Snapshot for to_style, without renderer options.
 
     async def render_view(
         self,
@@ -497,157 +503,9 @@ class MapRenderer:
         return ProjectedRenderer(self, crs)
 
     async def _draw(self, view: _CoreView | _CoreBox, state: _CoreState) -> RenderedImage:
-        data = await self._run(view, None, state)
-        width, height = (_round(side * view.pixel_ratio) for side in (view.width, view.height))
-        return RenderedImage(width, height, data)
-
-    async def _run(
-        self,
-        view: _CoreView | _CoreBox,
-        source: str | None,
-        state: _CoreState | None = None,
-    ) -> bytes:
-        slot = self._acquire()
-        native = slot.native
-        self._last_ticket += 1
-        ticket = self._last_ticket
-        self._tickets[ticket] = None
-        self._running += 1
-        try:
-            load = self._load
-            if load is None:
-                if self._client is None:
-                    self._client = httpx.AsyncClient(follow_redirects=True)
-                load = functools.partial(_fetch, self._client)
-            # Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents. Other renders
-            # move the core's view while this one awaits resources, so each round sets it again.
-            round = 0
-            while True:
-                if isinstance(view, _CoreBox):
-                    native.set_projected_view(*view)
-                else:
-                    native.set_view(*view)
-                native.set_global_state(None if state is None else state.global_state)
-                native.set_feature_states(None if state is None else state.feature_state)
-                native.set_export_source(source)
-                native.set_ticket(ticket)
-                urls = native.needs()
-                if not urls:
-                    break
-                if round >= 32:
-                    raise RuntimeError("resource requests did not settle")
-                loads = [self._share_load(slot, url, ticket, load) for url in urls]
-                try:
-                    # Unlike gather, wait leaves the loads running when this render is cancelled.
-                    done, _ = await asyncio.wait([s.task for s in loads], return_when=asyncio.FIRST_EXCEPTION)
-                    for task in done:
-                        task.result()
-                except BaseException:
-                    # Cancel the loads no other render waits for, and wait for them.
-                    abandoned = []
-                    for shared in loads:
-                        shared.waiters -= 1
-                        if shared.waiters == 0:
-                            if slot.pending.get(shared.url) is shared:
-                                del slot.pending[shared.url]
-                            shared.task.cancel()
-                            abandoned.append(shared.task)
-                    await asyncio.gather(*abandoned, return_exceptions=True)
-                    raise
-                round += 1
-            # Keep the tiles of every render in progress (the first ticket is the oldest).
-            oldest = next(iter(self._tickets))
-            return native.export_tile(oldest) if source is not None else native.render(oldest)
-        except BaseException:
-            # A core whose call failed may be inconsistent: later renders get a new one.
-            if self._current is slot:
-                self._current = None
-            raise
-        finally:
-            del self._tickets[ticket]
-            self._release(slot)
-            self._running -= 1
-            if self._running == 0 and self._client is not None:
-                client, self._client = self._client, None
-                await client.aclose()
-
-    @staticmethod
-    def _share_load(slot: "_Slot", url: str, ticket: int, load: Loader) -> "_Load":
-        """The load of ``url`` into ``slot``'s core, shared by the renders that need it. It is provided once, for
-        the newest of them, so that the core keeps it until they have all drawn."""
-        shared = slot.pending.get(url)
-        if shared is not None:
-            shared.ticket = max(shared.ticket, ticket)
-            shared.waiters += 1
-            return shared
-        shared = _Load(url, ticket)
-
-        async def complete() -> None:
-            try:
-                data = await load(url)
-                slot.native.set_ticket(shared.ticket)
-                slot.native.provide(url, data)
-            finally:
-                if slot.pending.get(url) is shared:
-                    del slot.pending[url]
-
-        shared.task = asyncio.create_task(complete())
-        slot.pending[url] = shared
-        return shared
-
-    def _acquire(self) -> "_Slot":
-        """The current core, replaced once older than the cache TTL. With a TTL of 0, renders that overlap share one
-        (up to ``_OVERLAP_RENDERS``), dropped when the last of them ends."""
-        now = time.monotonic()
-        slot = self._current
-        if slot is not None and (
-            slot.uses >= _OVERLAP_RENDERS if self._ttl == 0 else now - slot.created_at >= self._ttl
-        ):
-            slot = self._current = None
-        if slot is None:
-            native = _native.Renderer(self._style_json)
-            if self._ttl == 0 or self._tiles != "lru":
-                # A core that discards buckets after each render drops them as soon as they are drawn.
-                native.set_keep_buckets(False)
-            slot = self._current = _Slot(native, now)
-        slot.active += 1
-        slot.uses += 1
-        return slot
-
-    def _release(self, slot: "_Slot") -> None:
-        slot.active -= 1
-        if slot.active != 0 or self._current is not slot:
-            return
-        if self._ttl == 0:
-            self._current = None
-        elif self._tiles != "lru":
-            slot.native.trim_tiles(self._tiles == "parent")
-
-
-# Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.
-_OVERLAP_RENDERS = 16
-
-
-class _Load:
-    """A load shared by renders; ``ticket`` is the newest of them."""
-
-    def __init__(self, url: str, ticket: int) -> None:
-        self.url = url
-        self.ticket = ticket
-        self.waiters = 1
-        self.task: asyncio.Task[None]
-
-
-class _Slot:
-    """A core and the loads in flight for it."""
-
-    def __init__(self, native: _native.Renderer, created_at: float) -> None:
-        self.native = native
-        self.created_at = created_at
-        # Renders using it, and renders that have used it.
-        self.active = 0
-        self.uses = 0
-        self.pending: dict[str, _Load] = {}
+        data, attributions = await self._pool.run(view, None, state)
+        width, height = _pixels(view.width, view.height, view.pixel_ratio)
+        return RenderedImage(width, height, data, tuple(Attribution(*entry) for entry in attributions))
 
 
 class ProjectedRenderer:
@@ -663,6 +521,7 @@ class ProjectedRenderer:
         if isinstance(grid, TileMatrixSet):
             grid = {"origin": list(grid.origin), "extentAtZoom0": grid.extent_at_zoom0}
         self._grid = None if grid is None else json.dumps(grid)
+        self._unit_at_zoom_zero: float | None = None
 
     def _tile(self, z: int, x: int, y: int) -> tuple[tuple[float, float, float, float], float, float]:
         """Tile z/x/y of the grid (0/0/0 for the grid's scale only): its box, aspect and units per CSS pixel."""
@@ -684,12 +543,24 @@ class ProjectedRenderer:
     ) -> RenderedImage:
         """Fetch required resources and return a new RGBA image of ``box.bbox`` (CRS units). Raises
         ``RuntimeError`` for a CRS the renderer does not support."""
-        min_x, min_y, max_x, max_y = box.bbox
-        width, height, _ = _fit_size(max_x - min_x, max_y - min_y, box.size)
+        width, height = box._css_size()
         return await self._renderer._draw(
             _core_box(self._projjson, box.bbox, width, height, box.pixel_ratio, box.margin),
             _core_state(global_state, feature_state),
         )
+
+    def _tile_box(self, tile: Tile) -> _CoreBox:
+        if not _int(tile.tile_size) or tile.tile_size < 1:
+            raise ValueError("tile_size must be a positive integer")
+        bbox, aspect, _ = self._tile(tile.z, tile.x, tile.y)
+        height = max(1, _round(tile.tile_size * aspect))
+        return _core_box(self._projjson, bbox, tile.tile_size, height, tile.pixel_ratio, tile.margin, tiled=True)
+
+    def tile_pixels(self, tile: Tile) -> tuple[int, int]:
+        """Output (width, height) in device pixels for this grid, including non-square OGC tiles.
+        Uses the same grid and tile checks as :meth:`render_tile` without fetching resources or drawing."""
+        view = self._tile_box(tile)
+        return _pixels(view.width, view.height, view.pixel_ratio)
 
     async def render_tile(
         self,
@@ -702,11 +573,7 @@ class ProjectedRenderer:
         grid's tiles are (square in a :class:`TileMatrixSet`). Zoom levels and ranges of ``z``, ``x`` and ``y`` are
         the grid's. Labels are placed so that tiles rendered separately join, as in :meth:`MapRenderer.render_tile`.
         Raises ``TypeError`` without a ``tile_matrix_set`` and ``ValueError`` for a tile not of the grid."""
-        if not _int(tile.tile_size) or tile.tile_size < 1:
-            raise ValueError("tile_size must be a positive integer")
-        bbox, aspect, _ = self._tile(tile.z, tile.x, tile.y)
-        height = max(1, _round(tile.tile_size * aspect))
-        view = _core_box(self._projjson, bbox, tile.tile_size, height, tile.pixel_ratio, tile.margin, tiled=True)
+        view = self._tile_box(tile)
         return await self._renderer._draw(view, _core_state(global_state, feature_state))
 
     async def render_view(
@@ -719,7 +586,7 @@ class ProjectedRenderer:
         """:meth:`render` of MapLibre GL JS's camera in the CRS (registered with ``addProjection``): ``center`` in
         degrees, a tile of the grid's first level (tile 0/0/0 of a :class:`TileMatrixSet`) 512 CSS pixels wide at
         zoom 0, turned around ``center`` by ``bearing``. Raises ``TypeError`` without a ``tile_matrix_set`` and
-        ``ValueError`` for a center outside the CRS."""
+        ``ValueError`` for a center outside the CRS or a zoom that produces an empty or non-finite box."""
         lng, lat = view.center
         if not all(math.isfinite(v) for v in (lng, lat, view.zoom, view.bearing)):
             raise ValueError("center, zoom and bearing must be finite")
@@ -727,12 +594,16 @@ class ProjectedRenderer:
         if not (math.isfinite(x) and math.isfinite(y)):
             raise ValueError("center is outside the CRS")
         # CRS units per CSS pixel.
-        unit = self._tile(0, 0, 0)[2] / 2**view.zoom
-        w, h = view.width / 2 * unit, view.height / 2 * unit
-        # The box at bearing 0, which the core turns around its center.
+        if self._unit_at_zoom_zero is None:
+            self._unit_at_zoom_zero = self._tile(0, 0, 0)[2]
+        _size(view.width, view.height, view.pixel_ratio)
+        bbox = _native.camera_bbox(x, y, view.zoom, self._unit_at_zoom_zero, view.width, view.height)
+        # At extreme zooms the two projected edges can round to the same coordinate.
+        if bbox[0] >= bbox[2] or bbox[1] >= bbox[3]:
+            raise ValueError("zoom is out of range")
         box = _core_box(
             self._projjson,
-            (x - w, y - h, x + w, y + h),
+            bbox,
             view.width,
             view.height,
             view.pixel_ratio,
@@ -755,7 +626,8 @@ class ProjectedRenderer:
         if not isinstance(tile.source, str) or not tile.source:
             raise TypeError("source must be a source id")
         box = _core_box(self._projjson, self._tile(tile.z, tile.x, tile.y)[0], 512, 512, 1.0, 0)
-        return await self._renderer._run(box, tile.source)
+        data, _ = await self._renderer._pool.run(box, tile.source)
+        return data
 
     def to_style(self, tiles: Callable[[str], str]) -> dict[str, Any]:
         """The style for MapLibre GL JS to draw in the CRS (registered with ``addProjection`` as ``crs.name``) from
@@ -767,8 +639,9 @@ class ProjectedRenderer:
         if not isinstance(name, str) or not name:
             raise TypeError("crs.name is required for to_style")
         style = self._renderer._style
+        given_sources = style.get("sources") or {}
         sources: dict[str, Any] = {}
-        for source_id, source in style["sources"].items():
+        for source_id, source in given_sources.items():
             common: dict[str, Any] = {"tiles": [tiles(source_id)]}
             if source.get("attribution"):
                 common["attribution"] = source["attribution"]
@@ -779,12 +652,25 @@ class ProjectedRenderer:
                 sources[source_id] = {"type": "raster", "tileSize": 512, **common}
             elif kind == "raster-dem":
                 sources[source_id] = {"type": "raster-dem", "tileSize": 512, "encoding": "terrarium", **common}
+        raw_layers = style.get("layers") or []
+        by_id = {
+            layer["id"]: layer for layer in raw_layers if isinstance(layer, dict) and isinstance(layer.get("id"), str)
+        }
+        inherited = ("type", "source", "source-layer", "filter", "layout", "minzoom", "maxzoom")
         layers = []
-        for layer in style["layers"]:
+        for layer in raw_layers:
+            if isinstance(layer, dict) and isinstance(layer.get("ref"), str):
+                parent = by_id.get(layer["ref"])
+                if parent is not None and "ref" not in parent:
+                    resolved = {k: v for k, v in layer.items() if k != "ref"}
+                    for key in inherited:
+                        if key in parent:
+                            resolved[key] = parent[key]
+                    layer = resolved
             source = layer.get("source")
             if not isinstance(source, str):
                 layers.append(layer)
             elif source in sources:
-                geojson = style["sources"][source]["type"] == "geojson"
+                geojson = given_sources[source]["type"] == "geojson"
                 layers.append({**layer, "source-layer": source} if geojson else layer)
         return copy.deepcopy({**style, "projection": {"type": name}, "sources": sources, "layers": layers})

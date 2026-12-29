@@ -32,10 +32,7 @@ pub fn mercator_y(lat: f64) -> f64 {
     (180.0 - (180.0 / PI) * (PI / 4.0 + lat * PI / 360.0).tan().ln()) / 360.0
 }
 
-/// Latitude (degrees) at Mercator y (world = 1), the inverse of `mercator_y`.
-pub fn mercator_lat(y: f64) -> f64 {
-    (PI * (1.0 - 2.0 * y)).sinh().atan().to_degrees()
-}
+pub use ml2d_projection::mercator_lat;
 
 /// Linear X coordinate in unit world space for the built-in `identity` projection (`-90..90` → `0..1`).
 pub fn identity_x(lng: f64) -> f64 {
@@ -53,6 +50,20 @@ pub const MIN_ZOOM: f64 = -2.0;
 /// Highest tile zoom whose world width (`1i32 << z`) fits in a signed 32-bit integer.
 pub const MAX_TILE_ZOOM: u8 = 30;
 
+/// A fixed Mercator world origin in CSS pixels and an absolute device pixel
+/// offset. Keep the two apart until after scaling, including at fractional DPR.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PixelPan {
+    pub origin: [f64; 2],
+    pub offset: [i32; 2],
+}
+
+impl PixelPan {
+    pub fn center(self, ratio: f64) -> [f64; 2] {
+        std::array::from_fn(|i| self.origin[i] + self.offset[i] as f64 / ratio)
+    }
+}
+
 /// Camera for a 2D Web Mercator map: world coordinates are in CSS pixels at `zoom`
 /// (world is `512 * 2^zoom` wide), screen coordinates in device pixels.
 #[derive(Debug, Clone)]
@@ -61,6 +72,7 @@ pub struct Transform {
     pub world_size: f64,
     /// World-pixel position of the screen center.
     pub center: [f64; 2],
+    pub(crate) pan: Option<PixelPan>,
     /// Clockwise camera bearing for style filters, before conversion to screen rotation.
     pub bearing_deg: f64,
     pub bearing_rad: f64,
@@ -109,6 +121,7 @@ impl Transform {
             zoom,
             world_size,
             center: c,
+            pan: None,
             bearing_deg,
             bearing_rad,
             width,
@@ -140,6 +153,7 @@ impl Transform {
             zoom,
             world_size,
             center: c,
+            pan: None,
             bearing_deg,
             bearing_rad,
             width,
@@ -159,6 +173,16 @@ impl Transform {
             Some(w) => w.margin as f64 / self.pixel_ratio,
             None => (self.width - self.viewport_size[0]) / 2.0,
         }
+    }
+
+    /// Round the viewport before adding the integer pixel margins. Converting
+    /// a padded CSS size back to pixels can move an exact half below the tie.
+    pub(crate) fn pixel_size(&self) -> [usize; 2] {
+        if let Some(warp) = &self.warp {
+            return warp.size;
+        }
+        let padding = 2.0 * (self.margin() * self.pixel_ratio).round();
+        self.viewport_size.map(|css| ((css * self.pixel_ratio).round() + padding) as usize)
     }
 
     /// Extend coverage without constraining the camera again or shifting its pixel grid.
@@ -253,6 +277,12 @@ impl Transform {
         if let Some(w) = &self.warp {
             return self.warped_to_screen(w, p);
         }
+        if let Some(pan) = self.pan {
+            return [
+                (p[0] - pan.origin[0] + self.width / 2.) * self.pixel_ratio - pan.offset[0] as f64,
+                (p[1] - pan.origin[1] + self.height / 2.) * self.pixel_ratio - pan.offset[1] as f64,
+            ];
+        }
         let dx = p[0] - self.center[0];
         let dy = p[1] - self.center[1];
         let (s, c) = self.rot[0];
@@ -305,9 +335,8 @@ impl Transform {
         self.covering_tiles_of(z, [0.0, 0.0, w, h], [0.0; 2])
     }
 
-    /// The tiles at zoom `z` under the box `b` ([x0, y0, x1, y1] device pixels), with its world positions
-    /// moved by `shift` (CSS pixels).
-    pub fn covering_tiles_of(&self, z: i32, b: [f64; 4], shift: [f64; 2]) -> Vec<(i32, i32, i32)> {
+    // Comparing two covers does not need the individual tile coordinates.
+    pub(crate) fn tile_bounds(&self, z: i32, b: [f64; 4], shift: [f64; 2]) -> Option<[i64; 4]> {
         let z = z.clamp(0, MAX_TILE_ZOOM as i32);
         let corners = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map(|p| {
             let [x, y] = self.screen_to_world(p);
@@ -322,7 +351,7 @@ impl Transform {
             y1 = y1.max(c[1] * scale);
         }
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-            return Vec::new();
+            return None;
         }
         let n = 1i64 << z;
         let ty0 = (y0.floor() as i64).max(0);
@@ -332,6 +361,14 @@ impl Transform {
         } else {
             (x0.floor() as i64, (x1.ceil() as i64).saturating_sub(1))
         };
+        Some([tx0, ty0, tx1, ty1])
+    }
+
+    /// The tiles at zoom `z` under the box `b` ([x0, y0, x1, y1] device pixels), with its world positions
+    /// moved by `shift` (CSS pixels).
+    pub fn covering_tiles_of(&self, z: i32, b: [f64; 4], shift: [f64; 2]) -> Vec<(i32, i32, i32)> {
+        let Some([tx0, ty0, tx1, ty1]) = self.tile_bounds(z, b, shift) else { return Vec::new() };
+        let n = 1i64 << z.clamp(0, MAX_TILE_ZOOM as i32);
         let mut out = Vec::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {

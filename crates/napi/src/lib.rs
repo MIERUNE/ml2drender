@@ -3,8 +3,10 @@
 //! `render`s. The work (deciding needs, decoding provided resources, drawing, encoding) runs on
 //! libuv's thread pool, so the JavaScript thread stays free and renderers run in parallel.
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
+use ml2drender::IsolatedRenderer;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
@@ -53,30 +55,75 @@ pub struct ProjectedView {
     pub tiled: bool,
 }
 
+thread_local! {
+    static LAST_TILE_MATRIX: RefCell<Option<(String, String, ml2drender::reproject::TileMatrixSet)>> =
+        const { RefCell::new(None) };
+    static LAST_PROJECTION: RefCell<Option<(String, ml2drender::Projection)>> = const { RefCell::new(None) };
+}
+
+fn camera(v: ml2drender::MercatorCamera) -> Vec<f64> {
+    vec![v.lng, v.y, v.zoom, v.width.into(), v.height.into()]
+}
+
+#[napi]
+pub fn tile_camera(z: u32, x: u32, y: u32, size: u32) -> Option<Vec<f64>> {
+    ml2drender::MercatorCamera::checked_tile(z, x, y, size).map(camera)
+}
+
+#[napi]
+pub fn fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> Option<Vec<f64>> {
+    ml2drender::MercatorCamera::fit_lng_lat([west, south, east, north], size).map(camera)
+}
+
+#[napi]
+pub fn fit_size(dx: f64, dy: f64, size: u32) -> Vec<u32> {
+    ml2drender::reproject::ProjectedView::fit_size(dx, dy, size).into()
+}
+
+#[napi]
+pub fn camera_bbox(x: f64, y: f64, zoom: f64, unit: f64, width: u32, height: u32) -> Vec<f64> {
+    ml2drender::reproject::ProjectedView::camera_bbox([x, y], zoom, unit, width, height).into()
+}
+
 /// Tile `z/x/y` of the grid `grid` (JSON text, see `ml2drender::reproject::TileMatrixSet::parse`) of the CRS
 /// `projjson` (PROJJSON text): its box (min x, min y, max x, max y), its height over its width, and the grid's CRS
 /// units per CSS pixel of a camera at zoom 0. Throws for a grid it does not read or a tile not of it.
 #[napi]
 pub fn tile_matrix(projjson: String, grid: String, z: u32, x: u32, y: u32) -> Result<Vec<f64>> {
-    let grid = ml2drender::reproject::TileMatrixSet::parse(&grid, &projjson).map_err(error)?;
-    let (b, aspect) = grid.tile(z, x, y).map_err(error)?;
-    Ok(vec![b[0], b[1], b[2], b[3], aspect, grid.unit_at_zoom0()])
+    LAST_TILE_MATRIX.with_borrow_mut(|last| {
+        if last.as_ref().is_none_or(|(p, g, _)| *p != projjson || *g != grid) {
+            let parsed = ml2drender::reproject::TileMatrixSet::parse(&grid, &projjson).map_err(error)?;
+            *last = Some((projjson, grid, parsed));
+        }
+        let parsed = &last.as_ref().unwrap().2;
+        let (b, aspect) = parsed.tile(z, x, y).map_err(error)?;
+        Ok(vec![b[0], b[1], b[2], b[3], aspect, parsed.unit_at_zoom0()])
+    })
+}
+
+/// Hosts convert many points of one CRS in a row. Parse its definition once.
+fn with_projection<T>(projjson: String, convert: impl FnOnce(&ml2drender::Projection) -> T) -> Result<T> {
+    LAST_PROJECTION.with_borrow_mut(|last| {
+        if last.as_ref().is_none_or(|(key, _)| *key != projjson) {
+            let projection = ml2drender::Projection::parse(&projjson).map_err(error)?;
+            *last = Some((projjson, projection));
+        }
+        Ok(convert(&last.as_ref().unwrap().1))
+    })
 }
 
 /// `[lng, lat]` (degrees) in the CRS `projjson` (PROJJSON text); NaN where the CRS has no point. Throws for a CRS
 /// the core does not support.
 #[napi]
 pub fn project(projjson: String, lng: f64, lat: f64) -> Result<Vec<f64>> {
-    let projection = ml2drender::Projection::parse(&projjson).map_err(error)?;
-    Ok(projection.forward(lng, lat).to_vec())
+    with_projection(projjson, |projection| projection.forward(lng, lat).to_vec())
 }
 
 /// CRS units `[x, y]` → `[lng, lat]` (degrees) in the CRS `projjson` (PROJJSON text); null where the inverse has no
 /// point. Throws for a CRS the core does not support.
 #[napi]
 pub fn unproject(projjson: String, x: f64, y: f64) -> Result<Option<Vec<f64>>> {
-    let projection = ml2drender::Projection::parse(&projjson).map_err(error)?;
-    Ok(projection.inverse([x, y]).map(|ll| ll.to_vec()))
+    with_projection(projjson, |projection| projection.inverse([x, y]).map(|ll| ll.to_vec()))
 }
 
 /// Check an overlay against its own layer, source and state declarations.
@@ -85,8 +132,14 @@ pub fn validate_overlay(style: String) -> Result<()> {
     ml2drender::CompiledStyle::validate_overlay(&style).map_err(error)
 }
 
-fn error(e: ml2drender::Error) -> Error {
-    Error::from_reason(e.to_string())
+/// Check a session's base style. Rendering alone tolerates invalid declarations.
+#[napi]
+pub fn validate_style(style: String) -> Result<()> {
+    ml2drender::CompiledStyle::validate(&style).map_err(error)
+}
+
+fn error(e: impl Into<ml2drender::Error>) -> Error {
+    Error::from_reason(e.into().to_string())
 }
 
 /// Small value copy. Point queries never need to wait for a render on the thread pool.
@@ -123,22 +176,14 @@ impl FeatureIndex {
     }
 }
 
-/// A renderer that moves between threads as a whole.
-struct Movable(ml2drender::Renderer);
-
-// SAFETY: the renderer's `Rc`s and `RefCell`s point only into the renderer itself (the core keeps
-// no thread-locals and only an immutable `OnceLock` static), so it can move to another thread as
-// a whole; the mutex lets one thread use it at a time.
-unsafe impl Send for Movable {}
-
-type Shared = Arc<Mutex<Movable>>;
+type Shared = Arc<Mutex<IsolatedRenderer>>;
 
 /// Runs `f` on the renderer, turning a panic into an error (it must not unwind out of a
 /// thread-pool callback). A renderer that panicked may be inconsistent: the host drops a core
 /// whose operation failed.
-fn with<T>(shared: &Shared, f: impl FnOnce(&mut ml2drender::Renderer) -> T) -> Result<T> {
+fn with<T>(shared: &Shared, f: impl FnOnce(&mut IsolatedRenderer) -> T) -> Result<T> {
     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut guard.0))).map_err(|panic| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut guard))).map_err(|panic| {
         let message =
             panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
         Error::from_reason(format!("renderer panicked: {}", message.unwrap_or_default()))
@@ -149,7 +194,14 @@ fn with<T>(shared: &Shared, f: impl FnOnce(&mut ml2drender::Renderer) -> T) -> R
 /// overlap wait instead of racing.
 #[napi]
 pub struct Renderer {
-    inner: Shared,
+    /// `None` once disposed.
+    inner: Option<Shared>,
+}
+
+impl Renderer {
+    fn shared(&self) -> Result<&Shared> {
+        self.inner.as_ref().ok_or_else(|| Error::from_reason("Renderer has been disposed"))
+    }
 }
 
 #[napi]
@@ -157,28 +209,41 @@ impl Renderer {
     /// The host points it at a view (`set_view` or `set_projected_view`) before the first `needs`.
     #[napi(constructor)]
     pub fn new(style: String) -> Result<Self> {
-        let renderer = ml2drender::Renderer::new(&style, ml2drender::View::tile(0, 0, 0, 256)).map_err(error)?;
-        Ok(Renderer { inner: Arc::new(Mutex::new(Movable(renderer))) })
+        let renderer = IsolatedRenderer::new(&style).map_err(error)?;
+        Ok(Renderer { inner: Some(Arc::new(Mutex::new(renderer))) })
+    }
+
+    /// Free the renderer now rather than when JavaScript collects this handle: V8 does not see the
+    /// memory behind it, so it can put that off for hundreds of renders. A call still on the thread
+    /// pool keeps the renderer until it finishes; later calls throw.
+    #[napi]
+    pub fn dispose(&mut self) {
+        self.inner = None;
     }
 
     #[napi]
     pub fn set_view(&self, view: View) -> Result<()> {
-        with(&self.inner, |r| r.set_view(view.into()))
+        with(self.shared()?, |r| r.set_view(view.into()))
+    }
+
+    #[napi]
+    pub fn attributions(&self) -> Result<String> {
+        with(self.shared()?, |r| r.attributions_json())
     }
 
     #[napi]
     pub fn screen_camera(&self) -> Result<Option<ScreenCamera>> {
-        with(&self.inner, |r| r.screen_camera().map(ScreenCamera))
+        with(self.shared()?, |r| r.screen_camera().map(ScreenCamera))
     }
 
     #[napi]
     pub fn enable_feature_queries(&self) -> Result<()> {
-        with(&self.inner, |r| r.enable_feature_queries())
+        with(self.shared()?, |r| r.enable_feature_queries())
     }
 
     #[napi]
     pub fn take_feature_index(&self) -> Result<FeatureIndex> {
-        with(&self.inner, |r| FeatureIndex(r.take_feature_index()))
+        with(self.shared()?, |r| FeatureIndex(r.take_feature_index()))
     }
 
     /// Draw a box of a CRS instead of a Mercator camera. Fails for a CRS the core does not support.
@@ -189,91 +254,90 @@ impl Renderer {
         let ProjectedView { projjson, bearing, width, height, pixel_ratio, margin, tiled, .. } = view;
         let view =
             ml2drender::reproject::ProjectedView { projjson, bbox, bearing, width, height, pixel_ratio, margin, tiled };
-        with(&self.inner, |r| r.set_projected_view(&view))?.map_err(error)
+        with(self.shared()?, |r| r.set_projected_view(&view))?.map_err(error)
     }
 
     /// The source `export_tile` returns (see `ml2drender::Renderer::set_export_source`); null for none.
     #[napi]
     pub fn set_export_source(&self, source: Option<String>) -> Result<()> {
-        with(&self.inner, |r| r.set_export_source(source.as_deref()))?.map_err(error)
+        with(self.shared()?, |r| r.set_export_source(source.as_deref()))?.map_err(error)
     }
 
     /// Runtime `["global-state", ...]` overrides as a JSON object; null restores style defaults.
     #[napi]
     pub fn set_global_state(&self, json: Option<String>) -> Result<()> {
-        with(&self.inner, |r| r.set_global_state_json(json.as_deref()))?.map_err(error)
+        with(self.shared()?, |r| r.set_global_state_json(json.as_deref()))?.map_err(error)
     }
 
     /// Runtime `["feature-state", ...]` overrides as a JSON array of entries; null clears them.
     #[napi]
     pub fn set_feature_states(&self, json: Option<String>) -> Result<()> {
-        with(&self.inner, |r| r.set_feature_states_json(json.as_deref()))?.map_err(error)
+        with(self.shared()?, |r| r.set_feature_states_json(json.as_deref()))?.map_err(error)
     }
 
     /// Replace or patch feature states against a revision of this renderer.
     #[napi]
     pub fn sync_feature_states(&self, base: u32, json: String) -> Result<u32> {
-        with(&self.inner, |r| r.sync_feature_states_json(base, &json))?.map_err(error)
+        with(self.shared()?, |r| r.sync_feature_states_json(base, &json))?.map_err(error)
     }
 
     /// Apply image metadata and its concatenated bytes as one update.
     #[napi]
     pub fn sync_images(&self, base: u32, json: String, data: Uint8Array) -> Result<u32> {
-        with(&self.inner, |r| r.sync_images_json(base, &json, &data))?.map_err(error)
+        with(self.shared()?, |r| r.sync_images_json(base, &json, &data))?.map_err(error)
     }
 
     /// Replace the style while keeping compatible fetched resources.
     #[napi]
     pub fn set_style(&self, style: String) -> Result<()> {
-        with(&self.inner, |r| r.set_style(&style))?.map_err(error)
+        with(self.shared()?, |r| r.set_style(&style))?.map_err(error)
     }
 
     /// Apply a JSON array of layer edits atomically (see `ml2drender::Renderer::apply_layer_edits_json`).
     #[napi]
     pub fn apply_layer_edits(&self, json: String) -> Result<()> {
-        with(&self.inner, |r| r.apply_layer_edits_json(&json))?.map_err(error)
+        with(self.shared()?, |r| r.apply_layer_edits_json(&json))?.map_err(error)
     }
 
     #[napi]
     pub fn set_ticket(&self, ticket: f64) -> Result<()> {
-        with(&self.inner, |r| r.set_ticket(ticket as u64))
+        with(self.shared()?, |r| r.set_ticket(ticket as u64))
     }
 
     #[napi]
     pub fn set_keep_buckets(&self, keep: bool) -> Result<()> {
-        with(&self.inner, |r| r.set_keep_buckets(keep))
+        with(self.shared()?, |r| r.set_keep_buckets(keep))
     }
 
     /// See `Renderer::trim_tiles`.
     #[napi]
     pub fn trim_tiles(&self, keep_parent: bool) -> Result<()> {
-        with(&self.inner, |r| r.trim_tiles(keep_parent))
+        with(self.shared()?, |r| r.trim_tiles(keep_parent))
     }
 
     /// URLs of the resources still needed before `render`.
     #[napi(ts_return_type = "Promise<string[]>")]
-    pub fn needs(&self) -> AsyncTask<Needs> {
-        AsyncTask::new(Needs(self.inner.clone()))
+    pub fn needs(&self) -> Result<AsyncTask<Needs>> {
+        Ok(AsyncTask::new(Needs(self.shared()?.clone())))
     }
 
-    /// The bytes of `url` (read in place, not copied: don't modify them until this resolves), or
-    /// null for a missing resource (HTTP 404).
-    #[napi(ts_return_type = "Promise<void>")]
-    pub fn provide(&self, url: String, bytes: Option<Uint8Array>) -> AsyncTask<Provide> {
-        AsyncTask::new(Provide { inner: self.inner.clone(), url, bytes })
+    /// Snapshot the bytes of `url` before returning to JS. Null means HTTP 404.
+    #[napi(ts_return_type = "Promise<string | null>")]
+    pub fn provide(&self, url: String, bytes: Option<&[u8]>) -> Result<AsyncTask<Provide>> {
+        Ok(AsyncTask::new(Provide { inner: self.shared()?.clone(), url, bytes: bytes.map(<[u8]>::to_vec) }))
     }
 
     /// RGBA8 pixels, keeping the tiles of renders with tickets from `oldest` on.
     #[napi(ts_return_type = "Promise<Uint8Array>")]
-    pub fn render(&self, oldest: f64) -> AsyncTask<Render> {
-        AsyncTask::new(Render { inner: self.inner.clone(), oldest: oldest as u64, export: false })
+    pub fn render(&self, oldest: f64) -> Result<AsyncTask<Render>> {
+        Ok(AsyncTask::new(Render { inner: self.shared()?.clone(), oldest: oldest as u64, export: false }))
     }
 
     /// The export source's tile (see `ml2drender::Renderer::export_tile`), keeping the tiles of renders with
     /// tickets from `oldest` on.
     #[napi(ts_return_type = "Promise<Uint8Array>")]
-    pub fn export_tile(&self, oldest: f64) -> AsyncTask<Render> {
-        AsyncTask::new(Render { inner: self.inner.clone(), oldest: oldest as u64, export: true })
+    pub fn export_tile(&self, oldest: f64) -> Result<AsyncTask<Render>> {
+        Ok(AsyncTask::new(Render { inner: self.shared()?.clone(), oldest: oldest as u64, export: true }))
     }
 }
 
@@ -295,19 +359,22 @@ impl Task for Needs {
 pub struct Provide {
     inner: Shared,
     url: String,
-    bytes: Option<Uint8Array>,
+    bytes: Option<Vec<u8>>,
 }
 
 impl Task for Provide {
-    type Output = ();
-    type JsValue = ();
+    type Output = Option<String>;
+    type JsValue = Option<String>;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        with(&self.inner, |r| r.provide(&self.url, self.bytes.as_deref()))
+        with(&self.inner, |r| {
+            r.provide(&self.url, self.bytes.as_deref());
+            r.take_failures_json()
+        })
     }
 
-    fn resolve(&mut self, _: Env, _: Self::Output) -> Result<Self::JsValue> {
-        Ok(())
+    fn resolve(&mut self, _: Env, failures: Self::Output) -> Result<Self::JsValue> {
+        Ok(failures)
     }
 }
 
@@ -340,8 +407,8 @@ enum Format {
 }
 
 pub struct Encode {
-    /// Read in place (not copied): the caller must not modify it until the encode resolves.
-    rgba: Uint8Array,
+    /// The worker owns a snapshot. The image remains accessible to JS.
+    rgba: Vec<u8>,
     width: u32,
     height: u32,
     format: Format,
@@ -352,7 +419,7 @@ impl Task for Encode {
     type JsValue = Uint8Array;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let (rgba, w, h) = (&*self.rgba, self.width, self.height);
+        let (rgba, w, h) = (self.rgba.as_slice(), self.width, self.height);
         let format = self.format;
         std::panic::catch_unwind(|| match format {
             Format::Png => ml2drender::encode_png(rgba, w, h),
@@ -368,21 +435,21 @@ impl Task for Encode {
     }
 }
 
-fn encode(rgba: Uint8Array, width: u32, height: u32, format: Format) -> AsyncTask<Encode> {
-    AsyncTask::new(Encode { rgba, width, height, format })
+fn encode(rgba: &[u8], width: u32, height: u32, format: Format) -> AsyncTask<Encode> {
+    AsyncTask::new(Encode { rgba: rgba.to_vec(), width, height, format })
 }
 
 #[napi(ts_return_type = "Promise<Uint8Array>")]
-pub fn encode_png(rgba: Uint8Array, width: u32, height: u32) -> AsyncTask<Encode> {
+pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> AsyncTask<Encode> {
     encode(rgba, width, height, Format::Png)
 }
 
 #[napi(ts_return_type = "Promise<Uint8Array>")]
-pub fn encode_webp(rgba: Uint8Array, width: u32, height: u32) -> AsyncTask<Encode> {
+pub fn encode_webp(rgba: &[u8], width: u32, height: u32) -> AsyncTask<Encode> {
     encode(rgba, width, height, Format::Webp)
 }
 
 #[napi(ts_return_type = "Promise<Uint8Array>")]
-pub fn encode_jpeg(rgba: Uint8Array, width: u32, height: u32, quality: u32) -> AsyncTask<Encode> {
+pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u32) -> AsyncTask<Encode> {
     encode(rgba, width, height, Format::Jpeg(quality.min(100) as u8))
 }

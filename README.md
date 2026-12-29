@@ -1,6 +1,8 @@
 # ml2drender
 
-**A 2D map renderer for MapLibre styles, written in Rust. It needs no GPU.** It compiles to WebAssembly and runs in browsers, Cloudflare Workers, Deno and Node.js. Node-API, Python and Swift (iOS, macOS) bindings are also included.
+**ml2drender is a 2D map renderer for MapLibre styles.** It generates independent still images and supports [declarative interactive maps](#declarative-map-sessions) in JavaScript. Our current focus is a pure Rust software renderer that runs without a GPU. A GPU backend remains a future possibility.
+
+ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Deno and Node.js. Node-API, Python and Swift (iOS, macOS) bindings are also included.
 
 [Live demo](https://kanahiro.github.io/ml2drender/) · [API reference](https://kanahiro.github.io/ml2drender/api/) · [Quick start](#quick-start) · [Projected CRSs](#projected-coordinate-reference-systems) · [Node.js addon](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme) · [Python](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) ([Colab notebook](https://colab.research.google.com/github/Kanahiro/ml2drender/blob/main/examples/python/quickstart.ipynb)) · [Swift](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple#readme)
 
@@ -25,7 +27,7 @@ const image = await renderer.renderView({ center: [139.767, 35.681], zoom: 5, wi
 const png = await image.toPng(); // or image.toWebp(), image.toJpeg(80); raw RGBA in image.data
 ```
 
-The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2drender/wasm/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2drender/wasm/renderer.wasm'` in Cloudflare Workers (Wrangler).
+The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2drender/wasm/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2drender/wasm/renderer.wasm'` in Cloudflare Workers (Wrangler). See the [Workers example](https://github.com/MIERUNE/ml2drender/tree/main/examples/cloudflare-workers) for an offline test and a deployment configuration.
 
 ### Installation
 
@@ -64,6 +66,25 @@ In a browser, the pixels of a `RenderedImage` go straight onto a canvas:
 canvas.getContext('2d')!.putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
 ```
 
+### Filtering a source
+
+`sourceFilters` hides features of a vector or GeoJSON source in every layer, without changing the layers' own filters. The source and layer filters can each use either legacy syntax or expressions. A feature must pass both. For example, draw [OpenHistoricalMap](https://www.openhistoricalmap.org/) in a given year:
+
+```ts
+const renderer = await MapRenderer.init(style, {
+  sourceFilters: {
+    osm: ["all", // the ID of the source in the style
+      ["any", ["!", ["has", "start_decdate"]], ["<=", ["get", "start_decdate"], ["global-state", "year"]]],
+      ["any", ["!", ["has", "end_decdate"]], [">", ["get", "end_decdate"], ["global-state", "year"]]],
+    ],
+  },
+});
+await renderer.renderView(view, { globalState: { year: 1900 } });
+await renderer.renderView(view, { globalState: { year: 1950 } }); // reuses the tiles
+```
+
+Without a value in `globalState` or in the style's `state`, the comparison fails and only undated features are drawn. The filter does not apply to `getTile` and `toStyle`.
+
 ### Images in a projected CRS
 
 ```ts
@@ -75,10 +96,13 @@ const utm = renderer.projected({
 
 await utm.renderView({ center: [139.767, 35.681], zoom: 6, bearing: 30, width: 800, height: 600 }); // a camera
 await utm.render({ bbox: [300_000, 3_900_000, 500_000, 4_100_000], size: 512 });                     // a box in CRS units
+await utm.render({ bbox: [300_000, 3_900_000, 500_000, 4_100_000], width: 800, height: 600 });      // stretched to an image size
 await utm.renderTile({ z: 3, x: 4, y: 2 });                                                         // a tile of the CRS's grid
 ```
 
 `renderView` takes `center` as lng/lat and a zoom of the `tileMatrixSet` grid. It draws the same area as MapLibre GL JS does with that `center`, `zoom` and `bearing` once the CRS is registered with `addProjection`.
+
+`render` keeps the box's aspect ratio with `size`. With `width` and `height`, the image can have another one: shapes stretch, while line widths, circles, labels, icons and patterns do not.
 
 ### MapLibre GL JS in any CRS
 
@@ -116,11 +140,45 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `onInvalidate` | unset | WASM only. Opt into partial non-tiled views while resources load. Schedule a redraw in this callback, including when the camera is stationary. Check `renderer.isLoading` on each frame. After a successful style or layer edit, notifications and queued errors apply only to URLs the current view still needs. Use a persistent renderer per camera with `cache: { ttlMs: Infinity, tiles: "lru" }`. Tile renders still wait for all resources. |
 | `onError` | unset | WASM only. Receive background resource failures in progressive mode. Without this callback, the next progressive render rejects with the first relevant error. |
 | `symbolFadeDuration` | `0` | WASM only. Fade labels and icons between non-tiled views, in milliseconds. Use one persistent renderer per camera with a positive cache TTL. Draw sequentially and request another frame while `renderer.isFading` is true. The first view is settled. Rendering a tile or expiring the cache resets the history. |
-| `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
+| `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| ArrayBuffer \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Any other value rejects the render with a `TypeError`. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
+| `onResourceError` | unset (sessions: `console.warn`) | `({ url, kind, message }) => void`. Receives each downloaded resource that could not be read, such as an HTML page served instead of a tile. The map is still drawn, as if the resource were empty or missing. Throw to fail the renders that wait for it. Not called for `null` or for downloads that failed. |
+| `sourceFilters` | none | Filters of vector and GeoJSON sources by source ID, evaluated independently of each layer's filter. See [Filtering a source](#filtering-a-source). |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
-| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. |
-| `cache.reuseStyle` | `false` | `@ml2drender/wasm` only. Keep the compiled style across resource expiration. With `ttlMs: 0`, renderers using the same WASM module share up to four exact JSON snapshots and their compiled styles, including inline GeoJSON indexes. Fetched resources still expire normally. |
-| `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. A zero TTL always releases fetched resources. |
+| `imageDecoder` | `'auto'` | `@ml2drender/wasm` only. Who decodes WebP and JPEG raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG raster tiles and image sources, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, non-RGB `VideoFrame` formats, and images the browser rejects use WASM in every mode. Other elevation tiles (PNG, JPEG, lossy or extended WebP) and sprites always do. |
+| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session, or a renderer with `onInvalidate`, keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
+| `cache.clock` | `performance.now` | Current time in milliseconds, for resource ages and retry delays. It is separate from the `nowMs` of a render. Inject one to test expiration. |
+| `cache.reuseStyle` | `false` without an explicit cache | Wasm only. Reuse up to four compiled styles per instance within an estimated 32 MiB, including exact JSON keys and inline GeoJSON indexes. An explicit cache enables this within its own budget. Set `false` to opt out for a particular renderer. |
+| `cache.shared` | none | Wasm only, with `ttlMs: 0`. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. |
+| `shared.preloadGlyphs(glyphs, { font, codepoints }, pbf)` | | Add characters to a cache from `createCache()` before text needs them. Choose the set yourself, such as those that earlier draws of the area used. Those absent from the PBF count as missing from the font. |
+| `cache.reuseSprites` | `true` | Wasm only, with `cache.shared`. Set `false` when the loader serves request-specific images under a fixed sprite URL. |
+| `overlapGlyphs` | `false` | Wasm only. Start glyph requests while slower sources are still loading in a blocking draw. The browser demo enables this. Progressive views already react to arrivals. |
+| `localIdeographFontFamily` | `false` | Wasm only. Pass a CSS font family such as `'sans-serif'` to draw Chinese, Japanese and Korean characters with the device's fonts, as GL JS does by default. The browser demo enables this. It avoids most glyph requests on such maps, but the picture depends on the device. Hosts without `OffscreenCanvas` keep downloading. |
+| `localIdeographLang` | page or browser language | Language tag for regional shapes of those characters, such as `'ja'`. |
+| `loadGlyphs` | none | Wasm only. `(requests, signal)` receives the missing characters of a draw as `{ font, codepoints }[]` and returns one glyph PBF (or `null`) for each, in the same order. Without it, glyphs come from `loadResource` in ranges of 256 characters. |
+| `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. At zero TTL, only explicitly shared glyphs and sprite sheets can survive the last render among downloaded resources. |
+
+Create one cache per group of short-lived renderers that can safely reuse the same base styles and receive identical glyph and sprite bytes for a URL. Separate groups when credentials, data versions or virtual resources differ. The loader still owns I/O and response caching.
+
+```ts
+import { createCache, MapRenderer } from '@ml2drender/wasm';
+
+const shared = createCache({ styleBytes: 32 << 20, glyphBytes: 8 << 20, spriteBytes: 8 << 20, maxAgeMs: 300_000 });
+
+async function render(tile: Parameters<MapRenderer['renderTile']>[0]) {
+  const renderer = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0, shared } });
+  try {
+    return await renderer.renderTile(tile);
+  } finally {
+    renderer.dispose();
+  }
+}
+
+// Call shared.clear() on a content change, or shared.dispose() at shutdown.
+```
+
+These are the default budgets per Wasm instance. Set any byte limit to zero to disable that part. Estimated cache size (`shared.size`) excludes temporary allocations and resources still in use. Wasm linear memory can grow beyond the budgets and does not shrink on disposal. The first use after `maxAgeMs` starts fresh. A clear also detaches pending downloads from the new cache. Disposing a cache closes it permanently and allows existing draws to finish. Use `using` in runtimes with `Symbol.dispose`.
+
+For a declarative session pass a stable base as `style` and request-specific content as `overlays` and `images`. The cache never stores composed overlay documents or runtime images. Anything embedded directly in the base JSON, including inline GeoJSON, is part of the cache key. Pass `reuseStyle: false` for one-off documents.
 
 Overlapping views can use different pixel ratios. The renderer loads the regular sprite sheet for ratios up to 1 and the `@2x` sheet for higher ratios. With `'lru'` it can keep both sheets if both are used. With `'parent'` or `'none'` it keeps only the active density after the last draw finishes.
 
@@ -128,9 +186,11 @@ For vector sources with `sparse: true`, a missing tile triggers a search for the
 
 For vector sources with `promoteId`, filters, sort keys and symbol text and icon selection use the original MVT ID. Paint expressions use the promoted ID.
 
-Concurrent requests for the same URL are fetched once. Fetched bytes are not cached: rely on the browser's HTTP cache, or cache inside `loadResource` (for example with the Cache API on Workers).
+Concurrent requests for the same URL on one renderer share a download. Pass the request's `AbortSignal` to `renderTile(tile, { signal })` or `renderView(view, { signal })`. Forward the signal that the renderer supplies to `loadResource` and `loadGlyphs` to your own I/O. Cancelling one draw leaves shared downloads running for other callers.
 
-Renderers with `cache.ttlMs: 0` share one WASM instance per module, and WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
+Try `overlapGlyphs: true` if a vector tile often arrives before a slower source such as hillshade. A custom `loadGlyphs` runs once all tiles with labels have arrived. While that batch is in flight, a TileJSON response can [start dependent tile requests](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#tilejson-arriving-during-a-custom-glyph-batch). It has no effect when the host returns all tiles in one response. For range URLs, a draw temporarily retains up to 32 MiB of early glyph responses (1 MiB with zero TTL) for additional characters in the same ranges. It releases them before drawing. For reuse across draws rely on the browser's HTTP cache or cache inside `loadResource`.
+
+Renderers with `cache.ttlMs: 0` share one WASM instance per module, and WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. With `overlapGlyphs`, a tile drawing alone on its renderer can paint layers below labels while it waits for glyph ranges or a custom glyph batch. This also works with a positive TTL. [One tile per instance](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#one-waiting-output-per-wasm-instance) can hold up to 4 MiB of painted pixels. `renderTile` still returns one complete image. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
 
 ```ts
 import pLimit from 'p-limit';
@@ -148,7 +208,7 @@ including nested changes on reactive proxies. The first submission starts initia
 ```ts
 import { createMapSession, type MapSnapshot } from '@ml2drender/wasm';
 
-const session = createMapSession({ progressive: true });
+const session = createMapSession();
 const context = canvas.getContext('2d')!;
 let scheduled = false;
 let dirty = false;
@@ -185,23 +245,139 @@ await update({ style, view, globalState: { selectedId } });
 ```
 
 - `submit({ style, view, globalState, featureState, images })` publishes one revision, independently of tile loading.
-  Omitted state overrides are cleared. An invalid update leaves the previous revision available.
-  Equal inputs return `unchanged`. A newer input supersedes a pending submission, even when returning
-  to the currently applied value. Equal pending submissions share a promise.
+  Omitted state overrides are cleared. A rejected update leaves the previous revision available.
+  Equal inputs return `unchanged`. A newer valid input supersedes a pending submission, even when returning
+  to the currently applied value. If the newer input is rejected, the last valid submission still applies.
+  Equal pending submissions share a promise.
 - Keep passing the complete `featureState` array. On a warm renderer a session can send just
   the changed features. Omitting a property clears that override and omitting a feature clears
   its state.
+- The base style must be valid. A submission with an unknown property, a value out of range, a missing source
+  or malformed inline GeoJSON is `rejected`, whatever the session showed before. `MapRenderer` skips such
+  declarations instead.
 - Include [scoped overlays](#keep-an-overlay-across-base-style-changes) to keep application layers across base changes.
-- The session batches paint, layout, filter and zoom edits. Structural changes and edits to a style
-  with legacy `ref` layers use the full document. An update during an outstanding draw may start
-  a new renderer so the old download cannot block publication.
+- The session batches layer edits, reordering and source additions or removals. Submit dependent layers and their sources together. Supported sources include vector, raster, raster-dem, image and GeoJSON. Changes to existing source options and structural changes involving legacy `ref` layers can require the full document. An update during an outstanding draw may start a new renderer so the old download cannot block publication.
+- Keep submitting complete inline GeoJSON `FeatureCollection` objects. For sparse changes the session sends only removed IDs and changed or appended features. Give each feature a unique string or safe integer `id`, or use a string `promoteId` property. Numeric `7` and string `"7"` identify the same row. Keep surviving features in order and append new ones at the end. The session replaces the source data for ambiguous IDs, reordering, middle insertions, dense changes, filtering, clustering or generated IDs. Snapshot comparison still scans the array. A new renderer replays the latest complete data.
 - `render(nowMs?)` returns a frame or `undefined` before publication, after disposal or when overtaken.
   `present` returns false for another session's frame, an old revision or an already presented sequence.
-  Pass nondecreasing milliseconds to control Wasm fades. Native renders are static.
-- Wasm's `progressive: true` uses the same cache requirements as `onInvalidate`. Subscribe to redraw
-  as resources arrive. Only `needsRedraw` requests a follow-up animation frame.
+  Pass nondecreasing milliseconds to control Wasm fades and paint transitions. Native renders are static.
+- Changed paint follows the style's `transition` settings, including changes from `globalState` and those
+  submitted with other style changes. A layer whose ID, type or source changes starts with its new paint,
+  as does an update that starts a new renderer.
+  The globe's `atmosphere-blend` (0.8 if `sky` omits it) and the light position transition the same way.
+  Feature state applies at once, as in MapLibre GL JS.
+- A Wasm session draws what has loaded and notifies subscribers as more arrives. `frame.isLoading` tells such
+  a frame from a complete one. Only `needsRedraw` requests a follow-up animation frame. Omitting `nowMs` uses the current time.
+  Pass `progressive: false` for a single complete picture, such as an export. `render` then waits for every
+  resource, so a view that keeps changing overtakes each frame before it is ready, and paint changes at once
+  unless you pass `nowMs`. This is also the default with a cache `onInvalidate` does not support. Native sessions always wait.
+  A failed download goes to the session's `onError` option (`console.error` by default). The session
+  keeps drawing what has loaded with `frame.isLoading` set. Later renders request the resource again,
+  at first after a second and then after a delay that doubles up to a minute. Return `null` from `loadResource` for a tile that does not exist.
+  A resource that arrives but cannot be read goes to `onResourceError` (`console.warn` by default) and is not requested again until it expires.
+- When resources reach `cache.ttlMs`, a Wasm session keeps drawing them, downloads those in view again and notifies
+  subscribers as each one arrives. Transitions and fades continue. If a download fails, the old content stays.
+  The session sets no timers, so a map that nobody redraws does not check for new data.
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
+
+#### Draw on a canvas in the browser
+
+`attachMapCanvas` from `@ml2drender/wasm` replaces the drawing loop above. It also adds pan, zoom and rotation
+by pointer, touch, wheel and keyboard. Your application still owns the view and submits every change.
+Give the canvas a size in CSS.
+
+```ts
+import { attachMapCanvas, createMapSession, type View } from '@ml2drender/wasm';
+
+const session = createMapSession();
+let view: View = { center: [139.7, 35.7], zoom: 9, width: 1, height: 1 };
+
+async function setView(next: View) {
+  view = next;
+  const result = await session.submit({ style, view });
+  if (result.status === 'rejected') console.error(result.diagnostics);
+}
+
+const map = attachMapCanvas(session, canvas, {
+  getView: () => view,
+  onViewChange: setView,
+  onResize: size => setView({ ...view, ...size }), // Also called once at the start.
+});
+// In component cleanup, call map.dispose() and session.dispose().
+```
+
+Return the view you submitted last from `getView`. Without it, gestures start from the last displayed frame,
+which can still have the size from before a resize. Leave out `onViewChange` for a map without navigation.
+
+Set `pixelPan: true` in `attachMapCanvas` to reuse pixels during north-up Mercator drags and inertia.
+The application still receives the exact requested view. While moving, the displayed center can differ
+by up to half an output pixel per axis. Use the presented map for picking and projection. The controller
+redraws at the exact center when motion ends. If every symbol layer is above the vector layers,
+the renderer can reuse one extra RGBA image (up to 64 MiB) and rebuild the picking index for
+the displayed view. Styles with geometry above symbols keep the exact center throughout the drag.
+So do images larger than 16,777,216 output pixels, such as 3840 × 2160 CSS pixels at a pixel ratio of 2.
+See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
+
+#### Skip unchanged sources
+
+Pass `sourceVersions: { points: version }` on a snapshot or an individual overlay to skip
+scanning a large source. The session compares each token with the previous submission for
+the same scope and source ID, including a submission still waiting to apply. Removing the
+source or omitting its token interrupts reuse. Other sources keep their usual capture rules.
+
+A matching token reuses the entire captured source, even if you pass a new object. Change
+the token whenever the data or source options change. If a component can remount between
+submissions, a fresh `Symbol()` per data version avoids collisions with a restarted local
+counter. Keep the same symbol while the source stays unchanged. Strings and finite numbers
+also work. With `immutable: true`, changing the token alone cannot signal an in-place edit.
+Replace changed objects and arrays all the way up to the snapshot.
+
+When submitting from a reactive effect, read the token from reactive state and update
+it together with the data. A skipped source may no longer register its nested properties
+as dependencies of the effect.
+
+With the experimental `createWorkerSession` proxy, the first submission sends the source
+to the worker. Once the worker confirms it, pans and other updates with the same token
+skip copying that source across the message port. This also works during a burst of
+updates if every intervening submission keeps the source and token in the same scope.
+
+While a worker submission is pending, `presentFrame` and `present` return `false` without
+drawing. The previous display remains queryable. If a frame was skipped, the proxy
+notifies `subscribe` listeners once the submissions settle, even if the last declaration
+was rejected or unchanged. Hosts with their own draw loop can render again on that signal.
+
+#### Keep valid overlays while editing a style
+
+By default, a bad overlay rejects the entire submission. For an editor where a broken
+paint expression should still allow panning, use the following option.
+
+```ts
+const session = createMapSession({ overlayErrorPolicy: 'retain-last-valid' });
+const result = await session.submit(snapshot);
+if ('diagnostics' in result) {
+  for (const issue of result.diagnostics) {
+    console.warn(issue.scope, issue.recovery, issue.path, issue.message);
+  }
+}
+```
+
+The session validates changed overlays separately and applies the resulting map in one
+revision. A scoped style or state validation error reports `code: 'invalid'` and either
+`recovery: 'retained'` (reuse that scope's last applied style, anchor and state) or
+`'omitted'` (no compatible applied version). When a borrowed base source changes, the
+previous overlay must still be valid with the new source. For example, a circle layer
+cannot survive a switch from GeoJSON to raster under the same source ID.
+Overlay order follows the new declaration. An unchanged
+effective map returns `unchanged` with the current diagnostics. A corrected scope takes
+effect on the next valid submission. Removing a scope forgets its previous content.
+
+Missing sources still suspend their layers. Invalid base styles, ambiguous scopes,
+capture errors such as non-finite numbers, and failures of the combined map still reject
+the whole submission. Separate validation can add work when changing large inline sources.
+If style validation fails, the session reuses that result while the style and its borrowed base sources stay unchanged.
+It still checks overlay placement and state on each retry.
+Give its large sources version tokens to skip scanning them too.
 
 #### Declare runtime images
 
@@ -310,10 +486,47 @@ Both packages work with explicit timestamps, including offline rendering.
 Camera commands stay outside `MapSnapshot` so resubmitting state never
 restarts an animation.
 
+#### Prepare a frame asynchronously
+
+Use the experimental `DisplaySession` interface when presentation needs a preparation step. A `DisplayFrame`
+exposes its requested `view`, physical `width` and `height`, `attributions`, `isLoading` and
+`needsRedraw` without accessing pixels. Call `readImage()` when the consumer needs RGBA.
+Both software bindings also expose the same image synchronously as `frame.image` on `MapFrame`.
+They already produce RGBA during rendering. Reading the image again shares its pixel buffer.
+
+For example, prepare an image bitmap before updating a browser canvas. Another frame may
+overtake this one during either await. `presentFrame` checks freshness immediately before
+calling the synchronous callback and skips it if the frame is stale.
+Submitting a new view also makes it stale. If the view changes faster than frames can be drawn and prepared,
+such as during a drag, this example shows nothing until the changes stop. Use `present` for interactive maps.
+
+```ts
+import type { DisplaySession } from '@ml2drender/wasm';
+
+async function drawBitmap(session: DisplaySession, context: ImageBitmapRenderingContext) {
+  const frame = await session.render();
+  if (!frame) return false;
+  const { data, width, height } = await frame.readImage();
+  const bitmap = await createImageBitmap(new ImageData(data, width, height));
+  try {
+    return session.presentFrame(frame, () => {
+      context.transferFromImageBitmap(bitmap);
+    });
+  } finally {
+    bitmap.close();
+  }
+}
+```
+
+Keep all asynchronous work outside the callback. `presentFrame` rejects a returned promise.
+The original `present(frame, draw)` ignores the return value of `draw` and never waits for it.
+A synchronous throw leaves the previous camera
+and hit index available. The session cannot undo changes the callback already made to the canvas.
+
 #### Read the displayed map
 
 Use `session.presented` for clicks and markers. It changes after a successful synchronous
-`present(frame, draw)`. A new submission or a finished render can leave the old map on screen.
+`present(frame, draw)` or `presentFrame(frame, commit)`. A new submission or a finished render can leave the old map on screen.
 The store returns `undefined` before the first presentation and after disposal.
 
 ```ts
@@ -336,6 +549,10 @@ to `view.width` × `view.height`. The camera accounts for pixel ratio, cropped m
 zoom limits and the style's evaluated projection. Mercator preserves explicit longitude wraps.
 An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
 return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
+
+The displayed map also has the `attributions` and `isLoading` of its frame. Use them for a credit line
+that matches the picture and for a loading indicator. See [source attribution](#source-attribution) before
+inserting the HTML. `isLoading` stays true after a failed download.
 
 React can read `useSyncExternalStore(subscribe, getSnapshot)`. In Svelte, bind
 `const presented = session.presented` and read `$presented` in markup.
@@ -435,11 +652,17 @@ await session.submit({ style: nightStyle, view, overlays: [pins] });
 await session.submit({ style: nightStyle, view }); // Remove the overlay and its state.
 ```
 
-- `beforeId` names a base layer. Fragments at the same anchor follow array order.
-  A missing anchor moves the fragment to the end until the anchor returns.
-- A layer can refer only to local sources and local `ref` parents. A missing local
-  source suspends its layers with diagnostics. Supplying the source activates them.
-  Duplicate scopes, duplicate local layer IDs and invalid overlay expressions reject the update.
+- `beforeId` names a base layer, or `slot` names an anchor defined on `MapSnapshot.slots`
+  (a base layer ID or a list of candidate IDs tried in order). Specify either `slot` or
+  `beforeId`, not both. Fragments at the same resolved anchor follow array order. A missing
+  slot or anchor moves the fragment to the end until it returns.
+- By default a layer refers only to local sources and local `ref` parents. Pass
+  `baseSources: ['openmaptiles']` to let overlay layers read declared base sources without
+  copying them (names cannot collide with local sources, and `overlay.featureState` remains
+  scoped). A missing local or declared base source suspends its layers with diagnostics until
+  the source appears. Duplicate scopes always reject the update. Duplicate local layer IDs and
+  invalid expressions reject it by default. Editors can
+  [recover individual overlays](#keep-valid-overlays-while-editing-a-style).
 - Top-level overrides affect the base. Each overlay has its own `globalState` and
   `featureState`. Omitting a global override restores the local default.
   All fragments share the base projection, glyphs, sprites and
@@ -460,7 +683,7 @@ Each one fetches what it needs and resolves to a `RenderedImage` of all the styl
 
 All of them also accept two options:
 
-- `pixelRatio` (default 1): the output has CSS px × `pixelRatio` pixels.
+- `pixelRatio` (default 1): the output has CSS px × `pixelRatio` pixels. `@ml2drender/wasm` draws at most 2^29 − 1 pixels, about 23170 × 23170. Projected views are limited to 16384 pixels on each side, margin included.
 - `margin` (default 0): extra CSS px drawn on every side and then cropped, so that labels near the edge are placed as in a larger map. `renderTile` does not need it.
 
 The `renderTile` methods place labels so that tiles rendered separately join, like MapLibre Native's tile mode: a point label crossing a tile border is drawn whole in both tiles or in neither. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border. Each tile then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it (Planetiler's OpenMapTiles profile keeps 64–256 px for POIs and places). The other methods place labels for the image alone, as MapLibre GL JS does, so labels near a tile's border may differ from `renderView` of the same area.
@@ -469,10 +692,23 @@ A `RenderedImage` has:
 
 - `width` and `height`.
 - `data`: row-major RGBA pixels in a `Uint8ClampedArray`.
-- `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). WebP is about 30% smaller than PNG.
+- `attributions` holds individual `{ source, html }` entries for this image. A session overlay also supplies its `scope`.
+- `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). For vector maps WebP is about half the size of PNG.
 - `toJpeg(quality)`: a promise of a JPEG. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
 
 Don't modify `data` until an encoder's promise resolves.
+
+### Source attribution
+
+```ts
+for (const { source, html } of image.attributions) {
+  console.log(source, html);
+}
+```
+
+The renderer reads `attribution` from vector, raster, raster-dem and GeoJSON sources. A style value takes precedence over TileJSON, including an empty string. Blank credits are omitted. The list follows the first visible layer of each source. Two sources with identical text keep separate entries.
+
+Visibility depends on zoom and layout visibility. A layer can contribute a credit even when all its features are filtered out or its tiles are still loading. Each image keeps its own list. The host decides how to display it. Treat the original HTML as untrusted and sanitize it before inserting it into a page.
 
 ### renderer.projected(crs)
 
@@ -522,14 +758,17 @@ GL JS evaluates the style at its own zoom on the projected grid, and hillshade s
 
 CRSs are given as PROJJSON (`GeographicCRS` or `ProjectedCRS`, or a `BoundCRS` or `CompoundCRS` of one, whose datum shift and vertical part are ignored). PROJ strings and WKT are not accepted. You can get PROJJSON from `projinfo -o PROJJSON -q EPSG:32654`, for example.
 
-- **Supported methods:** longlat, Transverse Mercator (UTM, national grids), Mercator (including Web Mercator), Lambert Conformal Conic, Albers Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator (variants A and B), Krovak (North Orientated), Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical, Cassini-Soldner, American Polyconic, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Miller Cylindrical and Geostationary Satellite (geos), including EPSG's spherical variants. Any ellipsoid, linear unit (e.g. US survey feet) and prime meridian works. A geographic CRS must use degrees from Greenwich. Results match PROJ 9.8 within a micrometre, except Cassini-Soldner, which follows EPSG's series (within 0.2 mm 1° from the central meridian).
+- **Supported methods:** longlat, Transverse Mercator (UTM, national grids), Mercator (including Web Mercator), Lambert Conformal Conic (also the variants for Belgium and Michigan), Albers Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator (variants A and B), Krovak, Colombia Urban, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical, Cassini-Soldner, American Polyconic, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer, Eckert IV and VI, Miller Cylindrical, Gnomonic, Vertical Perspective and Geostationary Satellite (geos), including EPSG's spherical variants. Any ellipsoid, linear unit (e.g. US survey feet) and prime meridian works. A geographic CRS must use degrees from Greenwich. The reference tests use PROJ coordinates. Cassini-Soldner follows EPSG's series (within 0.2 mm of PROJ 1° from the central meridian).
+- **Coordinates are always (east, north)**, whatever the axes of the CRS, so that north is up. For a CRS that counts to the south or west, such as South Africa's Lo zones (EPSG:2046–2055) and Krovak (EPSG:5513), negate its coordinates.
+- Belgium's variant follows EPSG's definition, which PROJ simplifies (745 m apart).
+- For a world map, generate the CRS with `projinfo -q -o PROJJSON '+proj=eck4 +lon_0=0 +datum=WGS84 +type=crs'`. Other options include `eck6`, `aitoff` and `hammer`. Hammer supports the standard parameters (`W=0.5`, `M=1`).
+- Gnomonic (`gnom`) uses geodesic scale on ellipsoids and the central projection on spheres. Vertical Perspective (EPSG method 9838) follows PROJ's spherical `nsper` model with a positive viewpoint height in metres and zero height of the topocentric origin. For example, `projinfo -q -o PROJJSON '+proj=nsper +lat_0=35 +lon_0=140 +h=35785831 +datum=WGS84 +type=crs'` centers the view on Japan.
 - **TODO, not supported yet:**
-  - Gnomonic and Modified Azimuthal Equidistant (EPSG 9832).
-  - South- and west-orientated axes: Transverse Mercator (South Orientated) (EPSG 9808), Lambert Conic Conformal (West Orientated) (EPSG 9826) and Krovak (EPSG 9819, southing/westing). Krovak (North Orientated) works.
-  - Other EPSG variants: Mercator (variant C) (EPSG 1044), Polar Stereographic (variant C) (EPSG 9830), Lambert Conic Conformal (2SP Belgium) (EPSG 9803), (2SP Michigan) (EPSG 1051) and Near-Conformal (EPSG 9817), Krovak Modified (EPSG 1042, 1043), Hyperbolic Cassini-Soldner (EPSG 9833), Transverse Mercator Zoned Grid System (EPSG 9824).
-  - National and local methods: New Zealand Map Grid (EPSG 9811), Laborde Oblique Mercator (EPSG 9813), Guam Projection (EPSG 9831) and Vertical Perspective (EPSG 9838).
+  - Modified Azimuthal Equidistant (EPSG 9832).
+  - Other EPSG variants: Mercator (variant C) (EPSG 1044), Lambert Conic Near-Conformal (EPSG 9817), Krovak Modified (EPSG 1042, 1043), Hyperbolic Cassini-Soldner (EPSG 9833), Local Orthographic (EPSG 1130), Transverse Mercator Zoned Grid System (EPSG 9824).
+  - National and local methods: New Zealand Map Grid (EPSG 9811), Laborde Oblique Mercator (EPSG 9813), Guam Projection (EPSG 9831) and Tunisia Mining Grid (EPSG 9816).
   - Interrupted projections such as Interrupted Goode Homolosine.
-  - Other PROJ methods not listed above, such as Bonne, Van der Grinten, Eckert, Hammer and Aitoff.
+  - Other PROJ methods not listed above, such as Bonne, Van der Grinten and Eckert I, II, III and V.
   - Geographic CRSs with a prime meridian other than Greenwich or angles in units other than degrees.
   - Exact Cassini-Soldner (as PROJ 9) in place of EPSG's series.
 - **No datum transformations.** Style coordinates (WGS84) are projected as if they were lng/lat on the CRS's ellipsoid.
@@ -574,7 +813,8 @@ lower end and exclusive at the upper end. Pass `None` to remove a bound (unlike 
 check `needs()` and supply missing resources before rendering. Changing `text-field` can require
 additional glyphs. Vector tiles initially keep only attributes the style uses. If an edit needs
 a discarded attribute, the renderer requests that source's tiles again. The host can serve these
-requests from a byte cache. Edits take effect immediately without transitions.
+requests from a byte cache. Edits take effect immediately in `render()`. Frames from `render_frame_ms` with a
+clock follow the style's paint transitions.
 
 ### Updating individual GeoJSON features in Rust
 
@@ -628,7 +868,9 @@ renderer unchanged.
 
 Call `needs()` again after replacement. The renderer can reuse tiles with enough decoded
 attributes, resolved TileJSON, image textures, sprites and fonts. It rebuilds layer buckets
-and clears fades so that the first frame uses the replacement style.
+and clears fades so that the first frame uses the replacement style. If the last frame came from
+`render_frame_ms` with a clock, layers that keep their ID, type and source transition to their new paint,
+as with `set_global_state`.
 
 ## Style fonts
 
@@ -718,12 +960,15 @@ Known gaps include the following.
 ```
 
 - [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) is a Rust library with no network, files, async, threads or clocks (sans-IO). It reports the URLs it needs through `needs()` and works on the bytes the host passes to `provide()`. What it needs becomes known step by step: tiles first, then the text they contain, then the glyph ranges for that text.
+- [`crates/projection`](https://github.com/Kanahiro/ml2drender/tree/main/crates/projection) is the internal Rust crate `ml2d-projection`. It parses PROJJSON and projects coordinates without a renderer or style. The globe camera, tile selection, clipping and raster warping stay in `crates/core`.
 - [`crates/wasm`](https://github.com/Kanahiro/ml2drender/tree/main/crates/wasm) exposes the core through a plain C ABI, without wasm-bindgen.
 - [`packages/ml2drender`](https://github.com/Kanahiro/ml2drender/blob/main/packages/ml2drender/src/index.ts) hides WASM memory handling and the fetch loop behind the TypeScript API.
 
 The renderer does not imitate the GPU pipeline. It ports MapLibre's bucket building, shader math and quantization, and rasterizes with the same rules as GL.
 
 ## Development
+
+The [documentation index](docs/README.md) links to design proposals, rendering measurements, and scripts for reproducing map session and style integration experiments.
 
 ```sh
 pnpm install
@@ -745,6 +990,17 @@ pnpm build:docs        # API reference (TypeDoc) → target/docs/
 pnpm bench base=<dir> head=.   # compares WASM performance between two checkouts
 ```
 
+The default WASM benchmark includes the six GL JS real-world maps. Run just
+these cases with `pnpm bench base=../base head=. --filter real-world --paired --thread-cpu`.
+The default view benchmark retains styles, sprites and glyphs and reloads tiles.
+It uses the same glyph substitutions as the other street benchmarks.
+
+`node scripts/compare-wasm.ts before.wasm after.wasm` compares RGBA between
+two builds. It replays untimed camera and state updates on one renderer per
+build and compares each wait, including intermediate views. Use
+`--filter 'real-world/|feature-state/|zoom-history/'` to narrow the run.
+The GL JS reference images are checked separately by `pnpm test:render`.
+
 CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
 including for cases with a known difference from GL JS. Add a case substring
@@ -762,8 +1018,11 @@ microseconds spent inside `render()`, excluding fixture loading and image
 comparison. Use these single samples to find expensive cases and confirm
 performance changes with repeated benchmarks.
 
+The renderer uses the Cargo package name `ml2drender`. Its CLI and host bindings use the `ml2drender-*` prefix. Libraries that work independently of the renderer, such as `ml2d-projection`, use `ml2d-*`.
+
 ```text
 crates/core/               rendering engine (sans-IO)
+crates/projection/         PROJJSON parsing and coordinate transforms (ml2d-projection)
 crates/wasm/               C ABI for WebAssembly
 crates/napi/               Node-API addon
 crates/python/             Python extension
@@ -772,6 +1031,7 @@ crates/cli/                test runner and native checks
 packages/ml2drender/       JavaScript API (WebAssembly)
 packages/ml2drender-node/  Node-API addon package
 examples/browser/          demo (Vite + MapLibre GL JS)
+examples/react/            React components over a map session (prototype)
 ```
 
 You need Node.js (version in `.node-version`), pnpm (version in `packageManager`), Rust via rustup (version in `rust-toolchain.toml`), and uv for Python. CI (`.github/workflows/build.yml`) builds and tests every package on Linux, macOS and Windows. To release, bump the version, merge, and run the `Release` workflow (`release.yml`) on `main`: on Apple silicon macOS (the XCFramework is byte-identical to CI's only on the same host triple) it points `Package.swift` at the release's XCFramework and its checksum in a commit that only the tag `v<version>` holds, and makes a draft release. Publishing the draft runs `publish.yml`, which publishes to npm and PyPI and attaches CI's XCFramework to the release.

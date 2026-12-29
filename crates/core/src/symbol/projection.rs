@@ -490,7 +490,6 @@ mod tests {
             bitmap: vec![],
             bw: 0,
             bh: 0,
-            #[cfg(feature = "font-faces")]
             double: false,
             metrics: Metrics { width: 0., height: 0., left: 0., top: 0., advance: 0. },
         });
@@ -516,9 +515,12 @@ mod tests {
             sort_key_ranges: vec![],
             tile_pixel_ratio: 1.,
             can_overlap: false,
+            viewport_order: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: vec![],
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: vec![],
         }
     }
 
@@ -617,9 +619,12 @@ mod tests {
             sort_key_ranges: Vec::new(),
             tile_pixel_ratio: EXTENT / 512.0,
             can_overlap: false,
+            viewport_order: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: Vec::new(),
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: Vec::new(),
         }
     }
 

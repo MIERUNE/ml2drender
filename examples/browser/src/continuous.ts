@@ -1,12 +1,38 @@
 import type { Crs, View } from '@ml2drender/wasm';
-import type { Map as MapLibreMap } from 'maplibre-gl';
+import { MercatorCoordinate, type Map as MapLibreMap } from 'maplibre-gl';
+import type { ContinuousView } from './render-worker';
 import type { TileWorker } from './worker-client';
+
+/** What to draw instead of the map's own camera. */
+export interface Frame { crs?: Crs; center?: [number, number]; zoom?: number }
+
+// The renderer can scroll by whole output pixels. Keep the grid fixed for the
+// gesture so slow moves accumulate even when the worker skips intermediate views.
+function pixelPan(origin: View['center'], view: View) {
+  const scale = 512 * 2 ** view.zoom * (view.pixelRatio ?? 1);
+  const from = MercatorCoordinate.fromLngLat(origin);
+  const to = MercatorCoordinate.fromLngLat(view.center);
+  const dx = Math.round((to.x - from.x) * scale);
+  const dy = Math.round((to.y - from.y) * scale);
+  return { origin, dx, dy };
+}
+
+function samePosition(previous: ContinuousView, next: ContinuousView) {
+  if (next.pan) {
+    const { origin, dx, dy } = next.pan;
+    const last = previous.pan;
+    return last ? last.origin === origin && last.dx === dx && last.dy === dy
+      : previous.center === origin && dx === 0 && dy === 0;
+  }
+  // The logical center can be identical to the last input while its pixels were snapped.
+  return !previous.pan && previous.center[0] === next.center[0] && previous.center[1] === next.center[1];
+}
 
 /** Present the basemap and GeoJSON together. GL JS handles navigation and hit testing. */
 export function continuousView(
-  map: MapLibreMap, worker: TileWorker, crs: Crs | undefined, pixelRatio: number,
+  map: MapLibreMap, worker: TileWorker, current: () => Frame, pixelRatio: number,
   record: (renderMs: number, started: number) => void, status: (message: string) => void,
-  fail: (error: unknown) => void,
+  fail: (error: unknown) => void, peer?: MapLibreMap,
 ) {
   const canvas = document.createElement('canvas');
   canvas.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none';
@@ -15,7 +41,11 @@ export function continuousView(
   map.getCanvas().before(canvas);
   const controller = new AbortController();
   const { signal } = controller;
-  let displayed: View | undefined;
+  let displayed: ContinuousView | undefined;
+  let displayedCrs: string | undefined;
+  let panOrigin: View['center'] | undefined;
+  // A synchronized pane receives a jumpTo (including moveend) on every move.
+  const moving = () => map.isMoving() || !!peer?.isMoving();
   let pending = false;
   let busy = false;
   let fading = false;
@@ -41,14 +71,22 @@ export function continuousView(
     // scale until the next one is ready, including while zooming.
     const { clientWidth: width, clientHeight: height } = map.getCanvas();
     if (!width || !height) return;
-    const zoom = map.getZoom();
-    const view: View = {
-      center: map.getCenter().toArray(), zoom, bearing: map.getBearing(), width, height, pixelRatio,
+    const { crs, center = map.getCenter().toArray(), zoom = map.getZoom() } = current();
+    const view: ContinuousView = {
+      center, zoom, bearing: map.getBearing(), width, height, pixelRatio,
     };
-    if (!dirty && !fading && displayed && displayed.zoom === zoom && displayed.bearing === view.bearing &&
-        displayed.width === width && displayed.height === height &&
-        displayed.center[0] === view.center[0] && displayed.center[1] === view.center[1]) {
-      if (!loading && !map.isMoving()) status(`Done · zoom ${zoom.toFixed(2)}`);
+    const previous = displayed;
+    const sameViewport = previous && displayedCrs === crs?.name && previous.zoom === zoom &&
+      previous.bearing === view.bearing && previous.width === width && previous.height === height;
+    if (sameViewport && moving() && !crs && view.bearing === 0 && map.getProjection()?.type === 'mercator') {
+      panOrigin ??= previous.center;
+      view.pan = pixelPan(panOrigin, view);
+    } else {
+      // At rest, submit the exact logical center even if it is a fraction of a pixel away.
+      panOrigin = undefined;
+    }
+    if (!dirty && !fading && sameViewport && samePosition(previous, view)) {
+      if (!loading && !moving()) status(`Done · zoom ${zoom.toFixed(2)}`);
       return;
     }
     dirty = false;
@@ -72,12 +110,13 @@ export function continuousView(
         bitmap.close();
       }
       displayed = view;
+      displayedCrs = crs?.name;
       fading = !!more;
       loading = !!incomplete;
       record(renderMs, started);
       if (!pending && !animation && fading) animation = requestAnimationFrame(schedule);
       else if (!pending && loading) status(`Loading · zoom ${zoom.toFixed(2)}`);
-      else if (!pending && !animation && !map.isMoving()) status(`Done · zoom ${zoom.toFixed(2)}`);
+      else if (!pending && !animation && !moving()) status(`Done · zoom ${zoom.toFixed(2)}`);
     } catch (error) {
       if (!signal.aborted) fail(error);
     } finally {
@@ -93,6 +132,7 @@ export function continuousView(
   };
   map.on('move', schedule);
   map.on('moveend', schedule);
+  peer?.on('moveend', schedule);
   map.on('resize', schedule);
   map.on('style.load', schedule);
   if (map.isStyleLoaded()) schedule();
@@ -102,6 +142,7 @@ export function continuousView(
     if (animation) cancelAnimationFrame(animation);
     map.off('move', schedule);
     map.off('moveend', schedule);
+    peer?.off('moveend', schedule);
     map.off('resize', schedule);
     map.off('style.load', schedule);
     canvas.remove();

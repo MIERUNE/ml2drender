@@ -45,12 +45,12 @@ jobs:
       - run: test -d fixtures/render || pnpm fixtures
       - run: pnpm install --frozen-lockfile --filter ./packages/ml2drender
       - run: pnpm build:wasm
-      - run: node --test scripts/bench-report.test.ts
+      - run: node --test scripts/bench-report.test.ts scripts/render-fixtures.test.ts
       - name: Build the PR base
         working-directory: ../base
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo build -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --target-dir "$GITHUB_WORKSPACE/target/base"
+          cargo rustc -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --target-dir "$GITHUB_WORKSPACE/target/base" -- -C link-arg=--compress-relocations
       - name: Benchmark (Wasm)
         id: bench
         continue-on-error: true
@@ -60,7 +60,8 @@ jobs:
           short() { git -C "$1" rev-parse --short=12 HEAD; }
           echo "Proposed merge \`$(short .)\` against base \`$(short ../base)\`" | tee bench.md
           echo >> bench.md
-          node scripts/bench.ts "base=../base:target/base/$wasm" pr=. --paired --thread-cpu | tee -a bench.md
+          # Confirm time regressions with 15 fresh pairs before applying the same threshold.
+          node scripts/bench.ts "base=../base:target/base/$wasm" pr=. --paired --thread-cpu --retry-samples 15 | tee -a bench.md
       - name: Report
         if: always()
         env:

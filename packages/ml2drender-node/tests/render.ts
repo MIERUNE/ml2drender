@@ -2,14 +2,20 @@
 // @ml2drender/wasm (tests/parity.ts compares the two).
 // Run: node tests/render.ts (after pnpm build:native)
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, MapRenderer, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from '../../ml2drender/tests/camera.ts';
+import { checkResourceErrors } from '../../ml2drender/tests/resource-errors.ts';
 import { checkSession } from '../../ml2drender/tests/session.ts';
+import { checkSourceFilters } from '../../ml2drender/tests/source-filters.ts';
 
 await checkCamera(createMapSession(), transformMercatorView, fitMercatorBounds, createMercatorMotion);
 await checkSession(createMapSession);
+await checkResourceErrors(MapRenderer.init, createMapSession);
+await checkSourceFilters({ init: MapRenderer.init, createMapSession });
 
 const style: StyleSpecification = {
   version: 8,
@@ -51,6 +57,16 @@ const [moved, again] = await Promise.all([renderer.renderView(west), renderer.re
 assert.deepEqual(again.data, rgba);
 assert.deepEqual([...moved.data.subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [255, 255, 255, 255]);
 assert.deepEqual(loaded, ['test://points.geojson']);
+// Cancel after the queued render starts, while the worker is checking a warm core.
+{
+  const controller = new AbortController();
+  const pending = renderer.renderView(view, { signal: controller.signal });
+  queueMicrotask(() => controller.abort());
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.deepEqual((await renderer.renderView(view)).data, rgba);
+  assert.deepEqual(loaded, ['test://points.geojson']);
+}
+
 // With a TTL of 0, nothing is kept.
 const fresh = await MapRenderer.init(style, { cache: { ttlMs: 0 }, loadResource: async (url) => (loaded.push(url), points) });
 assert.deepEqual((await fresh.renderView(view)).data, rgba);
@@ -87,6 +103,14 @@ assert.equal(red(await icons.renderView({ center: [-45, tileLat], zoom: 1, width
 
 // A box of a CRS (PROJJSON), here longitude/latitude: the point is in the middle of 130..150°E, 32..42°N.
 const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
+// Sides of exactly n.5 px, which the platform's math library must not decide.
+{
+  const boxSizes = JSON.parse(readFileSync(new URL('../../../crates/core/tests/box-sizes.json', import.meta.url), 'utf8'));
+  for (const { bbox, size, projected, width, height } of boxSizes) {
+    const image = await (projected ? renderer.projected({ projjson: longlat }) : renderer).render({ bbox, size });
+    assert.deepEqual([image.width, image.height], [width, height], `${bbox} at ${size}`);
+  }
+}
 const lonLatBox = { bbox: [130, 32, 150, 42] as [number, number, number, number], size: 64, pixelRatio: 2 };
 const crs = renderer.projected({ projjson: longlat });
 const projected = (await crs.render(lonLatBox)).data;
@@ -98,6 +122,18 @@ const offCenter = { ...lonLatBox, bbox: [133.125, 32, 153.125, 42] as [number, n
 const at = (rgba: Uint8ClampedArray, x: number, y: number) => [...rgba.subarray((y * 128 + x) * 4, (y * 128 + x) * 4 + 4)];
 const moved20 = (await crs.render(offCenter)).data;
 assert.deepEqual([at(moved20, 44, 32), at(moved20, 64, 32)], [[255, 0, 0, 255], [255, 255, 255, 255]]);
+// An image of another aspect ratio stretches the box, not the circle (10 px in radius).
+{
+  const { size: _, pixelRatio: __, ...box } = lonLatBox;
+  const tall = await crs.render({ ...box, width: 64, height: 128 });
+  assert.deepEqual([tall.width, tall.height], [64, 128]);
+  const at = (x: number, y: number) => [...tall.data.subarray((y * 64 + x) * 4, (y * 64 + x) * 4 + 4)];
+  assert.deepEqual([at(32, 64), at(32, 76), at(44, 64)], [[255, 0, 0, 255], [255, 255, 255, 255], [255, 255, 255, 255]]);
+  assert.deepEqual((await crs.render({ ...box, width: 64, height: 32, pixelRatio: 2 })).data, projected);
+  await assert.rejects(crs.render(box as any), TypeError);
+  await assert.rejects(crs.render({ ...lonLatBox, width: 64, height: 32 } as any), TypeError);
+  await assert.rejects(crs.render({ ...box, width: 64 } as any), RangeError);
+}
 // An unsupported CRS rejects, a first render in a CRS works, and Mercator views still draw afterwards.
 await assert.rejects(renderer.projected({ projjson: { type: 'ProjectedCRS', conversion: { method: { name: 'Bonne' } } } }).render(lonLatBox), /unsupported/);
 assert.throws(() => renderer.projected({ projjson: '+proj=longlat' as any }), TypeError);
@@ -195,5 +231,207 @@ try {
   assert.deepEqual(await render(vectorStyle), missing);
 } finally {
   await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+}
+
+// Cores are freed once no render needs them. V8 does not see their memory, so garbage collection comes late.
+{
+  const addon = createRequire(import.meta.url)(`../native/ml2drender.${process.platform}-${process.arch}.node`);
+  // JS can reuse a buffer once the addon has queued the worker. Include an offset view.
+  const native = new addon.Renderer(JSON.stringify(style));
+  try {
+    native.setView({ lng: 140, lat: 37, zoom: 4, width: 64, height: 32, pixelRatio: 1, bearing: 0, margin: 0, tiled: false });
+    const [url] = await native.needs();
+    const input = new Uint8Array(points.length + 8).subarray(4, -4);
+    input.set(points);
+    const loading = native.provide(url, input);
+    input.fill(0);
+    await loading;
+    assert.deepEqual(new Uint8ClampedArray(await native.render(0)), rgba);
+    const pixels = new Uint8Array(rgba);
+    const encoding = addon.encodePng(pixels, 64, 32);
+    pixels.fill(0);
+    assert.deepEqual(await encoding, await image.toPng());
+  } finally {
+    native.dispose();
+  }
+
+  const live = new Set<object>();
+  const count = () => live.size;
+  const { setView, setStyle, applyLayerEdits, dispose } = addon.Renderer.prototype;
+  const track = (method: (...args: unknown[]) => unknown) => function (this: object, ...args: unknown[]) {
+    live.add(this);
+    return method.apply(this, args);
+  };
+  Object.assign(addon.Renderer.prototype, {
+    setView: track(setView), setStyle: track(setStyle), applyLayerEdits: track(applyLayerEdits),
+    dispose(this: object) { live.delete(this); dispose.call(this); },
+  });
+  const loadResource = async () => points;
+  const edits = [{ type: 'paint' as const, id: 'points', property: 'circle-radius', value: 6 }];
+
+  const once = await MapRenderer.init(style, { cache: { ttlMs: 0 }, loadResource });
+  await Promise.all([once.renderView(view), once.renderView(view)]);
+  await once.editLayers(edits);
+  await once.renderView(view);
+  await once.setStyle(style);
+  assert.equal(count(), 0, 'a TTL of 0 keeps no core');
+
+  const kept = await MapRenderer.init(style, { cache: { ttlMs: 20 }, loadResource });
+  await kept.renderView(view);
+  const [first] = live;
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await kept.renderView(view);
+  assert.ok(count() === 1 && !live.has(first), 'an expired core is freed when replaced');
+  kept.dispose();
+  kept.dispose();
+  assert.equal(count(), 0, 'dispose frees an idle core');
+
+  // The render in progress keeps its core until it ends.
+  let respond!: (bytes: Uint8Array<ArrayBuffer>) => void;
+  let requested!: () => void;
+  const waiting = new Promise<void>(resolve => { requested = resolve; });
+  const busy = await MapRenderer.init(style, { loadResource: () => new Promise(resolve => { respond = resolve; requested(); }) });
+  const interrupted = assert.rejects(busy.renderView(view), /disposed/);
+  await waiting;
+  busy.dispose();
+  assert.equal(count(), 1);
+  respond(points);
+  await interrupted;
+  assert.equal(count(), 0, 'the core is freed when that render ends');
+
+  const failing = await MapRenderer.init(style, { cache: { ttlMs: 0 }, loadResource: async () => { throw new Error('offline'); } });
+  await assert.rejects(failing.renderView(view), /offline/);
+  assert.equal(count(), 0, 'a failed render frees its core');
+  Object.assign(addon.Renderer.prototype, { setView, setStyle, applyLayerEdits, dispose });
+}
+
+// Overlapping renders on one renderer fetch concurrently, deduplicate shared URLs, isolate aborts,
+// serialize writes, and keep per-render state independent.
+{
+  const vectorStyle: StyleSpecification = {
+    version: 8,
+    sources: { v: { type: 'vector', tiles: ['test://par/{z}/{x}/{y}.pbf'], maxzoom: 4 } },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': '#ffffff' } },
+      { id: 'r', type: 'line', source: 'v', 'source-layer': 'roads', paint: { 'line-color': '#000000' } },
+    ],
+  };
+
+  // 1. Distinct tiles fetch concurrently and shared tiles deduplicate (single-flight).
+  let active = 0;
+  let maxActive = 0;
+  const counts = new Map<string, number>();
+  const resolvers: (() => void)[] = [];
+  const allStarted = new Promise<void>(resolve => {
+    const check = () => { if (active === 4) resolve(); };
+    resolvers.push(check);
+  });
+  const pendingLoads: (() => void)[] = [];
+  const concurrent = await MapRenderer.init(vectorStyle, {
+    loadResource: async (url) => {
+      counts.set(url, (counts.get(url) ?? 0) + 1);
+      active++;
+      if (active > maxActive) maxActive = active;
+      resolvers[0]();
+      await new Promise<void>(resolve => { pendingLoads.push(resolve); });
+      active--;
+      return new Uint8Array();
+    },
+  });
+  const tiles = Array.from({ length: 8 }, (_, i) => ({ z: 4, x: i, y: 5, tileSize: 256 }));
+  const batch = Promise.all(tiles.map(t => concurrent.renderTile(t)));
+  await allStarted;
+  assert.equal(maxActive, 4, 'all 4 unique tiles must load concurrently');
+  for (const resume of pendingLoads) resume();
+  const images = await batch;
+  assert.equal(images.length, 8);
+  assert.equal(counts.size, 4);
+  for (const [url, n] of counts) assert.equal(n, 1, `${url} must be fetched once across overlapping renders`);
+  concurrent.dispose();
+
+  // 2. Aborting one waiter keeps a shared fetch alive for its sibling; aborting all waiters aborts the fetch.
+  const signals = new Map<string, AbortSignal>();
+  const gates = new Map<string, () => void>();
+  const arrived = new Map<string, () => void>();
+  const waitForUrl = (url: string) => new Promise<void>(resolve => { arrived.set(url, resolve); });
+  const abortable = await MapRenderer.init(vectorStyle, {
+    loadResource: (url, signal) => new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
+      assert.ok(signal);
+      signals.set(url, signal);
+      arrived.get(url)?.();
+      if (signal.aborted) { reject(signal.reason); return; }
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      gates.set(url, () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(new Uint8Array());
+      });
+    }),
+  });
+  // p2 spans both tile (4,0,7) and (4,1,7); once (4,1,7) starts, p2 is guaranteed to have joined (4,0,7).
+  const urlShared1 = 'test://par/4/0/7.pbf';
+  const urlGuard1 = 'test://par/4/1/7.pbf';
+  const ready1 = Promise.all([waitForUrl(urlShared1), waitForUrl(urlGuard1)]);
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const p1 = abortable.renderTile({ z: 4, x: 0, y: 7, tileSize: 512 }, { signal: c1.signal });
+  const p2 = abortable.renderView({ center: [-157.5, 10], zoom: 4, width: 64, height: 64 }, { signal: c2.signal });
+  await ready1;
+  c1.abort();
+  await assert.rejects(p1, { name: 'AbortError' });
+  assert.equal(signals.get(urlShared1)?.aborted, false, 'sibling render keeps shared fetch alive');
+  gates.get(urlShared1)!();
+  gates.get(urlGuard1)!();
+  assert.equal((await p2).width, 64);
+
+  const urlShared2 = 'test://par/4/2/7.pbf';
+  const urlGuard2 = 'test://par/4/3/7.pbf';
+  const ready2 = Promise.all([waitForUrl(urlShared2), waitForUrl(urlGuard2)]);
+  const c3 = new AbortController();
+  const c4 = new AbortController();
+  const p3 = abortable.renderTile({ z: 4, x: 2, y: 7, tileSize: 512 }, { signal: c3.signal });
+  const p4 = abortable.renderView({ center: [-112.5, 10], zoom: 4, width: 64, height: 64 }, { signal: c4.signal });
+  await ready2;
+  c3.abort();
+  await assert.rejects(p3, { name: 'AbortError' });
+  assert.equal(signals.get(urlShared2)?.aborted, false);
+  c4.abort();
+  await assert.rejects(p4, { name: 'AbortError' });
+  assert.equal(signals.get(urlShared2)?.aborted, true, 'aborting the last waiter aborts the shared download');
+  abortable.dispose();
+
+  // 3. Writes wait for in-flight concurrent renders and block later renders until applied;
+  //    concurrent renders with distinct globalState do not leak state across each other.
+  const stateStyle: StyleSpecification = {
+    version: 8,
+    state: { bg: { default: '#ffffff' } },
+    sources: { points: { type: 'geojson', data: 'test://state-points.geojson' } },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': ['global-state', 'bg'] } },
+      { id: 'p', type: 'circle', source: 'points', paint: { 'circle-color': '#000000' } },
+    ],
+  };
+  let releaseStateFetch!: () => void;
+  let stateFetchStarted!: () => void;
+  const startedStateFetch = new Promise<void>(resolve => { stateFetchStarted = resolve; });
+  const stateRenderer = await MapRenderer.init(stateStyle, {
+    loadResource: async () => {
+      stateFetchStarted();
+      await new Promise<void>(resolve => { releaseStateFetch = resolve; });
+      return points;
+    },
+  });
+  const redRender = stateRenderer.renderView(view, { globalState: { bg: '#ff0000' } });
+  const blueRender = stateRenderer.renderView(view, { globalState: { bg: '#0000ff' } });
+  await startedStateFetch;
+  const editPromise = stateRenderer.editLayers([{ type: 'paint', id: 'bg', property: 'background-color', value: '#00ff00' }]);
+  const greenRender = stateRenderer.renderView(view);
+  releaseStateFetch();
+  const [redImg, blueImg, greenImg] = await Promise.all([redRender, blueRender, greenRender]);
+  await editPromise;
+  assert.deepEqual([...redImg.data.subarray(0, 4)], [255, 0, 0, 255]);
+  assert.deepEqual([...blueImg.data.subarray(0, 4)], [0, 0, 255, 255]);
+  assert.deepEqual([...greenImg.data.subarray(0, 4)], [0, 255, 0, 255]);
+  stateRenderer.dispose();
 }
 console.log('ok: native addon renders');

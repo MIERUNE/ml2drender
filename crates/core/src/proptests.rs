@@ -1,6 +1,9 @@
 //! Property-based tests (`proptest`) covering geometry/subdivision safety, MVT/PBF encoding and
 //! overzoom slicing, projection/Globe invariants, rasterizer equivalence, and stateful renderer
-//! cache reuse.
+//! cache reuse. Submodules cover renderers whose data or resources change.
+
+mod delivery;
+mod updates;
 
 use crate::expression::{Object, Properties, Value};
 use crate::geojson::{GeoJsonIndex, Options as GeoJsonOptions};
@@ -17,6 +20,12 @@ use serde_json::json;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+/// `PROPTEST_CASES` scales every suite relative to the default of 256, keeping slow suites smaller.
+pub(crate) fn cases(default: u32) -> ProptestConfig {
+    let scale = std::env::var("PROPTEST_CASES").ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(256);
+    ProptestConfig { cases: (default * scale).div_ceil(256), ..Default::default() }
+}
+
 fn finite_coord() -> impl Strategy<Value = f64> {
     -16384.0f64..16384.0
 }
@@ -29,7 +38,7 @@ fn edge_coord() -> impl Strategy<Value = f64> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(cases(128))]
 
     #[test]
     fn grid_crossings_ordered_finite_and_bounded(
@@ -564,6 +573,8 @@ proptest! {
                 radius: 40.0,
                 extent: 512.0,
                 generate_id: false,
+                identity: false,
+                promote_id: None,
                 properties: std::sync::Arc::from([]),
             },
         );
@@ -573,7 +584,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(16))]
+    #![proptest_config(cases(16))]
 
     #[test]
     fn reused_renderer_matches_fresh_renders_across_random_camera_sequences(

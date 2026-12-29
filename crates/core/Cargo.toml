@@ -4,13 +4,18 @@ version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [features]
 # Test harness access to a fixed GeoJSON tile cover.
 render-tests = []
+# Opt-in pre-rasterization scene capture for experimental backends (CLI prototype).
+scene-capture = []
+# Opt-in reports of why labels do or do not show (CLI `explain`).
+label-reports = []
 font-faces = [
     "dep:harfrust", "dep:skrifa", "dep:swash", "dep:woff2-patched", "dep:brotli-decompressor",
-    "dep:unicode-segmentation", "dep:unicode-properties", "dep:icu_segmenter",
+    "dep:unicode-properties", "dep:icu_segmenter",
 ]
 
 [dependencies]
@@ -19,16 +24,15 @@ skrifa = { version = "0.50", optional = true }
 swash = { version = "0.2.11", default-features = false, features = ["std", "render"], optional = true }
 brotli-decompressor = { version = "4", optional = true }
 woff2-patched = { version = "0.4", optional = true }
-unicode-segmentation = { version = "1.13", optional = true }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"], optional = true }
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
-ml2drender-style = { package = "ml-style-vm", git = "https://github.com/MIERUNE/ml-style-vm.git", rev = "4b2e20f8cbb0d5e9a7e016d68ebd077f2412791e" }
+ml2drender-style = { package = "ml-style-vm", version = "0.2.2" }
 serde_json.workspace = true
-serde = { version = "1", features = ["derive"] }
+serde_core = "1"
 indexmap = "2"
 unicode-normalization = "0.1"
 unicode-bidi = "0.3"
-earcut = "0.4.12"
+earcut = "0.4.13"
 flatgeom = { version = "0.2.0", default-features = false }
 tinymvt = "0.5.0"
 miniz_oxide = "0.8"
@@ -37,7 +41,10 @@ zune-jpeg = "0.4"
 image-webp = "0.2"
 i_overlay = { version = "9", default-features = false }
 jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
-geographiclib-rs = { version = "0.2.7", default-features = false }
+ml2d-projection = { path = "../projection" }
+
+[dev-dependencies]
+ml2d-projection = { path = "../projection", features = ["test-support"] }
 
 [lints]
 workspace = true

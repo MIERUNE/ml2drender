@@ -1,7 +1,8 @@
 // The public API of @ml2drender/wasm and @ml2drender/node: its types, and `BaseMapRenderer`, which both packages'
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
-import type { LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+import type { FilterSpecification, LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+import { planStructure, type SourceAdd, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
 import type { ImageSet } from './images.ts';
 
 /** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
@@ -68,10 +69,11 @@ export interface Crs {
   /**
    * PROJJSON of a geographic or projected CRS (or of a bound or compound CRS of one). Supported methods: Transverse
    * Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers Equal Area, Equidistant Conic, Polar and
-   * Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated), Cassini-Soldner, American Polyconic,
+   * Oblique Stereographic, Hotine Oblique Mercator, Krovak, Colombia Urban, Cassini-Soldner, American Polyconic,
    * Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical,
-   * Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Miller Cylindrical and
-   * PROJ's Geostationary Satellite, without datum shifts.
+   * Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer, Eckert IV
+   * and VI, Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's Geostationary Satellite, without
+   * datum shifts. Coordinates are east and north: negate those of a CRS that counts to the west or south.
    */
   projjson: object;
   /**
@@ -86,14 +88,32 @@ export interface Crs {
  * symbol) are drawn in it with projected vertices; raster, hillshade and color-relief are rendered in Web Mercator
  * and warped.
  */
-export interface ProjectedBox {
+export type ProjectedBox = ProjectedArea & (
+  | {
+    /** Positive integer CSS pixels of the image's long side; the image has the box's aspect ratio. */
+    size: number;
+    width?: undefined;
+    height?: undefined;
+  }
+  | {
+    size?: undefined;
+    /**
+     * Positive integer CSS pixels of the image. If its aspect ratio is not the box's, CRS units are scaled
+     * differently in x and y: shapes stretch, while line widths, circles, labels, icons and patterns do not. The style's
+     * zoom is that of the geometric mean of the two scales.
+     */
+    width: number;
+    height: number;
+  }
+);
+
+/** What a {@link ProjectedBox} covers, without the size of its image. */
+export interface ProjectedArea {
   /**
    * In CRS units (degrees for longlat), always easting/longitude first whatever the CRS's axis order; the CRS's y
    * axis is up. For a rotated view, use `renderView`.
    */
   bbox: [minX: number, minY: number, maxX: number, maxY: number];
-  /** Positive integer CSS pixels of the image's long side; the image has the box's aspect ratio. */
-  size: number;
   /** Output pixels per CSS pixel. Default: 1. */
   pixelRatio?: number;
   /** Non-negative integer CSS pixels of extra coverage, cropped from the output. Default: 0. */
@@ -189,7 +209,7 @@ export interface RenderOptions {
   /** Values for `["global-state", key]`; omitted keys fall back to the style's `state` defaults. */
   globalState?: Record<string, unknown>;
   /** Values for `["feature-state", key]` on matching features. */
-  featureState?: FeatureState[];
+  featureState?: readonly FeatureState[];
   /** Abort in-flight resource fetches and skip rendering if aborted before drawing starts. */
   signal?: AbortSignal;
 }
@@ -223,11 +243,11 @@ export interface ProjectedRenderer {
    * Project `[lng, lat]` (degrees) into CRS units (`[x, y]`), or `null` where the CRS has no point
    * (e.g. the far side of an orthographic or geostationary view).
    */
-  project(lngLat: [lng: number, lat: number]): [x: number, y: number] | null;
+  project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /**
    * Unproject CRS units `[x, y]` into `[lng, lat]` (degrees), or `null` where the inverse has no point.
    */
-  unproject(xy: [x: number, y: number]): [lng: number, lat: number] | null;
+  unproject(xy: readonly [x: number, y: number]): [lng: number, lat: number] | null;
   /**
    * Fetch the data of `tile.source` and return it in tile `z/x/y` of the CRS's grid, for MapLibre GL JS to draw the
    * style in the CRS from (see `toStyle`), not a picture of the map:
@@ -250,11 +270,23 @@ export interface ProjectedRenderer {
 }
 
 
+/** A single source's attribution for a rendered image. */
+export interface Attribution {
+  /** Source ID within the base style or overlay. */
+  readonly source: string;
+  /** Original, unsanitized HTML from the style or TileJSON. */
+  readonly html: string;
+  /** Overlay scope, omitted for base style sources. */
+  readonly scope?: string;
+}
+
 /**
  * A rendered RGBA image, with encoders. They run inside WASM (`@ml2drender/wasm`) or on libuv's thread pool
  * (`@ml2drender/node`); don't modify `data` until they resolve.
  */
 export interface RenderedImage {
+  /** One credit per attributed source in first visible layer order, independent of pixel coverage. */
+  readonly attributions: readonly Attribution[];
   /** Pixels: CSS pixels × `pixelRatio`. */
   width: number;
   /** Pixels: CSS pixels × `pixelRatio`. */
@@ -278,29 +310,63 @@ export type { StyleSpecification };
 /** Tile retention when the last overlapping render finishes; see `InitOptions.cache.tiles`. */
 export type TileRetention = 'lru' | 'parent' | 'none';
 
+/** A resource that arrived but could not be read, such as an HTML page served instead of a tile. */
+export interface ResourceFailure {
+  readonly url: string;
+  readonly kind: 'vector' | 'raster' | 'raster-dem' | 'tilejson' | 'geojson' | 'image' | 'sprite' | 'glyphs';
+  /** What was wrong, with the URL. */
+  readonly message: string;
+}
+
+/** The default `onResourceError` of a session. */
+export function warnFailure({ message }: ResourceFailure): void {
+  console.warn(message);
+}
+
 /** Options of `MapRenderer.init`. */
 export interface InitOptions {
   /** Load complete resource bytes, or null for a missing resource (HTTP 404). Other failures must reject. */
-  loadResource?: (url: string, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer> | null>;
+  loadResource?: (url: string, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer> | ArrayBuffer | null>;
   /**
    * Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept inside the
    * renderer and reused by later renders; the first render ttlMs or more after they started
    * being kept drops them. With 0, overlapping renders share resources in bounded batches
    * (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time, each with its own).
-   * The last render in each batch releases them.
+   * The last render in each batch releases them, except for glyphs in `cache.shared`.
    * Infinity never expires. Default: 5 minutes.
+   * A Wasm session, or a renderer with onInvalidate, keeps drawing expired tiles, images and source
+   * documents while it downloads them again, then asks for a redraw. Its sprites and glyphs do not expire.
    * With 0, a render also drops each layer bucket once drawn, which lowers its peak memory
    * (e.g. on Cloudflare Workers, whose 128 MB includes WASM memory, which never shrinks).
-   * Fetched bytes are not cached: rely on the HTTP cache, or cache in `loadResource`.
+   * For byte reuse across draws, rely on the HTTP cache or cache in `loadResource`.
    */
+  /**
+   * Filters of vector and GeoJSON sources by source ID. A feature must pass both the source filter and the layer filter.
+   * The two are evaluated independently, including after `setStyle` and layer edits.
+   * To change it between renders, read `global-state` and pass `globalState` (a default can be declared in the
+   * style's `state`): this rebuilds the layers of the source, but does not load or decode tiles again.
+   *
+   * A filter is an expression, or one in the older syntax. `pitch`, `bearing`, `distance-from-center` and
+   * `feature-state` are not available. Clusters are filtered like other features, once made. IDs the style does not
+   * have are ignored. `getTile` and `toStyle` leave the data and the style as they are.
+   */
+  sourceFilters?: Readonly<Record<string, FilterSpecification>>;
+  /**
+   * Receive each downloaded resource that could not be read. The map is still drawn, as if the resource were
+   * empty or missing. Throw to fail the renders that wait for it instead. Not called for `null` (HTTP 404), nor
+   * for a download that failed, which rejects the render or goes to `onError`.
+   * `MapRenderer` ignores such resources by default. A session defaults to `console.warn`.
+   */
+  onResourceError?: (failure: ResourceFailure) => void;
   cache?: {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;
     /**
-     * `@ml2drender/wasm` only. Reuse compiled styles across resource expiration. Default is false.
-     * With zero TTL, renderers of the same WASM module share the last four
-     * style JSON snapshots and their compiled data, including inline GeoJSON.
-     * Downloaded resources still follow ttlMs.
+     * `@ml2drender/wasm` only. Reuse compiled styles across resource expiration. Defaults to false unless an explicit Wasm cache enables it.
+     * Each Wasm instance retains up to four styles within an estimated 32 MiB
+     * budget for JSON keys, compiled data and inline GeoJSON indexes. Larger
+     * styles still render without reuse. With zero TTL, renderers of the same
+     * Wasm module share the cache. Downloaded resources still follow ttlMs.
      */
     reuseStyle?: boolean;
     /**
@@ -310,6 +376,9 @@ export interface InitOptions {
      * the TTL expires. With ttlMs: 0 fetched resources are discarded, regardless of this setting.
      */
     tiles?: TileRetention;
+    /** Current time in milliseconds, for resource ages and retry delays. Must not decrease.
+     * Unrelated to a render's `nowMs`. Default: `performance.now`. */
+    clock?: () => number;
   };
 }
 
@@ -347,6 +416,7 @@ export interface CoreState {
 /** A session captures the camera together with the pixels, before backend reuse. */
 export interface FrameOptions {
   nowMs?: number;
+  panOrigin?: ReadonlyView;
 }
 
 export interface ScreenCamera {
@@ -362,6 +432,7 @@ export interface FeatureIndex {
 
 /** Result of one backend render, with its own per-frame progressive/fade status. */
 export interface RenderResult {
+  attributions: readonly Attribution[];
   bytes: Uint8Array<ArrayBuffer>;
   isLoading: boolean;
   isFading: boolean;
@@ -369,10 +440,24 @@ export interface RenderResult {
   index?: FeatureIndex;
 }
 
+type Camera = [lng: number, worldY: number, zoom: number, width: number, height: number];
+
+/** Numeric camera operations. These do not mutate the renderer or access its resource cache. */
+export interface CameraMath {
+  tileCamera(z: number, x: number, y: number, size: number): Camera | null;
+  fitLngLat(west: number, south: number, east: number, north: number, size: number): Camera | null;
+  fitSize(dx: number, dy: number, size: number): [width: number, height: number];
+  cameraBbox(x: number, y: number, zoom: number, unit: number, width: number, height: number): CoreBox['bbox'];
+}
+
 /** What a package runs the core on. Its errors reach the caller as they are. */
-export interface Backend {
+export interface Backend extends CameraMath {
   /** Validate a local overlay before structural changes reach the renderer. */
   validateOverlay(json: string): void;
+  /** Reject a complete style with any invalid declaration. `setStyle` skips those. */
+  validateStyle(json: string): void;
+  /** Check and materialize the unmodified initial base, or return false for separate validation. */
+  initializeValidated?(): boolean;
   /** The initial declarations and successful edits for this style. */
   readonly snapshot: StyleSnapshot;
   /** The view's RGBA pixels, after loading the resources it needs. */
@@ -397,10 +482,16 @@ export interface Backend {
   enqueueWrite?(write: () => void): Promise<void>;
   /** Apply synchronously so a session can publish the revision in the same turn. */
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
-  /** Apply a serialized JSON array of layer edits atomically. */
-  editLayers(editsJson: string): void;
+  /** For `styleJson`. */
+  readonly sourceFilters?: string;
+  /** Apply a direct edit array or a revisioned session patch atomically. */
+  editLayers(editsJson: string, captured?: readonly StyleEdit[]): void;
+  /** Materialize and validate a fresh lazy core without applying an empty edit batch. */
+  prepare?(): void;
   /** Apply a session's captured image set atomically and retain it for cache expiry. */
   setImages(images: ImageSet | undefined): void;
+  /** Clear failure backoff for failed background downloads and return whether any can be retried. */
+  retryFailed?(): boolean;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */
   dispose(): void;
 }
@@ -423,6 +514,11 @@ export function cacheTtl(options: InitOptions): number {
   return ttlMs;
 }
 
+/** `options.cache.clock` or its default. */
+export function cacheClock(options: InitOptions): () => number {
+  return options.cache?.clock ?? (() => performance.now());
+}
+
 /** Return the signal's abort reason, or a standard `AbortError` DOMException. */
 export function abortReason(signal: AbortSignal): unknown {
   return signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
@@ -443,12 +539,35 @@ export async function fetchResource(url: string, signal?: AbortSignal): Promise<
   return new Uint8Array(await response.arrayBuffer());
 }
 
+/** What a loader returned, as bytes. Plain JavaScript callers have no type check. */
+export function resourceBytes(value: unknown, url: string): Uint8Array<ArrayBuffer> | null {
+  if (value === null || value instanceof Uint8Array) return value as Uint8Array<ArrayBuffer> | null;
+  // Also buffers of another realm, such as a test environment's.
+  const tag = Object.prototype.toString.call(value).slice(8, -1);
+  if (tag === 'ArrayBuffer') return new Uint8Array(value as ArrayBuffer);
+  if (tag === 'Uint8Array') {
+    const { buffer, byteOffset, byteLength } = value as Uint8Array<ArrayBuffer>;
+    return new Uint8Array(buffer, byteOffset, byteLength);
+  }
+  throw new TypeError(`loadResource must resolve to a Uint8Array, an ArrayBuffer or null, not ${tag} (${url})`);
+}
+
 /** The style as JSON text. */
-export function styleJson(style: StyleSpecification): string {
+/** `InitOptions.sourceFilters` as the member of the style that the core reads them from. */
+export function sourceFiltersJson({ sourceFilters }: Pick<InitOptions, 'sourceFilters'>): string | undefined {
+  if (sourceFilters === undefined) return undefined;
+  if (sourceFilters === null || typeof sourceFilters !== 'object' || Array.isArray(sourceFilters)) {
+    throw new TypeError('sourceFilters must be an object');
+  }
+  return `"ml2drender:source-filters":${JSON.stringify(sourceFilters)}`;
+}
+
+export function styleJson(style: StyleSpecification, sourceFilters?: string): string {
   if (!style || typeof style !== 'object' || !Array.isArray(style.layers)) {
     throw new Error('Style must contain a layers array');
   }
-  return JSON.stringify(style);
+  const json = JSON.stringify(style);
+  return sourceFilters ? `${json.slice(0, -1)},${sourceFilters}}` : json;
 }
 
 export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
@@ -462,7 +581,7 @@ export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
 }
 
 /** A box turned around its center by `bearing` degrees (`renderView`), at `width` x `height` CSS pixels. */
-type SizedBox = Omit<ProjectedBox, 'size'> & { bearing?: number; width: number; height: number; tiled?: boolean };
+type SizedBox = ProjectedArea & { bearing?: number; width: number; height: number; tiled?: boolean };
 
 function coreBox(projjson: string, view: SizedBox): CoreBox {
   const margin = marginArg(view.margin);
@@ -480,20 +599,22 @@ function sizeArgs({ width, height, pixelRatio = 1 }: { width: number; height: nu
   return [width, height, pixelRatio];
 }
 
-function tileView({ z, x, y, tileSize = 256, pixelRatio, margin }: Tile): View {
-  const n = 2 ** z;
+function cameraView([lng, worldY, zoom, width, height]: Camera, { pixelRatio, margin }: Tile | LngLatBox): View {
+  return { center: [lng, mercatorLat(worldY)], zoom, width, height, pixelRatio, margin };
+}
+
+function isUint32(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
+function tileView(backend: CameraMath, tile: Tile): View {
+  const { z, x, y, tileSize = 256 } = tile;
   if (!Number.isInteger(z) || z < 0 || z > 30) throw new RangeError('z must be an integer in 0..=30');
-  if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= n || y >= n) throw new RangeError('x and y must be integers in 0..2^z');
   if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
-  return {
-    center: [((x + 0.5) / n) * 360 - 180, mercatorLat((y + 0.5) / n)],
-    // MapLibre's zoom puts the world in 512 CSS pixels at zoom 0.
-    zoom: z + Math.log2(tileSize / 512),
-    width: tileSize,
-    height: tileSize,
-    pixelRatio,
-    margin,
-  };
+  if (tileSize > 0xffffffff) throw new RangeError('width must be a positive uint32 integer');
+  const camera = [x, y].every(isUint32) ? backend.tileCamera(z, x, y, tileSize) : null;
+  if (!camera) throw new RangeError('x and y must be integers in 0..2^z');
+  return cameraView(camera, tile);
 }
 
 const MAX_LAT = 85.0511287798066;
@@ -508,29 +629,19 @@ export function mercatorLat(y: number): number {
   return Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
 }
 
-function fitLngLat({ bbox: [west, south, east, north], size, pixelRatio, margin }: LngLatBox): View {
-  if (east < west) east += 360;
-  const [y0, y1] = [mercatorY(north), mercatorY(south)];
-  if (!(east > west && y1 > y0)) throw new RangeError('bbox must be [west, south, east, north] with a non-empty area');
-  const [dx, dy] = [(east - west) / 360, y1 - y0];
-  const [width, height, scale] = fitSize(dx, dy, size);
-  const lng = (west + east) / 2;
-  return {
-    center: [lng > 180 ? lng - 360 : lng, mercatorLat((y0 + y1) / 2)],
-    // `scale` is CSS pixels per world.
-    zoom: Math.log2(scale / 512),
-    width,
-    height,
-    pixelRatio,
-    margin,
-  };
+/** Width and height of a CRS box with `size` on the long side. Invalid extents must not reach the core, whose
+ * integer dimensions would hide them. */
+function fitProjected(backend: CameraMath, [minX, minY, maxX, maxY]: CoreBox['bbox'], size: number): [width: number, height: number] {
+  const [dx, dy] = [maxX - minX, maxY - minY];
+  if (!(dx > 0 && dy > 0 && Number.isFinite(dx) && Number.isFinite(dy))) {
+    throw new RangeError('bbox must be [minX, minY, maxX, maxY] with a finite, non-empty area');
+  }
+  return backend.fitSize(dx, dy, longSide(size));
 }
 
-/** Width and height of a `dx` x `dy` box with `size` on the long side (at least 1 on the short one), and the scale. */
-function fitSize(dx: number, dy: number, size: number): [width: number, height: number, scale: number] {
-  if (!Number.isInteger(size) || size < 1 || size > 0xffffffff) throw new RangeError('size must be a positive uint32 integer');
-  const scale = size / Math.max(dx, dy);
-  return [Math.max(1, Math.round(dx * scale)), Math.max(1, Math.round(dy * scale)), scale];
+function longSide(size: number): number {
+  if (!isUint32(size) || size === 0) throw new RangeError('size must be a positive uint32 integer');
+  return size;
 }
 
 function marginArg(value = 0): number {
@@ -586,14 +697,34 @@ function nonnegative(value: number, name: string): number {
 }
 
 export function serializeLayerEdits(edits: readonly LayerEdit[]): string {
+  return JSON.stringify(normalizeEdits(edits, false));
+}
+
+export function serializeStylePatch(edits: readonly StyleEdit[], baseRevision: number): string {
+  return JSON.stringify({ baseRevision, revision: baseRevision + 1, edits: normalizeEdits(edits, true) });
+}
+
+function normalizeEdits(edits: readonly StyleEdit[], session: boolean) {
   if (!Array.isArray(edits)) throw new TypeError('edits must be an array');
-  const normalized = edits.map((edit) => {
+  return edits.map((edit) => {
     if (!edit || typeof edit !== 'object' || Array.isArray(edit)) {
       throw new TypeError('each layer edit must be an object');
+    }
+    if (edit.type === 'set-state-default' || edit.type === 'remove-state-declaration') {
+      if (!session || typeof edit.key !== 'string' || (edit.type === 'set-state-default' && edit.value === undefined)) {
+        throw new TypeError('Invalid state declaration edit');
+      }
+      return edit;
     }
     if (typeof edit.id !== 'string' || !edit.id) {
       throw new TypeError('layer edit id must be a non-empty string');
     }
+    if (session && edit.type === 'update-source-data' && edit.diff) {
+      return { type: 'update-geojson', id: edit.id, ...edit.diff };
+    }
+    if (session && (edit.type === 'move-layer' || edit.type === 'update-source-data'
+      || edit.type === 'add-layer' || edit.type === 'remove-layer'
+      || edit.type === 'add-source' || edit.type === 'remove-source')) return edit;
     if (edit.type === 'paint' || edit.type === 'layout') {
       if (typeof edit.property !== 'string' || !edit.property) {
         throw new TypeError(`${edit.type} edit property must be a non-empty string`);
@@ -613,7 +744,6 @@ export function serializeLayerEdits(edits: readonly LayerEdit[]): string {
     }
     throw new TypeError(`unknown layer edit type: ${String((edit as { type?: unknown }).type)}`);
   });
-  return JSON.stringify(normalized);
 }
 
 function applyEditsToStyleSnapshot(style: StyleSpecification, edits: Iterable<LayerEdit>): void {
@@ -674,21 +804,105 @@ function restoresOriginal(layer: LayerSpecification, edit: LayerEdit): boolean {
 export class StyleSnapshot {
   readonly #base: StyleSpecification;
   readonly #edits = new Map<string, LayerEdit>();
+  readonly #sources = new Map<string, SourceUpdate>();
+  readonly #inserted = new Set<string>();
+  readonly #addedSources = new Map<string, SourceAdd>();
+  #originalSources?: Set<string>;
+  #tileDocuments?: Set<string>;
+  readonly #defaults = new Map<string, StateEdit>();
   #layers?: Map<string, LayerSpecification>;
   #replay?: string;
+  #originalOrder?: string[];
+  #revision = 0;
 
-  constructor(style: StyleSpecification) {
+  get revision(): number { return this.#revision; }
+  get glyphs(): string | undefined { return this.#base.glyphs; }
+
+  // Only a TileJSON response can unlock tile requests during a custom glyph batch.
+  isTileDocument(url: string): boolean {
+    if (!this.#tileDocuments) {
+      this.#tileDocuments = new Set();
+      for (const source of Object.values(this.#base.sources ?? {})) {
+        if ((source?.type === 'vector' || source?.type === 'raster' || source?.type === 'raster-dem') && source.url) {
+          this.#tileDocuments.add(source.url);
+        }
+      }
+    }
+    return this.#tileDocuments.has(url);
+  }
+
+  // The compiled snapshot excludes the edits replayed on a fresh core.
+  get baseLayerCount(): number { return this.#originalOrder?.length ?? this.#base.layers.length; }
+
+  /** A snapshot containing request-local overlays must never enter the style cache. */
+  readonly composed: boolean;
+
+  constructor(style: StyleSpecification, composed = false) {
+    this.composed = composed;
     this.#base = cloneStyleForProjection(style);
   }
 
-  /** Record and return the accepted batch. Use the submitted JSON so later
-   * mutations of caller-owned arrays cannot affect either snapshot. */
-  record(json: string): readonly LayerEdit[] {
+  /** Sessions own immutable captures, so a large data update needs no second
+   * JSON parse. For caller-owned direct edits use the submitted JSON. */
+  record(json: string, captured?: readonly StyleEdit[]): readonly StyleEdit[] {
     if (json === '[]') return [];
-    const edits = JSON.parse(json) as LayerEdit[];
-    this.#layers ??= new Map(resolveLayerRefs(this.#base.layers).map(layer => [layer.id, layer]));
+    const patch = captured ? { revision: this.#revision + 1, edits: captured }
+      : JSON.parse(json) as LayerEdit[] | { revision: number; edits: StyleEdit[] };
+    const edits = Array.isArray(patch) ? patch : patch.edits;
+    if (!Array.isArray(patch)) this.#revision = patch.revision;
     for (const edit of edits) {
+      if (edit.type === 'set-state-default' || edit.type === 'remove-state-declaration') {
+        const original = this.#base.state;
+        const declared = original && Object.hasOwn(original, edit.key);
+        // Keys introduced and later removed need no tombstone on a fresh core.
+        if (edit.type === 'remove-state-declaration' && !declared) this.#defaults.delete(edit.key);
+        else this.#defaults.set(edit.key, edit);
+        continue;
+      }
+      if (edit.type === 'add-source' || edit.type === 'remove-source') {
+        const sources = this.#base.sources;
+        this.#tileDocuments = undefined;
+        this.#originalSources ??= new Set(Object.keys(sources));
+        this.#sources.delete(edit.id);
+        if (edit.type === 'remove-source') {
+          delete sources[edit.id];
+          this.#addedSources.delete(edit.id);
+        } else {
+          this.#addedSources.set(edit.id, edit);
+          const value = edit.source.type === 'geojson' && typeof edit.source.data !== 'string'
+            ? { ...edit.source, data: { type: 'FeatureCollection', features: [] } } : edit.source;
+          Object.defineProperty(sources, edit.id, { value, writable: true, enumerable: true, configurable: true });
+        }
+        continue;
+      }
+      if (edit.type === 'update-source-data') {
+        const added = this.#addedSources.get(edit.id);
+        if (added?.source.type === 'geojson') {
+          const data = edit.data as typeof added.source.data;
+          this.#addedSources.set(edit.id, { ...added, source: { ...added.source, data } });
+        } else this.#sources.set(edit.id, { type: edit.type, id: edit.id, data: edit.data });
+        continue;
+      }
+      if (edit.type === 'move-layer' || edit.type === 'add-layer' || edit.type === 'remove-layer') {
+        const layers = this.#base.layers;
+        this.#originalOrder ??= layers.map(layer => layer.id);
+        const layer = edit.type === 'add-layer' ? edit.layer : layers.splice(layers.findIndex(l => l.id === edit.id), 1)[0];
+        if (edit.type === 'remove-layer') {
+          this.#inserted.delete(edit.id);
+          this.#layers?.delete(edit.id);
+          for (const [key, old] of this.#edits) if (old.id === edit.id) this.#edits.delete(key);
+          continue;
+        }
+        if (edit.type === 'add-layer') {
+          this.#inserted.add(edit.id);
+          this.#layers?.set(edit.id, layer);
+        }
+        const at = edit.before === null ? layers.length : layers.findIndex(l => l.id === edit.before);
+        layers.splice(at, 0, layer);
+        continue;
+      }
       const key = JSON.stringify([edit.id, edit.type, 'property' in edit ? edit.property : null]);
+      this.#layers ??= new Map(resolveLayerRefs(this.#base.layers).map(layer => [layer.id, layer]));
       const layer = this.#layers.get(edit.id);
       if (layer && restoresOriginal(layer, edit)) this.#edits.delete(key);
       else this.#edits.set(key, edit);
@@ -699,12 +913,33 @@ export class StyleSnapshot {
 
   /** Serialize lazily. A zero-TTL renderer can reuse the same batch across draws. */
   get replay(): string | undefined {
-    if (!this.#edits.size) return undefined;
-    return this.#replay ??= JSON.stringify([...this.#edits.values()]);
+    if (this.#replay) return this.#replay;
+    if (!this.#revision && !this.#edits.size) return undefined;
+    const edits: StyleEdit[] = [];
+    for (const id of this.#originalSources ?? []) {
+      if (this.#addedSources.has(id) || !Object.hasOwn(this.#base.sources, id)) edits.push({ type: 'remove-source', id });
+    }
+    for (const edit of this.#addedSources.values()) edits.push(edit);
+    for (const edit of this.#sources.values()) edits.push(edit);
+    for (const edit of this.#defaults.values()) edits.push(edit);
+    if (this.#originalOrder) {
+      for (const edit of planStructure(this.#originalOrder, this.#base.layers, this.#inserted)!) edits.push(edit);
+    }
+    for (const edit of this.#edits.values()) edits.push(edit);
+    // A new handle starts at zero, including after a round trip to the base style.
+    return this.#replay = JSON.stringify(this.#revision ? { baseRevision: 0, revision: this.#revision, edits } : edits);
   }
 
   toStyle(name: string, tiles: (source: string) => string): StyleSpecification {
     const result = projectedStyle(this.#base, name, tiles);
+    if (this.#defaults.size) {
+      const state = Object.assign(Object.create(null), result.state);
+      for (const edit of this.#defaults.values()) {
+        if (edit.type === 'remove-state-declaration') delete state[edit.key];
+        else state[edit.key] = { default: structuredClone(edit.value) };
+      }
+      result.state = state;
+    }
     if (this.#edits.size) applyEditsToStyleSnapshot(result, this.#edits.values());
     return result;
   }
@@ -734,7 +969,7 @@ export abstract class BaseMapRenderer {
    * Throws without altering the current style if the new style is invalid.
    */
   async setStyle(style: StyleSpecification): Promise<void> {
-    const json = styleJson(style);
+    const json = styleJson(style, this.#backend.sourceFilters);
     const snapshot = new StyleSnapshot(style);
     await this.#write(() => this.#backend.setStyle(json, snapshot));
   }
@@ -788,12 +1023,15 @@ export abstract class BaseMapRenderer {
    * alone, as GL JS does.
    */
   async renderTile(tile: Tile, options?: RenderOptions): Promise<RenderedImage> {
-    return this.#draw(coreView(tileView(tile), true), coreState(options), options?.signal);
+    return this.#draw(coreView(tileView(this.#backend, tile), true), coreState(options), options?.signal);
   }
 
   /** `renderView` of a longitude/latitude box, `box.size` CSS pixels on the long side. */
   async render(box: LngLatBox, options?: RenderOptions): Promise<RenderedImage> {
-    return this.renderView(fitLngLat(box), options);
+    const [west, south, east, north] = box.bbox;
+    const camera = this.#backend.fitLngLat(west, south, east, north, longSide(box.size));
+    if (!camera) throw new RangeError('bbox must be [west, south, east, north] with a non-empty area');
+    return this.renderView(cameraView(camera, box), options);
   }
 
   /** This renderer drawing in `crs`, on its tile grid. Resources fetched for one CRS serve the others too. */
@@ -802,18 +1040,22 @@ export abstract class BaseMapRenderer {
     const projjson = JSON.stringify(crs.projjson);
     const grid = crs.tileMatrixSet && JSON.stringify(crs.tileMatrixSet);
     const backend = this.#backend;
+    let unitAtZoomZero: number | undefined;
     // Tile z/x/y of the grid (0/0/0 for the grid's scale only).
     const tile = ({ z, x, y }: { z: number; x: number; y: number }) => {
       if (!grid) throw new TypeError('crs.tileMatrixSet is required for tiles and cameras');
-      if (![z, x, y].every((v) => Number.isInteger(v) && v >= 0 && v < 2 ** 32)) throw new RangeError('z, x and y must be non-negative integers');
+      if (![z, x, y].every(isUint32)) throw new RangeError('z, x and y must be non-negative integers');
       return backend.tileMatrix(projjson, grid, z, x, y);
     };
     const render = async (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options), options?.signal);
     return {
       crs,
-      render: async ({ bbox, size, pixelRatio, margin }, options) => {
-        const [minX, minY, maxX, maxY] = bbox;
-        const [width, height] = fitSize(maxX - minX, maxY - minY, size);
+      render: async (box, options) => {
+        const { bbox, pixelRatio, margin } = box;
+        if ((box.size === undefined) === (box.width === undefined && box.height === undefined)) {
+          throw new TypeError('a box takes either size, or width and height');
+        }
+        const [width, height] = box.size === undefined ? [box.width, box.height] : fitProjected(backend, bbox, box.size);
         return render({ bbox, width, height, pixelRatio, margin }, options);
       },
       renderTile: async ({ tileSize = 256, pixelRatio, margin, ...zxy }, options) => {
@@ -825,11 +1067,9 @@ export abstract class BaseMapRenderer {
         if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
         const [x, y] = backend.forward(projjson, lng, lat);
         if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');
-        // CRS units per CSS pixel.
-        const unit = tile({ z: 0, x: 0, y: 0 }).unit / 2 ** zoom;
-        const [w, h] = [(width / 2) * unit, (height / 2) * unit];
-        // The box at bearing 0, which the core turns around its center.
-        return render({ bbox: [x - w, y - h, x + w, y + h], bearing, width, height, pixelRatio, margin }, options);
+        unitAtZoomZero ??= tile({ z: 0, x: 0, y: 0 }).unit;
+        const bbox = backend.cameraBbox(x, y, zoom, unitAtZoomZero, width, height);
+        return render({ bbox, bearing, width, height, pixelRatio, margin }, options);
       },
       project: ([lng, lat]) => {
         if (!Number.isFinite(lng) || !Number.isFinite(lat)) throw new RangeError('lng and lat must be finite');
@@ -854,13 +1094,16 @@ export abstract class BaseMapRenderer {
   }
 }
 
+export function pixelSize(view: CoreView | CoreBox) {
+  return { width: Math.round(view.width * view.pixelRatio), height: Math.round(view.height * view.pixelRatio) };
+}
+
 export function renderedImage(backend: Backend, view: CoreView | CoreBox, result: RenderResult): RenderedImage {
   const { bytes, isLoading, isFading } = result;
-  const width = Math.round(view.width * view.pixelRatio);
-  const height = Math.round(view.height * view.pixelRatio);
+  const { width, height } = pixelSize(view);
   const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return {
-    width, height, data, isLoading, isFading,
+    width, height, data, isLoading, isFading, attributions: result.attributions,
     toPng: async () => backend.encode(bytes, width, height, 'png'),
     toWebp: async () => backend.encode(bytes, width, height, 'webp'),
     toJpeg: async (quality) => {

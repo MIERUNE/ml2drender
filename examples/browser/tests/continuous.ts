@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { View } from '@ml2drender/wasm';
+import type { ContinuousView } from '../src/render-worker.ts';
 import { continuousView } from '../src/continuous.ts';
 
 test('continuous views stay at full scale and skip intermediate cameras while busy', async () => {
@@ -38,7 +39,7 @@ test('continuous views stay at full scale and skip intermediate cameras while bu
       });
     },
   };
-  const stop = continuousView(map as never, worker as never, undefined, 2, () => {}, () => {}, assert.fail);
+  const stop = continuousView(map as never, worker as never, () => ({}), 2, () => {}, () => {}, assert.fail);
   await Promise.resolve();
   finish!();
   await Promise.resolve();
@@ -79,4 +80,106 @@ test('continuous views stay at full scale and skip intermediate cameras while bu
   assert.equal(worker.onInvalidate, undefined);
   assert.equal(shown, 5);
   assert.equal(closed, 6);
+});
+
+test('pan uses the cumulative output-pixel grid and settles on the exact camera', async () => {
+  const events = new Map<string, () => void>();
+  let peerEnd: (() => void) | undefined;
+  let moving = false, following = false, projection = 'mercator', zoom = 15.25, bearing = 0;
+  const origin: View['center'] = [13.405, 52.52];
+  const world = 512 * 2 ** zoom;
+  const latY = (lat: number) => Math.asinh(Math.tan(lat * Math.PI / 180));
+  const offset = (x: number, y: number): View['center'] => [
+    origin[0] + 360 * x / world,
+    Math.atan(Math.sinh(latY(origin[1]) - 2 * Math.PI * y / world)) * 180 / Math.PI,
+  ];
+  let center = origin;
+  const canvas = { style: {}, getContext: () => ({ transferFromImageBitmap() {} }), remove() {} };
+  Object.assign(globalThis, { document: { createElement: () => canvas } });
+  const map = {
+    on: (name: string, fn: () => void) => events.set(name, fn),
+    off: (name: string) => events.delete(name),
+    getCanvas: () => ({ clientWidth: 501, clientHeight: 300, before() {} }),
+    getZoom: () => zoom, getBearing: () => bearing, getCenter: () => ({ toArray: () => center }),
+    getProjection: () => ({ type: projection }), isMoving: () => moving, isStyleLoaded: () => true,
+  };
+  const peer = {
+    on(name: string, fn: () => void) { assert.equal(name, 'moveend'); peerEnd = fn; },
+    off(name: string, fn: () => void) { assert.equal(peerEnd, fn); peerEnd = undefined; },
+    isMoving: () => following,
+  };
+  const views: ContinuousView[] = [];
+  let hold: Promise<void> | undefined;
+  const worker = {
+    async renderView(view: ContinuousView) {
+      views.push(view);
+      if (hold) await hold;
+      return { bitmap: { width: 1002, height: 600, close() {} }, renderMs: 1 };
+    },
+  };
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  async function move(x: number, y: number) {
+    center = offset(x, y);
+    events.get('move')!();
+    await flush();
+  }
+  const stop = continuousView(map as never, worker as never, () => ({}), 2, () => {}, () => {}, assert.fail, peer as never);
+  await flush();
+  moving = true;
+  await move(0.15, -0.15);
+  assert.equal(views.length, 1);
+  await move(0.3, -0.3);
+  await move(0.45, -0.45);
+  await move(0.6, -0.6);
+  assert.equal(views.length, 2);
+  assert.deepEqual(views[1].pan, { origin, dx: 1, dy: -1 });
+  assert.deepEqual(views[1].center, offset(0.3, -0.3));
+
+  // Reversing to the first cell must use the original center, with no round-trip drift.
+  await move(0.1, 0.1);
+  assert.deepEqual(views.at(-1)!.pan, { origin, dx: 0, dy: 0 });
+  moving = false;
+  events.get('moveend')!();
+  await flush();
+  assert.deepEqual(views.at(-1)!.center, center);
+  assert.equal(views.at(-1)!.pan, undefined);
+
+  // Each jumpTo on the following pane finishes immediately. Its driver is still moving.
+  following = true;
+  const count = views.length;
+  await move(0.3, 0.3);
+  events.get('moveend')!();
+  await flush();
+  assert.equal(views.length, count);
+  const pending = Promise.withResolvers<void>();
+  hold = pending.promise;
+  await move(0.9, 0.7);
+  assert.deepEqual(views.at(-1)!.pan, { origin: offset(0.1, 0.1), dx: 2, dy: 1 });
+  following = false;
+  peerEnd!();
+  await flush();
+  assert.equal(views.length, count + 1);
+  hold = undefined;
+  pending.resolve();
+  await flush();
+  assert.deepEqual(views.at(-1)!.center, center);
+  assert.equal(views.at(-1)!.pan, undefined);
+
+  moving = true;
+  projection = 'globe';
+  await move(1.1, 0.7);
+  assert.deepEqual(views.at(-1)!.center, center);
+  assert.equal(views.at(-1)!.pan, undefined);
+  projection = 'mercator';
+  zoom += 0.1;
+  await move(1.2, 0.7);
+  assert.deepEqual(views.at(-1)!.center, center);
+  assert.equal(views.at(-1)!.pan, undefined);
+  bearing = 30;
+  await move(1.3, 0.7);
+  await move(1.4, 0.7);
+  assert.deepEqual(views.at(-1)!.center, center);
+  assert.equal(views.at(-1)!.pan, undefined);
+  stop();
+  assert.equal(peerEnd, undefined);
 });

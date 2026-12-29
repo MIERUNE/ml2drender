@@ -1,0 +1,98 @@
+--- a/src/compiler/ir.rs
++++ b/src/compiler/ir.rs
+@@ -65,4 +65,6 @@
+         let mut nodes = self.0.borrow_mut();
+         let id = NodeId(u32::try_from(nodes.len()).expect("IR exceeds four billion nodes"));
++        #[cfg(feature = "internal-filter-profile")]
++        crate::filter_profile::update(|p| p.ir_nodes += 1);
+         nodes.push(op);
+         id
+--- a/src/filter_profile.rs
++++ b/src/filter_profile.rs
+@@ -6,4 +6,5 @@
+ #[derive(Debug, Default)]
+ pub struct Profile {
++    pub ir_nodes: usize,
+     pub matcher_inputs: usize,
+     pub matcher_plans: usize,
+--- a/src/compiler/fused/plan.rs
++++ b/src/compiler/fused/plan.rs
+@@ -243,5 +243,14 @@
+ }
+
++thread_local! {
++    static COLD: core::cell::RefCell<Option<Vec<(f64, Vec<Arc<Expression>>)>>> =
++        const { core::cell::RefCell::new(None) };
++}
++
+ impl FilterPlan {
++    pub fn capture(on: bool) -> Vec<(f64, Vec<Arc<Expression>>)> {
++        COLD.replace(on.then(Vec::new)).unwrap_or_default()
++    }
++
+     /// Retain the expressions in input order. Scans share up to four zoom intervals.
+     pub fn new(filters: &[Arc<Expression>]) -> Self {
+@@ -282,4 +291,9 @@
+         }
+
++        COLD.with_borrow_mut(|record| {
++            if let Some(sets) = record {
++                sets.push((zoom, self.filters.clone()));
++            }
++        });
+         let static_bounds = self.static_bounds.get_or_init(|| {
+             self.filters
+--- a/src/style/batch/matcher/group.rs
++++ b/src/style/batch/matcher/group.rs
+@@ -106,5 +106,29 @@
+ }
+
++struct Recorded {
++    matcher: Arc<Matcher>,
++    zoom: f64,
++    filter_zoom: f64,
++    features: Vec<(Properties, GeometryType)>,
++}
++
++thread_local! {
++    static RECORDS: core::cell::RefCell<Vec<Recorded>> = const { core::cell::RefCell::new(Vec::new()) };
++}
++
+ impl FilterGroup {
++    pub fn replay(mut sink: impl FnMut(usize, Matches)) -> usize {
++        RECORDS.with_borrow(|records| {
++            let mut inputs = 0;
++            for r in records {
++                let env = Environment::at_zoom(r.zoom).with_filter_zoom(r.filter_zoom);
++                let result = r.matcher.scan(&env).evaluate_many(&r.features, |(p, t)| (p, *t));
++                inputs += r.features.len();
++                sink(r.matcher.rows.len(), result);
++            }
++            inputs
++        })
++    }
++
+     /// Index of the first participating layer in this group within this compilation.
+     pub fn index(&self) -> usize {
+@@ -127,5 +151,20 @@
+         parts: impl Fn(&T) -> (&Properties, GeometryType),
+     ) -> Matches {
+-        self.group.visible(env).scan(env).evaluate_many(features, parts)
++        let matcher = self.group.visible(env);
++        RECORDS.with_borrow_mut(|records| {
++            records.push(Recorded {
++                matcher: matcher.clone(),
++                zoom: env.globals.zoom,
++                filter_zoom: env.filter_zoom.unwrap(),
++                features: features
++                    .iter()
++                    .map(|f| {
++                        let (p, t) = parts(f);
++                        (p.clone(), t)
++                    })
++                    .collect(),
++            })
++        });
++        matcher.scan(env).evaluate_many(features, parts)
+     }
+ }

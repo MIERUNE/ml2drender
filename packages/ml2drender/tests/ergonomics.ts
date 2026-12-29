@@ -7,14 +7,70 @@ import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession, createMercatorMotion, fitMercatorBounds, type LayerEdit, MapRenderer, transformMercatorView } from '../src/index.ts';
+import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, type LayerEdit, MapRenderer, type RenderedImage, type SessionOptions, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from './camera.ts';
+import { checkResourceErrors } from './resource-errors.ts';
 import { checkSession } from './session.ts';
+import { checkTransitions } from './transitions.ts';
 import { symbolResources } from './symbol-resources.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercatorBounds, createMercatorMotion);
-await checkSession(options => createMapSession({ ...options, wasm }));
+// The shared checks compare complete frames with those of the native package.
+const complete = (options?: InitOptions) => createMapSession({ ...options, progressive: false, wasm });
+await checkSession(complete);
+
+// During a pause, only the revision with a pending draw needs to be cancelled on resume.
+{
+  const started = Promise.withResolvers<void>();
+  const data = Promise.withResolvers<Uint8Array>();
+  let requests = 0;
+  const session = complete({ loadResource: async () => {
+    requests++;
+    started.resolve();
+    return data.promise;
+  } });
+  const style: StyleSpecification = {
+    version: 8, sources: { g: { type: 'geojson', data: 'test://pause' } },
+    layers: [{ id: 'pin', type: 'circle', source: 'g' }],
+  };
+  const submit = (zoom: number) => session.submit({ style, view: { center: [0, 0], zoom, width: 16, height: 16 } });
+  await submit(1);
+  const pending = session.render();
+  await started.promise;
+  const abort = mock.method(AbortController.prototype, 'abort');
+  try {
+    for (let i = 0; i < 100; i++) assert.equal((await submit(2 + i % 2)).status, 'applied');
+    assert.equal(abort.mock.callCount(), 0);
+    const resumed = session.render();
+    data.resolve(new TextEncoder().encode('{"type":"FeatureCollection","features":[]}'));
+    assert.equal(await pending, undefined);
+    assert.ok(await resumed);
+    assert.equal(requests, 1);
+    assert.equal(abort.mock.callCount(), 1);
+  } finally {
+    abort.mock.restore();
+    session.dispose();
+  }
+}
+await checkTransitions(complete);
+await checkResourceErrors((style, options) => MapRenderer.init(style, { ...options, wasm }), complete);
+
+// A picture beyond the 2 GiB of one Wasm allocation is rejected before it can crash the instance.
+{
+  const style: StyleSpecification = { version: 8, sources: {}, layers: [{ id: 'b', type: 'background' }] };
+  const view = { center: [0, 0] as [number, number], zoom: 1, width: 30_000, height: 30_000 };
+  const renderer = await MapRenderer.init(style, { wasm });
+  await assert.rejects(renderer.renderView(view), { name: 'RangeError', message: /30000 x 30000 device pixels/ });
+  await assert.rejects(renderer.renderView({ ...view, width: 11_586, height: 11_586, pixelRatio: 2 }), RangeError);
+  assert.equal((await renderer.renderView({ ...view, width: 8, height: 8 })).width, 8, 'the renderer still works');
+  const session = createMapSession({ wasm });
+  await session.submit({ style, view });
+  await assert.rejects(session.render(), RangeError);
+  await session.submit({ style, view: { ...view, width: 8, height: 8 } });
+  assert.equal((await session.render())?.image.width, 8);
+  session.dispose();
+}
 
 // A stationary pointer follows presentation even when only the resources changed.
 {
@@ -28,12 +84,12 @@ await checkSession(options => createMapSession({ ...options, wasm }));
   const hover: number[] = [];
   session.presented.subscribe(map => { if (map) hover.push(map.queryRenderedFeatures([32, 32]).features.length); });
   const preview = await session.render(0);
-  assert.ok(preview?.image.isLoading && session.present(preview, () => {}));
+  assert.ok(preview?.isLoading && session.presentFrame(preview, () => {}));
   const shown = session.presented.getSnapshot()!;
   data.resolve(new TextEncoder().encode(JSON.stringify({ type: 'Point', coordinates: [0, 0] })));
   await nextTurn();
   const settled = await session.render(1);
-  assert.ok(settled && !settled.image.isLoading && settled.revision === preview.revision);
+  assert.ok(settled && !settled.isLoading && !settled.image.isLoading && settled.revision === preview.revision);
   assert.deepEqual(hover, [0]);
   assert.equal(shown.queryRenderedFeatures().features.length, 0);
   assert.ok(session.present(settled, () => {}));
@@ -41,6 +97,32 @@ await checkSession(options => createMapSession({ ...options, wasm }));
   assert.equal(session.presented.getSnapshot()!.queryRenderedFeatures().sequence, settled.sequence);
   assert.throws(() => shown.queryRenderedFeatures(), /expired/);
   session.dispose();
+}
+
+// Sessions preview by default. Opting out, or a cache that cannot hold a preview, waits instead.
+{
+  const style: StyleSpecification = { version: 8, sources: { g: { type: 'geojson', data: 'test://points' } },
+    layers: [{ id: 'points', type: 'circle', source: 'g' }] };
+  const loaded = new TextEncoder().encode(JSON.stringify({ type: 'Point', coordinates: [0, 0] }));
+  const cases: [SessionOptions, boolean][] = [
+    [{}, true], [{ progressive: false }, false], [{ cache: { ttlMs: 0 } }, false], [{ cache: { tiles: 'none' } }, false],
+  ];
+  for (const [options, previews] of cases) {
+    const data = Promise.withResolvers<Uint8Array>();
+    const session = createMapSession({ ...options, wasm, loadResource: () => data.promise });
+    await session.submit({ style, view: { center: [0, 0], width: 16, height: 16, zoom: 1 } });
+    let frame: Awaited<ReturnType<typeof session.render>>;
+    const drawing = session.render(0).then(f => { frame = f; });
+    await nextTurn();
+    assert.equal(!!frame, previews);
+    data.resolve(loaded);
+    await drawing;
+    assert.equal(frame!.image.isLoading, previews);
+    session.dispose();
+  }
+  const refused = createMapSession({ wasm, progressive: true, cache: { ttlMs: 0 } });
+  assert.equal((await refused.submit({ style, view: { center: [0, 0], width: 16, height: 16, zoom: 1 } })).status, 'rejected');
+  refused.dispose();
 }
 
 // A camera change during a draw shares its download on the same renderer.
@@ -51,7 +133,7 @@ await checkSession(options => createMapSession({ ...options, wasm }));
   let loads = 0;
   const point = { type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [0, 0] } };
   const moving = createMapSession({
-    wasm, loadResource: async () => { loads++; await gate; return new TextEncoder().encode(JSON.stringify(point)); },
+    wasm, progressive: false, loadResource: async () => { loads++; await gate; return new TextEncoder().encode(JSON.stringify(point)); },
   });
   const style: StyleSpecification = {
     version: 8,
@@ -96,6 +178,96 @@ const centerPixel = (data: Uint8ClampedArray, size: number) => {
   return [data[o], data[o + 1], data[o + 2], data[o + 3]];
 };
 const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 64 };
+
+// Initial validation must reject bad geometry before publication. On success
+// the checked renderer is reused for the first draw, including its query index.
+{
+  const instantiate = WebAssembly.instantiate;
+  let legacy = false;
+  const calls: string[] = [];
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+    const { exports } = await instantiate(module);
+    const wrapped = { ...exports };
+    if (legacy) delete wrapped.renderer_new_checked;
+    for (const name of ['validate_style', 'renderer_new', 'renderer_new_checked']) {
+      const fn = wrapped[name];
+      if (typeof fn === 'function') wrapped[name] = (...args: number[]) => {
+        calls.push(name);
+        return fn(...args);
+      };
+    }
+    return { exports: wrapped };
+  });
+  const run = async () => {
+    const session = complete({ queryable: true });
+    try {
+      const style = structuredClone(polygonStyle);
+      style.sources.s = { type: 'geojson', data: { type: 'Point', coordinates: [0] } };
+      const rejected = await session.submit({ style, view });
+      assert.equal(rejected.status, 'rejected');
+      assert.equal(await session.render(), undefined);
+      calls.length = 0;
+      assert.equal((await session.submit({ style: polygonStyle, view })).status, 'applied');
+      const frame = await session.render();
+      assert.ok(frame && session.present(frame, () => {}));
+      assert.deepEqual(calls, legacy ? ['validate_style', 'renderer_new'] : ['renderer_new_checked']);
+      const hits = session.presented.getSnapshot()!.queryRenderedFeatures([32, 32]);
+      assert.equal(hits.features[0].properties.kind, 'a');
+      return { rejected, hits, data: frame.image.data };
+    } finally {
+      session.dispose();
+    }
+  };
+  try {
+    const checked = await run();
+    legacy = true;
+    assert.deepEqual(await run(), checked);
+  } finally {
+    spy.mock.restore();
+  }
+}
+
+// Dragging a drawn feature must not restart the downloads of the map below it.
+{
+  const tile = Promise.withResolvers<Uint8Array | null>();
+  let loads = 0, aborts = 0, instances = 0;
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = ((module: WebAssembly.Module) => {
+    instances++;
+    return instantiate(module);
+  }) as typeof WebAssembly.instantiate;
+  const session = createMapSession({ wasm, loadResource: (_, signal) => {
+    loads++;
+    signal?.addEventListener('abort', () => { aborts++; });
+    return tile.promise;
+  } });
+  const shape = (x: number): StyleSpecification['sources'][string] => ({
+    type: 'geojson', data: { type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [x, 0] } },
+  });
+  const map = (x: number, extra = {}): StyleSpecification => ({ version: 8,
+    sources: { tiles: { type: 'vector', tiles: ['test://{z}/{x}/{y}'], maxzoom: 0 }, drawn: shape(x), ...extra },
+    layers: [{ id: 'roads', type: 'line', source: 'tiles', 'source-layer': 'roads' },
+      { id: 'drawn', type: 'circle', source: 'drawn', paint: { 'circle-radius': 8, 'circle-color': 'red' } }] });
+  const view = { center: [0, 0] as [number, number], width: 64, height: 64, zoom: 0 };
+  try {
+    for (const x of [90, 45, 0]) {
+      assert.equal((await session.submit({ style: map(x), view })).status, 'applied');
+      assert.ok((await session.render())?.image.isLoading);
+    }
+    // An added inline source downloads nothing either.
+    assert.equal((await session.submit({ style: map(0, { more: shape(0) }), view })).status, 'applied');
+    assert.ok((await session.render())?.image.isLoading);
+    assert.deepEqual([instances, loads, aborts], [1, 1, 0]);
+    tile.resolve(null);
+    await nextTurn();
+    const frame = await session.render();
+    assert.ok(frame && !frame.image.isLoading);
+    assert.deepEqual(centerPixel(frame.image.data, 64), [255, 0, 0, 255]);
+  } finally {
+    WebAssembly.instantiate = instantiate;
+    session.dispose();
+  }
+}
 
 // Count the actual transfers, including the retry after a stale feature state revision.
 for (const legacy of [false, true]) {
@@ -159,6 +331,7 @@ for (const legacy of [false, true]) {
   const instantiate = WebAssembly.instantiate;
   const calls: string[] = [];
   const clock: number[] = [];
+  let stale = false;
   const imageWrites: { full: boolean; bytes: number }[] = [];
   let staleImages = false;
   const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
@@ -171,6 +344,15 @@ for (const legacy of [false, true]) {
       wrapped[name] = (...args: number[]) => {
         calls.push(name);
         if (name === 'renderer_render_frame_ms') clock.push(args[2]);
+        if (stale && name === 'renderer_apply_layer_edits') {
+          stale = false;
+          // Simulate a client with an older base, leaving the real Wasm core intact.
+          const bytes = new Uint8Array((exports.memory as WebAssembly.Memory).buffer, args[1], args[2]);
+          const patch = JSON.parse(new TextDecoder().decode(bytes));
+          assert.equal(patch.baseRevision, 2);
+          patch.baseRevision = 1;
+          bytes.set(new TextEncoder().encode(JSON.stringify(patch)));
+        }
         if (name === 'renderer_sync_images') {
           imageWrites.push({ full: args[1] === 0, bytes: args[5] });
           if (staleImages && args[1]) return 0;
@@ -203,13 +385,23 @@ for (const legacy of [false, true]) {
     assert.equal(calls.filter(name => name === 'renderer_apply_layer_edits').length, 1);
     style.layers.reverse();
     await session.submit({ style, view });
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 0);
+    assert.equal(calls.filter(name => name === 'renderer_apply_layer_edits').length, 2);
+    stale = true;
+    style.layers.reverse();
+    assert.equal((await session.submit({ style, view })).status, 'applied');
+    assert.equal(stale, false);
     assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
+    assert.equal((await session.submit({ style, view })).status, 'unchanged');
 
     const overlay = { scope: 'selection', style: structuredClone(polygonStyle) };
     const input = { style: polygonStyle, view, overlays: [overlay] };
     calls.length = 0;
     assert.equal((await session.submit(input)).status, 'applied');
-    assert.equal(calls.filter(name => name === 'validate_overlay').length, 1);
+    assert.equal((await session.submit({ style: polygonStyle, view })).status, 'applied');
+    assert.equal((await session.submit(input)).status, 'applied');
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      Array(3).fill('renderer_apply_layer_edits'));
     calls.length = 0;
     for (let i = 0; i < 100; i++) assert.equal((await session.submit(structuredClone(input))).status, 'unchanged');
     const moved = { ...input, view: latest.view, overlays: [{ ...overlay, globalState: { enabled: true } }] };
@@ -219,6 +411,33 @@ for (const legacy of [false, true]) {
     assert.equal((await session.submit(moved)).status, 'applied');
     assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
       ['renderer_apply_layer_edits']);
+
+    calls.length = 0;
+    Object.assign(overlay.style.sources.s, { data: { type: 'FeatureCollection', features: [] } });
+    assert.equal((await session.submit(moved)).status, 'applied');
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      ['renderer_apply_layer_edits']);
+    calls.length = 0;
+    Object.assign(overlay.style.sources.s, { promoteId: 'key' });
+    assert.equal((await session.submit(moved)).status, 'applied');
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
+
+    calls.length = 0;
+    for (const state of [{ active: { default: true } }, { active: { default: false } }, undefined]) {
+      overlay.style.state = state;
+      assert.equal((await session.submit(moved)).status, 'applied');
+    }
+    assert.deepEqual(calls.filter(name => name.startsWith('renderer_') || name === 'validate_overlay'),
+      Array(3).fill('renderer_apply_layer_edits'));
+
+    // When the first scope appears a raw base ID can be mistaken for
+    // the new scoped ID. Keep those ambiguous transitions on the full path.
+    const escaped = structuredClone(polygonStyle);
+    escaped.layers[0].id = '@["selection","bg"]';
+    await session.submit({ view, style: escaped });
+    calls.length = 0;
+    assert.equal((await session.submit({ view, style: escaped, overlays: [overlay] })).status, 'applied');
+    assert.equal(calls.filter(name => name === 'renderer_set_style').length, 1);
 
     // The initial upload and a stale retry use the full set. Equal declarations
     // and camera changes send nothing. Deletion sends no pixel data.
@@ -305,6 +524,103 @@ for (const legacy of [false, true]) {
   session.dispose();
 }
 
+// Dragging an inline marker must keep both the loaded polygon and the pending
+// point. The original download still has to invalidate the latest revision.
+for (const diff of [false, true]) {
+  const slow = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  const loads: string[] = [];
+  let notifications = 0;
+  const session = createMapSession({
+    wasm, progressive: true,
+    loadResource: async url => {
+      loads.push(url);
+      if (url === 'slow') return slow.promise;
+      const source = polygonStyle.sources.s;
+      assert.ok(source.type === 'geojson');
+      return new TextEncoder().encode(JSON.stringify(source.data));
+    },
+  });
+  const style = (lon: number): StyleSpecification => {
+    const geometry = { type: 'Point' as const, coordinates: [lon, 0] };
+    return {
+      ...polygonStyle,
+      sources: {
+        s: { type: 'geojson', data: 'polygon' },
+        remote: { type: 'geojson', data: 'slow' },
+        marker: { type: 'geojson', data: diff ? {
+          type: 'FeatureCollection', features: [{ type: 'Feature', id: 1, properties: {}, geometry }],
+        } : geometry },
+      },
+      layers: [
+        ...polygonStyle.layers,
+        { id: 'marker', type: 'circle', source: 'marker', paint: { 'circle-color': '#00ff00' } },
+        { id: 'remote', type: 'circle', source: 'remote', paint: { 'circle-color': '#0000ff' } },
+      ],
+    };
+  };
+  try {
+    session.subscribe(() => { notifications++; });
+    assert.equal((await session.submit({ style: style(10), view })).status, 'applied');
+    assert.ok((await session.render())?.image.isLoading);
+    await nextTurn();
+    for (const lon of [0, 10]) {
+      assert.equal((await session.submit({ style: style(lon), view })).status, 'applied');
+      const frame = await session.render();
+      assert.ok(frame?.image.isLoading);
+      assert.equal(loads.length, 2, 'an inline edit must not restart either request');
+      assert.deepEqual(centerPixel(frame.image.data, 64), lon === 0 ? [0, 255, 0, 255] : [255, 0, 0, 255]);
+    }
+    const before = notifications;
+    slow.resolve(new TextEncoder().encode(JSON.stringify({ type: 'Point', coordinates: [0, 0] })));
+    await nextTurn();
+    assert.equal(notifications, before + 1);
+    const ready = await session.render();
+    assert.ok(ready && !ready.image.isLoading);
+    assert.deepEqual(centerPixel(ready.image.data, 64), [0, 0, 255, 255]);
+    assert.deepEqual(loads.sort(), ['polygon', 'slow']);
+  } finally {
+    session.dispose();
+  }
+}
+
+// Editing text on an inline overlay can change the required glyph range.
+// Share a range while it is needed and ignore its late failure after it changes.
+{
+  const old = Promise.withResolvers<null>();
+  const current = Promise.withResolvers<null>();
+  const urls: string[] = [];
+  const errors: unknown[] = [];
+  const session = createMapSession({
+    wasm, progressive: true, onError: error => errors.push(error),
+    loadResource: url => { urls.push(url); return urls.length === 1 ? old.promise : current.promise; },
+  });
+  const style: StyleSpecification = { version: 8, glyphs: 'fonts/{fontstack}/{range}.pbf', sources: {}, layers: [] };
+  try {
+    for (const text of ['A', 'B', '東']) {
+      const result = await session.submit({ style, view, overlays: [{ scope: 'labels', style: {
+        sources: { p: { type: 'geojson', data: {
+          type: 'Feature', properties: { text }, geometry: { type: 'Point', coordinates: [0, 0] },
+        } } },
+        layers: [{ id: 'label', type: 'symbol', source: 'p', layout: {
+          'text-field': ['get', 'text'], 'text-font': ['Test'],
+        } }],
+      } }] });
+      assert.equal(result.status, 'applied');
+      assert.ok((await session.render())?.image.isLoading);
+    }
+    assert.deepEqual(urls, ['fonts/Test/0-255.pbf', 'fonts/Test/26368-26623.pbf']);
+    old.reject(new Error('obsolete range'));
+    await nextTurn();
+    assert.deepEqual(errors, []);
+    assert.ok((await session.render())?.image.isLoading);
+    current.resolve(null);
+    await nextTurn();
+    assert.equal((await session.render())?.image.isLoading, false);
+  } finally {
+    session.dispose();
+  }
+}
+
 // A preview waits for notification. A replacement must stop listening to the
 // old download, including when both source definitions use the same URL.
 {
@@ -333,6 +649,351 @@ for (const legacy of [false, true]) {
   assert.equal(notifications, 3);
   assert.equal((await session.render(2))?.image.isLoading, false);
   session.dispose();
+}
+// A late response must not fill the source after it became inline, even
+// if the next revision goes back to the same URL.
+{
+  const old = Promise.withResolvers<Uint8Array>();
+  const fresh = Promise.withResolvers<Uint8Array>();
+  let loads = 0;
+  const session = createMapSession({
+    wasm, progressive: true, loadResource: () => ++loads === 1 ? old.promise : fresh.promise,
+  });
+  const url: StyleSpecification = {
+    ...polygonStyle, sources: { s: { type: 'geojson', data: 'test://polygon' } },
+  };
+  const empty: StyleSpecification = {
+    ...polygonStyle, sources: { s: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } } },
+  };
+  const bytes = (style: StyleSpecification) => {
+    const source = style.sources.s;
+    assert.ok(source.type === 'geojson');
+    return new TextEncoder().encode(JSON.stringify(source.data));
+  };
+  try {
+    await session.submit({ style: url, view });
+    assert.ok((await session.render())?.image.isLoading);
+    await session.submit({ style: polygonStyle, view });
+    assert.deepEqual(centerPixel((await session.render())!.image.data, 64), [255, 0, 0, 255]);
+    await session.submit({ style: empty, view });
+    assert.deepEqual(centerPixel((await session.render())!.image.data, 64), [17, 34, 51, 255]);
+    await session.submit({ style: url, view });
+    assert.ok((await session.render())?.image.isLoading);
+    assert.equal(loads, 2);
+    old.resolve(bytes(polygonStyle));
+    await nextTurn();
+    assert.ok((await session.render())?.image.isLoading);
+    fresh.resolve(bytes(empty));
+    await nextTurn();
+    const frame = await session.render();
+    assert.ok(frame && !frame.image.isLoading);
+    assert.deepEqual(centerPixel(frame.image.data, 64), [17, 34, 51, 255]);
+  } finally {
+    session.dispose();
+  }
+}
+// Expired resources stay on screen while they load again. Ages follow the injected clock, not `nowMs`.
+for (const progressive of [true, false]) {
+  let time = 0;
+  let color = 'red';
+  let fail = false;
+  let loads = 0;
+  let notices = 0;
+  const errors: unknown[] = [];
+  const point = () => new TextEncoder().encode(JSON.stringify({ type: 'Feature', properties: { color }, geometry: { type: 'Point', coordinates: [0, 0] } }));
+  const session = createMapSession({
+    wasm, progressive, cache: { ttlMs: 1000, clock: () => time }, onError: error => errors.push(error),
+    loadResource: async () => { loads++; if (fail) throw new Error('offline'); return point(); },
+  });
+  session.subscribe(() => { notices++; });
+  const input = (background: string): Parameters<typeof session.submit>[0] => ({
+    view: { center: [0, 0], width: 16, height: 16, zoom: 1 },
+    style: { version: 8, sources: { g: { type: 'geojson', data: 'test://point' } }, layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': background } },
+      { id: 'dot', type: 'circle', source: 'g', paint: { 'circle-color': ['get', 'color'], 'circle-radius': 4 } },
+    ] },
+  });
+  const settle = async () => { for (let i = 0; i < 4; i++) await nextTurn(); };
+  const draw = async (nowMs: number) => {
+    const { image } = (await session.render(nowMs))!;
+    assert.equal(image.isLoading, false);
+    return [centerPixel(image.data, 16), [...image.data.subarray(0, 4)]];
+  };
+  const red = [255, 0, 0, 255], blue = [0, 0, 255, 255], white = [255, 255, 255, 255];
+  await session.submit(input('white'));
+  await session.render(0);
+  await settle();
+  assert.deepEqual(await draw(0), [red, white]);
+  assert.equal(loads, 1);
+  // Hours of map time do not age the data.
+  assert.deepEqual(await draw(1e7), [red, white]);
+  assert.equal(loads, 1);
+
+  // Expire in the middle of a transition.
+  await session.submit(input('black'));
+  await draw(1e7);
+  color = 'blue';
+  time = 1000;
+  notices = 0;
+  const [dot, background] = await draw(1e7 + 150);
+  assert.deepEqual(dot, red);
+  assert.ok(background[0] > 0 && background[0] < 255, 'the transition continues');
+  assert.equal(loads, 2);
+  await settle();
+  assert.equal(notices, 1);
+  assert.deepEqual(await draw(1e7 + 150), [blue, background]);
+  assert.equal(loads, 2);
+
+  // A failed refresh keeps the picture. Retries wait longer each time.
+  fail = true;
+  let expected = 2;
+  for (const [at, requests] of [[2000, true], [2999, false], [3000, true], [4999, false], [5000, true]] as const) {
+    time = at;
+    await draw(1e7 + 500);
+    await settle();
+    if (requests) expected++;
+    assert.equal(loads, expected, `at ${at}`);
+    assert.equal(errors.length, expected - 2);
+  }
+  assert.equal(notices, 1);
+  fail = false;
+  color = 'red';
+  time = 9000;
+  assert.deepEqual((await draw(1e7 + 500))[0], blue);
+  await settle();
+  assert.equal(notices, 2);
+  assert.deepEqual((await draw(1e7 + 500))[0], red);
+
+  // A style change keeps an expired renderer too.
+  time = 20000;
+  await session.submit(input('white'));
+  assert.deepEqual((await draw(1e7 + 500))[0], red);
+  session.dispose();
+}
+console.log('ok: expired resources refresh in place');
+
+// A host that draws once per notification still shows every tile that loads
+// when another fails, whichever settles first. A failure must not cause a retry loop.
+{
+  const seed = createMapSession({ wasm });
+  const size = 256;
+  await seed.submit({
+    view: { center: [0, 0], width: size, height: size, zoom: 0 },
+    style: { version: 8, sources: {}, layers: [{ id: 'b', type: 'background', paint: { 'background-color': '#0000ff' } }] },
+  });
+  const tile = await (await seed.render())!.image.toPng();
+  seed.dispose();
+  for (const order of ['first', 'middle', 'last'] as const) {
+    for (const handled of [true, false]) {
+      const errors: unknown[] = [];
+      const log = mock.method(console, 'error', (error: unknown) => { errors.push(error); });
+      const requests = new Map<string, PromiseWithResolvers<Uint8Array>[]>();
+      let time = 0;
+      const session = createMapSession({
+        wasm, progressive: true, cache: { clock: () => time }, onError: handled ? error => errors.push(error) : undefined,
+        loadResource: url => {
+          const request = Promise.withResolvers<Uint8Array>();
+          requests.set(url, [...requests.get(url) ?? [], request]);
+          return request.promise;
+        },
+      });
+      let dirty = false;
+      session.subscribe(() => { dirty = true; });
+      let shown: RenderedImage | undefined;
+      const flush = async () => {
+        for (let i = 0; i < 4; i++) await nextTurn();
+        while (dirty) {
+          dirty = false;
+          const frame = await session.render();
+          if (frame) session.present(frame, image => { shown = image; });
+        }
+      };
+      await session.submit({
+        view: { center: [0, 0], width: 64, height: 64, zoom: 1 },
+        style: { version: 8, sources: { t: { type: 'raster', tiles: ['t/{z}/{x}/{y}'], tileSize: size } },
+          layers: [{ id: 'r', type: 'raster', source: 't', paint: { 'raster-fade-duration': 0 } }] },
+      });
+      await flush();
+      const [bad, ...good] = [...requests.keys()].sort();
+      assert.equal(good.length, 3);
+      const failure = new Error('unavailable');
+      if (order === 'first') { requests.get(bad)![0].reject(failure); await flush(); }
+      for (const [i, url] of good.entries()) {
+        if (order === 'middle' && i === 1) requests.get(bad)![0].reject(failure);
+        requests.get(url)![0].resolve(tile);
+      }
+      await flush();
+      if (order === 'last') { requests.get(bad)![0].reject(failure); await flush(); }
+      const blue = () => [[16, 16], [48, 16], [16, 48], [48, 48]].map(([x, y]) => shown!.data[(y * 64 + x) * 4 + 2]);
+      assert.deepEqual(blue().sort((a, b) => a - b), [0, 255, 255, 255], order);
+      assert.deepEqual(errors, [failure], order);
+      assert.equal(log.mock.callCount(), handled ? 0 : 1);
+      assert.equal(shown!.isLoading, true);
+
+      // A draw retries once the delay is over. A second failure stays quiet too.
+      await session.render();
+      assert.equal(requests.get(bad)!.length, 1);
+      time = 1000;
+      await session.render();
+      const retry = requests.get(bad)!.at(-1)!;
+      assert.equal(requests.get(bad)!.length, 2);
+      retry.reject(failure);
+      await flush();
+      assert.equal(requests.get(bad)!.length, 2);
+      time = 3000;
+      await session.render();
+      requests.get(bad)!.at(-1)!.resolve(tile);
+      await flush();
+      assert.deepEqual(blue(), [255, 255, 255, 255]);
+      assert.equal(shown!.isLoading, false);
+      session.dispose();
+      log.mock.restore();
+    }
+  }
+
+  // Host-owned recovery: retryPolicy 'manual', coalesced retryFailed() skipping 404/pending,
+  // immediate backoff bypass, pan-away consumer cancellation, and disposal silence.
+  {
+    const errors: unknown[] = [];
+    const requests = new Map<string, { deferred: PromiseWithResolvers<Uint8Array | null>; signal: AbortSignal }[]>();
+    let time = 0;
+    const session = createMapSession({
+      wasm,
+      progressive: true,
+      retryPolicy: 'manual',
+      cache: { clock: () => time },
+      onError: error => errors.push(error),
+      loadResource: (url, signal) => {
+        const deferred = Promise.withResolvers<Uint8Array | null>();
+        requests.set(url, [...requests.get(url) ?? [], { deferred, signal }]);
+        return deferred.promise;
+      },
+    });
+    let invalidations = 0;
+    let dirty = false;
+    session.subscribe(() => { invalidations++; dirty = true; });
+    let shown: RenderedImage | undefined;
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) await nextTurn();
+      while (dirty) {
+        dirty = false;
+        const frame = await session.render();
+        if (frame) session.present(frame, image => { shown = image; });
+      }
+    };
+    const rasterStyle: StyleSpecification = {
+      version: 8,
+      sources: { t: { type: 'raster', tiles: ['m/{z}/{x}/{y}'], tileSize: size, minzoom: 2 } },
+      layers: [{ id: 'r', type: 'raster', source: 't', paint: { 'raster-fade-duration': 0 } }],
+    };
+    await session.submit({ view: { center: [0, 0], width: 64, height: 64, zoom: 1 }, style: rasterStyle });
+    await flush();
+    const [bad, missing, pendingUrl, okUrl] = [...requests.keys()].sort();
+    requests.get(okUrl)![0].deferred.resolve(tile);
+    requests.get(missing)![0].deferred.resolve(null);
+    const failure = new Error('transient-503');
+    requests.get(bad)![0].deferred.reject(failure);
+    await flush();
+    assert.deepEqual(errors, [failure]);
+
+    // With retryPolicy 'manual', advancing clock and redrawing never retries automatically.
+    time = 120_000;
+    await session.render();
+    await session.render();
+    assert.equal(requests.get(bad)!.length, 1);
+    assert.equal(requests.get(missing)!.length, 1);
+    assert.equal(requests.get(pendingUrl)!.length, 1);
+
+    // Calling retryFailed() twice coalesces to one invalidation and one new attempt;
+    // skips 404 (null) and still-pending URLs.
+    const beforeInv = invalidations;
+    assert.equal(session.retryFailed(), true);
+    assert.equal(session.retryFailed(), false);
+    assert.equal(invalidations, beforeInv + 1);
+    await flush();
+    assert.equal(requests.get(bad)!.length, 2);
+    assert.equal(requests.get(missing)!.length, 1);
+    assert.equal(requests.get(pendingUrl)!.length, 1);
+
+    // Resolve the retried tile and the still-pending tile -> completes without a gesture.
+    requests.get(bad)![1].deferred.resolve(tile);
+    requests.get(pendingUrl)![0].deferred.resolve(tile);
+    await flush();
+    assert.equal(shown!.isLoading, false);
+    assert.equal(session.retryFailed(), false);
+
+    // Replacing the source with a new URL (or disposing) detaches and aborts the previous
+    // core's in-flight subscriptions quietly, without reporting onError or waking the session.
+    await session.submit({ view: { center: [-135, 60], width: 64, height: 64, zoom: 2 }, style: rasterStyle });
+    await flush();
+    const z3West = [...requests.keys()].filter(u => u.startsWith('m/3/'));
+    assert.ok(z3West.length > 0);
+    assert.ok(z3West.every(u => !requests.get(u)![0].signal.aborted));
+    const replacementStyle: StyleSpecification = {
+      version: 8,
+      sources: { t2: { type: 'raster', tiles: ['n/{z}/{x}/{y}'], tileSize: 512 } },
+      layers: [{ id: 'r2', type: 'raster', source: 't2', paint: { 'raster-fade-duration': 0 } }],
+    };
+    await session.submit({ view: { center: [0, 0], width: 64, height: 64, zoom: 0 }, style: replacementStyle });
+    await flush();
+    const nextUrls = [...requests.keys()].filter(u => u.startsWith('n/'));
+    assert.equal(nextUrls.length, 1);
+    assert.equal(requests.get(nextUrls[0])![0].signal.aborted, false);
+    assert.equal(errors.length, 1, 'style replacement must not report aborted loads to onError');
+
+    // Disposing aborts remaining in-flight downloads and silences retryFailed().
+    const invBeforeDispose = invalidations;
+    session.dispose();
+    assert.equal(requests.get(nextUrls[0])![0].signal.aborted, true);
+    assert.equal(session.retryFailed(), false);
+    assert.equal(invalidations, invBeforeDispose);
+  }
+
+  // Default backoff mode also honors immediate retryFailed() before the 1s delay expires.
+  {
+    const requests = new Map<string, PromiseWithResolvers<Uint8Array>[]>();
+    const time = 0;
+    const session = createMapSession({
+      wasm,
+      progressive: true,
+      cache: { clock: () => time },
+      onError: () => {},
+      loadResource: url => {
+        const req = Promise.withResolvers<Uint8Array>();
+        requests.set(url, [...requests.get(url) ?? [], req]);
+        return req.promise;
+      },
+    });
+    let dirty = false;
+    session.subscribe(() => { dirty = true; });
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) await nextTurn();
+      while (dirty) {
+        dirty = false;
+        const frame = await session.render();
+        if (frame) session.present(frame, () => {});
+      }
+    };
+    await session.submit({
+      view: { center: [0, 0], width: 64, height: 64, zoom: 0 },
+      style: { version: 8, sources: { t: { type: 'raster', tiles: ['b/{z}/{x}/{y}'], tileSize: 512 } },
+        layers: [{ id: 'r', type: 'raster', source: 't', paint: { 'raster-fade-duration': 0 } }] },
+    });
+    await flush();
+    const url = [...requests.keys()][0];
+    requests.get(url)![0].reject(new Error('offline'));
+    await flush();
+    // Still at time=0 (inside 1s backoff): normal render does not retry, retryFailed() does immediately.
+    await session.render();
+    assert.equal(requests.get(url)!.length, 1);
+    assert.equal(session.retryFailed(), true);
+    await flush();
+    assert.equal(requests.get(url)!.length, 2);
+    requests.get(url)![1].resolve(tile);
+    await flush();
+    assert.equal(session.presented.getSnapshot()!.isLoading, false);
+    session.dispose();
+  }
 }
 console.log('ok: session routing, host clock and progressive resource ownership');
 
@@ -693,6 +1354,96 @@ console.log('ok: dispose() frees WASM core immediately and rejects subsequent ca
   r.dispose();
 }
 console.log('ok: per-frame isLoading and immediate onError callback');
+
+// A pan must quiet the departed request without cancelling it. A late tile can
+// still be reused on the return trip, or fill a gap at a different zoom.
+{
+  const tiles: StyleSpecification = {
+    version: 8,
+    sources: { v: { type: 'vector', tiles: ['t/{z}/{x}/{y}'] } },
+    layers: [{ id: 'p', type: 'circle', source: 'v', 'source-layer': 'p', paint: { 'circle-color': 'red' } }],
+  };
+  // MVT layer p, one point at (2048, 2048).
+  const point = new Uint8Array([26, 19, 10, 1, 112, 18, 9, 24, 1, 34, 5, 9, 128, 32, 128, 32, 40, 128, 32, 120, 2]);
+  const camera = (z: number, x: number, y: number) => {
+    const n = 2 ** z;
+    const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + 0.5) / n))) * 180 / Math.PI;
+    return { ...view, center: [(x + 0.5) / n * 360 - 180, lat] as [number, number], zoom: z };
+  };
+  const a = camera(3, 4, 4);
+  const b = camera(3, 5, 4);
+  for (const mode of ['pan', 'back', 'parent', 'child', 'unrelated', 'failure'] as const) {
+    const old = Promise.withResolvers<Uint8Array>();
+    const fresh = Promise.withResolvers<Uint8Array>();
+    let invalidations = 0;
+    const errors: unknown[] = [];
+    const loads: string[] = [];
+    const r = await MapRenderer.init(tiles, {
+      wasm,
+      onInvalidate: () => { invalidations++; },
+      onError: error => errors.push(error),
+      loadResource: url => {
+        loads.push(url);
+        return url === 't/3/4/4' ? old.promise : fresh.promise;
+      },
+    });
+    const next = mode === 'parent' ? camera(4, 8, 8) : mode === 'child' ? { ...a, zoom: 1 }
+      : mode === 'unrelated' ? camera(2, 0, 1) : b;
+    assert.ok((await r.renderView(a)).isLoading);
+    assert.ok((await r.renderView(next)).isLoading);
+    if (mode === 'back') await r.renderView(a);
+    if (mode === 'failure') old.reject(new Error('offscreen'));
+    else old.resolve(point);
+    await nextTurn();
+    assert.equal(invalidations, Number(['back', 'parent', 'child'].includes(mode)), mode);
+    assert.deepEqual(errors, []);
+    if (mode === 'child') {
+      const preview = await r.renderView(next);
+      assert.ok(preview.isLoading);
+      assert.deepEqual(centerPixel(preview.data, 64), [255, 0, 0, 255]);
+    }
+    fresh.resolve(point);
+    await nextTurn();
+    assert.equal(invalidations, mode === 'parent' || mode === 'child' ? 2 : 1, mode);
+    if (mode === 'pan') {
+      const cached = await r.renderView(a);
+      assert.equal(cached.isLoading, false);
+      assert.deepEqual(centerPixel(cached.data, 64), [255, 0, 0, 255]);
+    }
+    assert.equal(loads.length, 2);
+    r.dispose();
+  }
+
+  // Once the current tile arrives even a pending parent is redundant.
+  const parent = Promise.withResolvers<Uint8Array>();
+  const child = Promise.withResolvers<Uint8Array>();
+  const session = createMapSession({
+    wasm, progressive: true,
+    loadResource: url => url === 't/3/4/4' ? parent.promise : child.promise,
+  });
+  try {
+    let notifications = 0;
+    session.subscribe(() => { notifications++; });
+    for (const view of [a, camera(4, 8, 8)]) {
+      assert.equal((await session.submit({ style: tiles, view })).status, 'applied');
+      assert.ok((await session.render())?.image.isLoading);
+    }
+    const before = notifications;
+    child.resolve(point);
+    await nextTurn();
+    assert.equal(notifications, before + 1);
+    const ready = await session.render();
+    assert.ok(ready && !ready.image.isLoading);
+    assert.deepEqual(centerPixel(ready.image.data, 64), [255, 0, 0, 255]);
+    const settled = notifications;
+    parent.resolve(point);
+    await nextTurn();
+    assert.equal(notifications, settled);
+  } finally {
+    session.dispose();
+  }
+}
+console.log('ok: progressive tile notifications follow pans and zoom previews');
 
 // 5a. The replacement keeps one URL and drops another. Both can fail before
 // setStyle, between setStyle and the next frame, or after that frame.

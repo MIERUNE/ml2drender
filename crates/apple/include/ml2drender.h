@@ -39,16 +39,30 @@ void ml2d_renderer_trim_tiles(Ml2dRenderer *r, bool keep_parent);
 // set it before each call of the render).
 void ml2d_renderer_set_ticket(Ml2dRenderer *r, uint64_t ticket);
 
+// JSON array of source IDs and attribution HTML for the current view.
+Ml2dBytes ml2d_renderer_attributions(const Ml2dRenderer *r);
 // URLs still needed, newline-separated; empty when ready.
 Ml2dBytes ml2d_renderer_needs(Ml2dRenderer *r);
 // Bytes of a URL from needs; found = false for a missing resource (like HTTP 404).
 void ml2d_renderer_provide(Ml2dRenderer *r, const uint8_t *url, size_t url_len, const uint8_t *data, size_t data_len,
                            bool found);
+// Provided resources that could not be read since the last call: a JSON array of {url, kind, message}; empty for none.
+Ml2dBytes ml2d_renderer_take_failures(Ml2dRenderer *r);
 // RGBA8 (straight alpha), row by row, keeping the tiles of renders with tickets from oldest on (the oldest in
 // progress; 0: none). Call when needs is empty.
 Ml2dBytes ml2d_renderer_render(Ml2dRenderer *r, uint64_t oldest);
 // The export source's tile, keeping tiles like ml2d_renderer_render. Call when needs is empty.
 Ml2dBytes ml2d_renderer_export_tile(Ml2dRenderer *r, uint64_t oldest);
+
+// Longitude in degrees, normalized Mercator y and CSS dimensions. A zero width indicates an invalid tile or box.
+typedef struct {
+    double lng, y, zoom;
+    uint32_t width, height;
+} Ml2dCamera;
+Ml2dCamera ml2d_tile_camera(uint32_t z, uint32_t x, uint32_t y, uint32_t size);
+Ml2dCamera ml2d_fit_lng_lat(double west, double south, double east, double north, uint32_t size);
+void ml2d_fit_size(double dx, double dy, uint32_t size, uint32_t out[2]);
+void ml2d_camera_bbox(double x, double y, double zoom, double unit, uint32_t width, uint32_t height, double out[4]);
 
 // Tile z/x/y of the grid (JSON text) of the CRS projjson into out[6]: min x, min y, max x, max y, height over
 // width, CRS units per CSS pixel at zoom 0. False on error.

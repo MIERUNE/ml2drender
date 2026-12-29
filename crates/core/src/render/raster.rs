@@ -109,7 +109,8 @@ impl BitSet {
     }
 }
 
-/// Premultiplied RGBA8 framebuffer, row-major, top row first.
+/// Row-major RGBA8 framebuffer, top row first. Only the active clip is drawable
+/// and premultiplied. Pixels outside it may already contain straight RGBA.
 pub struct Target {
     #[cfg(feature = "render-tests")]
     pub(crate) overdraw: bool,
@@ -126,8 +127,8 @@ pub struct Target {
     pub layer: u8,
     /// Whether `occ` can hide anything from the layers being drawn.
     pub cull: bool,
-    /// Triangles only cover pixels in `x0..x1`, `y0..y1` (`[x0, y0, x1, y1]`): the part of the
-    /// image that is kept (a margin is cropped off).
+    /// Triangles and lines only cover pixels in `x0..x1`, `y0..y1` (`[x0, y0, x1, y1]`): the part of the
+    /// image that is kept (a margin is cropped off, or a dirty region is redrawn).
     pub clip: [usize; 4],
     /// The last blend's color bits, destination and result: runs of fragments often repeat both.
     pub(crate) memo: ([u32; 4], [u8; 4], [u8; 4]),
@@ -368,23 +369,48 @@ impl Target {
         self.set_opaque(i);
     }
 
-    /// Non-premultiplied RGBA like the render-test harness produces from `readPixels`:
-    /// each channel divided by alpha and truncated into a `Uint8Array`.
-    pub fn into_unpremultiplied(mut self) -> Vec<u8> {
-        cfg_select! {
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ) => {
-                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-                    super::simd::unpremultiply(simd, &mut self.px));
-            }
-            _ => unpremultiply(&mut self.px),
+    /// Finish a freshly painted clip exactly once. A retained frame keeps the
+    /// result in straight RGBA until the next redraw clears that region.
+    pub(crate) fn finish_clip(&mut self, opaque: bool) {
+        // Source-over and the supported blends preserve an opaque backdrop.
+        if opaque {
+            debug_assert!(self.px.iter().all(|p| p[3] == 255));
+            return;
         }
+        let [x0, y0, x1, y1] = self.clip;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let rows = &mut self.px[y0 * self.w..y1 * self.w];
+        if x0 == 0 && x1 == self.w {
+            unpremultiply_slice(rows);
+        } else {
+            for row in rows.chunks_exact_mut(self.w) {
+                unpremultiply_slice(&mut row[x0..x1]);
+            }
+        }
+    }
+
+    pub fn into_unpremultiplied(mut self) -> Vec<u8> {
+        unpremultiply_slice(&mut self.px);
         // A pixel array and its flattened bytes have the same layout. Reuse the framebuffer
         // allocation for the returned image instead of holding both full-size buffers.
         self.px.into_flattened()
+    }
+}
+
+/// Match readPixels in the render-test harness, including Uint8Array truncation.
+fn unpremultiply_slice(pixels: &mut [[u8; 4]]) {
+    cfg_select! {
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        ) => {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                super::simd::unpremultiply(simd, pixels));
+        }
+        _ => unpremultiply(pixels),
     }
 }
 
@@ -617,12 +643,36 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
 }
 
 impl Target {
+    /// An empty target of the same size and clip, for a layer composited as a whole.
+    pub fn offscreen(&self) -> Target {
+        Target { clip: self.clip, ..Target::new(self.w, self.h) }
+    }
+
+    /// Runs `draw` here, or offscreen if the result needs blending. `draw` returns whether it
+    /// drew anything.
+    pub fn draw_blended(&mut self, blend: LayerBlend, draw: impl FnOnce(&mut Target) -> bool) -> bool {
+        if blend == LayerBlend::Normal {
+            return draw(self);
+        }
+        let mut layer = self.offscreen();
+        let drawn = draw(&mut layer);
+        if drawn {
+            self.composite(&layer, 1.0, blend);
+        }
+        drawn
+    }
+
     /// GL JS's `drawLayerComposite`: the layer drawn offscreen into `layer`, times `opacity`,
     /// composited with `mode` into the pixels of `self` it isn't hidden from.
     pub fn composite(&mut self, layer: &Target, opacity: f32, mode: LayerBlend) {
         if opacity == 0.0 {
             return;
         }
+        let [x0, y0, x1, y1] = self.clip;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
         if mode == LayerBlend::Normal && (0.0..=1.0).contains(&opacity) {
             cfg_select! {
                 any(
@@ -630,30 +680,55 @@ impl Target {
                     target_arch = "x86_64",
                     all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
                 ) => {
-                    let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
-                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-                        super::simd::composite_normal(simd, &mut self.px, &layer.px, occ, opacity));
+                    if full {
+                        let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                            super::simd::composite_normal(simd, &mut self.px, &layer.px, occ, opacity));
+                    } else {
+                        let w = self.w;
+                        let cull = self.cull;
+                        let layer_depth = self.layer;
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            for y in y0..y1 {
+                                let range = y * w + x0..y * w + x1;
+                                let occ = cull.then(|| (&self.occ[range.clone()], layer_depth));
+                                super::simd::composite_normal(
+                                    simd,
+                                    &mut self.px[range.clone()],
+                                    &layer.px[range],
+                                    occ,
+                                    opacity,
+                                );
+                            }
+                        });
+                    }
                     return;
                 }
                 _ => {}
             }
         }
-        for (i, p) in layer.px.iter().enumerate() {
-            if p[3] == 0 || !self.visible(i) {
-                continue;
+        let w = self.w;
+        for y in y0..y1 {
+            let row = y * w;
+            for x in x0..x1 {
+                let i = row + x;
+                let p = &layer.px[i];
+                if p[3] == 0 || !self.visible(i) {
+                    continue;
+                }
+                let s = p.map(|c| c as f32 / 255.0 * opacity);
+                // Like the shader, discard alpha that underflowed when applying opacity
+                // before blend modes unpremultiply the source.
+                if s[3] == 0.0 {
+                    continue;
+                }
+                if mode == LayerBlend::Normal {
+                    self.blend(i, s);
+                    continue;
+                }
+                let d = self.px[i].map(|c| c as f32 / 255.0);
+                self.px[i] = mode.apply(s, d).map(|v| round(v.clamp(0.0, 1.0) * 255.0) as u8);
             }
-            let s = p.map(|c| c as f32 / 255.0 * opacity);
-            // Like the shader, discard alpha that underflowed when applying opacity
-            // before blend modes unpremultiply the source.
-            if s[3] == 0.0 {
-                continue;
-            }
-            if mode == LayerBlend::Normal {
-                self.blend(i, s);
-                continue;
-            }
-            let d = self.px[i].map(|c| c as f32 / 255.0);
-            self.px[i] = mode.apply(s, d).map(|v| round(v.clamp(0.0, 1.0) * 255.0) as u8);
         }
     }
 }
@@ -673,8 +748,8 @@ enum Coverage {
         y: [usize; 2],
     },
     /// One contiguous interval per scanline, including empty rows.
-    Rows(Vec<Range<usize>>),
-    Pixels(BitSet),
+    Rows(Arc<Vec<Range<usize>>>),
+    Pixels(Arc<BitSet>),
     /// The pixels whose entry in a row-major map shared by disjoint masks is this one's index.
     // Presented fill indexes can outlive the renderer and move to the host thread.
     Owner(Arc<Vec<u32>>, u32),
@@ -748,7 +823,7 @@ impl Mask {
         });
         match dense {
             Some(pixels) => dense_masks(pixels),
-            None => rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(r) }).collect(),
+            None => rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(Arc::new(r)) }).collect(),
         }
     }
 
@@ -791,7 +866,15 @@ impl Mask {
                 run.end = x + 1;
             }
         }
-        rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(r) }).collect()
+        rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(Arc::new(r)) }).collect()
+    }
+
+    /// An area `[x0, y0, x1, y1)` containing every covered pixel, found without a scan.
+    pub fn outer_bounds(&self) -> [usize; 4] {
+        match &self.coverage {
+            Coverage::Rectangle { x, y } => [x[0], y[0], x[1], y[1]],
+            _ => [0, 0, self.w, self.h],
+        }
     }
 
     /// The covered portion of `x0..x1` on this scanline. Masks with holes
@@ -842,7 +925,7 @@ impl Mask {
                     let row = self.clip_run(y, 0, self.w).unwrap();
                     bits.set_range(y * self.w + row.start..y * self.w + row.end);
                 }
-                self.coverage = Coverage::Pixels(bits);
+                self.coverage = Coverage::Pixels(Arc::new(bits));
             }
             Coverage::Owner(owners, i) => {
                 let mut bits = BitSet::zeroed(self.w * self.h);
@@ -851,12 +934,12 @@ impl Mask {
                         bits.set(idx);
                     }
                 }
-                self.coverage = Coverage::Pixels(bits);
+                self.coverage = Coverage::Pixels(Arc::new(bits));
             }
             Coverage::Pixels(_) => {}
         }
         let Coverage::Pixels(bits) = &mut self.coverage else { unreachable!() };
-        bits
+        Arc::make_mut(bits)
     }
 
     pub fn subtract(&mut self, other: &Mask) {
@@ -909,11 +992,11 @@ impl Mask {
         }
         // A rotated tile usually covers one interval per row. Check the
         // actual triangle runs so even a folded quad preserves any gaps.
-        let mut mask = Mask { w, h, coverage: Coverage::Rows(vec![0..0; h]) };
+        let mut mask = Mask { w, h, coverage: Coverage::Rows(Arc::new(vec![0..0; h])) };
         for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
             for_each_run(w, h, tri, |y, x0, x1| {
                 if let Coverage::Rows(rows) = &mut mask.coverage {
-                    let run = &mut rows[y];
+                    let run = &mut Arc::make_mut(rows)[y];
                     if run.start == run.end {
                         *run = x0..x1;
                         return;
@@ -1210,7 +1293,7 @@ impl Scan {
     /// Calls `f(y, x0, x1, count)` for the pixels of each row that the triangles behind `outline` cover:
     /// `Setup::runs` of each of them, with the number of covering triangles. `outline` is
     /// `triangle_outline` of triangles with corners `p`, which wind around their interior
-    /// clockwise on screen (y down) unless `mirrored`.
+    /// clockwise on screen (y down). No view mirrors the map.
     ///
     /// The outline's edges are tested like the triangles' own (`edge_cut`), and the edges they
     /// share decide nothing: the two triangles of one get exactly negated values. A triangle
@@ -1223,7 +1306,6 @@ impl Scan {
         clip: [usize; 4],
         p: &[[f64; 2]],
         outline: &[[u32; 2]],
-        mirrored: bool,
         mut f: impl FnMut(usize, usize, usize, usize),
     ) -> bool {
         const LIMIT: f64 = (1 << 20) as f64;
@@ -1247,7 +1329,7 @@ impl Scan {
                 continue;
             }
             // A left edge runs up the screen.
-            let winding = if (b[1] < a[1]) != mirrored { 1 } else { -1 };
+            let winding = if b[1] < a[1] { 1 } else { -1 };
             let (min_y, max_y) = if b[1] > a[1] { (a[1], b[1]) } else { (b[1], a[1]) };
             // Rows whose center is below the upper end and not below the lower one: a center
             // level with a corner belongs to what is above it (bottom edges are included).
@@ -1565,6 +1647,7 @@ pub(super) fn line_solid(
     visible: &impl Fn(usize) -> bool,
     a: [f64; 2],
     b: [f64; 2],
+    scroll: [i32; 2],
     blender: &super::line_segment::Blender,
 ) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -1589,13 +1672,18 @@ pub(super) fn line_solid(
     if min_m > min_hi as f64 || max_m <= min_lo as f64 {
         return;
     }
+    // Do the diamond-exit tie break in the gesture's original coordinates.
+    // Adding the interpolated fraction to a translated coordinate can round
+    // an exact pixel boundary to the other side after an integer pan.
+    let shift = scroll[x_major as usize] as f64;
+    let minor_a = minor_a + shift;
     let inv_dm = 1.0 / (major_b - major_a);
     let w = t.w;
     let cull = t.cull;
     let layer = t.layer;
     for i in start..end {
         let cur = minor_a + minor_d * ((i as f64 + 0.5 - major_a) * inv_dm);
-        let j = cur.ceil() as i64 - 1;
+        let j = (cur.ceil() - shift) as i64 - 1;
         if j < min_lo || j >= min_hi {
             continue;
         }
@@ -1604,7 +1692,7 @@ pub(super) fn line_solid(
         if (cull && t.occ[index] > layer) || !visible(index) || mask.is_some_and(|m| !m.get(x, y)) {
             continue;
         }
-        let d = (j as f64 + 0.5 - cur).abs() as f32;
+        let d = (j as f64 + shift + 0.5 - cur).abs() as f32;
         let alpha = 1.0 - d * d * (3.0 - 2.0 * d);
         t.px[index] = blender.blend(t.px[index], alpha);
     }
@@ -1617,6 +1705,7 @@ pub fn line(
     accept: &impl Fn(usize, usize) -> bool,
     a: [f64; 2],
     b: [f64; 2],
+    scroll: [i32; 2],
     shade: &mut impl FnMut(f64, f64) -> Option<Rgba>,
 ) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -1628,24 +1717,29 @@ pub fn line(
     let (lo, hi) = if major_a <= major_b { (major_a, major_b) } else { (major_b, major_a) };
     let start = (lo - 0.5).ceil() as i64;
     let end = (hi - 0.5).ceil() as i64; // exclusive: diamond-exit drops the last pixel
-    // Only rows/columns of the target (projected endpoints can be far outside it).
-    let limit = if x_major { t.w } else { t.h } as i64;
-    for i in start.max(0)..end.min(limit) {
+    // Only rows/columns inside `t.clip` (projected endpoints can be far outside it,
+    // and margin or dirty-region renders restrict drawing to a sub-rectangle).
+    let (maj_lo, maj_hi, min_lo, min_hi) = if x_major {
+        (t.clip[0] as i64, t.clip[2] as i64, t.clip[1] as i64, t.clip[3] as i64)
+    } else {
+        (t.clip[1] as i64, t.clip[3] as i64, t.clip[0] as i64, t.clip[2] as i64)
+    };
+    let shift = scroll[x_major as usize] as f64;
+    for i in start.max(maj_lo)..end.min(maj_hi) {
         let c = i as f64 + 0.5;
         let t_param = (c - major_a) / (major_b - major_a);
-        let minor = if x_major { a[1] + dy * t_param } else { a[0] + dx * t_param };
+        let minor = if x_major { a[1] + shift + dy * t_param } else { a[0] + shift + dx * t_param };
         // Diamond-exit tie-breaker (OpenGL ES 3.0 §13.4.1): exact integer coordinates sit on
         // the right/bottom boundary of pixel `j = minor - 1` (included) and left/top of `minor` (excluded).
-        let j = minor.ceil() as i64 - 1;
-        let (x, y) = if x_major { (i, j) } else { (j, i) };
-        if x < 0 || y < 0 || x >= t.w as i64 || y >= t.h as i64 {
+        let j = (minor.ceil() - shift) as i64 - 1;
+        if j < min_lo || j >= min_hi {
             continue;
         }
-        let (x, y) = (x as usize, y as usize);
+        let (x, y) = if x_major { (i as usize, j as usize) } else { (j as usize, i as usize) };
         if !t.visible(y * t.w + x) || !accept(x, y) {
             continue;
         }
-        let dist = (j as f64 + 0.5 - minor).abs();
+        let dist = (j as f64 + shift + 0.5 - minor).abs();
         if let Some(col) = shade(dist, t_param) {
             // Coverage changes along the edge, so repeated blend inputs are rare.
             let index = y * t.w + x;
@@ -1685,8 +1779,62 @@ mod tests {
         let points = [[0., 0.], [8., 0.], [8., 6.], [0., 6.], [3., 2.], [3., 4.], [5., 4.], [5., 2.]];
         let outline = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4]];
         let mut rows = Vec::new();
-        assert!(Scan::default().runs([1, 1, 7, 5], &points, &outline, false, |y, x0, x1, _| rows.push((y, x0, x1))));
+        assert!(Scan::default().runs([1, 1, 7, 5], &points, &outline, |y, x0, x1, _| rows.push((y, x0, x1))));
         assert_eq!(rows, [(1, 1, 7), (2, 1, 3), (2, 5, 7), (3, 1, 3), (3, 5, 7), (4, 1, 7)]);
+    }
+
+    #[test]
+    fn gl_line_respects_target_clip() {
+        let clip = [4, 5, 12, 11];
+        let segments = [
+            // x-major crossing left, top, right, and bottom of clip
+            ([0.5, 4.2], [15.5, 11.8]),
+            ([15.5, 6.3], [0.5, 9.7]),
+            // y-major crossing top, left, bottom, and right of clip
+            ([3.4, 0.5], [12.6, 15.5]),
+            ([10.2, 15.5], [5.8, 0.5]),
+        ];
+        for (a, b) in segments {
+            let mut full = Target::new(16, 16);
+            line(&mut full, &|_, _| true, a, b, [0; 2], &mut |dist, t| Some([t as f32, 1.0 - dist as f32, 0.5, 0.75]));
+            let mut clipped = Target::new(16, 16);
+            clipped.clip = clip;
+            line(&mut clipped, &|_, _| true, a, b, [0; 2], &mut |dist, t| {
+                Some([t as f32, 1.0 - dist as f32, 0.5, 0.75])
+            });
+            for y in 0..16 {
+                for x in 0..16 {
+                    let inside = x >= clip[0] && x < clip[2] && y >= clip[1] && y < clip[3];
+                    let expected = if inside { full.px[y * 16 + x] } else { [0, 0, 0, 0] };
+                    assert_eq!(clipped.px[y * 16 + x], expected, "segment {a:?}->{b:?} at ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pan_keeps_outline_ties_on_the_same_side() {
+        // At x=49.5 the minor coordinate advances by exactly 27. Rounding
+        // after translation can turn y=31 into 31.000000000000004.
+        for solid in [false, true] {
+            let draw = |dy: i32| {
+                let mut t = Target::new(80, 112);
+                let a = [0., 64. - dy as f64];
+                let b = [77., 106. - dy as f64];
+                let scroll = [0, dy];
+                if solid {
+                    let blender = super::super::line_segment::Blender::new([1.; 4]);
+                    line_solid(&mut t, [0, 0, 80, 112], None, &|_| true, a, b, scroll, &blender);
+                } else {
+                    line(&mut t, &|_, _| true, a, b, scroll, &mut |_, _| Some([1.; 4]));
+                }
+                t.px
+            };
+            let original = draw(0);
+            let moved = draw(60);
+            assert_ne!(original[90 * 80 + 49][3], 0);
+            assert!(original[60 * 80..] == moved[..52 * 80]);
+        }
     }
 
     #[test]
@@ -1694,7 +1842,7 @@ mod tests {
         // Exact integer vertical line at x = 4.0 hits column 3 (right boundary of pixel 3, included)
         // and leaves column 4 (left boundary of pixel 4, excluded) untouched.
         let mut t = Target::new(8, 8);
-        line(&mut t, &|_, _| true, [4.0, 1.0], [4.0, 7.0], &mut |dist, _| {
+        line(&mut t, &|_, _| true, [4.0, 1.0], [4.0, 7.0], [0; 2], &mut |dist, _| {
             assert!((dist - 0.5).abs() < 1e-9);
             Some([1.0, 1.0, 1.0, 1.0])
         });

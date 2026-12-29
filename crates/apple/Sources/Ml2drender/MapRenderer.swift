@@ -103,8 +103,11 @@ public struct LngLatBox: Sendable, Hashable {
 /// A box of a CRS (see ``MapRenderer/projected(_:)``).
 ///
 /// The box is in CRS units (degrees for longlat), easting/longitude as x whatever the CRS's axis order, with the
-/// CRS's y axis up. The image has the box's aspect ratio and `size` CSS pixels on its long side. `pixelRatio` and
-/// `margin` are those of ``View``. For a rotated view, use ``ProjectedRenderer/renderView(_:)``.
+/// CRS's y axis up. The image has the box's aspect ratio and `size` CSS pixels on its long side, or is `width` x
+/// `height` CSS pixels. If the aspect ratio of the latter is not the box's, CRS units are scaled differently in x and
+/// y: shapes stretch, while line widths, circles, labels, icons and patterns do not. The style's zoom is that
+/// of the geometric mean of the two scales. `pixelRatio` and `margin` are those of ``View``. For a rotated view, use
+/// ``ProjectedRenderer/renderView(_:)``.
 ///
 /// Vector layers are drawn with projected vertices; raster, hillshade and color-relief are rendered in Web Mercator
 /// and warped.
@@ -113,16 +116,37 @@ public struct ProjectedBox: Sendable, Hashable {
     public var minY: Double
     public var maxX: Double
     public var maxY: Double
-    public var size: Int
+    public var imageSize: ImageSize
     public var pixelRatio: Double
     public var margin: Int
 
+    /// The CSS pixels of the image of a box.
+    public enum ImageSize: Sendable, Hashable {
+        /// The box's aspect ratio, with this many pixels on the long side.
+        case longSide(Int)
+        case exact(width: Int, height: Int)
+    }
+
     public init(minX: Double, minY: Double, maxX: Double, maxY: Double, size: Int, pixelRatio: Double = 1, margin: Int = 0) {
+        self.init(minX, minY, maxX, maxY, .longSide(size), pixelRatio, margin)
+    }
+
+    public init(
+        minX: Double, minY: Double, maxX: Double, maxY: Double, width: Int, height: Int, pixelRatio: Double = 1,
+        margin: Int = 0
+    ) {
+        self.init(minX, minY, maxX, maxY, .exact(width: width, height: height), pixelRatio, margin)
+    }
+
+    private init(
+        _ minX: Double, _ minY: Double, _ maxX: Double, _ maxY: Double, _ imageSize: ImageSize, _ pixelRatio: Double,
+        _ margin: Int
+    ) {
         self.minX = minX
         self.minY = minY
         self.maxX = maxX
         self.maxY = maxY
-        self.size = size
+        self.imageSize = imageSize
         self.pixelRatio = pixelRatio
         self.margin = margin
     }
@@ -155,10 +179,12 @@ public enum TileMatrixSet: Sendable, Hashable {
 ///
 /// `projjson` is the PROJJSON (JSON) of a geographic or projected CRS (or of a bound or compound CRS of one).
 /// Supported methods: Transverse Mercator, Mercator, Pseudo Mercator, Lambert Conic Conformal, Albers Equal Area,
-/// Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak (North Orientated),
-/// Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical
-/// Equal Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth,
-/// Winkel Tripel, Miller Cylindrical and PROJ's Geostationary Satellite, without datum shifts.
+/// Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator, Krovak, Colombia Urban,
+/// Cassini-Soldner, American Polyconic, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal
+/// Area, Equidistant Cylindrical, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel
+/// Tripel, Aitoff, Hammer, Eckert IV and VI, Gnomonic, Vertical Perspective (spherical), Miller Cylindrical and PROJ's
+/// Geostationary Satellite, without datum shifts. Coordinates are east and north: negate those of a CRS that counts to
+/// the west or south.
 ///
 /// `tileMatrixSet` is the CRS's tile grid, which a CRS does not have by itself. Required by `renderTile`, `getTile`
 /// and `renderView` (whose zoom is the grid's); `render` of a box works without it. `name` is the name GL JS knows
@@ -194,12 +220,36 @@ public struct SourceTile: Sendable, Hashable {
     }
 }
 
+/// The attribution of a single source in a rendered image.
+public struct Attribution: Sendable, Hashable, Decodable {
+    /// Source ID in the style.
+    public let source: String
+    /// Original, unsanitized HTML from the style or TileJSON.
+    public let html: String
+}
+
+/// A resource that arrived but could not be read, such as an HTML page served instead of a tile.
+public struct ResourceFailure: Sendable, Hashable, Decodable {
+    /// What the resource was to be read as.
+    public enum Kind: String, Sendable, Decodable {
+        case vector, raster, tilejson, geojson, image, sprite, glyphs
+        case rasterDEM = "raster-dem"
+    }
+
+    public let url: String
+    public let kind: Kind
+    /// What was wrong, with the URL.
+    public let message: String
+}
+
 /// A rendered image: `width` x `height` pixels (CSS pixels times `pixelRatio`) of non-premultiplied RGBA8 `data`,
 /// row by row. The encoders run off the caller's actor.
 public struct RenderedImage: Sendable, Hashable {
     public let width: Int
     public let height: Int
     public let data: Data
+    /// One credit per attributed source in first visible layer order, independent of pixel coverage.
+    public let attributions: [Attribution]
 
     /// Lossless RGBA8 PNG.
     public func pngData() async throws -> Data {
@@ -225,7 +275,6 @@ public struct RenderedImage: Sendable, Hashable {
     }
 }
 
-private let maxLat = 85.0511287798066
 private let uint32Max = Int(UInt32.max)
 
 /// JavaScript's `Math.round` (halves up, as the core rounds sizes), not Swift's (halves away from zero).
@@ -272,18 +321,20 @@ private func coreBox(
 
 private func tileView(_ tile: Tile) throws -> View {
     guard (0...30).contains(tile.z) else { throw invalid("z must be an integer in 0..=30") }
-    let n = 1 << tile.z
-    guard (0..<n).contains(tile.x), (0..<n).contains(tile.y) else { throw invalid("x and y must be integers in 0..2^z") }
     guard tile.tileSize >= 1 else { throw invalid("tileSize must be a positive integer") }
-    let lat = atan(sinh(Double.pi * (1 - 2 * (Double(tile.y) + 0.5) / Double(n)))) * 180 / .pi
+    guard let size = UInt32(exactly: tile.tileSize) else { throw invalid("width must be a positive uint32 integer") }
+    let boundsError = "x and y must be integers in 0..2^z"
+    guard let x = UInt32(exactly: tile.x), let y = UInt32(exactly: tile.y) else { throw invalid(boundsError) }
+    let camera = ml2d_tile_camera(UInt32(tile.z), x, y, size)
+    guard camera.width > 0 else { throw invalid(boundsError) }
+    return cameraView(camera, tile.pixelRatio, tile.margin)
+}
+
+private func cameraView(_ camera: Ml2dCamera, _ pixelRatio: Double, _ margin: Int) -> View {
+    let lat = atan(sinh(Double.pi * (1 - 2 * camera.y))) * 180 / .pi
     return View(
-        center: LngLat((Double(tile.x) + 0.5) / Double(n) * 360 - 180, lat),
-        // MapLibre's zoom puts the world in 512 CSS pixels at zoom 0.
-        zoom: Double(tile.z) + log2(Double(tile.tileSize) / 512),
-        width: tile.tileSize,
-        height: tile.tileSize,
-        pixelRatio: tile.pixelRatio,
-        margin: tile.margin
+        center: LngLat(camera.lng, lat), zoom: camera.zoom, width: Int(camera.width), height: Int(camera.height),
+        pixelRatio: pixelRatio, margin: margin
     )
 }
 
@@ -294,33 +345,15 @@ private func roundedSide(_ side: Double, _ name: String) throws -> Int {
     return Int(rounded)
 }
 
-/// Width and height of a `dx` x `dy` box with `size` on the long side (at least 1 on the short one), and the scale.
-private func fitSize(_ dx: Double, _ dy: Double, _ size: Int) throws -> (width: Int, height: Int, scale: Double) {
-    guard (1...uint32Max).contains(size) else { throw invalid("size must be a positive uint32 integer") }
-    let long = max(dx, dy)
-    let scale = long > 0 ? Double(size) / long : .nan
-    return (try roundedSide(dx * scale, "width"), try roundedSide(dy * scale, "height"), scale)
+private func longSide(_ size: Int) throws -> UInt32 {
+    guard let side = UInt32(exactly: size), side > 0 else { throw invalid("size must be a positive uint32 integer") }
+    return side
 }
 
 private func fitLngLat(_ box: LngLatBox) throws -> View {
-    let west = box.west
-    let east = box.east < west ? box.east + 360 : box.east
-    let (south, north) = (max(-maxLat, min(maxLat, box.south)), max(-maxLat, min(maxLat, box.north)))
-    guard east > west, north > south else { throw invalid("bbox must be (west, south, east, north) with a non-empty area") }
-    // Web Mercator y in world units (0 at the north edge, 1 at the south edge).
-    func my(_ lat: Double) -> Double { (1 - log(tan(.pi / 4 + lat * .pi / 360)) / .pi) / 2 }
-    let (y0, y1) = (my(north), my(south))
-    let (width, height, scale) = try fitSize((east - west) / 360, y1 - y0, box.size)
-    let lng = (west + east) / 2
-    return View(
-        center: LngLat(lng > 180 ? lng - 360 : lng, atan(sinh(.pi * (1 - (y0 + y1)))) * 180 / .pi),
-        // `scale` is CSS pixels per world.
-        zoom: log2(scale / 512),
-        width: width,
-        height: height,
-        pixelRatio: box.pixelRatio,
-        margin: box.margin
-    )
+    let camera = ml2d_fit_lng_lat(box.west, box.south, box.east, box.north, try longSide(box.size))
+    guard camera.width > 0 else { throw invalid("bbox must be (west, south, east, north) with a non-empty area") }
+    return cameraView(camera, box.pixelRatio, box.margin)
 }
 
 /// Render a MapLibre style (style JSON) as static 2D RGBA images.
@@ -343,9 +376,14 @@ public actor MapRenderer {
     /// with the renders that need it.
     public typealias Loader = @Sendable (String) async throws -> Data?
 
+    /// Receives a resource that could not be read. An error it throws fails the renders that wait for the resource.
+    public typealias ResourceErrorHandler = @Sendable (ResourceFailure) throws -> Void
+
     /// The style given to the renderer, for ``ProjectedRenderer/toStyle(tiles:)``.
     public nonisolated let style: Data
+    private let coreStyle: Data
     private let load: Loader
+    private let onResourceError: ResourceErrorHandler?
     private let ttl: TimeInterval
     private let tiles: TileRetention
     /// The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
@@ -356,7 +394,20 @@ public actor MapRenderer {
     private var lastTicket: UInt64 = 0
 
     /// Throws ``Ml2drenderError/invalidArgument(_:)`` if `style` is not a JSON object with a `layers` array.
-    public init(style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300, cacheTiles: TileRetention = .lru) throws {
+    /// `sourceFilters` is a JSON object of filters of vector and GeoJSON sources by source ID. A feature must pass
+    /// both the source filter and the layer filter. Each filter is evaluated independently. A
+    /// filter is an expression, or one in the older syntax; `pitch`, `bearing`, `distance-from-center` and
+    /// `feature-state` are not available. Clusters are filtered like other features, once made. IDs the style does not
+    /// have are ignored. ``ProjectedRenderer/getTile(_:)`` and ``ProjectedRenderer/toStyle(tiles:)`` leave the data
+    /// and the style as they are.
+    ///
+    /// `onResourceError` is called on the renderer's actor for each downloaded resource that could not be read. The
+    /// map is still drawn, as if the resource were empty or missing, unless it throws. It is not called for nil (HTTP
+    /// 404) or for downloads that failed.
+    public init(
+        style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300, cacheTiles: TileRetention = .lru,
+        sourceFilters: Data? = nil, onResourceError: ResourceErrorHandler? = nil
+    ) throws {
         let json = try? JSONSerialization.jsonObject(with: style)
         guard let object = json as? [String: Any], object["layers"] is [Any] else {
             throw invalid("style must be a JSON object with a layers array")
@@ -364,8 +415,19 @@ public actor MapRenderer {
         guard cacheTTL == .infinity || (cacheTTL.isFinite && cacheTTL >= 0) else {
             throw invalid("cacheTTL must be a finite, non-negative number")
         }
+        if let sourceFilters {
+            guard (try? JSONSerialization.jsonObject(with: sourceFilters)) is [String: Any] else {
+                throw invalid("sourceFilters must be a JSON object")
+            }
+            // A member of the style that the core reads them from. The style has at least `layers`.
+            let end = style.lastIndex(of: UInt8(ascii: "}"))!
+            coreStyle = style[..<end] + Data(#","ml2drender:source-filters":"#.utf8) + sourceFilters + Data("}".utf8)
+        } else {
+            coreStyle = style
+        }
         self.style = style
         self.load = loadResource ?? defaultLoad
+        self.onResourceError = onResourceError
         self.ttl = cacheTTL
         self.tiles = cacheTiles
     }
@@ -399,12 +461,12 @@ public actor MapRenderer {
     }
 
     func draw(_ view: CoreView) async throws -> RenderedImage {
-        let data = try await run(view, exportSource: nil)
+        let (data, attributions) = try await run(view, exportSource: nil)
         let (width, height) = (jsRound(Double(view.width) * view.pixelRatio), jsRound(Double(view.height) * view.pixelRatio))
-        return RenderedImage(width: Int(width), height: Int(height), data: data)
+        return RenderedImage(width: Int(width), height: Int(height), data: data, attributions: attributions)
     }
 
-    func run(_ view: CoreView, exportSource: String?) async throws -> Data {
+    func run(_ view: CoreView, exportSource: String?) async throws -> (Data, [Attribution]) {
         try Task.checkCancellation()
         let slot = try acquire()
         lastTicket += 1
@@ -415,14 +477,17 @@ public actor MapRenderer {
             release(slot)
         }
         let core = slot.core
+        var coreFailed = false
         do {
             // Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents. Other renders
             // move the core's view while this one awaits resources, so each round sets it again.
             for round in 0... {
+                coreFailed = true
                 try core.setView(view)
                 try core.setExportSource(exportSource)
                 core.setTicket(ticket)
                 let urls = try core.needs()
+                coreFailed = false
                 if urls.isEmpty { break }
                 guard round < 32 else { throw Ml2drenderError.renderFailed("resource requests did not settle") }
                 let loads = urls.map { fetch(slot, $0, ticket) }
@@ -450,10 +515,12 @@ public actor MapRenderer {
             }
             // Keep the tiles of every render in progress (the first ticket is the oldest).
             let oldest = tickets[0]
-            return try exportSource == nil ? core.render(retaining: oldest) : core.exportTile(retaining: oldest)
+            coreFailed = true
+            if exportSource != nil { return (try core.exportTile(retaining: oldest), []) }
+            return try (core.render(retaining: oldest), core.attributions())
         } catch {
-            // A core whose call failed may be inconsistent: later renders get a new one.
-            if current === slot { current = nil }
+            // Only discard the core if a native call itself failed and may have left it inconsistent.
+            if coreFailed, current === slot { current = nil }
             throw error
         }
     }
@@ -479,6 +546,9 @@ public actor MapRenderer {
             let data = try await load(shared.url)
             slot.core.setTicket(shared.ticket)
             slot.core.provide(shared.url, data)
+            if let onResourceError {
+                for failure in try slot.core.takeFailures() { try onResourceError(failure) }
+            }
             for watcher in shared.watchers { watcher.yield() }
         } catch {
             for watcher in shared.watchers { watcher.finish(throwing: error) }
@@ -497,7 +567,7 @@ public actor MapRenderer {
         if let current {
             slot = current
         } else {
-            let core = try Core(style: String(decoding: style, as: UTF8.self))
+            let core = try Core(style: String(decoding: coreStyle, as: UTF8.self))
             // A core that discards buckets after each render drops them as soon as they are drawn.
             if ttl == 0 || tiles != .lru { core.setKeepBuckets(false) }
             slot = Slot(core: core, createdAt: now)
@@ -602,7 +672,18 @@ public struct ProjectedRenderer: Sendable {
     /// Fetch required resources and return a new RGBA image of `box` (CRS units). Throws
     /// ``Ml2drenderError/renderFailed(_:)`` for a CRS the renderer does not support.
     public func render(_ box: ProjectedBox) async throws -> RenderedImage {
-        let (width, height, _) = try fitSize(box.maxX - box.minX, box.maxY - box.minY, box.size)
+        let (width, height): (Int, Int)
+        switch box.imageSize {
+        case .longSide(let size):
+            let (dx, dy) = (box.maxX - box.minX, box.maxY - box.minY)
+            guard dx > 0, dy > 0, dx.isFinite, dy.isFinite else {
+                throw invalid("bbox must be (minX, minY, maxX, maxY) with a finite, non-empty area")
+            }
+            var dimensions = [UInt32](repeating: 0, count: 2)
+            ml2d_fit_size(dx, dy, try longSide(size), &dimensions)
+            (width, height) = (Int(dimensions[0]), Int(dimensions[1]))
+        case .exact(let w, let h): (width, height) = (w, h)
+        }
         let bbox = [box.minX, box.minY, box.maxX, box.maxY]
         return try await renderer.draw(
             coreBox(projjson: projjson, bbox: bbox, width: width, height: height, pixelRatio: box.pixelRatio, margin: box.margin)
@@ -636,13 +717,13 @@ public struct ProjectedRenderer: Sendable {
         }
         let (x, y) = try project(projjson: projjson, lng: view.center.lng, lat: view.center.lat)
         guard x.isFinite, y.isFinite else { throw invalid("center is outside the CRS") }
-        // CRS units per CSS pixel.
-        let unit = try tile(0, 0, 0).unit / pow(2, view.zoom)
-        let (w, h) = (Double(view.width) / 2 * unit, Double(view.height) / 2 * unit)
-        // The box at bearing 0, which the core turns around its center.
+        let unit = try tile(0, 0, 0).unit
+        try checkSize(view.width, view.height, view.pixelRatio)
+        var bbox = [Double](repeating: 0, count: 4)
+        ml2d_camera_bbox(x, y, view.zoom, unit, UInt32(view.width), UInt32(view.height), &bbox)
         return try await renderer.draw(
             coreBox(
-                projjson: projjson, bbox: [x - w, y - h, x + w, y + h], width: view.width, height: view.height,
+                projjson: projjson, bbox: bbox, width: view.width, height: view.height,
                 pixelRatio: view.pixelRatio, margin: view.margin, bearing: view.bearing
             )
         )
@@ -660,7 +741,7 @@ public struct ProjectedRenderer: Sendable {
     public func getTile(_ tile: SourceTile) async throws -> Data {
         guard !tile.source.isEmpty else { throw invalid("source must be a source id") }
         let box = try coreBox(projjson: projjson, bbox: self.tile(tile.z, tile.x, tile.y).bbox, width: 512, height: 512, pixelRatio: 1, margin: 0)
-        return try await renderer.run(box, exportSource: tile.source)
+        return try await renderer.run(box, exportSource: tile.source).0
     }
 
     /// The style (JSON) for MapLibre GL JS to draw in the CRS (registered with `addProjection` as `crs.name`) from
@@ -684,7 +765,20 @@ public struct ProjectedRenderer: Sendable {
             default: break
             }
         }
-        let layers = (style["layers"] as? [[String: Any]] ?? []).compactMap { layer -> [String: Any]? in
+        let rawLayers = style["layers"] as? [[String: Any]] ?? []
+        var byId: [String: [String: Any]] = [:]
+        for layer in rawLayers {
+            if let id = layer["id"] as? String { byId[id] = layer }
+        }
+        let inherited = ["type", "source", "source-layer", "filter", "layout", "minzoom", "maxzoom"]
+        let layers = rawLayers.compactMap { rawLayer -> [String: Any]? in
+            var layer = rawLayer
+            if let ref = layer["ref"] as? String, let parent = byId[ref], parent["ref"] == nil {
+                layer.removeValue(forKey: "ref")
+                for key in inherited where parent[key] != nil {
+                    layer[key] = parent[key]
+                }
+            }
             guard let source = layer["source"] as? String else { return layer }
             guard sources[source] != nil else { return nil }
             guard given[source]?["type"] as? String == "geojson" else { return layer }

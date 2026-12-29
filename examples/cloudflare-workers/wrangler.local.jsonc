@@ -1,0 +1,7 @@
+{
+  "name": "ml2drender-local",
+  "main": "src/local.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_als"],
+  "vars": { "ENABLE_BENCH_CONTROLS": "1" }
+}

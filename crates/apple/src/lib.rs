@@ -1,7 +1,7 @@
 //! C-ABI of the `ml2drender` renderer for Apple platforms (a static library in an XCFramework,
 //! see `scripts/build-apple.sh`; the header is `include/ml2drender.h`). The same sans-IO API as
 //! `crates/napi` and `crates/python`'s `_native`; the Swift package (`swift/`, a port of the
-//! JavaScript packages' `api.ts`) checks views, computes tiles and cameras, and drives it.
+//! JavaScript packages' `api.ts`) checks view arguments and drives it.
 //!
 //! A renderer is used from one thread at a time. Byte results are owned `Ml2dBytes` the caller
 //! frees with `ml2d_bytes_free`; a null `ptr` (or a false return) is an error, whose message
@@ -10,6 +10,7 @@
 
 use ml2drender::{Projection, Renderer, View, reproject::ProjectedView, reproject::TileMatrixSet};
 use std::{
+    borrow::Cow,
     cell::RefCell,
     ffi::{CString, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -17,6 +18,8 @@ use std::{
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static LAST_TILE_MATRIX: RefCell<Option<(String, String, TileMatrixSet)>> = const { RefCell::new(None) };
+    static LAST_PROJECTION: RefCell<Option<(String, Projection)>> = const { RefCell::new(None) };
 }
 
 #[repr(C)]
@@ -62,8 +65,10 @@ unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } }
 }
 
-unsafe fn text(ptr: *const u8, len: usize) -> String {
-    String::from_utf8_lossy(unsafe { bytes(ptr, len) }).into_owned()
+// Swift supplies UTF-8. Borrow it for this call, preserving lossy decoding for other C callers.
+// The input must remain readable and immutable for 'a.
+unsafe fn text<'a>(ptr: *const u8, len: usize) -> Cow<'a, str> {
+    String::from_utf8_lossy(unsafe { bytes(ptr, len) })
 }
 
 /// The message of the last error on this thread; valid until the next error on it.
@@ -147,7 +152,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_projected_view(
     margin: u32,
     tiled: bool,
 ) -> bool {
-    let projjson = unsafe { text(projjson, projjson_len) };
+    let projjson = unsafe { text(projjson, projjson_len) }.into_owned();
     let bbox = [min_x, min_y, max_x, max_y];
     let view = ProjectedView { projjson, bbox, bearing, width, height, pixel_ratio, margin, tiled };
     let r = unsafe { &mut *r };
@@ -194,6 +199,15 @@ pub unsafe extern "C" fn ml2d_renderer_set_ticket(r: *mut Renderer, ticket: u64)
     unsafe { &mut *r }.set_ticket(ticket);
 }
 
+/// Current source attributions as JSON.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_attributions(r: *const Renderer) -> Ml2dBytes {
+    bytes_result(|| Ok(unsafe { &*r }.attributions_json().into_bytes()))
+}
+
 /// The URLs still needed, newline-separated; empty when the renderer is ready.
 ///
 /// # Safety
@@ -224,6 +238,17 @@ pub unsafe extern "C" fn ml2d_renderer_provide(
     let _ = catch_unwind(AssertUnwindSafe(|| r.provide(&url, data)));
 }
 
+/// Provided resources that could not be read since the last call, as a JSON array of objects with
+/// `url`, `kind` and `message`; empty when there are none.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_take_failures(r: *mut Renderer) -> Ml2dBytes {
+    let r = unsafe { &mut *r };
+    bytes_result(|| Ok(r.take_failures_json().unwrap_or_default().into_bytes()))
+}
+
 /// RGBA8 pixels (straight alpha), row by row, keeping the tiles of renders with tickets from
 /// `oldest` on (0: none). Call when `needs` is empty.
 ///
@@ -246,6 +271,53 @@ pub unsafe extern "C" fn ml2d_renderer_export_tile(r: *mut Renderer, oldest: u64
     bytes_result(|| r.export_tile(oldest))
 }
 
+/// Static camera with longitude in degrees and normalized Mercator y. Zero width marks an invalid input.
+#[repr(C)]
+#[derive(Default)]
+pub struct Ml2dCamera {
+    lng: f64,
+    y: f64,
+    zoom: f64,
+    width: u32,
+    height: u32,
+}
+
+fn camera(v: ml2drender::MercatorCamera) -> Ml2dCamera {
+    Ml2dCamera { lng: v.lng, y: v.y, zoom: v.zoom, width: v.width, height: v.height }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ml2d_tile_camera(z: u32, x: u32, y: u32, size: u32) -> Ml2dCamera {
+    ml2drender::MercatorCamera::checked_tile(z, x, y, size).map(camera).unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ml2d_fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> Ml2dCamera {
+    ml2drender::MercatorCamera::fit_lng_lat([west, south, east, north], size).map(camera).unwrap_or_default()
+}
+
+/// # Safety
+/// `out` must hold two uint32 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_fit_size(dx: f64, dy: f64, size: u32, out: *mut u32) {
+    unsafe { out.cast::<[u32; 2]>().write(ProjectedView::fit_size(dx, dy, size)) };
+}
+
+/// # Safety
+/// `out` must hold four doubles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_camera_bbox(
+    x: f64,
+    y: f64,
+    zoom: f64,
+    unit: f64,
+    width: u32,
+    height: u32,
+    out: *mut f64,
+) {
+    unsafe { out.cast::<[f64; 4]>().write(ProjectedView::camera_bbox([x, y], zoom, unit, width, height)) };
+}
+
 /// Tile `z/x/y` of the grid `grid` (JSON text, see `TileMatrixSet::parse`) of the CRS `projjson`
 /// (PROJJSON text) into `out`: its box (min x, min y, max x, max y), its height over its width,
 /// and the grid's CRS units per CSS pixel of a camera at zoom 0. Returns false on error.
@@ -264,12 +336,18 @@ pub unsafe extern "C" fn ml2d_tile_matrix(
     out: *mut f64,
 ) -> bool {
     let (projjson, grid) = unsafe { (text(projjson, projjson_len), text(grid, grid_len)) };
-    let out = unsafe { std::slice::from_raw_parts_mut(out, 6) };
     bool_result(|| {
-        let grid = TileMatrixSet::parse(&grid, &projjson)?;
-        let (b, aspect) = grid.tile(z, x, y)?;
-        out.copy_from_slice(&[b[0], b[1], b[2], b[3], aspect, grid.unit_at_zoom0()]);
-        Ok(())
+        LAST_TILE_MATRIX.with_borrow_mut(|last| {
+            if last.as_ref().is_none_or(|(p, g, _)| p != projjson.as_ref() || g != grid.as_ref()) {
+                let parsed = TileMatrixSet::parse(&grid, &projjson)?;
+                *last = Some((projjson.into_owned(), grid.into_owned(), parsed));
+            }
+            let parsed = &last.as_ref().unwrap().2;
+            let (b, aspect) = parsed.tile(z, x, y)?;
+            let out = unsafe { std::slice::from_raw_parts_mut(out, 6) };
+            out.copy_from_slice(&[b[0], b[1], b[2], b[3], aspect, parsed.unit_at_zoom0()]);
+            Ok(())
+        })
     })
 }
 
@@ -281,10 +359,16 @@ pub unsafe extern "C" fn ml2d_tile_matrix(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_project(projjson: *const u8, len: usize, lng: f64, lat: f64, out: *mut f64) -> bool {
     let projjson = unsafe { text(projjson, len) };
-    let out = unsafe { std::slice::from_raw_parts_mut(out, 2) };
     bool_result(|| {
-        out.copy_from_slice(&Projection::parse(&projjson)?.forward(lng, lat));
-        Ok(())
+        LAST_PROJECTION.with_borrow_mut(|last| {
+            if last.as_ref().is_none_or(|(key, _)| key != projjson.as_ref()) {
+                let projection = Projection::parse(&projjson)?;
+                *last = Some((projjson.into_owned(), projection));
+            }
+            let point = last.as_ref().unwrap().1.forward(lng, lat);
+            unsafe { std::slice::from_raw_parts_mut(out, 2) }.copy_from_slice(&point);
+            Ok(())
+        })
     })
 }
 
@@ -322,4 +406,54 @@ pub unsafe extern "C" fn ml2d_encode_jpeg(
 ) -> Ml2dBytes {
     let rgba = unsafe { bytes(rgba, len) };
     bytes_result(|| ml2drender::encode_jpeg(rgba, width, height, quality))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_tile_matrix_and_projection_switch_and_reject_invalid_inputs() {
+        let proj = r#"{"type":"GeographicCRS","name":"WGS 84","datum":{"type":"GeodeticReferenceFrame","name":"WGS 84","ellipsoid":{"name":"WGS 84","semi_major_axis":6378137,"inverse_flattening":298.257223563}},"coordinate_system":{"subtype":"ellipsoidal","axis":[{"name":"Longitude","abbreviation":"lon","direction":"east","unit":"degree"},{"name":"Latitude","abbreviation":"lat","direction":"north","unit":"degree"}]}}"#;
+        let grid_a = r#"{"origin":[-180,90],"extentAtZoom0":360}"#;
+        let grid_b = r#"{"origin":[-90,45],"extentAtZoom0":180}"#;
+
+        let mut out = [0.0; 6];
+        assert!(unsafe {
+            ml2d_tile_matrix(proj.as_ptr(), proj.len(), grid_a.as_ptr(), grid_a.len(), 1, 0, 0, out.as_mut_ptr())
+        });
+        assert_eq!(out[..4], [-180.0, -90.0, 0.0, 90.0]);
+        // Second call on the same (proj, grid) hits the cache and computes tile 1/1/0.
+        assert!(unsafe {
+            ml2d_tile_matrix(proj.as_ptr(), proj.len(), grid_a.as_ptr(), grid_a.len(), 1, 1, 0, out.as_mut_ptr())
+        });
+        assert_eq!(out[..4], [0.0, -90.0, 180.0, 90.0]);
+        // Invalid grid returns false without poisoning the cache.
+        let bad = b"{}";
+        assert!(!unsafe {
+            ml2d_tile_matrix(proj.as_ptr(), proj.len(), bad.as_ptr(), bad.len(), 0, 0, 0, out.as_mut_ptr())
+        });
+        // Switching grid updates the cache.
+        assert!(unsafe {
+            ml2d_tile_matrix(proj.as_ptr(), proj.len(), grid_b.as_ptr(), grid_b.len(), 0, 0, 0, out.as_mut_ptr())
+        });
+        assert_eq!(out[..4], [-90.0, -135.0, 90.0, 45.0]);
+
+        let mut pt = [0.0; 2];
+        assert!(unsafe { ml2d_project(proj.as_ptr(), proj.len(), 139.7, 35.7, pt.as_mut_ptr()) });
+        assert!((pt[0] - 139.7).abs() < 1e-12 && (pt[1] - 35.7).abs() < 1e-12);
+        assert!(unsafe { ml2d_project(proj.as_ptr(), proj.len(), -74.0, 40.7, pt.as_mut_ptr()) });
+        assert!((pt[0] + 74.0).abs() < 1e-12 && (pt[1] - 40.7).abs() < 1e-12);
+        assert!(!unsafe { ml2d_project(bad.as_ptr(), bad.len(), 0.0, 0.0, pt.as_mut_ptr()) });
+    }
+
+    #[test]
+    fn text_borrows_utf8_and_replaces_invalid_bytes() {
+        let url = "test://東京/🗺".as_bytes();
+        let value = unsafe { text(url.as_ptr(), url.len()) };
+        assert_eq!(value.as_ptr(), url.as_ptr());
+        assert_eq!(unsafe { text(std::ptr::null(), 0) }, "");
+        let invalid = [0xff, b'a'];
+        assert_eq!(unsafe { text(invalid.as_ptr(), invalid.len()) }, "�a");
+    }
 }

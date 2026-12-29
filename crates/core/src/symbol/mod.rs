@@ -6,7 +6,9 @@ mod bidi;
 mod crossfade;
 pub mod draw;
 pub mod fade;
+pub mod glyph_cache;
 pub mod glyphs;
+mod ideographs;
 pub mod layout;
 #[cfg(feature = "font-faces")]
 pub(crate) mod opentype;
@@ -14,5 +16,7 @@ pub mod placement;
 mod projection;
 mod rtl_data;
 mod shaping;
+#[cfg(feature = "label-reports")]
+pub mod trace;
 mod unicode;
 pub(crate) use unicode::is_supported_script;

@@ -21,7 +21,7 @@ export function workerStyleForMode(style: StyleSpecification, mode: RenderMode):
     ...style,
     projection: mapProjectionForMode(mode, style, undefined),
     // The renderer fades scattering with camera altitude. Keep explicit values, including zero.
-    sky: { 'atmosphere-blend': 0.8, ...style.sky },
+    sky: { 'atmosphere-blend': 1, ...style.sky },
   };
 }
 

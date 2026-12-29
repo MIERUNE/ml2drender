@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    # Supply chain: the same minimum age as Cargo, pnpm and uv.
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ['*']

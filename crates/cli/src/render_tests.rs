@@ -3,6 +3,8 @@
 mod flat;
 #[cfg(feature = "font-faces")]
 mod local;
+#[cfg(feature = "font-faces")]
+pub(crate) use local::ideographs_enabled;
 mod metal;
 mod structure;
 mod video;
@@ -341,6 +343,9 @@ pub fn run(root: &Path, filter: Option<&str>) {
     let exclusions = {
         let mut rules = exclusions;
         rules["style_properties"].as_object_mut().unwrap().remove("font-faces");
+        if local::ideographs_enabled() {
+            rules["test_options"].as_object_mut().unwrap().remove("localIdeographFontFamily");
+        }
         rules
     };
     let out_dir = suite.reports.as_path();
@@ -701,7 +706,7 @@ fn projected_one(
 fn compile_style(style: &Value) -> Result<ml2drender::CompiledStyle, String> {
     #[cfg(feature = "font-faces")]
     {
-        local::compile(&style.to_string())
+        local::compile(style)
     }
     #[cfg(not(feature = "font-faces"))]
     {
@@ -1088,12 +1093,31 @@ fn real_world_tile(assets: &Path, tile: &str) -> Option<PathBuf> {
 /// `local://x` and the upstream harness server `http://localhost:2900/x` both map to assets/x;
 /// other `https://host/x` (fetched from the network upstream) to remote/host/x (scripts/fetch-fixtures.sh).
 fn local_path(url: &str, assets: &Path) -> Option<std::path::PathBuf> {
+    // The ideograph host supplies the kana and CJK punctuation page locally.
+    // Keep the original PBFs for the other pages, including Latin.
+    #[cfg(feature = "font-faces")]
+    if let Some(glyph) = url.strip_prefix("local://ideograph-host/") {
+        if glyph.ends_with("/12288-12543.pbf") {
+            return None;
+        }
+        return Some(assets.join("glyphs").join(percent_decode(glyph)));
+    }
     let (dir, rel) = match url.strip_prefix("local://").or_else(|| url.strip_prefix("http://localhost:2900/")) {
         Some(rel) => (assets.to_path_buf(), rel),
         None => (assets.parent()?.join("remote"), url.strip_prefix("https://")?),
     };
     let rel = rel.split(['?', '#']).next().unwrap();
     Some(dir.join(percent_decode(rel)))
+}
+
+#[cfg(all(test, feature = "font-faces"))]
+#[test]
+fn ideograph_host_only_intercepts_the_local_page() {
+    let assets = Path::new("assets");
+    let path = |url| local_path(url, assets);
+    assert_eq!(path("local://ideograph-host/Sans/12288-12543.pbf"), None);
+    assert_eq!(path("local://ideograph-host/Open%20Sans/0-255.pbf"), path("local://glyphs/Open%20Sans/0-255.pbf"));
+    assert_eq!(path("local://glyphs/Sans/12288-12543.pbf"), Some(assets.join("glyphs/Sans/12288-12543.pbf")));
 }
 
 fn percent_decode(s: &str) -> String {

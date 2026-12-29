@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
+import { createSession } from '../src/session.ts';
+import type { Backend } from '../src/api.ts';
 import { checkOverlays } from './overlays.ts';
+import { checkMembership } from './membership.ts';
+import { checkMoves } from './moves.ts';
+import { checkSourceData } from './source-data.ts';
+import { checkDefaults } from './state-defaults.ts';
 import { checkQueries } from './queries.ts';
 import { checkImages } from './images.ts';
+import { checkVersionsAndDiagnostics } from './versions-diagnostics.ts';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
 
 const view: View = { center: [0, 0], width: 16, height: 16, zoom: 2 };
@@ -22,9 +29,18 @@ async function pixel(session: MapSession) {
 
 /** Exercise the same state transitions and actual rendered pixels in both packages. */
 export async function checkSession(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  await checkMoves(create);
+  await checkMembership(create);
+  await checkSourceData(create);
+  await checkDefaults(create);
   await checkImages(create);
   await checkQueries(create);
   await checkPresentation(create({ cache: { ttlMs: 0 } }));
+  await checkRejections(create);
+  await checkValidation(create);
+  await checkSubscribers(create());
+  await checkDisplay();
+  await checkExport(create);
   const session = create();
   let notices = 0;
   const stop = session.subscribe(() => { notices++; });
@@ -62,11 +78,13 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   await other.submit(red);
   await other.submit(blue);
   assert.equal(other.present(newer, () => assert.fail('unexpected draw')), false);
+  assert.equal(other.presentFrame(newer, () => assert.fail('foreign frame')), false);
   assert.equal(other.presented.getSnapshot(), undefined);
   other.dispose();
   assert.equal(session.present(newer, image => assert.equal(image, newer.image)), true);
   assert.equal(session.present(newer, () => assert.fail('unexpected draw')), false);
   assert.equal(session.present(frame, () => assert.fail('unexpected draw')), false);
+  assert.equal(session.presentFrame(frame, () => assert.fail('older frame')), false);
   const shown = session.presented.getSnapshot();
   assert.equal(shown?.sequence, newer.sequence);
   assert.throws(() => shown!.queryRenderedFeatures(), /queryable/);
@@ -87,6 +105,7 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   stop();
   assert.equal((await session.submit(red)).status, 'applied');
   assert.equal(session.present(stale, () => assert.fail('unexpected draw')), false);
+  assert.equal(session.presentFrame(stale, () => assert.fail('old revision')), false);
   assert.equal(session.presented.getSnapshot(), shown);
   assert.equal(notices, 2);
   const abandoned = session.submit(blue);
@@ -222,6 +241,7 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   assert.equal(await oldFrame, undefined);
   blocked.dispose();
   await checkOverlays(create);
+  await checkVersionsAndDiagnostics(create);
   console.log('ok: map session submissions, rollback, captured state, frame ownership and late resources');
 }
 
@@ -305,4 +325,150 @@ async function checkPresentation(session: MapSession) {
   assert.deepEqual(first.project([22.5, 0]), [64, 32]);
   assert.deepEqual(second.project([22.5, 0]), point);
   console.log('ok: presented coordinates, projection state, CSS pixels, failed and nested draws, disposal');
+}
+
+/** The last valid submission wins, however the invalid ones after it are timed. */
+async function checkRejections(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  const green = background('#00ff00');
+  const badStyle = (opacity: number): MapSnapshot => ({ view, style: { ...blue.style, layers: [
+    { id: 'bg', type: 'background', paint: { 'background-color': '#0000ff', 'background-opacity': opacity } },
+  ] } });
+  const badView: MapSnapshot = { ...blue, view: { ...view, width: 0 } };
+  const statuses = async (submitted: ReturnType<MapSession['submit']>[]) => (await Promise.all(submitted)).map(r => r.status);
+  for (const bad of [badView, badStyle(-1)]) {
+    const session = create();
+    await session.submit(red);
+    assert.deepEqual(await statuses([session.submit(green), session.submit(bad)]), ['applied', 'rejected']);
+    assert.deepEqual(await pixel(session), [0, 255, 0, 255]);
+
+    // Skip several rejected styles. An older valid one stays superseded.
+    assert.deepEqual(await statuses([red, blue, bad, badStyle(-2)].map(session.submit)),
+      ['superseded', 'applied', 'rejected', 'rejected']);
+    assert.deepEqual(await pixel(session), [0, 0, 255, 255]);
+
+    // A valid submission, or a return to the applied one, still discards the rest.
+    assert.deepEqual(await statuses([green, badStyle(-1), red].map(session.submit)), ['superseded', 'superseded', 'applied']);
+    assert.deepEqual(await statuses([green, badStyle(-1), red].map(session.submit)), ['superseded', 'superseded', 'unchanged']);
+    assert.deepEqual(await pixel(session), [255, 0, 0, 255]);
+
+    // A rejected style can come with a valid view. Neither part applies.
+    const wide = { ...view, width: 32 };
+    assert.deepEqual(await statuses([{ ...green, view: wide }, { ...badStyle(-1), view }].map(session.submit)), ['applied', 'rejected']);
+    assert.equal((await session.render())!.image.width, 32);
+
+    const left = [green, badStyle(-1), blue].map(session.submit);
+    session.dispose();
+    assert.deepEqual(await statuses(left), ['disposed', 'disposed', 'disposed']);
+  }
+  console.log('ok: a rejected submission leaves the last valid one in force');
+}
+
+/** Whether a declaration is valid never depends on what the session showed before. */
+async function checkValidation(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  const good = () => ({
+    version: 8,
+    sources: { a: { type: 'geojson', data: { type: 'Feature', id: 1, properties: {}, geometry: { type: 'Point', coordinates: [0, 0] } } } },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': '#ff0000' } },
+      { id: 'dot', type: 'circle', source: 'a', paint: { 'circle-color': '#0000ff' } },
+    ],
+  } as any);
+  const breaks: Record<string, (style: any) => void> = {
+    range: s => { s.layers[0].paint['background-opacity'] = -1; },
+    color: s => { s.layers[0].paint['background-color'] = 'nope'; },
+    operator: s => { s.layers[1].filter = ['nope']; },
+    property: s => { s.layers[1].paint['x-y'] = 1; },
+    source: s => { delete s.sources.a; },
+    duplicate: s => { s.layers[1].id = 'bg'; },
+    data: s => { delete s.sources.a.data; },
+    geometry: s => { s.sources.a.data.geometry.coordinates = [0]; },
+  };
+  const before = [[], [good()], [{ ...good(), name: 'other' }], [{ version: 8, sources: {}, layers: [] }]];
+  for (const [name, damage] of Object.entries(breaks)) {
+    const style = good();
+    damage(style);
+    for (const previous of before) {
+      const session = create();
+      for (const style of previous) assert.equal((await session.submit({ style, view })).status, 'applied');
+      assert.equal((await session.submit({ style, view })).status, 'rejected', name);
+      // The session recovers with the next valid declaration.
+      assert.match((await session.submit({ style: good(), view })).status, /applied|unchanged/);
+      assert.deepEqual(await pixel(session), [0, 0, 255, 255]);
+      session.dispose();
+    }
+  }
+  console.log('ok: validation does not depend on the session history');
+}
+
+/** Every subscriber hears about a presentation even if an earlier one throws. */
+async function checkSubscribers(session: MapSession) {
+  await session.submit(red);
+  const seen: (number | undefined)[] = [];
+  let fail = false;
+  session.presented.subscribe(() => { if (fail) throw new Error('subscriber'); });
+  session.presented.subscribe(map => seen.push(map?.sequence));
+  const frame = (await session.render())!;
+  fail = true;
+  assert.throws(() => session.present(frame, () => {}), /subscriber/);
+  assert.deepEqual(seen, [undefined, frame.sequence]);
+  fail = false;
+  session.dispose();
+  console.log('ok: a throwing subscriber does not hide a presentation from the others');
+}
+
+/** A frame can be inspected and committed before the first request for pixels. */
+async function checkDisplay() {
+  let reads = 0;
+  const backend: Partial<Backend> = {
+    validateStyle() {}, editLayers() {}, dispose() {},
+    async render() {
+      return {
+        camera: { project: () => null, unproject: () => null },
+        isLoading: true, isFading: true, attributions: [],
+        get bytes() { reads++; return new Uint8Array(25 * 24 * 4); },
+      };
+    },
+  };
+  const session = createSession(async () => backend as Backend, {});
+  await session.submit({ ...red, view: { ...view, width: 17, pixelRatio: 1.48 } });
+  const frame = (await session.render())!;
+  assert.deepEqual([frame.width, frame.height], [25, 24]);
+  assert.ok(frame.isLoading && frame.needsRedraw);
+  assert.ok(Object.isFrozen(frame.view) && Object.isFrozen(frame.view.center));
+  assert.throws(() => session.presentFrame(frame, (async () => {}) as () => void), /synchronous/);
+  assert.equal(session.presented.getSnapshot(), undefined);
+  assert.ok(session.presentFrame(frame, () => {}));
+  assert.equal(session.presented.getSnapshot()?.view, frame.view);
+  assert.equal(session.presented.getSnapshot()?.isLoading, true);
+  assert.equal(reads, 0);
+  const image = await frame.readImage();
+  assert.equal(image, frame.image);
+  assert.equal(await frame.readImage(), image);
+  assert.equal(reads, 1);
+  session.dispose();
+}
+
+/** The displayed picture can be saved after its renderer has been replaced or released. */
+async function checkExport(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  const session = create({ cache: { ttlMs: Infinity } });
+  await session.submit(red);
+  const frame = (await session.render())!;
+  const retained = (await session.render())!;
+  // Legacy present ignores even a Promise return and publishes in the same turn.
+  let received: typeof frame.image | undefined;
+  assert.equal(session.present(frame, async image => { received = image; }), true);
+  assert.equal(received, frame.image);
+  assert.equal(session.presented.getSnapshot()?.sequence, frame.sequence);
+  const { image } = frame;
+  const encode = () => Promise.all([image.toPng(), image.toWebp(), image.toJpeg(80)]);
+  const expected = await encode();
+  // Changing the style and images together needs another renderer.
+  const icon = { width: 1, height: 1, data: new Uint8ClampedArray(4) };
+  assert.equal((await session.submit({ ...blue, images: { icon } })).status, 'applied');
+  assert.equal(session.presented.getSnapshot()?.revision, frame.revision);
+  assert.deepEqual(await encode(), expected);
+  session.dispose();
+  assert.deepEqual(await encode(), expected);
+  assert.deepEqual(await (await retained.readImage()).toPng(), expected[0]);
+  console.log('ok: a displayed frame can be encoded after its renderer is gone');
 }
