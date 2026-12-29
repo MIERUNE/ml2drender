@@ -259,7 +259,8 @@ impl Renderer {
         self.advance_feature_state();
         if !self.feature_states.is_empty() {
             let diff = self
-                .retained_frame
+                .kept
+                .retained()
                 .is_some()
                 .then(|| diff_feature_states(&self.feature_states, &HashMap::default(), MAX_DIRTY_CHANGES))
                 .flatten();
@@ -295,7 +296,7 @@ impl Renderer {
                 })
                 .or_insert(state);
         }
-        if self.retained_frame.is_some() {
+        if self.kept.retained().is_some() {
             let diff = diff_feature_states(&self.feature_states, &next, MAX_DIRTY_CHANGES);
             if diff.as_ref().is_none_or(|changed| !changed.is_empty()) {
                 self.edit_feature_states(diff.as_deref(), |states| *states = next);

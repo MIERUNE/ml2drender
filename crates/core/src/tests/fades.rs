@@ -33,9 +33,23 @@ fn check_fade_state_changes(projection: &str) {
             r.set_view(View { zoom, ..view });
             r.render_frame(0, Some(step as f64 / 5.)).unwrap();
         }
-        assert!(r.fades.as_ref().unwrap().background.is_some());
+        assert!(r.kept.fade().is_some());
         assert!(r.fades.as_ref().unwrap().placed.is_some());
     };
+    // A static render and a raster-only clock both retire the symbol clock.
+    // Restarting it at the same camera must not revive the old background.
+    for static_render in [false, true] {
+        let mut r = make();
+        prime_fade(&mut r);
+        let settled = if static_render { r.render().unwrap() } else { r.render_frame_ms(0, Some(90.), 0.).unwrap().0 };
+        assert!(r.kept.fade().is_none());
+        assert!(r.fades.is_none());
+        let (next, pending) = r.render_frame_ms(0, Some(110.), 180.).unwrap();
+        assert!(!pending);
+        assert_eq!(r.probe.path.get(), FramePath::Clear);
+        assert!(next == settled);
+    }
+
     // Updating global-state or feature-state during a stationary fade redraws immediately while
     // preserving fade animation history.
     for global in [false, true] {
@@ -46,7 +60,7 @@ fn check_fade_state_changes(projection: &str) {
         r.set_global_state_json(None).unwrap();
         r.set_feature_states_json(None).unwrap();
         r.remove_feature_state("s", None, Some("1"), Some("color"));
-        assert!(r.fades.as_ref().unwrap().background.is_some());
+        assert!(r.kept.fade().is_some());
         assert!(r.fades.as_ref().unwrap().placed.is_some());
 
         let x = if global {
@@ -66,14 +80,14 @@ fn check_fade_state_changes(projection: &str) {
         let (pixels, pending) = r.render_frame(0, Some(0.65)).unwrap();
         assert!(pending);
         assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255], "global={global}");
-        assert!(r.fades.as_ref().unwrap().background.is_some(), "global={global}");
+        assert!(r.kept.fade().is_some(), "global={global}");
         assert!(r.fades.as_ref().unwrap().placed.is_some(), "global={global}");
         if global {
             r.set_global_state_json(Some(r#"{"bg":"blue"}"#)).unwrap();
         } else {
             r.set_feature_states_json(Some(r#"[{"source":"s","id":"1","state":{"color":"blue"}}]"#)).unwrap();
         }
-        assert!(r.fades.as_ref().unwrap().background.is_some(), "global={global}");
+        assert!(r.kept.fade().is_some(), "global={global}");
         assert!(r.fades.as_ref().unwrap().placed.is_some(), "global={global}");
     }
 
@@ -92,7 +106,7 @@ fn check_fade_state_changes(projection: &str) {
         assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255]);
         r.render_frame(0, Some(0.65)).unwrap();
         r.set_feature_state("s", None, "1", &state);
-        assert!(r.fades.as_ref().unwrap().background.is_some());
+        assert!(r.kept.fade().is_some());
     }
 
     // Direct set/remove/clear feature-state APIs also invalidate on real changes and stay warm on no-ops.
@@ -107,9 +121,9 @@ fn check_fade_state_changes(projection: &str) {
     assert_eq!(&pixels[offset..offset + 4], &[0, 0, 255, 255]);
     let (_, pending) = r.render_frame(0, Some(0.65)).unwrap();
     assert!(pending);
-    assert!(r.fades.as_ref().unwrap().background.is_some());
+    assert!(r.kept.fade().is_some());
     r.set_feature_state("s", None, "1", &obj);
-    assert!(r.fades.as_ref().unwrap().background.is_some());
+    assert!(r.kept.fade().is_some());
 
     r.remove_feature_state("s", None, Some("1"), Some("color"));
     let (pixels, pending) = r.render_frame(0, Some(0.8)).unwrap();
@@ -197,8 +211,12 @@ fn check_stationary_fades(globe: bool) {
         assert_eq!(pending, more);
         assert!(pixels == expected, "frame {step}");
         let fades = cached.fades.as_ref().unwrap();
+        if step == 3 {
+            assert_eq!(cached.probe.path.get(), FramePath::Fade);
+            assert_eq!(reference.probe.path.get(), FramePath::Clear);
+        }
         if step == 2 || step == 5 {
-            let (_, background) = fades.background.as_ref().unwrap();
+            let (_, background) = cached.kept.fade().unwrap();
             assert_eq!(background.len() * 4, pixels.len());
             assert!(fades.placed.is_some());
         }
@@ -207,11 +225,11 @@ fn check_stationary_fades(globe: bool) {
             // the same camera, without resetting the current animation.
             cached.provide("/late", None);
             let fades = cached.fades.as_ref().unwrap();
-            assert!(fades.placed.is_none() && fades.background.is_none());
+            assert!(fades.placed.is_none() && cached.kept.fade().is_none());
         }
         let fades = cached.fades.as_ref().unwrap();
         if step == 4 || !pending {
-            assert!(fades.background.is_none());
+            assert!(cached.kept.fade().is_none());
             assert!(fades.placed.is_none());
         }
     }
@@ -227,7 +245,7 @@ fn check_stationary_fades(globe: bool) {
         }
         let fades = r.fades.as_ref().unwrap();
         assert!(fades.pending && fades.placed.is_some());
-        assert_eq!(fades.background.is_some(), width == limit);
+        assert_eq!(r.kept.fade().is_some(), width == limit);
     }
 }
 
@@ -257,7 +275,7 @@ fn stopping_a_new_symbol_fade_draws_the_settled_icon() {
     for static_render in [true, false] {
         let (mut r, zoomed, blue) = retained_zoom_fixture(0.);
         r.render_frame_ms(0, Some(0.), 200.).unwrap();
-        assert!(r.retained_frame.is_some());
+        assert!(r.kept.retained().is_some());
         r.set_view(zoomed);
         r.needs();
         r.provide("/tile/1/0/0", Some(&blue));
@@ -288,7 +306,7 @@ fn starting_fade_clocks_on_a_retained_view_seeds_the_next_zoom() {
         } else {
             r.render().unwrap();
         }
-        assert!(r.retained_frame.is_some());
+        assert!(r.kept.retained().is_some());
         let duration = if symbols { 200. } else { 0. };
         let (_, pending) = r.render_frame_ms(0, Some(10.), duration).unwrap();
         assert!(!pending);
@@ -361,10 +379,10 @@ fn raster_crossfade_survives_retained_frames_and_offscreen_edits() {
         r.render_frame_ms(0, Some(0.0), 0.0).unwrap();
         r.update_geojson("s", &[point(start)], &[]).unwrap();
         r.render_frame_ms(0, Some(100.0), 0.0).unwrap();
-        assert!(r.retained_frame.is_some());
+        assert!(r.kept.retained().is_some());
         if let Some((lon, count)) = next {
             r.update_geojson("s", &[point(lon)], &[]).unwrap();
-            assert_eq!(r.retained_frame.as_ref().unwrap().dirty.as_ref().unwrap().len(), count);
+            assert_eq!(r.kept.retained().unwrap().dirty.as_ref().unwrap().len(), count);
             r.render_frame_ms(0, Some(200.0), 0.0).unwrap();
         }
         r.set_view(View { zoom: 1.0, ..view });
@@ -376,7 +394,7 @@ fn raster_crossfade_survives_retained_frames_and_offscreen_edits() {
             let (pixels, animate) = r.render_frame_ms(0, Some(ms), 0.0).unwrap();
             assert_eq!(pixels.as_chunks::<4>().0[64 * 128 + 64], expected, "next={next:?} ms={ms}");
             assert_eq!(animate, pending, "next={next:?} ms={ms}");
-            assert_eq!(r.retained_frame.is_some(), !pending, "next={next:?} ms={ms}");
+            assert_eq!(r.kept.retained().is_some(), !pending, "next={next:?} ms={ms}");
         }
     }
 }
@@ -821,7 +839,7 @@ fn check_raster_under_fading_symbol(projection: &str, view: View, red: &[u8], bl
     assert_eq!(corner(&f0), [255, 0, 0, 255]);
     let (f1, a1) = r.render_frame_ms(0, Some(650.0), 200.0).unwrap();
     assert!(a1);
-    assert!(r.fades.as_ref().unwrap().background.is_none());
+    assert!(r.kept.fade().is_none());
     let got = corner(&f1);
     assert!(got[0].abs_diff(128) <= 1 && got[2].abs_diff(128) <= 1, "{got:?}");
     let (f2, a2) = r.render_frame_ms(0, Some(801.0), 200.0).unwrap();

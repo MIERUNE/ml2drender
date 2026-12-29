@@ -27,8 +27,22 @@ fn now() -> u128 {
     START.get_or_init(Instant::now).elapsed().as_nanos()
 }
 
+/// The pixels actually used to start the most recent draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum FramePath {
+    #[default]
+    Clear,
+    Empty,
+    Prepare,
+    Prepared,
+    Pan,
+    Fade,
+    Repaint,
+}
+
 #[derive(Default)]
 pub(super) struct Probe {
+    pub path: Cell<FramePath>,
     pub recheck_labels: bool,
     pub uncached: bool,
     pub count: bool,
