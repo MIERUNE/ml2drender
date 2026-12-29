@@ -10,6 +10,7 @@ use crate::expression::{
 use crate::render::line_segment::{self, PathPainter, ThinLayout};
 use crate::render::raster::{Rgba, Target};
 use crate::render::{BucketFeature, Ctx, EXTENT, color, dummy_tile, num, pattern};
+use crate::sprite::StyleImage;
 use crate::style::Layer;
 use crate::tile::RenderTile;
 use std::rc::Rc;
@@ -60,7 +61,7 @@ pub(super) struct LineStyle<'a> {
     pub(super) has_gradient: bool,
     pub(super) has_pattern: bool,
     /// The image of a `line-pattern` that is the same for every feature.
-    pub(super) const_pattern: Option<Option<&'a Rc<crate::sprite::StyleImage>>>,
+    pub(super) const_pattern: Option<Option<&'a Rc<StyleImage>>>,
     pub(super) transitioning: bool,
     /// Whether every feature has the same `LinePaint`.
     pub(super) shared_paint: bool,
@@ -117,6 +118,16 @@ impl<'a> LineStyle<'a> {
 
     pub(super) fn paint(&self, f: Option<&BucketFeature>, tile: &RenderTile) -> Option<LinePaint> {
         LinePaint::new(self.layer, self.ctx, f, tile)
+    }
+
+    /// The image of a feature's `line-pattern`, unless it is missing.
+    pub(super) fn pattern(&self, f: &BucketFeature, tile: &RenderTile) -> Option<&'a StyleImage> {
+        let Self { layer, ctx, .. } = *self;
+        let img = self.const_pattern.unwrap_or_else(|| {
+            let v = ctx.eval_paint(layer, layer.paint(Paint::LinePattern), Some(f), tile, tile.overscaled_z as f64);
+            pattern::image_name(&v).and_then(|n| ctx.images.get(n))
+        });
+        img.map(|img| &**img)
     }
 
     /// The dash of all features in the tile, or `None` if it depends on the feature. Patterns take

@@ -1,10 +1,11 @@
 //! One tile of a line layer: which ways of drawing it suits, thin strokes, and what lies off the clip.
 
 use super::atlas::DashEntry;
+use super::strip::VertexScratch;
 use super::style::{LinePaint, LineStyle, MIN_OPACITY};
 use super::tessellate::{MAX_OFFSET_MITER_LENGTH, P};
 use super::warped::WarpedTile;
-use super::{FeatureLines, LineBucket, LineGeom, TessellatedLines, VertexScratch, bounds_i16_overlap};
+use super::{FeatureLines, LineBucket, LineGeom, TessellatedLines, bounds_i16_overlap};
 use crate::expression::{
     Value,
     style::{Layout, Paint},
