@@ -450,9 +450,9 @@ impl Renderer {
         (self.seen_interactive_edit || self.retain_for_view) && self.can_retain_pixels(w, h)
     }
 
-    /// At most 16 MiB of RGBA.
+    /// At most 64 MiB of RGBA, enough for 2560 x 1440 CSS pixels at a pixel ratio of 2.
     pub(super) fn fits_retained(w: usize, h: usize) -> bool {
-        w.saturating_mul(h) <= 4 * 1024 * 1024
+        w.saturating_mul(h) <= 16 * 1024 * 1024
     }
 
     pub(super) fn can_retain_pixels(&self, w: usize, h: usize) -> bool {

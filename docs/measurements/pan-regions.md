@@ -230,7 +230,7 @@ The Berlin Bright replay above ran on Node 26.13, macOS arm64, with the same 496
 | 1 | Off | 0.459 → 0.458 | 0.588 → 0.571 | 0.461 → 0.460 | 7.44 → 7.44 |
 | 2 | Off | 0.839 → 0.842 | 1.038 → 1.023 | 0.840 → 0.844 | 14.69 → 14.69 |
 
-With picking enabled, median wall time fell in all three processes. Wasm memory is linear-memory capacity at the end of each run. The extra RGBA image itself holds 0.73 MiB at DPR 1 and 2.91 MiB at DPR 2, subject to the existing 16 MiB cap. The SIMD module grew by 529 bytes, or 305 bytes with gzip level 9.
+With picking enabled, median wall time fell in all three processes. Wasm memory is linear-memory capacity at the end of each run. The extra RGBA image itself holds 0.73 MiB at DPR 1 and 2.91 MiB at DPR 2, subject to a 16 MiB cap at the time (now 64 MiB, see [Larger images](#larger-images)). The SIMD module grew by 529 bytes, or 305 bytes with gzip level 9.
 
 For a full redraw at the same displayed center, the correctness run uses `3e93721`, which honors the pan hint while redrawing the queryable background. It compared 800 frame pairs across zooms 15, 15.25, 16 and 17.33, DPR 1, 1.25, 1.5 and 2, and fade durations 0 and 180 ms. It included direction reversals, crossing both viewport edges with a tile intersection and settling on the exact camera. RGBA, loading and redraw flags matched. All 3,200 ordered feature comparisons matched across viewport, point and two box queries. A second check against the timing baseline compared the initial and settled frames of all 32 paths. Both builds agreed on these exact views.
 
@@ -245,3 +245,21 @@ for mode in settled time time time; do
   node docs/measurements/map-session/pan-picking.mjs "$BASE_WASM" "$candidate" fixtures/render/assets "$mode"
 done
 ```
+
+## Larger images
+
+Retained frames and pan backgrounds were limited to 4,194,304 output pixels (16 MiB), which excluded a 1440 × 800 CSS pixel map at a pixel ratio of 2. On 2026-12-29, the limit was raised to 16,777,216 output pixels (64 MiB), enough for 2560 × 1440 at the same ratio.
+
+The table gives the median milliseconds from submission through an empty presentation callback at a pixel ratio of 2, and the linear memory of the Wasm instance after the run. The map is the `bangkok` real-world fixture at z12 with its symbol layers moved above the others. Each row is one Node 26.13 process per build on macOS arm64, with 30 measured frames after four warm-up frames. Other programs were running, so treat differences under about 20% as noise.
+
+| CSS pixels | Change | 16 MiB limit | 64 MiB limit | Memory (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| 1440 × 800 | Pan | 28.2 | 7.6 | 41.4 → 59.0 |
+| 1440 × 800 | Pan, picking on | 27.8 | 10.0 | 50.3 → 81.1 |
+| 1440 × 800 | Pan, no symbols | 19.7 | 2.3 | 41.4 → 41.4 |
+| 1440 × 800 | Recolor one fill layer | 27.3 | 1.4 | 41.4 → 41.4 |
+| 1920 × 1080 | Pan, picking on | 46.6 | 16.0 | 73.1 → 104.8 |
+| 1920 × 1080 | Pan, no symbols | 33.5 | 3.3 | 73.1 → 73.1 |
+| 1920 × 1080 | Recolor one fill layer | 40.8 | 2.2 | 73.1 → 73.1 |
+
+Only pans below symbols use more memory, for the copy of the background. Wasm memory does not shrink afterwards. Sixteen separate `MapRenderer.renderView` calls at 1440 × 800 used the same memory with either limit and returned the same pixels, with `ttlMs` at both 0 and `Infinity`. The [stationary fade](stationary-fades.md) cache keeps its own 16 MiB limit.
