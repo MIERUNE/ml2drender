@@ -396,6 +396,31 @@ mod tests {
     }
 
     #[test]
+    fn solid_outline_coverage_matches_gl_lines_near_clip_edges() {
+        let clip = [2, 2, 10, 10];
+        let color = [1.0, 0.0, 1.0, 1.0];
+        let outline = super::super::line_segment::Blender::new(color);
+        for x_major in [true, false] {
+            let xy = |i, j| if x_major { [i, j] } else { [j, i] };
+            for minor in [0.0, 2.0, 2.0f64.next_up(), 2.125, 2.5, 3.0, 9.5, 9.75, 10.0, 10.0f64.next_up(), 11.0] {
+                for scroll in [[0, 0], [8, 8], [-8, -8], [37, -19]] {
+                    let a = xy(-2.0, minor);
+                    let b = xy(14.0, minor);
+                    let mut t = Target::new(12, 12);
+                    let mut reference = Target::new(12, 12);
+                    reference.clip = clip;
+                    line_solid(&mut t, clip, None, &|_| true, a, b, scroll, &outline);
+                    line(&mut reference, &|_, _| true, a, b, scroll, &mut |dist, _| {
+                        let alpha = 1.0 - smoothstep(0.0, 1.0, dist as f32);
+                        Some(color.map(|c| c * alpha))
+                    });
+                    assert_eq!(t.px, reference.px, "segment {a:?} to {b:?}, scroll {scroll:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pan_keeps_outline_ties_on_the_same_side() {
         // At x=49.5 the minor coordinate advances by exactly 27. Rounding
         // after translation can turn y=31 into 31.000000000000004.
