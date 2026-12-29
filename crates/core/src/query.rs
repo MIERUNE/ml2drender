@@ -377,6 +377,13 @@ impl FeatureIndex {
         Self { css, identity, ..Self::default() }
     }
 
+    /// Explicit projected views have no style camera. Supply its missing CSS extent
+    /// only in tests that exercise the captured geometry in such a view.
+    #[cfg(test)]
+    pub(crate) fn set_test_viewport(&mut self, css: [f64; 2]) {
+        self.css = css;
+    }
+
     pub(crate) fn set_clip(&mut self, clip: [usize; 4]) {
         self.clip = clip.map(|v| v as f64);
     }
