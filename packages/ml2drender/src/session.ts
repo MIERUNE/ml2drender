@@ -166,6 +166,11 @@ export interface DisplaySession {
   /** Capture inputs including image bytes now. A different valid submission supersedes any unpublished one.
    * After a rejection the latest valid submission still applies. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
+  /** Move the camera and keep the rest of the latest valid submission, even if it is still pending.
+   * The outcome is the same as submitting that declaration again with this view, but no style,
+   * source or state is read, so in-place edits made since then stay unseen until the next `submit`.
+   * Rejected before the first valid submission. */
+  submitView(view: View): Promise<SubmitOutcome>;
   /** Notify the host with the new revision on publication, or without a revision for
    * resource updates and retries. Nearby glyph arrivals share a notification.
    * Returns an unsubscribe function. */
@@ -211,6 +216,33 @@ export function notifyAll<T extends unknown[]>(subscriptions: Set<(...args: T) =
     }
   }
   if (errors.length) throw errors[0];
+}
+
+// A gesture can start from presented.view, which has explicit defaults.
+// Normalize before comparing both pending and applied snapshots.
+function readView(next: View): { view: View; pitchUnsupported: boolean } {
+  const rawPitch = (next as { pitch?: unknown }).pitch;
+  if (rawPitch !== undefined && !Number.isFinite(rawPitch)) throw new RangeError('pitch must be finite');
+  const { center, zoom, width, height, bearing = 0, pixelRatio = 1, margin = 0 } = next;
+  return {
+    view: { center, zoom, width, height, bearing, pixelRatio, margin },
+    pitchUnsupported: rawPitch !== undefined && rawPitch !== 0,
+  };
+}
+
+/** Build a snapshot from captured parts, or return `base` if every part is the same. */
+function ownSnapshot(base: MapSnapshot | undefined, parts: MapSnapshot): MapSnapshot {
+  const { style, slots, overlays, view, globalState, featureState } = parts;
+  if (base && style === base.style && slots === base.slots && overlays === base.overlays && view === base.view
+    && globalState === base.globalState && featureState === base.featureState) return base;
+  return Object.assign(Object.create(null), {
+    style,
+    ...(slots !== undefined ? { slots } : {}),
+    ...(overlays !== undefined ? { overlays } : {}),
+    view,
+    ...(globalState !== undefined ? { globalState } : {}),
+    ...(featureState !== undefined ? { featureState } : {}),
+  });
 }
 
 type Initialize = (style: StyleSpecification, invalidate: () => void) => Promise<Backend>;
@@ -358,6 +390,8 @@ function prepare(request: Pending, backend: Backend, previous?: Applied) {
 }
 
 interface Applied extends Composition {
+  /** The latest accepted submission. Differs from `input` while an invalid overlay is replaced or omitted. */
+  declared: MapSnapshot;
   images?: ImageSet;
   /** Tokens of the latest submission. For a scope in `failed`, they describe the failed overlay. */
   versions: SourceVersions;
@@ -490,14 +524,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     let path = 'snapshot';
     try {
       const { style, globalState, featureState } = next;
-      // A gesture can start from presented.view, which has explicit defaults.
-      // Normalize before comparing both pending and applied snapshots.
       path = 'view';
-      const rawPitch = (next.view as { pitch?: unknown }).pitch;
-      if (rawPitch !== undefined && !Number.isFinite(rawPitch)) throw new RangeError('pitch must be finite');
-      const pitchUnsupported = rawPitch !== undefined && rawPitch !== 0;
-      const { center, zoom, width, height, bearing = 0, pixelRatio = 1, margin = 0 } = next.view;
-      const view = { center, zoom, width, height, bearing, pixelRatio, margin };
+      const { view, pitchUnsupported } = readView(next.view);
       path = 'snapshot';
       const rawOverlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
       const rawSlots = next.slots && typeof next.slots === 'object' && !Array.isArray(next.slots)
@@ -587,24 +615,40 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const capturedView = capture(view, base?.input.view, immutable) as View;
       const capturedGlobalState = capture(globalState, base?.input.globalState, immutable) as Record<string, unknown> | undefined;
       const capturedFeatureState = capture(featureState, base?.input.featureState, immutable) as readonly FeatureState[] | undefined;
-      const input: MapSnapshot = base && capturedStyle === base.input.style
-        && capturedSlots === base.input.slots
-        && capturedOverlays === base.input.overlays
-        && capturedView === base.input.view
-        && capturedGlobalState === base.input.globalState
-        && capturedFeatureState === base.input.featureState
-        ? base.input
-        : Object.assign(Object.create(null), {
-          style: capturedStyle,
-          ...(capturedSlots !== undefined ? { slots: capturedSlots } : {}),
-          ...(capturedOverlays !== undefined ? { overlays: capturedOverlays } : {}),
-          view: capturedView,
-          ...(capturedGlobalState !== undefined ? { globalState: capturedGlobalState } : {}),
-          ...(capturedFeatureState !== undefined ? { featureState: capturedFeatureState } : {}),
-        });
+      const input = ownSnapshot(base?.input, {
+        style: capturedStyle, slots: capturedSlots, overlays: capturedOverlays, view: capturedView,
+        globalState: capturedGlobalState, featureState: capturedFeatureState,
+      });
       const versions: SourceVersions = { base: baseVersions, overlays: overlayVersions };
       path = 'images';
       const images = captureImages(next.images, base?.images, immutable);
+      return accept(input, images, versions, pitchUnsupported);
+    } catch (error) {
+      return Promise.resolve(rejected(path, error));
+    }
+  }
+
+  function submitView(next: View): Promise<SubmitOutcome> {
+    if (disposed) return Promise.resolve({ status: 'disposed' });
+    const latest = pending ?? current;
+    if (!latest) return Promise.resolve(rejected('snapshot', new Error('Submit a style before moving the view')));
+    try {
+      const { view, pitchUnsupported } = readView(next);
+      const declared = 'declared' in latest ? latest.declared : latest.input;
+      const owned = capture(view, (current ?? latest).input.view, immutable) as View;
+      const input = ownSnapshot(current?.input, { ...declared, view: owned });
+      return accept(input, latest.images, latest.versions, pitchUnsupported);
+    } catch (error) {
+      return Promise.resolve(rejected('view', error));
+    }
+  }
+
+  /** Queue a captured submission, or settle it now if nothing would change. */
+  function accept(
+    input: MapSnapshot, images: ImageSet | undefined, versions: SourceVersions, pitchUnsupported: boolean,
+  ): Promise<SubmitOutcome> {
+    let path = 'snapshot';
+    try {
       const queued = pending?.input;
       const sameStyle = !!queued && sameValue(input.style, queued.style)
         && sameValue(input.slots, queued.slots) && sameValue(input.overlays, queued.overlays);
@@ -619,6 +663,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (current && input === current.input && images === current.images && pitchUnsupported === current.pitchUnsupported) {
         // Returning to A while B is pending must also cancel B.
         cancel('superseded');
+        current.declared = input;
         current.versions = versions;
         current.failed = undefined;
         return Promise.resolve({ status: 'unchanged', revision: current.revision, diagnostics: current.diagnostics });
@@ -715,6 +760,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         && input.featureState === previous.input.featureState && images === previous.images
         && pitchUnsupported === previous.pitchUnsupported) {
         staged?.dispose();
+        previous.declared = request.input;
         previous.versions = versions;
         previous.failed = failed;
         pending = undefined;
@@ -770,7 +816,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       backend.pauseDiscovery?.();
       retireBefore(Infinity);
       current = {
-        input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
+        declared: request.input, input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
         backend, revision,
         loading: !staged && !!previous?.loading,
       };
@@ -902,6 +948,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
 
   return {
     submit,
+    submitView,
     render,
     presented: Object.freeze<PresentedMapStore>({
       getSnapshot: () => displayed,

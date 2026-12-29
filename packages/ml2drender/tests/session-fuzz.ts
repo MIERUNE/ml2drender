@@ -213,17 +213,37 @@ class Display {
 }
 
 /** Wait for `gaps[i]` turns of the event loop before submission `i`, so some outcomes arrive in between. */
-async function submitAll(session: Pick<MapSession, 'submit'>, declarations: Json[], gaps: number[]): Promise<SubmitOutcome[]> {
+const sameButView = (a: Json, b: Json) => JSON.stringify({ ...a, view: 0 }) === JSON.stringify({ ...b, view: 0 });
+/** Which declarations of a burst can be sent as a view alone. The one before must be valid to be kept. */
+async function movesOf(burst: Json[], current: Json): Promise<boolean[]> {
+  const moves: boolean[] = [];
+  for (const [i, next] of burst.entries()) {
+    const previous = i ? burst[i - 1] : current;
+    let move = !!previous && sameButView(previous, next) && !chance(3);
+    if (move && previous !== current) {
+      const probe = open();
+      move = accepted((await probe.submit(previous)).status);
+      probe.dispose();
+    }
+    if (move) moved++;
+    moves.push(move);
+  }
+  return moves;
+}
+
+async function submitAll(
+  session: Pick<MapSession, 'submit' | 'submitView'>, declarations: Json[], gaps: number[], moves: boolean[],
+): Promise<SubmitOutcome[]> {
   const outcomes: Promise<SubmitOutcome>[] = [];
   for (const [i, declaration] of declarations.entries()) {
     for (let n = i && gaps[i]!; n > 0; n--) await setImmediate();
-    outcomes.push(session.submit(declaration));
+    outcomes.push(moves[i] ? session.submitView(declaration.view) : session.submit(declaration));
   }
   return Promise.all(outcomes);
 }
 
 const accepted = (status: string) => status === 'applied' || status === 'unchanged';
-let drawn = 0, bursts = 0, patches = 0, shifts = 0;
+let drawn = 0, bursts = 0, patches = 0, shifts = 0, moved = 0;
 for (let step = 0; step < steps;) {
   const queryable = chance(2);
   const live = open({ queryable });
@@ -242,8 +262,9 @@ for (let step = 0; step < steps;) {
     try {
       const sent = burst.map(versioned);
       const gaps = burst.map(() => int(3));
+      const moves = await movesOf(burst, current);
       const [lives, workers, expected] = await Promise.all([
-        submitAll(live, sent, gaps), submitAll(worker, sent, gaps), fresh.submit(burst.at(-1)),
+        submitAll(live, sent, gaps, moves), submitAll(worker, sent, gaps, moves), fresh.submit(burst.at(-1)),
       ]);
       for (const [name, outcomes] of [['live', lives], ['worker', workers]] as const) {
         const { status } = outcomes.at(-1)!;
@@ -302,5 +323,5 @@ for (let step = 0; step < steps;) {
 }
 // A generator that is always rejected would pass without checking anything.
 ok(drawn > steps / 10, `only ${drawn} of ${steps} declarations were drawn`);
-ok(steps < 1000 || (bursts && patches && shifts), 'no burst, patched display or shifted frame');
-console.log(`ok: ${steps} declarations (${drawn} drawn, ${bursts} bursts, ${patches} patched displays, ${shifts} shifted), seed ${seed}`);
+ok(steps < 1000 || (bursts && patches && shifts && moved), 'no burst, patched display, shifted frame or camera-only submission');
+console.log(`ok: ${steps} declarations (${drawn} drawn, ${bursts} bursts, ${patches} patched displays, ${shifts} shifted, ${moved} camera-only), seed ${seed}`);

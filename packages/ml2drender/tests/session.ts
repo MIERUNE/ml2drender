@@ -8,6 +8,7 @@ import { checkSourceData } from './source-data.ts';
 import { checkDefaults } from './state-defaults.ts';
 import { checkQueries } from './queries.ts';
 import { checkImages } from './images.ts';
+import { checkSubmitView } from './submit-view.ts';
 import { checkVersionsAndDiagnostics } from './versions-diagnostics.ts';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
 
@@ -35,6 +36,7 @@ export async function checkSession(create: (options?: InitOptions & SnapshotOpti
   await checkDefaults(create);
   await checkImages(create);
   await checkQueries(create);
+  await checkSubmitView(create);
   await checkPresentation(create({ cache: { ttlMs: 0 } }));
   await checkRejections(create);
   await checkValidation(create);

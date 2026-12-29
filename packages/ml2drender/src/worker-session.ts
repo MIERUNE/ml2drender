@@ -76,6 +76,9 @@ export interface WorkerMapSession {
    * During a draw, consecutive camera-only submissions may share a single update.
    * Earlier views then resolve as `superseded` once the worker accepts the latest view. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
+  /** Move the camera and keep the rest of the latest valid submission. Only the view crosses the port.
+   * See {@link MapSession.submitView}. */
+  submitView(view: View): Promise<SubmitOutcome>;
   /** Receives the published revision for new declarations and no revision for other redraws. */
   subscribe(invalidate: (revision?: number) => void): () => void;
   render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined>;
@@ -171,6 +174,8 @@ type WireSnapshot = Partial<MapSnapshot> & { readonly view: MapSnapshot['view'] 
 
 interface Submission {
   readonly snapshot: WireSnapshot;
+  /** The snapshot holds nothing but a view for `submitView`. */
+  readonly viewOnly?: true;
   readonly reuse?: readonly DeltaField[];
   readonly reuseOverlayStates?: ReadonlySet<string>;
 }
@@ -224,6 +229,7 @@ function captureSubmission(message: Submission, previous?: Submission): Submissi
 
 function sameDeclaration(a: Submission, b: Submission): boolean {
   // Images have non-JSON buffers and scoped deltas depend on the preceding acknowledgement.
+  if (a.viewOnly !== b.viewOnly) return false;
   if (a.snapshot.images || b.snapshot.images || a.reuseOverlayStates || b.reuseOverlayStates) return false;
   const { view: av, ...left } = a.snapshot;
   const { view: bv, ...right } = b.snapshot;
@@ -749,6 +755,29 @@ export function createWorkerSession(
   endpoint.start?.();
   send({ type: 'init', hasHostLoader: !!loadResource });
 
+  // The declaration in the worker stays the same, and so does what it has confirmed.
+  async function submitView(view: View): Promise<SubmitOutcome> {
+    if (disposed) return { status: 'disposed' };
+    submissions++;
+    try {
+      const message: Submission = structuredClone({ snapshot: { view }, viewOnly: true });
+      const group = drawing.size ? holdSubmission(message) : undefined;
+      const outcome = await (group?.result ?? rpc<SubmitOutcome>(id => send({ type: 'submit', id, ...message })));
+      const accepted = outcome.status === 'applied' || outcome.status === 'unchanged';
+      return accepted && group && group.latest !== message ? { status: 'superseded' } : outcome;
+    } finally {
+      settleSubmission();
+    }
+  }
+
+  function settleSubmission() {
+    if (--submissions === 0 && skipped) {
+      skipped = false;
+      // Even unchanged and rejected declarations need a retry after a skipped draw.
+      queueMicrotask(() => notifyAll(listeners));
+    }
+  }
+
   async function submit(next: MapSnapshot): Promise<SubmitOutcome> {
     if (disposed) return { status: 'disposed' };
     const { encoded, reuse, reuseOverlayStates, sent, shared, nextRefs, sharedRefs } =
@@ -777,11 +806,7 @@ export function createWorkerSession(
       if (disposed) return { status: 'disposed' };
       throw error;
     } finally {
-      if (--submissions === 0 && skipped) {
-        skipped = false;
-        // Even unchanged and rejected declarations need a retry after a skipped draw.
-        queueMicrotask(() => notifyAll(listeners));
-      }
+      settleSubmission();
     }
   }
 
@@ -846,6 +871,7 @@ export function createWorkerSession(
       },
     }),
     submit,
+    submitView,
     subscribe(invalidate) {
       const fn = (revision?: number) => invalidate(revision);
       if (!disposed) listeners.add(fn);
@@ -1004,6 +1030,13 @@ export function serveWorkerSession(
       }
       case 'submit': {
         const s = ensureSession(false);
+        if (msg.viewOnly) {
+          void s.submitView(msg.snapshot.view).then(
+            outcome => send({ type: 'submitResult', id: msg.id, outcome }),
+            error => send({ type: 'rpcError', id: msg.id, message: errorMessage(error) }),
+          );
+          return;
+        }
         let snapshot = msg.snapshot as MapSnapshot;
         if (msg.reuse?.length && lastAccepted) {
           const merged: Record<string, unknown> = { ...snapshot };

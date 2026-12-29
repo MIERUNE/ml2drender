@@ -966,4 +966,32 @@ for (const immutable of [false, true]) {
   }
 }
 
+{
+  // Views sent during a draw share one update but never replace a declaration waiting before them.
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, () => createMapSession({ wasm }));
+  const worker = createWorkerSession(port1);
+  const at = (x: number): View => ({ ...view, center: [x * degree, 0] });
+  try {
+    await worker.submit({ style: dotStyle(0), view });
+    const drawing = worker.render(0);
+    const outcomes = [
+      worker.submit({ style: dotStyle(0, '#0000ff'), view }), worker.submitView(at(1)), worker.submitView(at(2)),
+    ];
+    assert.equal(worker.present((await drawing)!, () => {}), true);
+    // The declaration may be published before the view arrives.
+    assert.deepEqual((await Promise.all(outcomes)).slice(1).map(o => o.status), ['superseded', 'applied']);
+    // Finish the color transition.
+    await worker.render(1);
+    const frame = (await worker.render(1000))!;
+    assert.deepEqual(frame.view.center, at(2).center);
+    assert.deepEqual([...frame.image.data.slice((32 * 128 + 62) * 4, (32 * 128 + 62) * 4 + 4)], [0, 0, 255, 255]);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
 console.log('ok: worker-session');

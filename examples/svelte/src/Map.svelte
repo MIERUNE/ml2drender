@@ -38,9 +38,12 @@
   let canvasEl: HTMLCanvasElement | undefined = $state();
   let submit: (() => void) | undefined;
   let scheduled = false;
+  // Whether anything but the view changed. A camera update then never reads the sources.
+  let declare = true;
 
   /** Coalesce base style, view, and child overlay changes from one Svelte flush into one submission. */
-  function schedule() {
+  function schedule(viewOnly = false) {
+    if (!viewOnly) declare = true;
     if (scheduled) return;
     scheduled = true;
     queueMicrotask(() => {
@@ -56,6 +59,8 @@
     return untrack(() => {
       const session = (createSession ?? (() => createBrowserSession()))();
       let size: ViewportSize | undefined;
+      let accepted = false;
+      declare = true;
       const fullView = (): View | undefined => {
         if (!size) return undefined;
         const { center, zoom, bearing } = view;
@@ -65,11 +70,18 @@
       const current = submit = () => {
         const nextView = fullView();
         if (!nextView) return;
-        void session.submit({
-          style, sourceVersions, slots, images, globalState, featureState,
-          overlays: collector.getSnapshot(),
-          view: nextView,
-        }).then(outcome => {
+        const submission = declare
+          ? session.submit({
+            style, sourceVersions, slots, images, globalState, featureState,
+            overlays: collector.getSnapshot(),
+            view: nextView,
+          })
+          : session.submitView(nextView);
+        declare = false;
+        void submission.then(outcome => {
+          if (outcome.status === 'applied') accepted = true;
+          // Without a valid declaration to move, report what is wrong with this one again.
+          else if (outcome.status === 'rejected' && !accepted) declare = true;
           if (outcome.status !== 'disposed') (onSubmit ?? logRejection)(outcome);
         });
       };
@@ -97,11 +109,11 @@
           : undefined,
         onResize(next) {
           size = next;
-          schedule();
+          schedule(true);
         },
       });
       const disconnect = presented.connect(session);
-      const unsubscribe = collector.subscribe(schedule);
+      const unsubscribe = collector.subscribe(() => schedule());
       schedule();
 
       return () => {
@@ -121,6 +133,9 @@
     void view.center[1];
     void view.zoom;
     void view.bearing;
+    schedule(true);
+  });
+  $effect(() => {
     trackStyle(style, sourceVersions);
     trackReactive(slots);
     trackReactive(images);

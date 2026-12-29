@@ -148,6 +148,24 @@ test('gestures accumulate and leave unrelated bystander effects alone', async ()
   assert.equal((await stats()).bystander, before.bystander);
 });
 
+test('moving the camera does not submit the declaration again', async () => {
+  await set({ overlays: [{ id: 'green' }] });
+  await color('#00ff00', ...AREA);
+  await settle();
+  const before = await stats();
+  const camera = () => page.evaluate(() => window.harness.camera().zoom);
+  const zoom = await camera();
+  await page.evaluate(() => window.harness.wheel(-100, -100));
+  await settle();
+  assert.ok(await camera() > zoom);
+  const after = await stats();
+  assert.equal(after.submitted.length, before.submitted.length);
+  assert.ok(after.outcomes.length > before.outcomes.length);
+  // A later declaration still arrives in full.
+  await set({ overlays: [{ id: 'green' }, { id: 'red' }] });
+  await color('#ff0000', ...AREA);
+});
+
 test('HTML marker stays aligned with canvas dot during continuous zooming', async () => {
   await set({ dot: true, markerLng: 0 });
   await color('#ff00ff');
