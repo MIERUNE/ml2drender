@@ -322,6 +322,12 @@ redraws at the exact center when motion ends. If every symbol layer shown at the
 the renderer can reuse one extra RGBA image (up to 64 MiB) and rebuild the picking index for
 the displayed view. Styles with geometry above visible symbols keep the exact center throughout the drag.
 So do images larger than 16,777,216 output pixels, such as 3840 × 2160 CSS pixels at a pixel ratio of 2.
+
+On displays with a pixel ratio above 1.25, `attachMapCanvas` also lowers the pixel ratio while the zoom or bearing
+changes and drawing takes longer than 20 ms, so slow devices show more frames of a softer picture. The map is drawn
+sharply again as soon as the motion ends or pauses. Set `adaptivePixelRatio: false` to turn this off. A custom presenter
+gets smaller frames meanwhile, and the canvas needs a CSS size.
+With your own draw loop, pass `maxPixelRatio` to `session.render()`.
 See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
 
 #### Skip unchanged sources

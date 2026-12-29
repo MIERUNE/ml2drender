@@ -147,6 +147,9 @@ export interface RenderHints {
   /** Start view of an active north-up Mercator drag. Backends may snap motion to whole
    * output pixels. Omit the hint on release to draw the exact logical center. */
   panOrigin?: ReadonlyView;
+  /** Draw with a pixel ratio of at most this much, to save time while the map moves. The frame's `width`
+   * and `height` get smaller, and its `view` keeps the requested ratio. Omit the hint for a sharp draw. */
+  maxPixelRatio?: number;
 }
 
 /** One application-controlled map. Creating it does not start a draw or fetch tiles.
@@ -400,14 +403,14 @@ function sourceReuser(
   };
 }
 
-function softwareFrame(backend: ImageEncoder, input: CoreView, result: RenderResult, revision: number, sequence: number): MapFrame {
+function softwareFrame(backend: ImageEncoder, input: CoreView, drawn: CoreView, result: RenderResult, revision: number, sequence: number): MapFrame {
   const { lng, lat, width, height, zoom, bearing, pixelRatio, margin } = input;
   const center = Object.freeze([lng, lat] as const);
   const view = Object.freeze({ center, width, height, zoom, bearing, pixelRatio, margin });
   let image: RenderedImage | undefined;
-  const pixels = () => image ??= renderedImage(backend, input, result);
+  const pixels = () => image ??= renderedImage(backend, drawn, result);
   return Object.freeze({
-    revision, sequence, view, ...pixelSize(input), attributions: result.attributions,
+    revision, sequence, view, ...pixelSize(drawn), attributions: result.attributions,
     isLoading: result.isLoading, needsRedraw: result.isFading,
     get image() { return pixels(); },
     async readImage() { return pixels(); },
@@ -811,6 +814,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (!Number.isFinite(nowMs) || nowMs < lastTime) throw new RangeError('nowMs must be finite and nondecreasing');
       lastTime = nowMs;
     }
+    const cap = hints?.maxPixelRatio ?? Infinity;
+    if (!(cap > 0)) throw new RangeError('maxPixelRatio must be positive');
+    const view = active.view.pixelRatio > cap ? { ...active.view, pixelRatio: cap } : active.view;
     const ticket = ++sequence;
     try {
       const projection = active.style.projection;
@@ -818,7 +824,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // A paused presentation loop can skip many revisions. Only draws need cancellation.
       const controller = active.controller ??= new AbortController();
       // Let the new draw join downloads before cancelling older draws.
-      const drawing = active.backend.render(active.view, active.state, controller.signal, { nowMs, panOrigin });
+      const drawing = active.backend.render(view, active.state, controller.signal, { nowMs, panOrigin });
       if (active === current) abortSuperseded();
       const result = await drawing;
       if (active !== current) {
@@ -837,7 +843,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         });
       }
       active.loading = result.isLoading;
-      const frame = softwareFrame(active.backend, active.view, result, active.revision, ticket);
+      const frame = softwareFrame(active.backend, active.view, view, result, active.revision, ticket);
       let query: FrameQuery | undefined;
       if (result.index) {
         if (displayed && ticket <= displayed.sequence) {
