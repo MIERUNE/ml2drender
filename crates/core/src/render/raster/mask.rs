@@ -1,0 +1,389 @@
+//! Packed bitset and pixel coverage masks for tile clipping.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use super::scan::for_each_run;
+
+/// Packed bitset (`Vec<u64>`), 8× smaller than `Vec<bool>`.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    pub fn zeroed(len: usize) -> Self {
+        Self { words: vec![0; len.div_ceil(64)] }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn get(&self, i: usize) -> bool {
+        (self.words[i >> 6] >> (i & 63)) & 1 != 0
+    }
+
+    #[inline(always)]
+    pub fn set(&mut self, i: usize) {
+        self.words[i >> 6] |= 1u64 << (i & 63);
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self, i: usize) {
+        self.words[i >> 6] &= !(1u64 << (i & 63));
+    }
+
+    #[inline]
+    pub fn set_range(&mut self, range: Range<usize>) {
+        if range.start >= range.end {
+            return;
+        }
+        let first = range.start >> 6;
+        let last = (range.end - 1) >> 6;
+        let start_mask = !0u64 << (range.start & 63);
+        let end_mask = !0u64 >> ((64 - (range.end & 63)) & 63);
+        if first == last {
+            self.words[first] |= start_mask & end_mask;
+        } else {
+            self.words[first] |= start_mask;
+            self.words[first + 1..last].fill(!0u64);
+            self.words[last] |= end_mask;
+        }
+    }
+
+    #[inline]
+    pub fn clear_range(&mut self, range: Range<usize>) {
+        if range.start >= range.end {
+            return;
+        }
+        let first = range.start >> 6;
+        let last = (range.end - 1) >> 6;
+        let start_mask = !0u64 << (range.start & 63);
+        let end_mask = !0u64 >> ((64 - (range.end & 63)) & 63);
+        if first == last {
+            self.words[first] &= !(start_mask & end_mask);
+        } else {
+            self.words[first] &= !start_mask;
+            self.words[first + 1..last].fill(0);
+            self.words[last] &= !end_mask;
+        }
+    }
+
+    #[inline]
+    pub fn any(&self) -> bool {
+        self.words.iter().any(|&w| w != 0)
+    }
+
+    #[inline]
+    pub fn any_in_range(&self, range: Range<usize>) -> bool {
+        if range.start >= range.end {
+            return false;
+        }
+        let first = range.start >> 6;
+        let last = (range.end - 1) >> 6;
+        let start_mask = !0u64 << (range.start & 63);
+        let end_mask = !0u64 >> ((64 - (range.end & 63)) & 63);
+        if first == last {
+            (self.words[first] & start_mask & end_mask) != 0
+        } else {
+            (self.words[first] & start_mask) != 0
+                || self.words[first + 1..last].iter().any(|&w| w != 0)
+                || (self.words[last] & end_mask) != 0
+        }
+    }
+
+    #[inline]
+    pub fn difference_with(&mut self, other: &Self) {
+        for (a, &b) in self.words.iter_mut().zip(&other.words) {
+            *a &= !b;
+        }
+    }
+
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+}
+
+/// Pixel coverage mask (like the stencil clip of a tile).
+#[derive(Clone)]
+pub struct Mask {
+    w: usize,
+    h: usize,
+    coverage: Coverage,
+}
+
+#[derive(Clone)]
+enum Coverage {
+    Rectangle {
+        x: [usize; 2],
+        y: [usize; 2],
+    },
+    /// One contiguous interval per scanline, including empty rows.
+    Rows(Arc<Vec<Range<usize>>>),
+    Pixels(Arc<BitSet>),
+    /// The pixels whose entry in a row-major map shared by disjoint masks is this one's index.
+    // Presented fill indexes can outlive the renderer and move to the host thread.
+    Owner(Arc<Vec<u32>>, u32),
+}
+
+impl Mask {
+    /// Intersect rectangular coverage with the target clip once per tile.
+    /// Other masks still require per-row or per-pixel coverage tests.
+    pub(crate) fn rectangle_clip(&self, [left, top, right, bottom]: [usize; 4]) -> Option<[usize; 4]> {
+        let Coverage::Rectangle { x, y } = &self.coverage else { return None };
+        Some([left.max(x[0]), top.max(y[0]), right.min(x[1]), bottom.min(y[1])])
+    }
+
+    pub fn empty() -> Mask {
+        Mask { w: 0, h: 0, coverage: Coverage::Rectangle { x: [0, 0], y: [0, 0] } }
+    }
+
+    /// Disjoint masks from horizontal runs `(y, x0, x1, id)` emitted in increasing `x` order per row
+    /// (with `u32::MAX` runs omitted). Equivalent to `from_owners`, avoiding per-pixel iteration inside
+    /// uniform cells.
+    pub fn from_owner_runs(
+        w: usize,
+        h: usize,
+        count: usize,
+        visit: impl FnOnce(&mut dyn FnMut(usize, usize, usize, u32)),
+    ) -> Vec<Mask> {
+        let dense_masks = |pixels: Vec<u32>| {
+            let owners = Arc::new(pixels);
+            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Arc::clone(&owners), i) }).collect()
+        };
+        if count.saturating_mul(size_of::<Range<usize>>()) >= w.saturating_mul(size_of::<u32>()) {
+            let mut pixels = vec![u32::MAX; w * h];
+            visit(&mut |y, x0, x1, id| {
+                if id != u32::MAX {
+                    pixels[y * w + x0..y * w + x1].fill(id);
+                }
+            });
+            return dense_masks(pixels);
+        }
+        let mut rows = vec![vec![0..0; h]; count];
+        let mut dense: Option<Vec<u32>> = None;
+        let mut max_y = 0usize;
+        visit(&mut |y, x0, x1, id| {
+            if id == u32::MAX || x0 >= x1 {
+                return;
+            }
+            if let Some(pixels) = &mut dense {
+                pixels[y * w + x0..y * w + x1].fill(id);
+                return;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+            let run = &mut rows[id as usize][y];
+            if run.end == 0 {
+                *run = x0..x1;
+            } else if run.end == x0 {
+                run.end = x1;
+            } else {
+                let mut pixels = vec![u32::MAX; w * h];
+                for (tid, tile) in rows.iter().enumerate() {
+                    for (r, span) in tile[..=max_y].iter().enumerate() {
+                        if !span.is_empty() {
+                            pixels[r * w + span.start..r * w + span.end].fill(tid as u32);
+                        }
+                    }
+                }
+                pixels[y * w + x0..y * w + x1].fill(id);
+                dense = Some(pixels);
+            }
+        });
+        match dense {
+            Some(pixels) => dense_masks(pixels),
+            None => rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(Arc::new(r)) }).collect(),
+        }
+    }
+
+    /// Disjoint masks from the index of each pixel's mask (row-major, `u32::MAX` for none).
+    #[cfg(test)]
+    pub fn from_owners(w: usize, h: usize, count: usize, mut owners: impl Iterator<Item = u32>) -> Vec<Mask> {
+        let dense = |pixels: Vec<u32>| {
+            let owners = Arc::new(pixels);
+            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Arc::clone(&owners), i) }).collect()
+        };
+        // Projected tile borders can curve. Store row intervals only when
+        // smaller than the shared pixel map and the coverage is contiguous.
+        if count.saturating_mul(size_of::<Range<usize>>()) >= w.saturating_mul(size_of::<u32>()) {
+            return dense(owners.collect());
+        }
+        let mut rows = vec![vec![0..0; h]; count];
+        for y in 0..h {
+            for x in 0..w {
+                let i = owners.next().unwrap();
+                if i == u32::MAX {
+                    continue;
+                }
+                let run = &mut rows[i as usize][y];
+                if run.end == 0 {
+                    run.start = x;
+                } else if run.end != x {
+                    // A second interval in this row. Recover the prefix from
+                    // the disjoint runs, without repeating any tile lookup.
+                    let mut pixels = Vec::with_capacity(w * h);
+                    pixels.resize(y * w + x, u32::MAX);
+                    for (id, tile) in rows.iter().enumerate() {
+                        for (r, span) in tile[..=y].iter().enumerate() {
+                            pixels[r * w + span.start..r * w + span.end].fill(id as u32);
+                        }
+                    }
+                    pixels.push(i);
+                    pixels.extend(owners);
+                    return dense(pixels);
+                }
+                run.end = x + 1;
+            }
+        }
+        rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(Arc::new(r)) }).collect()
+    }
+
+    /// An area `[x0, y0, x1, y1)` containing every covered pixel, found without a scan.
+    pub fn outer_bounds(&self) -> [usize; 4] {
+        match &self.coverage {
+            Coverage::Rectangle { x, y } => [x[0], y[0], x[1], y[1]],
+            _ => [0, 0, self.w, self.h],
+        }
+    }
+
+    /// The covered portion of `x0..x1` on this scanline. Masks with holes
+    /// can have multiple intervals and require individual pixel tests.
+    pub fn clip_run(&self, y: usize, x0: usize, x1: usize) -> Option<Range<usize>> {
+        let (left, right) = match &self.coverage {
+            Coverage::Rectangle { x: xs, y: ys } if y >= ys[0] && y < ys[1] => (xs[0], xs[1]),
+            Coverage::Rectangle { .. } => return Some(x0..x0),
+            Coverage::Rows(rows) => (rows[y].start, rows[y].end),
+            _ => return None,
+        };
+        let start = left.max(x0);
+        Some(start..right.min(x1).max(start))
+    }
+
+    /// Whether the mask has a pixel in the area `[x0, y0, x1, y1)`, such as the pixels kept inside a
+    /// margin (`Target::clip`).
+    pub fn has_pixel_inside(&self, [x0, y0, x1, y1]: [usize; 4]) -> bool {
+        let (x1, y1) = (x1.min(self.w), y1.min(self.h));
+        if x0 >= x1 || y0 >= y1 {
+            return false;
+        }
+        let rows = |r: usize| r * self.w + x0..r * self.w + x1;
+        match &self.coverage {
+            Coverage::Rectangle { x, y } => x[0].max(x0) < x[1].min(x1) && y[0].max(y0) < y[1].min(y1),
+            Coverage::Rows(spans) => spans[y0..y1].iter().any(|r| r.start.max(x0) < r.end.min(x1)),
+            Coverage::Pixels(bits) => (y0..y1).any(|r| bits.any_in_range(rows(r))),
+            Coverage::Owner(owners, i) => (y0..y1).any(|r| owners[rows(r)].contains(i)),
+        }
+    }
+
+    // Called per fragment: LLVM keeps it out of line otherwise.
+    #[inline(always)]
+    pub fn get(&self, x: usize, y: usize) -> bool {
+        match &self.coverage {
+            Coverage::Rectangle { x: xs, y: ys } => x >= xs[0] && x < xs[1] && y >= ys[0] && y < ys[1],
+            Coverage::Rows(rows) => rows[y].contains(&x),
+            Coverage::Pixels(bits) => bits.get(y * self.w + x),
+            Coverage::Owner(owners, i) => owners[y * self.w + x] == *i,
+        }
+    }
+
+    fn pixels_mut(&mut self) -> &mut BitSet {
+        match &self.coverage {
+            Coverage::Rectangle { .. } | Coverage::Rows(_) => {
+                let mut bits = BitSet::zeroed(self.w * self.h);
+                for y in 0..self.h {
+                    let row = self.clip_run(y, 0, self.w).unwrap();
+                    bits.set_range(y * self.w + row.start..y * self.w + row.end);
+                }
+                self.coverage = Coverage::Pixels(Arc::new(bits));
+            }
+            Coverage::Owner(owners, i) => {
+                let mut bits = BitSet::zeroed(self.w * self.h);
+                for (idx, o) in owners.iter().enumerate() {
+                    if o == i {
+                        bits.set(idx);
+                    }
+                }
+                self.coverage = Coverage::Pixels(Arc::new(bits));
+            }
+            Coverage::Pixels(_) => {}
+        }
+        let Coverage::Pixels(bits) = &mut self.coverage else { unreachable!() };
+        Arc::make_mut(bits)
+    }
+
+    pub fn subtract(&mut self, other: &Mask) {
+        let w = self.w;
+        let bits = self.pixels_mut();
+        match &other.coverage {
+            Coverage::Rectangle { .. } | Coverage::Rows(_) => {
+                for y in 0..other.h {
+                    let row = other.clip_run(y, 0, w).unwrap();
+                    bits.clear_range(y * w + row.start..y * w + row.end);
+                }
+            }
+            Coverage::Pixels(other) => bits.difference_with(other),
+            Coverage::Owner(owners, i) => {
+                for (idx, o) in owners.iter().enumerate() {
+                    if o == i {
+                        bits.clear(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Coverage of a straight-edged screen-space quad. Geographic projection and any
+    /// tessellation of curved boundaries belong before this operation.
+    pub fn from_quad(w: usize, h: usize, q: [[f64; 2]; 4]) -> Mask {
+        // Decide from screen geometry, never from the geographic projection
+        // or camera bearing.
+        let area = (q[1][0] - q[0][0]) * (q[3][1] - q[0][1]);
+        if area != 0.0
+            && area.is_finite()
+            && q.iter().flatten().all(|v| v.is_finite())
+            && q[0][1] == q[1][1]
+            && q[2][1] == q[3][1]
+            && q[0][0] == q[3][0]
+            && q[1][0] == q[2][0]
+        {
+            let (left, right) = (q[0][0].min(q[1][0]), q[0][0].max(q[1][0]));
+            let (top, bottom) = (q[0][1].min(q[3][1]), q[0][1].max(q[3][1]));
+            // GL includes the left and bottom boundaries, excludes the right and top.
+            let x = [
+                (left - 0.5).ceil().max(0.0).min(w as f64) as usize,
+                (right - 0.5).ceil().max(0.0).min(w as f64) as usize,
+            ];
+            let y = [
+                ((top - 0.5).floor() + 1.0).max(0.0).min(h as f64) as usize,
+                ((bottom - 0.5).floor() + 1.0).max(0.0).min(h as f64) as usize,
+            ];
+            return Mask { w, h, coverage: Coverage::Rectangle { x, y } };
+        }
+        // A rotated tile usually covers one interval per row. Check the
+        // actual triangle runs so even a folded quad preserves any gaps.
+        let mut mask = Mask { w, h, coverage: Coverage::Rows(Arc::new(vec![0..0; h])) };
+        for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+            for_each_run(w, h, tri, |y, x0, x1| {
+                if let Coverage::Rows(rows) = &mut mask.coverage {
+                    let run = &mut Arc::make_mut(rows)[y];
+                    if run.start == run.end {
+                        *run = x0..x1;
+                        return;
+                    }
+                    if run.start <= x1 && x0 <= run.end {
+                        *run = run.start.min(x0)..run.end.max(x1);
+                        return;
+                    }
+                }
+                mask.pixels_mut().set_range(y * w + x0..y * w + x1);
+            });
+        }
+        mask
+    }
+}
