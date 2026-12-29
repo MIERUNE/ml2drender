@@ -114,6 +114,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Style-declared OpenType fonts](font-faces.md)
 - [Host-provided glyphs](host-glyphs.md)
 - [Drawing ideographs with the device's fonts](local-ideographs.md)
+- [Ways to load Japanese glyphs in Chrome](glyph-loading.md)
 - [Tile latency with elevation and warm glyphs](demo-waterfall.md)
 - [Decoding SDF glyph ranges](glyph-pbf.md)
 - [Glyph discovery after a preview](glyph-preview.md)
