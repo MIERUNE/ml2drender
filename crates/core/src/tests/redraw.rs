@@ -2543,3 +2543,78 @@ fn pans_during_a_color_transition_match_full_redraws() {
         assert!(reused > 0, "replace {replace_style}");
     }
 }
+
+#[test]
+fn scattered_changes_up_to_the_limit_match_fresh_renders() {
+    const COUNT: usize = 324;
+    let point = |i: usize, moved: bool| {
+        let (x, y) = ((i % 18) as f64 * 14. - 119. + f64::from(moved) * 3., (i / 18) as f64 * 14. - 119.);
+        serde_json::json!({"type": "Feature", "id": i, "properties": {}, "geometry": {"type": "Point", "coordinates": [x * 0.02, y * 0.02]}})
+    };
+    let style = |points: &[serde_json::Value]| {
+        serde_json::json!({
+            "version": 8,
+            "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection", "features": points}}},
+            "layers": [
+                {"id": "b", "type": "background", "paint": {"background-color": "#fff"}},
+                {"id": "c", "type": "circle", "source": "s", "paint": {
+                    "circle-radius": 3, "circle-opacity": 0.6,
+                    "circle-color": ["case", ["boolean", ["feature-state", "on"], false], "#f00", "#08f"]
+                }}
+            ]
+        })
+        .to_string()
+    };
+    let view = View {
+        zoom: (360_f64 / 0.02 / 512.).log2(),
+        width: 256,
+        height: 256,
+        center: [0., 0.],
+        bearing: 0.,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+    let whole = r#"{"bounds":[0,0,256,256]}"#;
+    let make = |points: &[serde_json::Value]| {
+        let mut r = Renderer::new(&style(points), view).unwrap();
+        r.enable_feature_queries();
+        r
+    };
+    // Every tenth feature, so that no two dirty rectangles touch.
+    let ids = |n: usize| (0..n).map(|i| i * 10 + 5);
+    for (n, partial) in [(9, true), (MAX_DIRTY_CHANGES, true), (MAX_DIRTY_CHANGES + 1, false)] {
+        for states in [false, true] {
+            let mut points: Vec<_> = (0..COUNT).map(|i| point(i, false)).collect();
+            let mut r = make(&points);
+            r.render().unwrap();
+            // The first edit keeps the frame that later ones repaint.
+            let first = point(COUNT - 1, true);
+            points[COUNT - 1] = first.clone();
+            r.update_geojson("s", &[first], &[]).unwrap();
+            r.render().unwrap();
+            let on = states.then(|| {
+                let list: Vec<_> =
+                    ids(n).map(|i| serde_json::json!({"source": "s", "id": i, "state": {"on": true}})).collect();
+                serde_json::to_string(&list).unwrap()
+            });
+            if on.is_some() {
+                r.set_feature_states_json(on.as_deref()).unwrap();
+            } else {
+                let moved: Vec<_> = ids(n).map(|i| point(i, true)).collect();
+                for (i, p) in ids(n).zip(&moved) {
+                    points[i] = p.clone();
+                }
+                r.update_geojson("s", &moved, &[]).unwrap();
+            }
+            let dirty = r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).map(Vec::len);
+            assert_eq!(dirty, partial.then_some(n), "{n} changes, states {states}");
+            let pixels = r.render().unwrap();
+            let mut fresh = make(&points);
+            fresh.set_feature_states_json(on.as_deref()).unwrap();
+            assert!(pixels == fresh.render().unwrap(), "{n} changes, states {states}");
+            let hits = |r: &mut Renderer| r.take_feature_index().unwrap().query_json(whole).unwrap();
+            assert_eq!(hits(&mut r), hits(&mut fresh), "{n} changes, states {states}");
+        }
+    }
+}
