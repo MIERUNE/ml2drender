@@ -1259,12 +1259,9 @@ impl Renderer {
             && center[1] <= start.world_size - h / 2.
             && (0..2).all(|i| ((center[i] - logical.center[i]) * ratio).abs() <= 0.5001);
         // Snapped lines cost more to draw. Keep the exact view if no pixels could be reused.
-        let reusable = || {
-            let stop = self.scrollable_layers(view.zoom, true)?;
-            (stop == self.style.layers.len() || self.can_keep_background(true)).then_some(pan)
-        };
         let fits = Self::fits_retained((w * ratio).round() as usize, (h * ratio).round() as usize);
-        self.set_view_inner(view, if valid && fits { reusable() } else { None });
+        let reusable = valid && fits && self.scrollable_layers(view.zoom, true).is_some();
+        self.set_view_inner(view, reusable.then_some(pan));
     }
 
     fn set_view_inner(&mut self, view: View, pixel_pan: Option<tile::PixelPan>) {

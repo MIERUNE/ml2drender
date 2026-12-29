@@ -2078,16 +2078,20 @@ fn pixel_pans_across_feature_edits_match_full_redraws() {
             reference.enable_feature_queries();
         }
         let origin = symbol_pan_view(0., 0.).center;
-        // The first edit cancels a pending shift and switches future pans
-        // to the interactive edit policy, even after hover is cleared.
-        for (step, x) in [0, 4, 8, 12, 16, 20, 16, 12, 8, 4, 0, 0, 0].into_iter().enumerate() {
+        // Both hover changes cancel a pending shift. Each subsequent move
+        // must seed a fresh background before the next one can scroll it.
+        for (step, x) in [0, 4, 8, 12, 16, 20, 16, 12, 8, 4, 0, 0, 0, 0, 4].into_iter().enumerate() {
             for renderer in [&mut r, &mut reference] {
-                renderer.set_pixel_pan(symbol_pan_view(x as f64, 0.), origin, [x, 0]);
+                if step < 11 {
+                    renderer.set_pixel_pan(symbol_pan_view(x as f64, 0.), origin, [x, 0]);
+                } else {
+                    renderer.set_view(symbol_pan_view(x as f64, 0.));
+                }
                 match step {
-                    3 => renderer
+                    3 | 12 => renderer
                         .set_feature_states_json(Some(r#"[{"source":"points","id":1,"state":{"hover":true}}]"#))
                         .unwrap(),
-                    7 => renderer.set_feature_states_json(None).unwrap(),
+                    7 | 13 => renderer.set_feature_states_json(None).unwrap(),
                     _ => (),
                 }
             }
@@ -2098,15 +2102,15 @@ fn pixel_pans_across_feature_edits_match_full_redraws() {
             assert!(pixels == full, "step {step}, queryable {queryable}");
             assert_eq!(pending, fading);
             assert_eq!(reference.probe.path.get(), FramePath::Clear);
-            if step == 2 {
-                assert_eq!(r.probe.path.get(), FramePath::Pan);
-            }
-            if step >= 3 {
-                assert_ne!(r.probe.path.get(), FramePath::Pan);
-            }
-            if step == 3 || step == 7 {
-                assert_eq!(r.probe.path.get(), FramePath::Clear);
-            }
+            let path = match step {
+                2 | 5 | 6 | 9 | 10 => FramePath::Pan,
+                12 | 13 => FramePath::Repaint,
+                _ => FramePath::Clear,
+            };
+            assert_eq!(r.probe.path.get(), path, "step {step}, queryable {queryable}");
+            let background = matches!(step, 1 | 2 | 4..=6 | 8..=10);
+            assert_eq!(r.kept.pan().is_some(), background, "step {step}");
+            assert_eq!(r.kept.retained().is_some(), step >= 3 && !background, "step {step}");
             if queryable {
                 let req = r#"{"bounds":[0,0,128,96]}"#;
                 assert_eq!(

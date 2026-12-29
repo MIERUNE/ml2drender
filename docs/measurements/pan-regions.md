@@ -219,7 +219,7 @@ A separate Node CPU profile of the hinted DPR 2 runs used a Wasm build with func
 
 ## Pixel pans with labels and picking
 
-This comparison keeps the pixel pan hint on in both builds. The timing baseline at `9660235` redraws the entire queryable map at the exact requested center. During a direct pan, the candidate snaps the displayed center by up to half an output pixel per axis. The candidate scrolls one premultiplied image below the symbols, paints the exposed strips and rebuilds the vector picking index across the whole viewport in style order. Symbol placement, fades and symbol hits still use the whole view. An index handed to an earlier frame stays independent. The optimization requires a valid direct pan and eligible vector layers below all symbols. Interactive edits disable this background cache.
+This comparison keeps the pixel pan hint on in both builds. The timing baseline at `9660235` redraws the entire queryable map at the exact requested center. During a direct pan, the candidate snaps the displayed center by up to half an output pixel per axis. The candidate scrolls one premultiplied image below the symbols, paints the exposed strips and rebuilds the vector picking index across the whole viewport in style order. Symbol placement, fades and symbol hits still use the whole view. An index handed to an earlier frame stays independent. The optimization requires a valid direct pan and eligible vector layers below all symbols. At the time, interactive edits disabled this background cache for the rest of the session. See [Pixel pans after hover](#pixel-pans-after-hover) for the revised policy.
 
 The Berlin Bright replay above ran on Node 26.13, macOS arm64, with the same 496 × 384 CSS viewport at z15.25. The table gives the median of three processes for each statistic, in milliseconds. Each process interleaves both builds and reverses their order on alternate passes. It times 378 moves per build after warm-up, from submission through presentation with an empty draw callback. Times exclude query calls, settlement, canvas upload and browser compositing.
 
@@ -290,5 +290,43 @@ node scripts/compare-wasm.ts "$BASE_WASM" "$CANDIDATE_WASM" --fixtures fixtures/
 node docs/measurements/map-session/frame-updates.mjs "$BASE_WASM" "$CANDIDATE_WASM"
 for mode in check time time time; do
   node docs/measurements/map-session/pan-picking.mjs "$BASE_WASM" "$CANDIDATE_WASM" "$REPLAY_ASSETS" "$mode"
+done
+```
+
+## Pixel pans after hover
+
+At `2962117`, one feature-state edit on a labeled map disabled background reuse for every subsequent drag, even after the state was cleared. An explicit pixel pan now seeds a new background on the first eligible move after an edit. Later moves shift that background. Neither operation saves a complete frame for edits. Ending the gesture restores the exact camera and lets a settled frame support partial redraws again. Ordinary camera updates keep the previous rules.
+
+The [Berlin replay](map-session/pan-picking.mjs) sets hover on one transportation feature ID at 16 ms and clears it on the next submission. Bright v9 does not read this state, so the comparison isolates the effect of edit history. The Rust test `pixel_pans_across_feature_edits_match_full_redraws` separately changes a circle's color during and after a gesture. It checks the selected draw path, retained buffers, RGBA, animation flags and picking against forced redraws at the same displayed camera.
+
+For the 496 × 384 CSS pixel viewport at z15.25 on Node 26.13 (macOS arm64), each process alternated build order by pass and timed 378 moves per build and setting after warm-up. Timing includes submission, rendering and presentation with an empty callback. It excludes the hover change itself, the final exact draw, query calls, network and browser compositing. The table shows medians over six paired processes per history, three starting in each module order. The change column uses the median of paired wall-time ratios. The first two trials overlapped other builds and were excluded.
+
+| History | DPR | Picking | Wall p50 (ms) | Change | Thread CPU p50 (ms) | Wasm capacity (MiB) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Hover | 1 | On | 2.540 → 1.329 | -47.8% | 2.530 → 1.333 | 8.938 → 9.875 |
+| Hover | 1 | Off | 1.883 → 0.740 | -61.4% | 1.883 → 0.743 | 5.938 → 7.438 |
+| Hover | 2 | On | 5.230 → 2.045 | -60.8% | 5.091 → 2.031 | 12.188 → 17.312 |
+| Hover | 2 | Off | 4.597 → 1.466 | -67.9% | 4.423 → 1.457 | 8.812 → 14.688 |
+| None | 1 | On | 1.248 → 1.243 | -0.9% | 1.243 → 1.231 | 10.438 → 10.438 |
+| None | 1 | Off | 0.704 → 0.707 | -0.6% | 0.706 → 0.703 | 7.438 → 7.438 |
+| None | 2 | On | 1.906 → 1.907 | -0.04% | 1.909 → 1.897 | 16.562 → 16.562 |
+| None | 2 | Off | 1.308 → 1.308 | -0.2% | 1.310 → 1.311 | 14.688 → 14.688 |
+
+All six pairs were faster after hover in each setting. Wall time varied more than thread CPU time, so these medians do not establish a browser frame rate. Wasm capacity includes reusable allocator space. Across the 32 hover correctness runs the maximum increased from 12.3125 to 18.1875 MiB. The module changed by −12 bytes raw and +44 bytes with gzip at level 9.
+
+Without hover, 800 frame pairs and 3,200 ordered query comparisons matched across builds. Comparing the new build with and without hover also matched all 800 frames and 3,200 query results. The baseline failed that history check at z15, DPR 1 on the second move. After an edit the baseline had used exact centers during motion, while the new build honors the gesture's half-output-pixel snapping allowance. Across builds with hover we compared only the initial and settled frames. All 64 pairs matched. The four GeoJSON update replays (256 pairs) and 3,048 static fixtures also matched.
+
+Use the Wasm build and replay assets from [the picking experiment](#pixel-pans-with-labels-and-picking). Set `BASE_WASM` to the build from `2962117` and run from the candidate checkout.
+
+```sh
+replay=docs/measurements/map-session/pan-picking.mjs
+node "$replay" "$BASE_WASM" "$CANDIDATE_WASM" "$REPLAY_ASSETS" check
+node "$replay" "$CANDIDATE_WASM" "$CANDIDATE_WASM" "$REPLAY_ASSETS" check candidate-hover
+node "$replay" "$BASE_WASM" "$CANDIDATE_WASM" "$REPLAY_ASSETS" settled hover
+for run in 1 2 3; do
+  for edits in none hover; do
+    node "$replay" "$BASE_WASM" "$CANDIDATE_WASM" "$REPLAY_ASSETS" time "$edits"
+    node "$replay" "$CANDIDATE_WASM" "$BASE_WASM" "$REPLAY_ASSETS" time "$edits"
+  done
 done
 ```
