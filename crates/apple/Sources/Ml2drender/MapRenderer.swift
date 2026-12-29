@@ -242,6 +242,24 @@ public struct ResourceFailure: Sendable, Hashable, Decodable {
     public let message: String
 }
 
+/// File format for a static map.
+public enum ImageFormat: Sendable {
+    /// Lossless RGBA8 PNG.
+    case png
+    /// Lossless WebP.
+    case webp
+    /// Quality is rounded and clamped to 1–100. Transparency is flattened over black.
+    case jpeg(quality: Double)
+
+    fileprivate func encode(_ image: RenderedImage) async throws -> Data {
+        switch self {
+        case .png: return try await image.pngData()
+        case .webp: return try await image.webpData()
+        case .jpeg(let quality): return try await image.jpegData(quality: quality)
+        }
+    }
+}
+
 /// A rendered image: `width` x `height` pixels (CSS pixels times `pixelRatio`) of non-premultiplied RGBA8 `data`,
 /// row by row. The encoders run off the caller's actor.
 public struct RenderedImage: Sendable, Hashable {
@@ -430,6 +448,21 @@ public actor MapRenderer {
         self.onResourceError = onResourceError
         self.ttl = cacheTTL
         self.tiles = cacheTiles
+    }
+
+    /// Draw a tile and return the encoded file.
+    public func renderEncoded(_ tile: Tile, format: ImageFormat) async throws -> Data {
+        try await format.encode(renderTile(tile))
+    }
+
+    /// Draw a camera view and return the encoded file.
+    public func renderEncoded(_ view: View, format: ImageFormat) async throws -> Data {
+        try await format.encode(renderView(view))
+    }
+
+    /// Draw a bounding box and return the encoded file.
+    public func renderEncoded(_ box: LngLatBox, format: ImageFormat) async throws -> Data {
+        try await format.encode(render(box))
     }
 
     /// Fetch required resources and return a new RGBA image of a Web Mercator camera.
@@ -667,6 +700,21 @@ public struct ProjectedRenderer: Sendable {
             throw invalid("z, x and y must be non-negative integers")
         }
         return try tileMatrix(projjson: projjson, grid: grid, z: z, x: x, y: y)
+    }
+
+    /// Draw a tile and return the encoded file.
+    public func renderEncoded(_ tile: Tile, format: ImageFormat) async throws -> Data {
+        try await format.encode(renderTile(tile))
+    }
+
+    /// Draw a camera view and return the encoded file.
+    public func renderEncoded(_ view: View, format: ImageFormat) async throws -> Data {
+        try await format.encode(renderView(view))
+    }
+
+    /// Draw a bounding box and return the encoded file.
+    public func renderEncoded(_ box: ProjectedBox, format: ImageFormat) async throws -> Data {
+        try await format.encode(render(box))
     }
 
     /// Fetch required resources and return a new RGBA image of `box` (CRS units). Throws
