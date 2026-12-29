@@ -109,6 +109,7 @@ fn empty_projected_view_preserves_the_active_sprite_density() {
         r.set_projected_view(&empty).unwrap();
         assert!(r.needs().is_empty());
         let blank = r.render().unwrap();
+        assert_eq!(r.probe.path.get(), FramePath::Empty);
         assert_eq!(blank.len(), (64 * other as usize).pow(2) * 4);
         assert!(blank.iter().all(|&byte| byte == 0));
         r.set_view(view);

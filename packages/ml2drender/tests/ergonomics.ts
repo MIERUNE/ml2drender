@@ -850,6 +850,150 @@ console.log('ok: expired resources refresh in place');
       log.mock.restore();
     }
   }
+
+  // Host-owned recovery: retryPolicy 'manual', coalesced retryFailed() skipping 404/pending,
+  // immediate backoff bypass, pan-away consumer cancellation, and disposal silence.
+  {
+    const errors: unknown[] = [];
+    const requests = new Map<string, { deferred: PromiseWithResolvers<Uint8Array | null>; signal: AbortSignal }[]>();
+    let time = 0;
+    const session = createMapSession({
+      wasm,
+      progressive: true,
+      retryPolicy: 'manual',
+      cache: { clock: () => time },
+      onError: error => errors.push(error),
+      loadResource: (url, signal) => {
+        const deferred = Promise.withResolvers<Uint8Array | null>();
+        requests.set(url, [...requests.get(url) ?? [], { deferred, signal }]);
+        return deferred.promise;
+      },
+    });
+    let invalidations = 0;
+    let dirty = false;
+    session.subscribe(() => { invalidations++; dirty = true; });
+    let shown: RenderedImage | undefined;
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) await nextTurn();
+      while (dirty) {
+        dirty = false;
+        const frame = await session.render();
+        if (frame) session.present(frame, image => { shown = image; });
+      }
+    };
+    const rasterStyle: StyleSpecification = {
+      version: 8,
+      sources: { t: { type: 'raster', tiles: ['m/{z}/{x}/{y}'], tileSize: size, minzoom: 2 } },
+      layers: [{ id: 'r', type: 'raster', source: 't', paint: { 'raster-fade-duration': 0 } }],
+    };
+    await session.submit({ view: { center: [0, 0], width: 64, height: 64, zoom: 1 }, style: rasterStyle });
+    await flush();
+    const [bad, missing, pendingUrl, okUrl] = [...requests.keys()].sort();
+    requests.get(okUrl)![0].deferred.resolve(tile);
+    requests.get(missing)![0].deferred.resolve(null);
+    const failure = new Error('transient-503');
+    requests.get(bad)![0].deferred.reject(failure);
+    await flush();
+    assert.deepEqual(errors, [failure]);
+
+    // With retryPolicy 'manual', advancing clock and redrawing never retries automatically.
+    time = 120_000;
+    await session.render();
+    await session.render();
+    assert.equal(requests.get(bad)!.length, 1);
+    assert.equal(requests.get(missing)!.length, 1);
+    assert.equal(requests.get(pendingUrl)!.length, 1);
+
+    // Calling retryFailed() twice coalesces to one invalidation and one new attempt;
+    // skips 404 (null) and still-pending URLs.
+    const beforeInv = invalidations;
+    assert.equal(session.retryFailed(), true);
+    assert.equal(session.retryFailed(), false);
+    assert.equal(invalidations, beforeInv + 1);
+    await flush();
+    assert.equal(requests.get(bad)!.length, 2);
+    assert.equal(requests.get(missing)!.length, 1);
+    assert.equal(requests.get(pendingUrl)!.length, 1);
+
+    // Resolve the retried tile and the still-pending tile -> completes without a gesture.
+    requests.get(bad)![1].deferred.resolve(tile);
+    requests.get(pendingUrl)![0].deferred.resolve(tile);
+    await flush();
+    assert.equal(shown!.isLoading, false);
+    assert.equal(session.retryFailed(), false);
+
+    // Replacing the source with a new URL (or disposing) detaches and aborts the previous
+    // core's in-flight subscriptions quietly, without reporting onError or waking the session.
+    await session.submit({ view: { center: [-135, 60], width: 64, height: 64, zoom: 2 }, style: rasterStyle });
+    await flush();
+    const z3West = [...requests.keys()].filter(u => u.startsWith('m/3/'));
+    assert.ok(z3West.length > 0);
+    assert.ok(z3West.every(u => !requests.get(u)![0].signal.aborted));
+    const replacementStyle: StyleSpecification = {
+      version: 8,
+      sources: { t2: { type: 'raster', tiles: ['n/{z}/{x}/{y}'], tileSize: 512 } },
+      layers: [{ id: 'r2', type: 'raster', source: 't2', paint: { 'raster-fade-duration': 0 } }],
+    };
+    await session.submit({ view: { center: [0, 0], width: 64, height: 64, zoom: 0 }, style: replacementStyle });
+    await flush();
+    const nextUrls = [...requests.keys()].filter(u => u.startsWith('n/'));
+    assert.equal(nextUrls.length, 1);
+    assert.equal(requests.get(nextUrls[0])![0].signal.aborted, false);
+    assert.equal(errors.length, 1, 'style replacement must not report aborted loads to onError');
+
+    // Disposing aborts remaining in-flight downloads and silences retryFailed().
+    const invBeforeDispose = invalidations;
+    session.dispose();
+    assert.equal(requests.get(nextUrls[0])![0].signal.aborted, true);
+    assert.equal(session.retryFailed(), false);
+    assert.equal(invalidations, invBeforeDispose);
+  }
+
+  // Default backoff mode also honors immediate retryFailed() before the 1s delay expires.
+  {
+    const requests = new Map<string, PromiseWithResolvers<Uint8Array>[]>();
+    const time = 0;
+    const session = createMapSession({
+      wasm,
+      progressive: true,
+      cache: { clock: () => time },
+      onError: () => {},
+      loadResource: url => {
+        const req = Promise.withResolvers<Uint8Array>();
+        requests.set(url, [...requests.get(url) ?? [], req]);
+        return req.promise;
+      },
+    });
+    let dirty = false;
+    session.subscribe(() => { dirty = true; });
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) await nextTurn();
+      while (dirty) {
+        dirty = false;
+        const frame = await session.render();
+        if (frame) session.present(frame, () => {});
+      }
+    };
+    await session.submit({
+      view: { center: [0, 0], width: 64, height: 64, zoom: 0 },
+      style: { version: 8, sources: { t: { type: 'raster', tiles: ['b/{z}/{x}/{y}'], tileSize: 512 } },
+        layers: [{ id: 'r', type: 'raster', source: 't', paint: { 'raster-fade-duration': 0 } }] },
+    });
+    await flush();
+    const url = [...requests.keys()][0];
+    requests.get(url)![0].reject(new Error('offline'));
+    await flush();
+    // Still at time=0 (inside 1s backoff): normal render does not retry, retryFailed() does immediately.
+    await session.render();
+    assert.equal(requests.get(url)!.length, 1);
+    assert.equal(session.retryFailed(), true);
+    await flush();
+    assert.equal(requests.get(url)!.length, 2);
+    requests.get(url)![1].resolve(tile);
+    await flush();
+    assert.equal(session.presented.getSnapshot()!.isLoading, false);
+    session.dispose();
+  }
 }
 console.log('ok: session routing, host clock and progressive resource ownership');
 

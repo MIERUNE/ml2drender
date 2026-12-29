@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/maplibre-gl/maplibre-gl.css">
+<style>body { margin: 0; } #map { width: 900px; height: 600px; }</style>
+<div id="map"></div>
+<script type="module">
+  // An app that knows nothing about the package under test.
+  import * as gl from '/maplibre-gl/maplibre-gl.mjs';
+  // The corner shared by the dense Berlin fixture tiles 14/8802..8803/5374..5375.
+  const n = 2 ** 14;
+  window.center = [8803 / n * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - 2 * 5375 / n))) * 180 / Math.PI];
+  window.events = [];
+  const map = window.map = new gl.Map({
+    container: 'map', style: '/style.json', center: window.center, zoom: 14.5, fadeDuration: 0, attributionControl: false,
+  });
+  for (const type of ['load', 'idle', 'error']) map.on(type, () => window.events.push(type));
+  map.on('click', (event) => { window.hits = map.queryRenderedFeatures(event.point).length; });
+</script>

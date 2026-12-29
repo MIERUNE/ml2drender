@@ -5,21 +5,284 @@
 //! A settled interactive frame also contains labels, so neither exception applies.
 //! Tile eviction and raster crossfade history have independent lifetimes.
 
-use super::{LayerType, OutputReservation, Renderer};
+use super::{
+    LayerType, OutputReservation, PreparedBase, Renderer, RetainedFrame, Transform, View,
+    retained::{PanBackground, Scroll},
+    symbol,
+};
+
+type FadeBackground = (usize, Vec<[u8; 4]>);
+
+/// Only reusable pixels live here. Matching history, collision placement and
+/// the reservation for an empty output buffer have different lifetimes.
+#[derive(Default)]
+pub(super) struct KeptPixels {
+    prepared: Option<Box<PreparedBase>>,
+    pan: Option<Box<PanBackground>>,
+    fade: Option<Box<FadeBackground>>,
+    retained: Option<Box<RetainedFrame>>,
+}
+
+pub(super) enum Change {
+    Scene,
+    GlyphSource,
+    GlyphArrival,
+    Preview { glyph_wait: bool },
+    Repaint(Box<RetainedFrame>),
+    TransitionStep,
+    FirstClock,
+    EndFade,
+    EmptyProjection,
+}
+
+impl KeptPixels {
+    pub(super) fn retained(&self) -> Option<&RetainedFrame> {
+        self.retained.as_deref()
+    }
+
+    /// The caller either installs the dirty frame or falls back to a full draw.
+    pub(super) fn take_retained(&mut self) -> Option<Box<RetainedFrame>> {
+        self.retained.take()
+    }
+
+    pub(super) fn settle(&mut self, frame: Box<RetainedFrame>) {
+        self.retained = Some(frame);
+    }
+
+    pub(super) fn prepare(&mut self, base: PreparedBase) {
+        self.prepared = Some(Box::new(base));
+    }
+
+    pub(super) fn save_backgrounds(&mut self, pan: Option<Box<PanBackground>>, fade: Option<FadeBackground>) {
+        self.pan = pan;
+        if let Some(background) = fade {
+            self.fade = Some(Box::new(background));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pan(&self) -> Option<&PanBackground> {
+        self.pan.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepared(&self) -> Option<&PreparedBase> {
+        self.prepared.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn fade(&self) -> Option<&FadeBackground> {
+        self.fade.as_deref()
+    }
+}
+
+pub(super) struct PanCandidates {
+    old_t: Transform,
+    background: Option<Box<PanBackground>>,
+    saved_rf: Option<Box<RetainedFrame>>,
+}
+
+/// A full frame includes labels and has straight alpha. A prefix or background
+/// has premultiplied alpha and needs a full placement pass above it.
+pub(super) enum FramePlan<'a> {
+    Repaint(Box<RetainedFrame>),
+    Draw { start: Start<'a>, keep_frame: bool, seed_pan: Option<Box<PanBackground>> },
+}
+
+pub(super) enum Start<'a> {
+    Clear,
+    Prepare(usize, OutputReservation),
+    Prepared(Box<PreparedBase>),
+    Scroll(Box<PanBackground>, Scroll),
+    Fade(usize, &'a [[u8; 4]]),
+}
+
+/// Take these before borrowing the camera for DrawView. The fade background
+/// stays in KeptPixels and can be borrowed across many draws.
+pub(super) struct Candidates {
+    prepared: Option<Box<PreparedBase>>,
+    pan: Option<Box<PanBackground>>,
+    retained: Option<Box<RetainedFrame>>,
+}
+
+impl Candidates {
+    pub(super) fn plan<'a>(
+        self,
+        renderer: &'a Renderer,
+        [w, h]: [usize; 2],
+        prepare: Option<(usize, OutputReservation)>,
+        symbols: Option<&symbol::fade::Fades>,
+        raster_clock: bool,
+    ) -> FramePlan<'a> {
+        if let Some((stop, reservation)) = prepare {
+            return FramePlan::Draw { start: Start::Prepare(stop, reservation), keep_frame: false, seed_pan: None };
+        }
+
+        let animated = symbols.is_some() || raster_clock;
+        let prepared =
+            self.prepared.filter(|base| base.ticket == renderer.clock && !animated && !renderer.queries_enabled);
+        // This is permission to save. Placement and drawing can still start
+        // a fade, so check both clocks again before committing the frame.
+        let keep_frame = !symbols.is_some_and(|f| f.pending) && renderer.dirty_region_eligible(w, h);
+        if let Some(mut frame) = self.retained
+            && keep_frame
+            && prepared.is_none()
+            && renderer.prepare_redraw(&mut frame, w, h, renderer.queries_enabled, symbols.is_some())
+        {
+            return FramePlan::Repaint(frame);
+        }
+
+        // The first eligible pan has no pixels yet. Record its background
+        // at the symbol boundary even if a stationary fade supplied the pixels.
+        let mut seed_pan = None;
+        if let Some(mut base) = self.pan
+            && animated
+            && (!renderer.preview || renderer.glyph_preview)
+            && let Some(shift) = base.pending.take()
+        {
+            if !base.pixels.is_empty() {
+                return FramePlan::Draw { start: Start::Scroll(base, shift), keep_frame, seed_pan: None };
+            }
+            seed_pan = Some(base);
+        }
+        let start = if let Some(base) = prepared {
+            Start::Prepared(base)
+        } else if let Some((stop, pixels)) = symbols.and(renderer.kept.fade.as_deref())
+            && renderer.can_use_fade_pixels()
+        {
+            Start::Fade(*stop, pixels)
+        } else {
+            Start::Clear
+        };
+        FramePlan::Draw { start, keep_frame, seed_pan }
+    }
+}
 
 impl Renderer {
-    // Keep fade history for cross-tile matching, but never reuse pixels
-    // across changes to the camera, resources or rendering options.
-    // State setters must also invalidate placements and background pixels,
-    // even when a paint-only update leaves all geometry buckets valid.
+    pub(super) fn take_frame_candidates(&mut self) -> Candidates {
+        Candidates {
+            prepared: self.kept.prepared.take(),
+            pan: self.kept.pan.take(),
+            retained: self.kept.retained.take(),
+        }
+    }
+
+    fn can_use_fade_pixels(&self) -> bool {
+        #[cfg(feature = "scene-capture")]
+        if self.scene_capture {
+            return false;
+        }
+        !self.queries_enabled
+    }
+
+    /// Only a direct globe has no intermediate picture to restore. A heatmap
+    /// carries extra compositing state, and the stationary copy is capped at 16 MiB.
+    pub(super) fn can_save_fade_pixels(
+        &self,
+        fades: &symbol::fade::Fades,
+        start: usize,
+        direct: bool,
+        pixels: usize,
+    ) -> bool {
+        ((fades.stationary && fades.pending) || (self.glyph_preview && fades.waiting_for_glyphs))
+            && start == 0
+            && self.can_use_fade_pixels()
+            && direct
+            && pixels <= 4 * 1024 * 1024
+            && !self.style.layers.iter().any(|l| l.layer_type() == &LayerType::Heatmap)
+    }
+}
+
+impl Renderer {
+    // A camera rebuild invalidates the old frame. Only a potential translation
+    // can carry these candidates across it, and the new transform must agree.
+    pub(super) fn take_pan_candidates(&mut self) -> PanCandidates {
+        PanCandidates {
+            old_t: self.transform.clone(),
+            background: self.kept.pan.take(),
+            saved_rf: self.kept.retained.take(),
+        }
+    }
+
+    pub(super) fn restore_pan(&mut self, pan: PanCandidates, view: View) {
+        let PanCandidates { old_t, background, saved_rf } = pan;
+        if self.projected.is_none()
+            && let Some(shift) = self.scroll_blit_shift(&old_t)
+            && let Some(stop) = self.scrollable_layers(view.zoom, self.pixel_pan.is_some())
+        {
+            if stop == self.style.layers.len() {
+                self.retain_for_view = true;
+                if let Some(rf) = saved_rf
+                    && let Some(scroll) = self.pan_scroll(&old_t, shift)
+                {
+                    let _ = self.try_scroll_blit(rf, scroll);
+                }
+            } else if self.can_keep_background(self.pixel_pan.is_some())
+                && (self.fades.is_some() || self.raster_fades.is_some())
+                && self.can_retain_pixels(
+                    (view.width as f64 * view.pixel_ratio).round() as usize,
+                    (view.height as f64 * view.pixel_ratio).round() as usize,
+                )
+            {
+                let base = background
+                    .filter(|b| b.stop == stop && b.pending.is_none())
+                    .and_then(|mut b| {
+                        b.pending = Some(self.pan_scroll(&old_t, shift)?);
+                        Some(b)
+                    })
+                    .unwrap_or_else(|| {
+                        Box::new(PanBackground { stop, pixels: Vec::new(), pending: Some(Scroll::new(shift)) })
+                    });
+                self.kept.pan = Some(base);
+            }
+        }
+    }
+
     pub(super) fn invalidate_frame(&mut self) {
-        self.prepared_base = None;
-        self.invalidate_placement();
+        self.change_pixels(Change::Scene);
+    }
+
+    /// Invalidate placement together with its pixels, preserving cross-tile
+    /// matching history. A bounded repaint replaces every other candidate.
+    pub(super) fn change_pixels(&mut self, change: Change) {
+        let waiting = || self.fades.as_ref().is_some_and(|f| f.waiting_for_glyphs);
+        let kept = &mut self.kept;
+        match change {
+            Change::Scene => {
+                *kept = KeptPixels::default();
+                self.invalidate_placement();
+            }
+            Change::GlyphArrival if waiting() => {
+                kept.retained = None;
+                if let Some(fades) = &mut self.fades {
+                    fades.placed = None;
+                }
+            }
+            Change::GlyphSource | Change::GlyphArrival => {
+                *kept = KeptPixels { prepared: kept.prepared.take(), ..Default::default() };
+                self.invalidate_placement();
+            }
+            Change::Preview { glyph_wait: true } if waiting() => {}
+            Change::Preview { glyph_wait } => {
+                // A new tile can introduce labels even if the geometry is ready.
+                let pan =
+                    kept.pan.take().filter(|b| glyph_wait && self.transform.pan.is_some() && !b.pixels.is_empty());
+                *kept = KeptPixels { pan, ..Default::default() };
+                self.invalidate_placement();
+            }
+            Change::Repaint(frame) => *kept = KeptPixels { retained: Some(frame), ..Default::default() },
+            Change::TransitionStep => kept.pan = None,
+            Change::FirstClock => kept.retained = None,
+            Change::EndFade => kept.fade = None,
+            Change::EmptyProjection => {
+                kept.prepared = None;
+                kept.pan = None;
+                kept.fade = None;
+            }
+        }
     }
 
     fn invalidate_placement(&mut self) {
-        self.pan_background = None;
-        self.retained_frame = None;
         if let Some(fades) = &mut self.fades {
             fades.invalidate_frame();
         }
@@ -36,27 +299,20 @@ impl Renderer {
     pub(super) fn glyph_source_changed(&mut self) {
         self.glyph_urls.get_mut().clear();
         *self.glyph_plan.get_mut() = None;
-        self.invalidate_placement();
+        self.change_pixels(Change::GlyphSource);
     }
 
     /// Glyphs alone cannot change the layers below the first symbol. A shared URL
     /// that also supplies scene data is invalidated separately by provide_resource.
     pub(super) fn glyphs_arrived(&mut self) {
-        if let Some(fades) = &mut self.fades
-            && fades.waiting_for_glyphs
-        {
-            self.retained_frame = None;
-            fades.placed = None;
-        } else {
-            self.invalidate_placement();
-        }
+        self.change_pixels(Change::GlyphArrival);
     }
 
     /// Release the waiting output of a cancelled draw on a retained renderer.
     #[doc(hidden)]
     pub fn discard_base(&mut self, ticket: u64) {
-        if self.prepared_base.as_ref().is_some_and(|base| base.ticket == ticket) {
-            self.prepared_base = None;
+        if self.kept.prepared.as_ref().is_some_and(|base| base.ticket == ticket) {
+            self.kept.prepared = None;
         }
     }
 
@@ -75,7 +331,7 @@ impl Renderer {
             || !self.paint_transitions.is_empty()
             || self.fades.is_some()
             || self.raster_fades.is_some()
-            || self.prepared_base.is_some()
+            || self.kept.prepared.is_some()
             || (self.view.width as f64 * self.view.pixel_ratio).round()
                 * (self.view.height as f64 * self.view.pixel_ratio).round()
                 > 1_048_576.
@@ -108,6 +364,61 @@ impl Renderer {
             .and_then(|space| space.reservation.take())
             .or_else(OutputReservation::acquire);
         let Some(reservation) = reservation else { return false };
-        self.render_inner(None, None, None, Some((stop, reservation))).is_ok() && self.prepared_base.is_some()
+        self.render_inner(None, None, None, Some((stop, reservation))).is_ok() && self.kept.prepared.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_lifetimes_do_not_depend_on_other_caches_being_empty() {
+        // Deliberately populate all slots, including combinations excluded
+        // by today's planner. Each change must retire stale pixels on its own.
+        let frame = || {
+            RetainedFrame::settled(Default::default(), (0, 0), Default::default(), None, Vec::new(), Default::default())
+        };
+        let mut dirty = frame();
+        dirty.dirty = Some(vec![[0, 0, 1, 1]]);
+        let cases: [(_, &[&str]); 9] = [
+            (Change::Scene, &[]),
+            (Change::GlyphSource, &["prepared"]),
+            (Change::GlyphArrival, &["prepared"]),
+            (Change::Preview { glyph_wait: false }, &[]),
+            (Change::TransitionStep, &["prepared", "fade", "retained"]),
+            (Change::EndFade, &["prepared", "pan", "retained"]),
+            (Change::FirstClock, &["prepared", "pan", "fade"]),
+            (Change::EmptyProjection, &["retained"]),
+            (Change::Repaint(dirty), &["dirty"]),
+        ];
+        for (change, expected) in cases {
+            let mut r = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, View::tile(0, 0, 0, 512)).unwrap();
+            r.kept.prepare(PreparedBase {
+                ticket: 0,
+                next_layer: 0,
+                pixels: Vec::new(),
+                _reservation: OutputReservation::acquire().unwrap(),
+            });
+            r.kept.pan = Some(Box::new(PanBackground { stop: 0, pixels: vec![[0; 4]], pending: None }));
+            r.kept.fade = Some(Box::new((0, vec![[0; 4]])));
+            r.kept.settle(frame());
+            r.change_pixels(change);
+            let KeptPixels { prepared, pan, fade, retained } = &r.kept;
+            let mut actual = Vec::new();
+            if prepared.is_some() {
+                actual.push("prepared");
+            }
+            if pan.is_some() {
+                actual.push("pan");
+            }
+            if fade.is_some() {
+                actual.push("fade");
+            }
+            if let Some(rf) = retained {
+                actual.push(if rf.dirty.is_some() { "dirty" } else { "retained" });
+            }
+            assert_eq!(actual, expected);
+        }
     }
 }
