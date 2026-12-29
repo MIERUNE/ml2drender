@@ -8,7 +8,7 @@ import { createSession, type MapSession, type SnapshotOptions } from './session.
 import { canDrawIdeographs, defaultLang, loadIdeographs } from './ideographs.ts';
 import { HostImages } from './host-images.ts';
 import { type CacheOptions, type SharedCache, WasmCache } from './shared-cache.ts';
-import { WasmBackend } from './wasm-backend.ts';
+import { type SessionSettings, WasmBackend } from './wasm-backend.ts';
 import {
   isLocalStyle, loadWasm, packCodepoints, packGlyphs, type PixelPan, sharedWasm,
 } from './wasm-bridge.ts';
@@ -207,8 +207,8 @@ export class MapRenderer extends BaseMapRenderer {
 }
 
 async function createBackend(
-  style: StyleSpecification, options: InitOptions, queryable = false, onArrival?: () => void, reusePixelBuffer = false,
-  retryPolicy: RetryPolicy = 'backoff',
+  style: StyleSpecification, options: InitOptions,
+  { queryable = false, reusePixelBuffer = false, retryPolicy = 'backoff', onArrival }: SessionSettings = {},
 ): Promise<WasmBackend> {
   const ttlMs = cacheTtl(options);
   const tiles = cacheTiles(options);
@@ -260,12 +260,29 @@ async function createBackend(
   const ideographs = family && canDrawIdeographs()
     ? { font: { family, lang: options.localIdeographLang ?? defaultLang() }, glyphs: await loadIdeographs() }
     : undefined;
-  return new WasmBackend(
-    options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
-    cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
-    shared, options.loadGlyphs, options.cache?.reuseSprites, options.overlapGlyphs,
-    ideographs, sourceFilters, reusePixelBuffer, options.onResourceError, retryPolicy,
-  );
+  return new WasmBackend({
+    module: options.wasm,
+    instance,
+    loadResource,
+    loadGlyphs: options.loadGlyphs,
+    overlapGlyphs: options.overlapGlyphs ?? false,
+    ideographs,
+    hostImages: decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'),
+    ttlMs,
+    tiles,
+    clock: cacheClock(options),
+    shared,
+    reuseStyle,
+    reuseSprites: options.cache?.reuseSprites ?? true,
+    fadeDuration: duration,
+    queryable,
+    reusePixelBuffer,
+    onInvalidate: options.onInvalidate,
+    onError: options.onError,
+    onResourceError: options.onResourceError,
+    retryPolicy,
+    onArrival,
+  }, wasm, input, snapshot, sourceFilters);
 }
 
 /** How a progressive session handles failed background downloads. */
@@ -309,8 +326,8 @@ export function createMapSession(options: SessionOptions = {}): MapSession {
   return createSession(async (style, invalidate) => {
     const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
     return createBackend(
-      style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError, onResourceError }, queryable, invalidate,
-      reusePixelBuffer, retryPolicy,
+      style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError, onResourceError },
+      { queryable, reusePixelBuffer, retryPolicy, onArrival: invalidate },
     );
   }, options, !!(options.cache?.shared || options.cache?.reuseStyle));
 }
