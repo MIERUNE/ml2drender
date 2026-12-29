@@ -283,7 +283,6 @@ impl<const E: usize> Setup<E> {
 pub struct Scan {
     /// (first row, last row, base, dx, dy, inv_dy, winding)
     edges: Vec<(i64, i64, [f64; 2], f64, f64, f64, i32)>,
-    active: Vec<usize>,
     cuts: Vec<(i64, i32)>,
 }
 
@@ -376,30 +375,40 @@ impl Scan {
             self.edges.push((y0, y1, base, other[0] - base[0], dy, 1.0 / dy.abs(), winding));
         }
         self.edges.sort_unstable_by_key(|e| e.0);
-        self.active.clear();
-        let mut next = 0;
+        // In the sorted buffer, edges before first have expired and those
+        // from next onwards have yet to start. Group all active edges in between.
+        let (mut first, mut next) = (0, 0);
         let Some(mut y) = self.edges.first().map(|e| e.0) else { return true };
         loop {
+            let mut end = i64::MAX;
+            let previous_active = first..next;
+            for i in previous_active {
+                if self.edges[i].1 < y {
+                    self.edges.swap(first, i);
+                    first += 1;
+                } else {
+                    end = end.min(self.edges[i].1 + 1);
+                }
+            }
+            if first == next {
+                let Some(edge) = self.edges.get(next) else { return true };
+                y = edge.0;
+            }
             while next < self.edges.len() && self.edges[next].0 <= y {
-                self.active.push(next);
+                end = end.min(self.edges[next].1 + 1);
                 next += 1;
             }
-            let edges = &self.edges;
-            self.active.retain(|&i| edges[i].1 >= y);
-            if self.active.is_empty() {
-                match edges.get(next) {
-                    Some(e) => y = e.0,
-                    None => return true,
-                }
-                continue;
+            // The set stays fixed until an edge starts or ends. Its cuts
+            // can still change order on every row.
+            if let Some(edge) = self.edges.get(next) {
+                end = end.min(edge.0);
             }
-            // A pair of opposite edges bounds at most one run. Keep it until
-            // an edge ends or the next one starts, even if the two cross.
-            if let &[a, b] = self.active.as_slice()
-                && edges[a].6 != edges[b].6
+            let active = &self.edges[first..next];
+            // A pair of opposite edges bounds at most one run, even if they cross.
+            if let [a, b] = active
+                && a.6 != b.6
             {
-                let (left, right) = if edges[a].6 > 0 { (edges[a], edges[b]) } else { (edges[b], edges[a]) };
-                let end = (left.1.min(right.1) + 1).min(edges.get(next).map_or(i64::MAX, |e| e.0));
+                let (left, right) = if a.6 > 0 { (a, b) } else { (b, a) };
                 while y < end {
                     let cy = y as f64 + 0.5;
                     let x0 = edge_cut_inv(lo, hi, left.2[0], left.4, left.5, left.3 * (cy - left.2[1]));
@@ -411,35 +420,34 @@ impl Scan {
                 }
                 continue;
             }
-            let cy = y as f64 + 0.5;
-            // Few edges cross a row: insert each cut in order.
-            self.cuts.clear();
-            for &i in &self.active {
-                let (_, _, a, dx, dy, inv_dy, winding) = edges[i];
-                let x = edge_cut_inv(lo, hi, a[0], dy, inv_dy, dx * (cy - a[1]));
-                let at = self.cuts.iter().rposition(|c| c.0 <= x).map_or(0, |k| k + 1);
-                self.cuts.insert(at, (x, winding));
-            }
-            // Inside while more left edges than right ones lie to the left. Cuts that rounding
-            // put in the wrong order leave a negative count, which covers nothing, as the
-            // empty run of the triangle between them.
-            let (mut inside, mut previous) = (0, lo);
-            // All triangles were oriented alike before cancelling shared edges.
-            // The positive winding is the number of draws for a translucent fill.
-            for cuts in self.cuts.chunk_by(|a, b| a.0 == b.0) {
-                // Coincident opposite edges do not interrupt the run.
-                let w: i32 = cuts.iter().map(|c| c.1).sum();
-                if w == 0 {
-                    continue;
+            while y < end {
+                let cy = y as f64 + 0.5;
+                self.cuts.clear();
+                self.cuts.extend(active.iter().map(|&(_, _, a, dx, dy, inv_dy, winding)| {
+                    (edge_cut_inv(lo, hi, a[0], dy, inv_dy, dx * (cy - a[1])), winding)
+                }));
+                self.cuts.sort_unstable_by_key(|c| c.0);
+                // Inside while more left edges than right ones lie to the left. Cuts that rounding
+                // put in the wrong order leave a negative count, which covers nothing, as the
+                // empty run of the triangle between them.
+                let (mut inside, mut previous) = (0, lo);
+                // All triangles were oriented alike before cancelling shared edges.
+                // The positive winding is the number of draws for a translucent fill.
+                for cuts in self.cuts.chunk_by(|a, b| a.0 == b.0) {
+                    // Coincident opposite edges do not interrupt the run.
+                    let w: i32 = cuts.iter().map(|c| c.1).sum();
+                    if w == 0 {
+                        continue;
+                    }
+                    let x = cuts[0].0;
+                    if inside > 0 && x > previous {
+                        f(y as usize, previous as usize, x as usize, inside as usize);
+                    }
+                    inside += w;
+                    previous = x;
                 }
-                let x = cuts[0].0;
-                if inside > 0 && x > previous {
-                    f(y as usize, previous as usize, x as usize, inside as usize);
-                }
-                inside += w;
-                previous = x;
+                y += 1;
             }
-            y += 1;
         }
     }
 }

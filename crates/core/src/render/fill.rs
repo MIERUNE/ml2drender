@@ -37,16 +37,28 @@ pub(super) struct FillBucket {
     edge_cache: RefCell<EdgeCache>,
 }
 
-/// Fast path for a simple strictly convex single ring with at least 4 distinct vertices and small
-/// integer coordinates: emits its oriented boundary directly, matching `triangle_outline` of
-/// `earcut` without running `earcut` or sorting edges. Triangles (`m == 3`) skip scanning so
-/// `Setup::runs` draws them directly.
-pub(super) fn convex_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) -> bool {
+/// A single simple ring is already the boundary left by cancelling the interior
+/// edges of its triangulation. Keep lone triangles on the direct draw path.
+pub(super) fn simple_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) -> bool {
     const LIMIT: f64 = (1 << 24) as f64;
-    let m = if points.len() >= 2 && points[0] == points[points.len() - 1] { points.len() - 1 } else { points.len() };
-    if !(4..=(1 << 31)).contains(&m) || !points[..m].iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < LIMIT) {
+    let m = points.len() - usize::from(points.len() >= 2 && points.first() == points.last());
+    let ring = &points[..m];
+    if !(4..=(1 << 31)).contains(&m) || !ring.iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < LIMIT) {
         return false;
     }
+    let Some(positive) = convex_winding(ring).or_else(|| short_ring_winding(ring)) else {
+        return false;
+    };
+    for i in 0..m {
+        let (a, b) = (i as u32, ((i + 1) % m) as u32);
+        out.push(if positive { [a, b] } else { [b, a] });
+    }
+    true
+}
+
+/// Strict convexity plus one turn around the ring rules out stars that wind twice.
+fn convex_winding(points: &[[f64; 2]]) -> Option<bool> {
+    let m = points.len();
     let mut sign = 0.0f64;
     let mut first_dx = 0i8;
     let mut prev_dx = 0i8;
@@ -57,12 +69,12 @@ pub(super) fn convex_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) 
         let c = points[(i + 2) % m];
         let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
         if cross == 0.0 {
-            return false;
+            return None;
         }
         if sign == 0.0 {
             sign = cross;
         } else if (cross > 0.0) != (sign > 0.0) {
-            return false;
+            return None;
         }
         let dx = if b[0] > a[0] {
             1
@@ -77,7 +89,7 @@ pub(super) fn convex_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) 
             } else if dx != prev_dx {
                 dx_flips += 1;
                 if dx_flips > 2 {
-                    return false;
+                    return None;
                 }
             }
             prev_dx = dx;
@@ -87,18 +99,42 @@ pub(super) fn convex_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) 
         dx_flips += 1;
     }
     if dx_flips > 2 {
-        return false;
+        return None;
     }
-    if sign > 0.0 {
-        for i in 0..m {
-            out.push([i as u32, ((i + 1) % m) as u32]);
+    Some(sign > 0.0)
+}
+
+/// Certify small concave rings such as building footprints. Bound the pairwise
+/// test to 104 pairs and keep larger rings on the triangulation path.
+fn short_ring_winding(ring: &[[f64; 2]]) -> Option<bool> {
+    let n = ring.len();
+    // The area sum and earcut's translated version must both be exact.
+    // At most 16 terms, each smaller than 2^24 * 2^25.
+    if n > 16 || ring.iter().flatten().any(|v| v.abs() >= (1 << 23) as f64) {
+        return None;
+    }
+    // With small integer coordinates the cross products are exact. A strict
+    // separating line excludes both crossings and non-adjacent touches.
+    let side = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        let mut c_side = side(a, b, ring[(i + 2) % n]);
+        if c_side == 0.0 {
+            return None;
         }
-    } else {
-        for i in 0..m {
-            out.push([((i + 1) % m) as u32, i as u32]);
+        // Each non-adjacent pair once. The closing edge meets the first.
+        let end = if i == 0 { n - 1 } else { n };
+        for j in i + 2..end {
+            let c = ring[j];
+            let d = ring.get(j + 1).copied().unwrap_or(ring[0]);
+            let d_side = side(a, b, d);
+            if c_side * d_side <= 0.0 && side(c, d, a) * side(c, d, b) <= 0.0 {
+                return None;
+            }
+            c_side = d_side;
         }
     }
-    true
+    Some(signed_area(ring) > 0.0)
 }
 
 /// The edges left when a polygon's triangles, all turned the same way, cancel the edges they
@@ -197,13 +233,7 @@ pub(super) fn projected_ring_outline(
 
 impl FillPolygon {
     pub(super) fn bounds_of(points: &[[f64; 2]]) -> [f32; 4] {
-        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        for &[x, y] in points {
-            bounds[0] = bounds[0].min(x);
-            bounds[1] = bounds[1].min(y);
-            bounds[2] = bounds[2].max(x);
-            bounds[3] = bounds[3].max(y);
-        }
+        let bounds = super::point_bounds(points.iter());
         // Round outwards even when a tile coordinate is beyond exact f32 integers.
         let [l, t, r, b] = bounds.map(|v| v as f32);
         [l.next_down(), t.next_down(), r.next_up(), b.next_up()]
@@ -272,7 +302,7 @@ impl FillPolygon {
         &storage[range.clone()]
     }
 
-    // Build only on the first visible, solid draw. Un-triangulated single strictly convex
+    // Build only on the first visible, solid draw. Un-triangulated single simple
     // Mercator rings emit their oriented boundary directly without calling `earcut` or sorting edges.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn boundary_lazy<'a>(
@@ -297,7 +327,7 @@ impl FillPolygon {
                 if m <= 3 {
                     return start..start;
                 }
-                if convex_ring_outline(points, storage) {
+                if simple_ring_outline(points, storage) {
                     return start..storage.len();
                 }
             }

@@ -14,16 +14,28 @@ impl FillBucket {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
         let mut rounding = (meters > 0.)
             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
-        let mut features = ctx.bucket_features(layer, tf, Some("fill-sort-key"));
-        let projection = if features.is_empty() { None } else { MeshProjection::new(ctx, &tf.tile) };
+        // If all peers paint every feature alike, we only need one feature
+        // for paint. Without filtering or sorting, read geometry in tile order
+        // and avoid cloning properties and IDs for the whole tile.
+        let per_feature = ctx.keeps_bucket_features(layer);
+        let direct = !per_feature
+            && layer.source_filter.is_none()
+            && layer.filter().is_none()
+            && layer.layout("fill-sort-key").is_constant();
+        let mut features = if direct { Vec::new() } else { ctx.bucket_features(layer, tf, Some("fill-sort-key")) };
+        let count = if direct { tf.layer.features.len() } else { features.len() };
+        let projection = if count == 0 { None } else { MeshProjection::new(ctx, &tf.tile) };
         let mut rings = BucketPaths::default();
         let mut mesh = MeshBuilder::default();
         let mut groups = Vec::new();
-        for (i, f) in features.iter().enumerate() {
-            if f.ty == GeomType::Point {
+        let mut representative = None;
+        for i in 0..count {
+            let index = if direct { i } else { features[i].index };
+            if tf.layer.features[index].ty == GeomType::Point {
                 continue;
             }
-            rings.load_with_rounding(ctx, tf, f, rounding.as_mut(), Granularity::Fill);
+            representative.get_or_insert(i);
+            rings.load_with_rounding(ctx, tf, index, rounding.as_mut(), Granularity::Fill);
             let first = mesh.polygons.len();
             // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
             if rings.iter().len() == 1 {
@@ -33,16 +45,20 @@ impl FillBucket {
                     mesh.add(&rings, &polygon, projection.as_ref());
                 }
             }
-            groups.push((i, first..mesh.polygons.len()));
+            if per_feature {
+                groups.push((i, first..mesh.polygons.len()));
+            }
         }
         // Buckets outlive the build, often for many renders. Drop the growth slack, and the
         // features themselves when drawing reads only constants from the first one.
         let MeshBuilder { mut polygons, mut points, mut ring_lens, mut crs, mut triangles, mut outline, .. } = mesh;
-        if !ctx.keeps_bucket_features(layer)
-            && let Some(&(first, _)) = groups.first()
-        {
-            features.swap(0, first);
-            features.truncate(1);
+        if !per_feature && let Some(first) = representative {
+            if direct {
+                features.push(ctx.prepare_feature(layer, tf, first, false).unwrap());
+            } else {
+                features.swap(0, first);
+                features.truncate(1);
+            }
             groups = vec![(0, 0..polygons.len())];
         }
         features.shrink_to_fit();

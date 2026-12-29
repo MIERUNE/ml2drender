@@ -57,7 +57,7 @@ pub use fill::draw_fill;
 use fill::query_fill;
 #[cfg(test)]
 use fill::{
-    FillBucket, FillPolygon, bent_short_edge, clip_globe_rings, convex_ring_outline, projected_ring_outline,
+    FillBucket, FillPolygon, bent_short_edge, clip_globe_rings, projected_ring_outline, simple_ring_outline,
     triangle_outline,
 };
 pub use line::draw_line;
@@ -749,6 +749,26 @@ mod tests {
     }
 
     #[test]
+    fn tile_grid_scaling_matches_rounding_including_buffer_and_half_units() {
+        for extent in [1, 256, 4096, 8192, 10000, 16384, 65535] {
+            let scale = EXTENT / f64::from(extent);
+            for p in [[-4097, 8193], [-1, 1], [0, 0], [i32::MIN, i32::MAX]] {
+                let expected = p.map(|v| (f64::from(v) * scale).round().to_bits());
+                assert_eq!(bucket::scale_point(&p, scale).map(f64::to_bits), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn point_bounds_ignore_nan_one_axis_at_a_time() {
+        let points = [[f64::NAN, 3.0], [-1.0, 2.0], [5.0, f64::NAN]];
+        assert_eq!(point_bounds(points.iter()), [-1.0, 2.0, 5.0, 3.0]);
+        let empty = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        assert_eq!(point_bounds([].iter()), empty);
+        assert_eq!(point_bounds([[f64::NAN; 2]].iter()), empty);
+    }
+
+    #[test]
     fn fill_bounds_enclose_fractional_and_large_coordinates() {
         for x in [0.1, 8192.0001, 33554433.5] {
             let [l, t, r, b] = FillPolygon::bounds_of(&[[-x, -x], [x, x]]).map(f64::from);
@@ -789,9 +809,12 @@ mod tests {
             assert!(polygon.triangles.get().is_none());
             assert_eq!(triangles, [9, 10, 11]);
         }
-        let expected = indices.clone();
+        // A solid L needs no triangulation, even in scratch. A later pattern
+        // still gets the same indices as a fresh earcut of the ring.
+        assert!(earcut.is_none() && indices.is_empty() && edges.is_empty());
+        let mut expected: Vec<usize> = Vec::new();
+        earcut::Earcut::new().earcut_slice(&points, &[], &mut expected);
         assert_eq!(expected.len(), 12);
-        indices.clear();
         for _ in 0..2 {
             let actual =
                 polygon.ensure_triangles(&points, &rings, &mut triangles, &mut earcut, &mut holes, &mut indices);
@@ -829,13 +852,13 @@ mod tests {
     }
 
     #[test]
-    fn convex_ring_outline_matches_earcut_and_rejects_nonconvex_cases() {
+    fn simple_ring_outline_matches_earcut_and_rejects_ambiguous_cases() {
         let mut earcut = earcut::Earcut::new();
         let mut tris = Vec::new();
         let mut scratch = Vec::new();
         let mut check_matches = |pts: &[[f64; 2]]| {
             let mut fast = Vec::new();
-            assert!(convex_ring_outline(pts, &mut fast), "expected convex fast path for {pts:?}");
+            assert!(simple_ring_outline(pts, &mut fast), "expected simple ring fast path for {pts:?}");
             tris.clear();
             earcut.earcut_slice(pts, &[], &mut tris);
             let mut ref_out = Vec::new();
@@ -855,12 +878,48 @@ mod tests {
         check_matches(&[[0., 0.], [0., 10.], [10., 10.], [10., 0.], [0., 0.]]);
         check_matches(&[[2., 0.], [6., 0.], [8., 2.], [8., 6.], [6., 8.], [2., 8.], [0., 6.], [0., 2.]]);
 
-        // Reject lone triangles (drawn directly by `Setup::runs`), concave L-shapes, collinear
+        let mut building = [[0., 0.], [10., 0.], [10., 4.], [4., 4.], [4., 10.], [0., 10.]];
+        check_matches(&building);
+        building.reverse();
+        check_matches(&building);
+        let far = building.map(|[x, y]| [x + 8_388_608., y]);
+        assert!(!simple_ring_outline(&far, &mut Vec::new()));
+        // Include both the closing vertex and a concave corner across the wrap.
+        check_matches(&[[4., 4.], [4., 10.], [0., 10.], [0., 0.], [10., 0.], [10., 4.], [4., 4.]]);
+        // Alternate long and short radii. At the 16-vertex limit the ring is
+        // simple, and an extra notch sends it back to triangulation.
+        let mut notches = [
+            [10., 0.],
+            [5., 2.],
+            [7., 7.],
+            [2., 5.],
+            [0., 10.],
+            [-2., 5.],
+            [-7., 7.],
+            [-5., 2.],
+            [-10., 0.],
+            [-5., -2.],
+            [-7., -7.],
+            [-2., -5.],
+            [0., -10.],
+            [2., -5.],
+            [7., -7.],
+            [5., -2.],
+        ]
+        .to_vec();
+        check_matches(&notches);
+        notches.push([8., -1.]);
+        assert!(!simple_ring_outline(&notches, &mut Vec::new()));
+        // Reject lone triangles (drawn directly by `Setup::runs`), collinear
         // vertices, 5-point self-intersecting stars, non-integer coordinates, and large coordinates.
         let mut out = Vec::new();
         let rejected: &[&[[f64; 2]]] = &[
             &[[1., 2.], [9., 3.], [5., 11.]],
-            &[[0., 0.], [10., 0.], [10., 4.], [4., 4.], [4., 10.], [0., 10.]],
+            // Crossings (including the closing edge), a non-adjacent touch and a reversal.
+            &[[0., 0.], [10., 0.], [0., 10.], [10., 10.]],
+            &[[0., 0.], [10., 10.], [0., 10.], [10., 0.]],
+            &[[0., 0.], [10., 0.], [10., 10.], [4., 0.], [0., 10.]],
+            &[[0., 0.], [10., 0.], [6., 0.], [6., 10.], [0., 10.]],
             &[[0., 0.], [5., 0.], [10., 0.], [10., 10.], [0., 10.]],
             // Pentagram: all turns same sign, winds twice (dx_flips == 4).
             &[[0., -100.], [59., 81.], [-95., -31.], [95., -31.], [-59., 81.]],
@@ -869,7 +928,7 @@ mod tests {
         ];
         for &pts in rejected {
             out.clear();
-            assert!(!convex_ring_outline(pts, &mut out), "expected rejection for {pts:?}");
+            assert!(!simple_ring_outline(pts, &mut out), "expected rejection for {pts:?}");
             assert!(out.is_empty());
         }
     }
@@ -936,7 +995,9 @@ mod tests {
             let mut indices: Vec<usize> = Vec::new();
             earcut.earcut_slice(&points, &holes, &mut indices);
             let mut outline = Vec::new();
-            triangle_outline(&points, &indices, &mut outline, &mut edges);
+            if !holes.is_empty() || !simple_ring_outline(&points, &mut outline) {
+                triangle_outline(&points, &indices, &mut outline, &mut edges);
+            }
             // Screen transforms that put corners on pixel centers and rows, and rotated ones.
             let (scale, angle, shift) = match next(4) {
                 0 => (0.125, 0.0, 0.5),

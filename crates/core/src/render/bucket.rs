@@ -36,8 +36,12 @@ impl PathSink for (&mut Vec<[f64; 2]>, &mut Vec<[f64; 2]>) {
     }
 }
 
+#[inline]
 pub(super) fn scale_point(p: &[i32; 2], scale: f64) -> [f64; 2] {
-    [(p[0] as f64 * scale).round(), (p[1] as f64 * scale).round()]
+    // Common MVT extents divide 8192. Integer tile coordinates then land on
+    // the grid exactly, including negative coordinates in the tile buffer.
+    let q = [p[0] as f64 * scale, p[1] as f64 * scale];
+    if scale.trunc() == scale { q } else { q.map(f64::round) }
 }
 
 #[derive(Default)]
@@ -49,14 +53,14 @@ pub(super) struct Rounding {
 
 impl BucketPaths {
     pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, f: &BucketFeature) {
-        self.load_with_rounding(ctx, tf, f, None, Granularity::Line);
+        self.load_with_rounding(ctx, tf, f.index, None, Granularity::Line);
     }
 
     pub(super) fn load_with_rounding(
         &mut self,
         ctx: &Ctx,
         tf: &TileFeatures,
-        f: &BucketFeature,
+        index: usize,
         mut rounding: Option<&mut Rounding>,
         granularity: Granularity,
     ) {
@@ -65,7 +69,7 @@ impl BucketPaths {
         self.offsets.clear();
         self.offsets.push(0);
         let scale = EXTENT / tf.layer.extent as f64;
-        let geometry = &tf.layer.features[f.index].geometry;
+        let geometry = &tf.layer.features[index].geometry;
         let projection = ctx.tile_to_crs(&tf.tile, granularity);
         let keep_crs = ctx.transform.warp().is_some_and(|w| ctx.tile_cubic(w, &tf.tile).is_none());
         let safe_disk = projection.as_ref().map_or((0.0, 0.0), |(_, tol, split)| {
@@ -309,7 +313,9 @@ pub(crate) trait GeometryBucket: 'static {
 
 pub(super) fn point_bounds<'a>(points: impl Iterator<Item = &'a [f64; 2]>) -> [f64; 4] {
     points.fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |[l, t, r, b], &[x, y]| {
-        [l.min(x), t.min(y), r.max(x), b.max(y)]
+        // The accumulators start at infinities and never become NaN. A NaN
+        // input must leave its axis unchanged, as with f64::min and max.
+        [if x < l { x } else { l }, if y < t { y } else { t }, if x > r { x } else { r }, if y > b { y } else { b }]
     })
 }
 
