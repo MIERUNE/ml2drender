@@ -4,7 +4,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { center } from '../../../examples/browser/replay/trajectory.ts';
 import { createMapSession, transformMercatorView } from '../../../packages/ml2drender/src/index.ts';
 
-const [base, candidate, assets = 'fixtures/render/assets', mode = 'all'] = process.argv.slice(2);
+const [base, candidate, assets = 'fixtures/render/assets', mode = 'all', history = 'none'] = process.argv.slice(2);
+assert(['none', 'hover', 'candidate-hover'].includes(history));
 assert(base && candidate, 'Pass baseline and candidate Wasm paths');
 const style = JSON.parse(readFileSync(assets + '/styles/bright-v9.json'));
 style.sources.maplibre = { type: 'vector', tiles: ['local://tiles/{z}-{x}-{y}.mvt'], maxzoom: 14 };
@@ -28,21 +29,26 @@ WebAssembly.instantiate = async (module, ...args) => {
 
 async function compare(pixelRatio, fade, check, queryable = true, zoom = 15.25) {
   const panOrigin = { center, zoom, width: 496, height: 384, pixelRatio };
-  const runs = await Promise.all([base, candidate].map(async file => {
+  const runs = await Promise.all([base, candidate].map(async (file, index) => {
     const wasm = await WebAssembly.compile(readFileSync(file));
     const session = createMapSession({ wasm, immutable: true, reusePixelBuffer: true, queryable,
       progressive: false, symbolFadeDuration: fade, loadResource });
-    return { session, wasm, times: [], cpu: [] };
+    // Bright does not read hover. Isolate the effect of edit history on the camera and caches.
+    const hover = history === 'hover' || (history === 'candidate-hover' && index === 1);
+    return { session, wasm, hover, times: [], cpu: [] };
   }));
   let time = 0;
   async function draw(dx, dy, moving, measure) {
     const view = transformMercatorView(panOrigin, { from: [0, 0], to: [dx, dy] });
     const compareFrame = check && (mode !== 'settled' || !moving);
     const outputs = [];
-    for (const { session, times, cpu } of runs) {
+    for (const { session, hover, times, cpu } of runs) {
+      const featureState = hover && time === 16
+        ? [{ source: 'maplibre', sourceLayer: 'transportation', id: 1, state: { hover: true } }]
+        : undefined;
       const before = measure && process.threadCpuUsage();
       const start = performance.now();
-      const applied = await session.submit({ style, view });
+      const applied = await session.submit({ style, view, featureState });
       assert.notEqual(applied.status, 'rejected');
       const frame = await session.render(time, moving && mode !== 'time-full' ? { panOrigin } : undefined);
       assert(session.present(frame, () => {}));

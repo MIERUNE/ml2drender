@@ -7,19 +7,13 @@ import { setImmediate } from 'node:timers/promises';
 import {
   createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession, type MapSession, type RenderedImage, type SubmitOutcome,
 } from '../src/index.ts';
+import { randomInt } from './fuzz-random.ts';
 
 const seed = Number(process.env.FUZZ_SEED ?? 1);
 const steps = Number(process.env.FUZZ_STEPS ?? 2000);
 ok(Number.isSafeInteger(seed) && Number.isSafeInteger(steps) && steps > 0, 'FUZZ_SEED and FUZZ_STEPS must be integers.');
 
-let state = seed | 0;
-/** A random integer below `n` (splitmix32). */
-function int(n: number): number {
-  state = (state + 0x9e3779b9) | 0;
-  let x = Math.imul(state ^ (state >>> 16), 0x21f0aaad);
-  x = Math.imul(x ^ (x >>> 15), 0x735a2d97);
-  return ((x ^ (x >>> 15)) >>> 0) % n;
-}
+const int = randomInt(seed);
 const chance = (n: number) => int(n) === 0;
 const pick = <T>(values: readonly T[]): T => values[int(values.length)]!;
 const some = <T>(values: readonly T[], n: number): T[] => values.filter(() => !chance(n));

@@ -21,7 +21,7 @@ struct Scene {
     pixel_ratio: f64,
     /// Hold back the resources until a `Deliver`.
     cold: bool,
-    /// Allow edits of layers and data. After the first one, no draw keeps only the pixels below the symbols.
+    /// Allow layer and data edits, including edits that interrupt a pixel pan.
     edits: bool,
     /// Where the camera starts. Four tiles meet at 0, and 4.2 puts a side of the viewport there.
     center: [f64; 2],

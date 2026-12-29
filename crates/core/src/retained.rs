@@ -1147,12 +1147,6 @@ impl Renderer {
         (geometry || stop == self.style.layers.len()).then_some(stop)
     }
 
-    /// Edited maps retain the full frame. Direct pixel pans can rebuild
-    /// the picking index independently of the pixels below the symbols.
-    pub(super) fn can_keep_background(&self, direct: bool) -> bool {
-        !self.seen_interactive_edit && (direct || !self.queries_enabled)
-    }
-
     pub(super) fn pan_scroll(&self, old: &Transform, (sx, sy): (isize, isize)) -> Option<Scroll> {
         // Reprojecting a snapped camera from lon/lat can leave a few billionths
         // of a pixel. Even that can change rounding on the rim of a circle.
