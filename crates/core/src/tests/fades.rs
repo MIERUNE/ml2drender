@@ -828,3 +828,155 @@ fn check_raster_under_fading_symbol(projection: &str, view: View, red: &[u8], bl
     assert!(!a2);
     assert_eq!(corner(&f2), [0, 0, 255, 255]);
 }
+
+#[test]
+fn set_style_preserves_compatible_symbol_fades_without_stale_queries() {
+    let make_style = |bg: &str,
+                      extra_below: bool,
+                      include_symbol: bool,
+                      placement: &str,
+                      sprite: &str,
+                      projection: &str| {
+        let mut layers = vec![serde_json::json!({
+            "id": "bg",
+            "type": "background",
+            "paint": { "background-color": bg }
+        })];
+        if extra_below {
+            layers.push(serde_json::json!({
+                "id": "filler",
+                "type": "circle",
+                "source": "s",
+                "paint": { "circle-radius": 1, "circle-opacity": 0.0 }
+            }));
+        }
+        if include_symbol {
+            layers.push(serde_json::json!({
+                "id": "i",
+                "type": "symbol",
+                "source": "s",
+                "minzoom": 4,
+                "layout": { "icon-image": "dot", "symbol-placement": placement }
+            }));
+        }
+        serde_json::json!({
+            "version": 8,
+            "sprite": sprite,
+            "projection": { "type": projection },
+            "sources": {
+                "s": {
+                    "type": "geojson",
+                    "data": { "type": "Feature", "id": 7, "properties": {}, "geometry": { "type": "Point", "coordinates": [0.0, 0.0] } }
+                }
+            },
+            "layers": layers
+        })
+        .to_string()
+    };
+    let view = View { width: 128, height: 128, tiled: false, ..View::tile(0, 0, 0, 512) };
+    let px = |rgba: &[u8], x: usize, y: usize| rgba.as_chunks::<4>().0[y * 128 + x];
+    let sprite_png = encode_png(&[255; 256], 8, 8).unwrap();
+    let new_renderer = |style: &str| {
+        let mut r = Renderer::new(style, view).unwrap();
+        r.enable_feature_queries();
+        r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&sprite_png));
+        r
+    };
+    let symbol_hits = |r: &mut Renderer| -> usize {
+        let idx = r.take_feature_index().unwrap();
+        let json = idx.query_json(r#"{"bounds":[64,64,64,64],"layers":["i"]}"#).unwrap();
+        serde_json::from_str::<serde_json::Value>(&json).unwrap().as_array().unwrap().len()
+    };
+
+    // 1. Incoming fade continues smoothly across set_style even when layer index shifts and background changes.
+    {
+        let s1 = make_style("#000000", false, true, "point", "/sheet", "mercator");
+        let s2 = make_style("#0000ff", true, true, "point", "/sheet", "mercator");
+        let mut r = new_renderer(&s1);
+        r.set_view(View { zoom: 3.0, ..view });
+        r.render_frame(0, Some(0.0)).unwrap();
+        r.set_view(View { zoom: 4.0, ..view });
+        let (f0, p0) = r.render_frame(0, Some(0.0)).unwrap();
+        assert!(p0);
+        assert_eq!(px(&f0, 64, 64), [0, 0, 0, 255]);
+        assert_eq!(symbol_hits(&mut r), 1);
+
+        // Halfway through fade-in (0.5): replace style with blue background and shifted symbol index.
+        r.set_style(&s2).unwrap();
+        let (f1, p1) = r.render_frame(0, Some(0.5)).unwrap();
+        assert!(p1, "incoming fade must continue after compatible set_style");
+        assert_eq!(px(&f1, 10, 10), [0, 0, 255, 255], "new background draws immediately");
+        let mid = px(&f1, 64, 64);
+        assert!(mid[0].abs_diff(128) <= 2 && mid[1].abs_diff(128) <= 2 && mid[2] == 255, "mid-fade pixel: {mid:?}");
+        assert_eq!(symbol_hits(&mut r), 1);
+
+        let (f2, p2) = r.render_frame(0, Some(1.0)).unwrap();
+        assert!(!p2);
+        assert_eq!(px(&f2, 64, 64), [255, 255, 255, 255]);
+        assert_eq!(symbol_hits(&mut r), 1);
+    }
+
+    // 2. Outgoing fade continues over the new background while FeatureIndex reports zero hits for it.
+    {
+        let s1 = make_style("#000000", false, true, "point", "/sheet", "mercator");
+        let s2 = make_style("#0000ff", true, true, "point", "/sheet", "mercator");
+        let mut r = new_renderer(&s1);
+        r.set_view(View { zoom: 4.0, ..view });
+        r.render_frame(0, Some(0.0)).unwrap();
+        r.set_view(View { zoom: 3.0, ..view });
+        let (_, p0) = r.render_frame(0, Some(0.0)).unwrap();
+        assert!(p0);
+        assert_eq!(symbol_hits(&mut r), 0, "outgoing fading label is not pickable");
+
+        r.set_style(&s2).unwrap();
+        let (f1, p1) = r.render_frame(0, Some(0.5)).unwrap();
+        assert!(p1, "outgoing fade must continue after compatible set_style");
+        assert_eq!(px(&f1, 10, 10), [0, 0, 255, 255]);
+        let mid = px(&f1, 64, 64);
+        assert!(mid[0].abs_diff(128) <= 2 && mid[1].abs_diff(128) <= 2 && mid[2] == 255, "mid-fadeout pixel: {mid:?}");
+        assert_eq!(symbol_hits(&mut r), 0, "no stale placement boxes leak into FeatureIndex");
+
+        let (f2, p2) = r.render_frame(0, Some(1.0)).unwrap();
+        assert!(!p2);
+        assert_eq!(px(&f2, 64, 64), [0, 0, 255, 255]);
+    }
+
+    // 3. Removed symbol layer drops its outgoing fade cleanly.
+    {
+        let s1 = make_style("#000000", false, true, "point", "/sheet", "mercator");
+        let s2 = make_style("#0000ff", false, false, "point", "/sheet", "mercator");
+        let mut r = new_renderer(&s1);
+        r.set_view(View { zoom: 4.0, ..view });
+        r.render_frame(0, Some(0.0)).unwrap();
+        r.set_view(View { zoom: 3.0, ..view });
+        r.render_frame(0, Some(0.0)).unwrap();
+        r.set_style(&s2).unwrap();
+        let (f, pending) = r.render_frame(0, Some(0.5)).unwrap();
+        assert!(!pending);
+        assert_eq!(px(&f, 64, 64), [0, 0, 255, 255]);
+    }
+
+    // 4. Incompatible layout change (point -> line), sprite change, or projection switch retires fades.
+    for (desc, s2) in [
+        ("layout", make_style("#0000ff", false, true, "line", "/sheet", "mercator")),
+        ("sprite", make_style("#0000ff", false, true, "point", "/sheet2", "mercator")),
+        ("projection", make_style("#0000ff", false, true, "point", "/sheet", "globe")),
+    ] {
+        let s1 = make_style("#000000", false, true, "point", "/sheet", "mercator");
+        let mut r = new_renderer(&s1);
+        r.set_view(View { zoom: 4.0, ..view });
+        r.render_frame(0, Some(0.0)).unwrap();
+        r.set_view(View { zoom: 3.0, ..view });
+        r.render_frame(0, Some(0.0)).unwrap();
+        r.set_style(&s2).unwrap();
+        if desc == "sprite" {
+            r.provide("/sheet2.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+            r.provide("/sheet2.png", Some(&sprite_png));
+        }
+        let (f, pending) = r.render_frame(0, Some(0.5)).unwrap();
+        assert!(!pending, "{desc}: incompatible style change must retire outgoing fades");
+        assert_eq!(px(&f, 64, 64), [0, 0, 255, 255], "{desc}");
+        assert_eq!(symbol_hits(&mut r), 0, "{desc}");
+    }
+}

@@ -313,10 +313,10 @@ which can still have the size from before a resize. Leave out `onViewChange` for
 Set `pixelPan: true` in `attachMapCanvas` to reuse pixels during north-up Mercator drags and inertia.
 The application still receives the exact requested view. While moving, the displayed center can differ
 by up to half an output pixel per axis. Use the presented map for picking and projection. The controller
-redraws at the exact center when motion ends. The gain depends on the style. Pixels below the symbol
-layers are reused only if every symbol layer is above all other layers and feature queries are off.
-Otherwise a map with symbols is redrawn at its exact center, as without the option. So is an image of
-more than 4,194,304 output pixels, such as 1440 × 800 CSS pixels at a pixel ratio of 2.
+redraws at the exact center when motion ends. If every symbol layer is above the vector layers,
+the renderer can reuse one extra RGBA image (up to 16 MiB) and rebuild the picking index for
+the displayed view. Styles with geometry above symbols keep the exact center throughout the drag.
+So do images larger than 4,194,304 output pixels, such as 1440 × 800 CSS pixels at a pixel ratio of 2.
 See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
 
 #### Skip unchanged sources

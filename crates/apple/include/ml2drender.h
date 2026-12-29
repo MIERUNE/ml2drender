@@ -46,6 +46,8 @@ Ml2dBytes ml2d_renderer_needs(Ml2dRenderer *r);
 // Bytes of a URL from needs; found = false for a missing resource (like HTTP 404).
 void ml2d_renderer_provide(Ml2dRenderer *r, const uint8_t *url, size_t url_len, const uint8_t *data, size_t data_len,
                            bool found);
+// Provided resources that could not be read since the last call: a JSON array of {url, kind, message}; empty for none.
+Ml2dBytes ml2d_renderer_take_failures(Ml2dRenderer *r);
 // RGBA8 (straight alpha), row by row, keeping the tiles of renders with tickets from oldest on (the oldest in
 // progress; 0: none). Call when needs is empty.
 Ml2dBytes ml2d_renderer_render(Ml2dRenderer *r, uint64_t oldest);

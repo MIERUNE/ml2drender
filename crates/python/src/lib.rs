@@ -119,11 +119,15 @@ impl Renderer {
         py.detach(|| self.core().needs().into_iter().map(|r| r.url).collect())
     }
 
-    /// The bytes of `url`, or None for a missing resource (like HTTP 404).
+    /// The bytes of `url`, or None for a missing resource (like HTTP 404). Returns the URL, kind
+    /// and message of each resource that could not be read.
     #[pyo3(signature = (url, data))]
-    fn provide(&mut self, py: Python<'_>, url: &str, data: Option<&[u8]>) {
+    fn provide(&mut self, py: Python<'_>, url: &str, data: Option<&[u8]>) -> Vec<(String, &'static str, String)> {
         // Both borrowed inputs are immutable Python str/bytes values.
-        py.detach(|| self.core().provide(url, data));
+        py.detach(|| {
+            self.core().provide(url, data);
+            self.core().take_failures().into_iter().map(|f| (f.url, f.kind, f.message)).collect()
+        })
     }
 
     /// RGBA8 pixels, row by row, keeping the tiles of renders with tickets from `oldest` on (0:

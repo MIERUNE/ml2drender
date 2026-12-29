@@ -84,6 +84,28 @@ pub struct Placed {
     pub queries: Option<Rc<Vec<Vec<QueryBoxes>>>>,
 }
 
+fn compatible_symbol_layout(
+    old: &crate::style::Layer,
+    new: &crate::style::Layer,
+    ctx: &crate::expression::EvalContext,
+) -> bool {
+    use crate::expression::style::Layout as K;
+    const DRAW_LAYOUT_KEYS: [K; 8] = [
+        K::SymbolPlacement,
+        K::TextRotationAlignment,
+        K::IconRotationAlignment,
+        K::TextPitchAlignment,
+        K::IconPitchAlignment,
+        K::IconTextFit,
+        K::TextKeepUpright,
+        K::IconKeepUpright,
+    ];
+    DRAW_LAYOUT_KEYS.iter().all(|&key| old.layout(key).evaluate(ctx).structural_eq(&new.layout(key).evaluate(ctx)))
+        && ["text-variable-anchor", "text-variable-anchor-offset"]
+            .iter()
+            .all(|&key| old.layout_properties().is_set(key) == new.layout_properties().is_set(key))
+}
+
 impl Fades {
     pub(crate) fn has_history(&self) -> bool {
         self.pending || self.waiting_for_glyphs || !self.groups.is_empty()
@@ -94,6 +116,54 @@ impl Fades {
         self.waiting_for_glyphs = false;
         self.background = None;
         self.placed = None;
+    }
+
+    /// Follow compatible symbol layers kept by a replacement style while retiring cached
+    /// placements, query boxes, and backgrounds. Layers whose source changed kind or whose
+    /// draw-time layout interpretation changed drop their history cleanly.
+    pub(crate) fn remap(
+        &mut self,
+        old: &crate::style::Style,
+        new: &crate::style::Style,
+        layers: &HashMap<usize, usize>,
+        retained_sources: &crate::hash::HashSet<&str>,
+        ctx: &crate::expression::EvalContext,
+    ) {
+        self.invalidate_frame();
+        let mut group_map: HashMap<usize, Option<usize>> = HashMap::default();
+        for &(old_idx, old_group) in &old.symbols {
+            let Some(&new_idx) = layers.get(&old_idx) else {
+                continue;
+            };
+            let old_layer = &old.layers[old_idx];
+            let new_layer = &new.layers[new_idx];
+            let compatible = new_layer.source().is_some_and(|s| retained_sources.contains(s))
+                && compatible_symbol_layout(old_layer, new_layer, ctx);
+            if !compatible {
+                group_map.insert(old_group, None);
+                continue;
+            }
+            let new_group = new_layer.layout_zoom_group_index();
+            group_map
+                .entry(old_group)
+                .and_modify(|mapped| {
+                    if *mapped != Some(new_group) {
+                        *mapped = None;
+                    }
+                })
+                .or_insert(Some(new_group));
+        }
+        let mut remapped: HashMap<usize, Vec<Label>> = HashMap::default();
+        for (old_group, labels) in std::mem::take(&mut self.groups) {
+            if let Some(Some(new_group)) = group_map.get(&old_group) {
+                remapped.entry(*new_group).or_default().extend(labels);
+            }
+        }
+        self.groups = remapped;
+        self.pending = self
+            .groups
+            .values()
+            .any(|labels| labels.iter().any(|l| l.placement.fade != Some(l.target.map(|v| u8::from(v) as f32))));
     }
 
     pub fn update(&mut self, time: f64, zoom: f64, style: &crate::style::Style, placed: &mut Placed) {

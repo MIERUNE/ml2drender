@@ -14,8 +14,8 @@ from typing import Any, NamedTuple
 
 from . import _native
 from ._workers import Loader as Loader
+from ._workers import OnResourceError, ResourceFailure, TileRetention, _CoreBox, _CoreState, _CoreView
 from ._workers import RenderPool as _RenderPool
-from ._workers import TileRetention, _CoreBox, _CoreState, _CoreView
 
 __all__ = [
     "Attribution",
@@ -26,6 +26,7 @@ __all__ = [
     "ProjectedBox",
     "ProjectedRenderer",
     "RenderedImage",
+    "ResourceFailure",
     "SourceTile",
     "Tile",
     "TileMatrixSet",
@@ -412,6 +413,11 @@ class MapRenderer:
     :meth:`ProjectedRenderer.get_tile` and :meth:`ProjectedRenderer.to_style` leave the data and the style as they
     are.
 
+    ``on_resource_error`` is called on the event loop with a :class:`ResourceFailure` for each downloaded resource that
+    could not be read. The map is still drawn, as if the resource were empty or missing. Raise to fail the renders that
+    wait for it. It is not called for None (HTTP 404) or for downloads that failed. With ``max_workers`` above 1, each
+    worker reads its resources and reports them itself.
+
     Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
     renderer can overlap on the same asyncio event loop and share in-flight resource requests.
 
@@ -433,6 +439,7 @@ class MapRenderer:
         cache_tiles: TileRetention = "lru",
         source_filters: Mapping[str, Any] | None = None,
         max_workers: int = 0,
+        on_resource_error: OnResourceError | None = None,
     ) -> None:
         if not isinstance(style, dict) or not isinstance(style.get("layers"), list):
             raise TypeError("style must be a dict with a layers list")
@@ -445,7 +452,9 @@ class MapRenderer:
         if source_filters is not None and not isinstance(source_filters, Mapping):
             raise TypeError("source_filters must be a mapping of filters by source ID")
         filters = {"ml2drender:source-filters": dict(source_filters)} if source_filters else {}
-        self._pool = _RenderPool(json.dumps(style | filters), load_resource, cache_ttl, cache_tiles, max_workers)
+        self._pool = _RenderPool(
+            json.dumps(style | filters), load_resource, cache_ttl, cache_tiles, max_workers, on_resource_error
+        )
         self._style = copy.deepcopy(style)  # Snapshot for to_style, without renderer options.
 
     async def render_view(
