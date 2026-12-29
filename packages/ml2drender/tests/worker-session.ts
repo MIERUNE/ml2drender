@@ -486,6 +486,69 @@ for (const immutable of [false, true]) {
   }
 }
 
+// A redraw of an already displayed position may give way to a new camera.
+// Check message order without relying on the worker's download timeout.
+{
+  const { port1, port2 } = new MessageChannel();
+  const session = createMapSession({ wasm, queryable: true });
+  const events: string[] = [];
+  const stop = serveWorkerSession(port2, {
+    ...session,
+    submit(snapshot) { events.push('submit'); return session.submit(snapshot); },
+  });
+  const worker = createWorkerSession(port1);
+  const style = dotStyle(0);
+  const marker = () => new Promise<void>(resolve => {
+    const receive = (event: MessageEvent) => {
+      if (event.data !== 'marker') return;
+      port2.removeEventListener('message', receive);
+      events.push('marker');
+      resolve();
+    };
+    port2.addEventListener('message', receive);
+    port1.postMessage('marker');
+  });
+  try {
+    await worker.submit({ style, view });
+    assert.ok(worker.present((await worker.render())!, () => {}));
+    const shown = worker.presented.getSnapshot()!;
+    events.length = 0;
+    const wakes: (number | undefined)[] = [];
+    worker.subscribe(revision => { wakes.push(revision); });
+    const refresh = worker.render();
+    const next = worker.submit({ style, view: { ...view, center: [20 * degree, 0] } });
+    const stale = await refresh;
+    if (stale) assert.equal(worker.present(stale, () => assert.fail('obsolete refresh')), false);
+    await marker();
+    assert.deepEqual(events.slice(0, 2), ['submit', 'marker']);
+    assert.equal((await next).status, 'applied');
+    assert.deepEqual(wakes, [shown.revision + 1], 'publication already scheduled the replacement');
+    assert.equal(worker.presented.getSnapshot(), shown);
+    assert.equal((await shown.queryRenderedFeatures([64, 32])).features.length, 1);
+    const fresh = (await worker.render())!;
+    assert.ok(worker.present(fresh, () => {}));
+    assert.equal(fresh.view.center[0], 20 * degree);
+
+    // Even repeated invalid submissions must allow the retry to be shown.
+    const bad = { style, view: { ...view, width: 0 } };
+    wakes.length = 0;
+    const redraw = worker.render();
+    const rejected = worker.submit(bad);
+    assert.equal(worker.present((await redraw)!, () => assert.fail('unconfirmed input')), false);
+    assert.equal((await rejected).status, 'rejected');
+    assert.deepEqual(wakes, [undefined], 'retry when no new revision was published');
+    const retry = worker.render();
+    const again = worker.submit(bad);
+    assert.ok(worker.present((await retry)!, () => {}));
+    assert.equal((await again).status, 'rejected');
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
 // A draw that waits for a download does not hold submissions back.
 {
   const { port1, port2 } = new MessageChannel();

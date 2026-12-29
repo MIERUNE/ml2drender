@@ -327,6 +327,59 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   }
 }
 
+// An input can paint just before an already scheduled fade tick. The next
+// camera, a resource notification or an explicit request still draws promptly.
+{
+  let time = 100, calls = 0;
+  let invalidate!: (revision?: number) => void;
+  let tick: FrameRequestCallback | undefined;
+  const host = attachMapCanvas({
+    presented: { getSnapshot: () => undefined },
+    subscribe(fn) { invalidate = fn; return () => {}; },
+    async render() { return makeMapFrame(++calls, makeImage(32, 32), true); },
+    presentFrame(_, draw) { draw(); return true; },
+  }, mockCanvas() as unknown as HTMLCanvasElement, {
+    now: () => time,
+    scheduleFrame(cb) { tick = cb; return 1; },
+    cancelFrame() {},
+  });
+  async function advance(ms: number, runTick = false) {
+    time += ms;
+    if (runTick) {
+      const cb = tick!;
+      tick = undefined;
+      cb(time);
+    }
+    await nextTurn();
+  }
+  try {
+    await advance(0);
+    invalidate(2);
+    await advance(1);
+    assert.equal(calls, 2);
+    await advance(2, true);
+    assert.equal(calls, 2, 'the camera draw already advanced the fade');
+    invalidate(3);
+    await advance(1);
+    assert.equal(calls, 3, 'no animation tick needed for input');
+    await advance(2, true);
+    await advance(16, true);
+    assert.equal(calls, 4, 'the fade resumes when the camera stops');
+    invalidate(4);
+    await advance(1);
+    host.scheduleDraw();
+    await advance(1, true);
+    assert.equal(calls, 6, 'explicit draw takes priority');
+    invalidate(5);
+    await advance(1);
+    invalidate();
+    await advance(1);
+    assert.equal(calls, 8, 'resources do not wait for the fade');
+  } finally {
+    host.dispose();
+  }
+}
+
 // Run the actual progressive loader with no animation ticks, including a second camera.
 {
   const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));

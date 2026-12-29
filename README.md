@@ -359,15 +359,18 @@ changed entries when the selection changes. Set `immutable: true` on the worker'
 `createMapSession` as well to skip scanning reused arrays. Leave both options off
 if you edit data in place.
 
-During a worker draw, the proxy can hold submissions long enough to show the frame
-in progress. Consecutive camera updates with the same declaration can share a single
+The proxy can hold submissions long enough to show the first frame of a new
+revision. During a refresh of the displayed revision, it can send new input
+immediately. A synchronous Wasm call already running in the worker still runs
+to completion. Consecutive camera updates held for the same declaration can share a single
 worker request. Once the worker accepts the latest view, the earlier calls in that
 group resolve as `superseded`. An invalid view leaves the last valid view in effect.
 
 While a submission sent to the worker is pending, `presentFrame` and `present` return `false` without
-drawing. The previous display remains queryable. If a frame was skipped, the proxy
-notifies `subscribe` listeners once the submissions settle, even if the last declaration
-was rejected or unchanged. Hosts with their own draw loop can render again on that signal.
+drawing. The previous display remains queryable. A new revision notifies `subscribe`
+listeners to draw its first frame. If the proxy skipped a frame and no new revision
+was published, it requests a retry when the submissions settle, even if the last
+declaration was rejected or unchanged.
 
 #### Keep valid overlays while editing a style
 

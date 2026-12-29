@@ -320,8 +320,11 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   const ResizeObserverCtor = options.ResizeObserver
     ?? (typeof globalThis.ResizeObserver === 'function' ? globalThis.ResizeObserver : undefined);
 
+  // Half a 60 Hz frame. Camera and resource draws also advance the fade.
+  const fadeInterval = 8;
   let disposed = false;
   let dirty = false;
+  let fadeAfter = 0;
   let invalidated = false;
   let published = false;
   let loading = false;
@@ -374,6 +377,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
 
   function scheduleDraw() {
     if (disposed) return;
+    fadeAfter = 0;
     dirty = true;
     requestFrame();
   }
@@ -420,8 +424,10 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     clearTimeout(batch);
     batch = undefined;
     invalidated = false;
+    const newRevision = published;
     published = false;
     dirty = false;
+    fadeAfter = 0;
     busy = true;
     let needsRedraw = false;
     try {
@@ -429,14 +435,17 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       const frame = await session.render(started, panOrigin && readProjection() === 'mercator' ? { panOrigin } : undefined);
       if (disposed) return;
       loading = !!frame?.isLoading;
-      batchUntil = loading && frame?.needsRedraw ? started + 8 : 0;
+      batchUntil = loading && frame?.needsRedraw ? started + fadeInterval : 0;
       if (frame) {
         // Even a frame that was not shown can belong to a fade that needs the next one.
         needsRedraw = frame.needsRedraw;
-        await presenter.present(frame, commit => {
+        const shown = await presenter.present(frame, commit => {
           if (disposed) return false;
           return session.presentFrame(frame, commit);
         });
+        // A camera update just sampled the fade. Avoid starting a second
+        // synchronous draw on a nearby tick while more inputs are arriving.
+        if (shown && newRevision && needsRedraw && !dirty) fadeAfter = started + fadeInterval;
       }
     } catch (error) {
       needsRedraw = false;
@@ -465,7 +474,13 @@ export function attachMapCanvas<P extends DisplayPresenter>(
         if (activeAnimation) requestFrame();
       }
     }
-    if (dirty && !busy) void draw();
+    if (dirty && !busy) {
+      if (!invalidated && fadeAfter && now() < fadeAfter) {
+        // Defer only the redundant tick, never an explicit draw or new data.
+        fadeAfter = 0;
+        requestFrame();
+      } else void draw();
+    }
   }
 
   const unsubscribe = session.subscribe(invalidate);

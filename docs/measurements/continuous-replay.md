@@ -85,7 +85,9 @@ final view uses the exact camera.
 
 Pan response runs from each submission to the first canvas commit showing that position
 or a later one. The percentiles include every input, even when several share a frame.
-`displayed` counts distinct positions shown. `superseded` counts submissions explicitly
+`displayed` counts distinct positions shown. `draws` counts render calls from the
+first input through the first display of the final position, including repeated
+and unpresented draws. `superseded` counts submissions explicitly
 superseded by the proxy or session. A position can also be accepted without being shown.
 The clock stops at the canvas upload and excludes compositor latency.
 
@@ -134,6 +136,30 @@ A separate fixed-clock replay repeated every fourth drag position and delivered
 resources on the same schedule to both builds. At each DPR the two builds
 produced identical RGBA pixels, ordered feature keys, loading and redraw flags,
 and request sequences across 216 frames, including 30 while loading.
+
+### Camera input during a refresh
+
+The first draw of each revision can hold new submissions until the host shows
+the frame. Once that revision is on screen, the proxy can send input during
+a refresh. The canvas also skips one fade tick if it comes within 8 ms of
+the start of a successful revision draw. Explicit draws and resource updates
+still run, and the next animation tick advances the fade if input stops.
+
+The same Worker replay alternated the controller and proxy at `a6c5bc4e`
+with these changes, using the same Wasm. These are medians of seven runs
+after one warm-up pair. All runs issued 12 requests.
+
+| DPR | Scheduling | Draws | Positions shown | Pan p50 / p95 / p99 (ms) | East tile request (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Previous | 118 | 96 | 2.0 / 5.7 / 8.8 | 0.4 |
+| 1 | Prioritize input during refresh | 99 | 96 | 2.0 / 5.3 / 8.0 | 0.5 |
+| 2 | Previous | 112 | 95 | 3.2 / 11.1 / 16.9 | 0.5 |
+| 2 | Prioritize input during refresh | 99 | 94 | 3.0 / 10.6 / 15.9 | 0.5 |
+
+The clearest change was fewer draws. DPR 2 showed 93–96 positions in both
+configurations, with one fewer at the median. The timing ranges overlapped.
+An input posted during a synchronous Wasm call still waits for that call to
+finish before the worker can process it.
 
 ### Background reuse during loading
 

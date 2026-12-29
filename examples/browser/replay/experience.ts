@@ -200,7 +200,7 @@ async function workerPan(pixelRatio: number) {
   const done = Promise.withResolvers<MapFrame>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let firstEast: number | undefined;
-  let requests = 0, superseded = 0;
+  let requests = 0, superseded = 0, draws = 0;
   const session = createWorkerSession(worker, {
     immutable: true, onError: done.reject, onResourceError: done.reject,
     loadResource(url) {
@@ -222,7 +222,11 @@ async function workerPan(pixelRatio: number) {
   }
   const controller = attachMapCanvas({
     ...session,
-    render: now => session.render(now, inputs.length && inputs.length < count ? { panOrigin: base } : undefined),
+    render(now) {
+      // Include repeated and unpresented draws up to the first final position.
+      if (inputs.length && frames.at(-1)?.index !== count - 1) draws++;
+      return session.render(now, inputs.length && inputs.length < count ? { panOrigin: base } : undefined);
+    },
     presentFrame(frame, commit) {
       if (!session.presentFrame(frame, commit)) return false;
       const at = performance.now();
@@ -245,7 +249,7 @@ async function workerPan(pixelRatio: number) {
     if (!pixels.some(p => p !== pixels[0])) throw Error('Blank worker canvas');
     if (!actual.every((v, i) => v === data[i])) throw Error('Stale worker canvas');
     if (firstEast === undefined) throw Error('Missing east tile request');
-    return { ...panResponse(inputs, frames), superseded, requests, eastRequestMs: firstEast - inputs[crossing] };
+    return { ...panResponse(inputs, frames), draws, superseded, requests, eastRequestMs: firstEast - inputs[crossing] };
   } finally {
     clearInterval(timer);
     clearTimeout(timeout);

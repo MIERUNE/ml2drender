@@ -458,9 +458,10 @@ export function createWorkerSession(
   let confirmed: SentVersions = new Map();
   let confirmedRefs: SnapshotRefs | undefined;
   let duringCommit: Array<Extract<HostMessage, { id: number }>> | undefined;
-  // A submission that reached the worker during a draw would make the frame stale before it can be shown,
-  // so a drag faster than the draws would show nothing. Hold submissions until the frame was presented.
+  // Protect the first frame of each revision so a fast drag cannot starve the
+  // display. A refresh of an already shown revision can yield to new input.
   const drawing = new Set<number>();
+  let canYield = false;
   const held: { id: number; latest: Submission; result: Promise<SubmitOutcome> }[] = [];
   let heldCount = 0; // Count callers, including those sharing a worker request.
   let latestRevision = 0;
@@ -616,6 +617,9 @@ export function createWorkerSession(
     if (!msg) return;
     switch (msg.type) {
       case 'invalidate':
+        // Publication already requests a replacement for any skipped frame.
+        // Resource notifications alone cannot confirm the pending submission.
+        if (msg.revision !== undefined) skipped = false;
         notifyAll(listeners, msg.revision);
         return;
       case 'error':
@@ -775,6 +779,7 @@ export function createWorkerSession(
         if (disposed) return false;
         send({ type: 'present', sequence: meta.sequence });
         displayed = makePresented(frame);
+        canYield = true;
       } finally {
         flushDeferred();
         endDraw();
@@ -812,8 +817,12 @@ export function createWorkerSession(
       // Draw the latest submission, even if that makes an earlier frame stale.
       releaseHeld();
       return rpc<MapFrame | undefined>(id => {
+        const refresh = canYield && !submissions && displayed?.revision === latestRevision;
         send({ type: 'render', id, nowMs, hints });
-        drawing.add(id);
+        // If an unchanged or rejected submit prevents presentation, protect
+        // the retry so a stream of such submits cannot starve the display.
+        canYield = false;
+        if (!refresh) drawing.add(id);
       });
     },
     presentFrame,

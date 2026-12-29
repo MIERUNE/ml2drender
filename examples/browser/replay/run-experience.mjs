@@ -9,7 +9,7 @@ function report({ pixelRatio, cold, motion, stability, peakWasmBytes, largePanPe
   console.log(`\nFirst glyph request ${cold.firstGlyphRequest.toFixed(1)} ms · First glyph response ${cold.firstGlyphResponse.toFixed(1)} ms · ${cold.frames} frames · ${cold.drawMs.toFixed(1)} ms drawing during load`);
   console.log(`\nSymbols shown ${stability.shown} · Withdrawn ${stability.withdrawn} · Returned ${stability.returned}`);
   console.log(`\nWorker pan response p50 / p95 / p99 (ms) · ${[worker.p50, worker.p95, worker.p99].map(n => n.toFixed(1)).join(' / ')}`);
-  console.log(`\n${worker.inputs} inputs · ${worker.displayed} positions shown · ${worker.superseded} superseded · ${worker.requests} requests · First east tile request ${worker.eastRequestMs.toFixed(1)} ms after crossing`);
+  console.log(`\n${worker.inputs} inputs · ${worker.draws} draws · ${worker.displayed} positions shown · ${worker.superseded} superseded · ${worker.requests} requests · First east tile request ${worker.eastRequestMs.toFixed(1)} ms after crossing`);
   console.log(`\nPeak Wasm ${mib(peakWasmBytes)} MiB` + (largePanPeakBytes ? ` · After 1440 × 800 pan ${mib(largePanPeakBytes)} MiB` : ''));
   console.log('\n| Motion | p50 ms | p95 ms | p99 ms | Overrun ms | Estimated missed refreshes at 60 Hz |');
   console.log('|---|---:|---:|---:|---:|---:|');
