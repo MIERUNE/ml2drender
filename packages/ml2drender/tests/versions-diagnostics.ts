@@ -411,15 +411,24 @@ async function checkSourceVersions(create: (options?: InitOptions & SnapshotOpti
     edge.dispose();
   }
 
-  // 5. immutable: true + sourceVersions: bumping a token with a new source updates cleanly.
+  // 5. immutable: true + sourceVersions: unchanged immutable style hits O(1) fast-path,
+  //    and bumping a token with a new source updates cleanly.
   const imm = create({ immutable: true });
   try {
-    const s1 = pointStyle([0, 0], '#ff0000');
-    const s2 = { ...s1, sources: { pts: pointStyle([90, 0], '#ff0000').sources.pts } };
+    let layerReads = 0;
+    const baseStyle = pointStyle([0, 0], '#ff0000');
+    const s1 = { ...baseStyle };
+    const layers = baseStyle.layers;
+    Object.defineProperty(s1, 'layers', { enumerable: true, get() { layerReads++; return layers; } });
+    const s2 = { ...baseStyle, sources: { pts: pointStyle([90, 0], '#ff0000').sources.pts } };
     assert.equal((await imm.submit({ view, style: s1, sourceVersions: { pts: 1 } })).status, 'applied');
     assert.deepEqual(await centerPixel(imm), red);
+    const readsAfterInit = layerReads;
+    const panned = { ...view, center: [0.0001, 0] as [number, number] };
+    assert.equal((await imm.submit({ view: panned, style: s1, sourceVersions: { pts: 1 } })).status, 'applied');
+    assert.equal(layerReads, readsAfterInit, 'immutable captureStyle should skip re-walking unchanged style');
     // Keeping token 1 with a different source object keeps the v1 source; bumping to 2 switches to s2.
-    assert.equal((await imm.submit({ view, style: s2, sourceVersions: { pts: 1 } })).status, 'unchanged');
+    assert.equal((await imm.submit({ view: panned, style: s2, sourceVersions: { pts: 1 } })).status, 'unchanged');
     assert.equal((await imm.submit({ view, style: s2, sourceVersions: { pts: 2 } })).status, 'applied');
     assert.deepEqual(await centerPixel(imm), clear);
   } finally {

@@ -137,6 +137,7 @@ interface Core {
 
 /** The core in the addon. Overlapping renders fetch concurrently and share one core's cache. */
 class NativeBackend implements Backend {
+  readonly concurrentDraws = true;
   readonly tileCamera = binding.tileCamera;
   readonly fitLngLat = binding.fitLngLat;
   readonly fitSize = binding.fitSize;
@@ -414,6 +415,21 @@ class NativeBackend implements Backend {
     const core = this.#acquireForRender();
     const ticket = ++this.#ticket;
     core.tickets.add(ticket);
+    // Hold in-flight downloads across the async `needs()` round so a superseded draw
+    // aborting synchronously does not cancel a download this render is about to join.
+    let held: PendingFetch[] | undefined;
+    if (core.pending.size > 0) {
+      held = [...core.pending.values()];
+      for (const entry of held) entry.liveWaiters++;
+    }
+    const releaseHeld = () => {
+      if (!held) return;
+      const entries = held;
+      held = undefined;
+      for (const entry of entries) {
+        if (--entry.liveWaiters === 0 && entry.forget()) entry.controller.abort();
+      }
+    };
     let downloads: RenderDownloads | undefined;
     try {
       for (let round = 0; ; round++) {
@@ -431,16 +447,25 @@ class NativeBackend implements Backend {
         });
         throwIfAborted(signal);
         this.#assertUsable();
-        if (step.kind === 'done') return step.bytes;
-        if (step.kind === 'cancelled') continue;
+        if (step.kind === 'done') {
+          releaseHeld();
+          return step.bytes;
+        }
+        if (step.kind === 'cancelled') {
+          releaseHeld();
+          continue;
+        }
         if (round >= 32) throw new Error('Resource requests did not settle');
         if (signal || step.urls.length > 1) downloads ??= new RenderDownloads(signal);
-        await Promise.all(step.urls.map(url => this.#fetch(core, url, ticket, downloads)));
+        const fetching = step.urls.map(url => this.#fetch(core, url, ticket, downloads));
+        releaseHeld();
+        await Promise.all(fetching);
       }
     } catch (error) {
       downloads?.cancel(error);
       throw error;
     } finally {
+      releaseHeld();
       downloads?.close();
       core.tickets.delete(ticket);
       core.inFlight--;

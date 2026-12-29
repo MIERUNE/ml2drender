@@ -726,3 +726,76 @@ fn partial_redraws_reuse_dem_tiles_until_they_change() {
         assert_eq!(same, partial, "{i}");
     }
 }
+
+#[test]
+fn dem_tiles_cache_reuses_backfilled_tiles_across_pans_and_zooms() {
+    let make_tile = |step: usize| {
+        let size = 128;
+        let rgba: Vec<u8> = (0..size)
+            .flat_map(|y| (0..size).flat_map(move |x| [128, ((x * step + y * 3) & 255) as u8, 0, 255]))
+            .collect();
+        crate::encode_png(&rgba, size as u32, size as u32).unwrap()
+    };
+    let style = json!({
+        "version": 8,
+        "sources": {
+            "d": {"type": "raster-dem", "encoding": "terrarium", "tileSize": 128, "tiles": ["dem://{z}/{x}/{y}"]}
+        },
+        "layers": [
+            {"id": "shade", "type": "hillshade", "source": "d"},
+            {"id": "relief", "type": "color-relief", "source": "d", "paint": {
+                "color-relief-opacity": 0.4,
+                "color-relief-color": ["interpolate", ["linear"], ["elevation"], 0, "green", 250, "white"]
+            }}
+        ]
+    })
+    .to_string();
+    let load = |r: &mut Renderer, png: &[u8]| {
+        while let needs = r.needs()
+            && !needs.is_empty()
+        {
+            for need in needs {
+                r.provide(&need.url, Some(png));
+            }
+        }
+    };
+    let (first, second) = (make_tile(3), make_tile(9));
+    let v0 = View { center: [0.0, 0.0], zoom: 1.2, tiled: false, ..View::tile(0, 0, 0, 128) };
+    let v1 = View { center: [2.0, 1.0], zoom: 1.25, ..v0 };
+    let mut r = Renderer::new(&style, v0).unwrap();
+    load(&mut r, &first);
+    let _ = r.render().unwrap();
+    let before: Vec<_> = r.sources["d"].dem_tiles.borrow().iter().map(|(&k, (_, tile))| (k, Rc::clone(tile))).collect();
+    assert!(!before.is_empty());
+
+    // Pan and fractional zoom within the same integer DEM tile zoom reuses cached `Rc<DemTile>`.
+    r.set_view(v1);
+    load(&mut r, &first);
+    let panned = r.render().unwrap();
+    let mut fresh = Renderer::new(&style, v1).unwrap();
+    load(&mut fresh, &first);
+    assert_eq!(panned, fresh.render().unwrap());
+    let after = r.sources["d"].dem_tiles.borrow();
+    for (k, tile) in &before {
+        if let Some((_, current)) = after.get(k) {
+            assert!(Rc::ptr_eq(tile, current), "expected cached DemTile reuse for {k:?}");
+        }
+    }
+    drop(after);
+
+    // Expiring and replacing tiles invalidates the cached `DemTile`s and matches a fresh render.
+    r.expire();
+    for need in r.stale() {
+        r.provide(&need.url, Some(&second));
+    }
+    let updated = r.render().unwrap();
+    let mut fresh2 = Renderer::new(&style, v1).unwrap();
+    load(&mut fresh2, &second);
+    assert_eq!(updated, fresh2.render().unwrap());
+    let after2 = r.sources["d"].dem_tiles.borrow();
+    for (k, tile) in &before {
+        if let Some((_, current)) = after2.get(k) {
+            assert!(!Rc::ptr_eq(tile, current), "expected invalidated DemTile for {k:?}");
+        }
+    }
+}

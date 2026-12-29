@@ -515,16 +515,26 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
     assert.equal(canvas.tabIndex, 0);
 
     // A resize during a drag keeps the new size and goes on from the current view.
+    // Dragging reuses cached border/padding insets instead of calling getComputedStyle per move.
     const at = (id: number, x: number, y: number) => ({ pointerId: id, pointerType: 'touch', button: 0, clientX: x, clientY: y });
+    let styleReads = 0;
+    const prevGetComputedStyle = globals.getComputedStyle;
+    globals.getComputedStyle = (...args: unknown[]) => {
+      styleReads++;
+      return (prevGetComputedStyle as (...a: unknown[]) => unknown)(...args);
+    };
     view = start;
     canvas.dispatch('pointerdown', at(1, 200, 150));
+    assert.equal(styleReads, 1, 'pointerdown refreshes canvas insets once');
     canvas.dispatch('pointermove', at(1, 210, 150));
     const dragged = view.center[0];
     view = { ...view, width: 600 };
     canvas.dispatch('pointermove', at(1, 220, 150));
+    assert.equal(styleReads, 1, 'pointermove reuses cached canvas insets');
     assert.equal(view.width, 600);
     assert.ok(Math.abs(view.center[0] - 2 * dragged) < 1e-9);
     canvas.dispatch('pointerup', at(1, 220, 150));
+    globals.getComputedStyle = prevGetComputedStyle;
 
     // Lifting one of three fingers does not turn or zoom the map.
     view = start;

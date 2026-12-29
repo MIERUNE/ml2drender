@@ -293,6 +293,45 @@ for mode in check time time time; do
 done
 ```
 
+## Shared layer drawing
+
+This comparison uses `00657fa` and `c76249a` on macOS arm64 with Node 26.13.0. Both builds include the 64 MiB retention limit. The candidate shares per-layer drawing between full frames and repaints. It also aligns picking snapshots with the current style order after structural edits.
+
+A targeted regression test moves a circle layer below a translucent background, recolors it, removes another layer and recolors it again. The test compares each partial redraw and its ordered viewport hits against a forced full draw. Before the fix the move alone left the pixels unchanged relative to a full draw but lost two polygon hits (71 hits instead of 73) and changed the order. The test now checks both edits.
+
+The standard replay above matched across 3,048 static fixtures, 800 Berlin frames with 3,200 ordered picks, and 256 GeoJSON updates including shifts, dirty rectangles and links between frames. All 32 Berlin configurations matched in Wasm memory capacity, with a maximum of 16.6875 MiB. The Wasm module changed from 5,051,123 to 5,044,648 bytes, or 1,868,333 to 1,865,886 with gzip at level 9.
+
+The Berlin benchmark runs the same trajectory with a pixel pan origin (`time`) and without it (`time-full`). Without snapping, each fractional move requires a full draw. Compare builds within each mode because snapping changes the displayed camera. Each process times 378 moves per build and setting with the same warm-up and alternating pass order as above. For each process, compute the percentage change in the median time relative to the baseline. The table reports the median of those changes across six processes, with the module order reversed for the last three. The range shows the smallest and largest wall-time changes. Positive changes indicate slower draws.
+
+| Mode | DPR | Picking | Wall change | Wall range | Thread CPU change |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Pixel pan | 1 | On | −0.05% | −0.47% to +1.25% | +0.05% |
+| Pixel pan | 1 | Off | −0.32% | −2.05% to +0.73% | −0.23% |
+| Pixel pan | 2 | On | 0.00% | −1.46% to +0.99% | +0.11% |
+| Pixel pan | 2 | Off | −0.89% | −2.74% to +0.35% | −1.25% |
+| Full | 1 | On | +0.62% | −0.70% to +3.52% | +0.31% |
+| Full | 1 | Off | +0.40% | −1.75% to +1.68% | +0.37% |
+| Full | 2 | On | −0.23% | −1.08% to +4.25% | −0.33% |
+| Full | 2 | Off | +0.14% | −0.40% to +0.40% | +0.11% |
+
+Median wall-time changes stayed below 1% in magnitude for all eight settings. The 1× full redraw with picking ranged from −0.70% to +3.52%, with all three reversed-order runs slower. The direction of the change varied across runs in every setting, so the measurements do not establish a consistent speedup.
+
+Use the build and correctness commands in [Frame reuse and invalidation](#frame-reuse-and-invalidation) with these revisions, then run both timing modes.
+
+```sh
+cargo test --locked -p ml2drender --lib repaint_after_reordering_matches_full_draw_and_picking
+for run in 1 2 3 4 5 6; do
+  if [ "$run" -le 3 ]; then
+    set -- "$BASE_WASM" "$CANDIDATE_WASM"
+  else
+    set -- "$CANDIDATE_WASM" "$BASE_WASM"
+  fi
+  for mode in time time-full; do
+    node docs/measurements/map-session/pan-picking.mjs "$1" "$2" "$REPLAY_ASSETS" "$mode"
+  done
+done
+```
+
 ## Pixel pans after hover
 
 At `2962117`, one feature-state edit on a labeled map disabled background reuse for every subsequent drag, even after the state was cleared. An explicit pixel pan now seeds a new background on the first eligible move after an edit. Later moves shift that background. Neither operation saves a complete frame for edits. Ending the gesture restores the exact camera and lets a settled frame support partial redraws again. Ordinary camera updates keep the previous rules.

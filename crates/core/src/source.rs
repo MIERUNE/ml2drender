@@ -304,6 +304,10 @@ impl CompiledSource {
     }
 }
 
+/// Exact inputs used to build a cached backfilled DEM tile:
+/// `(data_id, neighbor_data_ids_in_8_directions, identity_projection, direct_warp)`.
+pub(crate) type DemTileKey = (TileId, [Option<TileId>; 8], bool, bool);
+
 pub(crate) struct Source {
     pub(crate) attribution: Option<Rc<str>>,
     #[cfg(feature = "render-tests")]
@@ -331,6 +335,8 @@ pub(crate) struct Source {
     pub(crate) geojson_tile_rows: std::cell::RefCell<HashMap<TileId, Vec<(u8, usize)>>>,
     /// Layer buckets by (data tile, canonical tile, overscaled zoom), kept across views.
     pub(crate) buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
+    /// Backfilled DEM tiles (with lazily prepared hillshade slopes) by `(canonical_tile, wrap)`.
+    pub(crate) dem_tiles: std::cell::RefCell<HashMap<(TileId, i32), (DemTileKey, Rc<render::dem::DemTile>)>>,
     /// The latest `Renderer::clock` each data tile (GeoJSON: canonical tile) was needed or
     /// provided at.
     pub(crate) last_used: std::cell::RefCell<HashMap<TileId, u64>>,
@@ -379,6 +385,7 @@ impl Source {
             vector_layers: Default::default(),
             geojson_tile_rows: Default::default(),
             buckets: Default::default(),
+            dem_tiles: Default::default(),
             last_used: Default::default(),
             slice_last_used: Default::default(),
             all_layers: false,
@@ -462,12 +469,13 @@ impl Source {
         self.clear_derived();
     }
 
-    /// Drop what is built from the tiles: slices, GeoJSON row indices, and layer buckets.
+    /// Drop what is built from the tiles: slices, GeoJSON row indices, DEM tiles, and layer buckets.
     pub(crate) fn clear_derived(&mut self) {
         self.vector_layers.get_mut().clear();
         self.geojson_tile_rows.get_mut().clear();
         self.slice_last_used.get_mut().clear();
         self.buckets.get_mut().clear();
+        self.dem_tiles.get_mut().clear();
     }
 
     /// Drop cached layer buckets while keeping decoded tiles and slices.
@@ -488,12 +496,14 @@ impl Source {
         self.retain_buckets(&mut |key| !matches!(key, render::BucketKey::Symbol { .. }));
     }
 
-    /// Drop all derived caches (slices, GeoJSON row indices, layer buckets) built from data tile `tile`.
+    /// Drop all derived caches (slices, GeoJSON row indices, DEM tiles, layer buckets) built from data tile `tile`.
     pub(crate) fn invalidate_tile_derived(&mut self, tile: TileId) {
         self.slice_last_used.get_mut().retain(|&(data, _), _| data != tile);
         self.vector_layers.get_mut().retain(|&(data, _, _), _| data != tile);
         self.geojson_tile_rows.get_mut().remove(&tile);
         self.buckets.get_mut().retain(|&(data, _, _), _| data != tile);
+        // A refreshed or newly provided DEM tile can supply the 2px border of any neighbor.
+        self.dem_tiles.get_mut().clear();
     }
 
     /// Mark every resident tile (across both densities) as expired so the next render refetches it.
@@ -558,6 +568,9 @@ impl Source {
             self.other_density.retain(|id, _| !evicted.contains(id));
             self.stale_tiles.retain(|id| !evicted.contains(id));
             slices.retain(|(data, _), _| !evicted.contains(data));
+            self.dem_tiles.get_mut().retain(|_, ((data, neighbors, _, _), _)| {
+                !evicted.contains(data) && !neighbors.iter().flatten().any(|n| evicted.contains(n))
+            });
         }
         // A child can own a full set of geometry buckets even when
         // every child uses the same cached parent tile.

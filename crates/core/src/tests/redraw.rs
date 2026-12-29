@@ -2401,6 +2401,40 @@ fn partial_redraw_restores_the_same_background_as_a_full_draw() {
 }
 
 #[test]
+fn repaint_after_reordering_matches_full_draw_and_picking() {
+    let mut style = recolor_style(0.);
+    // A second background must blend at its position in the layer stack.
+    style["layers"].as_array_mut().unwrap().insert(
+        2,
+        serde_json::json!({
+            "id": "wash", "type": "background",
+            "paint": {"background-color": "#123456", "background-opacity": 0.25}
+        }),
+    );
+    let mut r = Renderer::new(&style.to_string(), recolor_view()).unwrap();
+    r.enable_feature_queries();
+    r.render().unwrap();
+    for edit in [LayerEdit::move_layer("dots", Some("wash")), LayerEdit::remove_layer("many")] {
+        r.apply_layer_edits([edit]).unwrap();
+        r.set_paint_property("dots", "circle-color", "#111").unwrap();
+        let before = r.render().unwrap();
+
+        r.set_paint_property("dots", "circle-color", "#f00").unwrap();
+        let partial = r.render_output(0).unwrap();
+        assert_eq!(r.probe.path.get(), FramePath::Repaint);
+        assert!(partial.as_bytes() != before);
+        let bounds = r#"{"bounds":[0,0,160,160]}"#;
+        let hits = r.take_feature_index().unwrap().query_json(bounds).unwrap();
+
+        r.invalidate_frame();
+        assert!(partial.as_bytes() == r.render().unwrap());
+        let fresh = r.take_feature_index().unwrap().query_json(bounds).unwrap();
+        assert!(fresh.contains("dots") && fresh.contains("area"));
+        assert!(hits == fresh, "repaint must preserve all hits in style order");
+    }
+}
+
+#[test]
 fn recoloring_a_small_layer_repaints_only_its_shapes() {
     let mut r = Renderer::new(&recolor_style(0.0).to_string(), recolor_view()).unwrap();
     r.render().unwrap();

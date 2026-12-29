@@ -374,8 +374,7 @@ impl HostShape<&mvt::Geometry> {
         self.geometry.iter().map(move |line| line.iter().map(move |p| scale_point(p, scale)))
     }
     pub(crate) fn store(&self) -> StoredShape {
-        let geometry = mvt::Geometry::Ready(self.geometry.iter().map(|l| l.iter().copied()).collect());
-        HostShape { geometry, ty: self.ty, scale: self.scale, tile: self.tile }
+        HostShape { geometry: self.geometry.clone(), ty: self.ty, scale: self.scale, tile: self.tile }
     }
 }
 

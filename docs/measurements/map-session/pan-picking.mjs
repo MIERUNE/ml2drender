@@ -50,7 +50,7 @@ async function compare(pixelRatio, fade, check, queryable = true, zoom = 15.25) 
       const start = performance.now();
       const applied = await session.submit({ style, view, featureState });
       assert.notEqual(applied.status, 'rejected');
-      const frame = await session.render(time, moving ? { panOrigin } : undefined);
+      const frame = await session.render(time, moving && mode !== 'time-full' ? { panOrigin } : undefined);
       assert(session.present(frame, () => {}));
       if (measure) {
         times.push(performance.now() - start);
@@ -107,12 +107,14 @@ async function compare(pixelRatio, fade, check, queryable = true, zoom = 15.25) 
     for (const { session } of runs) session.dispose();
   }
 }
-assert(['all', 'check', 'settled', 'time'].includes(mode));
-if (mode !== 'time') {
+assert(['all', 'check', 'settled', 'time', 'time-full'].includes(mode));
+// Use the same fractional camera trajectory without pixel snapping to time full redraws.
+const timing = mode === 'time' || mode === 'time-full';
+if (!timing) {
   for (const zoom of [15, 15.25, 16, 17.33]) {
     for (const ratio of [1, 1.25, 1.5, 2]) for (const fade of [0, 180]) await compare(ratio, fade, true, true, zoom);
   }
 }
-if (mode === 'time' || mode === 'all') {
+if (timing || mode === 'all') {
   for (const ratio of [1, 2]) for (const pick of [true, false]) await compare(ratio, 0, false, pick);
 }
