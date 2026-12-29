@@ -658,23 +658,24 @@ pub(in crate::render) fn line_solid(
     if start >= end {
         return;
     }
-    let minor_b = minor_a + minor_d;
-    let (min_m, max_m) = if minor_a <= minor_b { (minor_a, minor_b) } else { (minor_b, minor_a) };
-    if min_m > min_hi as f64 || max_m <= min_lo as f64 {
-        return;
-    }
-    // Do the diamond-exit tie break in the gesture's original coordinates.
-    // Adding the interpolated fraction to a translated coordinate can round
-    // an exact pixel boundary to the other side after an integer pan.
+    // Clip and resolve diamond-exit ties in the gesture's original coordinates.
+    // Adding the integer offset can round an endpoint onto the last included
+    // boundary. Rejecting it in translated coordinates would lose that row.
     let shift = scroll[x_major as usize] as f64;
     let minor_a = minor_a + shift;
+    let minor_b = minor_a + minor_d;
+    let (min_m, max_m) = if minor_a <= minor_b { (minor_a, minor_b) } else { (minor_b, minor_a) };
+    if min_m > min_hi as f64 + shift || max_m <= min_lo as f64 + shift {
+        return;
+    }
     let inv_dm = 1.0 / (major_b - major_a);
     let w = t.w;
     let cull = t.cull;
     let layer = t.layer;
     for i in start..end {
         let cur = minor_a + minor_d * ((i as f64 + 0.5 - major_a) * inv_dm);
-        let j = (cur.ceil() - shift) as i64 - 1;
+        let boundary = cur.ceil();
+        let j = (boundary - shift) as i64 - 1;
         if j < min_lo || j >= min_hi {
             continue;
         }
@@ -683,7 +684,8 @@ pub(in crate::render) fn line_solid(
         if (cull && t.occ[index] > layer) || !visible(index) || mask.is_some_and(|m| !m.get(x, y)) {
             continue;
         }
-        let d = (j as f64 + shift + 0.5 - cur).abs() as f32;
+        // The selected pixel spans [boundary - 1, boundary] on the minor axis.
+        let d = (boundary - 0.5 - cur).abs() as f32;
         let alpha = 1.0 - d * d * (3.0 - 2.0 * d);
         t.px[index] = blender.blend(t.px[index], alpha);
     }
