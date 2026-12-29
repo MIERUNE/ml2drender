@@ -579,6 +579,52 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
   } finally { host.dispose(); }
 }
 
+// The next drag counts its pixels from the same origin, unless the pixel grid changed in between.
+{
+  const canvas = mockCanvas();
+  const start: View = { center: [5, 10], zoom: 5, width: 200, height: 100 };
+  let view = start;
+  let tick: FrameRequestCallback | undefined;
+  const hints: unknown[] = [];
+  const session = {
+    subscribe() { return () => {}; },
+    async render(_time, hint) { hints.push(hint?.panOrigin); return undefined; },
+  } as MapSession;
+  const host = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    getView: () => view, onViewChange(v) { view = v; host.scheduleDraw(); }, inertia: false,
+    scheduleFrame(cb) { tick = cb; return 1; }, cancelFrame() { tick = undefined; },
+  });
+  async function drag() {
+    const pointer = { pointerId: 1, button: 0, clientX: 55, clientY: 55 };
+    const from = view;
+    canvas.dispatch('pointerdown', pointer);
+    canvas.dispatch('pointermove', { ...pointer, clientX: 60.4 });
+    await Promise.resolve();
+    const cb = tick;
+    tick = undefined;
+    cb!(0);
+    const origin = hints.at(-1);
+    await Promise.resolve();
+    canvas.dispatch('pointerup', pointer);
+    await new Promise(done => setTimeout(done));
+    assert.equal(hints.at(-1), undefined, 'rest at the exact view');
+    return { from, origin };
+  }
+  try {
+    assert.deepEqual((await drag()).origin, start);
+    assert.deepEqual((await drag()).origin, start);
+    for (const change of [{ zoom: 6 }, { width: 240 }, { height: 120 }, { pixelRatio: 1.5 }, { zoom: 20 }]) {
+      view = { ...view, ...change };
+      const { from, origin } = await drag();
+      assert.deepEqual(origin, from);
+      assert.deepEqual((await drag()).origin, from);
+    }
+    view = { ...view, center: [100, 10] };
+    const { from, origin } = await drag();
+    assert.deepEqual(origin, from, 'too far to count pixels');
+  } finally { host.dispose(); }
+}
+
 // pixelPan: false draws the exact view throughout a drag.
 {
   const canvas = mockCanvas();

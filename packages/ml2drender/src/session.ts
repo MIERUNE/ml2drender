@@ -145,7 +145,8 @@ export interface PresentedMapStore {
 
 export interface RenderHints {
   /** Start view of an active north-up Mercator drag. Backends may snap motion to whole
-   * output pixels. Omit the hint on release to draw the exact logical center. */
+   * output pixels. Omit the hint on release to draw the exact logical center. A later drag at the
+   * same zoom and size can pass the same view to go on from the pixels of this one. */
   panOrigin?: ReadonlyView;
   /** Draw with a pixel ratio of at most this much, to save time while the map moves. The frame's `width`
    * and `height` get smaller, and its `view` keeps the requested ratio. Omit the hint for a sharp draw. */
