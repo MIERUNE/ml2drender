@@ -222,7 +222,8 @@ export interface RenderOptions {
   signal?: AbortSignal;
 }
 
-/** One atomic layer mutation passed to `MapRenderer.editLayers`. */
+/** One atomic layer mutation passed to `MapRenderer.editLayers`.
+ * @deprecated See `MapRenderer.editLayers`. */
 export type LayerEdit =
   | { type: 'paint'; id: string; property: string; value: unknown }
   | { type: 'layout'; id: string; property: string; value: unknown }
@@ -1019,6 +1020,7 @@ export abstract class BaseMapRenderer {
   /**
    * Replace the style while keeping compatible cached tiles, sprites and glyphs.
    * Throws without altering the current style if the new style is invalid.
+   * @deprecated Create a renderer per style. To change the style of a map on screen, use `createMapSession`.
    */
   async setStyle(style: StyleSpecification): Promise<void> {
     const json = styleJson(style, this.#backend.sourceFilters);
@@ -1029,6 +1031,8 @@ export abstract class BaseMapRenderer {
   /**
    * Apply a batch of layer edits atomically, reusing cached tiles and unaffected layer buckets.
    * Throws without altering the current style if any edit is invalid.
+   * @deprecated To draw variants of a style, read `global-state` in it and pass `globalState` to each render, or create another renderer.
+   * To change the style of a map on screen, use `createMapSession`.
    */
   async editLayers(edits: readonly LayerEdit[]): Promise<void> {
     const json = serializeLayerEdits(edits);
@@ -1039,22 +1043,26 @@ export abstract class BaseMapRenderer {
     return this.#backend.enqueueWrite ? this.#backend.enqueueWrite(write) : write();
   }
 
-  /** Set a layer paint property (`null` restores the default). */
+  /** Set a layer paint property (`null` restores the default).
+   * @deprecated See {@link editLayers}. */
   async setPaintProperty(id: string, property: string, value: unknown): Promise<void> {
     await this.editLayers([{ type: 'paint', id, property, value }]);
   }
 
-  /** Set a layer layout property (`null` restores the default). */
+  /** Set a layer layout property (`null` restores the default).
+   * @deprecated See {@link editLayers}. */
   async setLayoutProperty(id: string, property: string, value: unknown): Promise<void> {
     await this.editLayers([{ type: 'layout', id, property, value }]);
   }
 
-  /** Replace a layer filter (`null` removes it). */
+  /** Replace a layer filter (`null` removes it).
+   * @deprecated See {@link editLayers}. */
   async setFilter(id: string, filter: unknown): Promise<void> {
     await this.editLayers([{ type: 'filter', id, filter }]);
   }
 
-  /** Set inclusive `min` and exclusive `max` zoom bounds on a layer (`null` removes that bound). */
+  /** Set inclusive `min` and exclusive `max` zoom bounds on a layer (`null` removes that bound).
+   * @deprecated See {@link editLayers}. */
   async setLayerZoomRange(id: string, min: number | null, max: number | null): Promise<void> {
     await this.editLayers([{ type: 'zoom-range', id, min, max }]);
   }
