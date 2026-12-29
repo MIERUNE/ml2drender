@@ -603,6 +603,10 @@ impl FrameOutput {
 pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
+    defer_hits: bool,
+    hit_inputs: Vec<query::deferred::Inputs>,
+    /// Whether the camera changed since the last frame.
+    camera_moved: bool,
     #[cfg(feature = "scene-capture")]
     scene_capture: bool,
     #[cfg(feature = "scene-capture")]
@@ -800,6 +804,9 @@ impl Renderer {
             bucket_inputs,
             queries_enabled: false,
             feature_index: None,
+            defer_hits: false,
+            hit_inputs: Vec::new(),
+            camera_moved: false,
             #[cfg(feature = "scene-capture")]
             scene_capture: false,
             #[cfg(feature = "scene-capture")]
@@ -855,6 +862,7 @@ impl Renderer {
 
     /// Replace the style from a precompiled handle, reusing compatible cached resources.
     pub fn set_compiled_style(&mut self, compiled: &CompiledStyle) {
+        self.settle_hits();
         let sprites_changed = self.style.sprites != compiled.style.sprites;
         let glyphs_changed = self.style.glyphs != compiled.style.glyphs;
         if sprites_changed {
@@ -1021,6 +1029,7 @@ impl Renderer {
     }
 
     fn rebuild_transform(&mut self) {
+        self.camera_moved = true;
         self.retained_policy.on_camera_rebuild();
         self.invalidate_frame();
         self.glyphs.invalidate_plan();
@@ -1193,6 +1202,7 @@ impl Renderer {
 
     fn sync_pixel_ratio(&mut self, pixel_ratio: f64) {
         if (pixel_ratio > 1.0) != (self.view.pixel_ratio > 1.0) {
+            self.settle_hits();
             if !self.style.sprites.is_empty() {
                 self.sprites.switch_density(&self.style.sprites, pixel_ratio);
             }
@@ -1215,11 +1225,12 @@ impl Renderer {
     /// key), keeping paint-only updates bucket-warm along with decoded tiles, sprites and glyphs.
     pub fn set_global_state(&mut self, state: Option<expression::GlobalState>) {
         let state = state.filter(|s| s.values().iter().any(|(_, v)| !v.is_null()));
-        let changed: Vec<&str> =
-            expression::GlobalState::changed_keys(self.global_state.as_ref(), state.as_ref()).collect();
-        if changed.is_empty() {
+        if expression::GlobalState::changed_keys(self.global_state.as_ref(), state.as_ref()).next().is_none() {
             return;
         }
+        self.settle_hits();
+        let changed: Vec<&str> =
+            expression::GlobalState::changed_keys(self.global_state.as_ref(), state.as_ref()).collect();
         let intersects = |keys: &BTreeSet<String>| !keys.is_empty() && changed.iter().any(|&k| keys.contains(k));
         let update_projection = intersects(&self.style.projection_state_keys);
         let mut invalidated_layouts: HashMap<&str, hash::HashSet<usize>> = HashMap::default();
@@ -1894,12 +1905,15 @@ impl Renderer {
     ) {
         // The overlap contains pixels, not hits. Index the whole viewport
         // in style order before the symbol pass appends its own records.
-        for (layer, &show) in self.style.layers.iter().zip(visible) {
+        for (i, (layer, &show)) in self.style.layers.iter().zip(visible).enumerate() {
             if show
                 && query::supports_layer(layer.layer_type())
                 && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
             {
-                self.index_vector_layer(index, layer, ctx, src, frame.get(self, name, src), size);
+                let tiles = frame.get(self, name, src);
+                if !index.skip(i) {
+                    self.index_vector_layer(index, layer, ctx, src, tiles, size);
+                }
             }
         }
     }
@@ -2069,6 +2083,9 @@ impl Renderer {
                 base.stop
             }
             Start::Scroll(mut base, scroll, arrived) => {
+                if let Some(idx) = &mut index {
+                    idx.defer = self.can_defer_hits();
+                }
                 let stop = base.stop;
                 self.apply_scroll_base(&mut base, scroll, arrived, &ctx, &mut frame, &visible[..stop], clear);
                 if let Some(idx) = index.as_deref_mut() {
@@ -2115,6 +2132,10 @@ impl Renderer {
                 )
             })
             .map(|_| &mut fade_background);
+        // A saved background keeps the hits below it for the next frames.
+        if let Some(idx) = &mut index {
+            idx.defer = save.is_none() && prepare.is_none() && self.can_defer_hits();
+        }
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
         // neighboring pixels, and splitting fills into two passes would project outline rings twice.
         // Never bake later opaque layers into the snapshot. After resuming, draw
@@ -2298,6 +2319,8 @@ impl Renderer {
         let dems = if retain_after { ctx.take_dem_tiles() } else { Default::default() };
         let query_layers =
             retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(&self.style.layers))).flatten();
+        let hit_inputs =
+            index.as_deref_mut().and_then(|idx| self.defer_hits(idx, (ctx.transform, (w, h), retain_after), frame));
         let mut output = out.unwrap_or(target);
         let margin = view.margin;
         output.finish_clip(clear.is_some());
@@ -2317,6 +2340,7 @@ impl Renderer {
         } else {
             FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
         };
+        self.keep_hit_inputs(hit_inputs);
         self.kept.save_backgrounds(pan, fade_background);
         self.output_space.record_depth(used_depth);
         self.store_feature_index(index);
@@ -2328,6 +2352,7 @@ impl Renderer {
     }
 
     pub(crate) fn store_feature_index(&mut self, index: Option<Box<FeatureIndex>>) {
+        self.camera_moved = false;
         let Some(mut idx) = index else {
             self.feature_index = None;
             return;

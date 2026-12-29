@@ -1,6 +1,7 @@
 //! Tests of whole renderers, by topic. This file has what they share.
 
 mod cameras;
+mod deferred_hits;
 mod exports;
 mod fades;
 mod globe;
