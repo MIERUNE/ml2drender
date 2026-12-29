@@ -25,7 +25,7 @@ use export::union;
 pub use failures::ResourceFailure;
 #[cfg(test)]
 use feature_state::feature_states_eq;
-use feature_state::{FeatureStateKey, MAX_DIRTY_STATES};
+use feature_state::{FeatureStateKey, MAX_DIRTY_CHANGES};
 #[cfg(test)]
 mod frame_bench;
 mod frame_cache;

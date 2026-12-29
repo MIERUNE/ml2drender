@@ -516,7 +516,9 @@ impl Renderer {
         let index = Rc::make_mut(index);
         let dirty = index.commit_update(update);
         let mut patched: Vec<(crate::TileId, usize)> = Vec::new();
-        let mut all_dirty = dirty.had_removals() || dirty.changed_rows().is_empty() || dirty.changed_rows().len() > 8;
+        let mut all_dirty = dirty.had_removals()
+            || dirty.changed_rows().is_empty()
+            || dirty.changed_rows().len() > super::MAX_DIRTY_CHANGES;
         let vector_layers = source.vector_layers.get_mut();
         let tile_rows = source.geojson_tile_rows.get_mut();
         vector_layers.retain(|&(_, t, _), layers| {
