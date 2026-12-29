@@ -313,6 +313,11 @@ impl Renderer {
     /// Move the paint transitions to `now_ms`, or end them. A retained frame shows their previous
     /// step, including the last one of a transition that ends now.
     pub(super) fn step_paint_transitions(&mut self, now_ms: Option<f64>) {
+        // The pixels below the symbols show the previous step too. A pan can keep them without a
+        // retained frame.
+        if !self.paint_transitions.animated_layers().is_empty() {
+            self.pan_background = None;
+        }
         let animated = match &self.retained_frame {
             Some(_) => self.paint_transitions.animated_layers().clone(),
             None => Default::default(),
