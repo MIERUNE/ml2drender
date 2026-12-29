@@ -1968,6 +1968,12 @@ fn pixel_pan_keeps_the_background_when_a_new_tile_only_needs_glyphs() {
 /// Vector tiles arrive during a drag in any order, next to parents, children and slices that stand in for them.
 #[test]
 fn pixel_pans_while_tiles_load_match_full_redraws() {
+    for defer in [false, true] {
+        check_pan_during_delivery(defer);
+    }
+}
+
+fn check_pan_during_delivery(defer: bool) {
     let polygon = |ty, path: &[[i32; 2]]| mvt::Feature {
         ty,
         id: Some(mvt::FeatureId::Mvt(1)),
@@ -2022,6 +2028,9 @@ fn pixel_pans_while_tiles_load_match_full_redraws() {
             r
         };
         let (mut r, mut reference) = (make(), make());
+        if defer {
+            r.defer_feature_hits();
+        }
         let mut waiting: Vec<String> = Vec::new();
         let mut random = 7_u32;
         let mut next = |n: u32| {
@@ -2070,7 +2079,12 @@ fn pixel_pans_while_tiles_load_match_full_redraws() {
             assert_eq!(pending, fading);
             assert!(pixels == expected, "maxzoom {maxzoom}, ratio {ratio}, step {step}");
             let query = r#"{"bounds":[0,0,420,300]}"#;
-            let hits = |r: &mut Renderer| r.take_feature_index().unwrap().query_json(query).unwrap();
+            let hits = |r: &mut Renderer| {
+                let mut index = r.take_feature_index().unwrap();
+                r.settle_hits();
+                index.complete();
+                index.query_json(query).unwrap()
+            };
             assert_eq!(hits(&mut r), hits(&mut reference), "step {step}");
             loads += usize::from(loading);
             reused += usize::from(loading && r.probe.path.get() == frame_bench::FramePath::Pan);
@@ -2185,6 +2199,12 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
 
 #[test]
 fn the_next_pixel_pan_goes_on_from_the_resting_background() {
+    for queryable in [false, true] {
+        check_resting_drag(queryable);
+    }
+}
+
+fn check_resting_drag(queryable: bool) {
     let origin = symbol_pan_view(0., 0.).center;
     let pan = |r: &mut Renderer, x: i32| r.set_pixel_pan(symbol_pan_view(x as f64 + 0.3, 0.), origin, [x, 0]);
     let rest = |r: &mut Renderer, x: f64| r.set_view(symbol_pan_view(x, 0.));
@@ -2219,6 +2239,12 @@ fn the_next_pixel_pan_goes_on_from_the_resting_background() {
     ];
     for (name, between, end, reused) in cases {
         let mut pair = [symbol_pan_renderer(), symbol_pan_renderer()];
+        if queryable {
+            for r in &mut pair {
+                r.enable_feature_queries();
+            }
+            pair[0].defer_feature_hits();
+        }
         let mut time = 0.;
         let mut step = |change: Move| {
             pair.iter_mut().for_each(&change);
@@ -2226,9 +2252,21 @@ fn the_next_pixel_pan_goes_on_from_the_resting_background() {
             time += 16.;
             let [kept, full] = pair.each_mut().map(|r| r.render_frame_ms(0, Some(time), 180.).unwrap());
             assert!(kept == full, "{name} at {time}");
+            if queryable {
+                let [kept, full] = pair.each_mut().map(|r| {
+                    let mut index = r.take_feature_index().unwrap();
+                    r.settle_hits();
+                    index.complete();
+                    index
+                });
+                for req in [r#"{"bounds":[0,0,128,96]}"#, r#"{"bounds":[56,48,56,48]}"#] {
+                    assert_eq!(kept.query_json(req).unwrap(), full.query_json(req).unwrap(), "{name} at {time}");
+                }
+            }
             pair[0].probe.path.get()
         };
-        for x in [0, 2, 4] {
+        let steps: &[i32] = if queryable { &[0, 1, 2, 3, 4] } else { &[0, 2, 4] };
+        for &x in steps {
             step(&|r| pan(r, x));
         }
         for change in between {
@@ -2976,4 +3014,173 @@ fn picking_deltas_match_fresh_draws_across_a_rebuild() {
     // Tiles overlap here, so a feature has four rows and the base is rebuilt every fifth step.
     assert!(patched >= 20, "patched {patched} of 30 steps");
     assert!(bases.len() >= 2, "never rebuilt the base");
+}
+
+#[test]
+fn padded_query_pan_preserves_hits_at_edges_and_older_snapshots() {
+    let style = r#"{"version":8,"sources":{"s":{"type":"geojson","maxzoom":0,"data":{
+        "type":"FeatureCollection","features":[
+        {"type":"Feature","id":4,"properties":{},"geometry":{"type":"Point","coordinates":[-63,0]}},
+        {"type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[60,0]}},
+        {"type":"Feature","id":2,"properties":{},"geometry":{"type":"LineString","coordinates":[[-60,-30],[-60,30]]}},
+        {"type":"Feature","id":3,"properties":{},"geometry":{"type":"Polygon","coordinates":[[[-9,-9],[9,-9],[9,9],[-9,9],[-9,-9]]]}}
+        ]}}},"layers":[
+        {"id":"area","type":"fill","source":"s","filter":["==","$type","Polygon"]},
+        {"id":"road","type":"line","source":"s","filter":["==","$type","LineString"],"paint":{
+            "line-width":["case",["boolean",["feature-state","hover"],false],18,6] }},
+        {"id":"dot","type":"circle","source":"s","filter":["==","$type","Point"],"paint":{"circle-radius":3}}]}"#;
+    let whole = r#"{"bounds":[0,0,160,120]}"#;
+    for pixel_ratio in [1., 1.25, 1.5, 2.] {
+        let initial = View {
+            center: [0., 0.],
+            zoom: 0.,
+            width: 160,
+            height: 120,
+            bearing: 0.,
+            pixel_ratio,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(style, initial).unwrap();
+        r.enable_feature_queries();
+        r.defer_feature_hits();
+        let mut saved = Vec::new();
+        let mut prev = None;
+        let mut shared = 0;
+        for (i, x) in [0, 1, 2, 3, 6, 8, 13, 17, 22, 26, 30, 20, 8, 0, -5, -10, -20, -30].into_iter().enumerate() {
+            let view = View { center: [f64::from(x) * 360. / (512. * pixel_ratio), 0.], ..initial };
+            let mut fresh = Renderer::new(style, view).unwrap();
+            fresh.enable_feature_queries();
+            for renderer in [&mut r, &mut fresh] {
+                renderer.set_pixel_pan(view, initial.center, [x, 0]);
+            }
+            let time = Some(i as f64 * 16.);
+            assert!(r.render_frame_ms(0, time, 180.).unwrap().0 == fresh.render_frame_ms(0, time, 180.).unwrap().0);
+            let mut index = r.take_feature_index().unwrap();
+            r.settle_hits();
+            index.complete();
+            let expected = fresh.take_feature_index().unwrap();
+            for req in
+                [whole, r#"{"bounds":[0,0,5,120]}"#, r#"{"bounds":[155,0,160,120]}"#, r#"{"bounds":[80,60,80,60]}"#]
+            {
+                assert_eq!(
+                    index.query_json(req).unwrap(),
+                    expected.query_json(req).unwrap(),
+                    "dpr {pixel_ratio} x {x} {req}"
+                );
+            }
+            let current = index.test_layer("area").unwrap();
+            if prev.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, current)) {
+                shared += 1;
+            }
+            prev = Some(current.clone());
+            saved.push((index, expected.query_json(whole).unwrap()));
+        }
+        assert!(shared > 5, "no reuse at DPR {pixel_ratio}");
+        // A size edit after a pan must not mix the padded layers with a
+        // viewport-space index, even for layers unaffected by the edit.
+        let mut fresh = Renderer::new(style, initial).unwrap();
+        fresh.enable_feature_queries();
+        fresh.set_pixel_pan(r.view, initial.center, [-30, 0]);
+        for renderer in [&mut r, &mut fresh] {
+            renderer.set_feature_states_json(Some(r#"[{"source":"s","id":2,"state":{"hover":true}}]"#)).unwrap();
+        }
+        assert!(r.render_frame_ms(0, Some(320.), 0.).unwrap().0 == fresh.render_frame_ms(0, Some(320.), 0.).unwrap().0);
+        let mut actual = r.take_feature_index().unwrap();
+        r.settle_hits();
+        actual.complete();
+        let expected = fresh.take_feature_index().unwrap();
+        for req in [whole, r#"{"bounds":[80,60,80,60]}"#, r#"{"bounds":[0,0,10,120]}"#] {
+            assert_eq!(actual.query_json(req).unwrap(), expected.query_json(req).unwrap());
+        }
+        for (index, ref_hits) in saved {
+            assert_eq!(index.query_json(whole).unwrap(), ref_hits);
+        }
+    }
+}
+
+#[test]
+fn deferred_pan_shares_geometry_but_not_symbol_placement() {
+    let mut r = symbol_pan_renderer();
+    let mut reference = symbol_pan_renderer();
+    r.enable_feature_queries();
+    r.defer_feature_hits();
+    reference.enable_feature_queries();
+    let origin = symbol_pan_view(0., 0.).center;
+    let mut saved = Vec::new();
+    let mut shared = 0;
+    let mut previous = None;
+    for (i, x) in [0, 4, 8, 12, 20, 0, -8, -16, -32, 0, 48, 90, 124, 132, 138, 124, 72, 19, 0].into_iter().enumerate() {
+        let v = symbol_pan_view(x as f64, 0.);
+        for renderer in [&mut r, &mut reference] {
+            renderer.set_pixel_pan(v, origin, [x, 0]);
+        }
+        reference.kept = Default::default();
+        let time = Some(i as f64 * 16.);
+        assert!(r.render_frame_ms(0, time, 180.).unwrap() == reference.render_frame_ms(0, time, 180.).unwrap());
+        let mut index = r.take_feature_index().unwrap();
+        let expected = reference.take_feature_index().unwrap();
+        if i % 5 != 0 {
+            r.settle_hits();
+            index.complete();
+            let current = index.test_layer("dot").unwrap();
+            if let Some((old, symbol)) = &previous {
+                if std::sync::Arc::ptr_eq(old, current) {
+                    shared += 1;
+                }
+                if let Some(now) = index.test_layer("top") {
+                    assert!(!std::sync::Arc::ptr_eq(symbol, now));
+                }
+            }
+            previous = index.test_layer("top").map(|l| (current.clone(), l.clone()));
+        }
+        saved.push((index, expected));
+    }
+    assert!(shared >= 3, "only {shared} reuses");
+    r.settle_hits();
+    drop(r);
+    let mut saw_symbol = false;
+    for (mut index, expected) in saved {
+        index.complete();
+        for x in 0..=128 {
+            let req = format!(r#"{{"bounds":[{x},48,{x},48]}}"#);
+            let hits = expected.query_json(&req).unwrap();
+            saw_symbol |= hits.contains("top");
+            assert_eq!(index.query_json(&req).unwrap(), hits);
+        }
+    }
+    assert!(saw_symbol);
+}
+
+#[test]
+fn pan_only_adds_a_border_for_repeated_nearby_queries() {
+    let mut r = symbol_pan_renderer();
+    r.enable_feature_queries();
+    r.defer_feature_hits();
+    let origin = symbol_pan_view(0., 0.).center;
+    // The 192-device-pixel height allows a 32-pixel border.
+    for (i, (x, query, padded)) in [
+        (0, false, false),
+        (4, false, false),
+        (8, false, false),
+        (12, true, false),
+        (56, true, false),
+        (60, true, true),
+        (64, false, true),
+        (112, true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        r.set_pixel_pan(symbol_pan_view(x as f64, 0.), origin, [x, 0]);
+        r.render_frame_ms(0, Some(i as f64 * 16.), 180.).unwrap();
+        let mut index = r.take_feature_index().unwrap();
+        if query {
+            assert!(index.awaits_hits());
+            r.settle_hits();
+            index.complete();
+        }
+        let cache = r.kept.pan().and_then(|b| b.pan_hits.as_ref());
+        assert_eq!(cache.is_some_and(|c| c.is_padded()), padded, "x {x}");
+    }
 }

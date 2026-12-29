@@ -683,6 +683,9 @@ impl Renderer {
             self.glyphs.invalidate_plan();
         }
         if let Some(mut pan) = pan {
+            if changed {
+                pan.pan_hits = None;
+            }
             pan.arrived.extend(arrived);
             self.kept.keep_pan(pan);
         }

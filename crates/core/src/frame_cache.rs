@@ -102,10 +102,16 @@ impl KeptPixels {
         }
     }
 
+    /// Temporarily detach the background while settling queries. This must
+    /// preserve resting pixels even if the current view is not a drag.
+    pub(super) fn take_pan(&mut self) -> Option<Box<PanBackground>> {
+        self.pan.take()
+    }
+
     /// The background of a drag that is going on or resting. Other pans keep theirs only
     /// until something changes.
     pub(super) fn take_drag(&mut self, transform: &Transform) -> Option<Box<PanBackground>> {
-        self.pan.take().filter(|b| transform.pan.is_some() || b.resting.is_some())
+        self.take_pan().filter(|b| transform.pan.is_some() || b.resting.is_some())
     }
 
     /// Keep the background of a drag across a delivery that only changed the tiles it recorded.
@@ -334,6 +340,7 @@ impl Renderer {
                     })
                     .unwrap_or_else(|| {
                         Box::new(PanBackground {
+                            pan_hits: None,
                             stop,
                             pixels: Vec::new(),
                             pending: Some(Scroll::new(shift)),
@@ -505,6 +512,7 @@ mod tests {
                 _reservation: OutputReservation::acquire().unwrap(),
             });
             r.kept.pan = Some(Box::new(PanBackground {
+                pan_hits: None,
                 stop: 0,
                 pixels: vec![[0; 4]],
                 pending: None,
