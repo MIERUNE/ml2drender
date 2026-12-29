@@ -9,6 +9,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, type LayerEdit, MapRenderer, type RenderedImage, type SessionOptions, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from './camera.ts';
+import { checkDownloads } from './download-fuzz.ts';
 import { checkResourceErrors } from './resource-errors.ts';
 import { checkSession } from './session.ts';
 import { checkTransitions } from './transitions.ts';
@@ -54,6 +55,7 @@ await checkSession(complete);
   }
 }
 await checkTransitions(complete);
+await checkDownloads((style, options) => MapRenderer.init(style, { ...options, wasm }));
 await checkResourceErrors((style, options) => MapRenderer.init(style, { ...options, wasm }), complete);
 
 // A picture beyond the 2 GiB of one Wasm allocation is rejected before it can crash the instance.

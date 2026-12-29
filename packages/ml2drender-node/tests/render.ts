@@ -8,12 +8,14 @@ import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, MapRenderer, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from '../../ml2drender/tests/camera.ts';
+import { checkDownloads } from '../../ml2drender/tests/download-fuzz.ts';
 import { checkResourceErrors } from '../../ml2drender/tests/resource-errors.ts';
 import { checkSession } from '../../ml2drender/tests/session.ts';
 import { checkSourceFilters } from '../../ml2drender/tests/source-filters.ts';
 
 await checkCamera(createMapSession(), transformMercatorView, fitMercatorBounds, createMercatorMotion);
 await checkSession(createMapSession);
+await checkDownloads(MapRenderer.init);
 await checkResourceErrors(MapRenderer.init, createMapSession);
 await checkSourceFilters({ init: MapRenderer.init, createMapSession });
 

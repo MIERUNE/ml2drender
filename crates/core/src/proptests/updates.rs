@@ -126,7 +126,8 @@ proptest! {
         let mut states = json!([]).to_string();
         let mut edited = open(&model, view);
         draw(&mut edited);
-        for (upsert, remove, next_view, selected, check) in steps {
+        let last = steps.len() - 1;
+        for (i, (upsert, remove, next_view, selected, check)) in steps.into_iter().enumerate() {
             edited.update_geojson("s", &upsert, &remove).unwrap();
             apply(&mut model, &upsert, &remove);
             if let Some(next) = next_view {
@@ -137,8 +138,8 @@ proptest! {
                 states = json!([{"source": "s", "id": id, "state": {"s": true}}]).to_string();
                 edited.set_feature_states_json(Some(&states)).unwrap();
             }
-            // Skipped checks let several edits accumulate before a draw.
-            if check {
+            // Batch intermediate edits, but always compare the final state.
+            if check || i == last {
                 let mut fresh = open(&model, view);
                 fresh.set_feature_states_json(Some(&states)).unwrap();
                 let (actual, expected) = (draw(&mut edited), draw(&mut fresh));
