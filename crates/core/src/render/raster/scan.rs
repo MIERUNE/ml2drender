@@ -280,6 +280,38 @@ pub struct Scan {
     cuts: Vec<(i64, i32)>,
 }
 
+const SCAN_LIMIT: f64 = (1 << 20) as f64;
+
+/// At integer zoom a Mercator tile often has a common subpixel translation
+/// from the latitude round trip. Even a vertex almost on a pixel center is
+/// safe when both products in every triangle edge test are exact.
+///
+/// Coordinates below 2^20 with at most 32 fractional bits subtract exactly.
+/// On a translated 1/16-pixel grid each edge delta has at most 4 fractional
+/// bits. Its product with a center offset inside the polygon bounds thus has
+/// at most 36 fractional bits and magnitude at most width * height. Keep it
+/// within the 53 bits of an f64 significand. Never snap a vertex to the grid.
+fn exact_edge_products(points: &[[f64; 2]]) -> bool {
+    const SCALE: f64 = (1u64 << 32) as f64;
+    const GRID: f64 = 16.0; // 8192 tile units per 512 pixels
+    const MAX_AREA: f64 = (1u64 << f64::MANTISSA_DIGITS) as f64 / (SCALE * GRID);
+    let [x0, y0] = points[0];
+    let (mut left, mut right, mut top, mut bottom) = (x0, x0, y0, y0);
+    let fits = |v: f64, origin: f64| {
+        v.abs() < SCAN_LIMIT && (v * SCALE).fract() == 0.0 && ((v - origin) * GRID).fract() == 0.0
+    };
+    for &[x, y] in points {
+        if !fits(x, x0) || !fits(y, y0) {
+            return false;
+        }
+        left = left.min(x);
+        right = right.max(x);
+        top = top.min(y);
+        bottom = bottom.max(y);
+    }
+    (right - left) * (bottom - top) <= MAX_AREA
+}
+
 impl Scan {
     /// Calls `f(y, x0, x1, count)` for the pixels of each row that the triangles behind `outline` cover:
     /// `Setup::runs` of each of them, with the number of covering triangles. `outline` is
@@ -290,8 +322,8 @@ impl Scan {
     /// share decide nothing: the two triangles of one get exactly negated values. A triangle
     /// also tests the lines of its edges beyond their ends, which only matters, through rounding,
     /// for a pixel center next to a corner. Returns false, having called nothing, if a corner is
-    /// that close to a center without being on it (where the tests are exact), or too far away
-    /// for this bound on the rounding to hold: draw the triangles then.
+    /// that close to a center without an exact edge test, or too far away for this bound on the
+    /// rounding to hold. The caller then draws the triangles.
     pub fn runs(
         &mut self,
         clip: [usize; 4],
@@ -299,16 +331,18 @@ impl Scan {
         outline: &[[u32; 2]],
         mut f: impl FnMut(usize, usize, usize, usize),
     ) -> bool {
-        const LIMIT: f64 = (1 << 20) as f64;
         const NEAR: f64 = 1e-6;
         for q in p {
             // Not NaN either.
-            if !(q[0].abs() < LIMIT && q[1].abs() < LIMIT) {
+            if !(q[0].abs() < SCAN_LIMIT && q[1].abs() < SCAN_LIMIT) {
                 return false;
             }
             let (dx, dy) = ((q[0] - q[0].floor() - 0.5).abs(), (q[1] - q[1].floor() - 0.5).abs());
             if dx < NEAR && dy < NEAR && (dx != 0.0 || dy != 0.0) {
-                return false;
+                if !exact_edge_products(p) {
+                    return false;
+                }
+                break;
             }
         }
         self.edges.clear();
