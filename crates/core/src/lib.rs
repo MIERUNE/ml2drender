@@ -50,6 +50,8 @@ pub use isolated::IsolatedRenderer;
 pub use label_reports::{Blocker, LabelOutcome, LabelReport};
 mod mvt;
 mod pbf;
+mod png_encode;
+pub use png_encode::encode_png;
 mod projection;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod proptests;
@@ -203,25 +205,6 @@ pub struct View {
 /// The finest zoom of the tiles behind a projected view that shows nothing but a polar cap.
 const POLAR_CAP_ZOOM: i32 = 4;
 const ZOOM_LEVELS_TO_OVERSCALE: u8 = 4;
-
-/// Lossless PNG of row-major RGBA8 pixels, e.g. the output of [`Renderer::render`].
-pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    let mut encode = || -> Result<(), png::EncodingError> {
-        let mut encoder = png::Encoder::new(&mut bytes, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        // Encoding is on the request's CPU budget; favor speed over minimum file size. `Fastest` is
-        // `Fast`'s deflate with the Up filter instead of trying all five per row: about 3 times faster
-        // in WASM, with files within ±10% (smaller for map tiles).
-        encoder.set_compression(png::Compression::Fastest);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(rgba)?;
-        writer.finish()
-    };
-    encode().map_err(|e| Error::ImageEncoding(e.to_string()))?;
-    Ok(bytes)
-}
 
 /// Lossless WebP of row-major RGBA8 pixels, e.g. the output of [`Renderer::render`].
 pub fn encode_webp(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
