@@ -71,7 +71,7 @@ impl Scene {
 }
 
 fn packed(r: &Renderer) -> bool {
-    let buckets = r.sources["s"].buckets.borrow();
+    let buckets = r.sources["s"].buckets().unwrap().borrow();
     let tile = buckets.values().next().unwrap().borrow();
     let bucket = tile.values().find_map(|b| b.downcast_ref::<LineBucket>()).unwrap();
     let geom = bucket.geom.borrow();
