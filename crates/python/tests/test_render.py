@@ -139,6 +139,20 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(near.attributions, (points, ml2drender.Attribution("other", html)))
         self.assertEqual(far.attributions, (points,))
 
+    async def test_render_encoded(self):
+        renderer = ml2drender.MapRenderer(STYLE, load)
+        tile = ml2drender.Tile(5, 28, 12, 32)
+        view = ml2drender.View((140, 37), 5, 32, 24)
+        self.assertEqual(await renderer.render_encoded(tile, "png"), await (await renderer.render_tile(tile)).to_png())
+        image = await renderer.render_view(view)
+        self.assertEqual(await renderer.render_encoded(view, {"jpeg": 79.5}), await image.to_jpeg(80))
+        ellipsoid = {"semi_major_axis": 6378137, "inverse_flattening": 298.257223563}
+        crs = renderer.projected(ml2drender.Crs({"type": "GeographicCRS", "datum": {"ellipsoid": ellipsoid}}))
+        box = ml2drender.ProjectedBox((130, 32, 150, 42), 64)
+        self.assertEqual(await crs.render_encoded(box, "webp"), await (await crs.render(box)).to_webp())
+        with self.assertRaises(ValueError):
+            await renderer.render_encoded(tile, {"jpeg": math.nan})
+
     async def test_render_tile(self):
         renderer = ml2drender.MapRenderer(STYLE, load)
         image = await renderer.render_tile(ml2drender.Tile(5, 28, 12, pixel_ratio=2))

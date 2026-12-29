@@ -34,6 +34,8 @@ const view = await renderer.renderView({ center: [139.767, 35.681], zoom: 5, wid
 const png = await tile.toPng(); // or toWebp(), toJpeg(80); raw RGBA in tile.data
 ```
 
+For a static file, `await renderer.renderEncoded({ z: 5, x: 28, y: 12 }, 'png')` returns the bytes. It also accepts a camera or box and works on `renderer.projected(crs)`. The formats are `'png'`, `'webp'` and `{ jpeg: 85 }`. Node runs the draw and encoder on the thread pool.
+
 Everything else (`render`, `projected(crs)` with `render` / `renderTile` / `renderView` / `getTile` / `toStyle`, the options and the types) is the [JavaScript API](https://github.com/Kanahiro/ml2drender#javascript-api) of `@ml2drender/wasm`.
 
 ## Migrating from 0.7

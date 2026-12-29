@@ -1346,6 +1346,15 @@ pub unsafe extern "C" fn projection_free(p: *mut Projection) {
 pub unsafe extern "C" fn renderer_free(r: *mut Renderer) {
     // The host has copied the last result. Release it before the next renderer allocates its style.
     set_out(Vec::new());
+    unsafe { renderer_free_keep_output(r) };
+}
+
+/// Release a disposable renderer before encoding the pixels owned by OUT.
+///
+/// # Safety
+/// Same as `renderer_free`. The host must consume or clear OUT afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_free_keep_output(r: *mut Renderer) {
     let mut renderer = unsafe { Box::from_raw(r) };
     // An index may outlive the renderer, so finish its hits first.
     renderer.settle_hits();
@@ -1416,6 +1425,9 @@ mod tests {
             assert_eq!(renderer_render_frame_ms(&mut r, 0.0, f64::NAN, 0.0), 1);
             assert_eq!(out_ptr(), reused);
             assert_eq!(bytes(out_ptr(), out_len()), moved);
+            renderer_free_keep_output(Box::into_raw(Box::new(r)));
+            assert_eq!(encode_png(reused, out_len(), 64, 64), 1);
+            assert_eq!(bytes(out_ptr(), out_len()), ml2drender::encode_png(&moved, 64, 64).unwrap());
             clear_out();
         }
     }

@@ -30,6 +30,7 @@
     "test:render:wasm": "node scripts/prepare-mlt.mjs && cargo build --locked -p ml2drender-cli --profile wasm --target wasm32-wasip1 && node scripts/render-wasm.ts",
     "test:libm4": "node scripts/check-libm4.ts",
     "bench": "node scripts/bench.ts",
+    "bench:encoded": "node scripts/bench-encoded.ts",
     "bench:continuous": "node scripts/bench-continuous.ts",
     "bench:browser": "node examples/browser/replay/run-experience.mjs",
     "demo": "pnpm build:wasm && pnpm --filter demo-browser dev",

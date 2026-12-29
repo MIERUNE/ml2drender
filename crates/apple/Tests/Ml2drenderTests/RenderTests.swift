@@ -90,6 +90,8 @@ final class RenderTests: XCTestCase {
         XCTAssert(pixels.contains(white))  // background
         XCTAssert(pixels.contains(red))  // the circle
         let png = try await image.pngData()
+        let encoded = try await renderer.renderEncoded(Tile(z: 5, x: 28, y: 12, pixelRatio: 2), format: .png)
+        XCTAssertEqual(encoded, png)
         XCTAssertEqual(Array(png.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
         let webp = try await image.webpData()
         XCTAssertEqual(Array(webp[8..<12]), Array("WEBP".utf8))
@@ -323,6 +325,9 @@ final class RenderTests: XCTestCase {
         let crs = try renderer.projected(Crs(projjson: longlat))
         let box = ProjectedBox(minX: 130, minY: 32, maxX: 150, maxY: 42, size: 64, pixelRatio: 2)
         var image = try await crs.render(box)
+        let encoded = try await crs.renderEncoded(box, format: .jpeg(quality: 79.5))
+        let jpeg = try await image.jpegData(quality: 80)
+        XCTAssertEqual(encoded, jpeg)
         XCTAssertEqual([image.width, image.height, image.data.count], [128, 64, 128 * 64 * 4])
         XCTAssertEqual(at(image, 64, 32), red)
         XCTAssertEqual(at(image, 0, 0), white)

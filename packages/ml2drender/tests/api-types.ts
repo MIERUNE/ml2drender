@@ -113,6 +113,10 @@ async function projectedPngs(renderer: MapRenderer): Promise<Uint8Array<ArrayBuf
   // The same camera as `renderer.renderView`.
   const view: Parameters<MapRenderer['renderView']>[0] = { center: [139.76, 35.68], zoom: 4, width: 512, height: 512 };
   const camera = await utmRenderer.renderView(view);
+  const encoded: Uint8Array<ArrayBuffer> = await utmRenderer.renderEncoded(view, { jpeg: 85 });
+  void encoded;
+  // @ts-expect-error JPEG requires a quality.
+  await renderer.renderEncoded(view, 'jpeg');
   return Promise.all([box.toPng(), tile.toWebp(), tile.toJpeg(80), camera.toPng()]);
 }
 

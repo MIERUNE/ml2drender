@@ -204,6 +204,14 @@ export interface FeatureState {
   state: Record<string, unknown>;
 }
 
+/** Output of a static render. JPEG quality is rounded and clamped to 1–100, as in `RenderedImage.toJpeg`. */
+export type ImageFormat = 'png' | 'webp' | { jpeg: number };
+
+function jpeg(quality: number): ImageFormat {
+  if (!Number.isFinite(quality)) throw new RangeError('quality must be finite');
+  return { jpeg: Math.min(100, Math.max(1, Math.round(quality))) };
+}
+
 /** Per-render state overrides (`["global-state", ...]` and `["feature-state", ...]`) and cancellation. */
 export interface RenderOptions {
   /** Values for `["global-state", key]`; omitted keys fall back to the style's `state` defaults. */
@@ -223,6 +231,8 @@ export type LayerEdit =
 
 /** A `MapRenderer` drawing in a CRS (see `MapRenderer.projected`). */
 export interface ProjectedRenderer {
+  /** Draw a tile, camera or box in this CRS and return an owned copy of the encoded file. */
+  renderEncoded(target: Tile | View | ProjectedBox, format: ImageFormat, options?: RenderOptions): Promise<Uint8Array<ArrayBuffer>>;
   /** The CRS given to `MapRenderer.projected`. */
   readonly crs: Crs;
   /** Fetch required resources and return a new RGBA image of `box.bbox` (CRS units). */
@@ -481,7 +491,7 @@ export interface StyleValidator {
 /** Image encoding of rendered RGBA pixels. */
 export interface ImageEncoder {
   /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
-  encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>>;
+  encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: ImageFormat): Promise<Uint8Array<ArrayBuffer>>;
 }
 
 /** Style, edit, and image mutations on a live renderer backend. */
@@ -502,6 +512,8 @@ export interface StyleMutator {
 
 /** Rendering, tile export, and lifecycle operations on a backend. */
 export interface RenderDriver {
+  /** Encode the draw in place on backends where reading RGBA back is expensive. */
+  renderEncoded?(view: CoreView | CoreBox, format: ImageFormat, state: CoreState, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
   /** The view's RGBA pixels, after loading the resources it needs. */
   render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult>;
   /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
@@ -1053,10 +1065,33 @@ export abstract class BaseMapRenderer {
 
   /** `renderView` of a longitude/latitude box, `box.size` CSS pixels on the long side. */
   async render(box: LngLatBox, options?: RenderOptions): Promise<RenderedImage> {
+    return this.renderView(this.#boxView(box), options);
+  }
+
+  #boxView(box: LngLatBox): View {
     const [west, south, east, north] = box.bbox;
     const camera = this.#backend.fitLngLat(west, south, east, north, longSide(box.size));
     if (!camera) throw new RangeError('bbox must be [west, south, east, north] with a non-empty area');
-    return this.renderView(cameraView(camera, box), options);
+    return cameraView(camera, box);
+  }
+
+  /** Draw a tile, camera or longitude/latitude box directly to PNG, WebP or JPEG bytes. */
+  async renderEncoded(target: Tile | View | LngLatBox, format: ImageFormat, options?: RenderOptions): Promise<Uint8Array<ArrayBuffer>> {
+    const view = 'z' in target ? coreView(tileView(this.#backend, target), true)
+      : coreView('bbox' in target ? this.#boxView(target) : target, false);
+    return this.#encode(view, format, options);
+  }
+
+  async #encode(view: CoreView | CoreBox, format: ImageFormat, options?: RenderOptions) {
+    if (format !== 'png' && format !== 'webp') {
+      if (!format || typeof format !== 'object' || !('jpeg' in format)) throw new TypeError('expected png, webp or { jpeg: quality }');
+      format = jpeg(format.jpeg);
+    }
+    const state = coreState(options);
+    if (this.#backend.renderEncoded) return this.#backend.renderEncoded(view, format, state, options?.signal);
+    const { bytes } = await this.#backend.render(view, state, options?.signal);
+    const { width, height } = pixelSize(view);
+    return this.#backend.encode(bytes, width, height, format);
   }
 
   /** This renderer drawing in `crs`, on its tile grid. Resources fetched for one CRS serve the others too. */
@@ -1072,29 +1107,36 @@ export abstract class BaseMapRenderer {
       if (![z, x, y].every(isUint32)) throw new RangeError('z, x and y must be non-negative integers');
       return backend.tileMatrix(projjson, grid, z, x, y);
     };
-    const render = async (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options), options?.signal);
+    const boxView = (box: ProjectedBox): SizedBox => {
+      const { bbox, pixelRatio, margin } = box;
+      if ((box.size === undefined) === (box.width === undefined && box.height === undefined)) {
+        throw new TypeError('a box takes either size, or width and height');
+      }
+      const [width, height] = box.size === undefined ? [box.width, box.height] : fitProjected(backend, bbox, box.size);
+      return { bbox, width, height, pixelRatio, margin };
+    };
+    const tileBox = ({ tileSize = 256, pixelRatio, margin, ...zxy }: Tile): SizedBox => {
+      if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
+      const { bbox, aspect } = tile(zxy);
+      return { bbox, width: tileSize, height: Math.max(1, Math.round(tileSize * aspect)), pixelRatio, margin, tiled: true };
+    };
+    const cameraBox = ({ center: [lng, lat], zoom, bearing = 0, width, height, pixelRatio, margin }: View): SizedBox => {
+      if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
+      const [x, y] = backend.forward(projjson, lng, lat);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');
+      unitAtZoomZero ??= tile({ z: 0, x: 0, y: 0 }).unit;
+      const bbox = backend.cameraBbox(x, y, zoom, unitAtZoomZero, width, height);
+      return { bbox, bearing, width, height, pixelRatio, margin };
+    };
+    const render = (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options), options?.signal);
     return {
       crs,
-      render: async (box, options) => {
-        const { bbox, pixelRatio, margin } = box;
-        if ((box.size === undefined) === (box.width === undefined && box.height === undefined)) {
-          throw new TypeError('a box takes either size, or width and height');
-        }
-        const [width, height] = box.size === undefined ? [box.width, box.height] : fitProjected(backend, bbox, box.size);
-        return render({ bbox, width, height, pixelRatio, margin }, options);
-      },
-      renderTile: async ({ tileSize = 256, pixelRatio, margin, ...zxy }, options) => {
-        if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
-        const { bbox, aspect } = tile(zxy);
-        return render({ bbox, width: tileSize, height: Math.max(1, Math.round(tileSize * aspect)), pixelRatio, margin, tiled: true }, options);
-      },
-      renderView: async ({ center: [lng, lat], zoom, bearing = 0, width, height, pixelRatio, margin }, options) => {
-        if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
-        const [x, y] = backend.forward(projjson, lng, lat);
-        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');
-        unitAtZoomZero ??= tile({ z: 0, x: 0, y: 0 }).unit;
-        const bbox = backend.cameraBbox(x, y, zoom, unitAtZoomZero, width, height);
-        return render({ bbox, bearing, width, height, pixelRatio, margin }, options);
+      render: async (box, options) => render(boxView(box), options),
+      renderTile: async (target, options) => render(tileBox(target), options),
+      renderView: async (view, options) => render(cameraBox(view), options),
+      renderEncoded: async (target, format, options) => {
+        const view = 'z' in target ? tileBox(target) : 'bbox' in target ? boxView(target) : cameraBox(target);
+        return this.#encode(coreBox(projjson, view), format, options);
       },
       project: ([lng, lat]) => {
         if (!Number.isFinite(lng) || !Number.isFinite(lat)) throw new RangeError('lng and lat must be finite');
@@ -1131,10 +1173,7 @@ export function renderedImage(backend: ImageEncoder, view: CoreView | CoreBox, r
     width, height, data, isLoading, isFading, attributions: result.attributions,
     toPng: async () => backend.encode(bytes, width, height, 'png'),
     toWebp: async () => backend.encode(bytes, width, height, 'webp'),
-    toJpeg: async (quality) => {
-      if (!Number.isFinite(quality)) throw new RangeError('quality must be finite');
-      return backend.encode(bytes, width, height, { quality: Math.min(100, Math.max(1, Math.round(quality))) });
-    },
+    toJpeg: async (quality) => backend.encode(bytes, width, height, jpeg(quality)),
   };
 }
 

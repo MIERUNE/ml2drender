@@ -15,7 +15,7 @@ import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
   fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
-  type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention, warnFailure,
+  type FeatureIndex, type FrameOptions, type ImageFormat, type ScreenCamera, type TileRetention, warnFailure,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
 import type { StyleEdit } from '../../ml2drender/src/snapshot.ts';
@@ -47,7 +47,7 @@ export type {
 } from '../../ml2drender/src/query.ts';
 
 export type {
-  Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
+  Crs, FeatureState, ImageFormat, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
   QuadTileMatrixSet, ReadonlyView, RenderedImage, RenderOptions, ResourceFailure, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
   TileRetention, View,
 } from '../../ml2drender/src/api.ts';
@@ -194,10 +194,10 @@ class NativeBackend implements Backend {
     return this.#startRender(box, source, undefined, signal, (native, oldest) => native.exportTile(oldest));
   }
 
-  encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
+  encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: ImageFormat): Promise<Uint8Array<ArrayBuffer>> {
     if (format === 'png') return binding.encodePng(rgba, width, height);
     if (format === 'webp') return binding.encodeWebp(rgba, width, height);
-    return binding.encodeJpeg(rgba, width, height, format.quality);
+    return binding.encodeJpeg(rgba, width, height, format.jpeg);
   }
 
   tileMatrix(projjson: string, grid: string, z: number, x: number, y: number) {

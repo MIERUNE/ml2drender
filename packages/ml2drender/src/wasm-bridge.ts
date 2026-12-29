@@ -76,6 +76,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
   encode_jpeg(ptr: number, len: number, width: number, height: number, quality: number): number;
   renderer_retained_rgba?(handle: number, width: number, height: number): number;
   renderer_free(handle: number): void;
+  renderer_free_keep_output?(handle: number): void;
   projection_new(ptr: number, len: number): number;
   projection_forward(handle: number, lng: number, lat: number): number;
   projection_inverse(handle: number, x: number, y: number): number;

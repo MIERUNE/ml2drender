@@ -8,9 +8,10 @@ import asyncio
 import copy
 import json
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from functools import partial
+from typing import Any, Literal, NamedTuple, TypedDict
 
 from . import _native
 from ._workers import Loader as Loader
@@ -21,6 +22,7 @@ __all__ = [
     "Attribution",
     "Crs",
     "FeatureState",
+    "ImageFormat",
     "LngLatBox",
     "MapRenderer",
     "ProjectedBox",
@@ -250,6 +252,48 @@ class RenderedImage:
             raise ValueError("quality must be finite")
         quality = min(100, max(1, _round(quality)))
         return await asyncio.to_thread(_native.encode_jpeg, self.data, self.width, self.height, quality)
+
+
+class _Jpeg(TypedDict):
+    jpeg: float
+
+
+ImageFormat = Literal["png", "webp"] | _Jpeg
+
+
+def _encoder(format: ImageFormat) -> Callable[[RenderedImage], Awaitable[bytes]]:
+    if format == "png":
+        return RenderedImage.to_png
+    if format == "webp":
+        return RenderedImage.to_webp
+    if not isinstance(format, dict) or "jpeg" not in format:
+        raise TypeError("expected png, webp or {'jpeg': quality}")
+    quality = format["jpeg"]
+    if not math.isfinite(quality):
+        raise ValueError("quality must be finite")
+    return partial(RenderedImage.to_jpeg, quality=quality)
+
+
+async def _render_encoded(
+    renderer: "MapRenderer | ProjectedRenderer",
+    target: Tile | View | LngLatBox | ProjectedBox,
+    format: ImageFormat,
+    global_state: dict[str, Any] | None,
+    feature_state: Sequence[FeatureState] | None,
+) -> bytes:
+    encode = _encoder(format)
+    match target:
+        case Tile():
+            image = await renderer.render_tile(target, global_state=global_state, feature_state=feature_state)
+        case View():
+            image = await renderer.render_view(target, global_state=global_state, feature_state=feature_state)
+        case LngLatBox() if isinstance(renderer, MapRenderer):
+            image = await renderer.render(target, global_state=global_state, feature_state=feature_state)
+        case ProjectedBox() if isinstance(renderer, ProjectedRenderer):
+            image = await renderer.render(target, global_state=global_state, feature_state=feature_state)
+        case _:
+            raise TypeError("expected a tile, view or box in the renderer's CRS")
+    return await encode(image)
 
 
 def _core_state(
@@ -487,6 +531,17 @@ class MapRenderer:
         """
         return await self._draw(_core_view(_tile_view(tile), True), _core_state(global_state, feature_state))
 
+    async def render_encoded(
+        self,
+        target: Tile | View | LngLatBox,
+        format: ImageFormat,
+        *,
+        global_state: dict[str, Any] | None = None,
+        feature_state: Sequence[FeatureState] | None = None,
+    ) -> bytes:
+        """Draw a tile, camera or box to PNG, WebP or JPEG bytes."""
+        return await _render_encoded(self, target, format, global_state, feature_state)
+
     async def render(
         self,
         box: LngLatBox,
@@ -533,6 +588,17 @@ class ProjectedRenderer:
             return _native.tile_matrix(self._projjson, self._grid, z, x, y)
         except RuntimeError as error:
             raise ValueError(str(error)) from None
+
+    async def render_encoded(
+        self,
+        target: Tile | View | ProjectedBox,
+        format: ImageFormat,
+        *,
+        global_state: dict[str, Any] | None = None,
+        feature_state: Sequence[FeatureState] | None = None,
+    ) -> bytes:
+        """Draw a tile, camera or box to PNG, WebP or JPEG bytes."""
+        return await _render_encoded(self, target, format, global_state, feature_state)
 
     async def render(
         self,

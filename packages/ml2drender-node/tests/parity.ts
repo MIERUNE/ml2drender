@@ -153,6 +153,32 @@ const renderers = [await WasmRenderer.init(style, { wasm, loadResource }), await
 // Compare fitted images with explicit reference cameras shared with Rust, Python and Swift.
 const cameras = JSON.parse(readFileSync(new URL('../../../crates/core/tests/camera-cases.json', import.meta.url), 'utf8'));
 const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
+
+// File-only renders must follow the same camera, state and quality rules as editable images.
+{
+  const tile = { z: 0, x: 0, y: 0, tileSize: 32, pixelRatio: 2, margin: 1 };
+  const view = { center: [0, 40] as [number, number], zoom: 1, width: 63, height: 37, bearing: 10 };
+  const box = { bbox: [-40, 10, 40, 65] as [number, number, number, number], size: 48 };
+  const options = { globalState: { bg: '#c0ffee' } };
+  const crs = { projjson: longlat, tileMatrixSet: { origin: [-180, 90] as [number, number], extentAtZoom0: 360 } };
+  for (const r of [...renderers, await WasmRenderer.init(style, { wasm, loadResource, cache: { ttlMs: 0 } })]) {
+    for (const map of [r, r.projected(crs)]) {
+      const [png, webp, jpg] = await Promise.all([
+        map.renderEncoded(tile, 'png', options),
+        map.renderEncoded(view, 'webp'),
+        map.renderEncoded(box, { jpeg: 79.5 }),
+      ]);
+      assert.deepEqual(png, await (await map.renderTile(tile, options)).toPng());
+      assert.deepEqual(webp, await (await map.renderView(view)).toWebp());
+      assert.deepEqual(jpg, await (await map.render(box)).toJpeg(80));
+      await assert.rejects(map.renderEncoded(tile, { jpeg: NaN }), /quality must be finite/);
+      await assert.rejects(map.renderEncoded(view, 'png', { signal: AbortSignal.abort() }), { name: 'AbortError' });
+    }
+    const projected = r.projected(crs);
+    const sized = { bbox: box.bbox, width: 23, height: 45 };
+    assert.deepEqual(await projected.renderEncoded(sized, { jpeg: 120 }), await (await projected.render(sized)).toJpeg(100));
+  }
+}
 const boxSizes = JSON.parse(readFileSync(new URL('../../../crates/core/tests/box-sizes.json', import.meta.url), 'utf8'));
 for (const r of renderers) {
   for (const { bbox, size, projected, width, height } of boxSizes) {
