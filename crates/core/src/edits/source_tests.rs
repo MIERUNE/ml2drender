@@ -136,7 +136,7 @@ fn feature_updates_recompute_glyph_requests_only_for_labelled_sources() {
     let urls = |r: &Renderer| r.needs().into_iter().map(|n| n.url).collect::<Vec<_>>();
     assert_eq!(urls(&r), ["/glyphs/Test Font/0-255"]);
     r.update_geojson("dots", &[feature("あ")], &[]).unwrap();
-    assert!(r.glyph_plan.borrow().is_some());
+    assert!(r.glyphs.plan().is_some());
     assert_eq!(urls(&r), ["/glyphs/Test Font/0-255"]);
     r.update_geojson("labels", &[feature("あ")], &[]).unwrap();
     assert_eq!(urls(&r), ["/glyphs/Test Font/12288-12543"]);
@@ -613,7 +613,7 @@ fn replacing_a_large_clustered_or_labelled_source_redraws_the_frame() {
         };
         let mut r = open(0.);
         // Any earlier interactive edit starts retaining frames.
-        r.seen_interactive_edit = true;
+        r.retained_policy.seen_interactive_edit = true;
         r.render().unwrap();
         assert!(r.kept.retained().is_some());
         r.apply_layer_edits_json(&patch(r.style_revision, json!([update("tool", points(n, 20.))]))).unwrap();

@@ -23,7 +23,7 @@ impl Renderer {
     /// The camera for a style-driven view. An explicit PROJJSON box has its
     /// own coordinate system and does not have a style camera.
     pub fn screen_camera(&self) -> Option<ScreenCamera> {
-        let (mut view, projection) = match &self.projected {
+        let (mut view, projection) = match self.projection.active() {
             Some(ActiveProjection::Projected(..)) => return None,
             Some(ActiveProjection::Globe { view, warp }) => (*view, ScreenProjection::Globe(warp.globeness())),
             None if self.transform.identity => (self.view, ScreenProjection::Identity),

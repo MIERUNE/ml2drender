@@ -38,15 +38,15 @@ fn interleaved_projected_cameras_reuse_only_matching_meshes() {
     for n in 1..=5 {
         r.set_projected_view(&reproject::ProjectedView { bearing: n as f64, ..a.clone() }).unwrap();
     }
-    assert_eq!(r.suspended.as_ref().unwrap().len(), 3);
+    assert_eq!(r.projection.suspended().unwrap().len(), 3);
     r.set_projected_view(&a).unwrap();
     assert!(!Rc::ptr_eq(&first, r.active_warp().unwrap()));
     let other = reproject::ProjectedView { projjson: format!("{} ", a.projjson), ..a };
     r.set_projected_view(&other).unwrap();
     assert!(!Rc::ptr_eq(&first.grids, &r.active_warp().unwrap().grids));
-    assert!(r.suspended.as_ref().unwrap().is_empty());
+    assert!(r.projection.suspended().unwrap().is_empty());
     r.reuse_projected_views(false);
-    assert!(r.suspended.is_none());
+    assert!(r.projection.suspended().is_none());
 }
 
 #[test]
@@ -534,7 +534,7 @@ fn projected_view_projects_fills_and_symbols() {
     }
     // Back to a Mercator camera.
     r.set_view(View::tile(0, 0, 0, 64));
-    assert!(r.projected.is_none());
+    assert!(!r.projection.is_active());
     assert_eq!(render(&mut r, None).len(), 64 * 64 * 4);
 }
 

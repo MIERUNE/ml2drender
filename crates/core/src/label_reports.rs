@@ -141,7 +141,7 @@ impl Renderer {
             let builder = Builder {
                 layer,
                 ctx,
-                glyphs: &self.glyphs,
+                glyphs: &self.glyphs.store,
                 tiled: self.tiled(),
                 reuse_shaping: false,
                 #[cfg(feature = "scene-capture")]

@@ -52,7 +52,7 @@ impl Renderer {
             src.clear_buckets();
             if !src.all_layers && retain_properties(&mut src.requirements) {
                 src.clear_tiles();
-                *self.glyph_plan.get_mut() = None;
+                self.glyphs.invalidate_plan();
             }
         }
     }
