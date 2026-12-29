@@ -21,13 +21,13 @@ fn decode(v: f64) -> f64 {
 /// `KDBush` over Int32 coordinates.
 struct KdBush {
     ids: Vec<u32>,
-    coords: Vec<i32>,
+    coords: Vec<[i32; 2]>,
     node_size: usize,
 }
 
 impl KdBush {
-    fn new(coords: &[i32], node_size: usize) -> KdBush {
-        let n = coords.len() / 2;
+    fn new(coords: &[[i32; 2]], node_size: usize) -> KdBush {
+        let n = coords.len();
         let mut t = KdBush { ids: (0..n as u32).collect(), coords: coords.to_vec(), node_size };
         if n > 0 {
             t.sort(0, n - 1, 0);
@@ -48,7 +48,7 @@ impl KdBush {
     }
 
     fn select(&mut self, k: usize, mut left: usize, mut right: usize, axis: usize) {
-        let c = |t: &KdBush, i: usize| t.coords[2 * i + axis];
+        let c = |t: &KdBush, i: usize| t.coords[i][axis];
         while right > left {
             if right - left > 600 {
                 let n = (right - left + 1) as f64;
@@ -95,17 +95,17 @@ impl KdBush {
         }
     }
 
+    #[inline(always)]
     fn swap(&mut self, i: usize, j: usize) {
         self.ids.swap(i, j);
-        self.coords.swap(2 * i, 2 * j);
-        self.coords.swap(2 * i + 1, 2 * j + 1);
+        self.coords.swap(i, j);
     }
 }
 
 /// Reuse the traversal stack and results for every point at a zoom level.
 #[derive(Default)]
 struct KdSearch {
-    stack: Vec<(usize, usize, usize)>,
+    stack: Vec<(u32, u32, u8)>,
     ids: Vec<usize>,
 }
 
@@ -115,36 +115,39 @@ impl KdSearch {
         &mut self,
         kd: &KdBush,
         inside_node: impl Fn(f64, f64) -> bool,
-        go_left: impl Fn(usize, f64, f64) -> bool,
-        go_right: impl Fn(usize, f64, f64) -> bool,
+        go_left: impl Fn(u8, f64, f64) -> bool,
+        go_right: impl Fn(u8, f64, f64) -> bool,
     ) -> &[usize] {
         let Self { stack, ids: out } = self;
         out.clear();
         if kd.ids.is_empty() {
             return out;
         }
-        stack.push((0, kd.ids.len() - 1, 0));
-        let at = |i: usize| (kd.coords[2 * i] as f64, kd.coords[2 * i + 1] as f64);
+        stack.push((0, (kd.ids.len() - 1) as u32, 0));
+        let coords = &kd.coords;
+        let ids = &kd.ids;
         while let Some((left, right, axis)) = stack.pop() {
+            let (left, right) = (left as usize, right as usize);
             if right - left <= kd.node_size {
                 for i in left..=right {
-                    let (x, y) = at(i);
-                    if inside_node(x, y) {
-                        out.push(kd.ids[i] as usize);
+                    let [x, y] = coords[i];
+                    if inside_node(x as f64, y as f64) {
+                        out.push(ids[i] as usize);
                     }
                 }
                 continue;
             }
             let m = (left + right) >> 1;
-            let (x, y) = at(m);
-            if inside_node(x, y) {
-                out.push(kd.ids[m] as usize);
+            let [x, y] = coords[m];
+            let (xf, yf) = (x as f64, y as f64);
+            if inside_node(xf, yf) {
+                out.push(ids[m] as usize);
             }
-            if go_left(axis, x, y) && m > left {
-                stack.push((left, m - 1, 1 - axis));
+            if go_left(axis, xf, yf) && m > left {
+                stack.push((left as u32, (m - 1) as u32, 1 - axis));
             }
-            if go_right(axis, x, y) {
-                stack.push((m + 1, right, 1 - axis));
+            if go_right(axis, xf, yf) {
+                stack.push(((m + 1) as u32, right as u32, 1 - axis));
             }
         }
         out
@@ -161,11 +164,16 @@ impl KdSearch {
 
     fn within(&mut self, kd: &KdBush, qx: f64, qy: f64, r: f64) -> &[usize] {
         let r2 = r * r;
+        let (min_x, max_x) = (qx - r, qx + r);
+        let (min_y, max_y) = (qy - r, qy + r);
         self.visit(
             kd,
-            |x, y| (x - qx) * (x - qx) + (y - qy) * (y - qy) <= r2,
-            |axis, x, y| if axis == 0 { qx - r <= x } else { qy - r <= y },
-            |axis, x, y| if axis == 0 { qx + r >= x } else { qy + r >= y },
+            |x, y| {
+                let (dx, dy) = (x - qx, y - qy);
+                dx * dx + dy * dy <= r2
+            },
+            |axis, x, y| if axis == 0 { min_x <= x } else { min_y <= y },
+            |axis, x, y| if axis == 0 { max_x >= x } else { max_y >= y },
         )
     }
 }
@@ -214,7 +222,7 @@ struct Item {
 
 struct Tree {
     kd: KdBush,
-    coords: Vec<i32>,
+    coords: Vec<[i32; 2]>,
     data: Vec<Item>,
 }
 
@@ -238,24 +246,28 @@ impl ClusterIndex {
             cluster_props: Vec::new(),
         };
         let fits = |c: f64| encode(c).abs() < MAX_INTEGER;
-        let (mut coords, mut data) = (Vec::new(), Vec::new());
+        let (mut coords, mut data) = (Vec::with_capacity(idx.points.len()), Vec::with_capacity(idx.points.len()));
         for (i, p) in idx.points.iter().enumerate() {
             if !fits(p.xy[0]) || !fits(p.xy[1]) {
                 continue;
             }
-            coords.push(js_round(encode(p.xy[0])) as i32);
-            coords.push(js_round(encode(p.xy[1])) as i32);
+            coords.push([js_round(encode(p.xy[0])) as i32, js_round(encode(p.xy[1])) as i32]);
             data.push(Item { zoom: max_zoom as i64 + 1, id: i as i64, parent_id: -1, num: 1, prop: -1 });
         }
         // Zoom levels share a tree when clustering changed nothing (`isSameAsTree`).
         let mut trees = vec![Tree { kd: KdBush::new(&coords, 64), coords, data }];
         let mut cur = 0;
+        let mut search = KdSearch::default();
         idx.zoom_tree[max_zoom + 1] = 0;
         for z in (0..=max_zoom).rev() {
-            let (next_coords, next_data) = idx.cluster(&mut trees[cur], z as i64);
+            let (mut next_coords, mut next_data) = idx.cluster(&mut trees[cur], z as i64, &mut search);
             let same = next_data.len() == trees[cur].data.len()
                 && next_data.iter().zip(&trees[cur].data).all(|(a, b)| a.id == b.id);
             if !same {
+                if next_data.capacity() > next_data.len().saturating_mul(2) {
+                    next_coords.shrink_to_fit();
+                    next_data.shrink_to_fit();
+                }
                 trees.push(Tree { kd: KdBush::new(&next_coords, 64), coords: next_coords, data: next_data });
                 cur = trees.len() - 1;
             }
@@ -280,7 +292,7 @@ impl ClusterIndex {
             .collect()
     }
 
-    fn cluster(&mut self, tree: &mut Tree, zoom: i64) -> (Vec<i32>, Vec<Item>) {
+    fn cluster(&mut self, tree: &mut Tree, zoom: i64, search: &mut KdSearch) -> (Vec<[i32; 2]>, Vec<Item>) {
         let o = &self.options;
         let r = o.radius / (o.extent * 2f64.powi(zoom as i32)) * SCALE;
         let reduce = !o.properties.is_empty();
@@ -288,14 +300,15 @@ impl ClusterIndex {
         let mut map_scans: Vec<_> = props_spec.iter().map(|p| p.map.scan()).collect();
         let mut reduce_scans: Vec<_> = props_spec.iter().map(|p| p.reduce.scan()).collect();
         let n_points = self.points.len() as i64;
-        let (mut next_coords, mut next_data) = (Vec::new(), Vec::new());
-        let mut search = KdSearch::default();
+        let cap = tree.data.len().min(65536);
+        let (mut next_coords, mut next_data) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
         for index in 0..tree.data.len() {
             if tree.data[index].zoom <= zoom {
                 continue;
             }
             tree.data[index].zoom = zoom;
-            let (x, y) = (tree.coords[index * 2] as f64, tree.coords[index * 2 + 1] as f64);
+            let [cx, cy] = tree.coords[index];
+            let (x, y) = (cx as f64, cy as f64);
             let neighbors = search.within(&tree.kd, x, y, r);
             let origin = tree.data[index].num;
             let mut num = origin;
@@ -316,8 +329,9 @@ impl ClusterIndex {
                     tree.data[n].zoom = zoom;
                     tree.data[n].parent_id = id;
                     let n2 = tree.data[n].num as f64;
-                    wx += tree.coords[n * 2] as f64 * n2;
-                    wy += tree.coords[n * 2 + 1] as f64 * n2;
+                    let [nx, ny] = tree.coords[n];
+                    wx += nx as f64 * n2;
+                    wy += ny as f64 * n2;
                     if reduce {
                         if prop_index < 0 {
                             let p = self.map(&tree.data[index], &mut map_scans);
@@ -334,8 +348,7 @@ impl ClusterIndex {
                         }
                     }
                 }
-                next_coords.push(js_round(wx / num as f64) as i32);
-                next_coords.push(js_round(wy / num as f64) as i32);
+                next_coords.push([js_round(wx / num as f64) as i32, js_round(wy / num as f64) as i32]);
                 next_data.push(Item {
                     zoom: self.options.max_zoom as i64 + 1,
                     id,
@@ -344,7 +357,7 @@ impl ClusterIndex {
                     prop: prop_index,
                 });
             } else {
-                next_coords.extend_from_slice(&tree.coords[index * 2..index * 2 + 2]);
+                next_coords.push(tree.coords[index]);
                 next_data.push(tree.data[index]);
                 if num > 1 {
                     for &n in neighbors {
@@ -352,7 +365,7 @@ impl ClusterIndex {
                             continue;
                         }
                         tree.data[n].zoom = zoom;
-                        next_coords.extend_from_slice(&tree.coords[n * 2..n * 2 + 2]);
+                        next_coords.push(tree.coords[n]);
                         next_data.push(tree.data[n]);
                     }
                 }
@@ -412,10 +425,11 @@ impl ClusterIndex {
     fn feature_for_item(&self, tree: &Tree, i: usize) -> ClusterFeature {
         let d = &tree.data[i];
         let (props, px, py, mut id) = if d.num > 1 {
+            let [cx, cy] = tree.coords[i];
             (
                 Arc::new(self.cluster_properties(d)),
-                decode(tree.coords[i * 2] as f64),
-                decode(tree.coords[i * 2 + 1] as f64),
+                decode(cx as f64),
+                decode(cy as f64),
                 Some(Value::Number(d.id as f64)),
             )
         } else {
@@ -451,7 +465,8 @@ impl ClusterIndex {
         let (origin_zoom, origin_id) = self.origin(cluster_id)?;
         let tree = &self.trees[self.zoom_tree[origin_zoom]];
         let r = self.options.radius / (self.options.extent * 2f64.powi(origin_zoom as i32 - 1)) * SCALE;
-        let (x, y) = (tree.coords[origin_id * 2] as f64, tree.coords[origin_id * 2 + 1] as f64);
+        let [cx, cy] = tree.coords[origin_id];
+        let (x, y) = (cx as f64, cy as f64);
         let mut search = KdSearch::default();
         let children: Vec<usize> = search
             .within(&tree.kd, x, y, r)
@@ -550,10 +565,11 @@ impl ClusterIndex {
             let d = &tree.data[i];
             let cluster = d.num > 1;
             let (props, px, py, id) = if cluster {
+                let [cx, cy] = tree.coords[i];
                 (
                     Arc::new(self.cluster_properties(d)),
-                    decode(tree.coords[i * 2] as f64),
-                    decode(tree.coords[i * 2 + 1] as f64),
+                    decode(cx as f64),
+                    decode(cy as f64),
                     Some(Value::Number(d.id as f64)),
                 )
             } else {
@@ -578,7 +594,7 @@ mod tests {
 
     #[test]
     fn repeated_searches_keep_depth_first_order_and_clear_previous_results() {
-        let kd = KdBush::new(&[-10, 0, 0, 0, 10, 0], 1);
+        let kd = KdBush::new(&[[-10, 0], [0, 0], [10, 0]], 1);
         let mut search = KdSearch::default();
         assert_eq!(search.within(&kd, 0., 0., 10.), [1, 2, 0]);
         assert_eq!(search.within(&kd, -10., 0., 1.), [0]);

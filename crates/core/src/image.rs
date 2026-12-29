@@ -286,42 +286,41 @@ impl Texture {
                 let (x0, y0) = (x.floor(), y.floor());
                 let (fx, fy) = (x - x0, y - y0);
                 let (x0, y0) = (x0 as i64, y0 as i64);
-                // The same per-channel operations as below, four lanes at once.
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                {
-                    use core::arch::wasm32::*;
-                    #[inline(always)]
-                    fn texel(l: &Level, x: i64, y: i64) -> v128 {
-                        let p = l.px[(y.clamp(0, l.h as i64 - 1) as usize) * l.w + x.clamp(0, l.w as i64 - 1) as usize];
-                        f32x4_div(
-                            f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(u32x4(
-                                u32::from_ne_bytes(p),
-                                0,
-                                0,
-                                0,
-                            )))),
-                            f32x4_splat(255.0),
-                        )
+                let (max_x, max_y) = (l.w as i64 - 1, l.h as i64 - 1);
+                let (xi0, xi1) = (x0.clamp(0, max_x) as usize, (x0 + 1).clamp(0, max_x) as usize);
+                let (r0, r1) = (y0.clamp(0, max_y) as usize * l.w, (y0 + 1).clamp(0, max_y) as usize * l.w);
+                let (pa, pb, pc, pd) = (l.px[r0 + xi0], l.px[r0 + xi1], l.px[r1 + xi0], l.px[r1 + xi1]);
+                cfg_select! {
+                    any(
+                        all(target_arch = "wasm32", target_feature = "simd128"),
+                        target_arch = "x86_64",
+                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                    ) => {
+                        use fearless_simd::prelude::*;
+                        use fearless_simd::{f32x4, u32x4};
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            let inv = f32x4::splat(simd, 255.0);
+                            let load = |p: [u8; 4]| {
+                                u32x4::from_slice(simd, &[p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32])
+                                    .to_float::<f32x4<_>>()
+                                    / inv
+                            };
+                            let (a, b, c, d) = (load(pa), load(pb), load(pc), load(pd));
+                            let (gx, hx) = (f32x4::splat(simd, 1.0 - fx), f32x4::splat(simd, fx));
+                            let (gy, hy) = (f32x4::splat(simd, 1.0 - fy), f32x4::splat(simd, fy));
+                            let top = a * gx + b * hx;
+                            let bot = c * gx + d * hx;
+                            (top * gy + bot * hy).to_array()
+                        })
                     }
-                    let (a, b, c, d) =
-                        (texel(l, x0, y0), texel(l, x0 + 1, y0), texel(l, x0, y0 + 1), texel(l, x0 + 1, y0 + 1));
-                    let (gx, hx, gy, hy) =
-                        (f32x4_splat(1.0 - fx), f32x4_splat(fx), f32x4_splat(1.0 - fy), f32x4_splat(fy));
-                    let lerp = |p, q| f32x4_add(f32x4_mul(p, gx), f32x4_mul(q, hx));
-                    let r = f32x4_add(f32x4_mul(lerp(a, b), gy), f32x4_mul(lerp(c, d), hy));
-                    return [
-                        f32x4_extract_lane::<0>(r),
-                        f32x4_extract_lane::<1>(r),
-                        f32x4_extract_lane::<2>(r),
-                        f32x4_extract_lane::<3>(r),
-                    ];
+                    _ => {
+                        let load = |p: [u8; 4]| p.map(|c| c as f32 / 255.0);
+                        let (a, b, c, d) = (load(pa), load(pb), load(pc), load(pd));
+                        std::array::from_fn(|k| {
+                            (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy
+                        })
+                    }
                 }
-                #[allow(unreachable_code)]
-                let (a, b, c, d) =
-                    (texel(l, x0, y0), texel(l, x0 + 1, y0), texel(l, x0, y0 + 1), texel(l, x0 + 1, y0 + 1));
-                std::array::from_fn(|k| {
-                    (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy
-                })
             }
         }
     }

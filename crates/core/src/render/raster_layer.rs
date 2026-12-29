@@ -396,6 +396,36 @@ pub fn draw_direct_tiled<'a>(
                 col += 4;
             }
         }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        if fades.is_empty() && row > 0 && has_next {
+            while col + 4 <= inner_w {
+                if let Some((z, tx, ty, (tex, _))) = cursor.last()
+                    && grid.single_zoom == Some(z)
+                    && let Some((u, v, rho2)) =
+                        globe_texture_run::<true>(&curr, &next, &prev, col, (z, tx, ty), tex.size(), params.mag)
+                {
+                    let (level, filter) = tex.level_from_rho2(params.mag, Filter::Linear, rho2);
+                    for j in 0..4 {
+                        let texel = Texture::sample_level(level, filter, u[j], v[j]);
+                        dst.blend(row_base + col + j, params.shade(texel, neutral));
+                    }
+                    col += 4;
+                    continue;
+                }
+                let p = curr[col];
+                if let Some((mx, my)) = world_unit(p, globe)
+                    && let Some(hit) = cursor.resolve(&grid, mx, my, load)
+                {
+                    let (tex, _) = hit.value;
+                    let rho2 = globe_pixel_rho2(row, col, inner_w, p, &prev, &curr, &next, has_next, hit.scale, tex);
+                    let (u, v) = hit.uv();
+                    let (level, filter) = tex.level_from_rho2(params.mag, Filter::Linear, rho2);
+                    let texel = Texture::sample_level(level, filter, u, v);
+                    dst.blend(row_base + col, params.shade(texel, neutral));
+                }
+                col += 1;
+            }
+        }
         while col < inner_w {
             let p = curr[col];
             if let Some((mx, my)) = world_unit(p, globe)
@@ -808,7 +838,32 @@ fn draw_globe_mesh_tiled<'a>(
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             {
-                for (col, &p) in curr_row.iter().enumerate().take(hi).skip(lo) {
+                let mut col = lo;
+                while col < hi {
+                    if has_next
+                        && col + 4 <= hi
+                        && let Some((z, tx, ty, tex)) = tile_cursor.last()
+                        && grid.single_zoom == Some(z)
+                        && let Some((u, v, rho2)) = globe_texture_run::<false>(
+                            curr_row,
+                            next_row,
+                            prev_row,
+                            col,
+                            (z, tx, ty),
+                            tex.size(),
+                            params.mag,
+                        )
+                    {
+                        let (lvl, filter) = tex.level_from_rho2(params.mag, Filter::Linear, rho2);
+                        for j in 0..4 {
+                            let texel = Texture::sample_level(lvl, filter, u[j], v[j]);
+                            dst.blend(row_base + col + j, params.shade(texel, neutral));
+                        }
+                        col += 4;
+                        continue;
+                    }
+                    let p = curr_row[col];
+                    col += 1;
                     if !p[0].is_finite() {
                         continue;
                     }
@@ -818,12 +873,21 @@ fn draw_globe_mesh_tiled<'a>(
                         continue;
                     };
                     let rho2 = globe_pixel_rho2(
-                        row, col, inner_w, p, prev_row, curr_row, next_row, has_next, hit.scale, hit.value,
+                        row,
+                        col - 1,
+                        inner_w,
+                        p,
+                        prev_row,
+                        curr_row,
+                        next_row,
+                        has_next,
+                        hit.scale,
+                        hit.value,
                     );
                     let (lvl, filter) = hit.value.level_from_rho2(params.mag, Filter::Linear, rho2);
                     let (u, v) = hit.uv();
                     let texel = Texture::sample_level(lvl, filter, u, v);
-                    dst.blend(row_base + col, params.shade(texel, neutral));
+                    dst.blend(row_base + col - 1, params.shade(texel, neutral));
                 }
             }
         }
@@ -833,7 +897,6 @@ fn draw_globe_mesh_tiled<'a>(
 // Return a representative rho² only when all four samples agree on the
 // level and filter. Try the base level before consulting the row above.
 // `WRAP` also accepts longitudes in neighboring world copies.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn globe_texture_run<const WRAP: bool>(
     pixels: &[P],
@@ -887,7 +950,6 @@ fn globe_texture_run<const WRAP: bool>(
 // The square-tile sampler takes the smaller derivative on each axis.
 // Each horizontal pair and the neighbor below give upper bounds, since
 // wrapping a longitude can only shorten the distance.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn globe_bounded_uv<const WRAP: bool>(
     row: &[P; 4],
