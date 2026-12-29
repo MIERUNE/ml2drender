@@ -5,7 +5,7 @@ use super::tile::{EdgeCache, FillShape, FillTile, edge_triangles};
 use super::{FillScratch, extend_screen, update_vary};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::render::x4;
-use crate::render::{BENT_MIN, Ctx, EXTENT, Mask, Rgba, Target, bent, outside_clip, raster};
+use crate::render::{BENT_MIN, Ctx, EXTENT, Mask, Rgba, Target, bent, outside_clip, pattern, raster};
 use crate::reproject::Warp;
 use std::cell::RefMut;
 
@@ -80,6 +80,20 @@ impl FillPainter<'_, '_> {
             raster::triangle(self.target, Some(self.mask), p, [[]; 3], &mut solid);
             return;
         }
+        if let FillPaint::Pattern { img, opacity, .. } = self.fill.paint
+            && !img.sdf
+        {
+            let sampler = pattern::FillSampler::new(img, opacity);
+            let mut shade = |v: &[f32; 2]| Some(sampler.shade(*v));
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                let simd = pattern::SimdFillSampler::new(&sampler);
+                x4::triangle(self.target, Some(self.mask), p, v, &mut shade, &mut |v, k| simd.shade4(v, k));
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            raster::triangle(self.target, Some(self.mask), p, v, &mut shade);
+            return;
+        }
         let g = raster::varying_gradients(p, v);
         let paint = self.fill.paint;
         raster::triangle(self.target, Some(self.mask), p, v, &mut |v: &[f32; 2]| Some(paint.shade(*v, &g)));
@@ -104,6 +118,63 @@ impl FillPainter<'_, '_> {
         {
             index.fill_rings(screen, ring_lens);
         }
+    }
+
+    /// Fill a non-SDF pattern boundary row by row over the whole polygon using the tile's affine
+    /// pattern plane, avoiding triangulation on convex polygons and using 4-wide SIMD on Wasm.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_pattern<F: Fn([f64; 2]) -> [f64; 2]>(
+        &mut self,
+        scan: &mut raster::Scan,
+        screen: &[[f64; 2]],
+        boundary: &[[u32; 2]],
+        tile: &FillTile<F>,
+        img: &crate::sprite::StyleImage,
+        opacity: f32,
+    ) -> bool {
+        let Some(tp) = tile.pattern.as_ref() else { return false };
+        let size = pattern::display_size(img);
+        let p0 = tile.to_screen([0.0, 0.0]);
+        let p1 = tile.to_screen([EXTENT, 0.0]);
+        let p2 = tile.to_screen([0.0, EXTENT]);
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1]];
+        let det = e1[0] * e2[1] - e1[1] * e2[0];
+        if det == 0.0 || !det.is_finite() {
+            return false;
+        }
+        let v0 = tp.pattern_pos(size, [0.0, 0.0]);
+        let v1 = tp.pattern_pos(size, [EXTENT, 0.0]);
+        let v2 = tp.pattern_pos(size, [0.0, EXTENT]);
+        let gx: [f64; 2] =
+            std::array::from_fn(|k| ((v1[k] - v0[k]) as f64 * e2[1] - (v2[k] - v0[k]) as f64 * e1[1]) / det);
+        let gy: [f64; 2] =
+            std::array::from_fn(|k| ((v2[k] - v0[k]) as f64 * e1[0] - (v1[k] - v0[k]) as f64 * e2[0]) / det);
+        if !gx.into_iter().chain(gy).all(f64::is_finite) {
+            return false;
+        }
+        let sampler = pattern::FillSampler::new(img, opacity);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let (simd, k) = (pattern::SimdFillSampler::new(&sampler), x4::K::new());
+        let mask = self.rect.is_none().then_some(self.mask);
+        scan.runs(self.rect.unwrap_or(self.target.clip), screen, boundary, |y, x0, x1, count| {
+            let dy = y as f64 + 0.5 - p0[1];
+            let row_v = [v0[0] as f64 + gy[0] * dy, v0[1] as f64 + gy[1] * dy];
+            sampler.draw_run(
+                self.target,
+                mask,
+                y,
+                x0..x1,
+                row_v,
+                gx,
+                p0[0],
+                count,
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                &simd,
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                &k,
+            );
+        })
     }
 
     /// Fill a boundary row by row over the whole polygon instead of triangle by triangle. Returns
@@ -191,29 +262,46 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
     if !painter.fill.draws_interior && !painter.is_projected {
         return;
     }
-    let scanned = if let Some(c) = color
-        && painter.fill.draws_interior
-        && !painter.target.counting_fragments()
-    {
-        let boundary = if let Some(range) = &globe_outline {
-            Some(&caches.outline[range.clone()])
-        } else if shape.rings() {
-            polygon.outline.get().map(|range| &caches.outline[range.clone()])
-        } else if !painter.is_projected || smooth {
-            polygon.boundary_lazy(
-                points,
-                ring_lens,
-                &mut caches.outline,
-                &mut caches.triangles,
-                &mut scratch.earcut,
-                &mut scratch.earcut_holes,
-                &mut scratch.earcut_indices,
-                &mut scratch.outline_edges,
-            )
-        } else {
-            None
-        };
-        boundary.is_some_and(|boundary| painter.scan(&mut scratch.scan, active_screen, boundary, c))
+    let scanned = if painter.fill.draws_interior && !painter.target.counting_fragments() {
+        match painter.fill.paint {
+            FillPaint::Color(c) => {
+                let boundary = if let Some(range) = &globe_outline {
+                    Some(&caches.outline[range.clone()])
+                } else if shape.rings() {
+                    polygon.outline.get().map(|range| &caches.outline[range.clone()])
+                } else if !painter.is_projected || smooth {
+                    polygon.boundary_lazy(
+                        points,
+                        ring_lens,
+                        &mut caches.outline,
+                        &mut caches.triangles,
+                        &mut scratch.earcut,
+                        &mut scratch.earcut_holes,
+                        &mut scratch.earcut_indices,
+                        &mut scratch.outline_edges,
+                    )
+                } else {
+                    None
+                };
+                boundary.is_some_and(|boundary| painter.scan(&mut scratch.scan, active_screen, boundary, c))
+            }
+            FillPaint::Pattern { img, opacity, .. } if !img.sdf && !painter.is_projected => {
+                let boundary = polygon.boundary_lazy(
+                    points,
+                    ring_lens,
+                    &mut caches.outline,
+                    &mut caches.triangles,
+                    &mut scratch.earcut,
+                    &mut scratch.earcut_holes,
+                    &mut scratch.earcut_indices,
+                    &mut scratch.outline_edges,
+                );
+                boundary.is_some_and(|boundary| {
+                    painter.scan_pattern(&mut scratch.scan, active_screen, boundary, tile, img, opacity)
+                })
+            }
+            FillPaint::Pattern { .. } => false,
+        }
     } else {
         false
     };
