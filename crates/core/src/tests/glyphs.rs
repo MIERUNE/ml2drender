@@ -738,3 +738,57 @@ fn host_draws_ideographs_and_other_text_is_downloaded() {
         assert_ne!(both.render().unwrap(), one);
     }
 }
+
+#[test]
+fn shared_symbol_layout_group_deduplicates_glyph_plan_across_pans() {
+    let style = serde_json::json!({
+        "version": 8,
+        "glyphs": "/{fontstack}/{range}.pbf",
+        "sources": {
+            "g": {"type": "geojson", "data": {"type": "Point", "coordinates": [0, 0]}}
+        },
+        "layers": [
+            {
+                "id": "label-fill",
+                "type": "symbol",
+                "source": "g",
+                "layout": {"text-field": "A", "text-font": ["Test"], "text-allow-overlap": true},
+                "paint": {"text-color": "#000000"}
+            },
+            {
+                "id": "label-glow",
+                "type": "symbol",
+                "source": "g",
+                "layout": {"text-field": "A", "text-font": ["Test"], "text-allow-overlap": true},
+                "paint": {"text-color": "#ff0000", "text-opacity": 0.5}
+            }
+        ]
+    })
+    .to_string();
+    let font = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+    let v0 = View { center: [0.0, 0.0], zoom: 1.0, tiled: false, ..View::tile(0, 0, 0, 128) };
+    let v1 = View { center: [10.0, 0.0], ..v0 };
+
+    let mut r = Renderer::new(&style, v0).unwrap();
+    // Both layers share one layout zoom group, so only the group leader populates `plan.labels`.
+    assert_eq!(r.needs().into_iter().map(|n| n.url).collect::<Vec<_>>(), ["/Test/0-255.pbf"]);
+    let planned_layers: std::collections::BTreeSet<usize> =
+        r.glyph_plan.borrow().as_ref().unwrap().labels.keys().map(|&(idx, _)| idx).collect();
+    assert_eq!(planned_layers.len(), 1);
+
+    r.provide("/Test/0-255.pbf", Some(&font));
+    let _ = r.render().unwrap();
+
+    // Panning to a nearby view reuses the leader's cached `SymbolBucket` with zero relayout for
+    // either layer in the shared group.
+    r.set_view(v1);
+    assert!(r.needs().is_empty());
+    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    let panned = r.render().unwrap();
+
+    let mut fresh = Renderer::new(&style, v1).unwrap();
+    for need in fresh.needs() {
+        fresh.provide(&need.url, Some(&font));
+    }
+    assert_eq!(panned, fresh.render().unwrap());
+}

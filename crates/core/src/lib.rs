@@ -1665,12 +1665,8 @@ impl Renderer {
         if let Some(id) = &self.export {
             return BTreeSet::from([id.as_str()]);
         }
-        self.style
-            .layers
-            .iter()
-            .filter(|l| !l.is_hidden(&self.eval_context(self.transform.zoom)))
-            .filter_map(|l| l.source())
-            .collect()
+        let eval_ctx = self.eval_context(self.transform.zoom);
+        self.style.layers.iter().filter(|l| !l.is_hidden(&eval_ctx)).filter_map(|l| l.source()).collect()
     }
 
     /// Freeze a loaded GeoJSON source's tile IDs for GL JS render tests.
@@ -2288,15 +2284,23 @@ impl Renderer {
             return;
         }
         let ctx = self.ctx();
+        let eval_ctx = self.eval_context(self.transform.zoom);
         let mut plan = symbol::layout::GlyphPlan::default();
         let mut frame = FrameTiles::default();
         let no_mask = render::raster::Mask::empty();
-        for &(index, _) in &self.style.symbols {
+        // Match `place_symbols`: layers sharing a layout zoom group reuse the first visible
+        // layer's bucket, so only the group leader computes glyph dependencies and prepared labels.
+        let mut seen_groups = vec![false; self.style.layers.len()];
+        for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
-            if layer.is_hidden(&self.eval_context(self.transform.zoom)) {
+            if layer.is_hidden(&eval_ctx) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
+            if seen_groups[group] {
+                continue;
+            }
+            seen_groups[group] = true;
             for (rt, tl, buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let Some(l) = self.source_layer(src, layer, tl.as_ref()) else { continue };
@@ -3708,9 +3712,10 @@ impl Renderer {
             std::mem::take(&mut plan.labels)
         });
         let glyphs_resolved = labels.is_some() && !self.preview && self.export.is_none();
+        let eval_ctx = self.eval_context(t.zoom);
         for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
-            if layer.is_hidden(&self.eval_context(t.zoom)) {
+            if layer.is_hidden(&eval_ctx) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
@@ -3980,8 +3985,15 @@ impl Renderer {
         drawn
     }
 
-    /// Fill each resolved DEM tile's 2px border from its neighbors (MapLibre's `backfillDEM`).
-    fn backfilled_dems(&self, src: &Source, resolved: &[(RenderTile, TileId)]) -> Vec<Option<render::dem::Dem>> {
+    /// Fill each resolved DEM tile's 2px border from its neighbors (MapLibre's `backfillDEM`),
+    /// reusing cached `DemTile`s (and their lazily prepared hillshade slopes) across pans and
+    /// zooms when the tile and its 8 neighbors are unchanged.
+    fn backfilled_dems(
+        &self,
+        src: &Source,
+        resolved: &[(RenderTile, TileId)],
+        direct: bool,
+    ) -> Vec<Option<Rc<render::dem::DemTile>>> {
         let raw: Vec<Option<&Rc<render::dem::Dem>>> = resolved
             .iter()
             .map(|(_, id)| match src.tiles.get(id) {
@@ -3989,25 +4001,48 @@ impl Renderer {
                 _ => None,
             })
             .collect();
+        let identity = !direct && self.transform.identity;
         resolved
             .iter()
             .enumerate()
-            .map(|(i, (t, _))| {
-                let mut dem = (**raw[i]?).clone();
+            .map(|(i, (t, data_id))| {
+                let center = raw[i]?;
                 let n = 1i64 << t.canonical.z;
                 let world_x = |t: &RenderTile| t.wrap as i64 * n + t.canonical.x as i64;
-                for (j, (u, _)) in resolved.iter().enumerate() {
+                let mut neighbors: [Option<(usize, TileId, isize, isize)>; 8] = [None; 8];
+                for (j, (u, u_data_id)) in resolved.iter().enumerate() {
                     let (dx, dy) = (world_x(u) - world_x(t), u.canonical.y as i64 - t.canonical.y as i64);
                     let neighbor = u.overscaled_z == t.overscaled_z
                         && u.canonical.z == t.canonical.z
                         && dx.abs() <= 1
                         && dy.abs() <= 1
                         && (dx, dy) != (0, 0);
-                    if let (true, Some(b)) = (neighbor, raw[j]) {
-                        dem.backfill(b, dx as isize, dy as isize);
+                    if neighbor && raw[j].is_some() {
+                        let slot = ((dy + 1) * 3 + (dx + 1)) as usize;
+                        let slot = if slot > 4 { slot - 1 } else { slot };
+                        neighbors[slot] = Some((j, *u_data_id, dx as isize, dy as isize));
                     }
                 }
-                Some(dem)
+                let cache_key = (t.canonical, t.wrap);
+                let dem_key: source::DemTileKey =
+                    (*data_id, neighbors.map(|entry| entry.map(|(_, id, _, _)| id)), identity, direct);
+                if self.keep_buckets
+                    && let Some((cached_key, cached)) = src.dem_tiles.borrow().get(&cache_key)
+                    && *cached_key == dem_key
+                {
+                    return Some(Rc::clone(cached));
+                }
+                let mut dem = (**center).clone();
+                for (j, _, dx, dy) in neighbors.into_iter().flatten() {
+                    if let Some(b) = raw[j] {
+                        dem.backfill(b, dx, dy);
+                    }
+                }
+                let tile = Rc::new(render::dem::DemTile::new(dem));
+                if self.keep_buckets {
+                    src.dem_tiles.borrow_mut().insert(cache_key, (dem_key, Rc::clone(&tile)));
+                }
+                Some(tile)
             })
             .collect()
     }
@@ -4029,13 +4064,11 @@ impl Renderer {
             None
         };
         let resolved = self.resolve(src).0;
-        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
-            self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
-        });
+        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, true));
         let tiles: Vec<_> = resolved
             .iter()
             .zip(dems.iter())
-            .filter_map(|((_, data_id), dem)| dem.as_ref().map(|d| (*data_id, d)))
+            .filter_map(|((_, data_id), dem)| dem.as_ref().map(|d| (*data_id, d.as_ref())))
             .collect();
         if tiles.is_empty() {
             return false;
@@ -4067,9 +4100,7 @@ impl Renderer {
         };
         let resolved = self.resolve(src).0;
         // The resolved tiles of a source are fixed for one render, so the source id keys them.
-        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
-            self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
-        });
+        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, false));
         // All tiles from a source share their DEM encoding.
         let mut ramp = None;
         let masks = ctx.raster_masks(&resolved, w, h);

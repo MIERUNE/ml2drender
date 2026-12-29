@@ -105,7 +105,7 @@ impl SourceFeatureStates {
 }
 
 /// Backfilled DEM tiles by source ID, aligned with the source's resolved tiles.
-pub(crate) type DemTiles = HashMap<String, Rc<Vec<Option<dem::DemTile>>>>;
+pub(crate) type DemTiles = HashMap<String, Rc<Vec<Option<Rc<dem::DemTile>>>>>;
 
 pub(crate) type FeatureStates = HashMap<String, SourceFeatureStates>;
 
@@ -325,8 +325,8 @@ impl<'a> Ctx<'a> {
     pub fn dem_tiles(
         &self,
         source: &str,
-        build: impl FnOnce() -> Vec<Option<dem::DemTile>>,
-    ) -> Rc<Vec<Option<dem::DemTile>>> {
+        build: impl FnOnce() -> Vec<Option<Rc<dem::DemTile>>>,
+    ) -> Rc<Vec<Option<Rc<dem::DemTile>>>> {
         if let Some(cached) = self.dems.borrow().get(source) {
             return Rc::clone(cached);
         }
