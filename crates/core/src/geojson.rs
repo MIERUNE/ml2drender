@@ -306,7 +306,7 @@ impl GeoJsonIndex {
         let clip = TileClip::new(z, x, y, &self.options);
         match &self.edits {
             None => clip.layer(self.features.iter().flatten()),
-            Some(rows) => clip.layer(rows.features(&self.features)),
+            Some(rows) => clip.layer(rows.runs(&self.features).flat_map(|(_, features)| features)),
         }
     }
 
@@ -322,11 +322,13 @@ impl GeoJsonIndex {
             let clip = TileClip::new(z, x, y, &self.options);
             let mut ordinals = Vec::new();
             let mut features = Vec::new();
-            for (ord, source) in rows.features_with_ordinals(&self.features) {
-                clip.emit(source, |f| {
-                    features.push(f);
-                    ordinals.push(ord);
-                });
+            for (world, run) in rows.runs(&self.features) {
+                for source in run {
+                    clip.emit(source, |f| {
+                        features.push(f);
+                        ordinals.push((world as u8, source.row));
+                    });
+                }
             }
             let layer = Layer { name: String::new(), extent: EXTENT as u32, features };
             let ordinals = (layer.features.len() > 256).then_some(ordinals);
