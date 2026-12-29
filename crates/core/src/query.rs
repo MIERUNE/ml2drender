@@ -1,8 +1,11 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
 mod fill;
 mod line;
+mod source;
 mod symbol;
 mod tile;
+
+pub(crate) use source::SourceSnapshot;
 
 use crate::{
     Error, HashMap, J, LayerRequirements, PropertyKeys, RenderTile, Renderer, ScreenCamera,
@@ -27,10 +30,10 @@ pub(super) fn supports_layer(ty: &crate::LayerType) -> bool {
 
 // Opt in before decoding. A query can read attributes unused by any style expression.
 pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>>) -> bool {
-    if !reqs.values().any(|r| r.queryable && r.keys != PropertyKeys::All) {
+    if !reqs.values().any(|r| r.keys != PropertyKeys::All) {
         return false;
     }
-    for req in Rc::make_mut(reqs).values_mut().filter(|r| r.queryable) {
+    for req in Rc::make_mut(reqs).values_mut() {
         req.keys = PropertyKeys::All;
     }
     true
@@ -360,6 +363,7 @@ pub struct FeatureIndex {
     clip: Bounds,
     layers: Vec<Arc<LayerIndex>>,
     building: Option<LayerIndex>,
+    sources: HashMap<String, SourceSnapshot>,
 }
 
 fn cells(bounds: Bounds) -> [u32; 4] {
@@ -413,6 +417,10 @@ impl FeatureIndex {
     pub(crate) fn push_layer(&mut self, layer: Arc<LayerIndex>) {
         self.finish();
         self.layers.push(layer);
+    }
+
+    pub(crate) fn attach_sources(&mut self, sources: HashMap<String, SourceSnapshot>) {
+        self.sources = sources;
     }
 
     pub(crate) fn snapshot_layers(&self, total_layers: usize) -> Vec<Option<Arc<LayerIndex>>> {
@@ -490,49 +498,23 @@ impl FeatureIndex {
 
     fn geometry(&self, record: &Record) -> Option<Geometry> {
         let paths: Vec<Vec<Point>> = record.shape.input().paths().map(|p| p.collect()).collect();
-        let paths = paths.as_slice();
-        let tile = record.tile.canonical;
-        let n = (1u64 << tile.z) as f64;
-        let to_coords = |p: &[f64; 2]| {
-            let x = (tile.x as f64 + p[0] / crate::render::EXTENT) / n;
-            let y = (tile.y as f64 + p[1] / crate::render::EXTENT) / n;
-            if self.identity {
-                [180. * x - 90., 90. - 180. * y]
-            } else {
-                [360. * x - 180., crate::tile::mercator_lat(y)]
-            }
-        };
-        let line = |path: &Vec<Point>| path.iter().map(to_coords).collect();
-        Some(match record.feature.geometry_type? {
-            ex::GeometryType::Polygon => {
-                let polygons = crate::render::classify_ring_indices(paths, usize::MAX);
-                let polygon = |rings: &Vec<usize>| rings.iter().map(|&i| line(&paths[i])).collect();
-                match polygons.as_slice() {
-                    [rings] => Geometry::Polygon(polygon(rings)),
-                    _ => Geometry::MultiPolygon(polygons.iter().map(polygon).collect()),
-                }
-            }
-            ex::GeometryType::LineString => match paths {
-                [path] => Geometry::LineString(line(path)),
-                _ => Geometry::MultiLineString(paths.iter().map(line).collect()),
-            },
-            ex::GeometryType::Point => {
-                let mut points = paths.iter().flatten().map(to_coords).peekable();
-                match points.next() {
-                    Some(p) if points.peek().is_none() => Geometry::Point(p),
-                    first => Geometry::MultiPoint(first.into_iter().chain(points).collect()),
-                }
-            }
-            _ => return None,
-        })
+        geometry_from_paths(record.feature.geometry_type?, &paths, record.tile.canonical, self.identity)
     }
 
-    /// Query a CSS rectangle `bounds: [left, top, right, bottom]` with optional
-    /// `layers` and a style `filter`. A point is a zero-area rectangle.
+    /// Query rendered features (default / `op: "rendered"`), loaded source features (`op: "source"`),
+    /// or cluster inspection (`op: "clusterExpansionZoom" | "clusterChildren" | "clusterLeaves"`).
     pub fn query_json(&self, request: &str) -> Result<String, Error> {
         debug_assert!(self.building.is_none());
         let json_error = |e: serde_json::Error| Error::Style(e.to_string());
         let q: J = serde_json::from_str(request).map_err(json_error)?;
+        match q.get("op").and_then(J::as_str) {
+            None | Some("rendered") => {}
+            Some("source") => return self.query_source_value(&q),
+            Some("clusterExpansionZoom") => return self.cluster_expansion_zoom_value(&q),
+            Some("clusterChildren") => return self.cluster_children_value(&q),
+            Some("clusterLeaves") => return self.cluster_leaves_value(&q),
+            Some(other) => return Err(Error::Unsupported(format!("unknown query operation: {other}"))),
+        }
         let [x0, y0, x1, y1] =
             Bounds::deserialize(&q["bounds"]).map_err(|_| Error::Style("expected four finite query bounds".into()))?;
         let layers = q.get("layers").map(Vec::<&str>::deserialize).transpose().map_err(json_error)?;
@@ -644,6 +626,43 @@ impl FeatureIndex {
         SerializeSeq::end(hits).map_err(json_error)?;
         Ok(String::from_utf8(output).expect("JSON is UTF-8"))
     }
+}
+
+fn geometry_from_paths(
+    geom_type: ex::GeometryType,
+    paths: &[Vec<Point>],
+    tile: crate::TileId,
+    identity: bool,
+) -> Option<Geometry> {
+    let n = (1u64 << tile.z) as f64;
+    let to_coords = |p: &[f64; 2]| {
+        let x = (tile.x as f64 + p[0] / crate::render::EXTENT) / n;
+        let y = (tile.y as f64 + p[1] / crate::render::EXTENT) / n;
+        if identity { [180. * x - 90., 90. - 180. * y] } else { [360. * x - 180., crate::tile::mercator_lat(y)] }
+    };
+    let line = |path: &Vec<Point>| path.iter().map(to_coords).collect();
+    Some(match geom_type {
+        ex::GeometryType::Polygon => {
+            let polygons = crate::render::classify_ring_indices(paths, usize::MAX);
+            let polygon = |rings: &Vec<usize>| rings.iter().map(|&i| line(&paths[i])).collect();
+            match polygons.as_slice() {
+                [rings] => Geometry::Polygon(polygon(rings)),
+                _ => Geometry::MultiPolygon(polygons.iter().map(polygon).collect()),
+            }
+        }
+        ex::GeometryType::LineString => match paths {
+            [path] => Geometry::LineString(line(path)),
+            _ => Geometry::MultiLineString(paths.iter().map(line).collect()),
+        },
+        ex::GeometryType::Point => {
+            let mut points = paths.iter().flatten().map(to_coords).peekable();
+            match points.next() {
+                Some(p) if points.peek().is_none() => Geometry::Point(p),
+                first => Geometry::MultiPoint(first.into_iter().chain(points).collect()),
+            }
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

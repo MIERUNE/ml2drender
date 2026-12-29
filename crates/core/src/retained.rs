@@ -1553,10 +1553,10 @@ impl Renderer {
             }
             next_index.finish();
             rf.query_layers = Some(next_query_layers);
-            self.feature_index = Some(next_index);
+            self.store_feature_index(Some(next_index));
         } else {
             rf.query_layers = None;
-            self.feature_index = None;
+            self.store_feature_index(None);
         }
         *pixels = target.px;
         let update = FrameUpdate { shift: std::mem::take(&mut rf.shift), rects };

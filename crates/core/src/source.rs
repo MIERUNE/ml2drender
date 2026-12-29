@@ -14,6 +14,7 @@ use crate::supercluster;
 use crate::tile::{self, TileId};
 use crate::{J, VectorLayers};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Typed source kind, replacing stringly-typed `ty: String` checks across the core renderer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,11 +107,13 @@ impl GeoJsonConfig {
     pub(crate) fn from_options(o: GeoJsonOptions, identity: bool) -> Self {
         let scale = geojson::EXTENT / 512.0;
         let cluster = o.cluster.map(|c| supercluster::Options {
-            max_zoom: c.max_zoom,
+            max_zoom: c.max_zoom.min(tile::MAX_TILE_ZOOM),
             min_points: c.min_points,
             radius: c.radius * scale,
             extent: geojson::EXTENT,
             generate_id: o.generate_id,
+            identity,
+            promote_id: o.promote_id.clone().or_else(|| o.layer_promote_id.clone()),
             properties: c.properties,
         });
         Self {
@@ -222,7 +225,7 @@ pub(crate) enum Data {
 
 #[derive(Clone)]
 pub(crate) enum TileData {
-    Vector(Rc<Vec<mvt::Layer>>),
+    Vector(Arc<Vec<mvt::Layer>>),
     Raster(Rc<image::Texture>),
     Dem(Rc<render::dem::Dem>),
 }
@@ -618,10 +621,10 @@ mod tests {
     }
 
     fn populate_tile(src: &mut Source, data: TileId, child: TileId, clock: u64) {
-        src.tiles.insert(data, Some(TileData::Vector(Rc::new(Vec::new()))));
-        src.other_density.insert(data, Some(TileData::Vector(Rc::new(Vec::new()))));
+        src.tiles.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
+        src.other_density.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
         src.stale_tiles.insert(data);
-        src.vector_layers.get_mut().insert((data, child, false), VectorLayers::Ready(Rc::new(Vec::new())));
+        src.vector_layers.get_mut().insert((data, child, false), VectorLayers::Ready(Arc::new(Vec::new())));
         src.geojson_tile_rows.get_mut().insert(data, vec![(0, 1)]);
         src.buckets.get_mut().insert((data, child, child.z), Rc::new(std::cell::RefCell::new(HashMap::default())));
         stamp(src.last_used.get_mut(), data, clock);
