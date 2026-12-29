@@ -390,6 +390,41 @@ mod tests {
     }
 
     #[test]
+    fn translated_grid_scan_matches_triangle_coverage_near_centers() {
+        let (w, h) = (32, 24);
+        let outline = [[0, 1], [1, 2], [2, 3], [3, 0]];
+        let mut scan = Scan::default();
+        let unit = 1.0 / (1u64 << 32) as f64;
+        for dx in [-unit, 0.0, unit] {
+            for dy in [-8.0 * unit, 0.0, 8.0 * unit] {
+                // A horizontal edge and a diagonal through pixel centers. Snapping
+                // the common offset to zero would change which pixels are covered.
+                let points = [[2.5, 2.5], [28.5625, 2.5], [20.5, 20.5], [-1.5, 15.25]].map(|[x, y]| [x + dx, y + dy]);
+                let [a, b, c, d] = points;
+                let left = reference_pixels(w, h, [a, b, c]);
+                let right = reference_pixels(w, h, [a, c, d]);
+                let expected: Vec<_> =
+                    left.iter().zip(right).map(|(l, r)| l.is_some() as usize + r.is_some() as usize).collect();
+                let mut actual = vec![0; w * h];
+                assert!(scan.runs([0, 0, w, h], &points, &outline, |y, x0, x1, count| {
+                    actual[y * w + x0..y * w + x1].fill(count);
+                }));
+                assert_eq!(actual, expected, "{dx}, {dy}");
+            }
+        }
+    }
+
+    #[test]
+    fn near_center_scan_falls_back_before_drawing_when_products_are_uncertain() {
+        let unit = 1.0 / (1u64 << 32) as f64;
+        let mut scan = Scan::default();
+        for [x, y] in [[4.53125, 5.5], [4.5, 5.5 + unit / 2.0], [512.5, 513.5], [f64::NAN, 3.5]] {
+            let points = [[0.5, 0.5 + unit], [4.5, 0.5 + unit], [x, y + unit]];
+            assert!(!scan.runs([0, 0, 8, 8], &points, &[[0, 1], [1, 2], [2, 0]], |_, _, _, _| panic!()));
+        }
+    }
+
+    #[test]
     fn gl_line_respects_target_clip() {
         let clip = [4, 5, 12, 11];
         let segments = [
