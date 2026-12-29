@@ -100,6 +100,15 @@ impl KeptPixels {
         }
     }
 
+    pub(super) fn take_pan(&mut self) -> Option<Box<PanBackground>> {
+        self.pan.take()
+    }
+
+    /// Keep the background of a drag across a delivery that only changed the tiles it recorded.
+    pub(super) fn keep_pan(&mut self, pan: Box<PanBackground>) {
+        self.pan = Some(pan);
+    }
+
     #[cfg(test)]
     pub(super) fn pan(&self) -> Option<&PanBackground> {
         self.pan.as_deref()
@@ -133,7 +142,8 @@ pub(super) enum Start<'a> {
     Clear,
     Prepare(usize, OutputReservation),
     Prepared(Box<PreparedBase>),
-    Scroll(Box<PanBackground>, Scroll),
+    /// The background, its shift, and more pixels to repaint after it.
+    Scroll(Box<PanBackground>, Scroll, Vec<[usize; 4]>),
     Fade(&'a FadeBackground),
 }
 
@@ -179,11 +189,18 @@ impl Candidates {
         let mut seed_pan = None;
         if let Some(mut base) = self.pan
             && animated
-            && (!renderer.preview || renderer.glyph_preview)
-            && let Some(shift) = base.pending.take()
+            && (!renderer.preview || renderer.glyph_preview || renderer.transform.pan.is_some())
+            // Without a shift the pixels already match this camera.
+            && let Some(shift) =
+                base.pending.take().or_else(|| renderer.transform.pan.is_some().then(|| Scroll::new((0, 0))))
         {
+            let arrived = std::mem::take(&mut base.arrived);
             if !base.pixels.is_empty() {
-                return FramePlan::Draw { start: Start::Scroll(base, shift), keep_frame: false, seed_pan: None };
+                if let Some(rects) = renderer.arrived_rects(&arrived, w, h) {
+                    let start = Start::Scroll(base, shift, rects);
+                    return FramePlan::Draw { start, keep_frame: false, seed_pan: None };
+                }
+                base.pixels.clear();
             }
             seed_pan = Some(base);
         }
@@ -279,7 +296,12 @@ impl Renderer {
                         Some(b)
                     })
                     .unwrap_or_else(|| {
-                        Box::new(PanBackground { stop, pixels: Vec::new(), pending: Some(Scroll::new(shift)) })
+                        Box::new(PanBackground {
+                            stop,
+                            pixels: Vec::new(),
+                            pending: Some(Scroll::new(shift)),
+                            arrived: Vec::new(),
+                        })
                     });
                 self.kept.pan = Some(base);
             }
@@ -307,14 +329,16 @@ impl Renderer {
                 }
             }
             Change::GlyphSource | Change::GlyphArrival => {
-                *kept = KeptPixels { prepared: kept.prepared.take(), ..Default::default() };
+                // Glyphs only change the labels above the background of a drag.
+                let pan = kept.pan.take().filter(|_| self.transform.pan.is_some());
+                *kept = KeptPixels { prepared: kept.prepared.take(), pan, ..Default::default() };
                 self.invalidate_placement();
             }
             Change::Preview { glyph_wait: true } if waiting() => {}
-            Change::Preview { glyph_wait } => {
-                // A new tile can introduce labels even if the geometry is ready.
-                let pan =
-                    kept.pan.take().filter(|b| glyph_wait && self.transform.pan.is_some() && !b.pixels.is_empty());
+            Change::Preview { .. } => {
+                // A missing tile shows resident data cut to its own area, so that a drag can go on
+                // shifting the background. `provide_resource` decides what an arrival changes.
+                let pan = kept.pan.take().filter(|_| self.transform.pan.is_some());
                 *kept = KeptPixels { pan, ..Default::default() };
                 self.invalidate_placement();
             }
@@ -442,7 +466,8 @@ mod tests {
                 pixels: Vec::new(),
                 _reservation: OutputReservation::acquire().unwrap(),
             });
-            r.kept.pan = Some(Box::new(PanBackground { stop: 0, pixels: vec![[0; 4]], pending: None }));
+            r.kept.pan =
+                Some(Box::new(PanBackground { stop: 0, pixels: vec![[0; 4]], pending: None, arrived: Vec::new() }));
             r.kept.fade = Some(Box::new(FadeBackground { stop: 0, pixels: vec![[0; 4]], queries: Vec::new() }));
             r.kept.settle(frame());
             r.change_pixels(change);

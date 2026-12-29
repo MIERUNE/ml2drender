@@ -1851,10 +1851,12 @@ impl Renderer {
         FrameOutput::Owned(vec![0; len])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_scroll_base<'a>(
         &'a self,
         base: &mut retained::PanBackground,
         scroll: retained::Scroll,
+        arrived: Vec<[usize; 4]>,
         ctx: &render::Ctx,
         frame: &mut FrameTiles<'a>,
         visible: &[bool],
@@ -1862,7 +1864,11 @@ impl Renderer {
     ) {
         let [w, h] = ctx.transform.pixel_size();
         debug_assert_eq!(base.pixels.len(), w * h);
-        let dirty = scroll.apply(&mut base.pixels, w, h);
+        let mut dirty = scroll.apply(&mut base.pixels, w, h);
+        if !arrived.is_empty() {
+            dirty.extend(arrived);
+            retained::coalesce_dirty_rects(&mut dirty);
+        }
         let mut surface = render::raster::Target::from_pixels(w, h, std::mem::take(&mut base.pixels));
         self.paint_regions(
             &mut surface,
@@ -2062,9 +2068,9 @@ impl Renderer {
                 background = Some(base.pixels.as_slice());
                 base.stop
             }
-            Start::Scroll(mut base, scroll) => {
+            Start::Scroll(mut base, scroll, arrived) => {
                 let stop = base.stop;
-                self.apply_scroll_base(&mut base, scroll, &ctx, &mut frame, &visible[..stop], clear);
+                self.apply_scroll_base(&mut base, scroll, arrived, &ctx, &mut frame, &visible[..stop], clear);
                 if let Some(idx) = index.as_deref_mut() {
                     self.index_scroll_base(idx, &ctx, &mut frame, &visible[..stop], (w, h));
                 }
