@@ -36,7 +36,7 @@ fn snapshots(r: &Renderer) -> (HashSet<((crate::tile::TileId, crate::tile::TileI
     let mut resident = HashSet::default();
     let mut size = 0;
     // The fixture has one source. Include both data and canonical tiles.
-    for (&tile, buckets) in r.sources["g"].buckets.borrow().iter() {
+    for (&tile, buckets) in r.sources["g"].buckets().unwrap().borrow().iter() {
         for (&key, bucket) in buckets.borrow().iter() {
             resident.insert((tile, key));
             size += render::cache_bytes(bucket.as_ref());
@@ -67,7 +67,7 @@ fn cache_replay_matches_fresh_and_preserves_paint_only_layout() {
             globe_points += work.projected_points;
         }
         let (now, bucket_bytes) = snapshots(&r);
-        let (glyphs, bitmap_bytes) = r.glyphs.bitmap_stats();
+        let (glyphs, bitmap_bytes) = r.glyphs.store.bitmap_stats();
         let rebuilt = now.difference(&previous).filter(|key| seen.contains(*key)).count();
         seen.extend(now.iter().copied());
         evictions += work.bucket_evictions;

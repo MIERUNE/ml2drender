@@ -151,8 +151,8 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `cache.shared` | none | Wasm only, with `ttlMs: 0`. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. |
 | `shared.preloadGlyphs(glyphs, { font, codepoints }, pbf)` | | Add characters to a cache from `createCache()` before text needs them. Choose the set yourself, such as those that earlier draws of the area used. Those absent from the PBF count as missing from the font. |
 | `cache.reuseSprites` | `true` | Wasm only, with `cache.shared`. Set `false` when the loader serves request-specific images under a fixed sprite URL. |
-| `overlapGlyphs` | `false` | Wasm only. Start glyph requests while slower sources are still loading in a blocking draw. The browser demo enables this. Progressive views already react to arrivals. |
-| `localIdeographFontFamily` | `false` | Wasm only. Pass a CSS font family such as `'sans-serif'` to draw Chinese, Japanese and Korean characters with the device's fonts, as GL JS does by default. The browser demo enables this. It avoids most glyph requests on such maps, but the picture depends on the device. Hosts without `OffscreenCanvas` keep downloading. |
+| `overlapGlyphs` | `false` | Wasm only. In blocking draws, start glyph requests while slower sources are loading. With `onInvalidate`, start dependent tile and glyph requests between draws. The browser demo enables this. Progressive `MapSession` views do this automatically. |
+| `localIdeographFontFamily` | `false` (sessions: `'sans-serif'`) | Wasm only. A CSS font family to draw Chinese, Japanese and Korean characters with the device's fonts, as GL JS does by default. Sessions with `loadGlyphs` default to `false`. Pass `false` to always use the style's glyphs. It avoids most glyph requests on such maps, but the picture depends on the device. Hosts without `OffscreenCanvas` keep downloading. |
 | `localIdeographLang` | page or browser language | Language tag for regional shapes of those characters, such as `'ja'`. |
 | `loadGlyphs` | none | Wasm only. `(requests, signal)` receives the missing characters of a draw as `{ font, codepoints }[]` and returns one glyph PBF (or `null`) for each, in the same order. Without it, glyphs come from `loadResource` in ranges of 256 characters. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. At zero TTL, only explicitly shared glyphs and sprite sheets can survive the last render among downloaded resources. |
@@ -268,6 +268,11 @@ await update({ style, view, globalState: { selectedId } });
   Feature state applies at once, as in MapLibre GL JS.
 - A Wasm session draws what has loaded and notifies subscribers as more arrives. `frame.isLoading` tells such
   a frame from a complete one. Only `needsRedraw` requests a follow-up animation frame. Omitting `nowMs` uses the current time.
+  After the first draw of a revision, downloads can advance between frames. For example, the session can
+  request tiles as soon as TileJSON arrives and glyphs as soon as tiles reveal text. Coalesce notifications
+  into one draw per animation frame. The session shares in-flight requests for a URL within the same renderer.
+  Later tiles can need more characters from a range that already finished downloading. For reuse after a
+  download completes, use the browser's HTTP cache or cache responses in `loadResource`.
   Pass `progressive: false` for a single complete picture, such as an export. `render` then waits for every
   resource, so a view that keeps changing overtakes each frame before it is ready, and paint changes at once
   unless you pass `nowMs`. This is also the default with a cache `onInvalidate` does not support. Native sessions always wait.
@@ -277,7 +282,7 @@ await update({ style, view, globalState: { selectedId } });
   A resource that arrives but cannot be read goes to `onResourceError` (`console.warn` by default) and is not requested again until it expires.
 - When resources reach `cache.ttlMs`, a Wasm session keeps drawing them, downloads those in view again and notifies
   subscribers as each one arrives. Transitions and fades continue. If a download fails, the old content stays.
-  The session sets no timers, so a map that nobody redraws does not check for new data.
+  The session checks for expiration only when you draw. It never polls for new data.
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
 
@@ -310,12 +315,12 @@ const map = attachMapCanvas(session, canvas, {
 Return the view you submitted last from `getView`. Without it, gestures start from the last displayed frame,
 which can still have the size from before a resize. Leave out `onViewChange` for a map without navigation.
 
-Set `pixelPan: true` in `attachMapCanvas` to reuse pixels during north-up Mercator drags and inertia.
+`attachMapCanvas` reuses pixels during north-up Mercator drags and inertia. Set `pixelPan: false` to turn this off.
 The application still receives the exact requested view. While moving, the displayed center can differ
 by up to half an output pixel per axis. Use the presented map for picking and projection. The controller
-redraws at the exact center when motion ends. If every symbol layer is above the vector layers,
+redraws at the exact center when motion ends. If every symbol layer shown at the zoom is above the vector layers,
 the renderer can reuse one extra RGBA image (up to 64 MiB) and rebuild the picking index for
-the displayed view. Styles with geometry above symbols keep the exact center throughout the drag.
+the displayed view. Styles with geometry above visible symbols keep the exact center throughout the drag.
 So do images larger than 16,777,216 output pixels, such as 3840 × 2160 CSS pixels at a pixel ratio of 2.
 See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
 
@@ -341,6 +346,14 @@ With the experimental `createWorkerSession` proxy, the first submission sends th
 to the worker. Once the worker confirms it, pans and other updates with the same token
 skip copying that source across the message port. This also works during a burst of
 updates if every intervening submission keeps the source and token in the same scope.
+
+For immutable snapshots, pass `{ immutable: true }` to `createWorkerSession` to skip
+transferring unchanged top-level branches. The proxy also matches each overlay's
+`featureState` array by reference within its `scope`, even if components rebuild or
+reorder the overlays. Keep the array when only the view changes. Replace it and any
+changed entries when the selection changes. Set `immutable: true` on the worker's
+`createMapSession` as well to skip scanning reused arrays. Leave both options off
+if you edit data in place.
 
 While a worker submission is pending, `presentFrame` and `present` return `false` without
 drawing. The previous display remains queryable. If a frame was skipped, the proxy
@@ -997,8 +1010,13 @@ It uses the same glyph substitutions as the other street benchmarks.
 
 `node scripts/compare-wasm.ts before.wasm after.wasm` compares RGBA between
 two builds. It replays untimed camera and state updates on one renderer per
-build and compares each wait, including intermediate views. Use
-`--filter 'real-world/|feature-state/|zoom-history/'` to narrow the run.
+build and compares each wait, including intermediate views. The last view of
+each case is also drawn rotated, on a globe and in four map projections, and
+generated styles are redrawn while the state of a few features changes.
+Views that both builds reject with the same error are counted as `unsupported`.
+Cases run in parallel, by default on half of the CPU cores and at most six.
+Set `--jobs 2` to use less memory, and `--filter 'real-world/|redraw/'` to
+narrow the run.
 The GL JS reference images are checked separately by `pnpm test:render`.
 
 CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws

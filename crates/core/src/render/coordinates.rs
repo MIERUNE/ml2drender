@@ -65,6 +65,11 @@ impl TilePoints {
     }
 
     #[cfg(test)]
+    pub(super) fn is_packed(&self) -> bool {
+        matches!(self.0, Storage::Packed { .. })
+    }
+
+    #[cfg(test)]
     pub(super) fn cache_bytes(&self) -> usize {
         match &self.0 {
             Storage::Plain { points, crs } => size_of_val(&**points) + crs.get().map_or(0, CrsOffsets::cache_bytes),

@@ -16,6 +16,11 @@ mod cache_profile;
 #[cfg(test)]
 #[path = "../examples/support/camera.rs"]
 mod camera;
+mod compiled_style;
+pub use compiled_style::CompiledStyle;
+mod delivery;
+#[cfg(test)]
+use delivery::is_simple_lossless_webp;
 mod draw_view;
 mod edits;
 mod export;
@@ -29,6 +34,8 @@ use feature_state::{FeatureStateKey, MAX_DIRTY_CHANGES};
 #[cfg(test)]
 mod frame_bench;
 mod frame_cache;
+mod layer_draw;
+use layer_draw::LayerPass;
 pub(crate) mod geojson;
 mod hash;
 mod image;
@@ -49,6 +56,7 @@ mod proptests;
 mod query;
 mod raster_fades;
 mod render;
+mod render_passes;
 use raster_fades::RasterFades;
 mod retained;
 #[cfg(feature = "scene-capture")]
@@ -89,7 +97,6 @@ pub mod reproject;
 
 use frame_cache::{Change, KeptPixels};
 use hash::HashMap;
-use render::raster_layer::ParentFade;
 use retained::RetainedFrame;
 use serde_json::Value as J;
 use source::{
@@ -292,6 +299,193 @@ impl ActiveProjection {
     }
 }
 
+/// Geometry evictions triggered when switching active projections.
+struct ProjectionTransition {
+    touched_projection: bool,
+    drop_globe: Option<(u64, bool)>,
+    drop_crs: [Option<u64>; 2],
+}
+
+/// Active non-Mercator projection together with the recent CRS history (for bounded tile geometry
+/// retention) and optional sibling camera cache (for interleaved projected renders).
+#[derive(Default)]
+struct ProjectionState {
+    active: Option<ActiveProjection>,
+    /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
+    /// another. Only those and the current one keep their geometry on the tiles.
+    recent_crs: Vec<(u64, bool)>,
+    suspended: Option<Vec<(reproject::ProjectedView, Rc<reproject::Warp>, View)>>,
+}
+
+impl ProjectionState {
+    fn active(&self) -> Option<&ActiveProjection> {
+        self.active.as_ref()
+    }
+
+    fn warp(&self) -> Option<&Rc<reproject::Warp>> {
+        self.active.as_ref().map(ActiveProjection::warp)
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn tiled(&self, default: bool) -> bool {
+        self.active.as_ref().map_or(default, ActiveProjection::tiled)
+    }
+
+    fn set_reuse_views(&mut self, enabled: bool) {
+        if enabled {
+            self.suspended.get_or_insert_with(Vec::new);
+        } else {
+            self.suspended = None;
+        }
+    }
+
+    fn take_suspended(
+        &mut self,
+        view: &reproject::ProjectedView,
+    ) -> Option<(reproject::ProjectedView, Rc<reproject::Warp>, View)> {
+        let views = self.suspended.as_mut()?;
+        let index = views.iter().position(|(v, _, _)| v == view)?;
+        Some(views.remove(index))
+    }
+
+    fn suspend_current(&mut self, next_view: &reproject::ProjectedView, current_view: View) {
+        let Some(views) = &mut self.suspended else { return };
+        let same_crs = match &self.active {
+            Some(ActiveProjection::Projected(v, warp)) if v.projjson == next_view.projjson => Some((v, warp)),
+            _ => None,
+        };
+        let Some((v, warp)) = same_crs else {
+            views.clear();
+            return;
+        };
+        // Only keep siblings of this CRS. Together the three inactive
+        // cameras retain less than 1 MiB of nodes and PROJJSON.
+        if next_view.projjson.len() <= 32 * 1024 && warp.can_suspend() {
+            if views.len() == 3 {
+                views.remove(0);
+            }
+            views.push((v.clone(), Rc::clone(warp), current_view));
+        }
+    }
+
+    fn replace(&mut self, next: Option<ActiveProjection>) -> ProjectionTransition {
+        let touched_projection = next.is_some() || self.active.is_some();
+        let shares = matches!(&next, Some(ActiveProjection::Globe { warp, .. }) if warp.globeness() == 1.0);
+        let next_crs = match &next {
+            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
+            _ => None,
+        };
+        let previous = std::mem::replace(&mut self.active, next);
+        let mut drop_globe = None;
+        // A globe CRS includes the camera center and radius. During fractional
+        // zooms the same tiles can stay visible indefinitely, so tile eviction
+        // alone cannot bound the number of projected meshes on each tile.
+        if let Some(ActiveProjection::Globe { warp, .. }) = &previous
+            && self.warp().is_none_or(|w| w.crs_key != warp.crs_key)
+        {
+            drop_globe = Some((warp.crs_key, shares));
+        }
+        // Nor while the parameters of a PROJJSON CRS change. Keep only what a host taking turns
+        // between a few comes back to: the steps of a drag are not drawn again.
+        let previous_crs = match &previous {
+            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
+            _ => None,
+        };
+        let mut drop_crs = [None, None];
+        if previous_crs != next_crs {
+            if let Some(crs) = previous_crs
+                && self.recent_crs.contains(&(crs, false))
+            {
+                drop_crs[0] = Some(crs);
+            }
+            if let Some(crs) = next_crs {
+                let count = self.recent_crs.len();
+                self.recent_crs.retain(|&(k, _)| k != crs);
+                self.recent_crs.push((crs, self.recent_crs.len() < count));
+                if self.recent_crs.len() > MAX_RECENT_CRS {
+                    let (oldest, _) = self.recent_crs.remove(0);
+                    drop_crs[1] = Some(oldest);
+                }
+            }
+        }
+        ProjectionTransition { touched_projection, drop_globe, drop_crs }
+    }
+
+    #[cfg(test)]
+    fn suspended(&self) -> Option<&[(reproject::ProjectedView, Rc<reproject::Warp>, View)]> {
+        self.suspended.as_deref()
+    }
+}
+
+/// Lazy single-frame output reservation paired with the depth-buffer hint from the last frame.
+#[derive(Default)]
+struct OutputSpace {
+    // Armed by a low-memory trim or a move along a tile grid. Filled by
+    // needs() and consumed by one draw.
+    space: Option<std::cell::OnceCell<FrameSpace>>,
+    last_frame_used_depth: bool,
+}
+
+impl OutputSpace {
+    fn disarm(&mut self) {
+        self.space = None;
+    }
+
+    fn arm(&mut self) {
+        self.space.get_or_insert_default();
+    }
+
+    fn reset(&mut self, arm: bool) {
+        self.space = arm.then(std::cell::OnceCell::new);
+    }
+
+    fn take(&mut self) -> Option<FrameSpace> {
+        self.space.take().and_then(std::cell::OnceCell::into_inner)
+    }
+
+    fn take_reservation(&mut self) -> Option<OutputReservation> {
+        self.space.as_mut().and_then(std::cell::OnceCell::get_mut).and_then(|space| space.reservation.take())
+    }
+
+    fn record_depth(&mut self, used: bool) {
+        self.last_frame_used_depth = used;
+    }
+
+    fn reserve(&self, len: usize) {
+        const MAX_BYTES: usize = 16 * 1024 * 1024; // At most 16 MiB while waiting for resources.
+        let Some(space) = &self.space else { return };
+        space.get_or_init(|| {
+            let mut buffers = FrameSpace::default();
+            // Allocate largest first. A smaller depth allocation can split
+            // the one free block large enough for the color buffer.
+            let Some(reservation) = OutputReservation::acquire() else { return buffers };
+            if len == 0 || len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
+                return buffers;
+            }
+            buffers.reservation = Some(reservation);
+            // The previous frame is only a hint. The opaque pass decides
+            // whether to use this capacity and initializes it then.
+            if self.last_frame_used_depth && len <= MAX_BYTES / 5 {
+                let _ = buffers.depth.try_reserve_exact(len);
+            }
+            buffers
+        });
+    }
+
+    #[cfg(test)]
+    fn cell(&self) -> Option<&std::cell::OnceCell<FrameSpace>> {
+        self.space.as_ref()
+    }
+
+    #[cfg(test)]
+    fn last_frame_used_depth(&self) -> bool {
+        self.last_frame_used_depth
+    }
+}
+
 // Counts the renderers that share a Wasm heap. An output reserved while others
 // load or draw adds to their peak, so only a lone renderer reserves one.
 // Native hosts can move a renderer between threads, which this cannot follow.
@@ -438,18 +632,12 @@ pub struct Renderer {
     sprites: sprite::Sprites,
     image_revision: u32,
 
-    glyphs: symbol::glyphs::Glyphs,
-    /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
-    /// `provide()` need not re-evaluate text.
-    glyph_urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
+    glyphs: delivery::GlyphDelivery,
     /// Resources arriving through `provide_part`.
     parts: HashMap<String, Partial>,
     failures: failures::Failures,
     /// `render::bucket_inputs` of the style.
     bucket_inputs: HashMap<usize, render::BucketInputs>,
-    /// Prepared labels and code points by font stack. They depend on source data and camera, not
-    /// on downloaded glyphs.
-    glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
     /// The collision grid of the last placement, cleared and reused by the next.
     collision: std::cell::RefCell<Option<symbol::placement::CollisionIndex>>,
     /// Tile URLs returned by `needs()` and not yet provided, with their source, tile and density.
@@ -458,11 +646,7 @@ pub struct Renderer {
     /// Advances with every view change, or set by `set_ticket`; orders tiles for eviction.
     clock: u64,
     kept: KeptPixels,
-    seen_interactive_edit: bool,
-    // A small pan or a filter state change opts in only until the camera is rebuilt.
-    retain_for_view: bool,
-    /// The running transitions repaint too much of the frame to retain it between their steps.
-    redraw_transitions: bool,
+    retained_policy: frame_cache::RetainedPolicy,
     // Anchor and absolute offset for a demo pan.
     // Keep the logical camera for other projections and the end of a gesture.
     pixel_pan: Option<tile::PixelPan>,
@@ -474,33 +658,19 @@ pub struct Renderer {
     /// Draw collision boxes and circles over symbol layers (`showCollisionBoxes`).
     collision_debug: bool,
     text_quality: render::TextQuality,
-    /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
-    /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
-    projected: Option<ActiveProjection>,
-    /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
-    /// another. Only those and the current one keep their geometry on the tiles.
-    recent_crs: Vec<(u64, bool)>,
-    suspended: Option<Vec<(reproject::ProjectedView, Rc<reproject::Warp>, View)>>,
+    /// Active non-Mercator projection, recent CRS history, and optional suspended sibling views.
+    projection: ProjectionState,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
     keep_buckets: bool,
-    // Armed by a low-memory trim or a move along a tile grid. Filled by
-    // needs() and consumed by one draw.
-    output_space: Option<std::cell::OnceCell<FrameSpace>>,
+    output_space: OutputSpace,
     #[cfg(any(target_arch = "wasm32", test))]
     _live: LiveRenderer,
-    last_frame_used_depth: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
     export: Option<String>,
     /// Runtime overrides for `["global-state", ...]` expressions (`None` uses the style defaults).
     global_state: Option<expression::GlobalState>,
-    /// Runtime `["feature-state", ...]` values, by source, optional source layer and stringified ID.
-    feature_states: render::FeatureStates,
-    /// The `set_feature_states_json` input that produced `feature_states`. Hosts resend the
-    /// same selection on every render; equal input skips parsing it. Every other change to
-    /// `feature_states` clears it.
-    feature_states_json: Option<Box<str>>,
-    // Local to this renderer. Zero requests a full replacement from the host.
-    feature_state_revision: u32,
+    /// Runtime `["feature-state", ...]` values, JSON deduplication cache, and local revision.
+    feature_state: feature_state::FeatureStateStore,
 }
 
 /// `getCoordinatesCenterTileID`: the tile an image source is drawn in, and its corners in
@@ -596,167 +766,6 @@ pub(crate) fn sort_cold_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> st
     }
 }
 
-/// A parsed style and its inline GeoJSON indexes, reusable by multiple renderers
-/// on the same thread. Each renderer owns its resource requests, tiles and buckets.
-pub struct CompiledStyle {
-    style: Rc<style::Style>,
-    sources: HashMap<String, CompiledSource>,
-}
-
-impl CompiledStyle {
-    /// Check a session overlay in its own namespace before mixing it with the
-    /// base. The session suspends layers waiting for a local source. All other
-    /// errors, including invalid expressions on suspended layers, reject it.
-    pub fn validate_overlay(style_json: &str) -> Result<(), Error> {
-        Self::check(style_json, |code| code != expression::style::DiagnosticCode::UnknownSource)
-    }
-
-    /// Reject every declaration that [`compile`](Self::compile) would skip or replace with a default.
-    /// Warnings do not reject the style.
-    pub fn validate(style_json: &str) -> Result<(), Error> {
-        Self::check(style_json, |_| true)
-    }
-
-    fn check(style_json: &str, rejects: impl Fn(expression::style::DiagnosticCode) -> bool) -> Result<(), Error> {
-        let mut document: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
-        Self::check_document(&document, rejects)?;
-        // Hold sources to the rules for adding one by an edit.
-        if let Some(J::Object(sources)) = document.get_mut("sources").map(J::take) {
-            for (id, source) in sources {
-                edits::check_source(&id, source)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn check_document(document: &J, rejects: impl Fn(expression::style::DiagnosticCode) -> bool) -> Result<(), Error> {
-        use expression::style::{Severity, validate};
-        let errors: Vec<_> =
-            validate(document).into_iter().filter(|d| d.severity == Severity::Error && rejects(d.code)).collect();
-        if !errors.is_empty() {
-            return Err(Error::StyleDiagnostics(errors.into()));
-        }
-        Ok(())
-    }
-
-    /// Compile the style once without fetching any resources.
-    ///
-    /// Its root can have the host's filters of vector and GeoJSON sources, an object of filters by source ID, as
-    /// `ml2drender:source-filters`. A layer then draws the features passing both its own filter and its source's, also
-    /// after layer edits. Exported tiles are not filtered.
-    pub fn compile(style_json: &str) -> Result<Self, Error> {
-        Self::compile_using(style_json, false, style::Style::parse_with_filters)
-    }
-
-    /// Snapshot host glyphs before running inline source filters. A change of
-    /// host or font set needs a new compiled style. No font data is global.
-    #[cfg(feature = "font-faces")]
-    pub fn compile_with_local_glyphs(style_json: &str, glyphs: &LocalGlyphs) -> Result<Self, Error> {
-        Self::compile_using(style_json, false, |json, filters| {
-            let mut style = style::Style::parse_with_filters(json, filters)?;
-            symbol::opentype::FontFaces::attach(&mut style, glyphs);
-            Ok(style)
-        })
-    }
-
-    fn compile_using(
-        style_json: &str,
-        checked: bool,
-        parse: impl FnOnce(J, serde_json::Map<String, J>) -> Result<style::Style, Error>,
-    ) -> Result<Self, Error> {
-        let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
-        if checked {
-            Self::check_document(&json, |_| true)?;
-        }
-        let source_filters = source_filters::SourceFilters::take(&mut json)?;
-        let mut sources = HashMap::default();
-        let mut promote_ids: HashMap<String, PromoteId> = HashMap::default();
-        // Moved out of the style, which keeps only what layers need; raw source JSON and inline
-        // GeoJSON `data` are dropped once extracted / indexed.
-        let sources_json = match json.get_mut("sources").map(J::take) {
-            Some(J::Object(o)) => o,
-            _ => Default::default(),
-        };
-        let identity_proj = json.get("projection").and_then(|p| p.get("type")).and_then(J::as_str) == Some("identity");
-        // The editor needs source types for future insertions, never the payloads.
-        if !sources_json.is_empty() {
-            json["sources"] = J::Object(
-                sources_json
-                    .iter()
-                    .filter(|(_, s)| !s.is_null())
-                    .map(|(id, s)| {
-                        (
-                            id.clone(),
-                            serde_json::json!({"type":s["type"].as_str(),"lineMetrics":s["lineMetrics"]==true}),
-                        )
-                    })
-                    .collect(),
-            );
-        }
-        // Inline GeoJSON filters can consult the style's font declarations.
-        // Otherwise release the source JSON before allocating the layer plans.
-        #[cfg(feature = "font-faces")]
-        let mut style = parse(json, source_filters)?;
-        #[cfg(feature = "font-faces")]
-        let script_check = style.script_check();
-        #[cfg(not(feature = "font-faces"))]
-        let script_check = &crate::symbol::is_supported_script;
-        for (id, mut src) in sources_json {
-            // Full styles are lenient. Keep valid entries of a mixed promoteId
-            // map here, while standalone source edits reject invalid entries.
-            if !checked
-                && src["type"] == "vector"
-                && let Some(J::Object(map)) = src.get_mut("promoteId")
-            {
-                map.retain(|_, v| v.is_string());
-            }
-            // A checked session can move the parsed source straight into its index.
-            let parsed = if checked { edits::check_source(&id, src)? } else { VmSource::from_json(src) };
-            let (source, promote) = CompiledSource::from_source(parsed, identity_proj, script_check);
-            if let Some(promote) = promote {
-                promote_ids.insert(id.clone(), promote);
-            }
-            sources.insert(id, source);
-        }
-        #[cfg(not(feature = "font-faces"))]
-        let mut style = parse(json, source_filters)?;
-        let mut consumers = HashMap::default();
-        for layer in &mut style.layers {
-            let spec = &layer.spec;
-            if let (Some(id), Some(name)) = (spec.source(), spec.source_layer())
-                && let Some(src) = sources.get(id)
-                && src.kind == SourceKind::Vector
-            {
-                layer.promote_id = promote_ids.get(id).map(|p| promoted_key(p, name));
-                consumers.entry((id, name)).or_insert_with(|| (layer.promote_id.as_deref(), Vec::new())).1.push(spec);
-            }
-        }
-        for ((id, name), (promote, layers)) in consumers {
-            if let Some(src) = sources.get_mut(id) {
-                let max_zoom = layers
-                    .iter()
-                    .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
-                    .map(|l| l.max_zoom())
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let queryable = layers.iter().any(|l| query::supports_layer(l.layer_type()));
-                let mut keys = PropertyKeys::for_layers(layers);
-                if let Some(filter) = style.source_filters.get(id) {
-                    filter.include_properties(&mut keys);
-                }
-                // Promotion and the cluster fallback read keys outside expressions.
-                if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
-                    keys.extend([id.to_owned(), "cluster".into(), "cluster_id".into()]);
-                }
-                Rc::make_mut(&mut src.requirements)
-                    .insert(name.to_owned(), LayerRequirements { max_zoom, keys, queryable });
-            }
-        }
-        style.promote_ids = Rc::new(promote_ids);
-        style.identity_proj = identity_proj;
-        Ok(Self { style: Rc::new(style), sources })
-    }
-}
-
 type TileLayers = (RenderTile, Option<VectorLayers>, Rc<render::TileBuckets>);
 
 #[derive(Clone)]
@@ -843,10 +852,6 @@ impl<'a> FrameTiles<'a> {
     }
 }
 
-fn is_simple_lossless_webp(bytes: &[u8]) -> bool {
-    bytes.len() >= 16 && &bytes[..4] == b"RIFF" && &bytes[8..16] == b"WEBPVP8L"
-}
-
 impl Renderer {
     /// The style's own `center`/`zoom`/`bearing` are ignored; `view` decides the camera.
     pub fn new(style_json: &str, view: View) -> Result<Self, Error> {
@@ -868,7 +873,7 @@ impl Renderer {
 
     fn build(style: Rc<style::Style>, definitions: HashMap<String, CompiledSource>, view: View) -> Self {
         let sprites = sprite::Sprites::new(&style.sprites, view.pixel_ratio);
-        let glyphs = symbol::glyphs::Glyphs::from_style(&style);
+        let glyphs = delivery::GlyphDelivery::from_style(&style);
         let sources = definitions.into_iter().map(|(id, def)| (id, Source::from_compiled(def))).collect();
         let bucket_inputs = render::bucket_inputs(&style.layers);
         let mut r = Self {
@@ -878,7 +883,6 @@ impl Renderer {
             sprites,
             image_revision: 1,
             glyphs,
-            glyph_urls: Default::default(),
             parts: Default::default(),
             failures: Default::default(),
             bucket_inputs,
@@ -900,35 +904,27 @@ impl Renderer {
             style_revision: 0,
             preview: false,
             glyph_preview: false,
-            glyph_plan: Default::default(),
             collision: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
             requested: Default::default(),
             clock: 0,
             kept: KeptPixels::default(),
-            seen_interactive_edit: false,
-            retain_for_view: false,
-            redraw_transitions: false,
+            retained_policy: frame_cache::RetainedPolicy::default(),
             pixel_pan: None,
             view,
             max_zoom: 22.0,
             cross_source_collisions: true,
             collision_debug: false,
             text_quality: render::TextQuality::GlJs,
-            projected: None,
-            recent_crs: Vec::new(),
-            suspended: None,
+            projection: ProjectionState::default(),
             keep_buckets: true,
-            output_space: None,
+            output_space: OutputSpace::default(),
             #[cfg(any(target_arch = "wasm32", test))]
             _live: LiveRenderer::new(),
-            last_frame_used_depth: false,
             export: None,
             global_state: None,
-            feature_states: HashMap::default(),
-            feature_states_json: None,
-            feature_state_revision: 1,
+            feature_state: feature_state::FeatureStateStore::new(),
         };
         r.apply_style_projection(view);
         r
@@ -981,8 +977,7 @@ impl Renderer {
             })
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
-        self.feature_states.retain(|id, _| retained_sources.contains(id.as_str()));
-        self.advance_feature_state();
+        self.feature_state.retain_sources(|id| retained_sources.contains(id));
         if let Some(id) = self.export.as_deref() {
             match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
                 Some(src) => {
@@ -991,8 +986,6 @@ impl Renderer {
                 None => self.export = None,
             }
         }
-        self.glyph_urls.get_mut().clear();
-        *self.glyph_plan.get_mut() = None;
         self.requested.get_mut().clear();
         let mut symbol_fades = self.fades.take();
         let mut raster_fades = self.raster_fades.take();
@@ -1053,7 +1046,7 @@ impl Renderer {
         self.style = compiled.style.clone();
         self.style_revision = 0;
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
-        match &self.projected {
+        match self.projection.active() {
             Some(ActiveProjection::Projected(..)) => self.rebuild_transform(),
             Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
             None => self.apply_style_projection(self.view),
@@ -1061,14 +1054,15 @@ impl Renderer {
     }
 
     fn active_warp(&self) -> Option<&Rc<reproject::Warp>> {
-        self.projected.as_ref().map(ActiveProjection::warp)
+        self.projection.warp()
     }
 
     /// Drop the fills and lines projected to a CRS, and those globes share unless `keep_shared`.
     fn drop_projected_geometry(&mut self, crs_key: u64, keep_shared: bool) {
         use render::BucketKey;
         for source in self.sources.values_mut() {
-            for buckets in source.buckets.get_mut().values() {
+            let Some(buckets_map) = source.buckets_mut() else { continue };
+            for buckets in buckets_map.values() {
                 buckets.borrow_mut().retain(|key, _| match key {
                     BucketKey::Geometry { crs, .. } | BucketKey::RoundedFill { crs, .. } => *crs != Some(crs_key),
                     BucketKey::Globe { .. } => keep_shared,
@@ -1079,50 +1073,21 @@ impl Renderer {
     }
 
     fn replace_projection(&mut self, next: Option<ActiveProjection>) {
-        if next.is_some() || self.projected.is_some() {
-            self.output_space = None;
+        let transition = self.projection.replace(next);
+        if transition.touched_projection {
+            self.output_space.disarm();
         }
-        let shares = matches!(&next, Some(ActiveProjection::Globe { warp, .. }) if warp.globeness() == 1.0);
-        let next_crs = match &next {
-            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
-            _ => None,
-        };
-        let previous = std::mem::replace(&mut self.projected, next);
-        // A globe CRS includes the camera center and radius. During fractional
-        // zooms the same tiles can stay visible indefinitely, so tile eviction
-        // alone cannot bound the number of projected meshes on each tile.
-        if let Some(ActiveProjection::Globe { warp, .. }) = &previous
-            && self.active_warp().is_none_or(|w| w.crs_key != warp.crs_key)
-        {
-            self.drop_projected_geometry(warp.crs_key, shares);
+        if let Some((crs_key, keep_shared)) = transition.drop_globe {
+            self.drop_projected_geometry(crs_key, keep_shared);
         }
-        // Nor while the parameters of a PROJJSON CRS change. Keep only what a host taking turns
-        // between a few comes back to: the steps of a drag are not drawn again.
-        let previous_crs = match &previous {
-            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
-            _ => None,
-        };
-        if previous_crs != next_crs {
-            if let Some(crs) = previous_crs
-                && self.recent_crs.contains(&(crs, false))
-            {
-                self.drop_projected_geometry(crs, true);
-            }
-            if let Some(crs) = next_crs {
-                let count = self.recent_crs.len();
-                self.recent_crs.retain(|&(k, _)| k != crs);
-                self.recent_crs.push((crs, self.recent_crs.len() < count));
-                if self.recent_crs.len() > MAX_RECENT_CRS {
-                    let (oldest, _) = self.recent_crs.remove(0);
-                    self.drop_projected_geometry(oldest, true);
-                }
-            }
+        for crs_key in transition.drop_crs.into_iter().flatten() {
+            self.drop_projected_geometry(crs_key, true);
         }
         self.rebuild_transform();
     }
 
     fn refresh_style_projection(&mut self) {
-        match &self.projected {
+        match self.projection.active() {
             Some(ActiveProjection::Projected(..)) => {}
             Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
             None => self.apply_style_projection(self.view),
@@ -1144,9 +1109,9 @@ impl Renderer {
     }
 
     fn rebuild_transform(&mut self) {
-        self.retain_for_view = false;
+        self.retained_policy.on_camera_rebuild();
         self.invalidate_frame();
-        *self.glyph_plan.get_mut() = None;
+        self.glyphs.invalidate_plan();
         let v = self.view;
         let zoom = v.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
         let (w, h) = (v.width as f64, v.height as f64);
@@ -1201,7 +1166,7 @@ impl Renderer {
         self.text_cells = cells;
         self.captured_scene = None;
         self.invalidate_frame();
-        *self.glyph_plan.get_mut() = None;
+        self.glyphs.invalidate_plan();
         for src in self.sources.values_mut() {
             src.clear_symbol_buckets();
         }
@@ -1221,8 +1186,8 @@ impl Renderer {
     /// MapLibre's `maxZoom` map option: clamps the camera zoom and bounds tile slicing.
     pub fn set_max_zoom(&mut self, max_zoom: f64) {
         self.max_zoom = max_zoom;
-        if let Some(ActiveProjection::Globe { view, .. }) = self.projected {
-            self.apply_style_projection(view);
+        if let Some(ActiveProjection::Globe { view, .. }) = self.projection.active() {
+            self.apply_style_projection(*view);
             return;
         }
         self.rebuild_transform();
@@ -1259,17 +1224,14 @@ impl Renderer {
             && center[1] <= start.world_size - h / 2.
             && (0..2).all(|i| ((center[i] - logical.center[i]) * ratio).abs() <= 0.5001);
         // Snapped lines cost more to draw. Keep the exact view if no pixels could be reused.
-        let reusable = || {
-            let stop = self.scrollable_layers(view.zoom, true)?;
-            (stop == self.style.layers.len() || self.can_keep_background(true)).then_some(pan)
-        };
         let fits = Self::fits_retained((w * ratio).round() as usize, (h * ratio).round() as usize);
-        self.set_view_inner(view, if valid && fits { reusable() } else { None });
+        let reusable = valid && fits && self.scrollable_layers(view.zoom, true).is_some();
+        self.set_view_inner(view, reusable.then_some(pan));
     }
 
     fn set_view_inner(&mut self, view: View, pixel_pan: Option<tile::PixelPan>) {
         let tiled = self.tiled();
-        let prev_view = match &self.projected {
+        let prev_view = match self.projection.active() {
             Some(ActiveProjection::Globe { view: v, .. }) => Some(*v),
             None => Some(self.view),
             Some(ActiveProjection::Projected(..)) => None,
@@ -1277,26 +1239,26 @@ impl Renderer {
         if prev_view == Some(view) && self.pixel_pan == pixel_pan {
             if view.tiled != tiled {
                 // Tiles keep more points (see `tile_layers`), whose text may need more glyphs.
-                *self.glyph_plan.get_mut() = None;
+                self.glyphs.invalidate_plan();
             }
             return;
         }
         if view.width != self.view.width || view.height != self.view.height || view.pixel_ratio != self.view.pixel_ratio
         {
-            self.output_space = None;
+            self.output_space.disarm();
         } else if self.keep_buckets {
             // A tile grid repeats the output size. Arm a lazy reservation for
             // the next draw. Keep any capacity already reserved for another
             // request on this grid.
-            if tiled && view.tiled && self.projected.is_none() {
-                self.output_space.get_or_insert_default();
+            if tiled && view.tiled && !self.projection.is_active() {
+                self.output_space.arm();
             } else {
-                self.output_space = None;
+                self.output_space.disarm();
             }
         }
         let same_pan_params = prev_view.is_some_and(|pv| {
             self.keep_buckets
-                && self.projected.is_none()
+                && !self.projection.is_active()
                 && !tiled
                 && !view.tiled
                 && pv.zoom == view.zoom
@@ -1359,7 +1321,7 @@ impl Renderer {
                     // The first override can be a one-shot render. On a later filter
                     // change keep the new settled pixels for repeat draws of this view.
                     if filter_changed && self.global_state.is_some() {
-                        self.retain_for_view = true;
+                        self.retained_policy.opt_in_view();
                     }
                     (filter_changed || intersects(&keys.layout), intersects(&keys.visibility), intersects(&keys.paint))
                 }
@@ -1415,7 +1377,7 @@ impl Renderer {
             self.refresh_style_projection();
         }
         if clear_glyph_plan {
-            *self.glyph_plan.get_mut() = None;
+            self.glyphs.invalidate_plan();
         }
         for (source, layouts) in invalidated_layouts {
             if let Some(src) = self.sources.get_mut(&source) {
@@ -1459,9 +1421,9 @@ impl Renderer {
         self.invalidate_frame();
         self.keep_buckets = keep;
         if keep {
-            self.output_space = None;
-        } else if self.view.tiled && self.projected.is_none() {
-            self.output_space.get_or_insert_default();
+            self.output_space.disarm();
+        } else if self.view.tiled && !self.projection.is_active() {
+            self.output_space.arm();
         }
     }
 
@@ -1473,11 +1435,7 @@ impl Renderer {
     /// Disable when the last request finishes to release all inactive cameras.
     #[doc(hidden)]
     pub fn reuse_projected_views(&mut self, enabled: bool) {
-        if enabled {
-            self.suspended.get_or_insert_with(Vec::new);
-        } else {
-            self.suspended = None;
-        }
+        self.projection.set_reuse_views(enabled);
     }
 
     /// Renders `view`, a box in a projected CRS, instead of a Mercator camera. Layers drawn from
@@ -1485,39 +1443,22 @@ impl Renderer {
     /// rendered directly into the projected output; image sources are rendered in Mercator and
     /// warped. Call `needs()` again afterwards.
     pub fn set_projected_view(&mut self, view: &reproject::ProjectedView) -> Result<(), Error> {
-        if matches!(&self.projected, Some(ActiveProjection::Projected(v, _)) if v == view) {
+        if matches!(self.projection.active(), Some(ActiveProjection::Projected(v, _)) if v == view) {
             return Ok(());
         }
         let tiled = self.tiled();
-        let previous = match &self.projected {
-            Some(ActiveProjection::Projected(v, warp)) if v.projjson == view.projjson => Some(warp.as_ref()),
-            _ => None,
-        };
-        let cached = self.suspended.as_mut().and_then(|views| {
-            let index = views.iter().position(|(v, _, _)| v == view)?;
-            Some(views.remove(index))
-        });
+        let cached = self.projection.take_suspended(view);
         let (next, mercator) = if let Some((v, warp, camera)) = cached {
             (ActiveProjection::Projected(v, warp), Some(camera))
         } else {
+            let previous = match self.projection.active() {
+                Some(ActiveProjection::Projected(v, warp)) if v.projjson == view.projjson => Some(warp.as_ref()),
+                _ => None,
+            };
             let (warp, camera) = reproject::Warp::for_camera(view, previous)?;
             (ActiveProjection::Projected(view.clone(), Rc::new(warp)), camera)
         };
-        // Only keep siblings of this CRS. Together the three inactive
-        // cameras retain less than 1 MiB of nodes and PROJJSON.
-        if let Some(views) = &mut self.suspended {
-            if previous.is_none() {
-                views.clear();
-            } else if view.projjson.len() <= 32 * 1024
-                && previous.is_some_and(|w| w.can_suspend())
-                && let Some(ActiveProjection::Projected(v, warp)) = &self.projected
-            {
-                if views.len() == 3 {
-                    views.remove(0);
-                }
-                views.push((v.clone(), Rc::clone(warp), self.view));
-            }
-        }
+        self.projection.suspend_current(view, self.view);
         // An empty warp keeps the previous Mercator view. Its cached sprite
         // and {ratio} tiles must stay at that view's density as well.
         if let Some(mercator) = mercator {
@@ -1528,14 +1469,14 @@ impl Renderer {
         self.pixel_pan = None;
         self.replace_projection(Some(next));
         if view.tiled != tiled {
-            *self.glyph_plan.get_mut() = None;
+            self.glyphs.invalidate_plan();
         }
         Ok(())
     }
 
     /// Whether the view is a tile of a grid (`View::tiled`, `ProjectedView::tiled`).
     fn tiled(&self) -> bool {
-        self.projected.as_ref().map_or(self.view.tiled, ActiveProjection::tiled)
+        self.projection.tiled(self.view.tiled)
     }
 
     /// Release tile data after the last outstanding render or export finishes.
@@ -1544,11 +1485,10 @@ impl Renderer {
     /// This discards outstanding tile requests, so do not call it between fetch rounds.
     pub fn trim_tiles(&mut self, keep_parent: bool) {
         self.invalidate_frame();
-        self.output_space = (!self.keep_buckets).then(std::cell::OnceCell::new);
+        self.output_space.reset(!self.keep_buckets);
         self.raster_fades = None;
         self.requested.get_mut().clear();
-        self.glyph_urls.get_mut().clear();
-        *self.glyph_plan.get_mut() = None;
+        self.glyphs.clear_requests();
         self.sprites.trim();
         for src in self.sources.values_mut() {
             src.trim_for_memory(keep_parent, self.clock);
@@ -1588,7 +1528,6 @@ impl Renderer {
         self.text_quality = quality;
         // Glyphs drawn from declared fonts change, and symbol buckets hold them.
         if self.glyphs.set_linear_sdf(quality.linear_sdf()) {
-            *self.glyph_plan.get_mut() = None;
             for source in self.sources.values_mut() {
                 source.clear_symbol_buckets();
             }
@@ -1665,12 +1604,8 @@ impl Renderer {
         if let Some(id) = &self.export {
             return BTreeSet::from([id.as_str()]);
         }
-        self.style
-            .layers
-            .iter()
-            .filter(|l| !l.is_hidden(&self.eval_context(self.transform.zoom)))
-            .filter_map(|l| l.source())
-            .collect()
+        let eval_ctx = self.eval_context(self.transform.zoom);
+        self.style.layers.iter().filter(|l| !l.is_hidden(&eval_ctx)).filter_map(|l| l.source()).collect()
     }
 
     /// Freeze a loaded GeoJSON source's tile IDs for GL JS render tests.
@@ -1737,7 +1672,7 @@ impl Renderer {
         // DEMs: they read their neighbors' edges.
         let t = &self.transform;
         let margin = (self.view.margin as f64 * t.pixel_ratio).round();
-        let mut tiles = if src.kind == SourceKind::Raster && self.projected.is_none() && margin > 0.0 {
+        let mut tiles = if src.kind == SourceKind::Raster && !self.projection.is_active() && margin > 0.0 {
             // Within a millionth of a pixel of the centers, in case one is on a tile's edge.
             let e = margin + 0.5 - 1e-6;
             // The target's size (`render`), whole pixels.
@@ -1814,12 +1749,13 @@ impl Renderer {
     /// precedence over a coarse ancestor. Slice vector parents to cover just
     /// the missing area: symbols and circles are not clipped by the tile mask.
     fn preview_tiles(&self, src: &Source, t: RenderTile, min_z: u8, draw: &mut BTreeSet<(RenderTile, TileId)>) {
+        let Some(tiles) = src.tiles() else { return };
         let id = t.canonical;
-        let cached = |id: &TileId| src.tiles.get(id).is_some_and(Option::is_some);
+        let cached = |id: &TileId| tiles.get(id).is_some_and(Option::is_some);
         let parent = (min_z..id.z).rev().map(|z| id.parent_at(z)).find(cached);
         let mut add = |tile: RenderTile, data| {
             if tile.canonical != data {
-                stamp(&mut src.slice_last_used.borrow_mut(), (data, tile.canonical), self.clock);
+                src.stamp_slice_used(data, tile.canonical, self.clock);
             }
             draw.insert((tile, data));
         };
@@ -1828,7 +1764,7 @@ impl Renderer {
         // to three levels). Never draw nested copies of unclipped features.
         if parent.is_none() && src.kind == SourceKind::Vector {
             let mut generations = [Vec::new(), Vec::new(), Vec::new()];
-            for (&child, data) in &src.tiles {
+            for (&child, data) in tiles {
                 let depth = child.z.saturating_sub(id.z);
                 if (1..=3).contains(&depth) && data.is_some() && child.parent_at(id.z) == id {
                     generations[usize::from(depth - 1)].push(child);
@@ -1876,16 +1812,22 @@ impl Renderer {
     fn resolve(&self, src: &Source) -> (Vec<(RenderTile, TileId)>, BTreeSet<TileId>) {
         let mut draw = BTreeSet::new();
         let mut fetch = BTreeSet::new();
-        let mut last_used = src.last_used.borrow_mut();
         let Data::Tiled(tj) = &src.data else {
             let covering = self.covering(src);
-            if matches!(src.data, Data::GeoJson { .. }) {
+            if matches!(src.data, Data::GeoJson { .. })
+                && let Some(last_used) = src.last_used()
+            {
+                let mut last_used = last_used.borrow_mut();
                 for t in &covering {
                     stamp(&mut last_used, t.canonical, self.clock);
                 }
             }
             return (covering.into_iter().map(|t| (t, t.canonical)).collect(), fetch);
         };
+        let Some(tiled) = src.tiled() else {
+            return (Vec::new(), fetch);
+        };
+        let mut last_used = tiled.last_used.borrow_mut();
         let sparse = src.kind == SourceKind::Vector && tj.sparse;
         for t in self.covering(src) {
             let requested = Self::data_tile(tj, t.canonical);
@@ -1895,7 +1837,7 @@ impl Renderer {
             let min_z = start_z.saturating_sub(10).max(tj.minzoom);
             let mut id = requested;
             loop {
-                match src.tiles.get(&id) {
+                match tiled.tiles.get(&id) {
                     None => {
                         fetch.insert(id);
                         if self.preview {
@@ -1909,7 +1851,7 @@ impl Renderer {
                         // entire parent would duplicate features in loaded siblings.
                         let canonical = if sparse || id == requested { t.canonical } else { id };
                         if canonical != id {
-                            stamp(&mut src.slice_last_used.borrow_mut(), (id, canonical), self.clock);
+                            src.stamp_slice_used(id, canonical, self.clock);
                         }
                         let overscaled_z = if canonical == t.canonical { t.overscaled_z } else { canonical.z };
                         draw.insert((RenderTile { overscaled_z, wrap: t.wrap, canonical }, id));
@@ -1935,295 +1877,6 @@ impl Renderer {
 
     /// Take glyphs from `cache` instead of listing them in [`needs`](Self::needs), and add those
     /// provided. Set it before the first `needs`. Fonts declared by the style do not use it.
-    pub fn set_glyph_cache(&mut self, cache: &GlyphCache) {
-        self.glyphs.set_cache(cache.clone());
-    }
-
-    /// Take sprite sheets from `cache`, and add those decoded here to it. Call this before the first
-    /// [`needs`](Self::needs).
-    pub fn set_sprite_cache(&mut self, cache: &SpriteCache) {
-        self.sprites.set_cache(Some(cache.clone()));
-    }
-
-    /// Supply glyph PBFs by font stack and code points (`glyph_needs` / `provide_glyphs`) instead
-    /// of range URLs through `needs` / `provide`.
-    pub fn set_external_glyphs(&mut self, enabled: bool) {
-        if self.glyphs.external() != enabled {
-            self.glyphs.set_external(enabled);
-            self.glyph_source_changed();
-        }
-    }
-
-    /// Let the host draw ideographs, kana and Hangul with the device's fonts, as GL JS does by default
-    /// (`local_glyph_needs` / `provide_local_glyphs`), instead of listing them for download.
-    pub fn set_local_ideographs(&mut self, enabled: bool) {
-        if self.glyphs.local_ideographs() != enabled {
-            self.glyphs.set_local_ideographs(enabled);
-            self.glyph_source_changed();
-        }
-    }
-
-    /// Missing ideographs by font stack that the host should draw. Empty unless
-    /// `set_local_ideographs(true)`. May grow as tiles arrive, like `needs`.
-    pub fn local_glyph_needs(&self) -> Vec<(String, Vec<u32>)> {
-        if !self.glyphs.local_ideographs()
-            || !self.glyphs.enabled()
-            || self.export.is_some()
-            || self.active_warp().is_some_and(|w| w.is_empty())
-        {
-            return vec![];
-        }
-        self.ensure_glyph_plan();
-        self.glyphs.local_requests(&self.glyph_plan.borrow().as_ref().unwrap().dependencies)
-    }
-
-    /// Hand over ideographs of `font` drawn by the host.
-    pub fn provide_local_glyphs(&mut self, font: &str, glyphs: &[LocalGlyph]) {
-        self.glyphs_arrived();
-        self.glyphs.provide_local(font, glyphs);
-    }
-
-    /// Resources still required before `render` can run. May grow after `provide`
-    /// (tiles → glyph ranges → ...), so call it again after every round of `provide`.
-    pub fn needs(&self) -> Vec<Resource> {
-        self.frame_needs().resources
-    }
-
-    /// Like `needs`, plus outstanding URLs that may fill a gap at another zoom.
-    /// The host keeps listening for these without requesting them again.
-    #[doc(hidden)]
-    pub fn progressive_needs(&self) -> (Vec<Resource>, Vec<String>) {
-        let needs = self.needs();
-        let requested = self.requested.borrow();
-        // frame_needs emits sorted URLs. Direct requests already get a listener.
-        let mut previous =
-            requested.iter().filter(|(url, _)| needs.binary_search_by(|n| n.url.cmp(url)).is_err()).peekable();
-        if needs.is_empty() || previous.peek().is_none() {
-            return (needs, Vec::new());
-        }
-
-        // Resolve URLs through the same canonical targets as provide(). One URL
-        // may serve several tiles, including tiles from different sources.
-        let mut gaps = HashMap::<(&str, bool), Vec<TileId>>::default();
-        for resource in &needs {
-            if let Some(targets) = requested.get(&resource.url) {
-                for (id, tile, dense) in targets {
-                    gaps.entry((id.as_str(), *dense)).or_default().push(*tile);
-                }
-            }
-        }
-        let overlaps = |id: &str, tile: TileId, dense: bool| {
-            gaps.get(&(id, dense)).is_some_and(|tiles| {
-                tiles.iter().any(|gap| {
-                    let z = gap.z.min(tile.z);
-                    gap.parent_at(z) == tile.parent_at(z)
-                })
-            })
-        };
-        let mut previews = Vec::new();
-        for (url, targets) in previous {
-            if targets.iter().any(|(id, tile, dense)| overlaps(id, *tile, *dense)) {
-                previews.push(url.clone());
-            }
-        }
-        (needs, previews)
-    }
-
-    /// Missing glyph code points grouped by font stack when external glyph loading is enabled
-    /// (`set_external_glyphs(true)`).
-    pub fn glyph_needs(&self) -> Vec<(String, Vec<u32>)> {
-        if !self.glyphs.external()
-            || !self.uses_glyphs()
-            || self.export.is_some()
-            || self.active_warp().is_some_and(|w| w.is_empty())
-        {
-            return vec![];
-        }
-        self.ensure_glyph_plan();
-        let mut ignored = BTreeSet::new();
-        self.glyphs.requests_by_font(&self.glyph_plan.borrow().as_ref().unwrap().dependencies, &mut ignored)
-    }
-
-    /// Whether sources of visible symbol layers are still loading, so that more characters may follow.
-    pub fn labels_pending(&self) -> bool {
-        if self.active_warp().is_some_and(|w| w.is_empty()) {
-            return false;
-        }
-        let ctx = self.eval_context(self.transform.zoom);
-        self.style.symbols.iter().any(|&(index, _)| {
-            let layer = &self.style.layers[index];
-            !layer.is_hidden(&ctx)
-                && layer.source().and_then(|id| self.sources.get(id)).is_some_and(|src| match &src.data {
-                    Data::Pending(..) => true,
-                    Data::Tiled(tj) => !tj.tiles.is_empty() && !self.resolve(src).1.is_empty(),
-                    _ => false,
-                })
-        })
-    }
-
-    /// Hand over fetched glyph PBF bytes for `font` covering `codepoints` (which may span
-    /// multiple 256-codepoint ranges). `None` means the fetch failed.
-    pub fn provide_glyphs(&mut self, font: &str, codepoints: &[u32], bytes: Option<&[u8]>) {
-        self.glyphs_arrived();
-        self.glyphs.provide_codepoints(font, codepoints, bytes);
-    }
-
-    /// Mark every downloaded tile, image and source document as out of date. Renders keep using
-    /// them, so nothing disappears. `stale()` lists those to download again, and `provide()`
-    /// replaces them. Sprites and glyphs do not expire.
-    pub fn expire(&mut self) {
-        for src in self.sources.values_mut() {
-            src.stale = match &src.data {
-                Data::Pending(..) => false,
-                Data::Image { url, texture, .. } => !url.is_empty() && texture.is_some(),
-                _ => src.origin.is_some(),
-            };
-            src.expire_tiles();
-        }
-    }
-
-    /// Expired resources the current view uses. Unlike those of `needs()`, a render does not wait
-    /// for them. Tiles follow once their source document is up to date.
-    pub fn stale(&self) -> Vec<Resource> {
-        let mut out = BTreeSet::new();
-        if self.export.is_some() || self.active_warp().is_some_and(|w| w.is_empty()) {
-            return vec![];
-        }
-        for id in self.used_sources() {
-            let Some(src) = self.sources.get(id) else { continue };
-            if src.stale {
-                match (&src.data, &src.origin) {
-                    (Data::Image { url, .. }, _) | (_, Some((url, _))) => out.insert(url.clone()),
-                    _ => false,
-                };
-                continue;
-            }
-            let Data::Tiled(tj) = &src.data else { continue };
-            if src.stale_tiles.is_empty() || tj.tiles.is_empty() {
-                continue;
-            }
-            // Also include tiles known to be missing, up to the ancestor drawn instead.
-            let mut used: BTreeSet<_> = self.resolve(src).0.into_iter().map(|(_, id)| id).collect();
-            for t in self.covering(src) {
-                let mut id = Self::data_tile(tj, t.canonical);
-                while let Some(None) = src.tiles.get(&id) {
-                    used.insert(id);
-                    if id.z <= tj.minzoom {
-                        break;
-                    }
-                    id = id.parent_at(id.z - 1);
-                }
-            }
-            for t in used {
-                if src.stale_tiles.contains(&t) && src.tiles.contains_key(&t) {
-                    out.insert(self.request_tile(id, tj, t));
-                }
-            }
-        }
-        out.into_iter().map(|url| Resource { url }).collect()
-    }
-
-    /// The URL of a tile, recorded for `provide()`.
-    fn request_tile(&self, id: &str, tj: &TileJson, t: TileId) -> String {
-        let hidpi = tj.uses_ratio && self.view.pixel_ratio > 1.0;
-        let url = tile::tile_url(&tj.tiles, t, tj.tms, hidpi);
-        let mut requested = self.requested.borrow_mut();
-        let targets = requested.entry(url.clone()).or_default();
-        if !targets.iter().any(|(s, u, dense)| s == id && *u == t && *dense == hidpi) {
-            targets.push((id.to_string(), t, hidpi));
-        }
-        url
-    }
-
-    // Slicing a cached parent or decoding a fresh tile can fragment the
-    // space released by the previous RGBA image. Claim it first, without
-    // clearing it until we know the background.
-    fn reserve_output(&self) {
-        const MAX_BYTES: usize = 16 * 1024 * 1024; // At most 16 MiB while waiting for resources.
-        let Some(space) = &self.output_space else { return };
-        if self.export.is_some() {
-            return;
-        }
-        #[cfg(any(target_arch = "wasm32", test))]
-        if LIVE_RENDERERS.get() > 1 {
-            return;
-        }
-        space.get_or_init(|| {
-            let pixels = |css: u32| (css as f64 * self.view.pixel_ratio).round() as usize;
-            let len = match self.active_warp() {
-                Some(warp) => (warp.size[0] - 2 * warp.margin).saturating_mul(warp.size[1] - 2 * warp.margin),
-                None => pixels(self.view.width).saturating_mul(pixels(self.view.height)),
-            };
-            let mut buffers = FrameSpace::default();
-            // Allocate largest first. A smaller depth allocation can split
-            // the one free block large enough for the color buffer.
-            let Some(reservation) = OutputReservation::acquire() else { return buffers };
-            if len == 0 || len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
-                return buffers;
-            }
-            buffers.reservation = Some(reservation);
-            // The previous frame is only a hint. The opaque pass decides
-            // whether to use this capacity and initializes it then.
-            if self.last_frame_used_depth && len <= MAX_BYTES / 5 {
-                let _ = buffers.depth.try_reserve_exact(len);
-            }
-            buffers
-        });
-    }
-
-    // The flag means only glyph ranges are outstanding. Check before
-    // merging URLs so a sprite/tile URL alias cannot hide a dependency.
-    fn frame_needs(&self) -> FrameNeeds {
-        if self.active_warp().is_some_and(|w| w.is_empty()) {
-            return FrameNeeds::default();
-        }
-        if !self.keep_buckets {
-            self.reserve_output();
-        }
-        let mut out: BTreeSet<String> = match self.export {
-            Some(_) => BTreeSet::new(),
-            None => self.sprites.needs().into_iter().collect(),
-        };
-        for id in self.used_sources() {
-            let Some(src) = self.sources.get(id) else { continue };
-            match &src.data {
-                Data::Pending(url, _) => {
-                    out.insert(url.clone());
-                }
-                Data::Tiled(tj) if !tj.tiles.is_empty() => {
-                    for t in self.resolve(src).1 {
-                        out.insert(self.request_tile(id, tj, t));
-                    }
-                }
-                Data::Image { url, texture: None, .. } if !url.is_empty() => {
-                    out.insert(url.clone());
-                }
-                _ => {}
-            }
-        }
-        let only_fonts = out.is_empty();
-        // Wait for source data on a cached grid, then claim the previous
-        // image's space before glyph planning slices a parent and splits it.
-        if self.keep_buckets && only_fonts {
-            self.reserve_output();
-        }
-        if self.export.is_none() && self.glyphs.external() {
-            let mut glyphs = self.collect_glyph_needs_by_font(&mut out);
-            glyphs.extend(self.local_glyph_needs());
-            let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty());
-            return FrameNeeds { resources: out.into_iter().map(|url| Resource { url }).collect(), glyphs, glyph_only };
-        }
-        let glyphs = if self.export.is_some() { vec![] } else { self.collect_glyph_needs(&mut out) };
-        let local = self.local_glyph_needs();
-        let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty() || !local.is_empty());
-        out.extend(glyphs.iter().map(|(url, _)| url.clone()));
-        let mut glyph_urls = self.glyph_urls.borrow_mut();
-        for (url, (key, cps)) in glyphs {
-            glyph_urls.entry(url).or_insert_with(|| (key, BTreeSet::new())).1.extend(cps);
-        }
-        FrameNeeds { resources: out.into_iter().map(|url| Resource { url }).collect(), glyphs: local, glyph_only }
-    }
-
     fn eval_context(&self, zoom: f64) -> expression::EvalContext<'_> {
         let globals = expression::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
         let mut ctx = expression::EvalContext::with_globals(globals).with_supported_script(self.style.script_check());
@@ -2255,7 +1908,7 @@ impl Renderer {
             ctx.script_check = self.style.script_check();
             ctx
         };
-        ctx.with_state(self.global_state.as_ref(), Some(&self.feature_states))
+        ctx.with_state(self.global_state.as_ref(), Some(self.feature_state.states()))
             .with_bucket_inputs(&self.bucket_inputs, self.queries_enabled)
             .with_paint_transitions((!self.paint_transitions.is_empty()).then_some(&self.paint_transitions))
     }
@@ -2271,77 +1924,6 @@ impl Renderer {
             pixel_ratio: self.view.pixel_ratio.to_bits(),
             tiled: self.tiled(),
         }
-    }
-
-    fn uses_glyphs(&self) -> bool {
-        #[cfg(feature = "scene-capture")]
-        if self.active_cells().is_some() {
-            return false;
-        }
-        self.glyphs.enabled()
-    }
-
-    /// Glyph ranges still to fetch for the text of the loaded tiles. Text is only known once
-    /// its tiles are decoded, so this grows as tiles arrive.
-    fn ensure_glyph_plan(&self) {
-        if self.glyph_plan.borrow().is_some() {
-            return;
-        }
-        let ctx = self.ctx();
-        let mut plan = symbol::layout::GlyphPlan::default();
-        let mut frame = FrameTiles::default();
-        let no_mask = render::raster::Mask::empty();
-        for &(index, _) in &self.style.symbols {
-            let layer = &self.style.layers[index];
-            if layer.is_hidden(&self.eval_context(self.transform.zoom)) {
-                continue;
-            }
-            let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
-            for (rt, tl, buckets) in &frame.get(self, name, src).layers {
-                let rt = *rt;
-                let Some(l) = self.source_layer(src, layer, tl.as_ref()) else { continue };
-                // Layout reads the tile zoom and immutable style/feature inputs. A complete
-                // frame records which layer finished glyph lookup (including failed ranges).
-                // Export can build a bucket without requesting glyphs, so a hit alone is insufficient.
-                let key = self.symbol_key(layer, rt);
-                // Vector export may reload tile data under the same tile ID.
-                let reuse = !src.all_layers;
-                #[cfg(test)]
-                let reuse = reuse && !self.probe.recheck_labels;
-                if reuse
-                    && buckets
-                        .borrow()
-                        .get(&key)
-                        .and_then(|b| b.downcast_ref::<symbol::layout::SymbolBucket>())
-                        .is_some_and(|b| b.glyph_layer == Some(index))
-                {
-                    continue;
-                }
-                let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
-                if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, &mut plan.dependencies) {
-                    #[cfg(test)]
-                    self.probe.labels(self, layer, rt, buckets, labels.len());
-                    plan.labels.insert((index, rt), labels);
-                }
-            }
-        }
-        *self.glyph_plan.borrow_mut() = Some(plan);
-    }
-
-    fn collect_glyph_needs(&self, urls: &mut BTreeSet<String>) -> Vec<(String, symbol::glyphs::RangeNeed)> {
-        if !self.uses_glyphs() {
-            return vec![];
-        }
-        self.ensure_glyph_plan();
-        self.glyphs.requests(&self.glyph_plan.borrow().as_ref().unwrap().dependencies, urls)
-    }
-
-    fn collect_glyph_needs_by_font(&self, urls: &mut BTreeSet<String>) -> Vec<(String, Vec<u32>)> {
-        if !self.uses_glyphs() {
-            return vec![];
-        }
-        self.ensure_glyph_plan();
-        self.glyphs.requests_by_font(&self.glyph_plan.borrow().as_ref().unwrap().dependencies, urls)
     }
 
     /// Resolved tiles of a vector/GeoJSON source with their decoded layers (sliced when
@@ -2415,33 +1997,20 @@ impl Renderer {
             .into_iter()
             .map(|(rt, data_id)| {
                 let layers = match &src.data {
-                    Data::GeoJson { index: g, .. } => Some(
-                        src.vector_layers
-                            .borrow_mut()
-                            .entry((rt.canonical, rt.canonical, false))
-                            .or_insert_with(|| {
-                                let (layer, rows) = g.tile_with_rows(rt.canonical.z, rt.canonical.x, rt.canonical.y);
-                                if let Some(rows) = rows {
-                                    src.geojson_tile_rows.borrow_mut().insert(rt.canonical, rows);
-                                } else {
-                                    src.geojson_tile_rows.borrow_mut().remove(&rt.canonical);
-                                }
-                                VectorLayers::Ready(Arc::new(vec![layer]))
-                            })
-                            .clone(),
-                    ),
-                    Data::Tiled(tj) => match src.tiles.get(&data_id).cloned().flatten() {
+                    Data::GeoJson { index: g, .. } => Some(src.cached_geojson_layers(g, rt.canonical)),
+                    Data::Tiled(tj) => match src.tile(&data_id).cloned().flatten() {
                         Some(TileData::Vector(ls)) if data_id == rt.canonical => Some(VectorLayers::Ready(ls)),
                         Some(TileData::Vector(ls)) => {
                             let slice = || {
                                 // Later views reuse this slice. Its canonical zoom is
                                 // a lower bound on covering zoom, even when overscaling is clamped.
                                 let offset = (512.0 / tj.tile_size).log2();
+                                let all_layers = src.all_layers();
+                                let requirements = src.requirements();
                                 let keep = |l: &&mvt::Layer| {
-                                    src.all_layers
-                                        || !src
-                                            .requirements
-                                            .get(&l.name)
+                                    all_layers
+                                        || !requirements
+                                            .and_then(|req| req.get(&l.name))
                                             .is_some_and(|req| req.max_zoom + offset < f64::from(rt.canonical.z))
                                 };
                                 let layers = ls
@@ -2459,14 +2028,18 @@ impl Renderer {
                                 }))
                             };
                             let key = (data_id, rt.canonical, points);
-                            Some(src.vector_layers.borrow_mut().entry(key).or_insert_with(slice).clone())
+                            src.vector_layers().map(|vl| vl.borrow_mut().entry(key).or_insert_with(slice).clone())
                         }
                         _ => None,
                     },
                     _ => None,
                 };
-                let buckets =
-                    Rc::clone(src.buckets.borrow_mut().entry((data_id, rt.canonical, rt.overscaled_z)).or_default());
+                let buckets = match src.buckets() {
+                    Some(buckets) => {
+                        Rc::clone(buckets.borrow_mut().entry((data_id, rt.canonical, rt.overscaled_z)).or_default())
+                    }
+                    None => Default::default(),
+                };
                 // Reuse finished buckets, but don't cache layouts built with
                 // incomplete glyph ranges, sprites or fallback geometries.
                 let buckets = if self.preview && !self.glyph_preview {
@@ -2490,218 +2063,6 @@ impl Renderer {
         match &src.data {
             Data::GeoJson { .. } => ls.iter().next(),
             _ => ls.named(layer.source_layer()?),
-        }
-    }
-
-    /// Hand over the fetched bytes of `url` in order, in parts that add up to
-    /// `total` bytes. The call that completes them has the effect of
-    /// [`provide`](Self::provide) with all bytes. A declared font file
-    /// (`font-faces`) decodes as its parts arrive, so its whole file is never
-    /// held when the WOFF2 tables are untransformed, as in CFF fonts. A URL that
-    /// is a pending font is treated only as a font. Other resources are
-    /// collected first. Parts beyond `total` fail the resource. Until the
-    /// last part, `needs()` still lists the URL. End an interrupted transfer
-    /// with `provide(url, None)` or replace it with the full response.
-    pub fn provide_part(&mut self, url: &str, part: &[u8], total: usize) {
-        let partial = self.parts.entry(url.to_owned()).or_insert_with(|| Partial {
-            received: 0,
-            #[cfg(feature = "font-faces")]
-            bytes: (!self.glyphs.pending_font(url)).then(|| Vec::with_capacity(total.min(1 << 26))),
-            #[cfg(not(feature = "font-faces"))]
-            bytes: Some(Vec::with_capacity(total.min(1 << 26))),
-        });
-        partial.received = partial.received.saturating_add(part.len());
-        if partial.received > total {
-            self.parts.remove(url);
-            self.provide(url, None);
-            return;
-        }
-        let last = partial.received == total;
-        match &mut partial.bytes {
-            Some(bytes) => bytes.extend_from_slice(part),
-            #[cfg(feature = "font-faces")]
-            None => {
-                self.glyphs.provide_font_part(url, part, last);
-                if last {
-                    self.parts.remove(url);
-                    self.invalidate_frame();
-                }
-                return;
-            }
-            #[cfg(not(feature = "font-faces"))]
-            None => {}
-        }
-        if last && let Some(Partial { bytes: Some(bytes), .. }) = self.parts.remove(url) {
-            self.provide(url, Some(&bytes));
-        }
-    }
-
-    /// Hand over fetched bytes for `url` (as returned by `needs()`). `None` means the host could
-    /// not fetch it (e.g. 404). Raster and sparse vector sources try an ancestor.
-    /// Other vector tiles are empty. Missing glyph ranges leave their glyphs unavailable.
-    pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) {
-        self.provide_resource(url, bytes, None);
-    }
-
-    /// Whether [`Renderer::provide_decoded`] would use pixels for `url`: a requested raster tile or
-    /// image source. Sprites are always decoded from their bytes.
-    pub fn wants_pixels(&self, url: &str) -> bool {
-        self.requested.borrow().get(url).is_some_and(|targets| {
-            targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.kind == SourceKind::Raster))
-        }) || self.sources.values().any(|src| {
-            matches!(&src.data, Data::Image { url: u, texture, .. } if u == url && (texture.is_none() || src.stale))
-        })
-    }
-
-    /// Whether [`Renderer::provide_decoded`] would use host-decoded pixels for a requested
-    /// elevation (`raster-dem`) tile at `url`. Only simple lossless WebP (`VP8L`) bytes accept
-    /// host pixels, to preserve exact elevation channel bits.
-    pub fn wants_dem_pixels(&self, url: &str) -> bool {
-        self.requested.borrow().get(url).is_some_and(|targets| {
-            targets.iter().any(|(id, _, _)| self.sources.get(id).is_some_and(|src| src.kind == SourceKind::RasterDem))
-        })
-    }
-
-    /// Like [`Renderer::provide`], with `bytes` already decoded by the host to `w`×`h` straight RGBA8.
-    /// Raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles take the
-    /// pixels. Anything else the URL serves, and pixels of the wrong length, fall back to `bytes`.
-    pub fn provide_decoded(&mut self, url: &str, bytes: &[u8], w: usize, h: usize, rgba: &[u8]) {
-        self.provide_resource(url, Some(bytes), image::Decoded::new(w, h, rgba));
-    }
-
-    fn provide_resource(&mut self, url: &str, bytes: Option<&[u8]>, pixels: Option<image::Decoded<'_>>) {
-        // A complete response (including a failed download) supersedes the
-        // prefix. A later request for the same URL starts at byte zero.
-        self.parts.remove(url);
-        // A range can change metrics and collision outcomes. Drop the
-        // placement before decoding, but keep an eligible preview background.
-        let glyph_key = self.glyph_urls.get_mut().remove(url);
-        if glyph_key.is_some() {
-            self.glyphs_arrived();
-        } else {
-            self.invalidate_frame();
-        }
-        let mut changed = self.sprites.provide(url, bytes);
-        // Why `bytes` cannot be used. A missing resource is not a failure.
-        let failures = &mut self.failures;
-        let mut fail = |kind, reason: &str| {
-            if let Some(bytes) = bytes {
-                failures.add(url, kind, reason, bytes);
-            }
-        };
-        if self.sprites.take_unreadable() {
-            fail("sprite", "it is not a valid index or image");
-        }
-        // Glyph ranges are recognized from the last `needs()` (evaluating text is costly).
-        #[cfg(feature = "font-faces")]
-        self.glyphs.provide_font(url, bytes);
-        if let Some((key, wanted)) = glyph_key {
-            self.glyphs.provide(key, &wanted, bytes);
-            if bytes.is_some_and(|b| !symbol::glyphs::is_complete(b)) {
-                fail("glyphs", "it is not a valid or complete glyph file");
-            }
-        }
-        let requested = self.requested.get_mut().remove(url).unwrap_or_default();
-        for (id, src) in self.sources.iter_mut() {
-            if src.stale
-                && let Some((_, config)) = src.origin.as_ref().filter(|(u, _)| u == url)
-            {
-                let (next, problem) = config.load(bytes, self.style.script_check(), &mut src.attribution);
-                if let Some(problem) = problem {
-                    fail(config.kind(), problem);
-                }
-                src.refresh(next);
-                changed = true;
-                continue;
-            }
-            match &mut src.data {
-                Data::Pending(u, config) if u == url => {
-                    changed = true;
-                    let (data, problem) = config.load(bytes, self.style.script_check(), &mut src.attribution);
-                    if let Some(problem) = problem {
-                        fail(config.kind(), problem);
-                    }
-                    src.data = data;
-                }
-                Data::Tiled(tj) => {
-                    let (uses_ratio, sparse, encoding) = (tj.uses_ratio, tj.sparse, tj.encoding);
-                    for &(_, t, hidpi) in requested.iter().filter(|(s, _, _)| s == id) {
-                        // Concurrent renders can switch density while the host fetches this URL.
-                        let use_other = hidpi != (self.view.pixel_ratio > 1.0) && uses_ratio;
-                        if src.stale_tiles.remove(&t) {
-                            // Drop what was built from the expired tile, in either density.
-                            if use_other { &mut src.tiles } else { &mut src.other_density }.remove(&t);
-                            src.invalidate_tile_derived(t);
-                        } else if (if use_other { &src.other_density } else { &src.tiles }).contains_key(&t) {
-                            continue;
-                        }
-                        changed = true;
-                        // A missing non-sparse vector tile is empty. A missing raster
-                        // tile lets a parent show through, while an empty raster response
-                        // (HTTP 204) is a transparent tile.
-                        // A DEM tile that fails to decode also lets a parent show through.
-                        let raster = src.kind.is_raster();
-                        let decoded = match (src.kind, bytes) {
-                            (_, Some([])) if raster => Some(TileData::Raster(Rc::new(image::Texture::new(
-                                &image::Image { w: 1, h: 1, data: vec![0; 4] },
-                                true,
-                            )))),
-                            (SourceKind::Raster, Some(b)) => pixels
-                                .map(|p| image::Texture::from_decoded(p, true))
-                                .or_else(|| image::Texture::decode_tile(b))
-                                .map(|t| TileData::Raster(Rc::new(t))),
-                            (SourceKind::RasterDem, Some(b)) => pixels
-                                .filter(|_| is_simple_lossless_webp(b))
-                                .and_then(|p| render::dem::Dem::from_decoded(p, encoding.as_str(), src.dem_factors))
-                                .or_else(|| {
-                                    image::Image::decode(b)
-                                        .and_then(|i| render::dem::Dem::new(&i, encoding.as_str(), src.dem_factors))
-                                })
-                                .map(|d| TileData::Dem(Rc::new(d))),
-                            (SourceKind::Vector, None) if sparse => None,
-                            _ if raster => None,
-                            _ => {
-                                let used = |name: &str| {
-                                    if src.all_layers {
-                                        Some(&PropertyKeys::All)
-                                    } else {
-                                        src.requirements.get(name).map(|req| &req.keys)
-                                    }
-                                };
-                                let layers = bytes.map(|b| mvt::decode_selected(b, used));
-                                if let Some(None) = layers {
-                                    fail("vector", "it is not a valid vector tile");
-                                }
-                                Some(TileData::Vector(Arc::new(layers.flatten().unwrap_or_default())))
-                            }
-                        };
-                        if raster && decoded.is_none() {
-                            let kind = if src.kind == SourceKind::RasterDem { "raster-dem" } else { "raster" };
-                            fail(kind, "it is not a valid or supported image");
-                        }
-                        (if use_other { &mut src.other_density } else { &mut src.tiles }).insert(t, decoded);
-                        stamp(src.last_used.get_mut(), t, self.clock);
-                    }
-                }
-                Data::Image { url: u, texture, .. } if u == url && (texture.is_none() || src.stale) => {
-                    changed = true;
-                    src.stale = false;
-                    // Image sources are uploaded without mipmaps.
-                    let decode = |b| image::Image::decode(b).map(|i| image::Texture::new(&i, false));
-                    let next = pixels.map(|p| image::Texture::from_decoded(p, false)).or_else(|| decode(bytes?));
-                    if next.is_none() {
-                        fail("image", "it is not a valid or supported image");
-                    }
-                    *texture = Some(next.map(Rc::new));
-                }
-                _ => {}
-            }
-        }
-        // A URL can also satisfy a tile or sprite request. In that case
-        // the background must be dropped even if it was a glyph URL.
-        if changed {
-            self.invalidate_frame();
-            *self.glyph_plan.get_mut() = None;
         }
     }
 
@@ -2864,7 +2225,7 @@ impl Renderer {
         let glyph_wait =
             glyph_only
                 && self.keep_buckets
-                && !self.glyphs.has_faces()
+                && !self.glyphs.store.has_faces()
                 && !self.style.layers.iter().any(|l| {
                     l.layer_type() == &LayerType::Raster && !l.is_hidden(&self.eval_context(self.transform.zoom))
                 });
@@ -2889,7 +2250,15 @@ impl Renderer {
         let defer_eviction =
             self.preview || (now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| !rf.rendered.is_empty()));
         let raster_animation = now_ms.map(|t| (raster_fades.get_or_insert_with(Default::default).as_mut(), t));
+        let reserve = self.preview && self.uses_glyphs() && !self.glyphs.store.has_faces();
+        if reserve {
+            self.ensure_glyph_plan();
+            self.glyphs.reserve_planned();
+        }
         let result = self.render_inner((!defer_eviction).then_some(oldest), animation, raster_animation, None);
+        if reserve {
+            self.glyphs.store.release();
+        }
         let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
             if glyph_wait && !raster_pending && !paint_pending && result.is_ok() {
@@ -2929,12 +2298,12 @@ impl Renderer {
     ) -> Result<FrameOutput, Error> {
         use frame_cache::{FramePlan, Start};
         if prepare.is_none() {
-            self.glyphs.settle();
+            self.glyphs.store.settle();
         }
         if let Some((rf, _)) = &mut raster_animation {
             rf.pending = false;
         }
-        let space = self.output_space.take().and_then(std::cell::OnceCell::into_inner);
+        let space = self.output_space.take();
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
         #[cfg(feature = "scene-capture")]
         let mut scene: Option<Scene> = None;
@@ -3007,9 +2376,14 @@ impl Renderer {
                 prefix = Some(base);
                 next
             }
-            Start::Fade(stop, pixels) => {
-                background = Some(pixels);
-                stop
+            Start::Fade(base) => {
+                if let Some(idx) = index.as_deref_mut() {
+                    for layer in &base.queries {
+                        idx.push_layer(layer.clone());
+                    }
+                }
+                background = Some(base.pixels.as_slice());
+                base.stop
             }
             Start::Scroll(mut base, scroll) => {
                 debug_assert_eq!(base.pixels.len(), w * h);
@@ -3077,7 +2451,7 @@ impl Renderer {
             if (fades.stationary || (self.glyph_preview && fades.waiting_for_glyphs)) && fades.placed.is_none() {
                 fades.placed = Some(placed.clone());
             }
-            fades.update(*time, out_ctx.transform.zoom, &self.style, &mut placed);
+            fades.update(*time, out_ctx.transform, &self.style, &mut placed, self.preview);
             if self.can_save_fade_pixels(
                 fades,
                 start,
@@ -3090,9 +2464,6 @@ impl Renderer {
                 visible[index] |= placed.leaders[group].is_some();
             }
         }
-        // Heatmaps drawn so far: MapLibre draws them without depth test, so they stay on top of
-        // the opaque-pass pixels (opaque backgrounds and fill interiors) of layers above them.
-        let mut heatmaps: Vec<Vec<render::raster::Rgba>> = Vec::new();
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
         // neighboring pixels, and splitting fills into two passes would project outline rings twice.
         // Never bake later opaque layers into the snapshot. After resuming, draw
@@ -3114,8 +2485,19 @@ impl Renderer {
         let top_opaque = opaque_drawn.iter().rposition(|&drawn| drawn).unwrap_or(0);
         // Composite any intermediate Mercator pixels before the next direct layer
         // and once more at the end. Direct rasters and DEMs already draw into `out`.
-        let mut warped_pending = false;
-        let last_bucket_use = self.last_bucket_use(&visible);
+        let mut full = layer_draw::FullDraw {
+            opaque: &opaque_drawn,
+            placement_margin,
+            warp: draw_warp,
+            warped_pending: false,
+            // Heatmaps have no depth test. Reapply them over opaque-pass pixels.
+            heatmaps: Vec::new(),
+            last_bucket_use: self.last_bucket_use(&visible),
+            index: index.as_deref_mut(),
+            padding: &mut layer_max_pad,
+            #[cfg(feature = "scene-capture")]
+            scene: scene.as_mut(),
+        };
         // Anti-alias non-globe projection domain boundaries once immediately after the last visible
         // surface layer (non-`Circle` / non-`Symbol`), so interleaved surface layers above earlier
         // markers are still covered while top markers/labels stay crisp and unclipped.
@@ -3161,12 +2543,12 @@ impl Renderer {
                 && !boundary_aa_done
                 && let (Some(wp), Some(o)) = (draw_warp, &mut out)
             {
-                if warped_pending {
+                if full.warped_pending {
                     wp.composite(&mut target, t, o);
-                    warped_pending = false;
+                    full.warped_pending = false;
                 }
-                if !heatmaps.is_empty() {
-                    render::heatmap::reapply(o, &heatmaps);
+                if !full.heatmaps.is_empty() {
+                    render::heatmap::reapply(o, &full.heatmaps);
                 }
                 wp.apply_boundary_aa(o);
                 boundary_aa_done = true;
@@ -3183,7 +2565,11 @@ impl Renderer {
                 && let Some(slot) = save.take()
                 && i > top_opaque
             {
-                *slot = Some((i, out.as_ref().unwrap_or(&target).px.clone()));
+                *slot = Some(frame_cache::FadeBackground {
+                    stop: i,
+                    pixels: out.as_ref().unwrap_or(&target).px.clone(),
+                    queries: full.index.as_deref_mut().map(FeatureIndex::snapshot_prefix).unwrap_or_default(),
+                });
             }
             if !visible[i] {
                 continue;
@@ -3191,23 +2577,23 @@ impl Renderer {
             let direct = draw_warp.is_some() && self.draws_directly(layer);
             // A skipped raster must not split a pending Mercator picture or allocate a blend target.
             let raster = if layer.layer_type() == &LayerType::Raster {
-                let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
-                let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx) else { continue };
+                let Some((src, params)) = self.raster_input(layer, &ctx) else { continue };
                 Some((src, params, self.layer_blend(layer)))
             } else {
                 None
             };
             #[cfg(feature = "scene-capture")]
-            if let (Some(scene), Some((src, ..))) = (scene.as_mut(), &raster)
+            if let (Some(scene), Some((src, ..))) = (full.scene.as_deref_mut(), &raster)
                 && self.has_raster(src)
             {
                 scene.require_raster(i);
             }
             let blended_raster = draw_warp.is_some()
                 && raster.as_ref().is_some_and(|(_, _, blend)| *blend != render::raster::LayerBlend::Normal);
-            if let (Some(wp), Some(o), true) = (draw_warp, &mut out, (direct || blended_raster) && warped_pending) {
+            if let (Some(wp), Some(o), true) = (draw_warp, &mut out, (direct || blended_raster) && full.warped_pending)
+            {
                 wp.composite(&mut target, t, o);
-                warped_pending = false;
+                full.warped_pending = false;
             }
             if let (Some(wp), Some(o), Some((src, params, blend))) = (draw_warp, &mut out, &raster) {
                 let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
@@ -3234,186 +2620,35 @@ impl Renderer {
             let (lw, lh) = (main.w, main.h);
             main.layer = u8::MAX - opaque_above as u8;
             main.cull = i < top_opaque && !main.occ.is_empty();
-            if !heatmaps.is_empty() {
-                render::heatmap::reapply(main, &heatmaps);
+            if !full.heatmaps.is_empty() {
+                render::heatmap::reapply(main, &full.heatmaps);
                 main.opaque = render::raster::BitSet::zeroed(lw * lh);
             }
-            if layer.layer_type() == &LayerType::Background {
-                #[cfg(feature = "scene-capture")]
-                if let Some(scene) = scene.as_mut() {
-                    let tile = render::dummy_tile();
-                    let opacity = render::num(&lctx.paint(
-                        layer,
-                        crate::expression::style::Paint::BackgroundOpacity,
-                        None,
-                        &tile,
-                    ));
-                    if opacity > 0.0
-                        && !layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern)
-                    {
-                        let c = render::color(
-                            &lctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile),
-                            opacity,
-                        );
-                        scene.push_background(scene::rgba8(c));
-                    }
-                }
-                let _drawn = opaque_drawn[i] || render::draw_background(main, layer, lctx, render::Pass::All);
-                #[cfg(feature = "scene-capture")]
-                if _drawn
-                    && layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern)
-                    && let Some(scene) = scene.as_mut()
-                {
-                    scene.require_raster(i);
-                }
-                continue;
-            }
-            if layer.layer_type() == &LayerType::Symbol {
-                if let Some(i) = placed.leaders[layer.layout_zoom_group_index()] {
-                    symbol::draw::draw_symbol_layer(
-                        main,
-                        layer,
-                        lctx,
-                        placement_margin,
-                        &placed.layers[i].1,
-                        &placed.placements[i],
-                        #[cfg(feature = "scene-capture")]
-                        scene.as_mut(),
-                    );
-                    if let Some(debug) = placed.debug.get(i) {
-                        symbol::draw::draw_collision_debug(main, lctx, debug);
-                    }
-                    if let Some(index) = index.as_deref_mut()
-                        && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
-                    {
-                        let resolved = frame.get(self, name, src);
-                        self.index_symbols(index, layer, lctx, src, resolved, &placed, ((lw, lh), main.clip));
-                    }
-                }
-                continue;
-            }
-            if layer.layer_type() == &LayerType::Hillshade || layer.layer_type() == &LayerType::ColorRelief {
-                if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
-                    let drawn = if let Some(wp) = draw_warp {
-                        self.draw_direct_dem_layer(main, wp, layer, lctx, src)
-                    } else {
-                        self.draw_dem_layer(main, layer, lctx, src, lw, lh)
-                    };
-                    #[cfg(not(feature = "scene-capture"))]
-                    let _ = drawn;
-                    #[cfg(feature = "scene-capture")]
-                    if let Some(scene) = scene.as_mut() {
-                        let hillshade = layer.layer_type() == &LayerType::Hillshade;
-                        if hillshade
-                            && (main.w, main.h) == (scene.width, scene.height)
-                            && scene.items.iter().all(|item| {
-                                matches!(
-                                    item,
-                                    SceneItem::Background { .. }
-                                        | SceneItem::Fill { .. }
-                                        | SceneItem::FillTriangles { .. }
-                                )
-                            })
-                        {
-                            // Keep a single shaded base below vector strokes and labels.
-                            let pixels = main.px.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-                            scene.items.push(SceneItem::Terrain { pixels });
-                        } else if drawn
-                            && (hillshade
-                                || render::num(&lctx.paint(
-                                    layer,
-                                    crate::expression::style::Paint::ColorReliefOpacity,
-                                    None,
-                                    &render::dummy_tile(),
-                                )) > 0.0)
-                        {
-                            scene.require_raster(i);
-                        }
-                    }
-                }
-                continue;
-            }
-            if let Some((src, params, blend)) = raster {
-                let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
-                let drawn = main.draw_blended(blend, |dst| self.draw_raster(dst, &params, lctx, src, i, ra));
-                warped_pending |= draw_warp.is_some() && drawn;
-                continue;
-            }
-            if !matches!(layer.layer_type(), LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Heatmap)
-            {
-                continue;
-            }
-            let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
-            // `*-layer-opacity` and `*-layer-blend`: the layer is drawn offscreen, then composited.
-            let layer_opacity = self.layer_opacity(layer).unwrap_or(1.0);
-            let blend = self.layer_blend(layer);
-            if layer_opacity == 0.0 {
-                continue;
-            }
-            let clip = main.clip;
-            let mut offscreen =
-                (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal).then(|| main.offscreen());
-            // A per-feature alpha cannot represent group opacity on overlapping geometry.
-            #[cfg(feature = "scene-capture")]
-            let vector_scene = scene.as_mut().filter(|_| offscreen.is_none());
-            let dest = offscreen.as_mut().unwrap_or(&mut *main);
-            let resolved = frame.get(self, name, src);
-            self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
-                LayerType::Heatmap => {
-                    let colors = render::heatmap::draw_heatmap(dest, layer, lctx, tiles);
-                    render::heatmap::blend(dest, &colors, None);
-                    #[cfg(feature = "scene-capture")]
-                    if let Some(scene) = vector_scene
-                        && colors.iter().any(|c| c[3] > 0.0)
-                    {
-                        scene.require_raster(i);
-                    }
-                    if !colors.is_empty() {
-                        heatmaps.push(colors);
-                    }
-                }
-                _ => self.draw_vector_layer(
-                    dest,
-                    layer,
-                    lctx,
-                    src,
-                    tiles,
-                    if opaque_drawn[i] { render::Pass::Translucent } else { render::Pass::All },
-                    index.as_deref_mut(),
-                    layer_max_pad.get_mut(i).map(render::PaintPadHint::Observe),
-                    #[cfg(feature = "scene-capture")]
-                    vector_scene,
-                ),
-            });
-            if let Some(&(last, rounded)) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.bucket_id))
-                && last == i
-            {
-                Self::release_buckets(src, layer, lctx, rounded);
-            }
-            if let Some(off) = &offscreen {
-                #[cfg(feature = "scene-capture")]
-                if let Some(scene) = scene.as_mut()
-                    && off.px.iter().any(|p| p[3] > 0)
-                {
-                    scene.require_raster(i);
-                }
-                main.composite(off, layer_opacity as f32, blend);
-            }
+            self.draw_layer(
+                main,
+                lctx,
+                &mut frame,
+                &placed,
+                i,
+                layer,
+                raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms)),
+                LayerPass::Full { draw: &mut full, raster: raster.as_ref() },
+            );
         }
         target.occ = Vec::new();
         target.cull = false;
         match (draw_warp, &mut out) {
             (Some(wp), Some(o)) => {
-                if warped_pending {
+                if full.warped_pending {
                     wp.composite(&mut target, t, o);
                 }
-                render::heatmap::reapply(o, &heatmaps);
+                render::heatmap::reapply(o, &full.heatmaps);
                 if boundary_aa_before.is_some() && !boundary_aa_done {
                     wp.apply_boundary_aa(o);
                 }
                 self.draw_atmosphere(o, wp, t.zoom);
             }
-            _ => render::heatmap::reapply(&mut target, &heatmaps),
+            _ => render::heatmap::reapply(&mut target, &full.heatmaps),
         }
         let retain_after = full_target
             && RetainedFrame::fades_settled(animation.map(|(f, _)| &*f), raster_animation.map(|(rf, _)| &*rf));
@@ -3422,7 +2657,7 @@ impl Renderer {
         }
         let dems = if retain_after { ctx.take_dem_tiles() } else { Default::default() };
         let query_layers =
-            retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(self.style.layers.len()))).flatten();
+            retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(&self.style.layers))).flatten();
         let mut output = out.unwrap_or(target);
         let margin = view.margin;
         output.finish_clip(clear.is_some());
@@ -3443,7 +2678,7 @@ impl Renderer {
             FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
         };
         self.kept.save_backgrounds(pan, fade_background);
-        self.last_frame_used_depth = used_depth;
+        self.output_space.record_depth(used_depth);
         self.store_feature_index(index);
         #[cfg(feature = "scene-capture")]
         {
@@ -3475,34 +2710,19 @@ impl Renderer {
                             if !seen.insert(rt.canonical) {
                                 continue;
                             }
-                            let layers = src
-                                .vector_layers
-                                .borrow_mut()
-                                .entry((rt.canonical, rt.canonical, false))
-                                .or_insert_with(|| {
-                                    let (layer, rows) =
-                                        g.tile_with_rows(rt.canonical.z, rt.canonical.x, rt.canonical.y);
-                                    if let Some(rows) = rows {
-                                        src.geojson_tile_rows.borrow_mut().insert(rt.canonical, rows);
-                                    } else {
-                                        src.geojson_tile_rows.borrow_mut().remove(&rt.canonical);
-                                    }
-                                    VectorLayers::Ready(Arc::new(vec![layer]))
-                                })
-                                .clone();
-                            if let VectorLayers::Ready(layers) = layers {
+                            if let VectorLayers::Ready(layers) = src.cached_geojson_layers(g, rt.canonical) {
                                 tiles.push((rt.canonical, rt.overscaled_z, layers));
                             }
                         }
                     }
                 }
                 Data::Tiled(_) if src.kind == SourceKind::Vector => {
-                    if !empty_warp && !src.tiles.is_empty() {
+                    if !empty_warp && let Some(src_tiles) = src.tiles().filter(|t| !t.is_empty()) {
                         for (rt, data_id) in self.resolve(src).0 {
                             if !seen.insert(data_id) {
                                 continue;
                             }
-                            if let Some(Some(TileData::Vector(layers))) = src.tiles.get(&data_id) {
+                            if let Some(Some(TileData::Vector(layers))) = src_tiles.get(&data_id) {
                                 tiles.push((data_id, rt.overscaled_z, Arc::clone(layers)));
                             }
                         }
@@ -3514,578 +2734,6 @@ impl Renderer {
         }
         idx.attach_sources(snapshots);
         self.feature_index = Some(idx);
-    }
-
-    /// Draws a tiled raster or an image straight into the projected picture. Returns whether the
-    /// source is one of these, even if nothing was visible.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_projected_raster(
-        &self,
-        target: &mut render::raster::Target,
-        warp: &reproject::Warp,
-        src: &Source,
-        layer_index: usize,
-        params: &render::raster_layer::RasterParams,
-        blend: render::raster::LayerBlend,
-        raster_animation: Option<(&mut RasterFades, f64)>,
-    ) -> bool {
-        use render::raster_layer::{draw_direct_image, draw_direct_tiled};
-        match &src.data {
-            Data::Tiled(_) => {
-                let (resolved, fades) = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
-                let tiles: Vec<_> = resolved
-                    .iter()
-                    .filter_map(|(_, id)| match src.tiles.get(id) {
-                        Some(Some(TileData::Raster(tex))) => Some((*id, tex.as_ref())),
-                        _ => None,
-                    })
-                    .collect();
-                target.draw_blended(blend, |dst| draw_direct_tiled(dst, warp, &tiles, params, &fades));
-            }
-            Data::Image { coordinates, texture: Some(Some(tex)), .. } => {
-                let corners = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
-                let warp_params = image_warp(&corners);
-                target.draw_blended(blend, |dst| draw_direct_image(dst, warp, corners, warp_params, tex, params));
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    /// The sky and glow around a globe, including while a removed one fades out.
-    fn draw_atmosphere(&self, target: &mut render::raster::Target, warp: &reproject::Warp, zoom: f64) {
-        let Some(ActiveProjection::Globe { view, .. }) = &self.projected else { return };
-        let current = self.style.atmosphere.as_ref();
-        let Some(atmosphere) = current.or(self.paint_transitions.departing_atmosphere()) else { return };
-        let mut env = expression::Environment::at_zoom(zoom);
-        if let Some(state) = &self.global_state {
-            env = env.with_global_state(state.clone());
-        }
-        atmosphere.draw(target, view, warp, &env, &self.paint_transitions, current.is_none(), self.keep_buckets);
-    }
-
-    /// Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets, and
-    /// whether any of these layers rounds its corners.
-    fn last_bucket_use(&self, visible: &[bool]) -> HashMap<(&str, usize), (usize, bool)> {
-        let mut last: HashMap<(&str, usize), (usize, bool)> = HashMap::default();
-        if self.keep_buckets {
-            return last;
-        }
-        for (i, layer) in self.style.layers.iter().enumerate() {
-            if visible[i]
-                && matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
-                && self.layer_opacity(layer) != Some(0.0)
-                && let Some(src) = layer.source()
-            {
-                let entry = last.entry((src, layer.bucket_id)).or_default();
-                entry.0 = i;
-                entry.1 |= *layer.layer_type() == LayerType::Fill
-                    && layer.paint_properties().is_set(expression::style::Paint::FillRoundedCornerDistance);
-            }
-        }
-        last
-    }
-
-    /// Frees the buckets of a layout group once its last layer is drawn.
-    fn release_buckets(src: &Source, layer: &style::Layer, ctx: &render::Ctx, rounded: bool) {
-        use render::BucketKey;
-        let key = BucketKey::geometry(layer, ctx);
-        for buckets in src.buckets.borrow().values() {
-            buckets.borrow_mut().retain(|k, _| match k {
-                BucketKey::Globe { layout, .. } => *layout != layer.bucket_id,
-                BucketKey::RoundedFill { layout, .. } if rounded => *layout != layer.bucket_id,
-                _ => *k != key,
-            });
-        }
-    }
-
-    /// Adds the placed icons and labels of a layer to the query index.
-    #[allow(clippy::too_many_arguments)]
-    fn index_symbols(
-        &self,
-        index: &mut FeatureIndex,
-        layer: &style::Layer,
-        ctx: &render::Ctx,
-        src: &Source,
-        resolved: &ResolvedTiles,
-        placed: &symbol::fade::Placed,
-        (size, clip): ((usize, usize), [usize; 4]),
-    ) {
-        let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { return };
-        let Some(boxes) = placed.queries.as_ref().and_then(|rows| rows.get(group)) else { return };
-        let buckets = &placed.layers[group].1;
-        index.begin_layer(layer, clip);
-        index.symbols(ctx, size, buckets, boxes, &|bi| {
-            let (tile, layers, _) = resolved.layers.get(bi)?;
-            debug_assert_eq!(*tile, buckets[bi].tile);
-            self.source_layer(src, layer, layers.as_ref())
-        });
-    }
-
-    /// Draws a fill, line or circle layer. `pass` applies to fills, `pad` to lines and circles.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_vector_layer(
-        &self,
-        target: &mut render::raster::Target,
-        layer: &style::Layer,
-        ctx: &render::Ctx,
-        src: &Source,
-        tiles: &[render::TileFeatures],
-        pass: render::Pass,
-        index: Option<&mut FeatureIndex>,
-        pad: Option<render::PaintPadHint<'_>>,
-        #[cfg(feature = "scene-capture")] scene: Option<&mut Scene>,
-    ) {
-        match layer.layer_type() {
-            LayerType::Fill => {
-                render::draw_fill(
-                    target,
-                    layer,
-                    ctx,
-                    tiles,
-                    pass,
-                    index,
-                    #[cfg(feature = "scene-capture")]
-                    scene,
-                );
-            }
-            LayerType::Line => {
-                let source_maxzoom = match &src.data {
-                    Data::Tiled(tj) => tj.maxzoom,
-                    Data::GeoJson { index, .. } => index.maxzoom(),
-                    _ => 22,
-                };
-                let paint = layer.paint_properties();
-                render::draw_line(
-                    target,
-                    layer,
-                    ctx,
-                    tiles,
-                    source_maxzoom,
-                    self.max_zoom,
-                    paint.is_set(expression::style::Paint::LineGradient),
-                    paint.is_set(expression::style::Paint::LinePattern),
-                    index,
-                    pad,
-                    #[cfg(feature = "scene-capture")]
-                    scene,
-                );
-            }
-            LayerType::Circle => render::draw_circle(
-                target,
-                layer,
-                ctx,
-                tiles,
-                index,
-                pad,
-                #[cfg(feature = "scene-capture")]
-                scene,
-            ),
-            _ => {}
-        }
-    }
-
-    /// Lays out (or reuses) the symbol buckets of all symbol layers and places them, from the top
-    /// layer down. Layers with identical layout share their leader's buckets.
-    fn place_symbols<'a>(&'a self, ctx: &render::Ctx, frame: &mut FrameTiles<'a>) -> symbol::fade::Placed {
-        let t = ctx.transform;
-        let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
-        // Symbols are laid out and placed for all layers before drawing (placement runs from
-        // the top layer down).
-        let no_mask = render::raster::Mask::empty();
-        // Layers with identical layout share one bucket (`groupByLayout`): it is laid out and
-        // placed once, for the first layer, and drawn by each with its own paint.
-        let mut symbol_layers = Vec::new();
-        // The VM indexes resolved layout groups in the full compiled layer list.
-        let mut leaders = vec![None; self.style.layers.len()];
-        // The first preview consumes the pending labels without copying. Only
-        // a second preview at this camera justifies keeping them across PBF deliveries.
-        let mut retain_labels = false;
-        let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| {
-            if self.glyph_preview && self.keep_buckets && self.export.is_none() && !self.glyphs.has_faces() {
-                retain_labels = std::mem::replace(&mut plan.previewed, true);
-            }
-            std::mem::take(&mut plan.labels)
-        });
-        let glyphs_resolved = labels.is_some() && !self.preview && self.export.is_none();
-        for &(index, group) in &self.style.symbols {
-            let layer = &self.style.layers[index];
-            if layer.is_hidden(&self.eval_context(t.zoom)) {
-                continue;
-            }
-            let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
-            if leaders[group].is_some() {
-                continue;
-            }
-            leaders[group] = Some(symbol_layers.len());
-            let tiled = self.tiled();
-            let builder = symbol::layout::Builder {
-                layer,
-                ctx,
-                glyphs: &self.glyphs,
-                tiled,
-                reuse_shaping: glyphs_resolved && !self.glyphs.has_faces(),
-                #[cfg(feature = "scene-capture")]
-                retain_text: self.scene_capture,
-            };
-            let mut buckets = Vec::new();
-            // A bearing filter changes bucket membership as the camera turns. Avoid
-            // caching a stale selection or accumulating one bucket per angle.
-            let dynamic =
-                layer.filter().is_some_and(|f| f.dependencies().contains(expression::analysis::Dependencies::BEARING));
-            for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
-                let rt = *rt;
-                let l = self.source_layer(src, layer, tl.as_ref()).unwrap_or(&empty);
-                let key = self.symbol_key(layer, rt);
-                // Use completed symbols but never insert incomplete layouts
-                // into the cache shared by glyph-only previews.
-                let readable = !dynamic && (!self.glyph_preview || tile_buckets.borrow().contains_key(&key));
-                let tf = render::TileFeatures {
-                    tile: rt,
-                    mask: &no_mask,
-                    layer: l,
-                    buckets: readable.then_some(tile_buckets),
-                };
-                // The layout is camera-independent except for the world copy (in its tile) and the
-                // pixel ratio (icon scaling and the sprite); placement is redone each render.
-                buckets.push(tf.bucket_keyed(key, || {
-                    let prepared = labels.as_mut().and_then(|map| {
-                        // Prepared features have no scaled geometry. Avoid cloning
-                        // retained spatial inputs or mutable export data.
-                        if retain_labels && !dynamic && !src.all_layers && !layer.needs_geometry() {
-                            let cached = map.entry((index, rt)).or_insert_with(|| builder.prepare_labels(&tf));
-                            Some(cached.clone())
-                        } else {
-                            map.remove(&(index, rt))
-                        }
-                    });
-                    let mut bucket = builder.build(&tf, prepared);
-                    bucket.glyph_layer = glyphs_resolved.then_some(index);
-                    bucket
-                }));
-            }
-
-            symbol_layers.push((index, buckets));
-        }
-        if retain_labels
-            && let Some(labels) = labels
-            && let Some(plan) = self.glyph_plan.borrow_mut().as_mut()
-        {
-            plan.labels = labels;
-        }
-        let placement_input = self.placement_input(&symbol_layers);
-        let mut queries: Vec<_> = if self.queries_enabled {
-            symbol_layers.iter().map(|(_, b)| vec![Vec::new(); b.len()]).collect()
-        } else {
-            Vec::new()
-        };
-        let (placements, debug) = symbol::placement::place(
-            ctx,
-            &placement_input,
-            self.tiled(),
-            &mut self.collision.borrow_mut(),
-            &mut queries,
-        );
-        #[cfg(feature = "label-reports")]
-        self.report_labels(ctx, frame, &symbol_layers, &leaders, &placements);
-        // The draw pass only reads the placements. In low-memory mode let
-        // it reuse the grid's allocations before building the other layers.
-        if !self.keep_buckets {
-            *self.collision.borrow_mut() = None;
-        }
-        let queries = (!queries.is_empty()).then(|| Rc::new(queries));
-        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries }
-    }
-
-    fn placement_input<'a>(
-        &'a self,
-        layers: &'a [(usize, Vec<Rc<symbol::layout::SymbolBucket>>)],
-    ) -> Vec<symbol::placement::LayerBuckets<'a>> {
-        let mut groups: Vec<&str> = Vec::new();
-        layers
-            .iter()
-            .map(|(index, buckets)| {
-                let layer = &self.style.layers[*index];
-                let mut group = 0;
-                if !self.cross_source_collisions {
-                    let src = layer.source().unwrap_or("");
-                    group = groups.iter().position(|g| *g == src).unwrap_or_else(|| {
-                        groups.push(src);
-                        groups.len() - 1
-                    }) as u32
-                        + 1;
-                }
-                symbol::placement::LayerBuckets { layer, buckets, group, debug: self.collision_debug }
-            })
-            .collect()
-    }
-
-    /// The opaque pass of a Mercator render, top-down (see `render::Pass`): records the pixels
-    /// hidden under opaque backgrounds and fill interiors. Returns which layers drew in it.
-    fn opaque_pass<'a>(
-        &'a self,
-        target: &mut render::raster::Target,
-        ctx: &render::Ctx,
-        visible: &[bool],
-        frame: &mut FrameTiles<'a>,
-        background_cleared: bool,
-    ) -> Vec<bool> {
-        let mut opaque_drawn = vec![false; self.style.layers.len()];
-        // The bottom layer cannot occlude anything, so it needs no depth writes.
-        if background_cleared {
-            opaque_drawn[0] = true;
-        }
-        // Heatmaps stay on top of the opaque pixels of the layers above them, which the occlusion
-        // buffer can't express, so they draw all layers in style order. Only a background or fill
-        // above another visible layer can hide anything.
-        let lowest = visible.iter().position(|v| *v);
-        // The pass ends below the first layer that blends in the shader (hidden or not): its
-        // backdrop must not hold the layers above it.
-        let layers = &self.style.layers[..visible.len()];
-        let cutoff = layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(layers.len());
-        // A terrain snapshot is another backdrop. Keep later fills out of it.
-        #[cfg(feature = "scene-capture")]
-        let cutoff = if self.scene_capture {
-            self.style.layers[..cutoff]
-                .iter()
-                .zip(visible)
-                .position(|(l, v)| *v && l.layer_type() == &LayerType::Hillshade)
-                .unwrap_or(cutoff)
-        } else {
-            cutoff
-        };
-        let occlusion =
-            !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap)
-                && self.style.layers[..cutoff].iter().zip(visible).enumerate().any(|(i, (l, v))| {
-                    *v && Some(i) > lowest && matches!(l.layer_type(), LayerType::Background | LayerType::Fill)
-                });
-        if occlusion {
-            target.occ.resize(target.w * target.h, 0);
-            // The first opaque layer can overwrite whole runs, including
-            // pixels previously covered at the same depth.
-            target.cull = false;
-            // Assign depths 255..1 from the top. Draw any lower layers in
-            // painter's order at depth zero, still testing against the top 255.
-            let mut depth = u8::MAX;
-            for (i, layer) in self.style.layers[..cutoff].iter().enumerate().rev() {
-                if depth == 0 {
-                    break;
-                }
-                if !visible[i] || opaque_drawn[i] {
-                    continue;
-                }
-                target.layer = depth;
-                opaque_drawn[i] = match layer.layer_type() {
-                    LayerType::Background => render::draw_background(target, layer, ctx, render::Pass::Opaque),
-                    LayerType::Fill
-                        if self.layer_opacity(layer).is_none_or(|o| o >= 1.0)
-                            && self.layer_blend(layer) == render::raster::LayerBlend::Normal =>
-                    {
-                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                            continue;
-                        };
-                        let resolved = frame.get(self, name, src);
-                        self.with_tiles(resolved, ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
-                            render::draw_fill(
-                                target,
-                                layer,
-                                ctx,
-                                tiles,
-                                render::Pass::Opaque,
-                                None,
-                                #[cfg(feature = "scene-capture")]
-                                None,
-                            )
-                        })
-                    }
-                    _ => false,
-                };
-                target.cull |= opaque_drawn[i];
-                depth -= u8::from(opaque_drawn[i]);
-            }
-            if !target.cull {
-                target.occ = Vec::new();
-            }
-        }
-        opaque_drawn
-    }
-
-    /// Whether the current view has decoded pixels for a raster or image source.
-    #[cfg(feature = "scene-capture")]
-    fn has_raster(&self, src: &Source) -> bool {
-        match &src.data {
-            Data::Image { texture, .. } => matches!(texture, Some(Some(_))),
-            _ => self.resolve(src).0.iter().any(|(_, id)| matches!(src.tiles.get(id), Some(Some(TileData::Raster(_))))),
-        }
-    }
-
-    /// Both raster paths need the same visible and departing tiles for the current frame.
-    fn resolve_raster(
-        &self,
-        src: &Source,
-        layer_index: usize,
-        duration_ms: f64,
-        raster_animation: Option<(&mut RasterFades, f64)>,
-    ) -> (Vec<(RenderTile, TileId)>, HashMap<TileId, ParentFade>) {
-        let mut resolved = self.resolve(src).0;
-        let fades = match raster_animation {
-            Some((rf, now_ms)) => rf.resolve_fades(layer_index, &mut resolved, src, duration_ms, now_ms, self.clock),
-            None => HashMap::default(),
-        };
-        (resolved, fades)
-    }
-
-    /// Whether a quad was submitted, so an empty picture needs no warp.
-    fn draw_raster(
-        &self,
-        target: &mut render::raster::Target,
-        params: &render::raster_layer::RasterParams,
-        ctx: &render::Ctx,
-        src: &Source,
-        layer_index: usize,
-        raster_animation: Option<(&mut RasterFades, f64)>,
-    ) -> bool {
-        use render::raster_layer::{Quad, draw_quad};
-        let (w, h) = (target.w, target.h);
-        if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
-            let Some((id, corners)) = image_tile(coordinates, ctx.transform.identity) else { return false };
-            let warp = image_warp(&corners);
-            let parallelogram = warp == [0.0, 0.0, 1.0] && {
-                let [tl, tr, br, bl] = corners;
-                tl[0] + br[0] == tr[0] + bl[0] && tl[1] + br[1] == tr[1] + bl[1]
-            };
-            // World copies of the image tile that may be visible.
-            let corners_world = [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]]
-                .map(|p| ctx.transform.screen_to_world(p));
-            let ws = ctx.transform.world_size;
-            let (x0, x1) =
-                corners_world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
-            for wrap in (x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1 {
-                let tile = RenderTile { overscaled_z: id.z, wrap, canonical: id };
-                let q = Quad { tile, corners, warp, subdivided: warp[2] > 0.0 && !parallelogram };
-                draw_quad(target, ctx, &q, tex, params, None, None);
-            }
-            return true;
-        }
-        let (resolved, fades) = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
-        let masks = ctx.raster_masks(&resolved, w, h);
-        let mut drawn = false;
-        for (i, (rt, data_id)) in resolved.iter().enumerate() {
-            if let Some(Some(TileData::Raster(tex))) = src.tiles.get(data_id) {
-                drawn = true;
-                let fade = fades.get(data_id);
-                draw_quad(target, ctx, &Quad::tile(*rt), tex, params, masks.as_ref().map(|m| &m[i]), fade);
-            }
-        }
-        drawn
-    }
-
-    /// Fill each resolved DEM tile's 2px border from its neighbors (MapLibre's `backfillDEM`).
-    fn backfilled_dems(&self, src: &Source, resolved: &[(RenderTile, TileId)]) -> Vec<Option<render::dem::Dem>> {
-        let raw: Vec<Option<&Rc<render::dem::Dem>>> = resolved
-            .iter()
-            .map(|(_, id)| match src.tiles.get(id) {
-                Some(Some(TileData::Dem(d))) => Some(d),
-                _ => None,
-            })
-            .collect();
-        resolved
-            .iter()
-            .enumerate()
-            .map(|(i, (t, _))| {
-                let mut dem = (**raw[i]?).clone();
-                let n = 1i64 << t.canonical.z;
-                let world_x = |t: &RenderTile| t.wrap as i64 * n + t.canonical.x as i64;
-                for (j, (u, _)) in resolved.iter().enumerate() {
-                    let (dx, dy) = (world_x(u) - world_x(t), u.canonical.y as i64 - t.canonical.y as i64);
-                    let neighbor = u.overscaled_z == t.overscaled_z
-                        && u.canonical.z == t.canonical.z
-                        && dx.abs() <= 1
-                        && dy.abs() <= 1
-                        && (dx, dy) != (0, 0);
-                    if let (true, Some(b)) = (neighbor, raw[j]) {
-                        dem.backfill(b, dx as isize, dy as isize);
-                    }
-                }
-                Some(dem)
-            })
-            .collect()
-    }
-
-    fn draw_direct_dem_layer(
-        &self,
-        target: &mut render::raster::Target,
-        warp: &reproject::Warp,
-        layer: &style::Layer,
-        ctx: &render::Ctx,
-        src: &Source,
-    ) -> bool {
-        let hillshade = if layer.layer_type() == &LayerType::Hillshade {
-            let Some(params) = render::dem::HillshadeParams::new_projected(layer, ctx, !warp.is_globe()) else {
-                return false;
-            };
-            Some(params)
-        } else {
-            None
-        };
-        let resolved = self.resolve(src).0;
-        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
-            self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
-        });
-        let tiles: Vec<_> = resolved
-            .iter()
-            .zip(dems.iter())
-            .filter_map(|((_, data_id), dem)| dem.as_ref().map(|d| (*data_id, d)))
-            .collect();
-        if tiles.is_empty() {
-            return false;
-        }
-        if let Some(params) = &hillshade {
-            render::dem::draw_direct_hillshade(target, warp, &tiles, params)
-        } else if layer.layer_type() == &LayerType::ColorRelief {
-            let ramp = render::dem::ColorRamp::new(layer, ctx, &tiles[0].1.dem);
-            render::dem::draw_direct_color_relief(target, warp, &tiles, &ramp)
-        } else {
-            false
-        }
-    }
-
-    fn draw_dem_layer(
-        &self,
-        target: &mut render::raster::Target,
-        layer: &style::Layer,
-        ctx: &render::Ctx,
-        src: &Source,
-        w: usize,
-        h: usize,
-    ) -> bool {
-        let hillshade = if layer.layer_type() == &LayerType::Hillshade {
-            let Some(params) = render::dem::HillshadeParams::new(layer, ctx) else { return false };
-            Some(params)
-        } else {
-            None
-        };
-        let resolved = self.resolve(src).0;
-        // The resolved tiles of a source are fixed for one render, so the source id keys them.
-        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
-            self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
-        });
-        // All tiles from a source share their DEM encoding.
-        let mut ramp = None;
-        let masks = ctx.raster_masks(&resolved, w, h);
-        let mut drawn = false;
-        for (i, (t, _)) in resolved.iter().enumerate() {
-            let Some(dem) = &dems[i] else { continue };
-            drawn = true;
-            let mask = masks.as_ref().map(|m| &m[i]);
-            if let Some(params) = &hillshade {
-                render::dem::draw_hillshade_tile(target, ctx, t, dem, params, mask);
-            } else if layer.layer_type() == &LayerType::ColorRelief {
-                let ramp = ramp.get_or_insert_with(|| render::dem::ColorRamp::new(layer, ctx, &dem.dem));
-                render::dem::draw_color_relief_tile(target, ctx, t, &dem.dem, ramp, mask);
-            }
-        }
-        drawn
     }
 }
 

@@ -184,8 +184,14 @@ export class Pane {
     const style = globe ? workerStyleForMode(source, 'globe') : { ...source, projection: { type: 'mercator' } };
     const glyphs = { local: localFonts, overlap: overlapGlyphs };
     try {
-      await this.wasm;
-      if (revision !== this.revision) return;
+      // Only a reprojected GL source goes through the Wasm worker. Native
+      // GL sources can start loading while the other pane compiles Wasm.
+      const continuous = engine === 'continuous' || (engine === 'tiles' && globe);
+      if (engine !== 'gl' || crs) {
+        this.worker.prepare(continuous);
+        await this.wasm;
+        if (revision !== this.revision) return;
+      }
       const started = performance.now();
       if (engine === 'gl') {
         this.crs = crs;
@@ -198,8 +204,6 @@ export class Pane {
         this.setStyle(drawn, camera, { localIdeographFontFamily: localFonts ? 'sans-serif' : false });
         return;
       }
-      // Tiles are drawn on the Mercator grid, so a globe always takes whole frames.
-      const continuous = globe || engine === 'continuous';
       this.margin = tileMargin(style);
       await this.worker.init(style, continuous, glyphs);
       if (revision !== this.revision) return;

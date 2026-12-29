@@ -8,12 +8,14 @@ import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, MapRenderer, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from '../../ml2drender/tests/camera.ts';
+import { checkDownloads } from '../../ml2drender/tests/download-fuzz.ts';
 import { checkResourceErrors } from '../../ml2drender/tests/resource-errors.ts';
 import { checkSession } from '../../ml2drender/tests/session.ts';
 import { checkSourceFilters } from '../../ml2drender/tests/source-filters.ts';
 
 await checkCamera(createMapSession(), transformMercatorView, fitMercatorBounds, createMercatorMotion);
 await checkSession(createMapSession);
+await checkDownloads(MapRenderer.init);
 await checkResourceErrors(MapRenderer.init, createMapSession);
 await checkSourceFilters({ init: MapRenderer.init, createMapSession });
 
@@ -433,5 +435,35 @@ try {
   assert.deepEqual([...blueImg.data.subarray(0, 4)], [0, 0, 255, 255]);
   assert.deepEqual([...greenImg.data.subarray(0, 4)], [0, 255, 0, 255]);
   stateRenderer.dispose();
+
+  // 4. Native MapSession enables concurrentDraws: submitting a camera pan while a render is
+  //    waiting on I/O reuses the existing native renderer and shares the in-flight download.
+  const { createMapSession } = await import('../src/index.ts');
+  let sessionFetches = 0;
+  let releaseSessionFetch!: () => void;
+  let sessionFetchStarted!: () => void;
+  const startedSessionFetch = new Promise<void>(resolve => { sessionFetchStarted = resolve; });
+  const session = createMapSession({
+    loadResource: async () => {
+      sessionFetches++;
+      sessionFetchStarted();
+      await new Promise<void>(resolve => { releaseSessionFetch = resolve; });
+      return points;
+    },
+  });
+  try {
+    assert.equal((await session.submit({ style, view })).status, 'applied');
+    const r1 = session.render();
+    await startedSessionFetch;
+    // Pan while r1 is waiting on I/O: must reuse the native backend without recreating it or refetching.
+    assert.equal((await session.submit({ style, view: { ...view, center: [141, 37] } })).status, 'applied');
+    const r2 = session.render();
+    releaseSessionFetch();
+    const [, f2] = await Promise.all([r1, r2]);
+    assert.ok(f2);
+    assert.equal(sessionFetches, 1, 'pan during in-flight native render must share the backend and download');
+  } finally {
+    session.dispose();
+  }
 }
 console.log('ok: native addon renders');

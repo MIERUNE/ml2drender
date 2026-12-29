@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
-  type ResourceFailure, type StyleSpecification, type View, type WorkerPresentedMap,
+  type MapOverlay, type ResourceFailure, type StyleSpecification, type View, type WorkerPresentedMap,
 } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -308,14 +308,18 @@ for (const explicit of [true, false]) {
   const worker = createWorkerSession(port1);
   const first = { style: dotStyle(0), view };
   const next = { style: dotStyle(20), view };
+  // Submissions right after a draw wait for its frame. Let that pass, so that they are sent at once.
+  const sent = () => new Promise(resolve => { setTimeout(resolve, 5); });
   try {
     await worker.submit(first);
     const frame = (await worker.render())!;
+    await sent();
     const pending = worker.submit(next);
     assert.equal(worker.presentFrame(frame, () => assert.fail('unconfirmed revision')), false);
     await pending;
     assert.equal(worker.presented.getSnapshot(), undefined);
     const current = (await worker.render())!;
+    await sent();
     let wakes = 0;
     worker.subscribe(() => { wakes++; });
     for (const candidate of [next, { ...next, view: { ...view, width: -1 } }]) {
@@ -351,6 +355,79 @@ for (const explicit of [true, false]) {
     assert.equal((await submitted!).status, 'applied');
     assert.equal(worker.presented.getSnapshot(), beforeThrow);
     assert.equal((await beforeThrow.queryRenderedFeatures([64, 32])).features.length, 1);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Submissions made during a draw wait until its frame was shown, so a fast drag cannot starve the display.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true }));
+  const worker = createWorkerSession(port1);
+  const style = dotStyle(0);
+  const at = (x: number) => ({ style, view: { ...view, zoom: 0, center: [x, 0] as [number, number] } });
+  try {
+    await worker.submit(at(0));
+    const submitted = [];
+    for (let i = 1; i <= 5; i++) {
+      const drawing = worker.render();
+      const moving = at(i);
+      submitted.push(worker.submit(moving));
+      moving.view.center[0] = 50; // The declaration is captured by submit().
+      const frame = (await drawing)!;
+      assert.ok(worker.present(frame, () => {}), `frame ${i} is shown`);
+      assert.equal(frame.view.center[0], i - 1);
+      const shown = worker.presented.getSnapshot()!;
+      assert.equal((await shown.queryRenderedFeatures()).features.length, 1, 'the worker shows the same frame');
+    }
+    for (const outcome of await Promise.all(submitted)) assert.equal(outcome.status, 'applied');
+
+    // A render that follows a submission draws it, and a frame that is never presented does not hold others back.
+    const early = worker.render();
+    const last = worker.submit(at(7));
+    const late = (await worker.render())!;
+    await early;
+    assert.equal(late.view.center[0], 7);
+    assert.equal((await last).status, 'applied');
+    await worker.render();
+    assert.equal((await worker.submit(at(8))).status, 'applied');
+
+    // Disposal settles held submissions too.
+    const unfinished = worker.render().catch(() => {});
+    const dropped = worker.submit(at(9));
+    worker.dispose();
+    await assert.rejects(dropped, /disposed/);
+    await unfinished;
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// A draw that waits for a download does not hold submissions back.
+{
+  const { port1, port2 } = new MessageChannel();
+  let asked!: () => void;
+  const waiting = new Promise<void>(resolve => { asked = resolve; });
+  const stop = serveWorkerSession(port2, createMapSession({
+    wasm, progressive: false, loadResource: () => { asked(); return new Promise(() => {}); },
+  }));
+  const worker = createWorkerSession(port1);
+  try {
+    await worker.submit({
+      style: { version: 8, sources: { p: { type: 'geojson', data: 'https://example.com/p.json' } }, layers: [{ id: 'p', type: 'circle', source: 'p' }] },
+      view,
+    });
+    const blocked = worker.render();
+    await waiting;
+    assert.equal((await worker.submit({ style: dotStyle(0), view })).status, 'applied');
+    assert.equal(await blocked, undefined);
   } finally {
     worker.dispose();
     stop();
@@ -564,6 +641,149 @@ for (const explicit of [true, false]) {
     assert.equal(await worker.retryFailed(), false);
     worker.dispose();
     assert.equal(await worker.retryFailed(), false);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// 6. Immutable worker sessions omit unchanged top-level snapshot branches from postMessage
+//    and reuse worker-side references across pans, bursts, rejections, and updates.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, immutable: true, cache: { ttlMs: Infinity } }));
+  const worker = createWorkerSession(port1, { immutable: true });
+  let styleReads = 0;
+  let overlayReads = 0;
+  function countedStyle(x: number, color = '#70eece') {
+    const s: StyleSpecification = { ...dotStyle(x, color), transition: { duration: 0 } };
+    const layers = s.layers;
+    Object.defineProperty(s, 'layers', { enumerable: true, get() { styleReads++; return layers; } });
+    return s;
+  }
+  function countedOverlay(scope: string, x: number) {
+    const s = dotStyle(x, '#2244ff');
+    const layers = s.layers.slice(1);
+    Object.defineProperty(s, 'layers', { enumerable: true, get() { overlayReads++; return layers; } });
+    return { scope, style: s };
+  }
+  try {
+    const s1 = countedStyle(0);
+    const overlays1 = [countedOverlay('pins', 20)];
+    const globalState = { mode: 'day' };
+    assert.equal((await worker.submit({ style: s1, overlays: overlays1, globalState, view })).status, 'applied');
+    assert.equal(styleReads, 1);
+    assert.equal(overlayReads, 1);
+
+    // Repeated pans and overlapping pan bursts reuse style & overlays without cloning them across the port.
+    assert.equal((await worker.submit({ style: s1, overlays: overlays1, globalState, view: { ...view, center: [degree, 0] } })).status, 'applied');
+    await Promise.all([2, 3, 4].map(dx =>
+      worker.submit({ style: s1, overlays: overlays1, globalState, view: { ...view, center: [dx * degree, 0] } }),
+    ));
+    assert.equal(styleReads, 1, 'immutable style must not be re-cloned on pans');
+    assert.equal(overlayReads, 1, 'immutable overlays must not be re-cloned on pans');
+
+    // A rejected submission leaves the confirmed references intact.
+    assert.equal((await worker.submit({ style: s1, overlays: overlays1, globalState, view: { ...view, width: -1 } })).status, 'rejected');
+    assert.equal((await worker.submit({ style: s1, overlays: overlays1, globalState, view })).status, 'applied');
+    assert.equal(styleReads, 1);
+    assert.equal(overlayReads, 1);
+
+    // Replacing style transmits the new style while still reusing unchanged overlays.
+    const s2 = countedStyle(-10, '#ff3366');
+    assert.equal((await worker.submit({ style: s2, overlays: overlays1, globalState, view })).status, 'applied');
+    assert.equal(styleReads, 2);
+    assert.equal(overlayReads, 1, 'changing style keeps unchanged overlays elided');
+
+    const frame = (await worker.render(1000))!;
+    const px = (x: number) => [...frame.image.data.subarray((32 * 128 + x) * 4, (32 * 128 + x) * 4 + 4)];
+    assert.deepEqual(px(64 + 20), [0x22, 0x44, 0xff, 0xff]);
+    assert.deepEqual(px(64 - 10), [0xff, 0x33, 0x66, 0xff]);
+    assert.equal((await worker.submit({ style: s2, globalState, view })).status, 'applied');
+    assert.equal(styleReads, 2, 'removing overlays keeps unchanged style elided');
+    const baseOnly = (await worker.render(2000))!;
+    assert.deepEqual([...baseOnly.image.data.subarray((32 * 128 + 64 + 20) * 4, (32 * 128 + 64 + 20) * 4 + 4)], [0xea, 0x74, 0x37, 0xff]);
+    assert.deepEqual([...baseOnly.image.data.subarray((32 * 128 + 54) * 4, (32 * 128 + 54) * 4 + 4)], [0xff, 0x33, 0x66, 0xff]);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Rebuilding overlay wrappers must not clone an unchanged immutable selection.
+// Both scopes use the same local source and feature IDs, with opposite colors.
+for (const immutable of [false, true]) {
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({
+    wasm, immutable, overlayErrorPolicy: 'retain-last-valid', cache: { ttlMs: Infinity },
+  }));
+  const worker = createWorkerSession(port1, { immutable });
+  const style: StyleSpecification = { version: 8, sources: {}, layers: [] };
+  let reads = 0;
+  let selected = true;
+  const left = [{ source: 'point', id: 1, get state() { reads++; return { selected }; } }];
+  const right = [{ source: 'point', id: 1, state: { selected: false } }];
+  const overlay = (scope: string, x: number, featureState?: MapOverlay['featureState']): MapOverlay => ({
+    scope, featureState,
+    style: {
+      sources: dotStyle(x).sources,
+      layers: [{ id: 'dot', type: 'circle', source: 'point', paint: {
+        'circle-radius': 6, 'circle-color': ['case', ['boolean', ['feature-state', 'selected'], false], 'red', 'blue'],
+      } }],
+    },
+    ...(scope === 'left' && { sourceVersions: { point: 1 } }),
+  });
+  const pair = () => [overlay('left', -16, left), overlay('right', 16, right)];
+  const blue = [0, 0, 255, 255], red = [255, 0, 0, 255];
+  async function colors(expected: number[]) {
+    const frame = (await worker.render())!;
+    const pixel = (x: number) => [...frame.image.data.slice((32 * 128 + x) * 4, (32 * 128 + x + 1) * 4)];
+    assert.deepEqual(pixel(48), expected);
+    assert.deepEqual(pixel(80), blue);
+  }
+  try {
+    const first = pair();
+    assert.equal((await worker.submit({ style, view, overlays: first })).status, 'applied');
+    await colors(red);
+    await worker.submit({ style, view, overlays: first });
+    if (!immutable) selected = false;
+    await worker.submit({ style, view, overlays: pair().reverse() });
+    await colors(immutable ? red : blue);
+    assert.equal(reads, immutable ? 1 : 3);
+    if (immutable) {
+      const before = reads;
+      await Promise.all([1, 2, 0].map(dx =>
+        worker.submit({ style, overlays: pair(), view: { ...view, center: [dx * degree, 0] } })));
+      assert.equal(reads, before, 'pan bursts keep the same confirmed state');
+      await colors(red);
+
+      const changed = [overlay('left', -16, right), pair()[1]];
+      assert.equal((await worker.submit({ style, overlays: changed, view: { ...view, width: -1 } })).status, 'rejected');
+      await worker.submit({ style, view, overlays: changed });
+      await colors(blue);
+      await worker.submit({ style, view, overlays: pair() });
+      await colors(red);
+      const removed = worker.submit({ style, view, overlays: [pair()[1]] });
+      const restored = worker.submit({ style, view, overlays: pair() });
+      await Promise.all([removed, restored]);
+      await colors(red);
+      const broken = overlay('left', -16, right);
+      broken.style.layers = [{ id: 'dot', type: 'circle', source: 'point', paint: { 'circle-radius': -1 } }];
+      const retained = await worker.submit({ style, view, overlays: [broken, pair()[1]] });
+      assert.equal(retained.status, 'unchanged');
+      assert.equal(retained.diagnostics[0]?.recovery, 'retained');
+      await colors(red);
+      // Repair the style, keeping the selection from the broken declaration.
+      await worker.submit({ style, view, overlays: changed });
+      await colors(blue);
+      await worker.submit({ style, view, overlays: pair() });
+      await worker.submit({ style, view, overlays: [overlay('left', -16), pair()[1]] });
+      await colors(blue);
+    }
   } finally {
     worker.dispose();
     stop();

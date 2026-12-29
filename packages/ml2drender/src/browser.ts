@@ -87,8 +87,8 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
   dragRotate?: boolean;
   /** Enable drag pan inertia on pointer release. Disabled automatically under reduced motion. Default true. */
   inertia?: boolean;
-  /** Snap north-up Mercator drags and their inertia to whole output pixels.
-   * The final draw uses the exact requested center. Default false. */
+  /** Snap north-up Mercator drags and their inertia to whole output pixels, so that most pixels can be reused.
+   * The final draw uses the exact requested center. Default true. */
   pixelPan?: boolean;
   /** Enable double-click zoom. Default true. */
   doubleClickZoom?: boolean;
@@ -101,7 +101,8 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
   pixelRatio?: () => number;
   /** Optional clock in milliseconds. Defaults to `performance.now`. */
   now?: () => number;
-  /** Optional frame scheduler. Defaults to `requestAnimationFrame`. */
+  /** Scheduler for animations and explicit `scheduleDraw()` calls. New revisions and
+   * resource arrivals can start a draw before the next animation frame. */
   scheduleFrame?: (callback: FrameRequestCallback) => number;
   /** Optional frame canceller. Defaults to `cancelAnimationFrame`. */
   cancelFrame?: (handle: number) => void;
@@ -211,29 +212,45 @@ function defaultPixelRatio(): number {
   return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
 }
 
-/** The box the image is drawn in, which is also what `ResizeObserver` reports: no border or padding. */
-function contentBox(canvas: HTMLCanvasElement) {
-  const { left, top, width, height } = canvas.getBoundingClientRect();
-  if (typeof globalThis.getComputedStyle !== 'function') return { left, top, width, height };
+interface CanvasInsets {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+}
+
+const zeroInsets: CanvasInsets = { left: 0, top: 0, right: 0, bottom: 0 };
+
+function readCanvasInsets(canvas: HTMLCanvasElement): CanvasInsets {
+  if (typeof globalThis.getComputedStyle !== 'function') return zeroInsets;
   const style = getComputedStyle(canvas);
   const px = (value: string) => parseFloat(value) || 0;
-  const l = px(style.borderLeftWidth) + px(style.paddingLeft);
-  const t = px(style.borderTopWidth) + px(style.paddingTop);
   return {
-    left: left + l,
-    top: top + t,
-    width: width - l - px(style.borderRightWidth) - px(style.paddingRight),
-    height: height - t - px(style.borderBottomWidth) - px(style.paddingBottom),
+    left: px(style.borderLeftWidth) + px(style.paddingLeft),
+    top: px(style.borderTopWidth) + px(style.paddingTop),
+    right: px(style.borderRightWidth) + px(style.paddingRight),
+    bottom: px(style.borderBottomWidth) + px(style.paddingBottom),
   };
 }
 
-function canvasPoint(canvas: HTMLCanvasElement, clientX: number, clientY: number): [number, number] {
-  const box = contentBox(canvas);
+/** The box the image is drawn in, which is also what `ResizeObserver` reports: no border or padding. */
+function contentBox(canvas: HTMLCanvasElement, insets: CanvasInsets = readCanvasInsets(canvas)) {
+  const { left, top, width, height } = canvas.getBoundingClientRect();
+  return {
+    left: left + insets.left,
+    top: top + insets.top,
+    width: width - insets.left - insets.right,
+    height: height - insets.top - insets.bottom,
+  };
+}
+
+function canvasPoint(canvas: HTMLCanvasElement, clientX: number, clientY: number, insets?: CanvasInsets): [number, number] {
+  const box = contentBox(canvas, insets);
   return [clientX - box.left, clientY - box.top];
 }
 
-function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, contentRect?: { width: number; height: number }): ViewportSize | undefined {
-  const rect = contentRect ?? contentBox(canvas);
+function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, contentRect?: { width: number; height: number }, insets?: CanvasInsets): ViewportSize | undefined {
+  const rect = contentRect ?? contentBox(canvas, insets);
   const width = Math.round(rect.width);
   const height = Math.round(rect.height);
   if (!(width > 0 && height > 0)) return undefined;
@@ -291,7 +308,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   const interactive = options.interactive !== false && !!onViewChange;
   const dragRotate = options.dragRotate !== false;
   const inertia = options.inertia !== false;
-  const pixelPan = options.pixelPan === true;
+  const pixelPan = options.pixelPan !== false;
   const doubleClickZoom = options.doubleClickZoom !== false;
   const keyboard = options.keyboard !== false;
   const isReducedMotion = options.reducedMotion ?? defaultReducedMotion;
@@ -304,16 +321,31 @@ export function attachMapCanvas<P extends DisplayPresenter>(
 
   let disposed = false;
   let dirty = false;
+  let invalidated = false;
+  let loading = false;
+  let batchUntil = 0;
+  let batch: ReturnType<typeof setTimeout> | undefined;
   let busy = false;
   let frameId: number | undefined;
   let activeAnimation: MercatorAnimation | undefined;
   let lastSize: ViewportSize | undefined;
   let panOrigin: ReadonlyView | undefined;
+  let cachedInsets: CanvasInsets | undefined;
+
+  function refreshInsets(): CanvasInsets {
+    cachedInsets = readCanvasInsets(canvas);
+    return cachedInsets;
+  }
+
+  function pointerPoint(clientX: number, clientY: number, refresh: boolean): [number, number] {
+    const insets = refresh || !cachedInsets ? refreshInsets() : cachedInsets;
+    return canvasPoint(canvas, clientX, clientY, insets);
+  }
 
   function settlePan() {
     if (!panOrigin) return;
     panOrigin = undefined;
-    scheduleDraw();
+    invalidate();
   }
 
   function requestFrame() {
@@ -344,14 +376,46 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     requestFrame();
   }
 
+  // A draw also starts downloads. Don't wait for a display refresh to discover
+  // the next tile or glyph range. Batch synchronous changes and serialize draws.
+  function invalidate() {
+    if (disposed || invalidated) return;
+    invalidated = true;
+    if (!busy) queueFlush();
+  }
+
+  function queueFlush() {
+    // Fetch completions arrive in separate tasks. Give a burst of arrivals a
+    // chance to share one draw, without moving the deadline on each arrival.
+    if (!loading) {
+      queueMicrotask(flush);
+      return;
+    }
+    // During a fade the next animation tick can also consume the batch. Bound
+    // the fallback by half a 60 Hz frame, including time already spent drawing.
+    const delay = batchUntil && !activeAnimation && !panOrigin ? Math.max(0, batchUntil - now()) : 0;
+    batch = setTimeout(flush, delay);
+  }
+
+  function flush() {
+    batch = undefined;
+    if (!disposed && invalidated && !busy) void draw();
+  }
+
   async function draw() {
-    // Clear dirty before awaiting render so an invalidation arriving mid-draw schedules a follow-up.
+    // An animation tick can consume the pending update first.
+    clearTimeout(batch);
+    batch = undefined;
+    invalidated = false;
     dirty = false;
     busy = true;
     let needsRedraw = false;
     try {
-      const frame = await session.render(now(), panOrigin && readProjection() === 'mercator' ? { panOrigin } : undefined);
+      const started = now();
+      const frame = await session.render(started, panOrigin && readProjection() === 'mercator' ? { panOrigin } : undefined);
       if (disposed) return;
+      loading = !!frame?.isLoading;
+      batchUntil = loading && frame?.needsRedraw ? started + 8 : 0;
       if (frame) {
         // Even a frame that was not shown can belong to a fade that needs the next one.
         needsRedraw = frame.needsRedraw;
@@ -365,7 +429,8 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       if (!disposed) onError(error);
     } finally {
       busy = false;
-      if (!disposed && (dirty || needsRedraw || activeAnimation)) {
+      if (invalidated && !disposed) queueFlush();
+      else if (!disposed && (dirty || needsRedraw || activeAnimation)) {
         if (needsRedraw) dirty = true;
         requestFrame();
       }
@@ -389,16 +454,14 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     if (dirty && !busy) void draw();
   }
 
-  const unsubscribe = session.subscribe(() => {
-    dirty = true;
-    requestFrame();
-  });
+  const unsubscribe = session.subscribe(invalidate);
 
   // Track viewport size changes without forcing a layout if onResize is not requested.
   let observer: ResizeObserver | undefined;
   function reportSize(contentRect?: { width: number; height: number }) {
+    cachedInsets = undefined;
     if (disposed || !onResize) return;
-    const size = measureCanvas(canvas, getRatio, contentRect);
+    const size = measureCanvas(canvas, getRatio, contentRect, contentRect ? undefined : refreshInsets());
     if (!size) return;
     if (lastSize && lastSize.width === size.width && lastSize.height === size.height && lastSize.pixelRatio === size.pixelRatio) {
       return;
@@ -488,7 +551,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     if (disposed || !interactive) return;
     if (event.pointerType === 'mouse' && event.button !== 0 && event.button !== 2) return;
     stopMotion();
-    const point = canvasPoint(canvas, event.clientX, event.clientY);
+    const point = pointerPoint(event.clientX, event.clientY, true);
     pointers.set(event.pointerId, point);
     try { canvas.setPointerCapture?.(event.pointerId); } catch { /* synthetic or detached target */ }
     if (pointers.size === 1) {
@@ -501,7 +564,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   function onPointerMove(event: PointerEvent) {
     if (disposed || !interactive || !pointers.has(event.pointerId)) return;
     followResize(); // From where the pointers were before this move.
-    const point = canvasPoint(canvas, event.clientX, event.clientY);
+    const point = pointerPoint(event.clientX, event.clientY, false);
     pointers.set(event.pointerId, point);
     if (pointers.size >= 2 && pinchStart) {
       const [[x0, y0], [x1, y1]] = [...pointers.values()];
@@ -585,7 +648,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     const delta = Math.max(-240, Math.min(240, event.deltaY * scale));
     const dz = -delta / (event.ctrlKey ? 100 : 300);
     if (!dz) return;
-    const point = canvasPoint(canvas, event.clientX, event.clientY);
+    const point = pointerPoint(event.clientX, event.clientY, true);
     propose(transformView(view, { from: point, zoom: view.zoom + dz }));
   }
 
@@ -595,7 +658,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     if (!view) return;
     event.preventDefault();
     stopMotion();
-    const point = canvasPoint(canvas, event.clientX, event.clientY);
+    const point = pointerPoint(event.clientX, event.clientY, true);
     const target = transformView(view, { from: point, zoom: view.zoom + (event.shiftKey ? -1 : 1) });
     if (isReducedMotion()) {
       propose(target);
@@ -655,12 +718,12 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   // A restored canvas is blank, so the next draw must upload every pixel.
   function redrawRestored() {
     presenter.reset();
-    scheduleDraw();
+    invalidate();
   }
   canvas.addEventListener('contextrestored', redrawRestored);
 
   // Trigger an initial draw if the session already has a revision waiting to render.
-  scheduleDraw();
+  invalidate();
 
   return {
     motion,
@@ -670,6 +733,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     dispose() {
       if (disposed) return;
       disposed = true;
+      clearTimeout(batch);
       stopMotion();
       if (frameId !== undefined) {
         cancelFrame(frameId);

@@ -32,10 +32,11 @@ pub use bucket::{
 use bucket::{MAX_PACKED_SIZE, SIZE_PACK_FACTOR};
 #[cfg(test)]
 pub(super) use bucket::{Quad, to_i16};
+pub(crate) use glyphs::GlyphScan;
 #[cfg(feature = "label-reports")]
 use glyphs::feature_text;
 use glyphs::{FeatureIcon, IconInput, LabelStyle, prepare_labels};
-pub use glyphs::{FeatureText, GlyphPlan, glyph_dependencies};
+pub use glyphs::{FeatureText, GlyphPlan};
 pub use quads::evaluate_variable_offset;
 pub(crate) use quads::is_outside;
 use quads::{
@@ -1062,6 +1063,8 @@ impl Builder<'_> {
             collision_circle_diameter: circle_diameter,
             // `SymbolInstanceArray.textBoxScale` and `TextAnchorOffsetArray.textOffset` are Float32.
             text_box_scale: c.text_box_scale as f32 as f64,
+            reserved: c.horizontal.iter().any(|(_, l)| l.shaping.is_reserved())
+                || c.vertical.is_some_and(|v| v.is_reserved()),
             anchor_offsets: c
                 .variable
                 .into_iter()
@@ -1219,7 +1222,7 @@ mod tests {
             let style = LabelStyle::new(layer, &ctx, &tile);
             assert_eq!(style.has_text, expected, "{field:?}");
             if !expected {
-                assert!(glyph_dependencies(layer, &ctx, &tf, &mut Default::default()).is_none());
+                assert!(GlyphScan::new(layer, &ctx).collect(&tf, &mut Default::default()).is_none());
                 let labels = prepare_labels(layer, &ctx, &tf, &style);
                 let label = &labels[0];
                 assert!(label.text.is_none());
@@ -1571,6 +1574,47 @@ mod tests {
     }
 
     #[test]
+    fn glyph_scan_reuses_fonts_only_at_the_same_layout_zoom() {
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version": 8, "sources": {"s": {"type": "vector"}},
+            "layers": [{"id":"l", "type":"symbol", "source":"s", "source-layer":"p", "layout":{
+                "text-field":["get", "name"],
+                "text-font":["step", ["zoom"], ["literal", ["Low"]], 10, ["literal", ["High"]]],
+                "text-writing-mode":["step", ["zoom"], ["literal", ["horizontal"]], 10, ["literal", ["vertical"]]]
+            }}]
+        }));
+        let transform = Transform::new([0., 0.], 11.0, 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let mask = crate::render::raster::Mask::empty();
+        let mut scan = GlyphScan::new(&style.layers[0], &ctx);
+        let mut deps = Default::default();
+        let mut fonts = Vec::new();
+        for (x, (overscaled_z, name)) in [(9, "A"), (9, "B"), (10, "東("), (9, "京(")].into_iter().enumerate() {
+            let tile = RenderTile { overscaled_z, wrap: 0, canonical: TileId { z: 9, x: x as u32, y: 0 } };
+            let mut props = crate::expression::value::Object::default();
+            props.insert("name".into(), Value::String(name.into()));
+            let points = crate::mvt::Layer {
+                name: "p".into(),
+                extent: 4096,
+                features: vec![crate::mvt::Feature {
+                    id: None,
+                    ty: GeomType::Point,
+                    properties: Properties::Object(props.into()),
+                    geometry: crate::mvt::Geometry::Point([2048, 2048]),
+                }],
+            };
+            let tf = TileFeatures { tile, layer: &points, mask: &mask, buckets: None };
+            let labels = scan.collect(&tf, &mut deps).unwrap();
+            fonts.push(labels[0].text.as_ref().unwrap().font_stack.clone());
+        }
+        assert!(Rc::ptr_eq(&fonts[0], &fonts[1]));
+        let chars = |text: &str| text.chars().map(u32::from).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(deps["Low"], chars("AB京("));
+        assert_eq!(deps["High"], chars("東(︵"));
+    }
+
+    #[test]
     fn glyph_dependencies_collects_ascii_latin1_and_verticalized_cjk() {
         let style = crate::style::Style::parse(serde_json::json!({
             "version": 8,
@@ -1616,7 +1660,7 @@ mod tests {
         let mask = crate::render::raster::Mask::empty();
         let tf = TileFeatures { tile, mask: &mask, layer: &layer_mvt, buckets: None };
         let mut deps = Default::default();
-        let labels = glyph_dependencies(&style.layers[0], &ctx, &tf, &mut deps).unwrap();
+        let labels = GlyphScan::new(&style.layers[0], &ctx).collect(&tf, &mut deps).unwrap();
         assert_eq!(labels.len(), 2);
         let first = labels[0].text.as_ref().unwrap();
         let second = labels[1].text.as_ref().unwrap();
@@ -1678,6 +1722,7 @@ mod tests {
             bw: 0,
             bh: 0,
             double: false,
+            reserved: false,
             metrics: Metrics { width: 0., height: 0., left: 0., top: 0., advance: 0. },
         });
         let make = |id: u32| Quad {

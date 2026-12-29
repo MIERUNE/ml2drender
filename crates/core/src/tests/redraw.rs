@@ -1164,7 +1164,7 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         }
         // Cold render allocates no geojson_tile_rows ordinal tables.
         let _ = r.render().unwrap();
-        assert!(r.sources["pts"].geojson_tile_rows.borrow().is_empty());
+        assert!(r.sources["pts"].geojson_tile_rows().unwrap().borrow().is_empty());
 
         // Step 1: initial edit triggers tile build with row ordinals + frame retention.
         let p1 = serde_json::json!({"type":"Feature","id":100,"properties":{"show":true,"tag":999},"geometry":{"type":"Point","coordinates":[0.0052,51.5028]}});
@@ -1172,7 +1172,7 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         r.update_geojson("pts", &[p1], &[]).unwrap();
         let _ = r.render().unwrap();
         let held_idx = r.take_feature_index();
-        assert!(!r.sources["pts"].geojson_tile_rows.borrow().is_empty());
+        assert!(!r.sources["pts"].geojson_tile_rows().unwrap().borrow().is_empty());
 
         // Step 2: first edit on polys/lines builds their row ordinals; second edit hits the delta path.
         let poly1 = serde_json::json!({"type":"Feature","id":101,"properties":{"show":true},"geometry":{"type":"Polygon","coordinates":[[[0.0050,51.5025],[0.0052,51.5025],[0.0052,51.5027],[0.0050,51.5027],[0.0050,51.5025]]]}});
@@ -2078,16 +2078,20 @@ fn pixel_pans_across_feature_edits_match_full_redraws() {
             reference.enable_feature_queries();
         }
         let origin = symbol_pan_view(0., 0.).center;
-        // The first edit cancels a pending shift and switches future pans
-        // to the interactive edit policy, even after hover is cleared.
-        for (step, x) in [0, 4, 8, 12, 16, 20, 16, 12, 8, 4, 0, 0, 0].into_iter().enumerate() {
+        // Both hover changes cancel a pending shift. Each subsequent move
+        // must seed a fresh background before the next one can scroll it.
+        for (step, x) in [0, 4, 8, 12, 16, 20, 16, 12, 8, 4, 0, 0, 0, 0, 4].into_iter().enumerate() {
             for renderer in [&mut r, &mut reference] {
-                renderer.set_pixel_pan(symbol_pan_view(x as f64, 0.), origin, [x, 0]);
+                if step < 11 {
+                    renderer.set_pixel_pan(symbol_pan_view(x as f64, 0.), origin, [x, 0]);
+                } else {
+                    renderer.set_view(symbol_pan_view(x as f64, 0.));
+                }
                 match step {
-                    3 => renderer
+                    3 | 12 => renderer
                         .set_feature_states_json(Some(r#"[{"source":"points","id":1,"state":{"hover":true}}]"#))
                         .unwrap(),
-                    7 => renderer.set_feature_states_json(None).unwrap(),
+                    7 | 13 => renderer.set_feature_states_json(None).unwrap(),
                     _ => (),
                 }
             }
@@ -2098,15 +2102,15 @@ fn pixel_pans_across_feature_edits_match_full_redraws() {
             assert!(pixels == full, "step {step}, queryable {queryable}");
             assert_eq!(pending, fading);
             assert_eq!(reference.probe.path.get(), FramePath::Clear);
-            if step == 2 {
-                assert_eq!(r.probe.path.get(), FramePath::Pan);
-            }
-            if step >= 3 {
-                assert_ne!(r.probe.path.get(), FramePath::Pan);
-            }
-            if step == 3 || step == 7 {
-                assert_eq!(r.probe.path.get(), FramePath::Clear);
-            }
+            let path = match step {
+                2 | 5 | 6 | 9 | 10 => FramePath::Pan,
+                12 | 13 => FramePath::Repaint,
+                _ => FramePath::Clear,
+            };
+            assert_eq!(r.probe.path.get(), path, "step {step}, queryable {queryable}");
+            let background = matches!(step, 1 | 2 | 4..=6 | 8..=10);
+            assert_eq!(r.kept.pan().is_some(), background, "step {step}");
+            assert_eq!(r.kept.retained().is_some(), step >= 3 && !background, "step {step}");
             if queryable {
                 let req = r#"{"bounds":[0,0,128,96]}"#;
                 assert_eq!(
@@ -2161,6 +2165,52 @@ fn queryable_pixel_pan_rebuilds_hits_across_tile_boundaries() {
     assert!(reused >= 6);
 }
 
+/// Liberty and Bright draw road arrows below bridges and buildings, but only from z16.
+#[test]
+fn pixel_pan_ignores_hidden_symbols_once_they_faded_out() {
+    let style = serde_json::json!({
+        "version": 8,
+        "sources": {"points": {"type": "geojson", "data": {"type": "Point", "coordinates": [0, 0]}}},
+        "layers": [
+            {"id": "bg", "type": "background", "paint": {"background-color": "white"}},
+            {"id": "arrow", "type": "symbol", "source": "points", "minzoom": 8.5,
+                "layout": {"icon-image": "pin", "icon-allow-overlap": true}},
+            {"id": "dot", "type": "circle", "source": "points", "paint": {"circle-radius": 3, "circle-color": "blue"}},
+            {"id": "top", "type": "symbol", "source": "points",
+                "layout": {"icon-image": "pin", "icon-offset": [0, 16], "icon-allow-overlap": true}}
+        ]
+    })
+    .to_string();
+    let make = || {
+        let mut r = Renderer::new(&style, View { zoom: 9.0, ..symbol_pan_view(0., 0.) }).unwrap();
+        r.add_image("pin", &encode_png(&[255, 0, 0, 255].repeat(64), 8, 8).unwrap(), 1.0, false).unwrap();
+        r
+    };
+    let (mut r, mut reference) = (make(), make());
+    let origin = symbol_pan_view(0., 0.);
+    let mut reused = Vec::new();
+    for i in 0..12 {
+        let time = Some(i as f64 * 40.);
+        for r in [&mut r, &mut reference] {
+            if i == 0 {
+                r.set_view(View { zoom: 9.0, ..origin });
+            } else {
+                r.set_pixel_pan(symbol_pan_view(i as f64, 0.), origin.center, [2 * i, 0]);
+            }
+        }
+        // Keep the reference's fade history, but force a full redraw.
+        reference.kept = Default::default();
+        reused.push(r.kept.pan().is_some_and(|b| !b.pixels.is_empty()));
+        let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
+        let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
+        assert_eq!(pending, fading);
+        assert!(pixels == expected, "pan step {i}");
+    }
+    // The arrow fades out for 180 ms below the dot, then only the top icon remains.
+    assert!(!reused[..6].contains(&true), "{reused:?}");
+    assert!(reused[8..].iter().all(|&r| r), "{reused:?}");
+}
+
 #[test]
 fn progressive_pan_reuses_pixels_with_empty_fade_histories() {
     let view = |x: f64| View {
@@ -2201,7 +2251,7 @@ fn progressive_pan_reuses_pixels_with_empty_fade_histories() {
         let mut r = Renderer::new(&style.to_string(), view(0.0)).unwrap();
         r.render_frame_ms(0, Some(0.0), 180.0).unwrap();
         r.set_view(view(1.0));
-        assert!(!r.retain_for_view);
+        assert!(!r.retained_policy.retain_for_view);
     }
 }
 
@@ -2393,6 +2443,40 @@ fn partial_redraw_restores_the_same_background_as_a_full_draw() {
         assert!(matches!(&partial, FrameOutput::Retained(_, Some(update)) if !update.rects.is_empty()));
         r.invalidate_frame();
         assert!(partial.as_bytes() == r.render().unwrap(), "{color}");
+    }
+}
+
+#[test]
+fn repaint_after_reordering_matches_full_draw_and_picking() {
+    let mut style = recolor_style(0.);
+    // A second background must blend at its position in the layer stack.
+    style["layers"].as_array_mut().unwrap().insert(
+        2,
+        serde_json::json!({
+            "id": "wash", "type": "background",
+            "paint": {"background-color": "#123456", "background-opacity": 0.25}
+        }),
+    );
+    let mut r = Renderer::new(&style.to_string(), recolor_view()).unwrap();
+    r.enable_feature_queries();
+    r.render().unwrap();
+    for edit in [LayerEdit::move_layer("dots", Some("wash")), LayerEdit::remove_layer("many")] {
+        r.apply_layer_edits([edit]).unwrap();
+        r.set_paint_property("dots", "circle-color", "#111").unwrap();
+        let before = r.render().unwrap();
+
+        r.set_paint_property("dots", "circle-color", "#f00").unwrap();
+        let partial = r.render_output(0).unwrap();
+        assert_eq!(r.probe.path.get(), FramePath::Repaint);
+        assert!(partial.as_bytes() != before);
+        let bounds = r#"{"bounds":[0,0,160,160]}"#;
+        let hits = r.take_feature_index().unwrap().query_json(bounds).unwrap();
+
+        r.invalidate_frame();
+        assert!(partial.as_bytes() == r.render().unwrap());
+        let fresh = r.take_feature_index().unwrap().query_json(bounds).unwrap();
+        assert!(fresh.contains("dots") && fresh.contains("area"));
+        assert!(hits == fresh, "repaint must preserve all hits in style order");
     }
 }
 
@@ -2663,4 +2747,62 @@ fn scattered_changes_up_to_the_limit_match_fresh_renders() {
             assert_eq!(hits(&mut r), hits(&mut fresh), "{n} changes, states {states}");
         }
     }
+}
+
+#[test]
+fn picking_deltas_match_fresh_draws_across_a_rebuild() {
+    let points: Vec<_> = (0..324)
+        .map(|i| {
+            let (x, y) = ((i % 18) as f64 * 14. - 119., (i / 18) as f64 * 14. - 119.);
+            serde_json::json!({"type": "Feature", "id": i, "properties": {}, "geometry": {"type": "Point", "coordinates": [x * 0.02, y * 0.02]}})
+        })
+        .collect();
+    let style = serde_json::json!({
+        "version": 8,
+        "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection", "features": points}}},
+        "layers": [{"id": "c", "type": "circle", "source": "s", "paint": {
+            "circle-radius": ["case", ["boolean", ["feature-state", "on"], false], 6, 2]
+        }}]
+    })
+    .to_string();
+    let view = View {
+        zoom: (360_f64 / 0.02 / 512.).log2(),
+        width: 256,
+        height: 256,
+        center: [0., 0.],
+        bearing: 0.,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+    let make = || {
+        let mut r = Renderer::new(&style, view).unwrap();
+        r.enable_feature_queries();
+        r
+    };
+    let hits = |r: &mut Renderer| r.take_feature_index().unwrap().query_json(r#"{"bounds":[0,0,256,256]}"#).unwrap();
+    let mut r = make();
+    r.render().unwrap();
+    let (mut bases, mut patched) = (std::collections::BTreeSet::new(), 0);
+    // Each step switches 12 features on and the previous 12 off, until every feature has changed.
+    for step in 0..30 {
+        let on: Vec<_> = (0..12)
+            .map(|k| serde_json::json!({"source": "s", "id": (step * 12 + k) % 324, "state": {"on": true}}))
+            .collect();
+        let on = serde_json::to_string(&on).unwrap();
+        r.set_feature_states_json(Some(&on)).unwrap();
+        let pixels = r.render().unwrap();
+        let layers = r.kept.retained().and_then(|rf| rf.query_layers.as_ref());
+        if let Some(base) = layers.and_then(|l| l[0].as_ref()).and_then(|l| l.delta_base_ptr()) {
+            bases.insert(base);
+            patched += 1;
+        }
+        let mut fresh = make();
+        fresh.set_feature_states_json(Some(&on)).unwrap();
+        assert!(pixels == fresh.render().unwrap(), "step {step}");
+        assert_eq!(hits(&mut r), hits(&mut fresh), "step {step}");
+    }
+    // Tiles overlap here, so a feature has four rows and the base is rebuilt every fifth step.
+    assert!(patched >= 20, "patched {patched} of 30 steps");
+    assert!(bases.len() >= 2, "never rebuilt the base");
 }

@@ -43,7 +43,7 @@ jobs:
           path: fixtures
           key: fixtures-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-font-faces.py') }}
       - run: test -d fixtures/render || pnpm fixtures
-      - run: pnpm install --frozen-lockfile --filter ./packages/ml2drender
+      - run: pnpm install --frozen-lockfile --filter ./packages/ml2drender --filter ./examples/browser
       - run: pnpm build:wasm
       - run: node --test scripts/bench-report.test.ts scripts/render-fixtures.test.ts
       - name: Build the PR base
@@ -62,6 +62,10 @@ jobs:
           echo >> bench.md
           # Confirm time regressions with 15 fresh pairs before applying the same threshold.
           node scripts/bench.ts "base=../base:target/base/$wasm" pr=. --paired --thread-cpu --retry-samples 15 | tee -a bench.md
+      - name: Replay progressive loading and camera motion in Chrome
+        timeout-minutes: 3
+        run: node examples/browser/replay/run-experience.mjs --markdown | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
       - name: Report
         if: always()
         env:

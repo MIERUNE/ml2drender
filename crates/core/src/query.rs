@@ -50,9 +50,12 @@ impl Renderer {
         for src in self.sources.values_mut() {
             // Existing constant-paint fill and line buckets can lack individual feature IDs.
             src.clear_buckets();
-            if !src.all_layers && retain_properties(&mut src.requirements) {
+            if !src.all_layers()
+                && let Some(req) = src.requirements_mut()
+                && retain_properties(req)
+            {
                 src.clear_tiles();
-                *self.glyph_plan.get_mut() = None;
+                self.glyphs.invalidate_plan();
             }
         }
     }
@@ -377,6 +380,13 @@ impl FeatureIndex {
         Self { css, identity, ..Self::default() }
     }
 
+    /// Explicit projected views have no style camera. Supply its missing CSS extent
+    /// only in tests that exercise the captured geometry in such a view.
+    #[cfg(test)]
+    pub(crate) fn set_test_viewport(&mut self, css: [f64; 2]) {
+        self.css = css;
+    }
+
     pub(crate) fn set_clip(&mut self, clip: [usize; 4]) {
         self.clip = clip.map(|v| v as f64);
     }
@@ -419,19 +429,28 @@ impl FeatureIndex {
         self.layers.push(layer);
     }
 
+    /// Share the layers painted so far in paint order, including the last one.
+    pub(crate) fn snapshot_prefix(&mut self) -> Vec<Arc<LayerIndex>> {
+        self.finish();
+        self.layers.clone()
+    }
+
     pub(crate) fn attach_sources(&mut self, sources: HashMap<String, SourceSnapshot>) {
         self.sources = sources;
     }
 
-    pub(crate) fn snapshot_layers(&self, total_layers: usize) -> Vec<Option<Arc<LayerIndex>>> {
+    // Picking records follow draw order but skip layers without a query pass.
+    // A layer's stable slot survives moves and can exceed the layer count after
+    // removals. Align the two ordered lists before caching by draw position.
+    pub(crate) fn snapshot_layers(&self, layers: &[Layer]) -> Vec<Option<Arc<LayerIndex>>> {
         debug_assert!(self.building.is_none());
-        let mut out = vec![None; total_layers];
-        for layer in &self.layers {
-            if let Some(slot) = out.get_mut(layer.style_layer) {
-                *slot = Some(Arc::clone(layer));
-            }
-        }
-        out
+        let mut records = self.layers.iter().peekable();
+        let snapshot = layers
+            .iter()
+            .map(|layer| records.next_if(|record| record.style_layer == layer.index).map(Arc::clone))
+            .collect();
+        debug_assert!(records.next().is_none());
+        snapshot
     }
 
     fn active(&mut self) -> &mut LayerIndex {

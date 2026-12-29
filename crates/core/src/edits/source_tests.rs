@@ -37,7 +37,7 @@ fn data_only_keeps_the_shared_style_and_unrelated_meshes() {
     let original = r.render().unwrap();
     let meshes = |id: &str, r: &Renderer| {
         let mut out = Vec::new();
-        for buckets in r.sources[id].buckets.borrow().values() {
+        for buckets in r.sources[id].buckets().unwrap().borrow().values() {
             out.extend(buckets.borrow().values().cloned());
         }
         out
@@ -49,8 +49,8 @@ fn data_only_keeps_the_shared_style_and_unrelated_meshes() {
     assert!(Rc::ptr_eq(&r.style, &compiled.style));
     assert!(Rc::ptr_eq(index(&r, "base"), index(&sibling, "base")));
     assert!(!Rc::ptr_eq(index(&r, "tool"), index(&sibling, "tool")));
-    assert!(r.sources["tool"].vector_layers.borrow().is_empty());
-    assert!(r.sources["tool"].buckets.borrow().is_empty());
+    assert!(r.sources["tool"].vector_layers().unwrap().borrow().is_empty());
+    assert!(r.sources["tool"].buckets().unwrap().borrow().is_empty());
     let now = r.render().unwrap();
     doc["sources"]["tool"]["data"] = empty;
     assert!(now != original);
@@ -136,7 +136,7 @@ fn feature_updates_recompute_glyph_requests_only_for_labelled_sources() {
     let urls = |r: &Renderer| r.needs().into_iter().map(|n| n.url).collect::<Vec<_>>();
     assert_eq!(urls(&r), ["/glyphs/Test Font/0-255"]);
     r.update_geojson("dots", &[feature("あ")], &[]).unwrap();
-    assert!(r.glyph_plan.borrow().is_some());
+    assert!(r.glyphs.plan().is_some());
     assert_eq!(urls(&r), ["/glyphs/Test Font/0-255"]);
     r.update_geojson("labels", &[feature("あ")], &[]).unwrap();
     assert_eq!(urls(&r), ["/glyphs/Test Font/12288-12543"]);
@@ -169,7 +169,7 @@ fn inline_replacement_reuses_filter_clustering_and_generated_ids() {
 
 fn meshes(r: &Renderer, id: &str) -> Vec<Rc<dyn std::any::Any>> {
     let mut out = Vec::new();
-    for tile in r.sources[id].buckets.borrow().values() {
+    for tile in r.sources[id].buckets().unwrap().borrow().values() {
         out.extend(tile.borrow().values().cloned());
     }
     out
@@ -337,9 +337,9 @@ fn new_vector_layer_widens_decode_inputs_and_keeps_promoted_ids() {
     let town = json!({"id":"town","type":"circle","source":"v","source-layer":"towns"});
     r.apply_layer_edits([crate::LayerEdit::add_layer(town, None)]).unwrap();
     assert_eq!(r.style.layers[0].promote_id.as_deref(), Some("code"));
-    assert!(r.sources["v"].requirements["towns"].keys.contains("code"));
+    assert!(r.sources["v"].requirements().unwrap()["towns"].keys.contains("code"));
     r.enable_feature_queries();
-    assert!(matches!(r.sources["v"].requirements["towns"].keys, crate::PropertyKeys::All));
+    assert!(matches!(r.sources["v"].requirements().unwrap()["towns"].keys, crate::PropertyKeys::All));
 }
 
 #[test]
@@ -350,7 +350,7 @@ fn added_line_and_symbol_layers_keep_query_attributes_across_reordering() {
     for (id, ty) in [("roads", "line"), ("labels", "symbol")] {
         let layer = json!({"id":id,"type":ty,"source":"v","source-layer":id});
         r.apply_layer_edits([crate::LayerEdit::add_layer(layer, None)]).unwrap();
-        let inputs = &r.sources["v"].requirements[id];
+        let inputs = &r.sources["v"].requirements().unwrap()[id];
         assert!(inputs.queryable);
         assert!(matches!(inputs.keys, crate::PropertyKeys::All));
     }
@@ -374,7 +374,7 @@ fn staged_tile_sources_publish_with_their_consumers_and_retire_together() {
     let remove_layer = json!({"type":"remove-layer","id":"town"});
     r.apply_layer_edits_json(&patch(0, json!([town, add]))).unwrap();
     assert_eq!(r.style.layers[2].promote_id.as_deref(), Some("code"));
-    assert!(r.sources["v"].requirements["towns"].keys.contains("code"));
+    assert!(r.sources["v"].requirements().unwrap()["towns"].keys.contains("code"));
     assert!(r.needs().iter().any(|req| req.url == "test://metadata"));
     r.provide("test://metadata", Some(br#"{"tiles":["test://tiles/{z}/{x}/{y}"]}"#));
     assert!(r.needs().iter().any(|req| req.url.starts_with("test://tiles/")));
@@ -613,7 +613,7 @@ fn replacing_a_large_clustered_or_labelled_source_redraws_the_frame() {
         };
         let mut r = open(0.);
         // Any earlier interactive edit starts retaining frames.
-        r.seen_interactive_edit = true;
+        r.retained_policy.seen_interactive_edit = true;
         r.render().unwrap();
         assert!(r.kept.retained().is_some());
         r.apply_layer_edits_json(&patch(r.style_revision, json!([update("tool", points(n, 20.))]))).unwrap();
@@ -724,5 +724,79 @@ fn partial_redraws_reuse_dem_tiles_until_they_change() {
         let tiles = r.kept.retained().unwrap().dems["d"].clone();
         let same = kept.replace(tiles.clone()).is_some_and(|before| Rc::ptr_eq(&before, &tiles));
         assert_eq!(same, partial, "{i}");
+    }
+}
+
+#[test]
+fn dem_tiles_cache_reuses_backfilled_tiles_across_pans_and_zooms() {
+    let make_tile = |step: usize| {
+        let size = 128;
+        let rgba: Vec<u8> = (0..size)
+            .flat_map(|y| (0..size).flat_map(move |x| [128, ((x * step + y * 3) & 255) as u8, 0, 255]))
+            .collect();
+        crate::encode_png(&rgba, size as u32, size as u32).unwrap()
+    };
+    let style = json!({
+        "version": 8,
+        "sources": {
+            "d": {"type": "raster-dem", "encoding": "terrarium", "tileSize": 128, "tiles": ["dem://{z}/{x}/{y}"]}
+        },
+        "layers": [
+            {"id": "shade", "type": "hillshade", "source": "d"},
+            {"id": "relief", "type": "color-relief", "source": "d", "paint": {
+                "color-relief-opacity": 0.4,
+                "color-relief-color": ["interpolate", ["linear"], ["elevation"], 0, "green", 250, "white"]
+            }}
+        ]
+    })
+    .to_string();
+    let load = |r: &mut Renderer, png: &[u8]| {
+        while let needs = r.needs()
+            && !needs.is_empty()
+        {
+            for need in needs {
+                r.provide(&need.url, Some(png));
+            }
+        }
+    };
+    let (first, second) = (make_tile(3), make_tile(9));
+    let v0 = View { center: [0.0, 0.0], zoom: 1.2, tiled: false, ..View::tile(0, 0, 0, 128) };
+    let v1 = View { center: [2.0, 1.0], zoom: 1.25, ..v0 };
+    let mut r = Renderer::new(&style, v0).unwrap();
+    load(&mut r, &first);
+    let _ = r.render().unwrap();
+    let before: Vec<_> =
+        r.sources["d"].dem_tiles().unwrap().borrow().iter().map(|(&k, (_, tile))| (k, Rc::clone(tile))).collect();
+    assert!(!before.is_empty());
+
+    // Pan and fractional zoom within the same integer DEM tile zoom reuses cached `Rc<DemTile>`.
+    r.set_view(v1);
+    load(&mut r, &first);
+    let panned = r.render().unwrap();
+    let mut fresh = Renderer::new(&style, v1).unwrap();
+    load(&mut fresh, &first);
+    assert_eq!(panned, fresh.render().unwrap());
+    let after = r.sources["d"].dem_tiles().unwrap().borrow();
+    for (k, tile) in &before {
+        if let Some((_, current)) = after.get(k) {
+            assert!(Rc::ptr_eq(tile, current), "expected cached DemTile reuse for {k:?}");
+        }
+    }
+    drop(after);
+
+    // Expiring and replacing tiles invalidates the cached `DemTile`s and matches a fresh render.
+    r.expire();
+    for need in r.stale() {
+        r.provide(&need.url, Some(&second));
+    }
+    let updated = r.render().unwrap();
+    let mut fresh2 = Renderer::new(&style, v1).unwrap();
+    load(&mut fresh2, &second);
+    assert_eq!(updated, fresh2.render().unwrap());
+    let after2 = r.sources["d"].dem_tiles().unwrap().borrow();
+    for (k, tile) in &before {
+        if let Some((_, current)) = after2.get(k) {
+            assert!(!Rc::ptr_eq(tile, current), "expected invalidated DemTile for {k:?}");
+        }
     }
 }

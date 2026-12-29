@@ -6,7 +6,7 @@ status: draft
 
 # One decision for reusing pixels between frames
 
-The renderer chooses a source of pixels before allocating a frame. The same module, [frame_cache.rs](../../crates/core/src/frame_cache.rs), now owns the four kinds of reusable pixels and handles changes that invalidate them. Sharing the drawing code between full and partial redraws is still open.
+The renderer chooses a source of pixels before allocating a frame. The same module, [frame_cache.rs](../../crates/core/src/frame_cache.rs), now owns the four kinds of reusable pixels and handles changes that invalidate them. Full draws and clipped repaints share the [layer dispatch](../../crates/core/src/layer_draw.rs).
 
 [Spatial invalidation](spatial-invalidation.md) covers which edits and pans qualify and why. The rules below include the transition fix from #551.
 
@@ -29,7 +29,7 @@ An empty projection returns a transparent frame immediately. A static preparatio
 | --- | --- | --- |
 | 1 | `kept.retained` | An interactive edit was seen or `retain_for_view` is set, `can_retain_pixels` holds, no symbol fade is pending, no prepared base applies, and the size, query layers and edited symbol layers are compatible (`prepare_redraw`) |
 | 2 | `kept.prepared` | The ticket matches, neither clock runs and queries are off |
-| 3 | `kept.pan` | A shift is pending and a clock runs. Previews must wait only for glyphs. Creating a background requires no prior interactive edit and either a direct pixel pan or disabled queries. With queries, the renderer rebuilds hits across the entire viewport in layer order |
+| 3 | `kept.pan` | A shift is pending and a clock runs. Previews must wait only for glyphs. A direct pixel pan can create a background after an edit. Ordinary pans require disabled queries and no prior interactive edit. With queries, the renderer rebuilds hits across the entire viewport in layer order |
 | 4 | `kept.fade` | The symbol clock runs, and queries and scene capture are off |
 | 5 | None | Clear and draw every layer |
 
@@ -42,7 +42,7 @@ An empty projection returns a transparent frame immediately. A static preparatio
 | `kept.prepared` | `prepare_base` stops drawing at the first visible symbol layer. The output has at most 1,048,576 pixels |
 | `kept.pan` | `restore_pan` creates an empty entry on the first eligible pan. The next draw fills it, and later pans add a shift |
 | `kept.fade` | A stationary frame with a pending fade or a glyph-only preview still waiting for glyphs, up to 4,194,304 pixels. The draw starts at layer zero, has no heatmaps, queries or scene capture, and needs no intermediate projection buffer |
-| `kept.retained` | The end of a draw that passed the retention checks and left no fade pending |
+| `kept.retained` | The end of a draw that passed the retention checks, left no fade pending and neither seeded nor scrolled a pan background |
 
 ### When each one is dropped
 
@@ -100,6 +100,12 @@ A camera change has two phases. `take_pan_candidates` saves the old transform, s
 
 The three premultiplied buffers have different lifetimes. A prepared prefix owns a reservation for one ticket. A pan background carries a pending shift. The stationary fade background can be borrowed across draws and is dropped when the symbol clock stops, including when a static draw interrupts a fade.
 
+### Drawing one layer
+
+Both loops pass the current target, clip, placement and draw position to `Renderer::draw_layer`. A full draw selects the target, flushes pending projected pixels and runs the opaque pass before ordinary layer drawing. Its `FullDraw` state tracks heatmaps, picking, scene capture and the last use of a bucket. A region paint clears each rectangle before blending and reuses placement. It uses the recorded paint padding to clip lines and circles. The eligibility checks exclude projection, heatmaps and group blending from this path.
+
+Picking covers the displayed viewport even when only a strip of pixels changes. A full draw emits records in style order and skips layers without a query pass. The renderer aligns these records with the current layer order before retaining them. Stable layer slots survive moves and can exceed the new layer count after removals. Treating them as draw positions could drop or reorder hits on the next partial redraw.
+
 ### What stays separate
 
 - Fade history (`Fades::groups`, `RasterFades`) survives changes that drop pixels. It must not move into `KeptPixels`.
@@ -116,10 +122,10 @@ A trait for backends. A GPU backend may prefer to redraw every frame from cached
 1. **Record the current behavior in tests.** The test-only `FramePath` probe distinguishes all seven paths, including the transparent early return. The tests check the path alongside pixels, pending animation and feature queries where applicable.
 2. **Extract planning.** Implemented in `frame_cache.rs`. [Replay results](../measurements/pan-regions.md#frame-reuse-and-invalidation) cover static draws and pans.
 3. **Consolidate the pixels.** Implemented in `KeptPixels` with a shared invalidation policy and [paired measurements](../measurements/pan-regions.md#frame-reuse-and-invalidation).
-4. **Share the layer loop.** Let full draws and `paint_regions` call one function per layer. Projection, heatmaps, the opaque pass and offscreen blending stay in the full draw.
+4. **Share the layer loop.** Implemented in `layer_draw.rs`. Both loops dispatch visible layers through the same function. The outer loops still control projection, layer order and clipping.
 5. **Simplify.** Remove conditions that the types now guarantee, one at a time.
 
-Steps 4 and 5 remain open.
+Step 5 remains open.
 
 ### Integration constraints
 

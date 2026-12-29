@@ -206,7 +206,7 @@ fn global_state_paint_only_keeps_buckets_and_glyph_plan() {
     };
     let bucket_for = |r: &Renderer, layer_idx: usize| -> Rc<dyn std::any::Any> {
         let layout = r.style.layers[layer_idx].layout_group_index();
-        let cache = r.sources["g"].buckets.borrow();
+        let cache = r.sources["g"].buckets().unwrap().borrow();
         let tile = cache.values().next().unwrap().borrow();
         tile.iter().find_map(|(k, v)| (k.layout_group() == layout).then(|| Rc::clone(v))).expect("bucket should exist")
     };
@@ -214,7 +214,7 @@ fn global_state_paint_only_keeps_buckets_and_glyph_plan() {
     let mut r = Renderer::new(&style, view).unwrap();
     provide_glyphs(&mut r);
     let default_img = r.render().unwrap();
-    assert!(r.glyph_plan.borrow().is_some());
+    assert!(r.glyphs.plan().is_some());
     let fill_b = bucket_for(&r, 0);
     let line_b = bucket_for(&r, 1);
     let sym_b = bucket_for(&r, 2);
@@ -222,7 +222,7 @@ fn global_state_paint_only_keeps_buckets_and_glyph_plan() {
     // Paint-only global-state change updates pixels while retaining every bucket and glyph_plan.
     let override_json = r##"{"fill":"#112233","line":"#445566","text":"#ffffff"}"##;
     r.set_global_state_json(Some(override_json)).unwrap();
-    assert!(r.glyph_plan.borrow().is_some());
+    assert!(r.glyphs.plan().is_some());
     assert!(r.needs().is_empty());
     let updated_img = r.render().unwrap();
     assert_ne!(updated_img, default_img);
@@ -237,7 +237,7 @@ fn global_state_paint_only_keeps_buckets_and_glyph_plan() {
 
     // Reverting paint-only overrides restores default pixels and still retains every bucket.
     r.set_global_state(None);
-    assert!(r.glyph_plan.borrow().is_some());
+    assert!(r.glyphs.plan().is_some());
     assert_eq!(r.render().unwrap(), default_img);
     assert!(Rc::ptr_eq(&fill_b, &bucket_for(&r, 0)));
     assert!(Rc::ptr_eq(&line_b, &bucket_for(&r, 1)));
@@ -359,7 +359,7 @@ fn global_state_layout_and_filter_invalidate_only_affected_buckets() {
     };
     let bucket_for = |r: &Renderer, src: &str, layer_idx: usize| -> Rc<dyn std::any::Any> {
         let layout = r.style.layers[layer_idx].layout_group_index();
-        let cache = r.sources[src].buckets.borrow();
+        let cache = r.sources[src].buckets().unwrap().borrow();
         let tile = cache.values().next().unwrap().borrow();
         tile.iter().find_map(|(k, v)| (k.layout_group() == layout).then(|| Rc::clone(v))).expect("bucket should exist")
     };
@@ -382,7 +382,7 @@ fn global_state_layout_and_filter_invalidate_only_affected_buckets() {
     // Changing `cap` (a-line layout) invalidates only a-line, preserving a-fill, a-sym, and b-fill.
     let s1 = r#"{"cap":"round"}"#;
     r.set_global_state_json(Some(s1)).unwrap();
-    assert!(r.glyph_plan.borrow().is_some());
+    assert!(r.glyphs.plan().is_some());
     assert!(r.needs().is_empty());
     let img1 = r.render().unwrap();
     assert_ne!(img1, default_img);
@@ -396,7 +396,7 @@ fn global_state_layout_and_filter_invalidate_only_affected_buckets() {
     // Changing `tag` (a-fill filter) invalidates only a-fill, preserving a-line, a-sym, and b-fill.
     let s2 = r#"{"cap":"round","tag":"other"}"#;
     r.set_global_state_json(Some(s2)).unwrap();
-    assert!(r.glyph_plan.borrow().is_some());
+    assert!(r.glyphs.plan().is_some());
     let img2 = r.render().unwrap();
     assert_ne!(img2, img1);
     assert_eq!(img2, fresh_render(Some(s2)));
@@ -409,7 +409,7 @@ fn global_state_layout_and_filter_invalidate_only_affected_buckets() {
     // Changing `lang` (a-sym text-field layout) invalidates a-sym and glyph_plan, keeping all other buckets.
     let s3 = r#"{"cap":"round","tag":"other","lang":"ja"}"#;
     r.set_global_state_json(Some(s3)).unwrap();
-    assert!(r.glyph_plan.borrow().is_none());
+    assert!(r.glyphs.plan().is_none());
     assert_eq!(provide(&mut r), ["/glyphs/Test Font/12288-12543"]);
     let img3 = r.render().unwrap();
     assert_ne!(img3, img2);
@@ -423,7 +423,7 @@ fn global_state_layout_and_filter_invalidate_only_affected_buckets() {
     // Reverting to defaults invalidates the three affected buckets on `a`, leaves `b` intact,
     // and matches the initial default render byte-for-byte.
     r.set_global_state(None);
-    assert!(r.glyph_plan.borrow().is_none());
+    assert!(r.glyphs.plan().is_none());
     assert!(r.needs().is_empty()); // 0-255 glyphs remain cached.
     assert_eq!(r.render().unwrap(), default_img);
     assert!(!Rc::ptr_eq(&a_fill_1, &bucket_for(&r, "a", 0)));
@@ -514,7 +514,7 @@ fn global_state_visibility_updates_layers_and_symbol_glyph_plan() {
     };
     let bucket_for = |r: &Renderer, src: &str, layer_idx: usize| -> Rc<dyn std::any::Any> {
         let layout = r.style.layers[layer_idx].layout_group_index();
-        let cache = r.sources[src].buckets.borrow();
+        let cache = r.sources[src].buckets().unwrap().borrow();
         let tile = cache.values().next().unwrap().borrow();
         tile.iter().find_map(|(k, v)| (k.layout_group() == layout).then(|| Rc::clone(v))).expect("bucket should exist")
     };
@@ -528,7 +528,7 @@ fn global_state_visibility_updates_layers_and_symbol_glyph_plan() {
     // without invalidating the unrelated fill bucket.
     let s1 = r#"{"sym_vis":"visible"}"#;
     r.set_global_state_json(Some(s1)).unwrap();
-    assert!(r.glyph_plan.borrow().is_none());
+    assert!(r.glyphs.plan().is_none());
     assert_eq!(provide(&mut r), ["/glyphs/Test Font/0-255"]);
     let both_img = r.render().unwrap();
     assert_ne!(both_img, default_img);
@@ -565,16 +565,16 @@ fn sparse_feature_state_is_atomic_and_bound_to_the_applied_selection() {
         ]"#;
     let first = r.sync_feature_states_json(0, initial).unwrap();
     assert_ne!(first, 0);
-    assert_eq!(r.feature_states["s"].geojson["1"].len(), 2);
-    let before = r.feature_states.clone();
+    assert_eq!(r.feature_state.states()["s"].geojson["1"].len(), 2);
+    let before = r.feature_state.states().clone();
     for bad in [
         r#"[{"source":"s","id":"1","state":null},{"source":"s","id":1}]"#,
         r#"[{"source":"s","id":1,"state":{}},{"source":"","id":1,"state":null}]"#,
         r#"[{"source":"s","id":1,"state":false}]"#,
     ] {
         assert!(r.sync_feature_states_json(first, bad).is_err());
-        assert!(feature_states_eq(&r.feature_states, &before));
-        assert_eq!(r.feature_state_revision, first);
+        assert!(feature_states_eq(r.feature_state.states(), &before));
+        assert_eq!(r.feature_state.revision(), first);
     }
     assert!(r.sync_feature_states_json(0, r#"[{"source":"s","id":1,"state":null}]"#).is_err());
     let patch = r#"[
@@ -595,15 +595,15 @@ fn sparse_feature_state_is_atomic_and_bound_to_the_applied_selection() {
         ]"#,
         ))
         .unwrap();
-    assert!(feature_states_eq(&r.feature_states, &fresh.feature_states));
+    assert!(feature_states_eq(r.feature_state.states(), fresh.feature_state.states()));
     let third = r.sync_feature_states_json(0, initial).unwrap();
-    assert!(feature_states_eq(&r.feature_states, &before));
+    assert!(feature_states_eq(r.feature_state.states(), &before));
     r.remove_feature_state("s", None, Some("1"), None);
     assert_eq!(r.sync_feature_states_json(third, patch).unwrap(), 0);
     let fourth = r.sync_feature_states_json(0, initial).unwrap();
     r.set_style(style).unwrap();
     assert_eq!(r.sync_feature_states_json(fourth, patch).unwrap(), 0);
-    assert!(r.feature_states.is_empty());
+    assert!(r.feature_state.states().is_empty());
 }
 
 #[test]

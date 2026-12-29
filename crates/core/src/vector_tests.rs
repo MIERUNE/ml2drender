@@ -742,10 +742,10 @@ fn raising_layer_maxzoom_refreshes_overzoom_slices_without_reloading_data() {
     r.provide(&request(&r), Some(&data));
     let initial = r.render().unwrap();
     assert!(initial.iter().all(|b| *b == 0));
-    assert!(!r.sources["s"].vector_layers.borrow().is_empty());
-    assert!(!r.sources["s"].slice_last_used.borrow().is_empty());
+    assert!(!r.sources["s"].vector_layers().unwrap().borrow().is_empty());
+    assert!(!r.sources["s"].slice_last_used().unwrap().borrow().is_empty());
     r.set_layer_zoom_range("dots", None, None).unwrap();
-    assert!(r.sources["s"].slice_last_used.borrow().is_empty());
+    assert!(r.sources["s"].slice_last_used().unwrap().borrow().is_empty());
     assert!(r.needs().is_empty());
     assert_eq!(r.render().unwrap().as_chunks::<4>().0[256 * 512 + 256], [255, 0, 0, 255]);
     r.set_layer_zoom_range("dots", None, Some(1.)).unwrap();
@@ -799,7 +799,7 @@ fn editing_widens_mvt_key_selection_only_when_needed() {
         r.set_filter("dots", filter.clone()).unwrap();
         if rank == 3 {
             assert!(!compiled.sources["s"].requirements["p"].keys.contains("rank"));
-            assert!(r.sources["s"].requirements["p"].keys.contains("rank"));
+            assert!(r.sources["s"].requirements().unwrap()["p"].keys.contains("rank"));
             r.provide(&request(&r), Some(&data));
         }
         assert!(r.needs().is_empty());
@@ -829,7 +829,7 @@ fn refreshing_a_parent_drops_only_its_slice_tickets() {
         r.provide(&need.url, Some(&bytes));
     }
     r.render().unwrap();
-    assert_eq!(r.sources["s"].slice_last_used.borrow().len(), 2);
+    assert_eq!(r.sources["s"].slice_last_used().unwrap().borrow().len(), 2);
     r.expire();
     assert_eq!(stale(&r), ["/1/0/0", "/1/1/0"]);
     r.provide("/1/0/0", Some(&bytes));
@@ -838,7 +838,7 @@ fn refreshing_a_parent_drops_only_its_slice_tickets() {
     assert_eq!(request(&r), "/1/0/0");
     assert_eq!(stale(&r), ["/1/1/0"]);
     r.trim_tiles(false);
-    assert!(r.sources["s"].stale_tiles.is_empty());
+    assert!(r.sources["s"].tiled().unwrap().stale_tiles.is_empty());
 }
 
 #[test]
@@ -857,9 +857,10 @@ fn eviction_removes_expiry_markers_with_their_tiles() {
         r.render().unwrap();
     }
     let src = &r.sources["s"];
-    assert_eq!(src.tiles.len(), MAX_CACHED_TILES);
-    assert_eq!(src.stale_tiles.len(), src.tiles.len());
-    assert!(src.tiles.keys().all(|id| src.stale_tiles.contains(id)));
+    let tiled = src.tiled().unwrap();
+    assert_eq!(tiled.tiles.len(), MAX_CACHED_TILES);
+    assert_eq!(tiled.stale_tiles.len(), tiled.tiles.len());
+    assert!(tiled.tiles.keys().all(|id| tiled.stale_tiles.contains(id)));
 }
 
 /// A renderer with refreshed content must match a new one, and must never lose the old picture.

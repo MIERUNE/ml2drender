@@ -144,6 +144,134 @@ pub(super) fn blend_pixel<S: Simd>(simd: S, dest: [u8; 4], color: [f32; 4]) -> [
     round_bytes(simd, result).to_array().map(|v| v as u8)
 }
 
+/// Unpack one row of a padded DEM tile into f32 elevations, four pixels at a time.
+pub(super) fn dem_unpack_row<S: Simd>(simd: S, src: &[[u8; 4]], dst: &mut [f32], u: [f32; 4]) {
+    let mask = u32x4::splat(simd, 255);
+    let u0 = f32x4::splat(simd, u[0]);
+    let u1 = f32x4::splat(simd, u[1]);
+    let u2 = f32x4::splat(simd, u[2]);
+    let u3 = f32x4::splat(simd, u[3]);
+    let (src_g, src_rem) = src.as_chunks::<4>();
+    let (dst_g, dst_rem) = dst.as_chunks_mut::<4>();
+    for (sg, dg) in src_g.iter().zip(dst_g) {
+        let rgba = u32x4::from_slice(simd, &sg.map(u32::from_le_bytes));
+        let r = (rgba & mask).to_float::<f32x4<S>>();
+        let g = ((rgba >> 8) & mask).to_float::<f32x4<S>>();
+        let b = ((rgba >> 16) & mask).to_float::<f32x4<S>>();
+        let el = r * u0 + g * u1 + b * u2 - u3;
+        *dg = el.to_array();
+    }
+    for (p, slot) in src_rem.iter().zip(dst_rem) {
+        *slot = p[0] as f32 * u[0] + p[1] as f32 * u[1] + p[2] as f32 * u[2] - u[3];
+    }
+}
+
+/// Compute one row of `hillshadePrepare` Sobel slopes, four pixels at a time.
+pub(super) fn dem_slope_row<S: Simd>(simd: S, r0: &[f32], r1: &[f32], r2: &[f32], dst: &mut [[u8; 4]], scale: f32) {
+    let scale_v = f32x4::splat(simd, scale);
+    let inv8 = f32x4::splat(simd, 0.125);
+    let bias = f32x4::splat(simd, 128.0 / 255.0);
+    let f255 = f32x4::splat(simd, 255.0);
+    let hi = u32x4::splat(simd, 0xffff_0000);
+    let (dst_g, dst_rem) = dst.as_chunks_mut::<4>();
+    let mut col = 0;
+    for dg in dst_g {
+        let a = f32x4::from_slice(simd, &r0[col..col + 4]);
+        let b = f32x4::from_slice(simd, &r0[col + 1..col + 5]);
+        let c = f32x4::from_slice(simd, &r0[col + 2..col + 6]);
+        let d = f32x4::from_slice(simd, &r1[col..col + 4]);
+        let f = f32x4::from_slice(simd, &r1[col + 2..col + 6]);
+        let g = f32x4::from_slice(simd, &r2[col..col + 4]);
+        let h = f32x4::from_slice(simd, &r2[col + 1..col + 5]);
+        let i = f32x4::from_slice(simd, &r2[col + 2..col + 6]);
+        let dx = ((c + f + f + i) - (a + d + d + g)) * scale_v;
+        let dy = ((g + h + h + i) - (a + b + b + c)) * scale_v;
+        let ux = round_bytes(simd, clamp01(simd, dx * inv8 + bias) * f255);
+        let uy = round_bytes(simd, clamp01(simd, dy * inv8 + bias) * f255);
+        *dg = (ux | (uy << 8) | hi).to_array().map(u32::to_le_bytes);
+        col += 4;
+    }
+    let unorm = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    for slot in dst_rem {
+        let (a, b, c) = (r0[col], r0[col + 1], r0[col + 2]);
+        let (d, f) = (r1[col], r1[col + 2]);
+        let (g, h, i) = (r2[col], r2[col + 1], r2[col + 2]);
+        let dx = ((c + f + f + i) - (a + d + d + g)) * scale;
+        let dy = ((g + h + h + i) - (a + b + b + c)) * scale;
+        *slot = [unorm(dx * 0.125 + 128.0 / 255.0), unorm(dy * 0.125 + 128.0 / 255.0), 255, 255];
+        col += 1;
+    }
+}
+
+/// Write a constant color to pixels that pass the opaque depth test without updating depth.
+pub(super) fn replace_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &[u8], layer: u8, color: [u8; 4]) {
+    let threshold = u8x16::splat(simd, layer);
+    let (pixel_blocks, tail) = pixels.as_chunks_mut::<16>();
+    let (depth_blocks, depth_tail) = depth.as_chunks::<16>();
+    for (pixels, depth) in pixel_blocks.iter_mut().zip(depth_blocks) {
+        let visible = u8x16::from_slice(simd, depth).simd_le(threshold);
+        if visible.all_true() {
+            *pixels = [color; 16];
+        } else if visible.any_true() {
+            for (pixel, &depth) in pixels.iter_mut().zip(depth) {
+                if depth <= layer {
+                    *pixel = color;
+                }
+            }
+        }
+    }
+    for (pixel, &depth) in tail.iter_mut().zip(depth_tail) {
+        if depth <= layer {
+            *pixel = color;
+        }
+    }
+}
+
+/// Blend a constant color `count` times over an unmasked run, respecting optional occlusion.
+pub(super) fn blend_run<S: Simd>(
+    simd: S,
+    pixels: &mut [[u8; 4]],
+    occ: Option<(&[u8], u8)>,
+    color: [f32; 4],
+    count: usize,
+) {
+    let c = color.map(|v| v.clamp(0.0, 1.0));
+    let src = c.map(|v| f32x4::splat(simd, v));
+    let (dst_g, dst_rem) = pixels.as_chunks_mut::<4>();
+    if let Some((depth, layer)) = occ {
+        let layer_v = u32x4::splat(simd, u32::from(layer));
+        let (occ_g, occ_rem) = depth.as_chunks::<4>();
+        for (dg, og) in dst_g.iter_mut().zip(occ_g) {
+            let keep = u32x4::from_slice(simd, &og.map(u32::from)).simd_le(layer_v);
+            if !keep.any_true() {
+                continue;
+            }
+            for _ in 0..count {
+                blend(simd, dg, src, keep);
+            }
+        }
+        for (dp, &d) in dst_rem.iter_mut().zip(occ_rem) {
+            if d <= layer {
+                for _ in 0..count {
+                    *dp = blend_pixel(simd, *dp, c);
+                }
+            }
+        }
+    } else {
+        let all = f32x4::splat(simd, 0.0).simd_eq(f32x4::splat(simd, 0.0));
+        for dg in dst_g {
+            for _ in 0..count {
+                blend(simd, dg, src, all);
+            }
+        }
+        for dp in dst_rem {
+            for _ in 0..count {
+                *dp = blend_pixel(simd, *dp, c);
+            }
+        }
+    }
+}
+
 /// Write a constant color and depth to pixels that pass the opaque depth test.
 pub(super) fn cover_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &mut [u8], layer: u8, color: [u8; 4]) {
     let threshold = u8x16::splat(simd, layer);
@@ -373,6 +501,56 @@ mod tests {
                     composite_normal(simd, &mut actual, &src, use_occ.then_some((occ.as_slice(), layer)), opacity);
                 });
                 assert_eq!(actual, expected, "opacity={opacity} use_occ={use_occ}");
+            }
+        }
+    }
+
+    #[test]
+    fn replace_run_and_blend_run_match_scalar_across_lengths_counts_and_occlusion() {
+        let base_dst: Vec<[u8; 4]> = (0..37)
+            .map(|i| [(i * 23 % 256) as u8, (i * 41 % 256) as u8, (i * 67 % 256) as u8, ((i * 29 + 17) % 256) as u8])
+            .collect();
+        let occ: Vec<u8> = (0..37).map(|i| (i % 5) as u8).collect();
+        let layer = 2u8;
+        let fill_px = [10, 20, 30, 255];
+
+        for len in [0, 1, 3, 4, 15, 16, 17, 37] {
+            let mut actual = base_dst[..len].to_vec();
+            let mut expected = base_dst[..len].to_vec();
+            for (p, &d) in expected.iter_mut().zip(&occ[..len]) {
+                if d <= layer {
+                    *p = fill_px;
+                }
+            }
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                replace_run(simd, &mut actual, &occ[..len], layer, fill_px);
+            });
+            assert_eq!(actual, expected, "replace_run len={len}");
+
+            for color in [[0.2, 0.4, 0.6, 0.5], [0.9, 0.1, 0.3, 0.15], [1.2, -0.1, 0.5, 1.0], [0.0, 0.0, 0.0, 0.0]] {
+                for count in [1, 3] {
+                    for use_occ in [false, true] {
+                        let mut actual = base_dst[..len].to_vec();
+                        let mut expected = base_dst[..len].to_vec();
+                        for _ in 0..count {
+                            for (i, p) in expected.iter_mut().enumerate() {
+                                if !use_occ || occ[i] <= layer {
+                                    *p = super::super::raster::blend_pixel(*p, color);
+                                }
+                            }
+                        }
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            blend_run(
+                                simd,
+                                &mut actual,
+                                use_occ.then_some((&occ[..len], layer)),
+                                color,
+                                count,
+                            );
+                        });
+                        assert_eq!(actual, expected, "blend_run len={len} count={count} use_occ={use_occ}");
+                    }
+                }
             }
         }
     }

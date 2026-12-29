@@ -54,7 +54,7 @@ An Apple M4 Pro produced these medians of three runs on 2026-12-29. All runs of 
 | Frame Overrun | 22 ms | 0 ms | 630 ms | 451 ms |
 | Release to Map Complete | 322 ms | 14 ms | 3,757 ms | 54 ms |
 
-At these bandwidths, transferring the Tokyo resources alone takes 2.0 s on the desktop profile and 9.2 s on the phone. Only a smaller download can bring Map Complete much below that. Frame Overrun on the phone comes from redrawing as glyph ranges arrive, 94 frames in all. Drawing less often while only glyphs are missing would reduce it without changing the final picture.
+At these bandwidths, transferring the Tokyo resources alone takes 2.0 s on the desktop profile and 9.2 s on the phone. Only a smaller download can bring Map Complete much below that. Frame Overrun on the phone comes from redrawing as glyph ranges arrive, 94 frames in all. [Spacing out those redraws](#spacing-redraws-while-glyphs-arrive) reduces it without changing the final picture.
 
 Most withdrawn labels are transit icons and road shields. They need no glyphs, so they are placed first and then give way to text with a higher priority. In Berlin, 63 of the 86 symbols in one frame were gone in the next.
 
@@ -72,3 +72,37 @@ Other programs were running on the machine. Repeating the measurement gave these
 | Pan Response | 50–51 ms | 12–13 ms | 134–195 ms | 93–257 ms |
 
 Withdrawn Labels depends on the order in which responses arrive. It stayed within one label in every condition except phone Berlin, where one run gave 33 of 66.
+
+## Spacing redraws while glyphs arrive
+
+Each arriving glyph range used to trigger a redraw. The Wasm session now waits until 100 ms after the last draw, so ranges that arrive close together share one. Tiles, sprites and the last pending download still redraw at once, and any other draw also shows the glyphs that have arrived.
+
+These are medians of runs that alternated between the baseline and the change, four per version on the desktop profile and three on the phone. The machine was busy, so the baseline differs from the table above.
+
+| Loading Tokyo | Desktop before | Desktop after | Phone before | Phone after |
+| --- | ---: | ---: | ---: | ---: |
+| First Map Paint | 123 ms | 122 ms | 469 ms | 467 ms |
+| Map Speed Index | 581 ms | 588 ms | 2,534 ms | 2,568 ms |
+| Map Complete | 2,097 ms | 2,072 ms | 9,442 ms | 9,420 ms |
+| Frame Overrun | 710 ms | 92 ms | 6,056 ms | 3,812 ms |
+| Frames | 46 | 24 | 88 | 45 |
+| Time in Wasm | 1,420 ms | 425 ms | 7,510 ms | 4,566 ms |
+
+Map Speed Index rose by about 1% because some labels appear up to 100 ms later. Berlin needs only a few glyph ranges. Its frame count did not change, and alternating runs showed no consistent difference in time. Withdrawn Labels did not improve either, because the icons still appear before the text that displaces them. The [next section](#reserving-room-for-labels-that-wait-for-glyphs) addresses that.
+
+## Reserving room for labels that wait for glyphs
+
+A label without its glyphs used to take no part in placement, so icons and less important labels filled its place until the text arrived. The renderer now lays out missing glyphs with an estimated advance, a full em for ideographs and 13/24 em for other characters. The label takes part in placement but stays hidden, and queries do not return its text, until all its glyphs have arrived or failed. A label no longer appears with some of its characters missing. Styles with declared OpenType faces keep the previous behavior.
+
+These are medians of three alternating runs against the version with spaced redraws.
+
+| Loading | Desktop Tokyo | Desktop Berlin | Phone Tokyo | Phone Berlin |
+| --- | ---: | ---: | ---: | ---: |
+| Withdrawn Labels before | 188 of 326 | 63 of 140 | 117 of 197 | 27 of 60 |
+| Withdrawn Labels after | 4 of 161 | 6 of 83 | 2 of 94 | 2 of 35 |
+| Map Speed Index before | 588 ms | 199 ms | 2,555 ms | 779 ms |
+| Map Speed Index after | 544 ms | 196 ms | 2,174 ms | 762 ms |
+| Time in Wasm before | 411 ms | 113 ms | 4,270 ms | 283 ms |
+| Time in Wasm after | 426 ms | 113 ms | 4,403 ms | 282 ms |
+
+Map Complete did not change. Time in Wasm rose by about 3% in Tokyo. The remaining withdrawn labels were not traced. Later tiles and differences between the estimated and the real width can both cause them. One slow glyph range now hides every label that uses it until the range arrives or fails.

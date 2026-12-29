@@ -28,6 +28,29 @@ fn sample_glyph(g: &Glyph, tx: f32, ty: f32) -> f32 {
     (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy
 }
 
+/// Each lane holds a bilinear footprint. The two slices have the same
+/// length so both rows share the bound for a pair of adjacent texels.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn glyph_footprints(g: &Glyph, indices: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let stride = g.bw + 4;
+    let top = &g.bitmap[..g.bitmap.len() - stride];
+    let bottom = &g.bitmap[stride..];
+    let read = |i: u32| {
+        let i = i as usize;
+        let a = &top[i..i + 2];
+        let b = &bottom[i..i + 2];
+        u32::from_le_bytes([a[0], a[1], b[0], b[1]])
+    };
+    u32x4(
+        read(u32x4_extract_lane::<0>(indices)),
+        read(u32x4_extract_lane::<1>(indices)),
+        read(u32x4_extract_lane::<2>(indices)),
+        read(u32x4_extract_lane::<3>(indices)),
+    )
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 fn sample_glyph4(g: &Glyph, v: &[core::arch::wasm32::v128; 2]) -> core::arch::wasm32::v128 {
@@ -45,19 +68,7 @@ fn sample_glyph4(g: &Glyph, v: &[core::arch::wasm32::v128; 2]) -> core::arch::wa
     let (y, fy) = coord(v[1], g.bh);
     let stride = g.bw + 4;
     let indices = i32x4_add(x, i32x4_mul(y, i32x4_splat(stride as i32)));
-    let read = |i: u32| {
-        let i = i as usize;
-        let top = &g.bitmap[i..i + 2];
-        let bottom = &g.bitmap[i + stride..i + stride + 2];
-        u32::from_le_bytes([top[0], top[1], bottom[0], bottom[1]])
-    };
-    // Pack each 2x2 footprint into one lane, then interpolate the four lanes together.
-    let pixels = u32x4(
-        read(u32x4_extract_lane::<0>(indices)),
-        read(u32x4_extract_lane::<1>(indices)),
-        read(u32x4_extract_lane::<2>(indices)),
-        read(u32x4_extract_lane::<3>(indices)),
-    );
+    let pixels = glyph_footprints(g, indices);
     // Masking to a byte makes signed conversion exact.
     let byte = |n| f32x4_div(f32x4_convert_i32x4(v128_and(u32x4_shr(pixels, n), u32x4_splat(255))), f32x4_splat(255.));
     let lerp = |a, b, t| f32x4_add(f32x4_mul(a, f32x4_sub(f32x4_splat(1.), t)), f32x4_mul(b, t));
@@ -454,6 +465,61 @@ pub(super) fn affine_glyph_quad([a, b, c, d]: &[P; 4]) -> bool {
     })
 }
 
+/// A half-plane of the glyph. Keep pixel columns as integral f64 values
+/// until the final span so clipping need not convert each endpoint per edge.
+struct GlyphEdge {
+    origin: P,
+    dx: f64,
+    dy: f64,
+    inv_dy: f64,
+    inclusive: bool,
+}
+
+impl GlyphEdge {
+    fn new(a: P, b: P) -> Self {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        // Use the rasterizer's canonical endpoint for both windings, and
+        // normalize non-horizontal edges to positive dy for the cut test.
+        let origin = if (b[0], b[1]) < (a[0], a[1]) { b } else { a };
+        Self {
+            origin,
+            dx: if dy < 0.0 { -dx } else { dx },
+            dy: dy.abs(),
+            inv_dy: if dy == 0.0 { 0.0 } else { 1.0 / dy.abs() },
+            inclusive: dy < 0.0 || (dy == 0.0 && dx < 0.0),
+        }
+    }
+
+    #[inline]
+    fn clip(&self, cy: f64, [lo, hi]: &mut [f64; 2]) -> bool {
+        let [x, y] = self.origin;
+        let y_term = self.dx * (cy - y);
+        if self.dy == 0.0 {
+            return y_term > 0.0 || (y_term == 0.0 && self.inclusive);
+        }
+        let before = |center: f64| self.dy * (center - x) < y_term;
+        // If the outermost center is inside, so is the rest of this span.
+        let end = if self.inclusive { *lo + 0.5 } else { *hi - 0.5 };
+        if before(end) != self.inclusive {
+            return true;
+        }
+        // A reciprocal only predicts the cut. Check both neighbors with the
+        // original edge products and fall back on cancellation or a tie.
+        let hint = (x + y_term * self.inv_dy - 0.5).ceil();
+        let cut = if before(hint - 0.5) && !before(hint + 0.5) {
+            hint
+        } else {
+            raster::edge_cut(*lo as i64, *hi as i64, x, self.dy, y_term) as f64
+        };
+        if self.inclusive {
+            *lo = cut;
+        } else {
+            *hi = cut;
+        }
+        *lo < *hi
+    }
+}
+
 /// Direct rotated parallelogram SDF glyph quad rasterizer: single contiguous scanline span per
 /// row (no diagonal triangle split) and affine `f32x4` UV stepping.
 fn draw_sdf_glyph_rot<const MODE: u8>(
@@ -486,16 +552,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
         return;
     }
     let perim = if det > 0.0 { [p0, p1, p3, p2] } else { [p0, p2, p3, p1] };
-    let edge = |i: usize| {
-        let a = perim[i];
-        let b = perim[(i + 1) % 4];
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let include = dy < 0.0 || (dy == 0.0 && dx < 0.0);
-        let flip = (b[0], b[1]) < (a[0], a[1]);
-        let (base, ddx, ddy) = if flip { (b, -dx, -dy) } else { (a, dx, dy) };
-        (base, ddx, ddy, if flip { -1.0 } else { 1.0 }, include)
-    };
-    let edges = [edge(0), edge(1), edge(2), edge(3)];
+    let edges = std::array::from_fn::<_, 4, _>(|i| GlyphEdge::new(perim[i], perim[(i + 1) % 4]));
     let gx_u = (rw as f64 * e2[1]) / det;
     let gy_u = (-rw as f64 * e2[0]) / det;
     let gx_v = (-rh as f64 * e1[1]) / det;
@@ -516,30 +573,14 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
         )
     };
 
-    'rows: for y in by0..=by1 {
+    for y in by0..=by1 {
         let cy = y as f64 + 0.5;
-        let (mut row_x0, mut row_x1) = (bx0, bx1 + 1);
-        for &(a, dx, dy, sign, include) in &edges {
-            let y_term = dx * (cy - a[1]);
-            if dy == 0.0 {
-                let e = sign * y_term;
-                if e < 0.0 || (e == 0.0 && !include) {
-                    continue 'rows;
-                }
-                continue;
-            }
-            let cut = raster::edge_cut(row_x0, row_x1, a[0], dy, y_term);
-            if include {
-                row_x0 = cut;
-            } else {
-                row_x1 = cut;
-            }
-            if row_x0 >= row_x1 {
-                continue 'rows;
-            }
+        let mut span = [bx0 as f64, (bx1 + 1) as f64];
+        if !edges.iter().all(|edge| edge.clip(cy, &mut span)) {
+            continue;
         }
-        let (y, x0, x1) = (y as usize, row_x0 as usize, row_x1 as usize);
-        let dx0 = x0 as f64 + 0.5 - p0[0];
+        let (y, x0, x1) = (y as usize, span[0] as usize, span[1] as usize);
+        let dx0 = span[0] + 0.5 - p0[0];
         let dy0 = cy - p0[1];
         let u0 = rx as f64 + gx_u * dx0 + gy_u * dy0 - 0.5;
         let v0 = ry as f64 + gx_v * dx0 + gy_v * dy0 - 0.5;
@@ -570,21 +611,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
                     let xi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(x0_f, k.one)), max_x_v);
                     let yi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(y0_f, k.one)), max_y_v);
                     let indices = i32x4_add(xi, i32x4_mul(yi, stride_v));
-                    let read = |idx: u32| {
-                        let idx = idx as usize;
-                        u32::from_le_bytes([
-                            g.bitmap[idx],
-                            g.bitmap[idx + 1],
-                            g.bitmap[idx + stride],
-                            g.bitmap[idx + stride + 1],
-                        ])
-                    };
-                    let pixels = u32x4(
-                        read(u32x4_extract_lane::<0>(indices)),
-                        read(u32x4_extract_lane::<1>(indices)),
-                        read(u32x4_extract_lane::<2>(indices)),
-                        read(u32x4_extract_lane::<3>(indices)),
-                    );
+                    let pixels = glyph_footprints(g, indices);
                     if !cutoff_positive || v128_any_true(pixels) {
                         let b0 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[0]));
                         let b1 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[1]));
@@ -919,6 +946,33 @@ mod tests {
     }
 
     #[test]
+    fn rotated_glyph_spans_match_pixel_center_tests() {
+        // Include both windings, pixel-center ties, nearly horizontal edges
+        // and intersections computed from a distant endpoint.
+        let half = 3.5_f64;
+        for a in [[-999999999., -999999999.], [0.5, half], [half, half], [9., -2.]] {
+            for b in [[0.5, 0.5], [8.5, half.next_down()], [8.5, half], [8.5, half.next_up()], [half, 9.]] {
+                for (p, q) in [(a, b), (b, a)] {
+                    let edge = GlyphEdge::new(p, q);
+                    let [x, y] = if (p[0], p[1]) < (q[0], q[1]) { p } else { q };
+                    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                    for row in 0..9 {
+                        let cy = row as f64 + 0.5;
+                        let mut span = [1., 8.];
+                        let visible = edge.clip(cy, &mut span);
+                        for col in 1..8 {
+                            let cx = col as f64 + 0.5;
+                            let cross = dx * (cy - y) - dy * (cx - x);
+                            let inside = cross > 0. || (cross == 0. && (dy < 0. || (dy == 0. && dx < 0.)));
+                            assert_eq!(visible && span[0] <= cx && cx < span[1], inside, "{p:?} {q:?} at {cx},{cy}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn globe_glyph_uses_pixel_depth_for_texels_and_smoothing() {
         let m = Mode { plain: true, halo: false, is_text: true, filter: Filter::Linear };
         let paint = Paint { fill: [1.; 4], halo: [0.; 4], opacity: 1., halo_width: 0., halo_blur: 0. };
@@ -931,7 +985,14 @@ mod tests {
         for [a, b] in [[173, 218], [157, 157]] {
             let mut bitmap = vec![0; 6 * 5];
             bitmap[14..16].copy_from_slice(&[a, b]);
-            let tex = Tex::Glyph(Rc::new(Glyph { bitmap, bw: 2, bh: 1, metrics: Default::default(), double: false }));
+            let tex = Tex::Glyph(Rc::new(Glyph {
+                bitmap,
+                bw: 2,
+                bh: 1,
+                metrics: Default::default(),
+                double: false,
+                reserved: false,
+            }));
             let mut t = Target::new(8, 1);
             draw_textured_quad(&mut t, None, &m, &tex, &paint, &params, pts, [left, right, left, right]);
 

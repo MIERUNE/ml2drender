@@ -1,7 +1,7 @@
 import {
-  type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ReadonlyView, type RenderedImage,
-  type RenderResult, type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, pixelSize, renderedImage,
-  serializeStylePatch, styleJson, validateState,
+  type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ImageEncoder,
+  type ReadonlyView, type RenderedImage, type RenderResult, type ScreenCamera, type StyleSpecification, type View,
+  StyleSnapshot, coreState, coreView, pixelSize, renderedImage, serializeStylePatch, styleJson, validateState,
 } from './api.ts';
 import { capture, captureStyle, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
@@ -158,7 +158,8 @@ export interface DisplaySession {
   /** Capture inputs including image bytes now. A different valid submission supersedes any unpublished one.
    * After a rejection the latest valid submission still applies. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
-  /** Notify the host on publication and progressive resource arrival. Returns an unsubscribe function. */
+  /** Notify the host on publication and progressive resource arrival. Glyphs that arrive close together
+   * share a notification. Returns an unsubscribe function. */
   subscribe(invalidate: () => void): () => void;
   /** Draw the applied revision. Supply nondecreasing milliseconds for reproducible Wasm fades.
    * During a north-up Mercator drag, pass the same panOrigin on each draw to allow snapping
@@ -181,7 +182,9 @@ export interface DisplaySession {
 
 /** Software session with synchronous image access for existing drawing callbacks. */
 export interface MapSession extends DisplaySession {
-  /** Render a software frame. See {@link DisplaySession.render} for time and drag hints. */
+  /** Render a software frame. A newer applied revision releases pending renders with
+   * `undefined` so the host can start its next draw without waiting for stale downloads.
+   * See {@link DisplaySession.render} for time and drag hints. */
   render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined>;
   /** Draw synchronously. Return values, including promises, are ignored.
    * The camera and hits are published as soon as draw returns without throwing. */
@@ -353,7 +356,7 @@ interface Applied extends Composition {
   revision: number;
   view: CoreView;
   controller?: AbortController;
-  draws: number;
+  draws?: Set<(frame: MapFrame | undefined) => void>;
   loading: boolean;
 }
 
@@ -397,7 +400,7 @@ function sourceReuser(
   };
 }
 
-function softwareFrame(backend: Backend, input: CoreView, result: RenderResult, revision: number, sequence: number): MapFrame {
+function softwareFrame(backend: ImageEncoder, input: CoreView, result: RenderResult, revision: number, sequence: number): MapFrame {
   const { lng, lat, width, height, zoom, bearing, pixelRatio, margin } = input;
   const center = Object.freeze([lng, lat] as const);
   const view = Object.freeze({ center, width, height, zoom, bearing, pixelRatio, margin });
@@ -665,7 +668,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // A style write and an image patch can each fail. Stage a combined
       // change, and replay overrides when replacing the underlying sprite.
       const stageImages = style !== base && (!sameImages || (request.images && base?.sprite !== style.sprite));
-      if (!previous || stageImages || (previous.draws && !reusable)
+      if (!previous || stageImages || (previous.draws?.size && !reusable)
         || (previous.loading && changesDownloads(previous.style, style))) {
         // A staged backend can reuse the plain base across requests. Apply
         // scoped overlays as private edits, including after an async supersession.
@@ -745,11 +748,14 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         backend.setImages(images);
       }
       const revision = (previous?.revision ?? 0) + 1;
+      // The core still has the previous view. Keep its in-flight downloads
+      // available to the next draw, but don't start work for that old view.
+      backend.pauseDiscovery?.();
       retireBefore(Infinity);
       current = {
         input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
         backend, revision,
-        draws: 0, loading: !staged && !!previous?.loading,
+        loading: !staged && !!previous?.loading,
       };
       pending = undefined;
       request.resolve({ status: 'applied', revision, diagnostics: outcome });
@@ -765,6 +771,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       scheduled = false;
       if (pending) schedule();
     }
+    // A serial presenter needs to start the next draw even if the old one
+    // is waiting for I/O. Keep its downloads alive until the new draw joins.
+    if (previous?.draws) for (const finish of previous.draws) finish(undefined);
     if (previous && previous.backend === current?.backend) {
       if (previous.controller) superseded.push(previous.controller);
     } else if (previous) {
@@ -781,15 +790,28 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     for (const controller of controllers) controller.abort();
   }
 
-  async function render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined> {
+  function render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined> {
     const active = current;
-    if (!active) return undefined;
+    if (!active) return Promise.resolve(undefined);
+    const draws = active.draws ??= new Set();
+    return new Promise((resolve, reject) => {
+      draws.add(resolve);
+      draw(active, nowMs, hints).then(frame => {
+        draws.delete(resolve);
+        resolve(frame);
+      }, error => {
+        draws.delete(resolve);
+        reject(error);
+      });
+    });
+  }
+
+  async function draw(active: Applied, nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined> {
     if (nowMs !== undefined) {
       if (!Number.isFinite(nowMs) || nowMs < lastTime) throw new RangeError('nowMs must be finite and nondecreasing');
       lastTime = nowMs;
     }
     const ticket = ++sequence;
-    active.draws++;
     try {
       const projection = active.style.projection;
       const panOrigin = !projection || projection.type === 'mercator' ? hints?.panOrigin : undefined;
@@ -829,8 +851,6 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     } catch (error) {
       if (active !== current) return undefined;
       throw error;
-    } finally {
-      active.draws--;
     }
   }
 
@@ -899,6 +919,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       cancel('disposed');
       const active = current;
       current = undefined;
+      if (active?.draws) for (const finish of active.draws) finish(undefined);
       abortSuperseded();
       active?.controller?.abort();
       active?.backend.dispose();

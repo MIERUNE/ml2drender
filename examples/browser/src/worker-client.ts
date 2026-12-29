@@ -40,24 +40,32 @@ export class TileWorker {
     const params = new URLSearchParams(globalThis.location?.search);
     const trace = params.get('trace') === '1';
     const sharedGlyphs = params.get('sharedGlyphs') === '1';
-    for (const slot of this.slots) {
-      slot.worker.postMessage({ kind: 'module', wasm, trace, sharedGlyphs } satisfies WorkerModule);
-    }
+    this.module = { kind: 'module', wasm, trace, sharedGlyphs };
+    for (const slot of this.slots) slot.worker.postMessage(this.module);
   }
 
-  private readonly slots: Slot[];
+  private module?: WorkerModule;
+  private readonly slots: Slot[] = [];
+  private readonly limit: number;
   onInvalidate?: () => void;
   private generation = 0;
   private nextId = 0;
 
   constructor(workers = WORKER_COUNT) {
-    this.slots = Array.from({ length: Math.min(workers, WORKER_COUNT) }, () => ({
-      active: new Map(),
-      waiting: new Set(),
-      draining: false,
-      worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
-    }));
-    for (const slot of this.slots) {
+    this.limit = Math.min(workers, WORKER_COUNT);
+  }
+
+  /** Start loading worker scripts while Wasm compiles. A single camera uses one worker. */
+  prepare(continuous: boolean) {
+    const count = continuous ? 1 : this.limit;
+    while (this.slots.length < count) {
+      const slot: Slot = {
+        active: new Map(),
+        waiting: new Set(),
+        draining: false,
+        worker: new Worker(new URL('./render-worker.ts', import.meta.url), { type: 'module' }),
+      };
+      this.slots.push(slot);
       slot.worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
         const response = event.data;
         if (response.generation !== this.generation) {
@@ -93,6 +101,7 @@ export class TileWorker {
         const error = new Error(event.message);
         this.rejectAll(slot, error);
       };
+      if (this.module) slot.worker.postMessage(this.module);
     }
   }
 
@@ -114,6 +123,7 @@ export class TileWorker {
   }
 
   async init(style: StyleSpecification, continuous = false, glyphs?: GlyphOptions): Promise<void> {
+    this.prepare(continuous);
     const replaced = new Error('Style changed');
 
     const generation = ++this.generation;

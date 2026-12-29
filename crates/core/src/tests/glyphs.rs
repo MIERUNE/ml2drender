@@ -49,11 +49,11 @@ fn glyph_preview_reuses_geometry_but_does_not_cache_partial_labels() {
     // While a sprite is missing, even non-symbol layers may depend on
     // incomplete image lookups. Keep their preview buckets temporary.
     r.render_frame(0, None).unwrap();
-    assert!(r.sources["g"].buckets.borrow().values().all(|b| b.borrow().is_empty()));
+    assert!(r.sources["g"].buckets().unwrap().borrow().values().all(|b| b.borrow().is_empty()));
     r.provide("/sheet.json", Some(b"{}"));
     r.provide("/sheet.png", Some(&encode_png(&[255; 4], 1, 1).unwrap()));
     let geometry = |r: &Renderer| {
-        let cache = r.sources["g"].buckets.borrow();
+        let cache = r.sources["g"].buckets().unwrap().borrow();
         let buckets = cache.values().next().unwrap().borrow();
         assert_eq!(buckets.len(), 1);
         let (key, bucket) = buckets.iter().next().unwrap();
@@ -70,7 +70,7 @@ fn glyph_preview_reuses_geometry_but_does_not_cache_partial_labels() {
     r.provide("/Test Font/0-255", None);
     assert!(r.needs().is_empty());
     r.render_frame(0, None).unwrap();
-    let cache = r.sources["g"].buckets.borrow();
+    let cache = r.sources["g"].buckets().unwrap().borrow();
     let buckets = cache.values().next().unwrap().borrow();
     assert!(buckets.values().any(|b| Rc::ptr_eq(&before, b)));
     assert!(buckets.keys().any(|k| matches!(k, render::BucketKey::Symbol { .. })));
@@ -79,39 +79,48 @@ fn glyph_preview_reuses_geometry_but_does_not_cache_partial_labels() {
 #[test]
 fn glyph_previews_reuse_labels_but_reposition_on_delivery() {
     for projection in ["mercator", "globe"] {
-        check_glyph_previews(projection);
+        for queryable in [false, true] {
+            check_glyph_previews(projection, queryable);
+        }
     }
 }
 
-fn check_glyph_previews(projection: &str) {
+fn check_glyph_previews(projection: &str, queryable: bool) {
     let style = serde_json::json!({
         "version":8, "state":{"bg":{"default":"red"}}, "glyphs":"/{fontstack}/{range}",
         "projection":{"type":projection},
-        "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[45,40]}}},
+        "sources":{"g":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"name":"AĀȀ"},"geometry":{"type":"Point","coordinates":[45,40]}},
+            {"type":"Feature","properties":{"name":"A"},"geometry":{"type":"Point","coordinates":[45,38]}}
+        ]}}},
         "layers":[
             {"id":"bg","type":"background","paint":{"background-color":["global-state","bg"]}},
+            {"id":"marker","type":"circle","source":"g","paint":{"circle-color":"green"}},
             {"id":"label","type":"symbol","source":"g",
-             "layout":{"text-field":"AĀȀ","text-font":["Test Font"],"text-allow-overlap":true}}
+             "layout":{"text-field":["get","name"],"text-font":["Test Font"],"text-allow-overlap":true}}
         ]
     });
     let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    if queryable {
+        r.enable_feature_queries();
+    }
     assert_eq!(r.needs().len(), 3);
-    let snapshot = |r: &Renderer| r.kept.fade().map(|(_, px)| px.as_ptr());
+    let snapshot = |r: &Renderer| r.kept.fade().map(|base| base.pixels.as_ptr());
     let draw = |r: &mut Renderer, t| r.render_frame(0, Some(t)).unwrap().0;
     let empty = draw(&mut r, 0.);
     assert!(snapshot(&r).is_none());
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
     r.provide("/Test Font/256-511", None);
     assert!(draw(&mut r, 0.1) == empty);
     let saved = snapshot(&r).unwrap();
+    let before = r.take_feature_index();
     assert!(r.fades.as_ref().unwrap().placed.is_some());
-    let label_ptr = |r: &Renderer| {
-        r.glyph_plan.borrow().as_ref().unwrap().labels.values().find(|v| !v.is_empty()).unwrap().as_ptr()
-    };
+    let label_ptr =
+        |r: &Renderer| r.glyphs.plan().as_ref().unwrap().labels.values().find(|v| !v.is_empty()).unwrap().as_ptr();
     let labels = label_ptr(&r);
 
-    // The new letter must appear even though the background stays unchanged.
+    // The complete label must appear even though the background stays unchanged.
     let url = "/Test Font/0-255";
     // A single opaque 1x1 glyph with a 3 px border.
     let field = |n: u8, bytes: &[u8]| [&[n << 3 | 2, bytes.len() as u8][..], bytes].concat();
@@ -128,6 +137,14 @@ fn check_glyph_previews(projection: &str) {
     assert!(draw(&mut r, 1.3) != empty);
     assert!(Rc::ptr_eq(&placement(&r), &placed));
     assert_eq!(snapshot(&r).unwrap(), saved);
+    if queryable {
+        // The saved background is shared, while each frame owns its symbol hits.
+        let query = r#"{"bounds":[0,0,128,128]}"#;
+        let old = before.unwrap().query_json(query).unwrap();
+        let new = r.take_feature_index().unwrap().query_json(query).unwrap();
+        assert!(old.contains("marker") && !old.contains("label"));
+        assert!(new.contains("marker") && new.contains("label"));
+    }
 
     r.set_global_state_json(Some(r#"{"bg":"blue"}"#)).unwrap();
     assert!(snapshot(&r).is_none());
@@ -144,7 +161,55 @@ fn check_glyph_previews(projection: &str) {
     draw(&mut r, 3.);
     draw(&mut r, 5.);
     assert!(snapshot(&r).is_none());
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
+}
+
+/// Labels waiting for glyphs keep their place, so nothing shows there only to vanish later.
+#[test]
+fn pending_labels_reserve_their_place() {
+    let style = serde_json::json!({
+        "version":8, "glyphs":"/{fontstack}/{range}",
+        "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[45,40]}}},
+        "layers":[
+            {"id":"below","type":"symbol","source":"g","layout":{"text-field":"A","text-font":["Test Font"]}},
+            {"id":"above","type":"symbol","source":"g","layout":{"text-field":"AĀ","text-font":["Test Font"]}}
+        ]
+    });
+    let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
+    let field = |n: u8, bytes: &[u8]| [&[n << 3 | 2, bytes.len() as u8][..], bytes].concat();
+    // An opaque 1x1 glyph with a 3 px border.
+    let range = |id: &[u8]| {
+        let glyph = [&[1 << 3][..], id, &field(2, &[255; 49]), &[3 << 3, 1, 4 << 3, 1, 7 << 3, 2]].concat();
+        field(1, &field(3, &glyph))
+    };
+    for arrives in [true, false] {
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.enable_feature_queries();
+        let shown = |r: &mut Renderer| {
+            let (rgba, _) = r.render_frame(0, None).unwrap();
+            let index = r.take_feature_index().unwrap();
+            let hits = index.query_json(r#"{"bounds":[0,0,128,128]}"#).unwrap();
+            let hits: Vec<serde_json::Value> = serde_json::from_str(&hits).unwrap();
+            let layers: Vec<_> = hits.iter().map(|h| h["layer"].as_str().unwrap().to_owned()).collect();
+            assert_eq!(rgba.iter().any(|&v| v > 0), !layers.is_empty());
+            layers
+        };
+        assert_eq!(r.needs().len(), 2);
+        assert!(shown(&mut r).is_empty());
+        r.provide("/Test Font/0-255", Some(&range(b"A")));
+        assert_eq!(r.needs().len(), 1);
+        assert!(shown(&mut r).is_empty(), "neither a part of the label nor the one it will displace");
+        // Ā is U+0100, the varint 0x80 0x02.
+        r.provide("/Test Font/256-511", arrives.then(|| range(&[0x80, 2])).as_deref());
+        assert!(r.needs().is_empty());
+        assert_eq!(shown(&mut r), ["above"]);
+        // Nothing of the reservation stays behind.
+        let mut fresh = Renderer::new(&style.to_string(), view).unwrap();
+        fresh.needs();
+        fresh.provide("/Test Font/0-255", Some(&range(b"A")));
+        fresh.provide("/Test Font/256-511", arrives.then(|| range(&[0x80, 2])).as_deref());
+        assert_eq!(r.render().unwrap(), fresh.render().unwrap());
+    }
 }
 
 #[test]
@@ -242,13 +307,13 @@ fn glyph_preview_does_not_force_label_discovery_on_subsequent_pans() {
     for lon in [46., 45.] {
         r.set_view(View { center: [lon, 40.], ..view });
         assert!(r.needs().is_empty());
-        assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+        assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
         let (pixels, _) = r.render_frame(0, None).unwrap();
         assert_eq!(pixels == complete, lon == 45.);
     }
     r.trim_tiles(false);
     assert!(r.needs().is_empty());
-    assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
+    assert_eq!(r.glyphs.plan().as_ref().unwrap().labels.len(), 1);
 }
 
 #[test]
@@ -271,7 +336,7 @@ fn labels_follow_the_view_until_their_bucket_is_built() {
     assert_eq!(requests, r.needs());
     assert_eq!(requests, [Resource { url: "/Test Font/0-255".into() }]);
     {
-        let plan = r.glyph_plan.borrow();
+        let plan = r.glyphs.plan();
         let plan = plan.as_ref().unwrap();
         assert_eq!(plan.labels.len(), 1);
         let labels = plan.labels.values().next().unwrap();
@@ -283,20 +348,20 @@ fn labels_follow_the_view_until_their_bucket_is_built() {
     r.set_view(View { center: [-45., 40.], ..view });
     r.provide(&requests[0].url, None);
     assert!(r.needs().is_empty());
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
     r.set_view(view);
     assert!(r.needs().is_empty());
-    assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
+    assert_eq!(r.glyphs.plan().as_ref().unwrap().labels.len(), 1);
     let pixels = r.render().unwrap();
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
     r.set_view(View { center: [-45., 40.], ..view });
     r.set_view(view);
     assert!(r.needs().is_empty());
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
     assert_eq!(r.render().unwrap(), pixels);
     r.trim_tiles(false);
     assert!(r.needs().is_empty());
-    assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
+    assert_eq!(r.glyphs.plan().as_ref().unwrap().labels.len(), 1);
 }
 
 #[test]
@@ -347,14 +412,14 @@ fn glyph_ranges_are_requested_again_for_code_points_not_kept() {
     assert_eq!(urls(&renderer), ["/glyphs/Test Font/0-255"]);
     renderer.provide("/glyphs/Test Font/0-255", Some(&range));
     assert!(renderer.needs().is_empty());
-    assert!(renderer.glyphs.get("Test Font", 'A').is_some());
-    assert!(renderer.glyphs.get("Test Font", 'B').is_none());
+    assert!(renderer.glyphs.store.get("Test Font", 'A').is_some());
+    assert!(renderer.glyphs.store.get("Test Font", 'B').is_none());
     renderer.render().unwrap();
     renderer.set_view(View::tile(2, 1, 1, 512));
     assert_eq!(urls(&renderer), ["/glyphs/Test Font/0-255"]);
     renderer.provide("/glyphs/Test Font/0-255", Some(&range));
     assert!(renderer.needs().is_empty());
-    assert!(renderer.glyphs.get("Test Font", 'B').is_some());
+    assert!(renderer.glyphs.store.get("Test Font", 'B').is_some());
 }
 
 #[test]
@@ -493,7 +558,7 @@ fn static_base_survives_multiple_range_responses() {
     assert!(switched.prepare_base());
     let pixels = switched.kept.prepared().unwrap().pixels.as_ptr();
     switched.set_external_glyphs(true);
-    assert!(switched.glyph_urls.borrow().is_empty());
+    assert!(switched.glyphs.urls_empty());
     assert!(switched.needs().is_empty());
     assert_eq!(switched.glyph_needs().len(), 1);
     switched.provide_glyphs("Test", &['A' as u32, '字' as u32], Some(&font));
@@ -737,4 +802,58 @@ fn host_draws_ideographs_and_other_text_is_downloaded() {
         both.provide_local_glyphs("font", &[glyph('\u{3042}', &sdf), glyph('\u{6f22}', &sdf)]);
         assert_ne!(both.render().unwrap(), one);
     }
+}
+
+#[test]
+fn shared_symbol_layout_group_deduplicates_glyph_plan_across_pans() {
+    let style = serde_json::json!({
+        "version": 8,
+        "glyphs": "/{fontstack}/{range}.pbf",
+        "sources": {
+            "g": {"type": "geojson", "data": {"type": "Point", "coordinates": [0, 0]}}
+        },
+        "layers": [
+            {
+                "id": "label-fill",
+                "type": "symbol",
+                "source": "g",
+                "layout": {"text-field": "A", "text-font": ["Test"], "text-allow-overlap": true},
+                "paint": {"text-color": "#000000"}
+            },
+            {
+                "id": "label-glow",
+                "type": "symbol",
+                "source": "g",
+                "layout": {"text-field": "A", "text-font": ["Test"], "text-allow-overlap": true},
+                "paint": {"text-color": "#ff0000", "text-opacity": 0.5}
+            }
+        ]
+    })
+    .to_string();
+    let font = synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+    let v0 = View { center: [0.0, 0.0], zoom: 1.0, tiled: false, ..View::tile(0, 0, 0, 128) };
+    let v1 = View { center: [10.0, 0.0], ..v0 };
+
+    let mut r = Renderer::new(&style, v0).unwrap();
+    // Both layers share one layout zoom group, so only the group leader populates `plan.labels`.
+    assert_eq!(r.needs().into_iter().map(|n| n.url).collect::<Vec<_>>(), ["/Test/0-255.pbf"]);
+    let planned_layers: std::collections::BTreeSet<usize> =
+        r.glyphs.plan().as_ref().unwrap().labels.keys().map(|&(idx, _)| idx).collect();
+    assert_eq!(planned_layers.len(), 1);
+
+    r.provide("/Test/0-255.pbf", Some(&font));
+    let _ = r.render().unwrap();
+
+    // Panning to a nearby view reuses the leader's cached `SymbolBucket` with zero relayout for
+    // either layer in the shared group.
+    r.set_view(v1);
+    assert!(r.needs().is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
+    let panned = r.render().unwrap();
+
+    let mut fresh = Renderer::new(&style, v1).unwrap();
+    for need in fresh.needs() {
+        fresh.provide(&need.url, Some(&font));
+    }
+    assert_eq!(panned, fresh.render().unwrap());
 }

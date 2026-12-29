@@ -179,6 +179,46 @@ impl Texture {
                 return Some(Self::from_level(Level { w: info.width as usize, h: info.height as usize, px }, true));
             }
             decode_png(reader)?
+        } else if bytes.starts_with(&[0xff, 0xd8]) {
+            use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
+            let mut dec = zune_jpeg::JpegDecoder::new_with_options(
+                bytes,
+                DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA),
+            );
+            dec.decode_headers().ok()?;
+            let (w, h) = dec.dimensions()?;
+            let n = w.checked_mul(h)?;
+            if dec.output_buffer_size()? != n.checked_mul(4)? {
+                return None;
+            }
+            let mut px = Vec::new();
+            px.try_reserve_exact(n).ok()?;
+            px.resize(n, [0; 4]);
+            dec.decode_into(px.as_flattened_mut()).ok()?;
+            return Some(Self::from_level(Level { w: w.max(1), h: h.max(1), px }, true));
+        } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+            let (w, h) = dec.dimensions();
+            let (w, h) = (w as usize, h as usize);
+            let buf_size = dec.output_buffer_size()?;
+            if !dec.has_alpha() {
+                let n = w.checked_mul(h)?;
+                if buf_size != n.checked_mul(3)? {
+                    return None;
+                }
+                let mut px = Vec::new();
+                px.try_reserve_exact(n).ok()?;
+                px.resize(n, [0; 4]);
+                dec.read_image(&mut px.as_flattened_mut()[..buf_size]).ok()?;
+                for i in (0..n).rev() {
+                    let rgb = &px.as_flattened()[3 * i..][..3];
+                    px[i] = [rgb[0], rgb[1], rgb[2], 255];
+                }
+                return Some(Self::from_level(Level { w: w.max(1), h: h.max(1), px }, true));
+            }
+            let mut buf = vec![0; buf_size];
+            dec.read_image(&mut buf).ok()?;
+            return Some(Self::from_rgba(w, h, &buf, true));
         } else {
             Image::decode(bytes)?
         };
@@ -204,9 +244,20 @@ impl Texture {
             .0
             .iter()
             .map(|p| {
-                // round(c·a / 255) in integers: c·a / 255 is never a tie.
-                let m = |c: u8| ((c as u32 * p[3] as u32 + 127) / 255) as u8;
-                [m(p[0]), m(p[1]), m(p[2]), p[3]]
+                let a = p[3];
+                if a == 255 {
+                    *p
+                } else if a == 0 {
+                    [0, 0, 0, 0]
+                } else {
+                    // Exact `round(c * a / 255) = (c * a + 127) / 255` without integer division.
+                    let a = a as u32;
+                    let m = |c: u8| {
+                        let t = c as u32 * a + 127;
+                        ((t + 1 + (t >> 8)) >> 8) as u8
+                    };
+                    [m(p[0]), m(p[1]), m(p[2]), p[3]]
+                }
             })
             .collect();
         Self::from_level(Level { w: w.max(1), h: h.max(1), px }, mipmaps)
@@ -286,42 +337,41 @@ impl Texture {
                 let (x0, y0) = (x.floor(), y.floor());
                 let (fx, fy) = (x - x0, y - y0);
                 let (x0, y0) = (x0 as i64, y0 as i64);
-                // The same per-channel operations as below, four lanes at once.
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                {
-                    use core::arch::wasm32::*;
-                    #[inline(always)]
-                    fn texel(l: &Level, x: i64, y: i64) -> v128 {
-                        let p = l.px[(y.clamp(0, l.h as i64 - 1) as usize) * l.w + x.clamp(0, l.w as i64 - 1) as usize];
-                        f32x4_div(
-                            f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(u32x4(
-                                u32::from_ne_bytes(p),
-                                0,
-                                0,
-                                0,
-                            )))),
-                            f32x4_splat(255.0),
-                        )
+                let (max_x, max_y) = (l.w as i64 - 1, l.h as i64 - 1);
+                let (xi0, xi1) = (x0.clamp(0, max_x) as usize, (x0 + 1).clamp(0, max_x) as usize);
+                let (r0, r1) = (y0.clamp(0, max_y) as usize * l.w, (y0 + 1).clamp(0, max_y) as usize * l.w);
+                let (pa, pb, pc, pd) = (l.px[r0 + xi0], l.px[r0 + xi1], l.px[r1 + xi0], l.px[r1 + xi1]);
+                cfg_select! {
+                    any(
+                        all(target_arch = "wasm32", target_feature = "simd128"),
+                        target_arch = "x86_64",
+                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                    ) => {
+                        use fearless_simd::prelude::*;
+                        use fearless_simd::{f32x4, u32x4};
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            let inv = f32x4::splat(simd, 255.0);
+                            let load = |p: [u8; 4]| {
+                                u32x4::from_slice(simd, &[p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32])
+                                    .to_float::<f32x4<_>>()
+                                    / inv
+                            };
+                            let (a, b, c, d) = (load(pa), load(pb), load(pc), load(pd));
+                            let (gx, hx) = (f32x4::splat(simd, 1.0 - fx), f32x4::splat(simd, fx));
+                            let (gy, hy) = (f32x4::splat(simd, 1.0 - fy), f32x4::splat(simd, fy));
+                            let top = a * gx + b * hx;
+                            let bot = c * gx + d * hx;
+                            (top * gy + bot * hy).to_array()
+                        })
                     }
-                    let (a, b, c, d) =
-                        (texel(l, x0, y0), texel(l, x0 + 1, y0), texel(l, x0, y0 + 1), texel(l, x0 + 1, y0 + 1));
-                    let (gx, hx, gy, hy) =
-                        (f32x4_splat(1.0 - fx), f32x4_splat(fx), f32x4_splat(1.0 - fy), f32x4_splat(fy));
-                    let lerp = |p, q| f32x4_add(f32x4_mul(p, gx), f32x4_mul(q, hx));
-                    let r = f32x4_add(f32x4_mul(lerp(a, b), gy), f32x4_mul(lerp(c, d), hy));
-                    return [
-                        f32x4_extract_lane::<0>(r),
-                        f32x4_extract_lane::<1>(r),
-                        f32x4_extract_lane::<2>(r),
-                        f32x4_extract_lane::<3>(r),
-                    ];
+                    _ => {
+                        let load = |p: [u8; 4]| p.map(|c| c as f32 / 255.0);
+                        let (a, b, c, d) = (load(pa), load(pb), load(pc), load(pd));
+                        std::array::from_fn(|k| {
+                            (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy
+                        })
+                    }
                 }
-                #[allow(unreachable_code)]
-                let (a, b, c, d) =
-                    (texel(l, x0, y0), texel(l, x0 + 1, y0), texel(l, x0, y0 + 1), texel(l, x0 + 1, y0 + 1));
-                std::array::from_fn(|k| {
-                    (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy
-                })
             }
         }
     }
@@ -386,6 +436,34 @@ mod tests {
         let tile = png_tile(Rgb, Eight, None, &rgb);
         assert!(Texture::decode_tile(&tile[..tile.len() / 2]).is_none());
         assert!(Texture::decode_tile(b"\x89PNG").is_none());
+
+        // Direct JPEG and WebP decode paths match `Texture::new(Image::decode(...))` at every mip level.
+        let mut rgba = Vec::with_capacity(5 * 3 * 4);
+        for chunk in rgb.as_chunks::<3>().0 {
+            rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+        }
+        let jpg = crate::encode_jpeg(&rgba, 5, 3, 90).unwrap();
+        let webp_opaque = crate::encode_webp(&rgba, 5, 3).unwrap();
+        let mut rgba_alpha = rgba.clone();
+        rgba_alpha[3] = 128;
+        let webp_alpha = crate::encode_webp(&rgba_alpha, 5, 3).unwrap();
+        for bytes in [jpg, webp_opaque, webp_alpha] {
+            let expected = Texture::new(&Image::decode(&bytes).unwrap(), true);
+            let actual = Texture::decode_tile(&bytes).unwrap();
+            assert_eq!(expected.levels.len(), actual.levels.len());
+            for (a, b) in expected.levels.iter().zip(&actual.levels) {
+                assert_eq!((a.w, a.h), (b.w, b.h));
+                assert_eq!(a.px, b.px);
+            }
+        }
+        // Verify division-free premultiplication matches `(c * a + 127) / 255` for all 65,536 pairs.
+        for a in 0u8..=255 {
+            for c in 0u8..=255 {
+                let tex = Texture::from_rgba(1, 1, &[c, 0, 0, a], false);
+                let expected = ((c as u32 * a as u32 + 127) / 255) as u8;
+                assert_eq!(tex.levels[0].px[0], [expected, 0, 0, a]);
+            }
+        }
     }
 
     #[test]

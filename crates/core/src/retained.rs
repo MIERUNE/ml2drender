@@ -69,7 +69,13 @@ impl Scroll {
     }
 }
 
-const MAX_QUERY_ROWS: usize = 32;
+/// Patch at most this many rows of a layer's picking index per frame. GeoJSON tiles overlap, so a
+/// feature near a corner has four rows. This leaves room for [`MAX_DIRTY_CHANGES`] of them.
+const MAX_QUERY_ROWS: usize = 128;
+
+/// Rebuild a layer's picking index once this many rows differ from its shared base.
+/// Every update evaluates all of them again.
+const MAX_QUERY_DELTA: usize = 256;
 
 /// Lazy feature-state ID → `(tile_index, feature_index)` lookup over raw resolved tiles for one
 /// `(source, source_layer, promote_id)` on a settled fixed-camera frame.
@@ -282,7 +288,7 @@ impl Renderer {
     // Only a real edit opts a renderer into retaining future settled frames.
     // If even one change cannot be bounded, abandon the entire partial update.
     pub(super) fn after_interactive_edit(&mut self, record: impl FnOnce(&mut Self) -> bool) {
-        self.seen_interactive_edit = true;
+        self.retained_policy.mark_interactive_edit();
         if self.kept.retained().is_none() || !record(self) {
             self.invalidate_frame();
         }
@@ -302,12 +308,13 @@ impl Renderer {
             // On failure this drops the retained frame, and the second pass falls back.
             let _ = self.record_feature_state_dirty(changed);
         }
-        edit(&mut self.feature_states);
+        self.feature_state.edit(edit);
         self.after_interactive_edit(|r| changed.is_some_and(|keys| r.record_feature_state_dirty(keys)));
     }
 
     pub(super) fn can_retain_transitions(&self) -> bool {
-        self.paint_transitions.is_empty() || (!self.redraw_transitions && self.paint_transitions.keeps_extent())
+        self.paint_transitions.is_empty()
+            || (self.retained_policy.allows_transition_reuse() && self.paint_transitions.keeps_extent())
     }
 
     /// Move the paint transitions to `now_ms`, or end them. A retained frame shows their previous
@@ -330,12 +337,12 @@ impl Renderer {
             let layers: Vec<usize> =
                 (0..self.style.layers.len()).filter(|&i| animated.contains(&self.style.layers[i].index)).collect();
             if !self.record_recolor_dirty(&layers) {
-                self.redraw_transitions = true;
+                self.retained_policy.set_redraw_transitions(true);
                 self.invalidate_frame();
             }
         }
         if self.paint_transitions.is_empty() {
-            self.redraw_transitions = false;
+            self.retained_policy.set_redraw_transitions(false);
         }
     }
 
@@ -446,7 +453,7 @@ impl Renderer {
     }
 
     pub(super) fn dirty_region_eligible(&self, w: usize, h: usize) -> bool {
-        (self.seen_interactive_edit || self.retain_for_view) && self.can_retain_pixels(w, h)
+        self.retained_policy.should_retain() && self.can_retain_pixels(w, h)
     }
 
     /// At most 64 MiB of RGBA, enough for 2560 x 1440 CSS pixels at a pixel ratio of 2.
@@ -944,7 +951,7 @@ impl Renderer {
             let builder = symbol::layout::Builder {
                 layer,
                 ctx: &ctx,
-                glyphs: &self.glyphs,
+                glyphs: &self.glyphs.store,
                 tiled,
                 reuse_shaping: false,
                 #[cfg(feature = "scene-capture")]
@@ -1095,10 +1102,14 @@ impl Renderer {
         let mut stop = self.style.layers.len();
         let mut geometry = false;
         for (i, layer) in self.style.layers.iter().enumerate() {
-            // A hidden symbol may still be fading out at this zoom.
             let symbol = layer.layer_type() == &LayerType::Symbol;
-            if !(symbol && progressive) && layer.is_hidden(&vis_ctx) {
-                continue;
+            if layer.is_hidden(&vis_ctx) {
+                // The labels of a symbol layer hidden at this zoom may still be fading out.
+                let fading = symbol
+                    && self.fades.as_ref().is_some_and(|fades| fades.has_labels(layer.layout_zoom_group_index()));
+                if !fading {
+                    continue;
+                }
             }
             if symbol {
                 stop = stop.min(i);
@@ -1141,12 +1152,6 @@ impl Renderer {
         (geometry || stop == self.style.layers.len()).then_some(stop)
     }
 
-    /// Edited maps retain the full frame. Direct pixel pans can rebuild
-    /// the picking index independently of the pixels below the symbols.
-    pub(super) fn can_keep_background(&self, direct: bool) -> bool {
-        !self.seen_interactive_edit && (direct || !self.queries_enabled)
-    }
-
     pub(super) fn pan_scroll(&self, old: &Transform, (sx, sy): (isize, isize)) -> Option<Scroll> {
         // Reprojecting a snapped camera from lon/lat can leave a few billionths
         // of a pixel. Even that can change rounding on the rim of a circle.
@@ -1186,7 +1191,7 @@ impl Renderer {
             }
             // Missing children can expose an entire fallback parent. Only
             // cross boundaries on the fixed grid with ordinary tile masks.
-            if new.pan.is_none() || src.tiles.values().any(Option::is_none) {
+            if new.pan.is_none() || src.tiles().is_some_and(|tiles| tiles.values().any(Option::is_none)) {
                 return None;
             }
             // Fills and lines are clipped to their unshifted tile masks,
@@ -1321,7 +1326,7 @@ impl Renderer {
         clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
     ) {
-        let (w, h) = (target.w, target.h);
+        let w = target.w;
         let clear_px = clear.unwrap_or_default();
         // With no dirty pixels, the previous raster cover is still visible but
         // no draw call will mark it for RasterFades::prune.
@@ -1345,63 +1350,16 @@ impl Renderer {
                 if !visible[i] {
                     continue;
                 }
-                match layer.layer_type() {
-                    LayerType::Background => {
-                        let _ = render::draw_background(target, layer, ctx, render::Pass::All);
-                    }
-                    LayerType::Symbol => {
-                        if let Some(si) = placed.leaders[layer.layout_zoom_group_index()] {
-                            symbol::draw::draw_symbol_layer(
-                                target,
-                                layer,
-                                ctx,
-                                0.0,
-                                &placed.layers[si].1,
-                                &placed.placements[si],
-                                #[cfg(feature = "scene-capture")]
-                                None,
-                            );
-                        }
-                    }
-                    LayerType::Hillshade | LayerType::ColorRelief => {
-                        if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
-                            let _ = self.draw_dem_layer(target, layer, ctx, src, w, h);
-                        }
-                    }
-                    LayerType::Raster => {
-                        if let Some(src) = layer.source().and_then(|s| self.sources.get(s))
-                            && let Some(params) = render::raster_layer::RasterParams::new(layer, ctx)
-                        {
-                            let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
-                            let _ = self.draw_raster(target, &params, ctx, src, i, ra);
-                        }
-                    }
-                    LayerType::Fill | LayerType::Line | LayerType::Circle => {
-                        if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
-                            continue;
-                        }
-                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                            continue;
-                        };
-                        let resolved = frame.get(self, name, src);
-                        let pad = layer_max_pad.get(i).copied().map(render::PaintPadHint::Clip);
-                        self.with_tiles(resolved, ctx, src, layer, (w, h, rect), |tiles| {
-                            self.draw_vector_layer(
-                                target,
-                                layer,
-                                ctx,
-                                src,
-                                tiles,
-                                render::Pass::All,
-                                None,
-                                pad,
-                                #[cfg(feature = "scene-capture")]
-                                None,
-                            );
-                        });
-                    }
-                    _ => {}
-                }
+                self.draw_layer(
+                    target,
+                    ctx,
+                    frame,
+                    placed,
+                    i,
+                    layer,
+                    raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms)),
+                    super::LayerPass::Region { pad: layer_max_pad.get(i).copied() },
+                );
             }
         }
     }
@@ -1481,12 +1439,8 @@ impl Renderer {
                     continue;
                 };
                 let resolved = frame.get(self, name, src);
-                let const_sort_key = match layer.layer_type() {
-                    LayerType::Circle => layer.layout(expression::style::Layout::CircleSortKey).is_feature_constant(),
-                    LayerType::Fill => layer.layout(expression::style::Layout::FillSortKey).is_feature_constant(),
-                    LayerType::Line => layer.layout(expression::style::Layout::LineSortKey).is_feature_constant(),
-                    _ => false,
-                };
+                let const_sort_key = render::LayerPaintSpec::for_type(layer.layer_type())
+                    .is_some_and(|spec| layer.layout(spec.sort_key).is_feature_constant());
                 let mut used_delta = false;
                 if let (Some(prev), DirtyFeatures::Patched(patched)) = (prev_layer, dirty)
                     && const_sort_key
@@ -1503,11 +1457,11 @@ impl Renderer {
                                     }
                                 }
                             }
-                            if tombstones.len() <= 64 {
+                            if tombstones.len() <= MAX_QUERY_DELTA {
                                 let mut subset: Vec<(RenderTile, usize)> = tombstones.iter().copied().collect();
                                 let rank =
                                     |tile: RenderTile| tile_order.iter().position(|&t| t == tile).unwrap_or(usize::MAX);
-                                // Bounded to <= 64 items; insertion sort avoids a dedicated ipnsort instantiation.
+                                // Bounded to MAX_QUERY_DELTA items; insertion sort avoids a dedicated ipnsort instantiation.
                                 for i in 1..subset.len() {
                                     let item = subset[i];
                                     let key = (rank(item.0), item.1);
@@ -1567,7 +1521,7 @@ impl Renderer {
         if RetainedFrame::fades_settled(None, raster_animation.map(|(rf, _)| &*rf)) {
             self.kept.settle(rf);
         }
-        self.last_frame_used_depth = false;
+        self.output_space.record_depth(false);
         rgba
     }
 
@@ -1608,7 +1562,7 @@ mod tests {
         use super::{DirtyFeatures, TileId};
         const TILE: TileId = TileId { z: 0, x: 0, y: 0 };
         let source = DirtyFeatures::Patched(vec![(TILE, 0), (TILE, 1)]);
-        let mut large = DirtyFeatures::Patched((2..33).map(|i| (TILE, i)).collect());
+        let mut large = DirtyFeatures::Patched((2..=super::MAX_QUERY_ROWS).map(|i| (TILE, i)).collect());
         assert!(matches!(DirtyFeatures::for_layer(Some(&source), Some(&mut large)), Some(DirtyFeatures::All)));
 
         let mut small = DirtyFeatures::Patched(vec![(TILE, 1), (TILE, 3)]);

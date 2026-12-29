@@ -62,8 +62,9 @@ use fill::{
 };
 pub use line::draw_line;
 pub(crate) use paint_extent::{
-    PaintPadHint, circle_paint_pad_px, constant_layer_paint_extent, feature_layer_paint_pad_px, layer_paint_translate,
-    layer_queries_depend_on_feature_state, layer_size_depends_on_feature_state, line_paint_pad_px,
+    LayerPaintSpec, PaintPadHint, circle_paint_pad_px, constant_layer_paint_extent, feature_layer_paint_pad_px,
+    layer_paint_translate, layer_queries_depend_on_feature_state, layer_size_depends_on_feature_state,
+    line_paint_pad_px,
 };
 use raster::{Mask, Rgba, Target};
 use std::cell::RefCell;
@@ -105,7 +106,7 @@ impl SourceFeatureStates {
 }
 
 /// Backfilled DEM tiles by source ID, aligned with the source's resolved tiles.
-pub(crate) type DemTiles = HashMap<String, Rc<Vec<Option<dem::DemTile>>>>;
+pub(crate) type DemTiles = HashMap<String, Rc<Vec<Option<Rc<dem::DemTile>>>>>;
 
 pub(crate) type FeatureStates = HashMap<String, SourceFeatureStates>;
 
@@ -325,8 +326,8 @@ impl<'a> Ctx<'a> {
     pub fn dem_tiles(
         &self,
         source: &str,
-        build: impl FnOnce() -> Vec<Option<dem::DemTile>>,
-    ) -> Rc<Vec<Option<dem::DemTile>>> {
+        build: impl FnOnce() -> Vec<Option<Rc<dem::DemTile>>>,
+    ) -> Rc<Vec<Option<Rc<dem::DemTile>>>> {
         if let Some(cached) = self.dems.borrow().get(source) {
             return Rc::clone(cached);
         }

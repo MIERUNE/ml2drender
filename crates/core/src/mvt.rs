@@ -269,16 +269,6 @@ impl Geometry {
         (&flat.points, &flat.offsets)
     }
 
-    /// A query snapshot can outlive the tile. Copy just this feature's paths
-    /// without keeping the packed commands for the whole layer alive.
-    pub(crate) fn detached(&self) -> Self {
-        let (points, offsets) = self.parts();
-        match (points, offsets) {
-            ([point], []) => Self::Point(*point),
-            _ => Self::Ready(FlatPaths { points: points.into(), offsets: offsets.into() }),
-        }
-    }
-
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &[[i32; 2]]> {
         let (points, offsets) = self.parts();
         FlatPaths::parts(points, offsets)
@@ -297,9 +287,9 @@ impl Geometry {
                 if let Some((min, max)) = packed.cached_bounds() {
                     return (min[0] <= max[0] && min[1] <= max[1]).then_some((min, max));
                 }
-                let decoded = packed.decoded();
-                (decoded.min[0] <= decoded.max[0] && decoded.min[1] <= decoded.max[1])
-                    .then_some((decoded.min, decoded.max))
+                let (min, max) = packed.raw().bounds().unwrap_or(([i32::MAX; 2], [i32::MIN; 2]));
+                packed.store_bounds(min, max);
+                (min[0] <= max[0] && min[1] <= max[1]).then_some((min, max))
             }
             Self::Ready(paths) => {
                 let mut iter = paths.points.iter().copied();
@@ -319,7 +309,51 @@ impl Geometry {
     pub(crate) fn any_point_in(&self, b: [i32; 4]) -> bool {
         match self {
             Self::Point([x, y]) => *x >= b[0] && *x <= b[2] && *y >= b[1] && *y <= b[3],
-            _ => self.parts().0.iter().any(|&[x, y]| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]),
+            Self::Ready(paths) => paths.points.iter().any(|&[x, y]| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]),
+            Self::Packed(packed) => {
+                if let Some(decoded) = packed.cached() {
+                    let (min, max) = (decoded.min, decoded.max);
+                    if min[0] > max[0] || max[0] < b[0] || min[0] > b[2] || max[1] < b[1] || min[1] > b[3] {
+                        return false;
+                    }
+                    if min[0] >= b[0] && max[0] <= b[2] && min[1] >= b[1] && max[1] <= b[3] {
+                        return true;
+                    }
+                    return decoded.paths.points.iter().any(|&[x, y]| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]);
+                }
+                if let Some((min, max)) = packed.cached_bounds() {
+                    if min[0] > max[0] || max[0] < b[0] || min[0] > b[2] || max[1] < b[1] || min[1] > b[3] {
+                        return false;
+                    }
+                    if min[0] >= b[0] && max[0] <= b[2] && min[1] >= b[1] && max[1] <= b[3] {
+                        return true;
+                    }
+                }
+                let mut min = [i32::MAX; 2];
+                let mut max = [i32::MIN; 2];
+                let mut hit = false;
+                let mut zst = Vec::<()>::new();
+                let mut offsets = Vec::<u32>::new();
+                let ok = packed
+                    .raw()
+                    .append_paths_with_transform(&mut zst, &mut offsets, |[x, y]| {
+                        min[0] = min[0].min(x);
+                        min[1] = min[1].min(y);
+                        max[0] = max[0].max(x);
+                        max[1] = max[1].max(y);
+                        if x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] {
+                            hit = true;
+                        }
+                    })
+                    .is_ok();
+                if ok {
+                    packed.store_bounds(min, max);
+                    hit
+                } else {
+                    packed.store_bounds([i32::MAX; 2], [i32::MIN; 2]);
+                    false
+                }
+            }
         }
     }
 
@@ -1161,14 +1195,6 @@ mod tests {
     }
 
     #[test]
-    fn detached_geometry_preserves_path_boundaries() {
-        let single = Geometry::from_paths(vec![vec![[1, 2]]]);
-        assert!(matches!(single.detached(), Geometry::Point([1, 2])));
-        let multipart = Geometry::from_paths(vec![vec![], vec![[1, 2]], vec![]]);
-        assert_eq!(multipart.detached().to_vec(), multipart.to_vec());
-    }
-
-    #[test]
     fn inline_points_do_not_shift_packed_neighbors() {
         let features = [vec![vec![[1, 2]], vec![[3, 4]]], vec![vec![[-65, 128]]], vec![vec![[5, 6]], vec![[7, 8]]]]
             .map(|paths| Feature {
@@ -1198,9 +1224,6 @@ mod tests {
         let sliced = slice_layer(&decoded[0], parent, child, true);
         assert!(matches!(sliced.features[1].geometry, Geometry::Point([-260, 512])));
         for (expected, actual) in layer.features.iter().zip(output) {
-            let detached = actual.geometry.detached();
-            assert!(!matches!(detached, Geometry::Packed(_)));
-            assert!(expected.geometry.iter().eq(detached.iter()));
             assert!(expected.geometry.iter().eq(actual.geometry.iter()));
         }
     }
@@ -1317,5 +1340,59 @@ mod tests {
         assert!(matches!(p.get("f").map(|v| v.to_value()), Some(Value::Number(1.5))));
         assert!(p.get("skip").is_none());
         assert!(matches!(l.features[0].id, Some(FeatureId::Mvt(7))));
+    }
+
+    #[test]
+    fn packed_bounds_any_point_in_and_store_avoid_full_decode() {
+        let layer = Layer {
+            name: "geom".into(),
+            extent: 4096,
+            features: vec![
+                Feature {
+                    id: None,
+                    ty: GeomType::LineString,
+                    properties: Properties::default(),
+                    geometry: Geometry::from_paths(vec![vec![[100, 200], [500, 600], [900, 250]]]),
+                },
+                Feature {
+                    id: None,
+                    ty: GeomType::Polygon,
+                    properties: Properties::default(),
+                    geometry: Geometry::from_paths(vec![vec![[10, 10], [40, 10], [40, 40], [10, 40], [10, 10]]]),
+                },
+                Feature {
+                    id: None,
+                    ty: GeomType::Point,
+                    properties: Properties::default(),
+                    geometry: Geometry::from_paths(vec![vec![[700, 800]]]),
+                },
+            ],
+        };
+        let decoded = decode(&encode(&[layer]), |_| true).unwrap();
+        let line = &decoded[0].features[0].geometry;
+        let poly = &decoded[0].features[1].geometry;
+        let pt = &decoded[0].features[2].geometry;
+
+        // `bounds()` and `any_point_in()` stream packed commands without populating `LayerCommands::cache`.
+        assert_eq!(line.bounds(), Some(([100, 200], [900, 600])));
+        assert!(!line.any_point_in([0, 0, 99, 199]));
+        assert!(line.any_point_in([100, 200, 900, 600]));
+        assert!(!line.any_point_in([200, 300, 400, 500]));
+        assert!(line.any_point_in([450, 550, 550, 650]));
+        assert!(matches!(line, Geometry::Packed(p) if p.cached().is_none() && p.cached_bounds().is_some()));
+
+        assert!(poly.any_point_in([0, 0, 50, 50]));
+        assert!(!poly.any_point_in([15, 15, 35, 35]));
+        assert_eq!(poly.bounds(), Some(([10, 10], [40, 40])));
+        assert!(matches!(poly, Geometry::Packed(p) if p.cached().is_none() && p.cached_bounds().is_some()));
+
+        // `HostShape::store()` keeps `Point` and `Packed` without eager decoding.
+        let canonical = crate::expression::CanonicalTileId { z: 1, x: 0, y: 0 };
+        let stored_line =
+            crate::render::HostShape { geometry: line, ty: GeomType::LineString, scale: 2.0, tile: canonical }.store();
+        let stored_pt =
+            crate::render::HostShape { geometry: pt, ty: GeomType::Point, scale: 2.0, tile: canonical }.store();
+        assert!(matches!(stored_line.geometry, Geometry::Packed(ref p) if p.cached().is_none()));
+        assert!(matches!(stored_pt.geometry, Geometry::Point([700, 800])));
     }
 }

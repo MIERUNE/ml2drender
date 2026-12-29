@@ -450,22 +450,8 @@ export interface CameraMath {
   cameraBbox(x: number, y: number, zoom: number, unit: number, width: number, height: number): CoreBox['bbox'];
 }
 
-/** What a package runs the core on. Its errors reach the caller as they are. */
-export interface Backend extends CameraMath {
-  /** Validate a local overlay before structural changes reach the renderer. */
-  validateOverlay(json: string): void;
-  /** Reject a complete style with any invalid declaration. `setStyle` skips those. */
-  validateStyle(json: string): void;
-  /** Check and materialize the unmodified initial base, or return false for separate validation. */
-  initializeValidated?(): boolean;
-  /** The initial declarations and successful edits for this style. */
-  readonly snapshot: StyleSnapshot;
-  /** The view's RGBA pixels, after loading the resources it needs. */
-  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult>;
-  /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
-  exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
-  /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
-  encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>>;
+/** CRS coordinate transforms and tile matrix math. */
+export interface ProjectionMath {
   /**
    * Tile z/x/y of the grid `grid` (JSON) of the CRS `projjson` (PROJJSON text): its box, its height over its width,
    * and the grid's CRS units per CSS pixel of a camera at zoom 0. Throws a `RangeError` for a grid the core does
@@ -476,10 +462,28 @@ export interface Backend extends CameraMath {
   forward(projjson: string, lng: number, lat: number): [x: number, y: number];
   /** CRS `[x, y]` to `[lng, lat]` (degrees) in `projjson`; `null` where the inverse has no point. Throws for an unsupported CRS. */
   inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null;
-  /** A draw waiting on resources does not delay a later draw on the same backend. */
-  readonly concurrentDraws?: boolean;
-  /** Direct callers share the native renderer's queue. A session owns its idle backend exclusively. */
-  enqueueWrite?(write: () => void): Promise<void>;
+}
+
+/** Style and overlay validation operations. */
+export interface StyleValidator {
+  /** Validate a local overlay before structural changes reach the renderer. */
+  validateOverlay(json: string): void;
+  /** Reject a complete style with any invalid declaration. `setStyle` skips those. */
+  validateStyle(json: string): void;
+  /** Check and materialize the unmodified initial base, or return false for separate validation. */
+  initializeValidated?(): boolean;
+}
+
+/** Image encoding of rendered RGBA pixels. */
+export interface ImageEncoder {
+  /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
+  encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>>;
+}
+
+/** Style, edit, and image mutations on a live renderer backend. */
+export interface StyleMutator {
+  /** The initial declarations and successful edits for this style. */
+  readonly snapshot: StyleSnapshot;
   /** Apply synchronously so a session can publish the revision in the same turn. */
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
   /** For `styleJson`. */
@@ -490,11 +494,28 @@ export interface Backend extends CameraMath {
   prepare?(): void;
   /** Apply a session's captured image set atomically and retain it for cache expiry. */
   setImages(images: ImageSet | undefined): void;
+}
+
+/** Rendering, tile export, and lifecycle operations on a backend. */
+export interface RenderDriver {
+  /** The view's RGBA pixels, after loading the resources it needs. */
+  render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult>;
+  /** `source`'s data in the box (see `ProjectedRenderer.getTile`), after loading the resources it needs. */
+  exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
+  /** A draw waiting on resources does not delay a later draw on the same backend. */
+  readonly concurrentDraws?: boolean;
+  /** Direct callers share the native renderer's queue. A session owns its idle backend exclusively. */
+  enqueueWrite?(write: () => void): Promise<void>;
+  /** Stop discovering resources for the previous camera until the new revision draws. */
+  pauseDiscovery?(): void;
   /** Clear failure backoff for failed background downloads and return whether any can be retried. */
   retryFailed?(): boolean;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */
   dispose(): void;
 }
+
+/** What a package runs the core on. Its errors reach the caller as they are. */
+export interface Backend extends CameraMath, ProjectionMath, StyleValidator, ImageEncoder, StyleMutator, RenderDriver {}
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
 
@@ -1098,7 +1119,7 @@ export function pixelSize(view: CoreView | CoreBox) {
   return { width: Math.round(view.width * view.pixelRatio), height: Math.round(view.height * view.pixelRatio) };
 }
 
-export function renderedImage(backend: Backend, view: CoreView | CoreBox, result: RenderResult): RenderedImage {
+export function renderedImage(backend: ImageEncoder, view: CoreView | CoreBox, result: RenderResult): RenderedImage {
   const { bytes, isLoading, isFading } = result;
   const { width, height } = pixelSize(view);
   const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);

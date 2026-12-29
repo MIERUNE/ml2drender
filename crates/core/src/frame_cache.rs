@@ -11,7 +11,47 @@ use super::{
     symbol,
 };
 
-type FadeBackground = (usize, Vec<[u8; 4]>);
+// Keep the hits and pixels below the first symbol together. Symbols and
+// overlays still get fresh query records above this prefix.
+pub(super) struct FadeBackground {
+    pub stop: usize,
+    pub pixels: Vec<[u8; 4]>,
+    pub queries: Vec<std::sync::Arc<crate::query::LayerIndex>>,
+}
+
+/// Policy flags controlling when settled frames are retained for partial redraws.
+#[derive(Default)]
+pub(super) struct RetainedPolicy {
+    pub(super) seen_interactive_edit: bool,
+    pub(super) retain_for_view: bool,
+    pub(super) redraw_transitions: bool,
+}
+
+impl RetainedPolicy {
+    pub(super) fn should_retain(&self) -> bool {
+        self.seen_interactive_edit || self.retain_for_view
+    }
+
+    pub(super) fn allows_transition_reuse(&self) -> bool {
+        !self.redraw_transitions
+    }
+
+    pub(super) fn on_camera_rebuild(&mut self) {
+        self.retain_for_view = false;
+    }
+
+    pub(super) fn mark_interactive_edit(&mut self) {
+        self.seen_interactive_edit = true;
+    }
+
+    pub(super) fn opt_in_view(&mut self) {
+        self.retain_for_view = true;
+    }
+
+    pub(super) fn set_redraw_transitions(&mut self, redraw: bool) {
+        self.redraw_transitions = redraw;
+    }
+}
 
 /// Only reusable pixels live here. Matching history, collision placement and
 /// the reservation for an empty output buffer have different lifetimes.
@@ -94,7 +134,7 @@ pub(super) enum Start<'a> {
     Prepare(usize, OutputReservation),
     Prepared(Box<PreparedBase>),
     Scroll(Box<PanBackground>, Scroll),
-    Fade(usize, &'a [[u8; 4]]),
+    Fade(&'a FadeBackground),
 }
 
 /// Take these before borrowing the camera for DrawView. The fade background
@@ -134,6 +174,8 @@ impl Candidates {
 
         // The first eligible pan has no pixels yet. Record its background
         // at the symbol boundary even if a stationary fade supplied the pixels.
+        // Save only the background while panning. Once the gesture ends,
+        // an edited map can retain a settled frame for partial redraws again.
         let mut seed_pan = None;
         if let Some(mut base) = self.pan
             && animated
@@ -141,20 +183,20 @@ impl Candidates {
             && let Some(shift) = base.pending.take()
         {
             if !base.pixels.is_empty() {
-                return FramePlan::Draw { start: Start::Scroll(base, shift), keep_frame, seed_pan: None };
+                return FramePlan::Draw { start: Start::Scroll(base, shift), keep_frame: false, seed_pan: None };
             }
             seed_pan = Some(base);
         }
         let start = if let Some(base) = prepared {
             Start::Prepared(base)
-        } else if let Some((stop, pixels)) = symbols.and(renderer.kept.fade.as_deref())
+        } else if let Some(base) = symbols.and(renderer.kept.fade.as_deref())
             && renderer.can_use_fade_pixels()
         {
-            Start::Fade(*stop, pixels)
+            Start::Fade(base)
         } else {
             Start::Clear
         };
-        FramePlan::Draw { start, keep_frame, seed_pan }
+        FramePlan::Draw { start, keep_frame: keep_frame && seed_pan.is_none(), seed_pan }
     }
 }
 
@@ -169,10 +211,13 @@ impl Renderer {
 
     fn can_use_fade_pixels(&self) -> bool {
         #[cfg(feature = "scene-capture")]
-        if self.scene_capture {
-            return false;
+        {
+            !self.scene_capture
         }
-        !self.queries_enabled
+        #[cfg(not(feature = "scene-capture"))]
+        {
+            true
+        }
     }
 
     /// Only a direct globe has no intermediate picture to restore. A heatmap
@@ -206,18 +251,21 @@ impl Renderer {
 
     pub(super) fn restore_pan(&mut self, pan: PanCandidates, view: View) {
         let PanCandidates { old_t, background, saved_rf } = pan;
-        if self.projected.is_none()
+        if !self.projection.is_active()
             && let Some(shift) = self.scroll_blit_shift(&old_t)
             && let Some(stop) = self.scrollable_layers(view.zoom, self.pixel_pan.is_some())
         {
+            // With symbols, direct pixel pans can rebuild hits over the whole viewport.
+            // Ordinary camera changes still favor an edited map's settled frame.
             if stop == self.style.layers.len() {
-                self.retain_for_view = true;
+                self.retained_policy.opt_in_view();
                 if let Some(rf) = saved_rf
                     && let Some(scroll) = self.pan_scroll(&old_t, shift)
                 {
                     let _ = self.try_scroll_blit(rf, scroll);
                 }
-            } else if self.can_keep_background(self.pixel_pan.is_some())
+            } else if (self.pixel_pan.is_some()
+                || (!self.retained_policy.seen_interactive_edit && !self.queries_enabled))
                 && (self.fades.is_some() || self.raster_fades.is_some())
                 && self.can_retain_pixels(
                     (view.width as f64 * view.pixel_ratio).round() as usize,
@@ -291,14 +339,13 @@ impl Renderer {
     /// Changes to symbol layout or images also retire the previous matching history.
     /// The caller knows whether outstanding glyph requests still apply.
     pub(super) fn reset_symbol_layout(&mut self) {
-        *self.glyph_plan.get_mut() = None;
+        self.glyphs.invalidate_plan();
         self.fades = None;
         self.invalidate_frame();
     }
 
     pub(super) fn glyph_source_changed(&mut self) {
-        self.glyph_urls.get_mut().clear();
-        *self.glyph_plan.get_mut() = None;
+        self.glyphs.clear_requests();
         self.change_pixels(Change::GlyphSource);
     }
 
@@ -325,7 +372,7 @@ impl Renderer {
             return false;
         }
         if !self.tiled()
-            || self.projected.is_some()
+            || self.projection.is_active()
             || self.export.is_some()
             || self.queries_enabled
             || !self.paint_transitions.is_empty()
@@ -357,12 +404,7 @@ impl Renderer {
         let Some(stop) = stop.filter(|i| *i > 0) else { return false };
         // Another renderer may have started since this draw reserved its frame.
         // Never allocate a second waiting output or queue behind the first one.
-        let reservation = self
-            .output_space
-            .as_mut()
-            .and_then(std::cell::OnceCell::get_mut)
-            .and_then(|space| space.reservation.take())
-            .or_else(OutputReservation::acquire);
+        let reservation = self.output_space.take_reservation().or_else(OutputReservation::acquire);
         let Some(reservation) = reservation else { return false };
         self.render_inner(None, None, None, Some((stop, reservation))).is_ok() && self.kept.prepared.is_some()
     }
@@ -401,7 +443,7 @@ mod tests {
                 _reservation: OutputReservation::acquire().unwrap(),
             });
             r.kept.pan = Some(Box::new(PanBackground { stop: 0, pixels: vec![[0; 4]], pending: None }));
-            r.kept.fade = Some(Box::new((0, vec![[0; 4]])));
+            r.kept.fade = Some(Box::new(FadeBackground { stop: 0, pixels: vec![[0; 4]], queries: Vec::new() }));
             r.kept.settle(frame());
             r.change_pixels(change);
             let KeptPixels { prepared, pan, fade, retained } = &r.kept;

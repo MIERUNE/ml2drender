@@ -304,42 +304,119 @@ impl CompiledSource {
     }
 }
 
+/// Exact inputs used to build a cached backfilled DEM tile:
+/// `(data_id, neighbor_data_ids_in_8_directions, identity_projection, direct_warp)`.
+pub(crate) type DemTileKey = (TileId, [Option<TileId>; 8], bool, bool);
+
+/// Decoded tile cache shared by tiled sources (`Vector`, `Raster`, `RasterDem`).
+#[derive(Default)]
+pub(crate) struct TileCache {
+    /// Decoded tiles; `None` when the host could not fetch (or decode) it.
+    pub(crate) tiles: HashMap<TileId, Option<TileData>>,
+    /// Other density of a `{ratio}` source. Both variants age with the same tile ID.
+    pub(crate) other_density: HashMap<TileId, Option<TileData>>,
+    /// Expired tiles, likewise used until replaced. May name tiles that are no longer kept.
+    pub(crate) stale_tiles: hash::HashSet<TileId>,
+    /// The latest `Renderer::clock` each data tile was needed or provided at.
+    pub(crate) last_used: std::cell::RefCell<HashMap<TileId, u64>>,
+}
+
+impl TileCache {
+    fn clear(&mut self) {
+        self.tiles.clear();
+        self.other_density.clear();
+        self.stale_tiles.clear();
+        self.last_used.get_mut().clear();
+    }
+
+    fn expire(&mut self) {
+        self.stale_tiles = self.tiles.keys().chain(self.other_density.keys()).copied().collect();
+    }
+
+    fn evict(&mut self, keep_since: u64) -> hash::HashSet<TileId> {
+        let evicted = evict_old(self.last_used.get_mut(), keep_since);
+        if !evicted.is_empty() {
+            self.tiles.retain(|id, _| !evicted.contains(id));
+            self.other_density.retain(|id, _| !evicted.contains(id));
+            self.stale_tiles.retain(|id| !evicted.contains(id));
+        }
+        evicted
+    }
+}
+
+/// Vector tile slices and layer buckets shared by `Vector` and `GeoJson` sources.
+#[derive(Default)]
+pub(crate) struct VectorCache {
+    /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
+    /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
+    /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
+    pub(crate) vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>,
+    /// Layer buckets by `(data tile, canonical tile, overscaled zoom)`, kept across views.
+    pub(crate) buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
+}
+
+impl VectorCache {
+    fn clear(&mut self) {
+        self.vector_layers.get_mut().clear();
+        self.buckets.get_mut().clear();
+    }
+
+    fn retain_buckets(&mut self, keep: &mut dyn FnMut(&render::BucketKey) -> bool) {
+        self.buckets.get_mut().retain(|_, buckets| {
+            buckets.borrow_mut().retain(|k, _| keep(k));
+            !buckets.borrow().is_empty()
+        });
+    }
+}
+
+/// Kind-specific caches owned by a [`Source`].
+///
+/// Separates tiled, vector, GeoJSON, and DEM caches by [`SourceKind`] so impossible kind/cache
+/// combinations are unrepresentable and non-vector sources do not carry unused hash maps or DEM
+/// parameters.
+pub(crate) enum SourceStorage {
+    Vector {
+        tiled: TileCache,
+        vector: VectorCache,
+        /// A hot parent can supply many distinct overzoom children. Age those slices separately.
+        slice_last_used: std::cell::RefCell<HashMap<(TileId, TileId), u64>>,
+        /// Whether tiles keep every source layer, not only the style's (once exported).
+        all_layers: bool,
+        /// Zoom bounds and property reads by MVT layer.
+        requirements: Rc<HashMap<String, LayerRequirements>>,
+    },
+    GeoJson {
+        /// The latest `Renderer::clock` each canonical tile was needed at.
+        last_used: std::cell::RefCell<HashMap<TileId, u64>>,
+        vector: VectorCache,
+        /// Per-tile `(world, row)` ordinal tables for large edited GeoJSON tiles (enabling O(log N)
+        /// in-place tile patching without adding any memory to static or cold renders).
+        geojson_tile_rows: std::cell::RefCell<HashMap<TileId, Vec<(u8, usize)>>>,
+    },
+    Raster {
+        tiled: TileCache,
+    },
+    RasterDem {
+        tiled: TileCache,
+        factors: [f64; 4],
+        /// Backfilled DEM tiles (with lazily prepared hillshade slopes) by `(canonical_tile, wrap)`.
+        dem_tiles: std::cell::RefCell<HashMap<(TileId, i32), (DemTileKey, Rc<render::dem::DemTile>)>>,
+    },
+    None,
+}
+
 pub(crate) struct Source {
     pub(crate) attribution: Option<Rc<str>>,
     #[cfg(feature = "render-tests")]
     pub(crate) paused_cover: Option<Vec<crate::tile::RenderTile>>,
     pub(crate) kind: SourceKind,
-    pub(crate) dem_factors: [f64; 4],
     pub(crate) data: Data,
     /// The remote TileJSON or GeoJSON document this source started as. `set_style` recognizes
     /// unchanged TileJSON sources by it, and `expire` requests it again.
     pub(crate) origin: Option<(String, PendingConfig)>,
     /// Whether the document at `origin`, or the image, has expired. It is used until replaced.
     pub(crate) stale: bool,
-    /// Expired tiles, likewise used until replaced. May name tiles that are no longer kept.
-    pub(crate) stale_tiles: hash::HashSet<TileId>,
-    /// Decoded tiles; `None` when the host could not fetch (or decode) it.
-    pub(crate) tiles: HashMap<TileId, Option<TileData>>,
-    /// Other density of a {ratio} source. Both variants age with the same tile ID.
-    pub(crate) other_density: HashMap<TileId, Option<TileData>>,
-    /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
-    /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
-    /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
-    pub(crate) vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>,
-    /// Per-tile `(world, row)` ordinal tables for large edited GeoJSON tiles (enabling O(log N)
-    /// in-place tile patching without adding any memory to static or cold renders).
-    pub(crate) geojson_tile_rows: std::cell::RefCell<HashMap<TileId, Vec<(u8, usize)>>>,
-    /// Layer buckets by (data tile, canonical tile, overscaled zoom), kept across views.
-    pub(crate) buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
-    /// The latest `Renderer::clock` each data tile (GeoJSON: canonical tile) was needed or
-    /// provided at.
-    pub(crate) last_used: std::cell::RefCell<HashMap<TileId, u64>>,
-    /// A hot parent can supply many distinct overzoom children. Age those slices separately.
-    pub(crate) slice_last_used: std::cell::RefCell<HashMap<(TileId, TileId), u64>>,
-    /// Whether tiles keep every source layer, not only the style's (once exported).
-    pub(crate) all_layers: bool,
-    /// Zoom bounds and property reads by MVT layer.
-    pub(crate) requirements: Rc<HashMap<String, LayerRequirements>>,
+    pub(crate) storage: SourceStorage,
 }
 
 pub(crate) fn property_keys_cover(old: &PropertyKeys, new: &PropertyKeys) -> bool {
@@ -363,25 +440,243 @@ impl Source {
             Data::Pending(url, config) => Some((url.clone(), config.clone())),
             _ => None,
         };
+        let storage = match def.kind {
+            SourceKind::Vector => SourceStorage::Vector {
+                tiled: TileCache::default(),
+                vector: VectorCache::default(),
+                slice_last_used: Default::default(),
+                all_layers: false,
+                requirements: def.requirements,
+            },
+            SourceKind::GeoJson => SourceStorage::GeoJson {
+                last_used: Default::default(),
+                vector: VectorCache::default(),
+                geojson_tile_rows: Default::default(),
+            },
+            SourceKind::Raster => SourceStorage::Raster { tiled: TileCache::default() },
+            SourceKind::RasterDem => SourceStorage::RasterDem {
+                tiled: TileCache::default(),
+                factors: def.dem_factors,
+                dem_tiles: Default::default(),
+            },
+            SourceKind::Image | SourceKind::Unsupported => SourceStorage::None,
+        };
         Self {
             #[cfg(feature = "render-tests")]
             paused_cover: None,
             kind: def.kind,
-            dem_factors: def.dem_factors,
             attribution: def.attribution,
             data: def.data,
             origin,
             stale: false,
-            stale_tiles: Default::default(),
-            requirements: def.requirements,
-            tiles: HashMap::default(),
-            other_density: HashMap::default(),
-            vector_layers: Default::default(),
-            geojson_tile_rows: Default::default(),
-            buckets: Default::default(),
-            last_used: Default::default(),
-            slice_last_used: Default::default(),
-            all_layers: false,
+            storage,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tiled(&self) -> Option<&TileCache> {
+        match &self.storage {
+            SourceStorage::Vector { tiled, .. }
+            | SourceStorage::Raster { tiled }
+            | SourceStorage::RasterDem { tiled, .. } => Some(tiled),
+            SourceStorage::GeoJson { .. } | SourceStorage::None => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tiled_mut(&mut self) -> Option<&mut TileCache> {
+        match &mut self.storage {
+            SourceStorage::Vector { tiled, .. }
+            | SourceStorage::Raster { tiled }
+            | SourceStorage::RasterDem { tiled, .. } => Some(tiled),
+            SourceStorage::GeoJson { .. } | SourceStorage::None => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tiles(&self) -> Option<&HashMap<TileId, Option<TileData>>> {
+        self.tiled().map(|t| &t.tiles)
+    }
+
+    #[inline]
+    pub(crate) fn tile(&self, id: &TileId) -> Option<&Option<TileData>> {
+        self.tiles().and_then(|tiles| tiles.get(id))
+    }
+
+    #[inline]
+    pub(crate) fn vector_cache(&self) -> Option<&VectorCache> {
+        match &self.storage {
+            SourceStorage::Vector { vector, .. } | SourceStorage::GeoJson { vector, .. } => Some(vector),
+            SourceStorage::Raster { .. } | SourceStorage::RasterDem { .. } | SourceStorage::None => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn vector_cache_mut(&mut self) -> Option<&mut VectorCache> {
+        match &mut self.storage {
+            SourceStorage::Vector { vector, .. } | SourceStorage::GeoJson { vector, .. } => Some(vector),
+            SourceStorage::Raster { .. } | SourceStorage::RasterDem { .. } | SourceStorage::None => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn buckets(
+        &self,
+    ) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>> {
+        self.vector_cache().map(|v| &v.buckets)
+    }
+
+    #[inline]
+    pub(crate) fn buckets_mut(&mut self) -> Option<&mut HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>> {
+        self.vector_cache_mut().map(|v| v.buckets.get_mut())
+    }
+
+    #[inline]
+    pub(crate) fn vector_layers(&self) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>> {
+        self.vector_cache().map(|v| &v.vector_layers)
+    }
+
+    #[inline]
+    pub(crate) fn dem_factors(&self) -> [f64; 4] {
+        match &self.storage {
+            SourceStorage::RasterDem { factors, .. } => *factors,
+            _ => [1., 1., 1., 0.],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dem_tiles(
+        &self,
+    ) -> Option<&std::cell::RefCell<HashMap<(TileId, i32), (DemTileKey, Rc<render::dem::DemTile>)>>> {
+        match &self.storage {
+            SourceStorage::RasterDem { dem_tiles, .. } => Some(dem_tiles),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn all_layers(&self) -> bool {
+        matches!(self.storage, SourceStorage::Vector { all_layers: true, .. })
+    }
+
+    #[inline]
+    pub(crate) fn requirements(&self) -> Option<&Rc<HashMap<String, LayerRequirements>>> {
+        match &self.storage {
+            SourceStorage::Vector { requirements, .. } => Some(requirements),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn requirements_mut(&mut self) -> Option<&mut Rc<HashMap<String, LayerRequirements>>> {
+        match &mut self.storage {
+            SourceStorage::Vector { requirements, .. } => Some(requirements),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn last_used(&self) -> Option<&std::cell::RefCell<HashMap<TileId, u64>>> {
+        match &self.storage {
+            SourceStorage::Vector { tiled, .. }
+            | SourceStorage::Raster { tiled }
+            | SourceStorage::RasterDem { tiled, .. } => Some(&tiled.last_used),
+            SourceStorage::GeoJson { last_used, .. } => Some(last_used),
+            SourceStorage::None => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn stamp_used(&self, id: TileId, clock: u64) {
+        if let Some(last_used) = self.last_used() {
+            stamp(&mut last_used.borrow_mut(), id, clock);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn stamp_slice_used(&self, data: TileId, canonical: TileId, clock: u64) {
+        if let SourceStorage::Vector { slice_last_used, .. } = &self.storage {
+            stamp(&mut slice_last_used.borrow_mut(), (data, canonical), clock);
+        }
+    }
+
+    /// Look up or slice a canonical GeoJSON tile, updating its row ordinal cache in lockstep.
+    pub(crate) fn cached_geojson_layers(&self, index: &geojson::GeoJsonIndex, canonical: TileId) -> VectorLayers {
+        let SourceStorage::GeoJson { vector, geojson_tile_rows, .. } = &self.storage else {
+            unreachable!("GeoJson data requires GeoJson source storage");
+        };
+        vector
+            .vector_layers
+            .borrow_mut()
+            .entry((canonical, canonical, false))
+            .or_insert_with(|| {
+                let (layer, rows) = index.tile_with_rows(canonical.z, canonical.x, canonical.y);
+                if let Some(rows) = rows {
+                    geojson_tile_rows.borrow_mut().insert(canonical, rows);
+                } else {
+                    geojson_tile_rows.borrow_mut().remove(&canonical);
+                }
+                VectorLayers::Ready(Arc::new(vec![layer]))
+            })
+            .clone()
+    }
+
+    /// Apply an incremental GeoJSON update to cached tiles and drop affected layer buckets.
+    pub(crate) fn apply_geojson_update(
+        &mut self,
+        update: geojson::Update,
+        max_dirty_changes: usize,
+    ) -> (geojson::Dirty, Vec<(TileId, usize)>, bool) {
+        let Data::GeoJson { index, .. } = &mut self.data else { unreachable!() };
+        let index = Rc::make_mut(index);
+        let dirty = index.commit_update(update);
+        let mut patched: Vec<(TileId, usize)> = Vec::new();
+        let mut all_dirty =
+            dirty.had_removals() || dirty.changed_rows().is_empty() || dirty.changed_rows().len() > max_dirty_changes;
+        if let SourceStorage::GeoJson { vector, geojson_tile_rows, .. } = &mut self.storage {
+            let vector_layers = vector.vector_layers.get_mut();
+            let tile_rows = geojson_tile_rows.get_mut();
+            vector_layers.retain(|&(_, t, _), layers| {
+                if !dirty.touches(t) {
+                    return true;
+                }
+                if !all_dirty
+                    && let Some(ordinals) = tile_rows.get(&t)
+                    && let VectorLayers::Ready(arc) = layers
+                    && let Some(layer) = Arc::make_mut(arc).first_mut()
+                    && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
+                {
+                    return true;
+                }
+                tile_rows.remove(&t);
+                all_dirty = true;
+                false
+            });
+            vector.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
+        }
+        (dirty, patched, all_dirty)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slice_last_used(&self) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId), u64>>> {
+        match &self.storage {
+            SourceStorage::Vector { slice_last_used, .. } => Some(slice_last_used),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn geojson_tile_rows(&self) -> Option<&std::cell::RefCell<HashMap<TileId, Vec<(u8, usize)>>>> {
+        match &self.storage {
+            SourceStorage::GeoJson { geojson_tile_rows, .. } => Some(geojson_tile_rows),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_all_layers(&mut self, all_layers: bool) {
+        if let SourceStorage::Vector { all_layers: slot, .. } = &mut self.storage {
+            *slot = all_layers;
         }
     }
 
@@ -389,30 +684,40 @@ impl Source {
     /// textures when the source definition is compatible and (for vector tiles) already decoded
     /// every property key required by the new style.
     pub(crate) fn reuse_from(old: Self, def: CompiledSource) -> Self {
-        let same_kind = old.kind == def.kind && old.dem_factors.map(f64::to_bits) == def.dem_factors.map(f64::to_bits);
+        let same_kind =
+            old.kind == def.kind && old.dem_factors().map(f64::to_bits) == def.dem_factors.map(f64::to_bits);
         if !same_kind {
             return Self::from_compiled(def);
         }
         let can_reuse_tiles = def.kind != SourceKind::Vector
-            || old.all_layers
-            || requirements_cover(&old.requirements, &def.requirements);
-        // Slices and buckets are always built again.
-        let reuse_tiles = |def: CompiledSource| {
-            let next = Self::from_compiled(def);
+            || old.all_layers()
+            || old.requirements().is_some_and(|req| requirements_cover(req, &def.requirements));
+        // Slices, buckets and backfilled DEM tiles are always built again.
+        let reuse_tiles = |old_storage: SourceStorage, def: CompiledSource| {
+            let mut next = Self::from_compiled(def);
             if !can_reuse_tiles {
                 return next;
             }
-            Self {
-                stale_tiles: old.stale_tiles,
-                tiles: old.tiles,
-                other_density: old.other_density,
-                last_used: old.last_used,
-                all_layers: old.all_layers,
-                ..next
+            match (old_storage, &mut next.storage) {
+                (
+                    SourceStorage::Vector { tiled, all_layers, .. },
+                    SourceStorage::Vector { tiled: next_tiled, all_layers: next_all, .. },
+                ) => {
+                    *next_tiled = tiled;
+                    *next_all = all_layers;
+                }
+                (SourceStorage::Raster { tiled }, SourceStorage::Raster { tiled: next_tiled })
+                | (SourceStorage::RasterDem { tiled, .. }, SourceStorage::RasterDem { tiled: next_tiled, .. }) => {
+                    *next_tiled = tiled;
+                }
+                _ => {}
             }
+            next
         };
         match (old.data, &def.data) {
-            (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.origin.is_none() && old_tj == *new_tj => reuse_tiles(def),
+            (Data::Tiled(old_tj), Data::Tiled(new_tj)) if old.origin.is_none() && old_tj == *new_tj => {
+                reuse_tiles(old.storage, def)
+            }
             (old_data @ Data::Tiled(_), Data::Pending(new_url, PendingConfig::TileJson(new_ov)))
                 if old.origin.as_ref().is_some_and(|(u, config)| {
                     u == new_url && matches!(config, PendingConfig::TileJson(ov) if ov == new_ov)
@@ -423,7 +728,7 @@ impl Source {
                     attribution: old.attribution,
                     origin: old.origin,
                     stale: old.stale,
-                    ..reuse_tiles(def)
+                    ..reuse_tiles(old.storage, def)
                 }
             }
             (Data::Image { url: old_url, texture: Some(tex), .. }, Data::Image { url: new_url, coordinates, .. })
@@ -455,32 +760,54 @@ impl Source {
 
     /// Drop the tiles, in both densities, and everything built from them.
     pub(crate) fn clear_tiles(&mut self) {
-        self.tiles.clear();
-        self.other_density.clear();
-        self.stale_tiles.clear();
-        self.last_used.get_mut().clear();
-        self.clear_derived();
+        match &mut self.storage {
+            SourceStorage::Vector { tiled, vector, slice_last_used, .. } => {
+                tiled.clear();
+                vector.clear();
+                slice_last_used.get_mut().clear();
+            }
+            SourceStorage::GeoJson { last_used, vector, geojson_tile_rows } => {
+                last_used.get_mut().clear();
+                vector.clear();
+                geojson_tile_rows.get_mut().clear();
+            }
+            SourceStorage::Raster { tiled } => tiled.clear(),
+            SourceStorage::RasterDem { tiled, dem_tiles, .. } => {
+                tiled.clear();
+                dem_tiles.get_mut().clear();
+            }
+            SourceStorage::None => {}
+        }
     }
 
-    /// Drop what is built from the tiles: slices, GeoJSON row indices, and layer buckets.
+    /// Drop what is built from the tiles: slices, GeoJSON row indices, DEM tiles, and layer buckets.
     pub(crate) fn clear_derived(&mut self) {
-        self.vector_layers.get_mut().clear();
-        self.geojson_tile_rows.get_mut().clear();
-        self.slice_last_used.get_mut().clear();
-        self.buckets.get_mut().clear();
+        match &mut self.storage {
+            SourceStorage::Vector { vector, slice_last_used, .. } => {
+                vector.clear();
+                slice_last_used.get_mut().clear();
+            }
+            SourceStorage::GeoJson { vector, geojson_tile_rows, .. } => {
+                vector.clear();
+                geojson_tile_rows.get_mut().clear();
+            }
+            SourceStorage::RasterDem { dem_tiles, .. } => dem_tiles.get_mut().clear(),
+            SourceStorage::Raster { .. } | SourceStorage::None => {}
+        }
     }
 
     /// Drop cached layer buckets while keeping decoded tiles and slices.
     pub(crate) fn clear_buckets(&mut self) {
-        self.buckets.get_mut().clear();
+        if let Some(buckets) = self.buckets_mut() {
+            buckets.clear();
+        }
     }
 
     /// Retain only layer buckets matching `keep`, dropping tile entries that become empty.
     pub(crate) fn retain_buckets(&mut self, keep: &mut dyn FnMut(&render::BucketKey) -> bool) {
-        self.buckets.get_mut().retain(|_, buckets| {
-            buckets.borrow_mut().retain(|k, _| keep(k));
-            !buckets.borrow().is_empty()
-        });
+        if let Some(vector) = self.vector_cache_mut() {
+            vector.retain_buckets(keep);
+        }
     }
 
     /// Drop cached symbol buckets while keeping other layer buckets and decoded tiles.
@@ -488,24 +815,41 @@ impl Source {
         self.retain_buckets(&mut |key| !matches!(key, render::BucketKey::Symbol { .. }));
     }
 
-    /// Drop all derived caches (slices, GeoJSON row indices, layer buckets) built from data tile `tile`.
+    /// Drop all derived caches (slices, GeoJSON row indices, DEM tiles, layer buckets) built from data tile `tile`.
     pub(crate) fn invalidate_tile_derived(&mut self, tile: TileId) {
-        self.slice_last_used.get_mut().retain(|&(data, _), _| data != tile);
-        self.vector_layers.get_mut().retain(|&(data, _, _), _| data != tile);
-        self.geojson_tile_rows.get_mut().remove(&tile);
-        self.buckets.get_mut().retain(|&(data, _, _), _| data != tile);
+        match &mut self.storage {
+            SourceStorage::Vector { vector, slice_last_used, .. } => {
+                slice_last_used.get_mut().retain(|&(data, _), _| data != tile);
+                vector.vector_layers.get_mut().retain(|&(data, _, _), _| data != tile);
+                vector.buckets.get_mut().retain(|&(data, _, _), _| data != tile);
+            }
+            SourceStorage::GeoJson { vector, geojson_tile_rows, .. } => {
+                vector.vector_layers.get_mut().retain(|&(data, _, _), _| data != tile);
+                geojson_tile_rows.get_mut().remove(&tile);
+                vector.buckets.get_mut().retain(|&(data, _, _), _| data != tile);
+            }
+            SourceStorage::RasterDem { dem_tiles, .. } => {
+                // A refreshed or newly provided DEM tile can supply the 2px border of any neighbor.
+                dem_tiles.get_mut().clear();
+            }
+            SourceStorage::Raster { .. } | SourceStorage::None => {}
+        }
     }
 
     /// Mark every resident tile (across both densities) as expired so the next render refetches it.
     pub(crate) fn expire_tiles(&mut self) {
-        self.stale_tiles = self.tiles.keys().chain(self.other_density.keys()).copied().collect();
+        if let Some(tiled) = self.tiled_mut() {
+            tiled.expire();
+        }
     }
 
     /// Ensure a vector source decodes all source layers (needed for tile export). Returns `true`
     /// when previously filtered tiles had to be dropped.
     pub(crate) fn enable_all_layers(&mut self) -> bool {
-        if self.kind == SourceKind::Vector && !self.all_layers {
-            self.all_layers = true;
+        if let SourceStorage::Vector { all_layers, .. } = &mut self.storage
+            && !*all_layers
+        {
+            *all_layers = true;
             self.clear_tiles();
             true
         } else {
@@ -517,7 +861,9 @@ impl Source {
     /// source. Returns `true` when this source is a raster that swapped densities.
     pub(crate) fn swap_density(&mut self) -> bool {
         if matches!(&self.data, Data::Tiled(tj) if tj.uses_ratio) {
-            std::mem::swap(&mut self.tiles, &mut self.other_density);
+            if let Some(tiled) = self.tiled_mut() {
+                std::mem::swap(&mut tiled.tiles, &mut tiled.other_density);
+            }
             self.clear_derived();
             self.kind == SourceKind::Raster
         } else {
@@ -528,56 +874,106 @@ impl Source {
     /// Drop cached tiles and derived data to free memory, optionally keeping one hot vector parent
     /// tile from the current frame (`clock`).
     pub(crate) fn trim_for_memory(&mut self, keep_parent: bool, clock: u64) {
-        let slices = self.slice_last_used.get_mut();
-        // Break ties deterministically when a view spans several parents.
-        let parent = if keep_parent {
-            slices
-                .iter()
-                .filter(|&(&(id, _), &ticket)| {
-                    ticket == clock && matches!(self.tiles.get(&id), Some(Some(TileData::Vector(_))))
-                })
-                .map(|(&(id, _), _)| id)
-                .min()
-        } else {
-            None
-        };
-        self.other_density.clear();
-        self.tiles.retain(|id, _| Some(*id) == parent);
-        self.stale_tiles.retain(|id| Some(*id) == parent);
-        self.last_used.get_mut().retain(|id, _| Some(*id) == parent);
-        self.clear_derived();
+        match &mut self.storage {
+            SourceStorage::Vector { tiled, vector, slice_last_used, .. } => {
+                // Break ties deterministically when a view spans several parents.
+                let parent = if keep_parent {
+                    slice_last_used
+                        .get_mut()
+                        .iter()
+                        .filter(|&(&(id, _), &ticket)| {
+                            ticket == clock && matches!(tiled.tiles.get(&id), Some(Some(TileData::Vector(_))))
+                        })
+                        .map(|(&(id, _), _)| id)
+                        .min()
+                } else {
+                    None
+                };
+                tiled.other_density.clear();
+                tiled.tiles.retain(|id, _| Some(*id) == parent);
+                tiled.stale_tiles.retain(|id| Some(*id) == parent);
+                tiled.last_used.get_mut().retain(|id, _| Some(*id) == parent);
+                vector.clear();
+                slice_last_used.get_mut().clear();
+            }
+            SourceStorage::GeoJson { last_used, vector, geojson_tile_rows } => {
+                last_used.get_mut().clear();
+                vector.clear();
+                geojson_tile_rows.get_mut().clear();
+            }
+            SourceStorage::Raster { tiled } => tiled.clear(),
+            SourceStorage::RasterDem { tiled, dem_tiles, .. } => {
+                tiled.clear();
+                dem_tiles.get_mut().clear();
+            }
+            SourceStorage::None => {}
+        }
     }
 
     /// Evict least recently used tiles and overzoom slices older than `keep_since` beyond
     /// `MAX_CACHED_TILES`, together with all derived caches built from them.
     pub(crate) fn evict(&mut self, keep_since: u64) {
-        let evicted = evict_old(self.last_used.get_mut(), keep_since);
-        let slices = self.slice_last_used.get_mut();
-        if !evicted.is_empty() {
-            self.tiles.retain(|id, _| !evicted.contains(id));
-            self.other_density.retain(|id, _| !evicted.contains(id));
-            self.stale_tiles.retain(|id| !evicted.contains(id));
-            slices.retain(|(data, _), _| !evicted.contains(data));
-        }
-        // A child can own a full set of geometry buckets even when
-        // every child uses the same cached parent tile.
-        let expired = evict_old(slices, keep_since);
-        #[cfg(test)]
-        cache_profile::record(|c| c.tile_evictions += evicted.len());
-        if evicted.is_empty() && expired.is_empty() {
-            return;
-        }
-        let keep = |data, tile| !evicted.contains(&data) && !expired.contains(&(data, tile));
-        self.vector_layers.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
-        self.geojson_tile_rows.get_mut().retain(|&tile, _| keep(tile, tile));
-        self.buckets.get_mut().retain(|&(data, tile, _), _buckets| {
-            let retain = keep(data, tile);
-            #[cfg(test)]
-            if !retain {
-                cache_profile::record(|c| c.bucket_evictions += _buckets.borrow().len());
+        match &mut self.storage {
+            SourceStorage::Vector { tiled, vector, slice_last_used, .. } => {
+                let evicted = tiled.evict(keep_since);
+                let slices = slice_last_used.get_mut();
+                if !evicted.is_empty() {
+                    slices.retain(|(data, _), _| !evicted.contains(data));
+                }
+                // A child can own a full set of geometry buckets even when
+                // every child uses the same cached parent tile.
+                let expired = evict_old(slices, keep_since);
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += evicted.len());
+                if evicted.is_empty() && expired.is_empty() {
+                    return;
+                }
+                let keep = |data, tile| !evicted.contains(&data) && !expired.contains(&(data, tile));
+                vector.vector_layers.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
+                vector.buckets.get_mut().retain(|&(data, tile, _), _buckets| {
+                    let retain = keep(data, tile);
+                    #[cfg(test)]
+                    if !retain {
+                        cache_profile::record(|c| c.bucket_evictions += _buckets.borrow().len());
+                    }
+                    retain
+                });
             }
-            retain
-        });
+            SourceStorage::GeoJson { last_used, vector, geojson_tile_rows } => {
+                let evicted = evict_old(last_used.get_mut(), keep_since);
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += evicted.len());
+                if evicted.is_empty() {
+                    return;
+                }
+                vector.vector_layers.get_mut().retain(|&(data, _, _), _| !evicted.contains(&data));
+                geojson_tile_rows.get_mut().retain(|tile, _| !evicted.contains(tile));
+                vector.buckets.get_mut().retain(|&(data, _, _), _buckets| {
+                    let retain = !evicted.contains(&data);
+                    #[cfg(test)]
+                    if !retain {
+                        cache_profile::record(|c| c.bucket_evictions += _buckets.borrow().len());
+                    }
+                    retain
+                });
+            }
+            SourceStorage::Raster { tiled } => {
+                let _evicted = tiled.evict(keep_since);
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += _evicted.len());
+            }
+            SourceStorage::RasterDem { tiled, dem_tiles, .. } => {
+                let evicted = tiled.evict(keep_since);
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += evicted.len());
+                if !evicted.is_empty() {
+                    dem_tiles.get_mut().retain(|_, ((data, neighbors, _, _), _)| {
+                        !evicted.contains(data) && !neighbors.iter().flatten().any(|n| evicted.contains(n))
+                    });
+                }
+            }
+            SourceStorage::None => {}
+        }
     }
 }
 
@@ -621,14 +1017,16 @@ mod tests {
     }
 
     fn populate_tile(src: &mut Source, data: TileId, child: TileId, clock: u64) {
-        src.tiles.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
-        src.other_density.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
-        src.stale_tiles.insert(data);
-        src.vector_layers.get_mut().insert((data, child, false), VectorLayers::Ready(Arc::new(Vec::new())));
-        src.geojson_tile_rows.get_mut().insert(data, vec![(0, 1)]);
-        src.buckets.get_mut().insert((data, child, child.z), Rc::new(std::cell::RefCell::new(HashMap::default())));
-        stamp(src.last_used.get_mut(), data, clock);
-        stamp(src.slice_last_used.get_mut(), (data, child), clock);
+        let SourceStorage::Vector { tiled, vector, slice_last_used, .. } = &mut src.storage else {
+            panic!("expected Vector storage");
+        };
+        tiled.tiles.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
+        tiled.other_density.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
+        tiled.stale_tiles.insert(data);
+        vector.vector_layers.get_mut().insert((data, child, false), VectorLayers::Ready(Arc::new(Vec::new())));
+        vector.buckets.get_mut().insert((data, child, child.z), Rc::new(std::cell::RefCell::new(HashMap::default())));
+        stamp(tiled.last_used.get_mut(), data, clock);
+        stamp(slice_last_used.get_mut(), (data, child), clock);
     }
 
     #[test]
@@ -642,26 +1040,24 @@ mod tests {
         populate_tile(&mut src, b, b_child, 2);
 
         src.invalidate_tile_derived(a);
-        assert!(src.tiles.contains_key(&a) && src.tiles.contains_key(&b));
-        assert!(!src.vector_layers.get_mut().contains_key(&(a, a_child, false)));
-        assert!(src.vector_layers.get_mut().contains_key(&(b, b_child, false)));
-        assert!(!src.geojson_tile_rows.get_mut().contains_key(&a));
-        assert!(src.geojson_tile_rows.get_mut().contains_key(&b));
-        assert!(!src.slice_last_used.get_mut().contains_key(&(a, a_child)));
-        assert!(src.slice_last_used.get_mut().contains_key(&(b, b_child)));
-        assert!(!src.buckets.get_mut().contains_key(&(a, a_child, a_child.z)));
-        assert!(src.buckets.get_mut().contains_key(&(b, b_child, b_child.z)));
+        assert!(src.tiles().unwrap().contains_key(&a) && src.tiles().unwrap().contains_key(&b));
+        assert!(!src.vector_layers().unwrap().borrow().contains_key(&(a, a_child, false)));
+        assert!(src.vector_layers().unwrap().borrow().contains_key(&(b, b_child, false)));
+        assert!(!src.slice_last_used().unwrap().borrow().contains_key(&(a, a_child)));
+        assert!(src.slice_last_used().unwrap().borrow().contains_key(&(b, b_child)));
+        assert!(!src.buckets().unwrap().borrow().contains_key(&(a, a_child, a_child.z)));
+        assert!(src.buckets().unwrap().borrow().contains_key(&(b, b_child, b_child.z)));
 
         assert!(src.enable_all_layers());
         assert!(!src.enable_all_layers());
-        assert!(src.tiles.is_empty());
-        assert!(src.other_density.is_empty());
-        assert!(src.stale_tiles.is_empty());
-        assert!(src.last_used.get_mut().is_empty());
-        assert!(src.slice_last_used.get_mut().is_empty());
-        assert!(src.vector_layers.get_mut().is_empty());
-        assert!(src.geojson_tile_rows.get_mut().is_empty());
-        assert!(src.buckets.get_mut().is_empty());
+        let tiled = src.tiled().unwrap();
+        assert!(tiled.tiles.is_empty());
+        assert!(tiled.other_density.is_empty());
+        assert!(tiled.stale_tiles.is_empty());
+        assert!(tiled.last_used.borrow().is_empty());
+        assert!(src.slice_last_used().unwrap().borrow().is_empty());
+        assert!(src.vector_layers().unwrap().borrow().is_empty());
+        assert!(src.buckets().unwrap().borrow().is_empty());
     }
 
     #[test]
@@ -685,6 +1081,37 @@ mod tests {
         );
         let next = Source::reuse_from(old, raster_def);
         assert_eq!(next.kind, SourceKind::Raster);
-        assert!(next.tiles.is_empty() && next.stale_tiles.is_empty() && next.last_used.borrow().is_empty());
+        let tiled = next.tiled().unwrap();
+        assert!(tiled.tiles.is_empty() && tiled.stale_tiles.is_empty() && tiled.last_used.borrow().is_empty());
+        assert!(next.vector_cache().is_none() && next.dem_tiles().is_none() && next.requirements().is_none());
+    }
+
+    #[test]
+    fn source_storage_matches_source_kind() {
+        let make = |spec: J| {
+            let (def, _) =
+                CompiledSource::from_source(VmSource::from_json(spec), false, &crate::symbol::is_supported_script);
+            Source::from_compiled(def)
+        };
+        let vector = make(json!({"type": "vector", "tiles": ["https://example.test/{z}/{x}/{y}.pbf"]}));
+        assert!(vector.tiled().is_some() && vector.vector_cache().is_some() && vector.requirements().is_some());
+        assert!(vector.dem_tiles().is_none() && vector.geojson_tile_rows().is_none());
+
+        let geojson = make(json!({"type": "geojson", "data": {"type": "FeatureCollection", "features": []}}));
+        assert!(geojson.tiled().is_none() && geojson.vector_cache().is_some() && geojson.geojson_tile_rows().is_some());
+        assert!(geojson.last_used().is_some() && geojson.dem_tiles().is_none());
+
+        let raster = make(json!({"type": "raster", "tiles": ["https://example.test/{z}/{x}/{y}.png"]}));
+        assert!(raster.tiled().is_some() && raster.vector_cache().is_none() && raster.dem_tiles().is_none());
+
+        let dem = make(json!({"type": "raster-dem", "tiles": ["https://example.test/{z}/{x}/{y}.png"]}));
+        assert!(dem.tiled().is_some() && dem.dem_tiles().is_some() && dem.vector_cache().is_none());
+
+        let image = make(json!({
+            "type": "image",
+            "url": "https://example.test/img.png",
+            "coordinates": [[0, 1], [1, 1], [1, 0], [0, 0]]
+        }));
+        assert!(image.tiled().is_none() && image.vector_cache().is_none() && image.last_used().is_none());
     }
 }

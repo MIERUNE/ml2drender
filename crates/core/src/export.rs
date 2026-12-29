@@ -150,10 +150,10 @@ impl Renderer {
         if let Some(id) = source {
             let src = self.sources.get_mut(id).filter(|s| s.kind.is_exportable());
             let src = src.ok_or_else(|| Error::Unsupported(format!("no source {id:?} to export")))?;
-            self.output_space = None;
+            self.output_space.disarm();
             if src.enable_all_layers() {
                 // Decoded with the style's layers only.
-                *self.glyph_plan.get_mut() = None;
+                self.glyphs.invalidate_plan();
             }
         }
         self.export = source.map(String::from);
@@ -173,7 +173,7 @@ impl Renderer {
     /// the current view).
     pub fn export_tile(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {
         let Some(id) = self.export.clone() else { return Err(Error::Unsupported("no export source set".into())) };
-        let Some(ActiveProjection::Projected(_, warp)) = &self.projected else {
+        let Some(ActiveProjection::Projected(_, warp)) = self.projection.active() else {
             return Err(Error::Unsupported("export needs a projected view".into()));
         };
         let warp = Rc::clone(warp);
@@ -210,7 +210,7 @@ impl Renderer {
     /// included); elevation 0 off the map.
     fn export_dem(&self, src: &Source, warp: &reproject::Warp) -> Vec<u8> {
         let resolved = self.resolve(src).0;
-        let dems = self.backfilled_dems(src, &resolved);
+        let dems = self.backfilled_dems(src, &resolved, false);
         // Highest zoom first, for the fallback parents of missing tiles.
         let mut order: Vec<usize> = (0..resolved.len()).filter(|&i| dems[i].is_some()).collect();
         sort_usize_by(&mut order, |a, b| resolved[b].0.canonical.z.cmp(&resolved[a].0.canonical.z));
@@ -229,7 +229,7 @@ impl Renderer {
                 });
                 if let Some((k, x, y)) = found {
                     last = k;
-                    let dem = dems[order[k]].as_ref().unwrap();
+                    let dem = &dems[order[k]].as_ref().unwrap().dem;
                     let d = dem.dim() as f64;
                     elevation = dem.elevation_at(x * d, y * d);
                 }

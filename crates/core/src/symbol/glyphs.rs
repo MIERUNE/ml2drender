@@ -37,6 +37,8 @@ pub struct Glyph {
     pub metrics: Metrics,
     /// Drawn at 48 px per em, with a border twice as wide (`isDoubleResolution`).
     pub double: bool,
+    /// Only stands in for a glyph that has not arrived. See [`Glyphs::reserve`].
+    pub reserved: bool,
 }
 
 fn zigzag(v: u64) -> i64 {
@@ -110,10 +112,24 @@ fn padded_glyph(bytes: &[u8], metrics: Metrics, bw: usize, bh: usize) -> Option<
     for (src, row) in bytes.chunks(bw).zip(bitmap.chunks_exact_mut(stride).skip(2).take(bh)) {
         row[2..2 + src.len()].copy_from_slice(src);
     }
-    Some(Glyph { bitmap, bw, bh, metrics, double: false })
+    Some(Glyph { bitmap, bw, bh, metrics, double: false, reserved: false })
 }
 
 impl Glyph {
+    /// An estimated advance without a bitmap, which reserves room in a preview. See [`Glyphs::reserve`].
+    fn reserved(cp: u32) -> Self {
+        // Ideographs fill the em. Other letters take about half of it.
+        let advance = if cp >= 0x2e80 { 24. } else { 13. };
+        Glyph {
+            bitmap: Vec::new(),
+            bw: 0,
+            bh: 0,
+            metrics: Metrics { advance, ..Default::default() },
+            double: false,
+            reserved: true,
+        }
+    }
+
     pub(super) fn local(sdf: &[u8], metrics: Metrics) -> Option<Self> {
         // Bitmap dimensions include a double-resolution border on both sides.
         let bw = (2. * metrics.width) as usize + 4 * BORDER as usize;
@@ -261,6 +277,8 @@ pub struct Glyphs {
     /// Glyphs [`needs`](Self::needs) took from `cache` (`None`: missing in the font), held here so that
     /// eviction cannot take them back, until [`settle`](Self::settle) moves them to `stacks`.
     taken: RefCell<HashMap<String, HashMap<u32, Option<Rc<Glyph>>>>>,
+    /// The code points [`reserve`](Self::reserve) stands in for.
+    reserved: Vec<(String, Vec<u32>)>,
     #[cfg(feature = "font-faces")]
     pub(super) faces: Option<Box<super::opentype::Faces>>,
     /// Carried over to faces created by later style updates.
@@ -587,6 +605,32 @@ impl Glyphs {
         }
     }
 
+    /// Stand in for the glyphs of `deps` that have not arrived, so that layout keeps the room their
+    /// labels need. Call [`release`](Self::release) after layout.
+    pub(crate) fn reserve(&mut self, deps: &Dependencies) {
+        self.settle();
+        let missing = self.missing_codepoints(self.url.as_deref().unwrap_or(""), deps, Provider::Download);
+        self.settle();
+        for (stack, cps) in missing {
+            let font = self.stacks.entry(stack.clone()).or_default();
+            for &cp in &cps {
+                font.glyphs.entry(cp).or_insert_with(|| Rc::new(Glyph::reserved(cp)));
+            }
+            self.reserved.push((stack, cps));
+        }
+    }
+
+    pub(crate) fn release(&mut self) {
+        for (stack, cps) in self.reserved.drain(..) {
+            let Some(font) = self.stacks.get_mut(&stack) else { continue };
+            for cp in cps {
+                if font.glyphs.get(&cp).is_some_and(|g| g.reserved) {
+                    font.glyphs.remove(&cp);
+                }
+            }
+        }
+    }
+
     pub(super) fn stack(&self, stack: &str) -> Option<&FontStack> {
         self.stacks.get(stack)
     }
@@ -600,7 +644,7 @@ impl Glyphs {
     #[cfg(test)]
     pub fn insert(&mut self, stack: &str, c: char, metrics: Metrics) {
         let cp = c as u32;
-        let glyph = Glyph { bitmap: Vec::new(), bw: 0, bh: 0, double: false, metrics };
+        let glyph = Glyph { bitmap: Vec::new(), bw: 0, bh: 0, double: false, reserved: false, metrics };
         self.stacks.entry(stack.to_string()).or_default().glyphs.insert(cp, Rc::new(glyph));
     }
 }
@@ -698,7 +742,14 @@ mod tests {
         range.looked_up.extend([0xFE8F, 0xFE76]);
         font.glyphs.insert(
             0xFE8F,
-            Rc::new(Glyph { bitmap: vec![], bw: 0, bh: 0, double: false, metrics: Metrics::default() }),
+            Rc::new(Glyph {
+                bitmap: vec![],
+                bw: 0,
+                bh: 0,
+                double: false,
+                reserved: false,
+                metrics: Metrics::default(),
+            }),
         );
         let needs = glyphs.needs(&deps);
         assert_eq!(needs.len(), 1);
