@@ -313,6 +313,11 @@ impl Renderer {
     /// Move the paint transitions to `now_ms`, or end them. A retained frame shows their previous
     /// step, including the last one of a transition that ends now.
     pub(super) fn step_paint_transitions(&mut self, now_ms: Option<f64>) {
+        // The pixels below the symbols show the previous step too. A pan can keep them without a
+        // retained frame.
+        if !self.paint_transitions.animated_layers().is_empty() {
+            self.pan_background = None;
+        }
         let animated = match &self.retained_frame {
             Some(_) => self.paint_transitions.animated_layers().clone(),
             None => Default::default(),
@@ -1534,17 +1539,15 @@ impl Renderer {
                 }
                 if !used_delta {
                     if layer.layer_type() == &LayerType::Symbol {
-                        if let Some(si) = rf.placed.leaders[layer.layout_zoom_group_index()]
-                            && let Some(boxes) = rf.placed.queries.as_ref().and_then(|rows| rows.get(si))
-                        {
-                            let buckets = &rf.placed.layers[si].1;
-                            next_index.begin_layer(layer, viewport_clip);
-                            next_index.symbols(&ctx, (w, h), buckets, boxes, &|bi| {
-                                let (tile, layers, _) = resolved.layers.get(bi)?;
-                                debug_assert_eq!(*tile, buckets[bi].tile);
-                                self.source_layer(src, layer, layers.as_ref())
-                            });
-                        }
+                        self.index_symbols(
+                            &mut next_index,
+                            layer,
+                            &ctx,
+                            src,
+                            resolved,
+                            &rf.placed,
+                            ((w, h), viewport_clip),
+                        );
                     } else {
                         self.index_vector_layer(&mut next_index, layer, &ctx, src, resolved, (w, h));
                     }

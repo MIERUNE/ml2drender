@@ -20,7 +20,7 @@ const style: StyleSpecification = {
 const urls = ['g.json', 'r/0/0/0', 'r/1/0/0', 'r/1/0/1', 'r/1/1/0', 'r/1/1/1'];
 
 export async function checkResourceErrors(
-  init: (style: StyleSpecification, options: InitOptions) => Promise<Pick<MapRenderer, 'renderView'>>,
+  init: (style: StyleSpecification, options: InitOptions) => Promise<Pick<MapRenderer, 'renderView' | 'dispose'>>,
   createSession: (options: InitOptions) => MapSession,
 ) {
   const missing = await (await init(style, { loadResource: async () => null })).renderView(view);
@@ -62,4 +62,43 @@ export async function checkResourceErrors(
     console.warn = warn;
   }
   console.log('ok: unreadable resources');
+
+  // One view needs a single tile, another needs that tile and three more.
+  const signals = new Map<string, AbortSignal>();
+  let started!: () => void;
+  const shared = new Promise<void>(resolve => { started = resolve; });
+  const failure = new Error('tile unavailable');
+  let retry = false;
+  const renderer = await init({
+    version: 8,
+    sources: { v: { type: 'vector', tiles: ['v/{z}/{x}/{y}'] } },
+    layers: [{ id: 'v', type: 'fill', source: 'v', 'source-layer': 'land' }],
+  }, {
+    loadResource: async (url, signal) => {
+      if (retry) return null;
+      assert.ok(signal);
+      assert.ok(!signals.has(url), 'the two views share one download');
+      signals.set(url, signal);
+      if (url === 'v/1/1/1') throw failure;
+      started();
+      return new Promise<never>((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    },
+  });
+  const controller = new AbortController();
+  const sibling = renderer.renderView({ ...view, center: [-90, 60] }, { signal: controller.signal });
+  await shared;
+  await assert.rejects(renderer.renderView(view), error => error === failure);
+  assert.equal(signals.get('v/1/1/1')?.aborted, false, 'the request that already failed is settled');
+  assert.equal(signals.get('v/1/0/0')?.aborted, false, 'the sibling still needs its tile');
+  assert.equal(signals.get('v/1/0/1')?.aborted, true, 'the failed draw released its other tiles');
+  assert.equal(signals.get('v/1/1/0')?.aborted, true);
+  controller.abort();
+  await assert.rejects(sibling, { name: 'AbortError' });
+  assert.equal(signals.get('v/1/0/0')?.aborted, true, 'the failed draw no longer counts as a waiter');
+  retry = true;
+  await renderer.renderView(view);
+  renderer.dispose();
+  console.log('ok: a failed draw releases only its own downloads');
 }

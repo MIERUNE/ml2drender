@@ -169,7 +169,13 @@ final class RenderTests: XCTestCase {
             let calls = Calls()
             let renderer = try MapRenderer(
                 style: remote,
-                loadResource: { await calls.add($0); return $0 == "metadata" ? metadata : tile },
+                loadResource: {
+                    await calls.add($0)
+                    guard $0 == "metadata" else { return tile }
+                    // Long enough for the second render to start, so that the two overlap.
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                    return metadata
+                },
                 cacheTiles: tiles
             )
             async let first = renderer.renderTile(child(0))
@@ -183,6 +189,42 @@ final class RenderTests: XCTestCase {
             XCTAssertEqual(urls.filter { $0 == "t/1/0/0" }.count, parentLoads, "\(tiles)")
             XCTAssertEqual(urls.filter { $0 == "t/1/1/0" }.count, 1, "\(tiles)")
         }
+    }
+
+    func testUnreadableResources() async throws {
+        final class Failures: @unchecked Sendable {
+            private let lock = NSLock()
+            private var list: [ResourceFailure] = []
+            var all: [ResourceFailure] { lock.withLock { list } }
+            func add(_ failure: ResourceFailure) { lock.withLock { list.append(failure) } }
+        }
+        let html: MapRenderer.Loader = { _ in Data("<!doctype html>".utf8) }
+        let view = View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32)
+        let missing = Failures()
+        let expected = try await MapRenderer(style: style, loadResource: { _ in nil }, onResourceError: { missing.add($0) })
+            .renderView(view)
+        XCTAssertEqual(missing.all, [])
+        let silent = try await MapRenderer(style: style, loadResource: html).renderView(view)
+        XCTAssertEqual(silent.data, expected.data)
+
+        let failures = Failures()
+        let reported = try await MapRenderer(style: style, loadResource: html, onResourceError: { failures.add($0) })
+            .renderView(view)
+        XCTAssertEqual(reported.data, expected.data)
+        XCTAssertEqual(failures.all.map(\.url), ["test://points.geojson"])
+        XCTAssertEqual(failures.all.map(\.kind), [.geojson])
+        XCTAssertEqual(failures.all.map(\.message), [
+            "Could not read GeoJSON test://points.geojson: the response is an HTML or XML document",
+        ])
+
+        // Every kind of the core decodes, and an error of the handler fails the render.
+        let raster = json([
+            "version": 8,
+            "sources": ["d": ["type": "raster-dem", "tiles": ["d/{z}/{x}/{y}"], "tileSize": 512]],
+            "layers": [["id": "h", "type": "hillshade", "source": "d"]],
+        ])
+        let strict = try MapRenderer(style: raster, loadResource: html, onResourceError: { throw Rejected(kind: $0.kind) })
+        await assertThrows({ try await strict.renderView(view) }) { ($0 as? Rejected)?.kind == .rasterDEM }
     }
 
     func testReuse() async throws {
@@ -605,3 +647,5 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual((layers[2]["paint"] as? [String: String])?["circle-color"], "#00f")
     }
 }
+
+struct Rejected: Error { let kind: ResourceFailure.Kind }
