@@ -257,7 +257,7 @@ impl Transform {
     /// `world_to_screen` of each point, in place.
     pub fn world_to_screen_batch(&self, points: &mut [[f64; 2]]) {
         match &self.warp {
-            Some(w) => w.world_to_screen_batch_scaled(points, 1.0 / self.world_size),
+            Some(w) => w.world_to_screen_batch_scaled(points, self.world_size),
             None => {
                 for p in points.iter_mut() {
                     *p = self.world_to_screen(*p);

@@ -806,23 +806,23 @@ impl Warp {
         self.world_to_screen_batch_scaled(points, 1.0);
     }
 
-    /// `world_to_screen` of each point scaled by `inv_world_size` (world CSS pixels → output
-    /// device pixels when `inv_world_size = 1.0 / world_size`), in place.
-    pub(crate) fn world_to_screen_batch_scaled(&self, points: &mut [[f64; 2]], inv_world_size: f64) {
+    /// `world_to_screen` of each point divided by `world_size` (world CSS pixels → output
+    /// device pixels), in place. Dividing rather than multiplying by `360 / world_size` keeps
+    /// points on the antimeridian (`p[0] == world_size`) exact at `180.0°`.
+    pub(crate) fn world_to_screen_batch_scaled(&self, points: &mut [[f64; 2]], world_size: f64) {
         #[cfg(test)]
         crate::cache_profile::record(|c| c.projected_points += points.len());
         if points.is_empty() {
             return;
         }
-        if inv_world_size == 1.0 {
+        if world_size == 1.0 {
             for p in points.iter_mut() {
                 p[0] = p[0] * 360.0 - 180.0;
             }
         } else {
-            let lng_scale = 360.0 * inv_world_size;
             for p in points.iter_mut() {
-                p[0] = p[0] * lng_scale - 180.0;
-                p[1] *= inv_world_size;
+                p[0] = (p[0] / world_size) * 360.0 - 180.0;
+                p[1] /= world_size;
             }
         }
         self.proj.project_world_rows(points, &self.rows);
