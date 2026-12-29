@@ -144,6 +144,65 @@ pub(super) fn blend_pixel<S: Simd>(simd: S, dest: [u8; 4], color: [f32; 4]) -> [
     round_bytes(simd, result).to_array().map(|v| v as u8)
 }
 
+/// Unpack one row of a padded DEM tile into f32 elevations, four pixels at a time.
+pub(super) fn dem_unpack_row<S: Simd>(simd: S, src: &[[u8; 4]], dst: &mut [f32], u: [f32; 4]) {
+    let mask = u32x4::splat(simd, 255);
+    let u0 = f32x4::splat(simd, u[0]);
+    let u1 = f32x4::splat(simd, u[1]);
+    let u2 = f32x4::splat(simd, u[2]);
+    let u3 = f32x4::splat(simd, u[3]);
+    let (src_g, src_rem) = src.as_chunks::<4>();
+    let (dst_g, dst_rem) = dst.as_chunks_mut::<4>();
+    for (sg, dg) in src_g.iter().zip(dst_g) {
+        let rgba = u32x4::from_slice(simd, &sg.map(u32::from_le_bytes));
+        let r = (rgba & mask).to_float::<f32x4<S>>();
+        let g = ((rgba >> 8) & mask).to_float::<f32x4<S>>();
+        let b = ((rgba >> 16) & mask).to_float::<f32x4<S>>();
+        let el = r * u0 + g * u1 + b * u2 - u3;
+        *dg = el.to_array();
+    }
+    for (p, slot) in src_rem.iter().zip(dst_rem) {
+        *slot = p[0] as f32 * u[0] + p[1] as f32 * u[1] + p[2] as f32 * u[2] - u[3];
+    }
+}
+
+/// Compute one row of `hillshadePrepare` Sobel slopes, four pixels at a time.
+pub(super) fn dem_slope_row<S: Simd>(simd: S, r0: &[f32], r1: &[f32], r2: &[f32], dst: &mut [[u8; 4]], scale: f32) {
+    let scale_v = f32x4::splat(simd, scale);
+    let inv8 = f32x4::splat(simd, 0.125);
+    let bias = f32x4::splat(simd, 128.0 / 255.0);
+    let f255 = f32x4::splat(simd, 255.0);
+    let hi = u32x4::splat(simd, 0xffff_0000);
+    let (dst_g, dst_rem) = dst.as_chunks_mut::<4>();
+    let mut col = 0;
+    for dg in dst_g {
+        let a = f32x4::from_slice(simd, &r0[col..col + 4]);
+        let b = f32x4::from_slice(simd, &r0[col + 1..col + 5]);
+        let c = f32x4::from_slice(simd, &r0[col + 2..col + 6]);
+        let d = f32x4::from_slice(simd, &r1[col..col + 4]);
+        let f = f32x4::from_slice(simd, &r1[col + 2..col + 6]);
+        let g = f32x4::from_slice(simd, &r2[col..col + 4]);
+        let h = f32x4::from_slice(simd, &r2[col + 1..col + 5]);
+        let i = f32x4::from_slice(simd, &r2[col + 2..col + 6]);
+        let dx = ((c + f + f + i) - (a + d + d + g)) * scale_v;
+        let dy = ((g + h + h + i) - (a + b + b + c)) * scale_v;
+        let ux = round_bytes(simd, clamp01(simd, dx * inv8 + bias) * f255);
+        let uy = round_bytes(simd, clamp01(simd, dy * inv8 + bias) * f255);
+        *dg = (ux | (uy << 8) | hi).to_array().map(u32::to_le_bytes);
+        col += 4;
+    }
+    let unorm = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    for slot in dst_rem {
+        let (a, b, c) = (r0[col], r0[col + 1], r0[col + 2]);
+        let (d, f) = (r1[col], r1[col + 2]);
+        let (g, h, i) = (r2[col], r2[col + 1], r2[col + 2]);
+        let dx = ((c + f + f + i) - (a + d + d + g)) * scale;
+        let dy = ((g + h + h + i) - (a + b + b + c)) * scale;
+        *slot = [unorm(dx * 0.125 + 128.0 / 255.0), unorm(dy * 0.125 + 128.0 / 255.0), 255, 255];
+        col += 1;
+    }
+}
+
 /// Write a constant color to pixels that pass the opaque depth test without updating depth.
 pub(super) fn replace_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &[u8], layer: u8, color: [u8; 4]) {
     let threshold = u8x16::splat(simd, layer);

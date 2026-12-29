@@ -132,11 +132,22 @@ impl Dem {
         // log2 of the world width in CRS units (40075016.69 m for Mercator, 180 for identity).
         let world_log2 = if identity { 180.0_f32.log2() } else { 25.2562 };
         let scale = self.dim as f32 / (exaggeration + (3.0 + world_log2 - zoom)).exp2();
-        let unorm = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let fill_row = |y: usize, dst: &mut [f32]| {
             let src = &self.data[y * stride..(y + 1) * stride];
-            for (slot, p) in dst.iter_mut().zip(src) {
-                *slot = p[0] as f32 * u[0] + p[1] as f32 * u[1] + p[2] as f32 * u[2] - u[3];
+            cfg_select! {
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    target_arch = "x86_64",
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                ) => {
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                        super::simd::dem_unpack_row(simd, src, dst, u));
+                }
+                _ => {
+                    for (slot, p) in dst.iter_mut().zip(src) {
+                        *slot = p[0] as f32 * u[0] + p[1] as f32 * u[1] + p[2] as f32 * u[2] - u[3];
+                    }
+                }
             }
         };
         let mut r0 = vec![0.0f32; stride];
@@ -144,17 +155,31 @@ impl Dem {
         let mut r2 = vec![0.0f32; stride];
         fill_row(0, &mut r0);
         fill_row(1, &mut r1);
-        let mut px = Vec::with_capacity(size * size);
+        let mut px = vec![[0u8; 4]; size * size];
         for py in 0..size {
             fill_row(py + 2, &mut r2);
-            for col in 0..size {
-                // Texel (col+1, py+1) of the padded DEM and its eight neighbors.
-                let (a, b, c) = (r0[col], r0[col + 1], r0[col + 2]);
-                let (d, f) = (r1[col], r1[col + 2]);
-                let (g, h, i) = (r2[col], r2[col + 1], r2[col + 2]);
-                let dx = ((c + f + f + i) - (a + d + d + g)) * scale;
-                let dy = ((g + h + h + i) - (a + b + b + c)) * scale;
-                px.push([unorm(dx / 8.0 + 128.0 / 255.0), unorm(dy / 8.0 + 128.0 / 255.0), 255, 255]);
+            let out_row = &mut px[py * size..(py + 1) * size];
+            cfg_select! {
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    target_arch = "x86_64",
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                ) => {
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                        super::simd::dem_slope_row(simd, &r0, &r1, &r2, out_row, scale));
+                }
+                _ => {
+                    let unorm = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    for (col, slot) in out_row.iter_mut().enumerate() {
+                        // Texel (col+1, py+1) of the padded DEM and its eight neighbors.
+                        let (a, b, c) = (r0[col], r0[col + 1], r0[col + 2]);
+                        let (d, f) = (r1[col], r1[col + 2]);
+                        let (g, h, i) = (r2[col], r2[col + 1], r2[col + 2]);
+                        let dx = ((c + f + f + i) - (a + d + d + g)) * scale;
+                        let dy = ((g + h + h + i) - (a + b + b + c)) * scale;
+                        *slot = [unorm(dx / 8.0 + 128.0 / 255.0), unorm(dy / 8.0 + 128.0 / 255.0), 255, 255];
+                    }
+                }
             }
             std::mem::swap(&mut r0, &mut r1);
             std::mem::swap(&mut r1, &mut r2);
@@ -1146,6 +1171,64 @@ mod tests {
         assert!(center[1] > 128.0 / 255.0, "expected positive dy slope, got {}", center[1]);
         assert_eq!(center[2], 1.0);
         assert_eq!(center[3], 1.0);
+    }
+
+    #[test]
+    fn dem_prepare_simd_matches_scalar_across_sizes_and_encodings() {
+        for dim in [3usize, 4, 5, 17, 32] {
+            let mut data = Vec::with_capacity(dim * dim * 4);
+            for y in 0..dim {
+                for x in 0..dim {
+                    let r = ((x * 37 + y * 53 + 120) & 255) as u8;
+                    let g = ((x * 91 + y * 19 + 40) & 255) as u8;
+                    let b = ((x * 13 + y * 71) & 255) as u8;
+                    data.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+            for (encoding, factors) in
+                [("terrarium", [0.0; 4]), ("mapbox", [0.0; 4]), ("custom", [100.0, 1.0, 0.01, 500.0])]
+            {
+                let dem = Dem::new(&Image { w: dim, h: dim, data: data.clone() }, encoding, factors).unwrap();
+                for (zoom, identity) in [(0.5, false), (3.0, false), (12.0, false), (16.0, true)] {
+                    let actual = dem.prepare(zoom, identity);
+                    let size = dem.dim + 2;
+                    let u = dem.unpack;
+                    let z = zoom as f32;
+                    let factor = if z < 2.0 {
+                        0.4
+                    } else if z < 4.5 {
+                        0.35
+                    } else {
+                        0.3
+                    };
+                    let exaggeration = if z < 15.0 { (z - 15.0) * factor } else { 0.0 };
+                    let world_log2 = if identity { 180.0_f32.log2() } else { 25.2562 };
+                    let scale = dem.dim as f32 / (exaggeration + (3.0 + world_log2 - z)).exp2();
+                    let el = |x: usize, y: usize| {
+                        let p = dem.data[y * dem.stride + x];
+                        p[0] as f32 * u[0] + p[1] as f32 * u[1] + p[2] as f32 * u[2] - u[3]
+                    };
+                    let unorm = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let (lvl, _) = actual.level(Filter::Nearest, Filter::Nearest, 0.0);
+                    assert_eq!((lvl.w, lvl.h), (size, size));
+                    for py in 0..size {
+                        for col in 0..size {
+                            let (a, b, c) = (el(col, py), el(col + 1, py), el(col + 2, py));
+                            let (d, f) = (el(col, py + 1), el(col + 2, py + 1));
+                            let (g, h, i) = (el(col, py + 2), el(col + 1, py + 2), el(col + 2, py + 2));
+                            let dx = ((c + f + f + i) - (a + d + d + g)) * scale;
+                            let dy = ((g + h + h + i) - (a + b + b + c)) * scale;
+                            let expected = [unorm(dx / 8.0 + 128.0 / 255.0), unorm(dy / 8.0 + 128.0 / 255.0), 255, 255];
+                            assert_eq!(
+                                lvl.px[py * size + col],
+                                expected,
+                                "dim={dim} encoding={encoding} zoom={zoom} ({col},{py})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
