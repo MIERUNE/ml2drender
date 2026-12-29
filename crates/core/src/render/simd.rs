@@ -196,17 +196,15 @@ pub(super) fn blend_run<S: Simd>(
     count: usize,
 ) {
     let c = color.map(|v| v.clamp(0.0, 1.0));
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        use core::arch::wasm32::*;
-        let _ = simd;
+        use super::v128::*;
         // Fixed-point Q7/Q15 integer SrcOver: blends 4 RGBA pixels in 2 `i16x8` vectors via
         // `i16x8_q15mulr_sat` instead of unpacking to 4 `f32x4` channel vectors.
         let inv = 1.0 - c[3];
         let inv_q15 = (inv * 32768.0).round().clamp(0.0, 32767.0) as i16;
-        let inv_v = i16x8_splat(std::hint::black_box(inv_q15));
+        let inv_v = i16x8_splat(hoist(inv_q15));
         let s: [i16; 4] = c.map(|v| (v * 255.0 * 128.0).round() as i16 + 64);
-        let src_bias = i16x8(s[0], s[1], s[2], s[3], s[0], s[1], s[2], std::hint::black_box(s[3]));
+        let src_bias = i16x8(s[0], s[1], s[2], s[3], s[0], s[1], s[2], hoist(s[3]));
         let (dst_g, dst_rem) = pixels.as_chunks_mut::<4>();
         if let Some((depth, layer)) = occ {
             let layer_v = u32x4_splat(u32::from(layer));
@@ -219,7 +217,7 @@ pub(super) fn blend_run<S: Simd>(
                     continue;
                 }
                 // SAFETY: `dg` is `&mut [[u8; 4]; 4]` (16 contiguous bytes); `v128_load`/`v128_store`
-                // allow unaligned access in WebAssembly SIMD128.
+                // allow unaligned access across all supported SIMD targets.
                 let orig = unsafe { v128_load(dg.as_ptr() as *const v128) };
                 let mut cur = orig;
                 for _ in 0..count {
@@ -240,7 +238,7 @@ pub(super) fn blend_run<S: Simd>(
             }
         } else {
             for dg in dst_g {
-                // SAFETY: `dg` is 16 contiguous bytes; Wasm SIMD loads/stores support unaligned addresses.
+                // SAFETY: `dg` is 16 contiguous bytes; `v128_load`/`v128_store` allow unaligned access.
                 let mut cur = unsafe { v128_load(dg.as_ptr() as *const v128) };
                 for _ in 0..count {
                     let lo = i16x8_shl(u16x8_extend_low_u8x16(cur), 7);
@@ -250,43 +248,6 @@ pub(super) fn blend_run<S: Simd>(
                     cur = u8x16_narrow_i16x8(out_lo, out_hi);
                 }
                 unsafe { v128_store(dg.as_mut_ptr() as *mut v128, cur) };
-            }
-            for dp in dst_rem {
-                for _ in 0..count {
-                    *dp = blend_pixel(simd, *dp, c);
-                }
-            }
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let src = c.map(|v| f32x4::splat(simd, v));
-        let (dst_g, dst_rem) = pixels.as_chunks_mut::<4>();
-        if let Some((depth, layer)) = occ {
-            let layer_v = u32x4::splat(simd, u32::from(layer));
-            let (occ_g, occ_rem) = depth.as_chunks::<4>();
-            for (dg, og) in dst_g.iter_mut().zip(occ_g) {
-                let keep = u32x4::from_slice(simd, &og.map(u32::from)).simd_le(layer_v);
-                if !keep.any_true() {
-                    continue;
-                }
-                for _ in 0..count {
-                    blend(simd, dg, src, keep);
-                }
-            }
-            for (dp, &d) in dst_rem.iter_mut().zip(occ_rem) {
-                if d <= layer {
-                    for _ in 0..count {
-                        *dp = blend_pixel(simd, *dp, c);
-                    }
-                }
-            }
-        } else {
-            let all = f32x4::splat(simd, 0.0).simd_eq(f32x4::splat(simd, 0.0));
-            for dg in dst_g {
-                for _ in 0..count {
-                    blend(simd, dg, src, all);
-                }
             }
             for dp in dst_rem {
                 for _ in 0..count {

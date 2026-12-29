@@ -1,6 +1,10 @@
 //! Circle layer drawing, screen-space culling, globe tangent grids, and feature queries.
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    target_arch = "x86_64",
+    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+))]
 use super::x4;
 use super::{
     BucketFeature, Ctx, EXTENT, Layer, PaintPadHint, PaintScan, Rc, Rgba, Subset, Target, TileFeatures, Value,
@@ -294,7 +298,11 @@ pub fn draw_circle(
             0.0
         };
         let core_r2 = core_r * core_r;
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        ))]
         let circle4 = x4::Circle::new(fill, stroke, radius, stroke_width, aa_blur, interior);
         for pt in tf.points_in_tile(f.index) {
             let w = to_world(pt);
@@ -381,9 +389,17 @@ pub fn draw_circle(
             // corners, fills the alpha==1 core with a single run (`replace_run`/`blend_run`), and
             // shades only the narrow AA fringes. Keep 4-wide SIMD for large heavily-blurred circles
             // where most of the disk is fringe.
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            #[cfg(any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                target_arch = "x86_64",
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+            ))]
             let use_strips = core_r >= 0.45 || size <= 6.0;
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            #[cfg(not(any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                target_arch = "x86_64",
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+            )))]
             let use_strips = true;
             if use_strips {
                 let clip = target.clip;
@@ -457,13 +473,21 @@ pub fn draw_circle(
             let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
             let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
             let v = q.map(|e| [e[0] as f32, e[1] as f32]);
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            #[cfg(any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                target_arch = "x86_64",
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+            ))]
             {
-                let mut shade4 = |e: &[core::arch::wasm32::v128; 2], k: &x4::K| circle4.shade(e, k);
+                let mut shade4 = |e: &[crate::render::v128::v128; 2], k: &x4::K| circle4.shade(e, k);
                 x4::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade, &mut shade4);
                 x4::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade, &mut shade4);
             }
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            #[cfg(not(any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                target_arch = "x86_64",
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+            )))]
             {
                 raster::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade);
                 raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);

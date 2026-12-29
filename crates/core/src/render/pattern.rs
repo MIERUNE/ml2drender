@@ -134,8 +134,18 @@ impl<'a> FillSampler<'a> {
         gx: [f64; 2],
         p0x: f64,
         count: usize,
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] simd: &SimdFillSampler<'a>,
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] k: &super::x4::K,
+        #[cfg(any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        ))]
+        simd: &SimdFillSampler<'a>,
+        #[cfg(any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        ))]
+        k: &super::x4::K,
     ) {
         let (xs, mask) = match mask.and_then(|m| m.clip_run(y, xs.start, xs.end)) {
             Some(run) => (run, None),
@@ -145,9 +155,13 @@ impl<'a> FillSampler<'a> {
             return;
         }
         let row_base = y * target.w;
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        ))]
         {
-            use core::arch::wasm32::*;
+            use crate::render::v128::*;
             let row0_u = f64x2_splat(row_v[0]);
             let gx0 = f64x2_splat(gx[0]);
             let p0x_v = f64x2_splat(p0x);
@@ -235,7 +249,11 @@ impl<'a> FillSampler<'a> {
                 }
             }
         }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        #[cfg(not(any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        )))]
         {
             for x in xs {
                 let i = row_base + x;
@@ -257,29 +275,37 @@ impl<'a> FillSampler<'a> {
 /// Padded pattern textures have `pw = img.w + 2 >= 3` and `ph = img.h + 2 >= 3`, with wrapped
 /// 1px borders. Computing texel coordinates `tx = 1 + frac(u) * w` directly avoids `/ pw * pw`
 /// divisions and lets every bilinear 2x2 footprint stay strictly inside `0..pw-1` x `0..ph-1`.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    target_arch = "x86_64",
+    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+))]
 #[derive(Clone, Copy)]
 pub(super) struct SimdFillSampler<'a> {
     px: &'a [[u8; 4]],
     pw: usize,
     ph: usize,
-    w: core::arch::wasm32::v128,
-    h: core::arch::wasm32::v128,
-    half: core::arch::wasm32::v128,
-    wmax_m1: core::arch::wasm32::v128,
-    hmax_m1: core::arch::wasm32::v128,
-    wi: core::arch::wasm32::v128,
-    inv255: core::arch::wasm32::v128,
-    opacity: core::arch::wasm32::v128,
+    w: crate::render::v128::v128,
+    h: crate::render::v128::v128,
+    half: crate::render::v128::v128,
+    wmax_m1: crate::render::v128::v128,
+    hmax_m1: crate::render::v128::v128,
+    wi: crate::render::v128::v128,
+    inv255: crate::render::v128::v128,
+    opacity: crate::render::v128::v128,
     full_opacity: bool,
-    all_ones: core::arch::wasm32::v128,
+    all_ones: crate::render::v128::v128,
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    target_arch = "x86_64",
+    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+))]
 impl<'a> SimdFillSampler<'a> {
     #[inline]
     pub(super) fn new(sampler: &FillSampler<'a>) -> Self {
-        use core::arch::wasm32::*;
+        use crate::render::v128::*;
         let f = |x: f32| f32x4_splat(std::hint::black_box(x));
         let l = sampler.level.0;
         let pw = l.w;
@@ -304,12 +330,12 @@ impl<'a> SimdFillSampler<'a> {
     #[inline(always)]
     fn blend_rows(
         &self,
-        [g00, g10, g01, g11]: [core::arch::wasm32::v128; 4],
-        fx: core::arch::wasm32::v128,
-        fy: core::arch::wasm32::v128,
+        [g00, g10, g01, g11]: [crate::render::v128::v128; 4],
+        fx: crate::render::v128::v128,
+        fy: crate::render::v128::v128,
         k: &super::x4::K,
-    ) -> [core::arch::wasm32::v128; 4] {
-        use core::arch::wasm32::*;
+    ) -> [crate::render::v128::v128; 4] {
+        use crate::render::v128::*;
         let (t00, t10, t01, t11) =
             (k.channels_raw::<4>(g00), k.channels_raw::<4>(g10), k.channels_raw::<4>(g01), k.channels_raw::<4>(g11));
         let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
@@ -326,13 +352,13 @@ impl<'a> SimdFillSampler<'a> {
     #[inline(always)]
     fn sample_const_row4(
         &self,
-        u: core::arch::wasm32::v128,
+        u: crate::render::v128::v128,
         row0: &[[u8; 4]],
         row1: &[[u8; 4]],
-        fy: core::arch::wasm32::v128,
+        fy: crate::render::v128::v128,
         k: &super::x4::K,
-    ) -> [core::arch::wasm32::v128; 4] {
-        use core::arch::wasm32::*;
+    ) -> [crate::render::v128::v128; 4] {
+        use crate::render::v128::*;
         let frac_u = f32x4_sub(u, f32x4_floor(u));
         let x = f32x4_add(self.half, f32x4_mul(frac_u, self.w));
         let x0 = f32x4_floor(x);
@@ -362,8 +388,8 @@ impl<'a> SimdFillSampler<'a> {
     }
 
     #[inline]
-    pub(super) fn shade4(&self, v: &[core::arch::wasm32::v128; 2], k: &super::x4::K) -> super::x4::Shaded {
-        use core::arch::wasm32::*;
+    pub(super) fn shade4(&self, v: &[crate::render::v128::v128; 2], k: &super::x4::K) -> super::x4::Shaded {
+        use crate::render::v128::*;
         if self.pw < 2 || self.ph < 2 || self.px.len() < self.pw * self.ph {
             let frac_u = f32x4_sub(v[0], f32x4_floor(v[0]));
             let frac_v = f32x4_sub(v[1], f32x4_floor(v[1]));
@@ -510,7 +536,11 @@ mod tests {
             let p0 = [2.0, 1.0];
             let v0 = [0.1f64, 0.2];
             let sampler = FillSampler::new(&img, opacity);
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            #[cfg(any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                target_arch = "x86_64",
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+            ))]
             let (simd, k) = (SimdFillSampler::new(&sampler), crate::render::x4::K::new());
             for y in 2..10 {
                 let dy = y as f64 + 0.5 - p0[1];
@@ -524,9 +554,17 @@ mod tests {
                     gx,
                     p0[0],
                     count,
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    #[cfg(any(
+                        all(target_arch = "wasm32", target_feature = "simd128"),
+                        target_arch = "x86_64",
+                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                    ))]
                     &simd,
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    #[cfg(any(
+                        all(target_arch = "wasm32", target_feature = "simd128"),
+                        target_arch = "x86_64",
+                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                    ))]
                     &k,
                 );
                 for x in 3..13 {

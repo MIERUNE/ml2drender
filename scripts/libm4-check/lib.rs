@@ -2,7 +2,11 @@
 //! (compiler_builtins' libm on wasm32). Each export returns the number of mismatching results;
 //! `first(i)` holds the first mismatch: argument bits (two for atan2), result, expected.
 
-use core::arch::wasm32::*;
+#[path = "../../crates/core/src/render/v128.rs"]
+#[allow(dead_code)]
+mod v128;
+
+use v128::*;
 
 #[path = "../../crates/core/src/render/libm4.rs"]
 #[allow(dead_code)]
@@ -18,7 +22,7 @@ pub extern "C" fn first(i: u32) -> u32 {
     unsafe { FIRST[i as usize] }
 }
 
-fn lanes(v: v128) -> [f32; 4] {
+fn lanes(v: v128::v128) -> [f32; 4] {
     [f32x4_extract_lane::<0>(v), f32x4_extract_lane::<1>(v), f32x4_extract_lane::<2>(v), f32x4_extract_lane::<3>(v)]
 }
 
