@@ -411,6 +411,50 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TypeError):
             ml2drender.MapRenderer(STYLE, cache_tiles="all")
 
+    async def test_line_breaking(self):
+        def field(tag, data):
+            length = len(data)
+            size = bytes([length]) if length < 128 else bytes([length & 127 | 128, length >> 7])
+            return bytes([tag]) + size + data
+
+        def glyph(c):
+            # A solid 12 px box.
+            return field(
+                26, bytes([8, ord(c)]) + field(18, b"\xff" * 324) + bytes([24, 12, 32, 12, 40, 0, 48, 0, 56, 14])
+            )
+
+        async def load(url):
+            stack = field(10, b"T") + field(18, b"0") + b"".join(map(glyph, "12/"))
+            size = len(stack)
+            return bytes([10, size & 127 | 128, size >> 7]) + stack
+
+        style = {
+            "version": 8,
+            "glyphs": "{fontstack}/{range}",
+            "sources": {"p": {"type": "geojson", "data": {"type": "Point", "coordinates": [0, 0]}}},
+            "layers": [
+                {
+                    "id": "l",
+                    "type": "symbol",
+                    "source": "p",
+                    "layout": {"text-field": "1111/2222", "text-font": ["T"], "text-max-width": 3},
+                }
+            ],
+        }
+
+        async def rows(**options):
+            renderer = ml2drender.MapRenderer(style, load, **options)
+            image = await renderer.render_view(ml2drender.View((0, 0), 0, 160, 80))
+            return sum(any(image.data[y * 640 : (y + 1) * 640]) for y in range(80))
+
+        # GL JS breaks after a slash. UAX #14 does not before a digit.
+        unicode = await rows()
+        self.assertGreater(unicode, 0)
+        self.assertEqual(unicode, await rows(line_breaking="unicode"))
+        self.assertGreater(await rows(line_breaking="gl-js"), unicode + 10)
+        with self.assertRaises(TypeError):
+            ml2drender.MapRenderer(STYLE, line_breaking="icu")
+
     async def test_unreadable_resources(self):
         async def html(url):
             return b"<!doctype html>"

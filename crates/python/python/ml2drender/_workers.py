@@ -87,6 +87,7 @@ class RenderPool:
         tiles: TileRetention,
         max_workers: int,
         on_resource_error: OnResourceError | None,
+        gl_js_line_breaks: bool,
     ) -> None:
         self._style_json = style
         self._load = load
@@ -94,6 +95,7 @@ class RenderPool:
         self._tiles = tiles
         self._max_workers = max_workers
         self._on_resource_error = on_resource_error
+        self._gl_js_line_breaks = gl_js_line_breaks
         self._lock = threading.Lock()
         self._active: dict[asyncio.AbstractEventLoop, _Batch] = {}
         self._idle: list[_Slot] = []
@@ -137,6 +139,8 @@ class RenderPool:
             slot.native = _native.Renderer(self._style_json)
             if self._ttl == 0 or self._tiles != "lru":
                 slot.native.set_keep_buckets(False)
+            if self._gl_js_line_breaks:
+                slot.native.set_gl_js_line_breaks(True)
         native = slot.native
         if isinstance(view, _CoreBox):
             native.set_projected_view(*view)

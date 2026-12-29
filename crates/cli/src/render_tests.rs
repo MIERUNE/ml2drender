@@ -728,6 +728,7 @@ fn new_renderer(
         r.set_text_quality(ml2drender::TextQuality::Sharp);
     } else {
         let t = &style["metadata"]["test"];
+        r.set_line_breaking(ml2drender::LineBreaking::GlJs);
         r.set_cross_source_collisions(t["crossSourceCollisions"].as_bool().unwrap_or(true));
         r.set_collision_debug(t["collisionDebug"].as_bool().unwrap_or(false));
         if let Some(z) = t["maxZoom"].as_f64() {

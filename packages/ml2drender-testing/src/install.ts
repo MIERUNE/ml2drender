@@ -66,6 +66,7 @@ interface Wasm {
   out_ptr(): number;
   out_len(): number;
   renderer_new(ptr: number, len: number, ...view: number[]): number;
+  renderer_set_gl_js_line_breaks(handle: number, enabled: number): void;
   renderer_free(handle: number): void;
   renderer_set_style(handle: number, ptr: number, len: number): number;
   renderer_set_view(handle: number, ...view: number[]): void;
@@ -346,7 +347,10 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     if (styleText !== sent.style) {
       withText(w, styleText, (ptr, len) => {
         if (handle) check(w, w.renderer_set_style(handle, ptr, len));
-        else check(w, handle = w.renderer_new(ptr, len, ...view));
+        else {
+          check(w, handle = w.renderer_new(ptr, len, ...view));
+          w.renderer_set_gl_js_line_breaks(handle, 1);
+        }
       });
       const sprite = JSON.stringify(style.sprite) ?? '';
       if (sprite !== sent.sprite) {

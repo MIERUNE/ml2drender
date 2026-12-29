@@ -47,6 +47,8 @@ class Renderer:
         """Runtime ``["feature-state", ...]`` overrides as a JSON array of entries; None clears them."""
     def set_keep_buckets(self, keep: bool) -> None:
         """Whether layer buckets are kept after they are drawn."""
+    def set_gl_js_line_breaks(self, enabled: bool) -> None:
+        """Break labels into lines like GL JS instead of by UAX #14."""
     def trim_tiles(self, keep_parent: bool) -> None:
         """Drop tiles and layer buckets, keeping the style, sources, sprites and glyphs; with ``keep_parent``, each
         source keeps one vector tile sliced for the current view. Call only when no render is in progress."""

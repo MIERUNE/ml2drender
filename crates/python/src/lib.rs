@@ -99,6 +99,12 @@ impl Renderer {
         self.core().set_keep_buckets(keep);
     }
 
+    /// Break labels into lines like GL JS instead of by UAX #14.
+    fn set_gl_js_line_breaks(&mut self, enabled: bool) {
+        let mode = if enabled { ml2drender::LineBreaking::GlJs } else { ml2drender::LineBreaking::Unicode };
+        self.core().set_line_breaking(mode);
+    }
+
     /// See `ml2drender::Renderer::trim_tiles`.
     fn trim_tiles(&mut self, keep_parent: bool) {
         self.core().trim_tiles(keep_parent);

@@ -83,7 +83,7 @@ mod vector_tests;
 mod view;
 pub use projection::Projection;
 pub use query::FeatureIndex;
-pub use render::TextQuality;
+pub use render::{LineBreaking, TextQuality};
 #[cfg(feature = "scene-capture")]
 pub use scene::{CellText, Scene, SceneItem, TextCells};
 pub use screen::{ScreenCamera, ScreenProjection};
@@ -643,6 +643,7 @@ pub struct Renderer {
     /// Draw collision boxes and circles over symbol layers (`showCollisionBoxes`).
     collision_debug: bool,
     text_quality: render::TextQuality,
+    line_breaking: render::LineBreaking,
     /// Active non-Mercator projection, recent CRS history, and optional suspended sibling views.
     projection: ProjectionState,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
@@ -819,6 +820,7 @@ impl Renderer {
             cross_source_collisions: true,
             collision_debug: false,
             text_quality: render::TextQuality::GlJs,
+            line_breaking: render::LineBreaking::default(),
             projection: ProjectionState::default(),
             keep_buckets: true,
             output_space: OutputSpace::default(),
@@ -1440,6 +1442,18 @@ impl Renderer {
         }
     }
 
+    /// Where labels may break into lines. The default is UAX #14.
+    pub fn set_line_breaking(&mut self, mode: LineBreaking) {
+        if self.line_breaking == mode {
+            return;
+        }
+        self.invalidate_frame();
+        self.line_breaking = mode;
+        for source in self.sources.values_mut() {
+            source.clear_symbol_buckets();
+        }
+    }
+
     /// Source IDs and raw attribution HTML in order of first visible layer.
     /// Visibility depends on zoom and layout, not pixel coverage or tile availability.
     /// Read this with the same view and state as the rendered image.
@@ -1549,6 +1563,7 @@ impl Renderer {
             ctx.keep_label_text = self.label_reports;
         }
         ctx.text_quality = self.text_quality;
+        ctx.line_breaking = self.line_breaking;
         ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]
         {

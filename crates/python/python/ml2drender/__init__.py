@@ -462,6 +462,9 @@ class MapRenderer:
     wait for it. It is not called for None (HTTP 404) or for downloads that failed. With ``max_workers`` above 1, each
     worker reads its resources and reports them itself.
 
+    ``line_breaking`` is where labels may break into lines. ``"unicode"`` (default) follows the Unicode line breaking
+    algorithm (UAX #14) and keeps a number with the ideograph after it. ``"gl-js"`` matches MapLibre GL JS.
+
     Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
     renderer can overlap on the same asyncio event loop and share in-flight resource requests.
 
@@ -484,6 +487,7 @@ class MapRenderer:
         source_filters: Mapping[str, Any] | None = None,
         max_workers: int = 0,
         on_resource_error: OnResourceError | None = None,
+        line_breaking: Literal["unicode", "gl-js"] = "unicode",
     ) -> None:
         if not isinstance(style, dict) or not isinstance(style.get("layers"), list):
             raise TypeError("style must be a dict with a layers list")
@@ -491,13 +495,21 @@ class MapRenderer:
             _nonnegative(cache_ttl, "cache_ttl")
         if cache_tiles not in ("lru", "parent", "none"):
             raise TypeError("cache_tiles must be 'lru', 'parent' or 'none'")
+        if line_breaking not in ("unicode", "gl-js"):
+            raise TypeError("line_breaking must be 'unicode' or 'gl-js'")
         if not _int(max_workers) or max_workers < 0:
             raise ValueError("max_workers must be a non-negative integer")
         if source_filters is not None and not isinstance(source_filters, Mapping):
             raise TypeError("source_filters must be a mapping of filters by source ID")
         filters = {"ml2drender:source-filters": dict(source_filters)} if source_filters else {}
         self._pool = _RenderPool(
-            json.dumps(style | filters), load_resource, cache_ttl, cache_tiles, max_workers, on_resource_error
+            json.dumps(style | filters),
+            load_resource,
+            cache_ttl,
+            cache_tiles,
+            max_workers,
+            on_resource_error,
+            line_breaking == "gl-js",
         )
         self._style = copy.deepcopy(style)  # Snapshot for to_style, without renderer options.
 

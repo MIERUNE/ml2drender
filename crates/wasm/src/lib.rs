@@ -649,6 +649,16 @@ pub unsafe extern "C" fn renderer_provide_glyphs(
     unsafe { &mut *r }.provide_glyphs(&font, &cps, data);
 }
 
+/// Break labels into lines like GL JS (1) or by UAX #14 (0, the default).
+///
+/// # Safety
+/// `r` must be a live handle from `renderer_new` or `renderer_from_style`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_set_gl_js_line_breaks(r: *mut Renderer, enabled: u32) {
+    let mode = if enabled != 0 { ml2drender::LineBreaking::GlJs } else { ml2drender::LineBreaking::Unicode };
+    unsafe { &mut *r }.set_line_breaking(mode);
+}
+
 /// Let the host draw ideographs (`renderer_local_glyph_needs` / `renderer_provide_local_glyphs`).
 ///
 /// # Safety

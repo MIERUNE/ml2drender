@@ -179,12 +179,25 @@ impl TextQuality {
     }
 }
 
+/// Where labels may break into lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LineBreaking {
+    /// The Unicode line breaking algorithm (UAX #14). Numbers also stay with the ideographs
+    /// that count them.
+    #[default]
+    Unicode,
+    /// GL JS's rules, for matching its pictures. A line can start with a small kana or a
+    /// closing bracket.
+    GlJs,
+}
+
 // Group by target dimensions (and clip) so cache hits can borrow the ordered tile slice.
 type TileCache<K, T> = RefCell<HashMap<K, HashMap<Vec<RenderTile>, Rc<Vec<T>>>>>;
 
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
     pub text_quality: TextQuality,
+    pub line_breaking: LineBreaking,
     /// Built symbol buckets keep the text of their labels.
     #[cfg(feature = "label-reports")]
     pub keep_label_text: bool,
@@ -229,6 +242,7 @@ impl<'a> Ctx<'a> {
         Self {
             transform,
             text_quality: TextQuality::GlJs,
+            line_breaking: LineBreaking::default(),
             #[cfg(feature = "label-reports")]
             keep_label_text: false,
             images,
