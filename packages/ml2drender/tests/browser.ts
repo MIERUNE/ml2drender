@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import {
   attachMapCanvas, createCanvasPresenter, createMapSession,
   type DisplayFrame, type DisplayPresenter, type DisplaySession, type MapCanvasOptions,
@@ -351,6 +352,45 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     assert.deepEqual(calls, ['meta', 'tile/3/4/4', 'tile/3/5/4']);
     assert.ok(canvas.puts.length >= 2);
   } finally {
+    controller.dispose();
+    session.dispose();
+  }
+}
+
+// A complete-frame draw waiting on a stale tile must not block the next camera.
+{
+  const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+  const stalled = Promise.withResolvers<null>();
+  const calls: string[] = [];
+  let first: AbortSignal | undefined;
+  const session = createMapSession({ wasm, progressive: false, loadResource: async (url, signal) => {
+    calls.push(url);
+    if (calls.length !== 1) return null;
+    first = signal;
+    return stalled.promise;
+  } });
+  const style = {
+    version: 8 as const,
+    sources: { v: { type: 'vector' as const, tiles: ['tile/{z}/{x}/{y}'] } },
+    layers: [{ id: 'dots', type: 'circle' as const, source: 'v', 'source-layer': 'points' }],
+  };
+  const canvas = mockCanvas();
+  const controller = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    scheduleFrame: () => 1, cancelFrame() {},
+  });
+  const submit = (lng: number) => session.submit({ style, view: { ...defaultView, zoom: 3, center: [lng, -20] } });
+  try {
+    await submit(22.5);
+    await nextTurn();
+    assert.deepEqual(calls, ['tile/3/4/4']);
+    await submit(67.5);
+    await nextTurn();
+    assert.deepEqual(calls, ['tile/3/4/4', 'tile/3/5/4']);
+    assert.ok(first?.aborted);
+    assert.equal(canvas.puts.length, 1);
+    assert.equal(session.presented.getSnapshot()?.view.center[0], 67.5);
+  } finally {
+    stalled.resolve(null);
     controller.dispose();
     session.dispose();
   }

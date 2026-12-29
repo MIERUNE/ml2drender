@@ -42,10 +42,10 @@ await checkSession(complete);
   const abort = mock.method(AbortController.prototype, 'abort');
   try {
     for (let i = 0; i < 100; i++) assert.equal((await submit(2 + i % 2)).status, 'applied');
+    assert.equal(await Promise.race([pending, nextTurn('still waiting')]), undefined);
     assert.equal(abort.mock.callCount(), 0);
     const resumed = session.render();
     data.resolve(new TextEncoder().encode('{"type":"FeatureCollection","features":[]}'));
-    assert.equal(await pending, undefined);
     assert.ok(await resumed);
     assert.equal(requests, 1);
     assert.equal(abort.mock.callCount(), 1);
