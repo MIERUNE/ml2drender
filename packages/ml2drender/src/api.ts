@@ -433,7 +433,22 @@ export interface FrameOptions {
 
 export const interruptedFrame = Symbol('interrupted frame');
 
+/** The numbers that place a drawn frame on the globe. They can cross to another thread. */
+export interface CameraState {
+  readonly lng: number;
+  readonly lat: number;
+  /** After the renderer's zoom limits. */
+  readonly zoom: number;
+  readonly bearing: number;
+  readonly width: number;
+  readonly height: number;
+  readonly pixelRatio: number;
+  /** Globe weight in (0, 1], 0 for Web Mercator or -1 for the `identity` projection. */
+  readonly weight: number;
+}
+
 export interface ScreenCamera {
+  readonly state: CameraState;
   project(lng: number, lat: number): [x: number, y: number] | null;
   unproject(x: number, y: number): [lng: number, lat: number] | null;
 }

@@ -1,7 +1,8 @@
 <script lang="ts">
   import {
-    createMapSession, type MapCanvasProjection, type MapSnapshot, type StyleSpecification,
+    type MapCanvasProjection, type MapSnapshot, type StyleSpecification,
   } from '@ml2drender/wasm';
+  import { createBrowserSession } from '@ml2drender/wasm/browser';
   import type { Camera, OverlayProps } from '../src/context.svelte.ts';
   import Map from '../src/Map.svelte';
   import Marker from '../src/Marker.svelte';
@@ -59,7 +60,9 @@
   });
 
   function createSession() {
-    const session = createMapSession({
+    const execution = new URLSearchParams(location.search).get('execution') as 'main' | 'worker';
+    const session = createBrowserSession({
+      execution,
       overlayErrorPolicy: current.retain ? 'retain-last-valid' : 'reject',
       onError() {},
     });

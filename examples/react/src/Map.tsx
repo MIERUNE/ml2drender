@@ -1,7 +1,8 @@
 import {
-  attachMapCanvas, createMapSession, createOverlayCollector,
-  type MapSession, type MapSnapshot, type SubmitOutcome, type View, type ViewportSize,
+  attachMapCanvas, createOverlayCollector,
+  type MapCanvasSession, type MapSnapshot, type SubmitOutcome, type View, type ViewportSize,
 } from '@ml2drender/wasm';
+import { createBrowserSession, type BrowserSession } from '@ml2drender/wasm/browser';
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createPresentedStore, MapContext, type MapContextValue } from './context.ts';
@@ -18,7 +19,7 @@ export interface MapProps extends Omit<MapSnapshot, 'view' | 'overlays'> {
   onSubmit?: (outcome: SubmitOutcome) => void;
   /** Read once per mount. StrictMode mounts twice, so return a new session from each call.
    * Inputs from React are immutable. Enable `immutable` to benefit from it. */
-  createSession?: () => MapSession;
+  createSession?: () => BrowserSession;
   className?: string;
   canvasStyle?: CSSProperties;
   children?: ReactNode;
@@ -27,7 +28,7 @@ export interface MapProps extends Omit<MapSnapshot, 'view' | 'overlays'> {
 /** A failed download is only requested again by a later draw, which a map at rest never makes. */
 const LOADING_REDRAW_MS = 5000;
 
-const defaultSession = () => createMapSession({ immutable: true });
+const defaultSession = () => createBrowserSession({ immutable: true });
 
 function logRejection(outcome: SubmitOutcome) {
   if (outcome.status === 'rejected') console.error('Map update rejected', outcome.diagnostics);
@@ -97,11 +98,11 @@ function createHost() {
     };
 
     let retry: ReturnType<typeof setTimeout> | undefined;
-    const drawn: MapSession = {
+    const drawn: MapCanvasSession = {
       ...session,
-      async render(nowMs) {
+      async render(nowMs, hints) {
         clearTimeout(retry);
-        const frame = await session.render(nowMs);
+        const frame = await session.render(nowMs, hints);
         clearTimeout(retry);
         if (frame?.isLoading && submit === current) retry = setTimeout(() => controller.scheduleDraw(), LOADING_REDRAW_MS);
         return frame;

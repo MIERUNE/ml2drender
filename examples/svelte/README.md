@@ -1,6 +1,6 @@
 # Svelte 5 prototype
 
-`<Map>`, `<Overlay>` and `<Marker>` over `createMapSession`, `createOverlayCollector`, and `attachMapCanvas` (including dynamic Mercator / globe projection switching). It tests the session API from Svelte 5 and is not a published package.
+`<Map>`, `<Overlay>` and `<Marker>` over `createBrowserSession` (drawn in a worker), `createOverlayCollector`, and `attachMapCanvas` (including dynamic Mercator / globe projection switching). It tests the session API from Svelte 5 and is not a published package.
 
 ```svelte
 <Map {style} {view} {projection} onViewChange={next => (view = next)} slots={{ belowGrid: 'grid' }}>

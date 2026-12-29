@@ -1,4 +1,5 @@
-// Runs the components in Chrome under StrictMode. Set CHROME to use another executable.
+// Runs the components in Chrome under StrictMode. Set CHROME to use another executable
+// and EXECUTION=main to draw on the page's thread.
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
 import { chromium, type Browser, type Page } from 'playwright-core';
@@ -23,7 +24,7 @@ beforeEach(async () => {
   errors = [];
   page.on('pageerror', error => errors.push(String(error)));
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
-  await page.goto(new URL('tests/harness.html', server.resolvedUrls!.local[0]).href);
+  await page.goto(new URL(`tests/harness.html?execution=${process.env.EXECUTION ?? 'worker'}`, server.resolvedUrls!.local[0]).href);
   await color('#ffff00');
 });
 

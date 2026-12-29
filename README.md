@@ -334,6 +334,30 @@ gets smaller frames meanwhile, and the canvas needs a CSS size.
 With your own draw loop, pass `maxPixelRatio` to `session.render()`.
 See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
 
+#### Draw in a worker
+
+`createBrowserMap` puts an interactive map on a canvas and draws it in a worker, so that a slow frame does not block
+the page. Import it from the separate browser entry. Vite, webpack and Rspack
+bundle the worker and the WASM with no extra configuration.
+
+```ts
+import { createBrowserMap } from '@ml2drender/wasm/browser';
+
+const map = createBrowserMap({ canvas, style, center: [139.76, 35.68], zoom: 12 });
+map.update({ zoom: 14, bearing: 20 });
+// Later
+map.dispose(); // also ends the worker
+```
+
+It takes the options of `createMapSession`, except `reusePixelBuffer`, and those of `attachMapCanvas`. `loadResource` and `loadGlyphs` still run on
+the page. Pass `execution: 'main'` to draw on the page's own thread, for example where a content security policy
+forbids workers, or to use `cache.shared`. The library never switches by itself: if the worker cannot
+start, `onError` receives the error.
+
+If your framework owns the camera, use `createBrowserSession` with `attachMapCanvas` instead. In a worker,
+`session.presented` gives coordinates at once and feature queries as promises, so `await` the queries in either case.
+`createMapSession` always draws on the calling thread.
+
 #### Skip unchanged sources
 
 Pass `sourceVersions: { points: version }` on a snapshot or an individual overlay to skip
@@ -352,7 +376,7 @@ When submitting from a reactive effect, read the token from reactive state and u
 it together with the data. A skipped source may no longer register its nested properties
 as dependencies of the effect.
 
-With the experimental `createWorkerSession` proxy, the first submission sends the source
+With the `createWorkerSession` proxy, the first submission sends the source
 to the worker. Once the worker confirms it, pans and other updates with the same token
 skip copying that source across the message port. This also works during a burst of
 updates if every intervening submission keeps the source and token in the same scope.

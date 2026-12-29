@@ -270,7 +270,10 @@ for (let step = 0; step < steps;) {
           const [a, b, c] = [live, worker, fresh].map(s => s.presented.getSnapshot()!) as [Json, Json, Json];
           const point = [int(48), int(32)];
           const position = c.unproject(point);
-          deepEqual([a.unproject(point), await b.unproject(point)], [position, position], 'positions differ');
+          deepEqual(a.unproject(point), position, 'positions differ');
+          // The host of a worker converts coordinates in TypeScript.
+          const remote = b.unproject(point);
+          ok(position ? remote && position.every((v: number, i: number) => Math.abs(v - remote[i]) < 1e-6) : !remote, 'worker positions differ');
           if (queryable) {
             const hits = c.queryRenderedFeatures().features;
             deepEqual(a.queryRenderedFeatures().features, hits, 'live hits differ from a new session');

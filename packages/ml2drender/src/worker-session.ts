@@ -1,6 +1,7 @@
 import {
-  coreView, resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
+  coreView, resourceBytes, type Attribution, type CameraState, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
 } from './api.ts';
+import { projectPoint, unprojectPoint } from './camera.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
 import { capture } from './snapshot.ts';
 import type { MapOverlay } from './overlays.ts';
@@ -9,7 +10,7 @@ import type {
   SourceQueryOptions, SourceQueryResult, SourceTarget,
 } from './query.ts';
 import {
-  interruptFlag, notifyAll, rejected, sameValue, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints, type WorkerHints,
+  frameCamera, interruptFlag, notifyAll, rejected, sameValue, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints, type WorkerHints,
   type RevisionToken, type SubmitOutcome,
 } from './session.ts';
 
@@ -18,7 +19,6 @@ type ResourceLoader = NonNullable<InitOptions['loadResource']>;
 /**
  * Minimal message-passing endpoint satisfied by Web `Worker`, `DedicatedWorkerGlobalScope` (`self`),
  * and `MessagePort` (including Node `MessageChannel` ports).
- * @experimental
  */
 export interface WorkerEndpoint {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -28,18 +28,22 @@ export interface WorkerEndpoint {
 }
 
 /**
- * Identity, view, and asynchronous coordinate/feature queries for the displayed worker frame.
- * @experimental
+ * Identity, view and coordinates of the displayed worker frame, with asynchronous feature queries.
  */
 export interface WorkerPresentedMap {
   readonly revision: number;
   readonly sequence: number;
   /** The requested view with defaults filled in. */
   readonly view: Required<ReadonlyView>;
-  /** Degrees to CSS pixels from the top left. Rejects if this frame was replaced or the session disposed. */
-  project(lngLat: readonly [lng: number, lat: number]): Promise<[x: number, y: number] | null>;
-  /** CSS pixels to degrees. Rejects if this frame was replaced or the session disposed. */
-  unproject(point: readonly [x: number, y: number]): Promise<[lng: number, lat: number] | null>;
+  /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
+  readonly attributions: readonly Attribution[];
+  /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
+  readonly isLoading: boolean;
+  /** Degrees to CSS pixels from the top left. Offscreen points are valid. Hidden globe points return null.
+   * Computed on the calling thread, so that markers can move in step with the frame. */
+  project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
+  /** CSS pixels to degrees. Returns null where the projection has no inverse. */
+  unproject(point: readonly [x: number, y: number]): [lng: number, lat: number] | null;
   /** Query rendered features on this displayed frame inside the worker.
    * Rejects if `queryable` was off, the frame was replaced, or the session was disposed. */
   queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): Promise<FeatureQueryResult>;
@@ -54,7 +58,7 @@ export interface WorkerPresentedMap {
   getClusterLeaves(source: SourceTarget, clusterId: number, options?: ClusterLeavesOptions): Promise<ClusterFeature[]>;
 }
 
-/** Readable store of the currently displayed worker frame, usable with Svelte and React `useSyncExternalStore`. @experimental */
+/** Readable store of the currently displayed worker frame, usable with Svelte and React `useSyncExternalStore`. */
 export interface WorkerPresentedMapStore {
   getSnapshot(): WorkerPresentedMap | undefined;
   subscribe(listener: (map: WorkerPresentedMap | undefined) => void): () => void;
@@ -63,9 +67,8 @@ export interface WorkerPresentedMapStore {
 /**
  * Main-thread proxy for a {@link MapSession} running in a Web Worker or across a `MessagePort`.
  * Transfers rendered RGBA buffers zero-copy, preserves {@link getFrameUpdate} dirty-rectangle hints,
- * commits presentation synchronously on the main thread, and runs picking/projection queries asynchronously
- * in the worker against the exact displayed frame.
- * @experimental
+ * commits presentation and converts coordinates synchronously on the main thread, and runs picking queries
+ * asynchronously in the worker against the exact displayed frame.
  */
 export interface WorkerMapSession {
   readonly presented: WorkerPresentedMapStore;
@@ -89,11 +92,12 @@ export interface WorkerMapSession {
   dispose(): void;
 }
 
-/** Host options for {@link createWorkerSession}. @experimental */
+/** Host options for {@link createWorkerSession}. */
 export interface WorkerSessionOptions {
   /** Allow new input to interrupt a refresh of the displayed revision between layers.
    * Requires shared memory and a worker using the optional `interruptible` Wasm build.
-   * Otherwise the draw runs to completion. Defaults to false. */
+   * Otherwise the draw runs to completion. Defaults to false.
+   * @experimental */
   interruptible?: boolean;
   /** Optional resource loader executed on the host thread and bridged to the worker when requested.
    * Omit to let the worker fetch resources directly with its own `fetch` or custom loader. */
@@ -110,7 +114,7 @@ export interface WorkerSessionOptions {
   onResourceError?: (failure: ResourceFailure) => void;
 }
 
-/** Options passed to a {@link WorkerSessionFactory} inside {@link serveWorkerSession}. @experimental */
+/** Options passed to a {@link WorkerSessionFactory} inside {@link serveWorkerSession}. */
 export interface WorkerServerContext {
   /** Bridged host loader when the host supplied `loadResource`, or `undefined` to use the worker's default loader. */
   readonly loadResource?: ResourceLoader;
@@ -120,10 +124,10 @@ export interface WorkerServerContext {
   readonly onResourceError: (failure: ResourceFailure) => void;
 }
 
-/** Factory creating the worker-side {@link MapSession} inside {@link serveWorkerSession}. @experimental */
+/** Factory creating the worker-side {@link MapSession} inside {@link serveWorkerSession}. */
 export type WorkerSessionFactory = (context: WorkerServerContext) => MapSession;
 
-/** Options for {@link serveWorkerSession}. @experimental */
+/** Options for {@link serveWorkerSession}. */
 export interface WorkerServerOptions {
   /** Transfer rendered RGBA `ArrayBuffer`s zero-copy (default `true`). Set to `false` if the
    * worker session enables `reusePixelBuffer: true` so the worker's retained buffer is not detached. */
@@ -150,6 +154,7 @@ interface WireFrame {
   readonly isFading: boolean;
   readonly needsRedraw: boolean;
   readonly update?: WireUpdate;
+  readonly camera?: CameraState;
 }
 
 type DeltaField = 'style' | 'overlays' | 'images' | 'slots' | 'globalState' | 'featureState' | 'sourceVersions';
@@ -182,12 +187,29 @@ function ordinaryCamera(view: MapSnapshot['view']): boolean {
   }
 }
 
+/** Copy objects and arrays, reading through reactive proxies. Buffers and other built-ins stay as they are. */
+function plain(value: unknown): unknown {
+  if (Array.isArray(value)) return Array.from(value, plain);
+  if (!value || Object.prototype.toString.call(value) !== '[object Object]') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, plain(field)]));
+}
+
+/** Structured clone refuses proxies, such as Svelte's `$state`. Pay for a copy only if there is one. */
+function withPlain<T, R>(value: T, use: (value: T) => R): R {
+  try {
+    return use(value);
+  } catch (error) {
+    if ((error as DOMException | undefined)?.name !== 'DataCloneError') throw error;
+    return use(plain(value) as T);
+  }
+}
+
 // A mutable style still needs a synchronous read on each submit. Compare it to
 // our own copy and allocate only changed branches. Versioned sources may have
 // non-JSON placeholders that only the worker can resolve.
 function captureSubmission(message: Submission, previous?: Submission): Submission | SubmitOutcome {
   if (!previous?.snapshot.style || message.snapshot.sourceVersions || previous.snapshot.sourceVersions) {
-    return structuredClone(message);
+    return withPlain(message, value => structuredClone(value));
   }
   const { style, ...rest } = message.snapshot;
   let owned: WireSnapshot['style'];
@@ -196,7 +218,7 @@ function captureSubmission(message: Submission, previous?: Submission): Submissi
   } catch (error) {
     return rejected('snapshot', error);
   }
-  const copy = structuredClone({ ...message, snapshot: rest });
+  const copy = withPlain({ ...message, snapshot: rest }, value => structuredClone(value));
   return { ...copy, snapshot: { ...copy.snapshot, style: owned } };
 }
 
@@ -213,8 +235,6 @@ type HostMessage =
   | ({ readonly type: 'submit'; readonly id: number } & Submission)
   | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints; readonly interrupt?: Int32Array }
   | { readonly type: 'present'; readonly sequence: number }
-  | { readonly type: 'project'; readonly id: number; readonly sequence: number; readonly lngLat: readonly [number, number] }
-  | { readonly type: 'unproject'; readonly id: number; readonly sequence: number; readonly point: readonly [number, number] }
   | {
       readonly type: 'query';
       readonly id: number;
@@ -439,7 +459,6 @@ function noWorkerEncode(): Promise<Uint8Array<ArrayBuffer>> {
 /**
  * Create a main-thread {@link WorkerMapSession} proxy connected to {@link serveWorkerSession}
  * on the other end of `endpoint`.
- * @experimental
  */
 export function createWorkerSession(
   endpoint: WorkerEndpoint,
@@ -452,7 +471,7 @@ export function createWorkerSession(
   const loaders = new Map<number, AbortController>();
   const symbols = new Map<symbol, string>();
   const seqToToken = new Map<number, symbol>();
-  const frames = new WeakMap<DisplayFrame, { revision: number; sequence: number }>();
+  const frames = new WeakMap<DisplayFrame, { revision: number; sequence: number; camera?: CameraState }>();
 
   let nextId = 0;
   let disposed = false;
@@ -476,9 +495,9 @@ export function createWorkerSession(
   function send(payload: HostMessage) {
     // A submit inside commit must reach the worker after the presentation.
     // Capture even these reentrant calls synchronously, before user code can mutate them.
-    if (duringCommit && 'id' in payload) duringCommit.push(structuredClone(payload));
+    if (duringCommit && 'id' in payload) duringCommit.push(withPlain(payload, value => structuredClone(value)));
     else {
-      endpoint.postMessage(wrap(payload));
+      withPlain(payload, value => endpoint.postMessage(wrap(value)));
       // Signal only after a successful post. A failed clone must leave the
       // active draw alone. The worker still validates every submission.
       if (payload.type === 'submit' || payload.type === 'dispose') {
@@ -543,8 +562,12 @@ export function createWorkerSession(
     });
   }
 
-  function makePresented(frame: DisplayFrame): WorkerPresentedMap {
-    const { revision, sequence, view } = frame;
+  function makePresented(frame: DisplayFrame, camera?: CameraState): WorkerPresentedMap {
+    const { revision, sequence, view, attributions, isLoading } = frame;
+    const knownCamera = () => {
+      if (!camera) throw new Error('The worker did not send the camera of this frame');
+      return camera;
+    };
     const ensureActive = () => {
       if (disposed || displayed?.sequence !== sequence) {
         throw new Error('Presented frame is no longer active');
@@ -554,14 +577,10 @@ export function createWorkerSession(
       revision,
       sequence,
       view,
-      async project(lngLat) {
-        ensureActive();
-        return rpc<[number, number] | null>(id => send({ type: 'project', id, sequence, lngLat }));
-      },
-      async unproject(point) {
-        ensureActive();
-        return rpc<[number, number] | null>(id => send({ type: 'unproject', id, sequence, point }));
-      },
+      attributions,
+      isLoading,
+      project: lngLat => projectPoint(knownCamera(), lngLat),
+      unproject: point => unprojectPoint(knownCamera(), point),
       async queryRenderedFeatures(geometry, queryOptions) {
         ensureActive();
         return rpc<FeatureQueryResult>(id => send({ type: 'query', id, sequence, geometry, options: queryOptions }));
@@ -620,7 +639,7 @@ export function createWorkerSession(
       image,
       readImage: () => Promise.resolve(image),
     };
-    frames.set(frame, { revision: wire.revision, sequence: wire.sequence });
+    frames.set(frame, { revision: wire.revision, sequence: wire.sequence, camera: wire.camera });
     return frame;
   }
 
@@ -754,6 +773,9 @@ export function createWorkerSession(
         confirmedRefs = nextRefs;
       }
       return outcome;
+    } catch (error) {
+      if (disposed) return { status: 'disposed' };
+      throw error;
     } finally {
       if (--submissions === 0 && skipped) {
         skipped = false;
@@ -795,7 +817,7 @@ export function createWorkerSession(
         }
         if (disposed) return false;
         send({ type: 'present', sequence: meta.sequence });
-        displayed = makePresented(frame);
+        displayed = makePresented(frame, meta.camera);
         canYield = true;
       } finally {
         flushDeferred();
@@ -886,7 +908,6 @@ export function createWorkerSession(
  * Bind a worker-side {@link MapSession} (or factory) to `endpoint` so a host
  * {@link createWorkerSession} can drive it over `postMessage`.
  * Returns a `dispose()` function to detach listeners and dispose the session manually.
- * @experimental
  */
 export function serveWorkerSession(
   endpoint: WorkerEndpoint,
@@ -1063,6 +1084,7 @@ export function serveWorkerSession(
               isFading: frame.image.isFading,
               needsRedraw: frame.needsRedraw,
               update,
+              camera: frameCamera(frame),
             };
             send({ type: 'renderResult', id: msg.id, frame: wire }, transfers);
           },
@@ -1074,8 +1096,6 @@ export function serveWorkerSession(
         send({ type: 'rpcResult', id: msg.id, value: session ? session.retryFailed() : false });
         return;
       }
-      case 'project':
-      case 'unproject':
       case 'query':
       case 'querySource':
       case 'clusterExpansionZoom':
@@ -1089,8 +1109,6 @@ export function serveWorkerSession(
         try {
           let value: unknown;
           switch (msg.type) {
-            case 'project': value = cur.project(msg.lngLat); break;
-            case 'unproject': value = cur.unproject(msg.point); break;
             case 'query': value = cur.queryRenderedFeatures(msg.geometry, msg.options); break;
             case 'querySource': value = cur.querySourceFeatures(msg.source, msg.options); break;
             case 'clusterExpansionZoom': value = cur.getClusterExpansionZoom(msg.source, msg.clusterId); break;

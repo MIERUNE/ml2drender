@@ -1,7 +1,8 @@
 import type {
-  MapCanvasProjection, MapOverlay, MapSession, MapSnapshot, OverlayCollector, PresentedMap, RevisionToken,
-  StyleSpecification, SubmitOutcome, View,
+  MapCanvasProjection, MapOverlay, MapSnapshot, OverlayCollector, PresentedMap, RevisionToken,
+  StyleSpecification, SubmitOutcome, View, WorkerPresentedMap,
 } from '@ml2drender/wasm';
+import type { BrowserSession } from '@ml2drender/wasm/browser';
 import { getContext, setContext, type Snippet } from 'svelte';
 
 /** The camera an application owns. `<Map>` adds the measured size. */
@@ -15,8 +16,8 @@ export interface MapProps extends Omit<MapSnapshot, 'view' | 'overlays'> {
   onViewChange?: (view: Camera) => void;
   /** Receives every settled submission. By default rejections are logged. */
   onSubmit?: (outcome: SubmitOutcome) => void;
-  /** Read once on mount. Defaults to `createMapSession()` (mutable-friendly for `$state`). */
-  createSession?: () => MapSession;
+  /** Read once on mount. Defaults to `createBrowserSession()`, which draws in a worker (mutable-friendly for `$state`). */
+  createSession?: () => BrowserSession;
   class?: string;
   canvasStyle?: string;
   children?: Snippet;
@@ -32,14 +33,17 @@ export interface OverlayProps extends Omit<MapOverlay, 'style'> {
 
 const MAP_CONTEXT = Symbol('ml2drender-svelte-map');
 
+/** Feature queries of a map drawn in a worker are promises. */
+export type DisplayedMap = PresentedMap | WorkerPresentedMap;
+
 /** Reactive view of the last displayed frame, updated synchronously on presentation. */
 export interface PresentedState {
-  readonly current: PresentedMap | undefined;
-  connect(session: MapSession): () => void;
+  readonly current: DisplayedMap | undefined;
+  connect(session: BrowserSession): () => void;
 }
 
 export function createPresentedState(): PresentedState {
-  let current = $state.raw<PresentedMap | undefined>(undefined);
+  let current = $state.raw<DisplayedMap | undefined>(undefined);
   return {
     get current() { return current; },
     connect(session) {

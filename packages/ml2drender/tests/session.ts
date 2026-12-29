@@ -423,7 +423,7 @@ async function checkDisplay() {
     validateStyle() {}, editLayers() {}, dispose() {},
     async render() {
       return {
-        camera: { project: () => null, unproject: () => null },
+        camera: { state: { lng: 0, lat: 0, zoom: 0, bearing: 0, width: 1, height: 1, pixelRatio: 1, weight: 0 }, project: () => null, unproject: () => null },
         isLoading: true, isFading: true, attributions: [],
         get bytes() { reads++; return new Uint8Array(25 * 24 * 4); },
       };

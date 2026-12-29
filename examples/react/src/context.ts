@@ -1,18 +1,22 @@
-import type { MapSession, OverlayCollector, PresentedMap } from '@ml2drender/wasm';
+import type { OverlayCollector, PresentedMap, WorkerPresentedMap } from '@ml2drender/wasm';
+import type { BrowserSession } from '@ml2drender/wasm/browser';
 import { createContext, use, useSyncExternalStore } from 'react';
+
+/** Feature queries of a map drawn in a worker are promises. */
+export type DisplayedMap = PresentedMap | WorkerPresentedMap;
 
 /** Follows the presented map of whichever session is connected. Effects of a `<Map>`'s children
  * run before the session exists, and StrictMode replaces the session, so they need a stable store. */
 export interface PresentedStore {
-  connect(session: MapSession): () => void;
+  connect(session: BrowserSession): () => void;
   subscribe(listener: () => void): () => void;
-  getSnapshot(): PresentedMap | undefined;
+  getSnapshot(): DisplayedMap | undefined;
 }
 
 export function createPresentedStore(): PresentedStore {
   const listeners = new Set<() => void>();
-  let current: PresentedMap | undefined;
-  const set = (next: PresentedMap | undefined) => {
+  let current: DisplayedMap | undefined;
+  const set = (next: DisplayedMap | undefined) => {
     if (next === current) return;
     current = next;
     for (const listener of [...listeners]) listener();
@@ -47,7 +51,7 @@ export function useMapContext(): MapContextValue {
 }
 
 /** The frame on screen, not the latest requested view. Re-renders the caller on every displayed frame. */
-export function usePresentedMap(): PresentedMap | undefined {
+export function usePresentedMap(): DisplayedMap | undefined {
   const { presented } = useMapContext();
   return useSyncExternalStore(presented.subscribe, presented.getSnapshot, () => undefined);
 }

@@ -1,6 +1,6 @@
 # React prototype
 
-`<Map>`, `<Overlay>` and `<Marker>` over `createMapSession`. It tests the session API from React and is not a published package.
+`<Map>`, `<Overlay>` and `<Marker>` over `createBrowserSession`, which draws in a worker. It tests the session API from React and is not a published package.
 
 ```tsx
 <Map style={style} view={view} onViewChange={setView} slots={{ belowGrid: 'grid' }}>
