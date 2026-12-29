@@ -45,22 +45,79 @@ fn zigzag(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
+/// Fast membership test for `glyphs::parse`: a stack 256-bit bitset when all wanted codepoints
+/// lie in one 256-codepoint range (every standard PBF range request), else `BTreeSet` with
+/// min/max bounds rejection.
+struct WantedSet<'a> {
+    min: u32,
+    max: u32,
+    /// `Some((base, bits))` when every codepoint fits in `base..base + 256`.
+    bits: Option<(u32, [u64; 4])>,
+    set: &'a BTreeSet<u32>,
+}
+
+impl<'a> WantedSet<'a> {
+    fn new(set: &'a BTreeSet<u32>) -> Option<Self> {
+        let (&min, &max) = (set.first()?, set.last()?);
+        let base = min & !255;
+        let bits = (max < base + 256).then(|| {
+            let mut words = [0u64; 4];
+            for &cp in set {
+                let off = (cp - base) as usize;
+                words[off >> 6] |= 1u64 << (off & 63);
+            }
+            (base, words)
+        });
+        Some(Self { min, max, bits, set })
+    }
+
+    #[inline(always)]
+    fn contains(&self, id: u32) -> bool {
+        if id < self.min || id > self.max {
+            return false;
+        }
+        match self.bits {
+            Some((base, words)) => {
+                let off = (id - base) as usize;
+                (words[off >> 6] >> (off & 63)) & 1 != 0
+            }
+            None => self.set.contains(&id),
+        }
+    }
+}
+
+enum OrderedGlyph<'a> {
+    /// Validated ordered layout whose ID is not in `wanted` (no trailing overrides possible).
+    Skipped,
+    /// Validated ordered layout whose ID is in `wanted`.
+    Matched(u32, &'a [u8], Metrics),
+    /// Non-standard field layout: caller must fall back to general protobuf parsing.
+    Fallback,
+}
+
 // Common encoding in the font fixtures: ordered fields and five one-byte metrics.
 // Check the entire suffix before trusting the ID: protobuf permits later overrides.
 #[inline]
-fn ordered_fields(data: &[u8]) -> Option<(u32, &[u8], Metrics)> {
-    let mut r = Reader { buf: data.strip_prefix(&[8])?, pos: 0 };
-    let id = r.varint()? as u32;
+fn ordered_fields<'a>(data: &'a [u8], wanted: &WantedSet<'_>) -> OrderedGlyph<'a> {
+    let Some(rest) = data.strip_prefix(&[8]) else { return OrderedGlyph::Fallback };
+    let mut r = Reader { buf: rest, pos: 0 };
+    let Some(id_raw) = r.varint() else { return OrderedGlyph::Fallback };
+    let id = id_raw as u32;
     if r.buf.get(r.pos) != Some(&18) {
-        return None;
+        return OrderedGlyph::Fallback;
     }
     r.pos += 1;
-    let bitmap = r.bytes()?;
-    let &[24, width, 32, height, 40, left, 48, top, 56, advance] = &r.buf[r.pos..] else { return None };
+    let Some(bitmap) = r.bytes() else { return OrderedGlyph::Fallback };
+    let &[24, width, 32, height, 40, left, 48, top, 56, advance] = &r.buf[r.pos..] else {
+        return OrderedGlyph::Fallback;
+    };
     if width | height | left | top | advance >= 128 {
-        return None;
+        return OrderedGlyph::Fallback;
     }
-    Some((
+    if !wanted.contains(id) {
+        return OrderedGlyph::Skipped;
+    }
+    OrderedGlyph::Matched(
         id,
         bitmap,
         Metrics {
@@ -70,7 +127,7 @@ fn ordered_fields(data: &[u8]) -> Option<(u32, &[u8], Metrics)> {
             top: zigzag(top as u64) as f64,
             advance: advance as f64,
         },
-    ))
+    )
 }
 
 fn fields(data: &[u8]) -> Option<(u32, &[u8], Metrics)> {
@@ -143,6 +200,7 @@ impl Glyph {
 /// `parseGlyphPbf`: glyphs → stacks (field 1) → glyph (field 3), for the code points in `wanted`.
 pub fn parse(data: &[u8], wanted: &BTreeSet<u32>) -> HashMap<u32, Rc<Glyph>> {
     let mut out = HashMap::default();
+    let Some(wanted) = WantedSet::new(wanted) else { return out };
     let mut r = Reader { buf: data, pos: 0 };
     while let Some((field, wire)) = r.field() {
         let Some(stack) = (if (field, wire) == (1, 2) { r.bytes() } else { r.skip(wire).map(|_| &[][..]) }) else {
@@ -152,8 +210,12 @@ pub fn parse(data: &[u8], wanted: &BTreeSet<u32>) -> HashMap<u32, Rc<Glyph>> {
         while let Some((field, wire)) = s.field() {
             if (field, wire) == (3, 2) {
                 let Some(bytes) = s.bytes() else { break };
-                if let Some((id, bitmap, metrics)) = ordered_fields(bytes).or_else(|| fields(bytes))
-                    && wanted.contains(&id)
+                let matched = match ordered_fields(bytes, &wanted) {
+                    OrderedGlyph::Skipped => None,
+                    OrderedGlyph::Matched(id, bitmap, metrics) => Some((id, bitmap, metrics)),
+                    OrderedGlyph::Fallback => fields(bytes).filter(|(id, _, _)| wanted.contains(*id)),
+                };
+                if let Some((id, bitmap, metrics)) = matched
                     && let Some(g) = make_glyph(bitmap, metrics)
                 {
                     #[cfg(test)]
@@ -854,26 +916,40 @@ mod tests {
         let mut data = vec![8, 128, 156, 1, 18, 128, 1];
         data.extend(0..128);
         data.extend([24, 10, 32, 2, 40, 3, 48, 8, 56, 12]);
-        let (id, bitmap, m) = ordered_fields(&data).unwrap();
         let (expected, pixels, metrics) = fields(&data).unwrap();
+        let wanted_hit = BTreeSet::from([expected]);
+        let hit = WantedSet::new(&wanted_hit).unwrap();
+        let OrderedGlyph::Matched(id, bitmap, m) = ordered_fields(&data, &hit) else {
+            panic!("expected ordered glyph match");
+        };
         assert_eq!((id, bitmap), (expected, pixels));
         let values = |m: Metrics| [m.width, m.height, m.left, m.top, m.advance];
         assert_eq!(values(m), values(metrics));
         assert_eq!(values(m), [10., 2., -2., 4., 12.]);
+        let wanted_miss = BTreeSet::from([expected + 1]);
+        let miss = WantedSet::new(&wanted_miss).unwrap();
+        assert!(matches!(ordered_fields(&data, &miss), OrderedGlyph::Skipped));
+        // Multi-range wanted set falls back from 256-bit mask to BTreeSet cleanly.
+        let multi = BTreeSet::from([65, expected]);
+        let multi_set = WantedSet::new(&multi).unwrap();
+        assert!(multi_set.bits.is_none());
+        assert!(matches!(ordered_fields(&data, &multi_set), OrderedGlyph::Matched(id, _, _) if id == expected));
         for end in 0..data.len() {
-            assert!(ordered_fields(&data[..end]).is_none());
+            assert!(matches!(ordered_fields(&data[..end], &hit), OrderedGlyph::Fallback));
         }
     }
 
     #[test]
     fn fallback_respects_field_order_overrides_and_multibyte_metrics() {
+        let want_both = BTreeSet::from([1, 2]);
+        let wanted = WantedSet::new(&want_both).unwrap();
         for data in [
             &[8, 1, 18, 1, 42, 24, 1, 32, 1, 40, 0, 48, 0, 56, 7, 8, 2][..],
             &[18, 1, 42, 56, 7, 8, 2],
             &[8, 2, 18, 1, 42, 24, 1, 32, 1, 40, 128, 1, 48, 0, 56, 7],
             &[8, 2, 18, 1, 42, 24, 1, 32, 1, 40, 0, 48, 0, 56, 128],
         ] {
-            assert!(ordered_fields(data).is_none());
+            assert!(matches!(ordered_fields(data, &wanted), OrderedGlyph::Fallback));
             let mut pbf = vec![10, data.len() as u8 + 2, 26, data.len() as u8];
             pbf.extend_from_slice(data);
             assert!(parse(&pbf, &BTreeSet::from([1])).is_empty());

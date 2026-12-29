@@ -45,6 +45,16 @@ fn feature_key(f: &J, o: &Options) -> Option<Id> {
     key(id)
 }
 
+// Edits are often close together, so widen the search from the start.
+fn first_row(features: &[GFeature], row: usize) -> usize {
+    let mut end = 1;
+    while end < features.len() && features[end].row < row {
+        end *= 2;
+    }
+    let start = end / 2;
+    start + features[start..features.len().min(end + 1)].partition_point(|f| f.row < row)
+}
+
 // The projected features already form a sorted row table. Keep just the edited
 // rows here. An empty replacement hides the original, including its world copies.
 #[derive(Clone)]
@@ -81,33 +91,28 @@ impl Rows {
         Ok(Self { next: positions.len(), positions, changes: BTreeMap::new() })
     }
 
-    pub(super) fn features<'a>(&'a self, base: &'a Parts) -> impl Iterator<Item = &'a GFeature> {
-        self.features_with_ordinals(base).map(|(_, f)| f)
-    }
-
-    // Merge in source order, independently for each world. Prefer the replacement
-    // on equal ordinals, even when the replacement has no geometry in this world.
-    pub(super) fn features_with_ordinals<'a>(
-        &'a self,
-        base: &'a Parts,
-    ) -> impl Iterator<Item = ((u8, usize), &'a GFeature)> {
+    /// Runs of unchanged features and replacements, in source order for each world. A replacement
+    /// hides the original row even when it has no geometry in that world. Unchanged runs also give
+    /// their position in `base`.
+    pub(super) fn runs<'a>(&'a self, base: &'a Parts) -> impl Iterator<Item = (usize, Option<usize>, &'a [GFeature])> {
         base.iter().enumerate().flat_map(|(world, features)| {
-            let mut original = features.chunk_by(|a, b| a.row == b.row).peekable();
-            let mut edits = self.changes.iter().peekable();
+            let mut rest = features.as_slice();
+            let mut edits = self.changes.iter();
+            let mut replacement = None;
             std::iter::from_fn(move || {
-                let next = original.peek().map(|group| group[0].row);
-                if let Some(&(&row, parts)) = edits.peek()
-                    && next.is_none_or(|i| row <= i)
-                {
-                    if next == Some(row) {
-                        original.next();
-                    }
-                    edits.next();
-                    return Some((row, parts[world].as_slice()));
+                if let Some(run) = replacement.take() {
+                    return Some((world, None, run));
                 }
-                original.next().map(|group| (group[0].row, group))
+                let Some((&row, parts)) = edits.next() else {
+                    return (!rest.is_empty())
+                        .then(|| (world, Some(features.len() - rest.len()), std::mem::take(&mut rest)));
+                };
+                let start = features.len() - rest.len();
+                let (run, tail) = rest.split_at(first_row(rest, row));
+                rest = &tail[tail.iter().take_while(|f| f.row == row).count()..];
+                replacement = Some(parts[world].as_slice());
+                Some((world, Some(start), run))
             })
-            .flat_map(move |(row, group)| group.iter().map(move |f| ((world as u8, row), f)))
         })
     }
 
@@ -121,7 +126,8 @@ impl Rows {
         &features[start..start + count]
     }
 
-    fn replace(&mut self, i: usize, parts: Parts, base: &Parts, dirty: &mut Dirty) {
+    fn replace(&mut self, i: usize, mut parts: Parts, base: &Parts, dirty: &mut Dirty) {
+        parts.iter_mut().flatten().for_each(|f| f.row = i);
         for (world, features) in parts.iter().enumerate() {
             dirty.add(self.row_features(world, i, base));
             dirty.add(features);
@@ -204,7 +210,7 @@ impl GeoJsonIndex {
         let bounds = |f: &GFeature| [f.min_x, f.min_y, f.max_x, f.max_y];
         let bounds: Vec<_> = match &self.edits {
             None => self.features.iter().flatten().take(limit + 1).map(bounds).collect(),
-            Some(rows) => rows.features(&self.features).take(limit + 1).map(bounds).collect(),
+            Some(rows) => rows.runs(&self.features).flat_map(|(_, _, fs)| fs).take(limit + 1).map(bounds).collect(),
         };
         (bounds.len() <= limit).then_some(bounds)
     }
@@ -303,6 +309,22 @@ mod tests {
     }
 
     #[test]
+    fn first_row_matches_a_linear_search() {
+        // Rows repeat for multi-geometries and skip features without geometry.
+        let rows = [0, 0, 1, 4, 4, 4, 5, 9, 10, 11];
+        let features = rows.map(|row| {
+            let geom = super::super::Geom::Point([0.5, 0.5]);
+            super::super::with_bbox(row, None, geom, Default::default())
+        });
+        for len in 0..=rows.len() {
+            for row in 0..13 {
+                let expected = rows[..len].iter().take_while(|&&r| r < row).count();
+                assert_eq!(first_row(&features[..len], row), expected, "{len} {row}");
+            }
+        }
+    }
+
+    #[test]
     fn sparse_changes_mask_original_world_copies_and_keep_source_order() {
         let point = |id: i32, lon: i32| {
             json!({"type":"Feature","id":id,"properties":{},
@@ -313,7 +335,8 @@ mod tests {
         let mut index = crate::geojson_index(&data, &json!({}));
         index.enable_updates(&data);
         let ordinals = |idx: &GeoJsonIndex| {
-            idx.edits.as_ref().unwrap().features_with_ordinals(&idx.features).map(|(key, _)| key).collect::<Vec<_>>()
+            let runs = idx.edits.as_ref().unwrap().runs(&idx.features);
+            runs.flat_map(|(world, _, fs)| fs.iter().map(move |f| (world, f.row))).collect::<Vec<_>>()
         };
         index.commit_update(index.prepare_update(&[], &[]).unwrap());
         assert!(index.edits.as_ref().unwrap().changes.is_empty());

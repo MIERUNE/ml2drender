@@ -1,4 +1,4 @@
-use super::{Ellipsoid, Meridian, hypot, within_outline};
+use super::{Ellipsoid, Meridian, RowCells, cached_row_in, hypot, row_latitude, within_outline};
 use crate::trig::FastSinCos;
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -8,41 +8,64 @@ pub(super) struct EqEarth {
     el: Ellipsoid,
     qp: f64,
     rq: f64,
+    inv_rq: f64,
 }
 
 const EQ_A: [f64; 4] = [1.340264, -0.081106, 0.000893, 0.003796];
 const EQ_M: f64 = 0.866_025_403_784_438_6; // √3 / 2
+/// Maximum unit `|y|` at the poles (`θ = asin(√3/2) = π/3`).
+const EQ_MAX_Y: f64 = 1.317_362_759_157_4;
 
 impl EqEarth {
     pub(super) fn new(el: Ellipsoid) -> EqEarth {
         let qp = el.q(FRAC_PI_2);
-        EqEarth { el, qp, rq: el.a * (qp / 2.0).sqrt() }
+        let rq = el.a * (qp / 2.0).sqrt();
+        EqEarth { el, qp, rq, inv_rq: 1.0 / rq }
     }
     /// y(θ)/θ and dy/dθ of the unit projection.
+    #[inline]
     fn poly(t: f64) -> (f64, f64) {
         let [a1, a2, a3, a4] = EQ_A;
-        let (t2, t6) = (t * t, t.powi(6));
+        let t2 = t * t;
+        let t6 = t2 * t2 * t2;
         (a1 + a2 * t2 + t6 * (a3 + a4 * t2), a1 + 3.0 * a2 * t2 + t6 * (7.0 * a3 + 9.0 * a4 * t2))
     }
-    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        let sb = (self.el.q(phi) / self.qp).clamp(-1.0, 1.0);
+    #[inline]
+    fn row_coeffs(&self, phi: f64) -> (f64, f64) {
+        let sb = (self.el.q(phi) * self.el.inv_qp).clamp(-1.0, 1.0);
         let t = (EQ_M * sb).asin();
         let (p, dp) = Self::poly(t);
-        [self.rq * lam * t.cos() / (EQ_M * dp), self.rq * t * p]
+        (self.rq * t.cos() / (EQ_M * dp), self.rq * t * p)
+    }
+    #[inline]
+    pub(super) fn world_row_in(&self, lam: f64, y: f64, cells: &RowCells) -> [f64; 2] {
+        let (kx, cy) = cached_row_in(y, cells, || self.row_coeffs(row_latitude(y)));
+        [kx * lam, cy]
+    }
+    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+        let (kx, cy) = self.row_coeffs(phi);
+        [kx * lam, cy]
     }
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
-        let (x, y) = (x / self.rq, y / self.rq);
+        let (x, y) = (x * self.inv_rq, y * self.inv_rq);
+        if !(y.abs() <= EQ_MAX_Y + 1e-9) {
+            return [f64::NAN; 2];
+        }
         let mut t = y;
+        let mut dp = 1.0;
         for _ in 0..12 {
-            let (p, dp) = Self::poly(t);
+            let (p, d_poly) = Self::poly(t);
+            dp = d_poly;
             let d = (t * p - y) / dp;
             t -= d;
             if d.abs() < 1e-14 {
+                dp = Self::poly(t).1;
                 break;
             }
         }
-        let lam = EQ_M * x * Self::poly(t).1 / t.cos();
-        let sb = t.sin() / EQ_M;
+        let (st, ct) = t.fast_sin_cos();
+        let lam = EQ_M * x * dp / ct;
+        let sb = st / EQ_M;
         // Past the outline: no answer.
         if lam.abs() > std::f64::consts::PI + 1e-9 || sb.abs() > 1.0 {
             return [f64::NAN; 2];
@@ -62,13 +85,15 @@ const MOLL_CX: f64 = 0.900_316_316_157_106_1;
 const MOLL_CY: f64 = std::f64::consts::SQRT_2;
 
 impl Moll {
-    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+    #[inline]
+    fn row_coeffs(&self, phi: f64) -> (f64, f64) {
         // 2θ + sin 2θ = π sin φ, by Newton's method from 2θ = φ.
         let k = PI * phi.sin();
         let mut t = phi;
         let mut converged = false;
         for _ in 0..10 {
-            let v = (t + t.sin() - k) / (1.0 + t.cos());
+            let (st, ct) = t.fast_sin_cos();
+            let v = (t + st - k) / (1.0 + ct);
             t -= v;
             if v.abs() < 1e-7 {
                 converged = true;
@@ -76,17 +101,32 @@ impl Moll {
             }
         }
         let theta = if converged { 0.5 * t } else { FRAC_PI_2.copysign(t) };
-        [self.a * MOLL_CX * lam * theta.cos(), self.a * MOLL_CY * theta.sin()]
+        let (sth, cth) = theta.fast_sin_cos();
+        (self.a * MOLL_CX * cth, self.a * MOLL_CY * sth)
+    }
+    #[inline]
+    pub(super) fn world_row_in(&self, lam: f64, y: f64, cells: &RowCells) -> [f64; 2] {
+        let (kx, cy) = cached_row_in(y, cells, || self.row_coeffs(row_latitude(y)));
+        [kx * lam, cy]
+    }
+    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+        let (kx, cy) = self.row_coeffs(phi);
+        [kx * lam, cy]
     }
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
-        let theta = (y / (self.a * MOLL_CY)).asin();
-        let lam = x / (self.a * MOLL_CX * theta.cos());
+        let s = y / (self.a * MOLL_CY);
+        if !(s.abs() <= 1.0) {
+            return [f64::NAN; 2];
+        }
+        let ct = (1.0 - s * s).sqrt();
+        let lam = x / (self.a * MOLL_CX * ct);
         // Past the outline.
         if lam.abs() > PI + 1e-9 {
             return [f64::NAN; 2];
         }
-        let t = 2.0 * theta;
-        [lam, ((t + t.sin()) / PI).clamp(-1.0, 1.0).asin()]
+        let theta = s.asin();
+        // `sin(2θ) = 2·sin(θ)·cos(θ) = 2·s·ct`.
+        [lam, ((2.0 * theta + 2.0 * s * ct) / PI).clamp(-1.0, 1.0).asin()]
     }
 }
 
@@ -156,12 +196,22 @@ fn robin_dv(c: &[f32; 4], z: f64) -> f64 {
 }
 
 impl Robin {
-    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+    #[inline]
+    fn row_coeffs(&self, phi: f64) -> (f64, f64) {
         // The 5° interval (5° = 0.0872… rad).
         let i = ((phi.abs() * 11.459_155_902_616_464 + 1e-15).floor() as usize).min(18);
         let z = (phi.abs() - 0.087_266_462_599_716_48 * i as f64).to_degrees();
         let y = robin_v(&ROBIN_Y[i], z) * ROBIN_FYC;
-        [self.a * robin_v(&ROBIN_X[i], z) * ROBIN_FXC * lam, self.a * y.copysign(phi)]
+        (self.a * robin_v(&ROBIN_X[i], z) * ROBIN_FXC, self.a * y.copysign(phi))
+    }
+    #[inline]
+    pub(super) fn world_row_in(&self, lam: f64, y: f64, cells: &RowCells) -> [f64; 2] {
+        let (kx, cy) = cached_row_in(y, cells, || self.row_coeffs(row_latitude(y)));
+        [kx * lam, cy]
+    }
+    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+        let (kx, cy) = self.row_coeffs(phi);
+        [kx * lam, cy]
     }
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let lam = x / self.a / ROBIN_FXC;
@@ -208,9 +258,19 @@ pub(super) struct Sinu {
 }
 
 impl Sinu {
-    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+    #[inline]
+    fn row_coeffs(&self, phi: f64) -> (f64, f64) {
         let (s, c) = phi.fast_sin_cos();
-        [self.el.a * lam * c / (1.0 - (self.el.e * s).powi(2)).sqrt(), self.m.arc(phi)]
+        (self.el.a * c / (1.0 - self.el.e2 * s * s).sqrt(), self.m.arc(phi))
+    }
+    #[inline]
+    pub(super) fn world_row_in(&self, lam: f64, y: f64, cells: &RowCells) -> [f64; 2] {
+        let (kx, cy) = cached_row_in(y, cells, || self.row_coeffs(row_latitude(y)));
+        [kx * lam, cy]
+    }
+    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+        let (kx, cy) = self.row_coeffs(phi);
+        [kx * lam, cy]
     }
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let phi = self.m.phi(y);
@@ -218,7 +278,8 @@ impl Sinu {
             return [f64::NAN; 2];
         }
         let lam = if phi.abs() < FRAC_PI_2 {
-            x * (1.0 - (self.el.e * phi.sin()).powi(2)).sqrt() / (self.el.a * phi.cos())
+            let (s, c) = phi.fast_sin_cos();
+            x * (1.0 - self.el.e2 * s * s).sqrt() / (self.el.a * c)
         } else {
             0.0
         };
@@ -282,8 +343,18 @@ impl NatEarth {
             b0 + p2 * (3.0 * b1 + p4 * (7.0 * b2 + 9.0 * b3 * p2 + 11.0 * b4 * p4)),
         )
     }
+    #[inline]
+    fn row_coeffs(&self, phi: f64) -> (f64, f64) {
+        (self.a * Self::x_scale(phi), self.a * Self::y(phi).0)
+    }
+    #[inline]
+    pub(super) fn world_row_in(&self, lam: f64, y: f64, cells: &RowCells) -> [f64; 2] {
+        let (kx, cy) = cached_row_in(y, cells, || self.row_coeffs(row_latitude(y)));
+        [kx * lam, cy]
+    }
     pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        [self.a * lam * Self::x_scale(phi), self.a * Self::y(phi).0]
+        let (kx, cy) = self.row_coeffs(phi);
+        [kx * lam, cy]
     }
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let y = y / self.a;
@@ -313,8 +384,8 @@ pub(super) enum Oval {
 
 impl Oval {
     fn unit(self, lam: f64, phi: f64) -> [f64; 2] {
-        let (s, c) = phi.sin_cos();
-        let (sl, cl) = (lam * 0.5).sin_cos();
+        let (s, c) = phi.fast_sin_cos();
+        let (sl, cl) = (lam * 0.5).fast_sin_cos();
         let cos_d = (c * cl).clamp(-1., 1.);
         let k = match self {
             Self::Aitoff => {
@@ -346,7 +417,7 @@ impl Oval {
         if !d.is_finite() || d > FRAC_PI_2 + 1e-12 {
             return [f64::NAN; 2];
         }
-        let (s, c) = d.min(FRAC_PI_2).sin_cos();
+        let (s, c) = d.min(FRAC_PI_2).fast_sin_cos();
         let east = x * s / r;
         let north = y * s / r;
         [2. * east.atan2(c), north.atan2(hypot(c, east))]
@@ -370,14 +441,15 @@ impl Eckert {
     }
 
     fn area(self, t: f64) -> (f64, f64) {
-        let (s, c) = t.sin_cos();
+        let (s, c) = t.fast_sin_cos();
         match self {
             Self::IV => (t + s * (c + 2.), 2. * c * (1. + c)),
             Self::VI => (t + s, 1. + c),
         }
     }
 
-    pub(super) fn forward(self, a: f64, lam: f64, phi: f64) -> [f64; 2] {
+    #[inline]
+    fn row_coeffs(self, a: f64, phi: f64) -> (f64, f64) {
         let scale = self.scale(a);
         let target = self.area(FRAC_PI_2).0 * phi.sin();
         let mut t = phi;
@@ -392,11 +464,23 @@ impl Eckert {
                 break;
             }
         }
+        let (st, ct) = t.fast_sin_cos();
         let y = match self {
-            Self::IV => PI * t.sin(),
+            Self::IV => PI * st,
             Self::VI => 2. * t,
         };
-        [scale * lam * (1. + t.cos()), scale * y]
+        (scale * (1. + ct), scale * y)
+    }
+
+    #[inline]
+    pub(super) fn world_row_in(self, a: f64, lam: f64, y: f64, cells: &RowCells) -> [f64; 2] {
+        let (kx, cy) = cached_row_in(y, cells, || self.row_coeffs(a, row_latitude(y)));
+        [kx * lam, cy]
+    }
+
+    pub(super) fn forward(self, a: f64, lam: f64, phi: f64) -> [f64; 2] {
+        let (kx, cy) = self.row_coeffs(a, phi);
+        [kx * lam, cy]
     }
 
     pub(super) fn inverse(self, a: f64, [x, y]: [f64; 2]) -> [f64; 2] {
@@ -447,7 +531,8 @@ impl Wintri {
         // y = (π/2·sin φ + φ) / 2, which grows with φ.
         let mut phi = xy[1] / (0.5 * (1.0 + FRAC_PI_2));
         for _ in 0..8 {
-            phi -= (0.5 * (FRAC_PI_2 * phi.sin() + phi) - xy[1]) / (0.5 * (FRAC_PI_2 * phi.cos() + 1.0));
+            let (sp, cp) = phi.fast_sin_cos();
+            phi -= (0.5 * (FRAC_PI_2 * sp + phi) - xy[1]) / (0.5 * (FRAC_PI_2 * cp + 1.0));
         }
         if xy[0].abs() > self.unit(PI, phi)[0] + 1e-9 {
             return [f64::NAN; 2];

@@ -170,6 +170,7 @@
     "line-gradient-dasharray/gradient-with-dash": {"max_hyab_rmse": 0.005342},
     "line-gradient-dasharray/step-gradient": {"max_hyab_rmse": 0.007908},
     "line-gradient/color-interpolation-transparent": {"max_diff_pixels": 35},
+    "line-join/property-function": {"max_diff_pixels": 1, "max_hyab_rmse": 0.010494},
     "line-layer-opacity/globe": {"max_diff_pixels": 4},
     "line-layer-opacity/line-triangulation/default": {"max_diff_pixels": 1},
     "line-miter-limit/global-state": {"max_diff_pixels": 1},

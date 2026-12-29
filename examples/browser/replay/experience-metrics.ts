@@ -1,11 +1,34 @@
 const budget = 1000 / 60;
 
-export function motionStats(durations: number[], intervals: number[]) {
+function percentiles(durations: number[]) {
   const sorted = [...durations].sort((a, b) => a - b);
   const percentile = (p: number) => sorted[Math.ceil(sorted.length * p) - 1];
+  return { p50: percentile(.5), p95: percentile(.95), p99: percentile(.99) };
+}
+
+// A frame answers every outstanding input up to its camera, including any
+// intermediate cameras coalesced by the worker proxy. Ignore fade-only redraws.
+export function panResponse(inputs: number[], frames: { index: number; at: number }[]) {
+  const delays: number[] = [];
+  let displayed = 0;
+  for (const { index, at } of frames) {
+    if (index < delays.length - 1 || index >= inputs.length) throw Error('Unexpected camera order');
+    if (index < delays.length) continue;
+    displayed++;
+    while (delays.length <= index) {
+      const ms = at - inputs[delays.length];
+      if (ms < 0) throw Error('Frame precedes input');
+      delays.push(ms);
+    }
+  }
+  if (!inputs.length || delays.length !== inputs.length) throw Error('Missing final pan frame');
+  return { inputs: inputs.length, displayed, ...percentiles(delays) };
+}
+
+export function motionStats(durations: number[], intervals: number[]) {
   return {
     frames: durations.length,
-    p50: percentile(.5), p95: percentile(.95), p99: percentile(.99),
+    ...percentiles(durations),
     overrun: durations.reduce((sum, ms) => sum + Math.max(0, ms - budget), 0),
     // Only rAF timestamps reveal missed opportunities between draws.
     missed: intervals.reduce((sum, ms) => sum + Math.max(0, Math.round(ms / budget) - 1), 0),

@@ -76,7 +76,7 @@ These are localized inefficiencies with straightforward fixes and no architectur
 - **Avoidable clipping work, per-triangle allocations and unclipped compositing.**
   - `geojson.rs` (L348-354, L455-456) clips along X before checking Y bounds, and `clip_line` (L730) runs `sqrt()` on every segment even for polygon rings and when `line_metrics` is false.
   - `clip_tri_x` (`render/mod.rs`, L4947-4974) and `query::intersects_triangle` (`query.rs`, L212-239) allocate temporary `Vec`s per clipped triangle; fixed stack arrays of length 5 and 7 avoid every heap allocation (matching `#421`).
-  - `ThinLine::draw`, `offset_distances`, `edge_anchored` and `WarpedTile::draw_path` (`render/line.rs`, L1463, L2519, L2530, L2843) allocate per-feature scratch `Vec`s that can reuse `VertexScratch`, and `edge_triangles` (`render/mod.rs`, L3511, L5054-5065) allocates a fresh `Earcut` instead of reusing `draw_fill`'s scratch buffers.
+  - `offset_distances`, `edge_anchored` and `WarpedTile::draw_path` (`render/line.rs`, L1463, L2519, L2530, L2843) allocate per-feature scratch `Vec`s that can reuse `VertexScratch`, and `edge_triangles` (`render/mod.rs`, L3511, L5054-5065) allocates a fresh `Earcut` instead of reusing `draw_fill`'s scratch buffers.
   - `collect_dirty_rects` (`symbol/draw.rs`, L101-172) runs full-bucket `collect_pass_items` (including `sort_key` sorting and full-bucket `owner` vectors) even when only a handful of pin instances are dirty.
   - `Target::composite` (`render/raster.rs`, L622-662) iterates all `w * h` pixels instead of respecting `self.clip` on margin-cropped or clipped layers using `*-layer-opacity` or `*-layer-blend`.
 - **Redundant parsing and intermediate allocations in export, transitions and queries.**
@@ -141,7 +141,6 @@ The following items from the audit were based on code inspection alone.
 - **Node frees renderers only on garbage collection.** `Renderer` in `crates/napi/src/lib.rs` has no `dispose`, and the package only drops its reference. Tiles and buckets stay allocated after `dispose()`, cache expiry and every `ttlMs: 0` render. Measure resident memory over a few hundred renders first.
 - **Color-relief stops differ between views.** Flat Mercator rounds elevation stops through the DEM encoding. Direct drawing for globe and projected views (`render/dem.rs`) uses the raw values, so colors near a stop can differ. Check both against GL JS before changing either.
 - **Scene capture handles the globe antimeridian differently.** `capture_scene` (`render/line.rs`) drops points outside the tile on a globe and ignores `world_range` elsewhere. `capture` does the opposite. This affects only the `scene-capture` feature.
-- **`ThinLine` is almost unreachable.** `PathPainter` handles most thin lines first. Building a layout per feature for solid lines could remove about 400 lines, but it changes the edges of lines with data-driven joins or caps.
 - **`Warp::owners` is used only by tests.** Production code uses `for_each_owner_run`.
 
 One suspicion was wrong. Dirty rectangles evaluate `line-miter-limit` at the map zoom and buckets at the tile zoom, but this leaves no stale pixels: the 8-bit extrusion limits a join to about 2.03 times the half width, and the padding always allows 2.05.

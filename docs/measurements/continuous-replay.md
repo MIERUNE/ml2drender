@@ -74,6 +74,120 @@ The fixture is Berlin Bright at zoom 15.25 on a 512 × 512 CSS pixel canvas. Eac
 - A separate replay compares every canvas pixel to the submitted RGBA during loading and 12 samples per motion. Blank maps after first paint, missing labels, stale pixels and failed loads fail the check. During stationary loading, count each unique symbol key shown, withdrawn, or seen again after withdrawal. A permanent withdrawal can reflect collision resolution as more tiles arrive. A return flags potential flicker. Queries cannot detect changes of opacity or anchor within one key.
 - Peak memory is the Wasm linear memory capacity of the timing session. At DPR 2 a subsequent 1440 × 800 view at zoom 16 pans with pixel snapping and crosses the former 16 MiB frame retention limit. The second measurement includes that pan. Both measurements exclude the JS heap, canvas and browser processes.
 
+### Worker pan response
+
+The same command also runs a dedicated module Worker with a fresh session at each DPR.
+It uses the same local resource delays through the host loader, including the trip
+across the message port. After the starting map settles, the host submits 96 eastward
+camera updates of two CSS pixels each on an 8 ms timer. It records actual input times
+and continues submitting while the worker draws. The drag uses pixel snapping and the
+final view uses the exact camera.
+
+Pan response runs from each submission to the first canvas commit showing that position
+or a later one. The percentiles include every input, even when several share a frame.
+`displayed` counts distinct positions shown. `draws` counts render calls from the
+first input through the first display of the final position, including repeated
+and unpresented draws. `superseded` counts submissions explicitly
+superseded by the proxy or session. A position can also be accepted without being shown.
+The clock stops at the canvas upload and excludes compositor latency.
+
+The starting viewport ends 65 CSS pixels west of the tile boundary. `eastRequestMs`
+measures the time from input 33 to the first eastern tile request at the host.
+`requests` includes initial loading and the pan. The replay checks camera order, waits
+for the final frame to settle and compares its pixels to the canvas outside the timing run.
+
+In local Chrome, the previous canvas controller at `beb70ee8` batched camera changes
+with resource arrivals. Giving published revisions priority removed that wait. These
+are medians of five runs per controller after a warm-up pair, alternating the order
+with the same Wasm build. All runs issued 12 requests.
+
+| DPR | Controller | Pan p50 / p95 / p99 (ms) | Positions shown | East tile request (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Previous | 2.2 / 9.3 / 11.1 | 96 | 0.5 |
+| 1 | Prioritize revisions | 2.2 / 6.9 / 10.5 | 96 | 0.4 |
+| 2 | Previous | 3.7 / 14.6 / 16.5 | 92 | 0.6 |
+| 2 | Prioritize revisions | 3.6 / 14.5 / 17.7 | 93 | 0.6 |
+
+The largest improvement was at DPR 1. At DPR 2 the p95 changed little and the
+slowest input per run (p99 of 96) took longer. An active synchronous Wasm draw
+still has to finish before the worker can process another camera.
+
+### Background reuse during a Worker pan
+
+A label fade can redraw the last drag position before the next input arrives.
+The build measured here (`a6c5bc4e`) kept the pixels below the labels across
+that draw and repainted when the list of visible vector tiles or their
+fallbacks changed. The subsequent implementation from `28322d53` can repaint
+only the affected regions when tiles arrive.
+
+This separate Chrome run used the same controller for both Wasm builds, with
+`72ca3238` as the baseline. The table shows medians of five runs per build
+after one warm-up pair, alternating the order. Every run showed all 96
+positions and issued 12 requests. Times end at canvas upload.
+
+| DPR | Wasm build | Pan p50 / p95 / p99 (ms) | East tile request (ms) |
+| ---: | --- | ---: | ---: |
+| 1 | Baseline | 1.5 / 5.1 / 5.9 | 0.3 |
+| 1 | Reuse during fades and loading | 1.4 / 3.3 / 5.2 | 0.3 |
+| 2 | Baseline | 2.6 / 11.0 / 12.0 | 0.4 |
+| 2 | Reuse during fades and loading | 2.3 / 6.9 / 11.1 | 0.3 |
+
+A separate fixed-clock replay repeated every fourth drag position and delivered
+resources on the same schedule to both builds. At each DPR the two builds
+produced identical RGBA pixels, ordered feature keys, loading and redraw flags,
+and request sequences across 216 frames, including 30 while loading.
+
+### Camera input during a refresh
+
+The first draw of each revision can hold new submissions until the host shows
+the frame. Once that revision is on screen, the proxy can send input during
+a refresh. The canvas also skips one fade tick if it comes within 8 ms of
+the start of a successful revision draw. Explicit draws and resource updates
+still run, and the next animation tick advances the fade if input stops.
+
+The same Worker replay alternated the controller and proxy at `a6c5bc4e`
+with these changes, using the same Wasm. These are medians of seven runs
+after one warm-up pair. All runs issued 12 requests.
+
+| DPR | Scheduling | Draws | Positions shown | Pan p50 / p95 / p99 (ms) | East tile request (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Previous | 118 | 96 | 2.0 / 5.7 / 8.8 | 0.4 |
+| 1 | Prioritize input during refresh | 99 | 96 | 2.0 / 5.3 / 8.0 | 0.5 |
+| 2 | Previous | 112 | 95 | 3.2 / 11.1 / 16.9 | 0.5 |
+| 2 | Prioritize input during refresh | 99 | 94 | 3.0 / 10.6 / 15.9 | 0.5 |
+
+The clearest change was fewer draws. DPR 2 showed 93–96 positions in both
+configurations, with one fewer at the median. The timing ranges overlapped.
+With the standalone module, an input posted during a synchronous Wasm call
+still waits for that call to finish before the worker can process it.
+
+### Interruptible Worker refreshes
+
+After integrating `f2f689a6`, two local Chrome tests used the optional Wasm
+module on a cross-origin isolated page. Each alternated the proxy's
+`interruptible` option for one warm-up pair and five measured pairs. These
+medians compare the two settings within each test.
+
+* A stress test stacked 80 translucent circle layers (radius 120 CSS pixels)
+  at the center of a 512 × 512 view at DPR 2, zoom 2. The worker signalled
+  the host as it started a refresh. The host moved the center 30 degrees
+  east immediately. Time from submission to acknowledgement fell from
+  46.28 to 0.62 ms. Time through presentation of the replacement frame
+  fell from 84.88 to 39.03 ms, excluding canvas upload. A separate check
+  sent input on poll 8 inside Wasm. The refresh stopped on poll 9 and the
+  previous frame still returned all 80 hits at the center.
+* The Berlin Bright Worker replay at DPR 2 showed all 96 positions and
+  issued 12 requests in every run. The median number of interrupted
+  refreshes was one with the option on. Input-to-canvas p95 went from
+  2.48 to 2.75 ms and p99 from 6.25 to 6.64 ms. The short draws left
+  little work to cancel.
+
+The check is cooperative. A single layer, a retained partial repaint or
+the first frame at a new camera can still run to completion. The option
+defaults to off. Run `pnpm build:wasm:interruptible` followed by
+`node packages/ml2drender/tests/interruptible.ts` for the deterministic
+interruption, retry and query checks.
+
 ### Background reuse during loading
 
 With feature queries enabled, a stationary draw can share the pixels and immutable query layers below the first symbol while glyphs arrive and labels fade. The 16 MiB pixel limit still applies. Symbols and later overlays get fresh query records.

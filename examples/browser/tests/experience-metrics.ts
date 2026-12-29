@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { labelStats, motionStats } from '../replay/experience-metrics.ts';
+import { labelStats, motionStats, panResponse } from '../replay/experience-metrics.ts';
+
+test('pan response includes coalesced inputs once and requires the last camera', () => {
+  const inputs = [0, 5, 10, 15];
+  const frames = [{ index: 1, at: 20 }, { index: 1, at: 21 }, { index: 3, at: 22 }];
+  assert.deepEqual(panResponse(inputs, frames), { inputs: 4, displayed: 2, p50: 12, p95: 20, p99: 20 });
+  assert.throws(() => panResponse(inputs, frames.slice(0, 2)), /Missing final/);
+  assert.throws(() => panResponse(inputs, frames.reverse()), /camera order/);
+  assert.throws(() => panResponse(inputs, [{ index: 3, at: 1 }]), /precedes input/);
+});
 
 test('nearest-rank draw percentiles and missed refreshes use different clocks', () => {
   const times = Array.from({ length: 100 }, (_, i) => 100 - i);
