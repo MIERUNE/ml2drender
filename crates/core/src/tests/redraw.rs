@@ -1794,6 +1794,8 @@ fn fractional_dpr_pan_reuses_roads_and_patterned_fills_below_symbols() {
             let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
             assert_eq!(pending, fading);
             assert!(pixels == expected, "pan step {i}");
+            assert_eq!(r.probe.path.get(), if i >= 2 { FramePath::Pan } else { FramePath::Clear });
+            assert_eq!(reference.probe.path.get(), FramePath::Clear);
             if queryable {
                 let hits = r.take_feature_index().unwrap();
                 let full = reference.take_feature_index().unwrap();
@@ -2346,6 +2348,7 @@ fn partial_redraw_restores_the_same_background_as_a_full_draw() {
         r.render().unwrap();
         r.set_paint_property("area", "fill-opacity", 0.).unwrap();
         let partial = r.render_output(0).unwrap();
+        assert_eq!(r.probe.path.get(), FramePath::Repaint);
         assert!(matches!(&partial, FrameOutput::Retained(_, Some(update)) if !update.rects.is_empty()));
         r.invalidate_frame();
         assert!(partial.as_bytes() == r.render().unwrap(), "{color}");
@@ -2533,8 +2536,11 @@ fn pans_during_a_color_transition_match_full_redraws() {
                 if i == 1 {
                     r.invalidate_frame();
                 }
-                reused += usize::from(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()));
                 frames.push(r.render_frame_ms(0, Some(step as f64 * 50.), 180.).unwrap());
+                if i == 1 || frames.last().unwrap().1 {
+                    assert_ne!(r.probe.path.get(), FramePath::Pan, "step {step}");
+                }
+                reused += usize::from(r.probe.path.get() == FramePath::Pan);
             }
             assert_eq!(frames[0].1, frames[1].1, "replace {replace_style}, step {step}");
             assert!(frames[0].0 == frames[1].0, "replace {replace_style}, step {step}");

@@ -17,6 +17,7 @@ use super::*;
 /// Encode a synthetic solid SDF glyph PBF range containing `chars`, without external font fixtures.
 use crate::camera::synthetic_glyph_range;
 use crate::projection::test_crs;
+use frame_bench::FramePath;
 
 fn raster_fade_fixture(duration: Option<f64>) -> (String, Vec<u8>, Vec<u8>, View) {
     let mut paint = serde_json::Map::new();

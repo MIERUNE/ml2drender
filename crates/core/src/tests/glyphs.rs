@@ -121,6 +121,7 @@ fn check_glyph_previews(projection: &str) {
     assert_eq!(snapshot(&r).unwrap(), saved);
     assert_eq!(r.needs().len(), 1);
     draw(&mut r, 0.2);
+    assert_eq!(r.probe.path.get(), FramePath::Fade);
     let placement = |r: &Renderer| Rc::clone(&r.fades.as_ref().unwrap().placed.as_ref().unwrap().layers[0].1[0]);
     assert_eq!(label_ptr(&r), labels);
     let placed = placement(&r);
@@ -424,12 +425,15 @@ fn static_base_survives_glyphs_but_not_a_new_view() {
         let view = View { pixel_ratio, margin: 8, ..View::tile(0, 0, 0, 128) };
         let mut r = make(view, &style);
         assert!(r.prepare_base());
+        assert_eq!(r.probe.path.get(), FramePath::Prepare);
         assert!(!r.prepare_base());
         supply(&mut r);
         assert!(r.prepared_base.is_some());
         let mut reference = make(view, &style);
         supply(&mut reference);
         assert!(r.render().unwrap() == reference.render().unwrap());
+        assert_eq!(r.probe.path.get(), FramePath::Prepared);
+        assert_eq!(reference.probe.path.get(), FramePath::Clear);
         assert!(r.prepared_base.is_none());
 
         let mut r = make(view, &style);

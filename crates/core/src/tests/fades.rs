@@ -197,6 +197,10 @@ fn check_stationary_fades(globe: bool) {
         assert_eq!(pending, more);
         assert!(pixels == expected, "frame {step}");
         let fades = cached.fades.as_ref().unwrap();
+        if step == 3 {
+            assert_eq!(cached.probe.path.get(), FramePath::Fade);
+            assert_eq!(reference.probe.path.get(), FramePath::Clear);
+        }
         if step == 2 || step == 5 {
             let (_, background) = fades.background.as_ref().unwrap();
             assert_eq!(background.len() * 4, pixels.len());

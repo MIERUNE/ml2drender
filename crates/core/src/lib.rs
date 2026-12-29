@@ -2988,6 +2988,8 @@ impl Renderer {
             if let Some((fades, _)) = animation {
                 *fades = Default::default();
             }
+            #[cfg(test)]
+            self.probe.path.set(frame_bench::FramePath::Empty);
             let len = (w.size[0] - 2 * w.margin) * (w.size[1] - 2 * w.margin) * 4;
             self.feature_index = index;
             #[cfg(feature = "scene-capture")]
@@ -3013,6 +3015,8 @@ impl Renderer {
             && prefix.is_none()
             && self.prepare_redraw(&mut rf, w, h, index.is_some(), animation.is_some())
         {
+            #[cfg(test)]
+            self.probe.path.set(frame_bench::FramePath::Repaint);
             return Ok(self.render_dirty_regions(rf, &visible, raster_animation, index));
         }
         let t = view.camera.as_ref();
@@ -3069,6 +3073,18 @@ impl Renderer {
                 .filter(|_| index.is_none() && !capturing_scene)
                 .and_then(|(f, _)| f.background.as_ref())
                 .map(|(i, px)| (*i, px))
+        });
+        #[cfg(test)]
+        self.probe.path.set(if prepare.is_some() {
+            frame_bench::FramePath::Prepare
+        } else if prefix.is_some() {
+            frame_bench::FramePath::Prepared
+        } else if pan.as_ref().is_some_and(|p| !p.pixels.is_empty()) {
+            frame_bench::FramePath::Pan
+        } else if background.is_some() {
+            frame_bench::FramePath::Fade
+        } else {
+            frame_bench::FramePath::Clear
         });
         let start = prefix.as_ref().map_or_else(|| background.map_or(0, |(i, _)| i), |base| base.next_layer);
         let (mut target, mut out) =
