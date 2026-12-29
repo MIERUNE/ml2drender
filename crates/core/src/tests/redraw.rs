@@ -2664,3 +2664,61 @@ fn scattered_changes_up_to_the_limit_match_fresh_renders() {
         }
     }
 }
+
+#[test]
+fn picking_deltas_match_fresh_draws_across_a_rebuild() {
+    let points: Vec<_> = (0..324)
+        .map(|i| {
+            let (x, y) = ((i % 18) as f64 * 14. - 119., (i / 18) as f64 * 14. - 119.);
+            serde_json::json!({"type": "Feature", "id": i, "properties": {}, "geometry": {"type": "Point", "coordinates": [x * 0.02, y * 0.02]}})
+        })
+        .collect();
+    let style = serde_json::json!({
+        "version": 8,
+        "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection", "features": points}}},
+        "layers": [{"id": "c", "type": "circle", "source": "s", "paint": {
+            "circle-radius": ["case", ["boolean", ["feature-state", "on"], false], 6, 2]
+        }}]
+    })
+    .to_string();
+    let view = View {
+        zoom: (360_f64 / 0.02 / 512.).log2(),
+        width: 256,
+        height: 256,
+        center: [0., 0.],
+        bearing: 0.,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+    let make = || {
+        let mut r = Renderer::new(&style, view).unwrap();
+        r.enable_feature_queries();
+        r
+    };
+    let hits = |r: &mut Renderer| r.take_feature_index().unwrap().query_json(r#"{"bounds":[0,0,256,256]}"#).unwrap();
+    let mut r = make();
+    r.render().unwrap();
+    let (mut bases, mut patched) = (std::collections::BTreeSet::new(), 0);
+    // Each step switches 12 features on and the previous 12 off, until every feature has changed.
+    for step in 0..30 {
+        let on: Vec<_> = (0..12)
+            .map(|k| serde_json::json!({"source": "s", "id": (step * 12 + k) % 324, "state": {"on": true}}))
+            .collect();
+        let on = serde_json::to_string(&on).unwrap();
+        r.set_feature_states_json(Some(&on)).unwrap();
+        let pixels = r.render().unwrap();
+        let layers = r.kept.retained().and_then(|rf| rf.query_layers.as_ref());
+        if let Some(base) = layers.and_then(|l| l[0].as_ref()).and_then(|l| l.delta_base_ptr()) {
+            bases.insert(base);
+            patched += 1;
+        }
+        let mut fresh = make();
+        fresh.set_feature_states_json(Some(&on)).unwrap();
+        assert!(pixels == fresh.render().unwrap(), "step {step}");
+        assert_eq!(hits(&mut r), hits(&mut fresh), "step {step}");
+    }
+    // Tiles overlap here, so a feature has four rows and the base is rebuilt every fifth step.
+    assert!(patched >= 20, "patched {patched} of 30 steps");
+    assert!(bases.len() >= 2, "never rebuilt the base");
+}

@@ -69,7 +69,13 @@ impl Scroll {
     }
 }
 
-const MAX_QUERY_ROWS: usize = 32;
+/// Patch at most this many rows of a layer's picking index per frame. GeoJSON tiles overlap, so a
+/// feature near a corner has four rows. This leaves room for [`MAX_DIRTY_CHANGES`] of them.
+const MAX_QUERY_ROWS: usize = 128;
+
+/// Rebuild a layer's picking index once this many rows differ from its shared base.
+/// Every update evaluates all of them again.
+const MAX_QUERY_DELTA: usize = 256;
 
 /// Lazy feature-state ID → `(tile_index, feature_index)` lookup over raw resolved tiles for one
 /// `(source, source_layer, promote_id)` on a settled fixed-camera frame.
@@ -1503,11 +1509,11 @@ impl Renderer {
                                     }
                                 }
                             }
-                            if tombstones.len() <= 64 {
+                            if tombstones.len() <= MAX_QUERY_DELTA {
                                 let mut subset: Vec<(RenderTile, usize)> = tombstones.iter().copied().collect();
                                 let rank =
                                     |tile: RenderTile| tile_order.iter().position(|&t| t == tile).unwrap_or(usize::MAX);
-                                // Bounded to <= 64 items; insertion sort avoids a dedicated ipnsort instantiation.
+                                // Bounded to MAX_QUERY_DELTA items; insertion sort avoids a dedicated ipnsort instantiation.
                                 for i in 1..subset.len() {
                                     let item = subset[i];
                                     let key = (rank(item.0), item.1);
@@ -1608,7 +1614,7 @@ mod tests {
         use super::{DirtyFeatures, TileId};
         const TILE: TileId = TileId { z: 0, x: 0, y: 0 };
         let source = DirtyFeatures::Patched(vec![(TILE, 0), (TILE, 1)]);
-        let mut large = DirtyFeatures::Patched((2..33).map(|i| (TILE, i)).collect());
+        let mut large = DirtyFeatures::Patched((2..=super::MAX_QUERY_ROWS).map(|i| (TILE, i)).collect());
         assert!(matches!(DirtyFeatures::for_layer(Some(&source), Some(&mut large)), Some(DirtyFeatures::All)));
 
         let mut small = DirtyFeatures::Patched(vec![(TILE, 1), (TILE, 3)]);
