@@ -238,6 +238,17 @@ pub unsafe extern "C" fn ml2d_renderer_provide(
     let _ = catch_unwind(AssertUnwindSafe(|| r.provide(&url, data)));
 }
 
+/// Provided resources that could not be read since the last call, as a JSON array of objects with
+/// `url`, `kind` and `message`; empty when there are none.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_take_failures(r: *mut Renderer) -> Ml2dBytes {
+    let r = unsafe { &mut *r };
+    bytes_result(|| Ok(r.take_failures_json().unwrap_or_default().into_bytes()))
+}
+
 /// RGBA8 pixels (straight alpha), row by row, keeping the tiles of renders with tickets from
 /// `oldest` on (0: none). Call when `needs` is empty.
 ///
