@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification } from '../src/index.ts';
 import { serializeStylePatch, StyleSnapshot } from '../src/api.ts';
 import { capture, planEdits } from '../src/snapshot.ts';
+import { randomInt } from './fuzz-random.ts';
 
 const view = { center: [0, 0] as [number, number], width: 128, height: 128, zoom: 0 };
 const point = (id: number, x: number) => ({
@@ -17,6 +18,67 @@ function dots(data: ReturnType<typeof point> | ReturnType<typeof collection>, co
       'circle-radius': 6, 'circle-color': ['case', ['boolean', ['feature-state', 'selected'], false], 'blue', color],
     } }],
   };
+}
+
+// A diff must turn the old rows into the new ones the way the core applies it. Rows that reorder,
+// repeat an ID or land among survivors need the complete collection instead.
+function checkRowDiffs(immutable?: WeakMap<object, unknown>) {
+  type Row = { type: 'Feature'; id: number; properties: { v: number }; geometry: { type: 'Point'; coordinates: number[] } };
+  const row = (id: number, v = 0): Row => ({ type: 'Feature', id, properties: { v }, geometry: { type: 'Point', coordinates: [id, 0] } });
+  const own = (features: Row[], base?: StyleSpecification) => capture({
+    version: 8, sources: { s: { type: 'geojson', data: { type: 'FeatureCollection', features } } }, layers: [],
+  }, base, immutable) as StyleSpecification;
+  const random = randomInt(626);
+  let rows = Array.from({ length: 90 }, (_, id) => row(id)), before = own(rows), fresh = 1000;
+  let sent = 0, whole = 0;
+  for (let step = 0; step < 600; step++) {
+    const old = rows;
+    rows = rows.slice();
+    for (let n = random(4); n >= 0; n--) {
+      const at = random(rows.length), kind = random(24);
+      if (kind < 8) rows.push(row(fresh++));
+      else if (kind < 15 && rows.length > 70) rows.splice(at, 1);
+      else if (kind < 20) rows[at] = row(rows[at].id, random(9));
+      else if (kind === 20) rows.splice(at, 0, row(fresh++));
+      else if (kind === 21) rows.push(...rows.splice(at, 1));
+      else if (kind === 22) rows[at] = structuredClone(rows[at]);
+      else rows.splice(at, 0, row(rows[random(rows.length)].id));
+    }
+    const next = own(rows, before);
+    assert.deepEqual(JSON.parse(JSON.stringify(next.sources.s)).data.features, rows);
+    const edits = planEdits(before, next)!;
+    const oldIds = new Map(old.map((r, i) => [r.id, i])), ids = new Set(rows.map(r => r.id));
+    const order = rows.map(r => oldIds.get(r.id) ?? old.length);
+    const patchable = ids.size === rows.length && oldIds.size === old.length && order.every((n, i) => !i || n >= order[i - 1]);
+    if (edits.length) {
+      const { diff } = edits[0] as { diff?: { upsert: Row[]; remove: string[] } };
+      assert.equal(!!diff, patchable);
+      if (diff) {
+        const upsert = new Map(diff.upsert.map(r => [r.id, r]));
+        const kept = old.filter(r => !diff.remove.includes(String(r.id)));
+        const known = new Set(kept.map(r => r.id));
+        const result = [...kept.map(r => upsert.get(r.id) ?? r), ...diff.upsert.filter(r => !known.has(r.id))];
+        assert.deepEqual(JSON.parse(JSON.stringify(result)), rows);
+        assert.equal(diff.remove.length, old.filter(r => !ids.has(r.id)).length);
+        // Unchanged rows stay out of the patch.
+        const values = new Map(old.map(r => [r.id, r.properties.v]));
+        assert(diff.upsert.every(r => values.get(r.id) !== r.properties.v));
+        sent++;
+      } else whole++;
+    } else assert.deepEqual(rows, old);
+    before = next;
+    if (ids.size !== rows.length) before = own(rows = rows.filter((r, i) => rows.findIndex(q => q.id === r.id) === i), before);
+  }
+  assert(sent > 100 && whole > 100, `${sent} patches, ${whole} complete collections`);
+  const diffOf = (features: Row[]) => (planEdits(before, own(features, before))![0] as { diff?: unknown }).diff;
+  assert(diffOf([...rows, row(fresh), row(fresh + 1)]));
+  assert.equal(diffOf([...rows, row(fresh), row(fresh)]), undefined);
+  // A row that moves while others are added keeps its captured object.
+  const captured = (style: StyleSpecification) => (style.sources.s as unknown as { data: { features: Row[] } }).data.features;
+  const moved = captured(own([...rows.slice(1), rows[0], row(fresh)], before));
+  assert.equal(moved[rows.length - 1], captured(before)[0]);
+  // Dense changes send everything.
+  assert.equal(diffOf(rows.slice(-20)), undefined);
 }
 
 function checkReplay() {
@@ -136,6 +198,8 @@ async function checkCollection(session: MapSession) {
 
 export async function checkSourceData(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
   checkReplay();
+  checkRowDiffs();
+  checkRowDiffs(new WeakMap());
   checkFeatureDiff();
   for (const ttlMs of [Infinity, 0]) {
     await checkCollection(create({ queryable: true, cache: { ttlMs } }));
