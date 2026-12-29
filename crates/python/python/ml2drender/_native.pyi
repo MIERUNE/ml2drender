@@ -61,9 +61,10 @@ class Renderer:
         Resources come in stages, each found from the last (style sources, then tiles, then glyph ranges), so repeat
         :meth:`needs` and :meth:`provide` until this is empty.
         """
-    def provide(self, url: str, data: bytes | None) -> None:
+    def provide(self, url: str, data: bytes | None) -> list[tuple[str, str, str]]:
         """The bytes of ``url``, or None for a missing resource (like HTTP 404: a missing vector tile is empty, a
-        missing raster tile is replaced by its parent)."""
+        missing raster tile is replaced by its parent). Returns the URL, kind and message of each resource that could
+        not be read."""
     def render(self, oldest: int) -> bytes:
         """Non-premultiplied RGBA8 pixels of the view, row by row, keeping the tiles of renders with tickets from
         ``oldest`` on (the oldest in progress; 0 for none). Raises ``RuntimeError`` while resources are still
