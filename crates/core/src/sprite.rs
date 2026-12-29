@@ -2,7 +2,7 @@
 //! Images of sprite `id` are registered as `id:name`, except for the `default` sprite.
 
 use crate::hash::{HashMap, HashSet};
-use crate::image::{Image, Texture};
+use crate::image::{Image, Texture, premultiply_pixel};
 use crate::sprite_cache::{Sheet, SpriteCache};
 use serde_json::Value as J;
 use std::cell::{Cell, OnceCell};
@@ -33,12 +33,43 @@ pub struct StyleImage {
 impl StyleImage {
     /// The image with 1px wrapped padding, as packed for patterns.
     pub fn pattern(&self) -> &Texture {
-        self.pattern.get_or_init(|| Texture::new(&self.image().with_wrapped_padding(), false))
+        self.pattern.get_or_init(|| self.cut_padded(true))
     }
 
     /// The image with 1px transparent padding, as packed for icons.
     pub fn icon(&self) -> &Texture {
-        self.icon.get_or_init(|| Texture::new(&self.image().with_padding(), false))
+        self.icon.get_or_init(|| self.cut_padded(false))
+    }
+
+    /// Cut, pad, and premultiply directly from `self.sheet` in a single allocation.
+    fn cut_padded(&self, wrap: bool) -> Texture {
+        let (pw, ph) = (self.w + 2, self.h + 2);
+        let mut px = vec![[0u8; 4]; pw * ph];
+        let [ox, oy] = self.origin;
+        let rows = self.h.min(self.sheet.h.saturating_sub(oy));
+        let cols = self.w.min(self.sheet.w.saturating_sub(ox));
+        let src_pixels = self.sheet.data.as_chunks::<4>().0;
+        for y in 0..rows {
+            let src = &src_pixels[(oy + y) * self.sheet.w + ox..][..cols];
+            let dst = &mut px[(y + 1) * pw + 1..][..cols];
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = premultiply_pixel(s);
+            }
+        }
+        if wrap && self.w > 0 && self.h > 0 {
+            let (top_dst, rest) = px.split_at_mut(pw);
+            let (mid, bot_dst) = rest.split_at_mut(self.h * pw);
+            // Copy wrapped top/bottom edges from the already premultiplied interior rows.
+            let first_interior = &mid[1..1 + self.w];
+            let last_interior = &mid[mid.len() - pw + 1..mid.len() - pw + 1 + self.w];
+            top_dst[1..1 + self.w].copy_from_slice(last_interior);
+            bot_dst[1..1 + self.w].copy_from_slice(first_interior);
+            for row in mid.chunks_exact_mut(pw) {
+                row[0] = row[self.w];
+                row[pw - 1] = row[1];
+            }
+        }
+        Texture::from_premultiplied(pw, ph, px, false)
     }
 
     /// Bytes of the textures cut so far.
@@ -46,6 +77,7 @@ impl StyleImage {
         [&self.pattern, &self.icon].into_iter().filter_map(OnceCell::get).map(Texture::bytes).sum()
     }
 
+    #[cfg(test)]
     fn image(&self) -> Image {
         self.sheet.sub_image(self.origin[0], self.origin[1], self.w, self.h)
     }
@@ -757,5 +789,41 @@ mod tests {
         assert_eq!(sprite_url("http://a/s", "@2x", ".json"), "http://a/s@2x.json");
         assert_eq!(sprite_url("http://a/s?k=1", "", ".png"), "http://a/s.png?k=1");
         assert_eq!(sprite_url("https://example.org?q=1", "@2x", ".png"), "https://example.org/@2x.png?q=1");
+    }
+
+    #[test]
+    fn cut_padded_matches_legacy_padding() {
+        // 6x5 sheet with translucent, transparent, and opaque pixels.
+        let mut data = Vec::with_capacity(6 * 5 * 4);
+        for y in 0..5u8 {
+            for x in 0..6u8 {
+                let a = match (x + y) % 4 {
+                    0 => 0,
+                    1 => 85,
+                    2 => 170,
+                    _ => 255,
+                };
+                data.extend_from_slice(&[x * 40 + 10, y * 50 + 20, (x ^ y) * 30, a]);
+            }
+        }
+        let sheet = Rc::new(Image { w: 6, h: 5, data });
+        let opts = serde_json::json!({});
+        // Test interior sub-rect, 1x1 sub-rect, and out-of-bounds clipped sub-rect.
+        for (origin, size) in [([1, 1], [3, 3]), ([2, 2], [1, 1]), ([4, 3], [4, 4])] {
+            let img = StyleImage::new(Rc::clone(&sheet), origin, size, &opts, false);
+            let sub = img.image();
+            let expected_icon = Texture::new(&sub.with_padding(), false);
+            let expected_pattern = Texture::new(&sub.with_wrapped_padding(), false);
+            assert_eq!(
+                img.icon().level(crate::image::Filter::Nearest, crate::image::Filter::Nearest, 0.0).0.px,
+                expected_icon.level(crate::image::Filter::Nearest, crate::image::Filter::Nearest, 0.0).0.px
+            );
+            assert_eq!(
+                img.pattern().level(crate::image::Filter::Nearest, crate::image::Filter::Nearest, 0.0).0.px,
+                expected_pattern.level(crate::image::Filter::Nearest, crate::image::Filter::Nearest, 0.0).0.px
+            );
+            assert_eq!(img.icon().is_opaque(), expected_icon.is_opaque());
+            assert_eq!(img.pattern().is_opaque(), expected_pattern.is_opaque());
+        }
     }
 }
