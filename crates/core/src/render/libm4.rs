@@ -19,7 +19,7 @@
 // musl's literals, kept as written there.
 #![allow(clippy::excessive_precision)]
 
-use core::arch::wasm32::*;
+use super::v128::*;
 
 const ATAN_HI: [f32; 4] = [4.6364760399e-01, 7.8539812565e-01, 9.8279368877e-01, 1.5707962513e+00];
 const ATAN_LO: [f32; 4] = [5.0121582440e-09, 3.7748947079e-08, 3.4473217170e-08, 7.5497894159e-08];
@@ -69,9 +69,9 @@ impl Default for L4 {
 
 impl L4 {
     pub fn new() -> L4 {
-        let f = |x: f32| f32x4_splat(core::hint::black_box(x));
-        let d = |x: f64| f64x2_splat(core::hint::black_box(x));
-        let u = |x: u32| u32x4_splat(core::hint::black_box(x));
+        let f = |x: f32| f32x4_splat(hoist(x));
+        let d = |x: f64| f64x2_splat(hoist(x));
+        let u = |x: u32| u32x4_splat(hoist(x));
         L4 {
             abs: u(0x7fff_ffff),
             sign: u(0x8000_0000),
@@ -80,7 +80,7 @@ impl L4 {
             three_halves: f(1.5),
             minus_one: f(-1.0),
             zero: f(0.0),
-            four: i32x4_splat(core::hint::black_box(4)),
+            four: i32x4_splat(hoist(4)),
             far: u(0x40e2_31d5),
             hi: ATAN_HI.map(f),
             lo: ATAN_LO.map(f),

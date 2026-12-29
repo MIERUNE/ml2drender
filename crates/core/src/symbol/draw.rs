@@ -728,7 +728,11 @@ fn draw_pass(
 
     // For animated symbols, find blocks touched by both directions
     // before shading. Most quads can still use the normal SIMD path.
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        target_arch = "x86_64",
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+    ))]
     let k = crate::render::x4::K::new();
     loop {
         let survey = fades.as_ref().is_some_and(|f| f.survey);
@@ -787,7 +791,11 @@ fn draw_pass(
                         is_offset,
                         screen_scale,
                         &m,
-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        #[cfg(any(
+                            all(target_arch = "wasm32", target_feature = "simd128"),
+                            target_arch = "x86_64",
+                            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                        ))]
                         &k,
                     );
                 }
@@ -937,7 +945,12 @@ fn draw_symbol(
     is_offset: bool,
     screen_scale: P,
     m: &Mode,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] k: &crate::render::x4::K,
+    #[cfg(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        target_arch = "x86_64",
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+    ))]
+    k: &crate::render::x4::K,
 ) {
     let t = ctx.transform;
     let dpr = t.pixel_ratio;
@@ -1075,7 +1088,11 @@ fn draw_symbol(
                     rect,
                     params,
                     m,
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    #[cfg(any(
+                        all(target_arch = "wasm32", target_feature = "simd128"),
+                        target_arch = "x86_64",
+                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                    ))]
                     k,
                 );
                 continue;

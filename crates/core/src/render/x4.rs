@@ -3,7 +3,7 @@
 //! bit for bit the one of the scalar path (which native builds, e.g. the render-test runner, use).
 
 use super::raster::{self, Mask, Rgba, Target};
-use core::arch::wasm32::*;
+use super::v128::*;
 
 #[inline]
 pub(crate) fn occlusion4(t: &Target, i: usize) -> v128 {
@@ -45,16 +45,16 @@ impl K {
     }
 
     pub fn new() -> K {
-        let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+        let f = |x: f32| f32x4_splat(hoist(x));
         let channel = std::array::from_fn(|k| {
             let k = k as u8;
             u8x16(k, 255, 255, 255, k + 4, 255, 255, 255, k + 8, 255, 255, 255, k + 12, 255, 255, 255)
         });
-        let lanes = u32x4(0, 1, 2, std::hint::black_box(3));
-        let one_i = i32x4_splat(std::hint::black_box(1));
-        let all_ones = u32x4_splat(std::hint::black_box(u32::MAX));
-        let dx_lo = f64x2(0.5, std::hint::black_box(1.5));
-        let dx_hi = f64x2(2.5, std::hint::black_box(3.5));
+        let lanes = u32x4(0, 1, 2, hoist(3));
+        let one_i = i32x4_splat(hoist(1));
+        let all_ones = u32x4_splat(hoist(u32::MAX));
+        let dx_lo = f64x2(0.5, hoist(1.5));
+        let dx_hi = f64x2(2.5, hoist(3.5));
         K {
             zero: f(0.0),
             one: f(1.0),
@@ -119,6 +119,7 @@ struct RowPlaneVec<const N: usize> {
 
 impl<const N: usize> RowPlaneVec<N> {
     #[inline(always)]
+    #[allow(clippy::redundant_closure)]
     fn new(p: &raster::RowPlane<N>) -> Self {
         Self { p0x: f64x2_splat(p.p0x), row: p.row.map(|v| f64x2_splat(v)), gx: p.gx.map(|v| f64x2_splat(v)) }
     }
@@ -217,12 +218,44 @@ fn row<const N: usize>(
 /// `Target::blend` of the four pixels from `i` where `draw` is set (`raster::blend_pixel`'s
 /// operations, with the lanes holding pixels instead of channels).
 pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
-    use fearless_simd::{SimdInto, WasmSimd128};
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use fearless_simd::{SimdInto, WasmSimd128};
 
-    let simd = WasmSimd128::assume_supported();
-    let pixels = (&mut t.px[i..i + 4]).try_into().unwrap();
-    let color = c.map(|v| super::simd::clamp01(simd, v.simd_into(simd)));
-    super::simd::blend(simd, pixels, color, draw.simd_into(simd));
+        let simd = WasmSimd128::assume_supported();
+        let pixels = (&mut t.px[i..i + 4]).try_into().unwrap();
+        let color = c.map(|v| super::simd::clamp01(simd, v.simd_into(simd)));
+        super::simd::blend(simd, pixels, color, draw.simd_into(simd));
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let f255 = f32x4_splat(255.0);
+        let bias = f32x4_splat(0.5_f32.next_down());
+        let max255 = i32x4_splat(255);
+        let c = c.map(|v| {
+            let v = v128_bitselect(zero, v, f32x4_lt(v, zero));
+            v128_bitselect(one, v, f32x4_gt(v, one))
+        });
+        let orig = unsafe { v128_load(t.px[i..i + 4].as_ptr() as *const v128) };
+        let inv = f32x4_sub(one, c[3]);
+        let all_opaque = u32x4_all_true(v128_or(f32x4_ge(c[3], one), v128_not(draw)));
+        let mask255 = u32x4_splat(255);
+        let mut out = u32x4_splat(0);
+        for (ch, src) in c.into_iter().enumerate() {
+            let shift = (ch * 8) as u32;
+            let val = if all_opaque {
+                f32x4_mul(src, f255)
+            } else {
+                let dst = f32x4_convert_u32x4(v128_and(u32x4_shr(orig, shift), mask255));
+                f32x4_add(f32x4_mul(src, f255), f32x4_mul(dst, inv))
+            };
+            let bytes = i32x4_min(i32x4_trunc_sat_f32x4(f32x4_add(val, bias)), max255);
+            out = v128_or(out, if shift == 0 { bytes } else { u32x4_shl(bytes, shift) });
+        }
+        unsafe { v128_store(t.px[i..i + 4].as_mut_ptr() as *mut v128, v128_bitselect(out, orig, draw)) };
+    }
 }
 
 /// Blend four contiguous pixels from `i` into `t`, respecting `t.cull` occlusion if active.
@@ -256,7 +289,7 @@ pub struct Smoothstep {
 
 impl Smoothstep {
     pub fn new(e0: f32, e1: f32) -> Smoothstep {
-        let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+        let f = |x: f32| f32x4_splat(hoist(x));
         Smoothstep { e0: f(e0), d: f(e1 - e0), two: f(2.0), three: f(3.0) }
     }
 
@@ -299,7 +332,7 @@ impl Circle {
         aa_blur: f32,
         interior: Option<Rgba>,
     ) -> Circle {
-        let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+        let f = |x: f32| f32x4_splat(hoist(x));
         let stroke_t = !(stroke_width < 0.01);
         Circle {
             one: f(1.0),
@@ -356,6 +389,7 @@ pub fn min(a: v128, b: v128) -> v128 {
     v128_bitselect(a, r, f32x4_ne(b, b))
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 /// `draw_line`'s shader without dashes, pattern or gradient, per lane: `v` is (round, up).
 pub struct Line {
     outset: v128,
@@ -366,9 +400,10 @@ pub struct Line {
     uniform: Option<[u8; 4]>,
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 impl Line {
     pub fn new(c: Rgba, outset: f32, inset: f32, blur2: f32) -> Line {
-        let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+        let f = |x: f32| f32x4_splat(hoist(x));
         Line {
             outset: f(outset),
             inset: f(inset - blur2),
@@ -566,7 +601,7 @@ pub struct Constant {
 
 impl Constant {
     pub fn new(c: Rgba) -> Constant {
-        Constant { c: c.map(|x| f32x4_splat(std::hint::black_box(x))), uniform: raster::opaque_pixel(c) }
+        Constant { c: c.map(|x| f32x4_splat(hoist(x))), uniform: raster::opaque_pixel(c) }
     }
 
     #[inline]
