@@ -207,7 +207,14 @@ mod tests {
     use super::*;
 
     fn glyph(bytes: usize) -> Option<Rc<Glyph>> {
-        Some(Rc::new(Glyph { bitmap: vec![0; bytes], bw: bytes, bh: 1, double: false, metrics: Metrics::default() }))
+        Some(Rc::new(Glyph {
+            bitmap: vec![0; bytes],
+            bw: bytes,
+            bh: 1,
+            double: false,
+            reserved: false,
+            metrics: Metrics::default(),
+        }))
     }
 
     fn known(cache: &GlyphCache, url: &str, stack: &str) -> Vec<(u32, bool)> {

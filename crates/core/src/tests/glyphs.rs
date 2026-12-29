@@ -87,11 +87,14 @@ fn check_glyph_previews(projection: &str) {
     let style = serde_json::json!({
         "version":8, "state":{"bg":{"default":"red"}}, "glyphs":"/{fontstack}/{range}",
         "projection":{"type":projection},
-        "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[45,40]}}},
+        "sources":{"g":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"name":"AĀȀ"},"geometry":{"type":"Point","coordinates":[45,40]}},
+            {"type":"Feature","properties":{"name":"A"},"geometry":{"type":"Point","coordinates":[45,38]}}
+        ]}}},
         "layers":[
             {"id":"bg","type":"background","paint":{"background-color":["global-state","bg"]}},
             {"id":"label","type":"symbol","source":"g",
-             "layout":{"text-field":"AĀȀ","text-font":["Test Font"],"text-allow-overlap":true}}
+             "layout":{"text-field":["get","name"],"text-font":["Test Font"],"text-allow-overlap":true}}
         ]
     });
     let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
@@ -111,7 +114,7 @@ fn check_glyph_previews(projection: &str) {
     };
     let labels = label_ptr(&r);
 
-    // The new letter must appear even though the background stays unchanged.
+    // The complete label must appear even though the background stays unchanged.
     let url = "/Test Font/0-255";
     // A single opaque 1x1 glyph with a 3 px border.
     let field = |n: u8, bytes: &[u8]| [&[n << 3 | 2, bytes.len() as u8][..], bytes].concat();
@@ -145,6 +148,54 @@ fn check_glyph_previews(projection: &str) {
     draw(&mut r, 5.);
     assert!(snapshot(&r).is_none());
     assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+}
+
+/// Labels waiting for glyphs keep their place, so nothing shows there only to vanish later.
+#[test]
+fn pending_labels_reserve_their_place() {
+    let style = serde_json::json!({
+        "version":8, "glyphs":"/{fontstack}/{range}",
+        "sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[45,40]}}},
+        "layers":[
+            {"id":"below","type":"symbol","source":"g","layout":{"text-field":"A","text-font":["Test Font"]}},
+            {"id":"above","type":"symbol","source":"g","layout":{"text-field":"AĀ","text-font":["Test Font"]}}
+        ]
+    });
+    let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
+    let field = |n: u8, bytes: &[u8]| [&[n << 3 | 2, bytes.len() as u8][..], bytes].concat();
+    // An opaque 1x1 glyph with a 3 px border.
+    let range = |id: &[u8]| {
+        let glyph = [&[1 << 3][..], id, &field(2, &[255; 49]), &[3 << 3, 1, 4 << 3, 1, 7 << 3, 2]].concat();
+        field(1, &field(3, &glyph))
+    };
+    for arrives in [true, false] {
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.enable_feature_queries();
+        let shown = |r: &mut Renderer| {
+            let (rgba, _) = r.render_frame(0, None).unwrap();
+            let index = r.take_feature_index().unwrap();
+            let hits = index.query_json(r#"{"bounds":[0,0,128,128]}"#).unwrap();
+            let hits: Vec<serde_json::Value> = serde_json::from_str(&hits).unwrap();
+            let layers: Vec<_> = hits.iter().map(|h| h["layer"].as_str().unwrap().to_owned()).collect();
+            assert_eq!(rgba.iter().any(|&v| v > 0), !layers.is_empty());
+            layers
+        };
+        assert_eq!(r.needs().len(), 2);
+        assert!(shown(&mut r).is_empty());
+        r.provide("/Test Font/0-255", Some(&range(b"A")));
+        assert_eq!(r.needs().len(), 1);
+        assert!(shown(&mut r).is_empty(), "neither a part of the label nor the one it will displace");
+        // Ā is U+0100, the varint 0x80 0x02.
+        r.provide("/Test Font/256-511", arrives.then(|| range(&[0x80, 2])).as_deref());
+        assert!(r.needs().is_empty());
+        assert_eq!(shown(&mut r), ["above"]);
+        // Nothing of the reservation stays behind.
+        let mut fresh = Renderer::new(&style.to_string(), view).unwrap();
+        fresh.needs();
+        fresh.provide("/Test Font/0-255", Some(&range(b"A")));
+        fresh.provide("/Test Font/256-511", arrives.then(|| range(&[0x80, 2])).as_deref());
+        assert_eq!(r.render().unwrap(), fresh.render().unwrap());
+    }
 }
 
 #[test]

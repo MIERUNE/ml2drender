@@ -1163,7 +1163,9 @@ impl<'a> BucketPlacer<'a> {
         };
         if place_text && let Some((b, true, _)) = placed_text {
             index.insert(b, text_mode, group, self.text_ignore);
-            record(b, false);
+            if !inst.reserved {
+                record(b, false);
+            }
         }
         if place_icon && let Some((b, true, _)) = placed_icon {
             index.insert(b, icon_mode, group, self.icon_ignore);
@@ -1174,10 +1176,12 @@ impl<'a> BucketPlacer<'a> {
             for c in cs {
                 grid.insert_circle(text_mode, group, c[0], c[1], c[2]);
                 let [x, y, r] = *c;
-                record([x - r, y - r, x + r, y + r], true);
+                if !inst.reserved {
+                    record([x - r, y - r, x + r, y + r], true);
+                }
             }
         }
-        out.text = (place_text || self.always_show_text) && !text_occluded;
+        out.text = (place_text || self.always_show_text) && !text_occluded && !inst.reserved;
         out.icon = (place_icon || self.always_show_icon) && !icon_occluded;
         #[cfg(feature = "scene-capture")]
         if let (Some(cells), Some(_)) = (self.ctx.cells, &inst.cells) {
@@ -1459,6 +1463,7 @@ mod tests {
             #[cfg(feature = "scene-capture")]
             cells: None,
             text_box_scale: 1.0,
+            reserved: false,
         });
         let debug_buckets = [bucket];
         let debug_lb = LayerBuckets { layer: &style.layers[0], buckets: &debug_buckets, group: 0, debug: true };
