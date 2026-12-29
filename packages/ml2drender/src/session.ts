@@ -746,6 +746,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         backend.setImages(images);
       }
       const revision = (previous?.revision ?? 0) + 1;
+      // The core still has the previous view. Keep its in-flight downloads
+      // available to the next draw, but don't start work for that old view.
+      backend.pauseDiscovery?.();
       retireBefore(Infinity);
       current = {
         input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,

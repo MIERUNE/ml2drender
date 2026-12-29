@@ -1372,6 +1372,121 @@ console.log('ok: per-frame isLoading and immediate onError callback');
   };
   const a = camera(3, 4, 4);
   const b = camera(3, 5, 4);
+  // Hold the host's frame loop still. TileJSON unlocks the tile, which in
+  // turn unlocks text. Neither step should need a render or presentation.
+  const tileJson = new TextEncoder().encode(JSON.stringify({ tiles: ['t/{z}/{x}/{y}'] }));
+  const labels: StyleSpecification = {
+    ...tiles, sources: { v: { type: 'vector', url: 'meta' } }, glyphs: 'fonts/{fontstack}/{range}.pbf',
+    layers: [...tiles.layers, {
+      id: 'text', type: 'symbol', source: 'v', 'source-layer': 'p',
+      layout: { 'text-field': 'A', 'text-font': ['Test'] },
+    }],
+  };
+  for (const custom of [false, true]) {
+    const meta = Promise.withResolvers<Uint8Array>();
+    const tile = Promise.withResolvers<Uint8Array>();
+    const font = Promise.withResolvers<Uint8Array>();
+    const calls: string[] = [];
+    const session = createMapSession({
+      wasm, queryable: true,
+      loadResource: url => {
+        calls.push(url);
+        return url === 'meta' ? meta.promise : url.startsWith('t/') ? tile.promise : font.promise;
+      },
+      loadGlyphs: custom ? async requests => {
+        calls.push(JSON.stringify(requests));
+        return [await font.promise];
+      } : undefined,
+    });
+    try {
+      await session.submit({ style: labels, view: a });
+      const preview = await session.render();
+      assert.ok(preview?.isLoading);
+      assert.ok(session.present(preview, () => {}));
+      const shown = session.presented.getSnapshot();
+      assert.deepEqual(calls, ['meta']);
+      meta.resolve(tileJson);
+      await nextTurn();
+      assert.deepEqual(calls, ['meta', 't/3/4/4']);
+      tile.resolve(point);
+      await nextTurn();
+      assert.deepEqual(calls, ['meta', 't/3/4/4', custom
+        ? JSON.stringify([{ font: 'Test', codepoints: [65] }]) : 'fonts/Test/0-255.pbf']);
+      assert.equal(session.presented.getSnapshot(), shown);
+      const loading = await session.render();
+      assert.ok(loading?.isLoading);
+      assert.equal(loading.sequence, preview.sequence + 1);
+      assert.equal(calls.length, 3, 'redraw joins the in-flight glyph request');
+      const load = await symbolResources(createMapSession({ wasm }));
+      font.resolve(await load('fonts/Test/0-255.pbf'));
+      await nextTurn();
+      const ready = await session.render();
+      assert.ok(ready && !ready.isLoading);
+      assert.equal(calls.length, 3);
+      assert.equal(session.presented.getSnapshot(), shown);
+      assert.ok(session.present(ready, () => {}));
+      assert.ok(session.presented.getSnapshot()!.queryRenderedFeatures([32, 32]).features.length);
+    } finally {
+      session.dispose();
+    }
+  }
+
+  // Publication can precede the next draw by many turns. Do not expand a
+  // shared TileJSON response against the old camera in that interval.
+  {
+    const meta = Promise.withResolvers<Uint8Array>();
+    const calls: string[] = [];
+    const session = createMapSession({ wasm, loadResource: async url => {
+      calls.push(url);
+      return url === 'meta' ? meta.promise : point;
+    } });
+    try {
+      const style: StyleSpecification = { ...tiles, sources: labels.sources };
+      await session.submit({ style, view: a });
+      await session.render();
+      await session.submit({ style, view: b });
+      meta.resolve(tileJson);
+      await nextTurn();
+      assert.deepEqual(calls, ['meta']);
+      await session.render();
+      await nextTurn();
+      assert.deepEqual(calls, ['meta', 't/3/5/4']);
+    } finally {
+      session.dispose();
+    }
+  }
+  // A failure between draws obeys manual retry. The next draw can join the
+  // retry, and disposal still owns its cancellation.
+  {
+    const error = new Error('offline');
+    const errors: unknown[] = [];
+    const signals: AbortSignal[] = [];
+    const session = createMapSession({
+      wasm, retryPolicy: 'manual', onError: e => errors.push(e),
+      loadResource: (url, signal) => {
+        if (url === 'meta') return Promise.resolve(tileJson);
+        signals.push(signal!);
+        if (signals.length === 1) throw error;
+        return new Promise(() => {});
+      },
+    });
+    try {
+      await session.submit({ style: labels, view: a });
+      await session.render();
+      await nextTurn();
+      assert.deepEqual(errors, [error]);
+      await session.render();
+      assert.equal(signals.length, 1);
+      assert.equal(session.retryFailed(), true);
+      await session.render();
+      await session.render();
+      assert.equal(signals.length, 2);
+      assert.equal(signals[1].aborted, false);
+    } finally {
+      session.dispose();
+    }
+    assert.equal(signals[1].aborted, true);
+  }
   for (const mode of ['pan', 'back', 'parent', 'child', 'unrelated', 'failure'] as const) {
     const old = Promise.withResolvers<Uint8Array>();
     const fresh = Promise.withResolvers<Uint8Array>();

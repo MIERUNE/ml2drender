@@ -73,6 +73,15 @@ interface PendingGlyphBatch extends Download {
 type Requests = Map<string, PendingRequest>;
 type GlyphRequests = Set<PendingGlyphBatch>;
 
+// A host loader can throw before returning its promise. Background requests
+// must still go through watch() for error reporting and the retry policy.
+function backgroundLoader<A extends unknown[], T>(load: (...args: A) => Promise<T>): (...args: A) => Promise<T> {
+  return (...args) => {
+    try { return load(...args); }
+    catch (error) { return Promise.reject(error); }
+  };
+}
+
 function join(download: Download, core: Core, ticket: number): void {
   download.waiters.set(core, Math.max(download.waiters.get(core) ?? 0, ticket));
 }
@@ -114,6 +123,7 @@ export class WasmBackend implements Backend {
   private readonly onResourceError?: InitOptions['onResourceError'];
   /** Set for a session. A failed download then neither asks for a redraw nor fails one. */
   private readonly onArrival?: () => void;
+  private discovery?: { ticket: number; queued: boolean; rounds: number; timer?: ReturnType<typeof setTimeout> };
   private readonly clock: () => number;
 
   private readonly module: WebAssembly.Module | undefined;
@@ -172,7 +182,8 @@ export class WasmBackend implements Backend {
     this.sourceFilters = sourceFilters;
     this.shared = shared;
     this.reuseSprites = reuseSprites;
-    this.loadGlyphs = loadGlyphs;
+    const progressiveSession = onArrival && onInvalidate;
+    this.loadGlyphs = progressiveSession && loadGlyphs ? backgroundLoader(loadGlyphs) : loadGlyphs;
     this.overlapGlyphs = overlapGlyphs;
     this.ideographs = ideographs;
     this.module = module;
@@ -182,7 +193,7 @@ export class WasmBackend implements Backend {
     this.snapshot = snapshot;
     if (!loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
     this.reuseStyle = reuseStyle;
-    this.loadResource = loadResource;
+    this.loadResource = progressiveSession ? backgroundLoader(loadResource) : loadResource;
     this.hostImages = hostImages;
     this.ttlMs = ttlMs;
     this.tiles = tiles;
@@ -529,6 +540,7 @@ export class WasmBackend implements Backend {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.pauseDiscovery();
     const projection = projections.get(this.wasm);
     if (projection) {
       projections.delete(this.wasm);
@@ -654,6 +666,7 @@ export class WasmBackend implements Backend {
     let prepared = false;
     try {
       const notify = !view.tiled && !source.length ? this.onInvalidate : undefined;
+      this.pauseDiscovery();
       if (notify && core.backgroundErrors?.size) {
         // Report the first failure as before, after any style change has
         // filtered out failures for URLs that are no longer needed.
@@ -760,6 +773,7 @@ export class WasmBackend implements Backend {
         clearTimeout(core.glyphRedraw);
         core.glyphRedraw = undefined;
         core.drawnAt = performance.now();
+        if (this.onArrival && this.isLoading) this.discovery = { ticket, queued: false, rounds: 0 };
       }
       const update = !view.tiled && !source.length && w.out_update?.();
       const width = Math.round(view.width * view.pixelRatio);
@@ -805,6 +819,54 @@ export class WasmBackend implements Backend {
     }
   }
 
+  pauseDiscovery(): void {
+    if (this.discovery?.timer !== undefined) clearTimeout(this.discovery.timer);
+    this.discovery = undefined;
+  }
+
+  // A progressive session owns one camera. Between draws, advance the resource
+  // graph on the same core and ticket without producing another frame. The host
+  // remains in charge of scheduling draws and publishing their feature indices.
+  private discover(core: Core, url: string): void {
+    const pass = this.discovery;
+    const notify = this.onInvalidate;
+    if (!pass || !notify || pass.queued || pass.rounds >= 32) return;
+    // As in Arrivals, group nearby tile arrivals into one label scan. Don't
+    // wait for other sources to start tiles or for a timer after the last tile.
+    const batch = core.pending.size > 0 && !this.snapshot.isTileDocument(url);
+    if (batch && pass.timer !== undefined) return;
+    const advance = () => {
+      pass.timer = undefined;
+      pass.queued = false;
+      if (pass !== this.discovery || this.disposed || core.retired || core.active || brokenInstances.has(this.wasm)) return;
+      // Bound work even for an immediately resolving loader that never settles.
+      pass.rounds++;
+      try {
+        const w = this.wasm;
+        const urls = w.renderer_needs(core.handle) ? outputText(w).split('\n') : [];
+        const count = this.loadGlyphs ? w.renderer_glyph_needs!(core.handle) : 0;
+        const glyphs = count ? readGlyphNeeds(w, count) : [];
+        for (const next of urls) {
+          if (pass !== this.discovery || core.retired) return;
+          if (!core.retries?.has(next)) this.follow(core, next, pass.ticket, notify, true);
+        }
+        if (glyphs.length && pass === this.discovery && !core.retired) {
+          this.followGlyphs(core, glyphs, pass.ticket, notify, true);
+        }
+      } catch (error) {
+        this.noteCrash(error);
+        this.onError?.(error);
+      }
+    };
+    if (batch) {
+      pass.timer = setTimeout(advance, 4);
+    } else {
+      if (pass.timer !== undefined) clearTimeout(pass.timer);
+      pass.queued = true;
+      queueMicrotask(advance);
+    }
+  }
+
   /** Download in the background and notify. An optional download leaves the picture as it is
    * when it fails, and later renders request it again per `retryPolicy`. */
   private follow(core: Core, url: string, ticket: number, notify: () => void, optional: boolean): void {
@@ -843,6 +905,7 @@ export class WasmBackend implements Backend {
     void waited.then(() => {
       core.retries?.delete(key);
       spaced = glyphs;
+      if (!glyphs && current()) this.discover(core, key);
     }, error => {
       if (subscription.controller.signal.aborted) {
         redraw = false;
