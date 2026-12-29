@@ -36,6 +36,10 @@ export interface WorkerPresentedMap {
   readonly sequence: number;
   /** The requested view with defaults filled in. */
   readonly view: Required<ReadonlyView>;
+  /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
+  readonly attributions: readonly Attribution[];
+  /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
+  readonly isLoading: boolean;
   /** Degrees to CSS pixels from the top left. Rejects if this frame was replaced or the session disposed. */
   project(lngLat: readonly [lng: number, lat: number]): Promise<[x: number, y: number] | null>;
   /** CSS pixels to degrees. Rejects if this frame was replaced or the session disposed. */
@@ -544,7 +548,7 @@ export function createWorkerSession(
   }
 
   function makePresented(frame: DisplayFrame): WorkerPresentedMap {
-    const { revision, sequence, view } = frame;
+    const { revision, sequence, view, attributions, isLoading } = frame;
     const ensureActive = () => {
       if (disposed || displayed?.sequence !== sequence) {
         throw new Error('Presented frame is no longer active');
@@ -554,6 +558,8 @@ export function createWorkerSession(
       revision,
       sequence,
       view,
+      attributions,
+      isLoading,
       async project(lngLat) {
         ensureActive();
         return rpc<[number, number] | null>(id => send({ type: 'project', id, sequence, lngLat }));

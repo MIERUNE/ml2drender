@@ -754,7 +754,7 @@ for (const interruptible of [false, true]) {
   try {
     const raster: StyleSpecification = {
       version: 8,
-      sources: { r: { type: 'raster', tiles: ['w/{z}/{x}/{y}'], tileSize: 512 } },
+      sources: { r: { type: 'raster', tiles: ['w/{z}/{x}/{y}'], tileSize: 512, attribution: 'Tiles' } },
       layers: [{ id: 'r', type: 'raster', source: 'r', paint: { 'raster-fade-duration': 0 } }],
     };
     await worker.submit({ style: raster, view: { center: [0, 0], zoom: 0, width: 64, height: 64 } });
@@ -764,6 +764,12 @@ for (const interruptible of [false, true]) {
     for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
     assert.equal(attempts, 1);
     assert.equal(errors.length, 1);
+
+    // The displayed map carries the credits and loading state of its frame.
+    assert.equal(worker.present(f0, () => {}), true);
+    const loading = worker.presented.getSnapshot()!;
+    assert.deepEqual(loading.attributions.map(a => a.html), ['Tiles']);
+    assert.equal(loading.isLoading, true);
 
     // Manual policy does not retry on render alone.
     await worker.render();
@@ -781,6 +787,9 @@ for (const interruptible of [false, true]) {
     assert.equal(fDone.isLoading, false);
     assert.ok(invalidations.slice(1).every(revision => revision === undefined));
     assert.equal(await worker.retryFailed(), false);
+    assert.equal(worker.present(fDone, () => {}), true);
+    assert.equal(worker.presented.getSnapshot()?.attributions, fDone.attributions);
+    assert.equal(worker.presented.getSnapshot()?.isLoading, false);
     worker.dispose();
     assert.equal(await worker.retryFailed(), false);
   } finally {
