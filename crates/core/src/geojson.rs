@@ -83,9 +83,26 @@ pub struct Options {
 
 type Parts = [Vec<GFeature>; 3];
 
+/// `[min_x, min_y, -max_x, -max_y]` rounded down, so that one comparison per lane rejects a feature
+/// without reading it. The exact test follows in `TileClip::emit`.
+#[derive(Clone, Copy)]
+struct Bounds([f32; 4]);
+
+fn round_down(v: f64) -> f32 {
+    let f = v as f32;
+    if f as f64 > v { f.next_down() } else { f }
+}
+
+impl Bounds {
+    fn new(f: &GFeature) -> Self {
+        Self([f.min_x, f.min_y, -f.max_x, -f.max_y].map(round_down))
+    }
+}
+
 #[derive(Clone)]
 pub struct GeoJsonIndex {
     features: Rc<Parts>,
+    bounds: Rc<[Vec<Bounds>; 3]>,
     options: Options,
     cluster: Option<Arc<crate::supercluster::ClusterIndex>>,
     // Only features with no center-world geometry need a separately retained ID.
@@ -277,7 +294,8 @@ impl GeoJsonIndex {
             }
             Arc::new(crate::supercluster::ClusterIndex::new(points, o))
         });
-        GeoJsonIndex { features: Rc::new(features), options, cluster, hidden: None, edits: None }
+        let bounds = Rc::new(std::array::from_fn(|i| features[i].iter().map(Bounds::new).collect()));
+        GeoJsonIndex { features: Rc::new(features), bounds, options, cluster, hidden: None, edits: None }
     }
 
     pub fn maxzoom(&self) -> u8 {
@@ -304,9 +322,29 @@ impl GeoJsonIndex {
             return layer;
         }
         let clip = TileClip::new(z, x, y, &self.options);
-        match &self.edits {
-            None => clip.layer(self.features.iter().flatten()),
-            Some(rows) => clip.layer(rows.runs(&self.features).flat_map(|(_, features)| features)),
+        let mut features = Vec::new();
+        self.visit(&clip, |_, source| clip.emit(source, |f| features.push(f)));
+        Layer { name: String::new(), extent: EXTENT as u32, features }
+    }
+
+    /// Visit the features whose bounds may touch the tile, in drawing order.
+    fn visit(&self, clip: &TileClip, mut f: impl FnMut(usize, &GFeature)) {
+        let limit = [-clip.x1, -clip.y1, clip.x0, clip.y0].map(|v| -round_down(v));
+        let unchanged = |world: usize, start: usize, run: &[GFeature], f: &mut dyn FnMut(usize, &GFeature)| {
+            for (source, Bounds(b)) in run.iter().zip(&self.bounds[world][start..]) {
+                if (b[0] <= limit[0]) & (b[1] <= limit[1]) & (b[2] <= limit[2]) & (b[3] <= limit[3]) {
+                    f(world, source);
+                }
+            }
+        };
+        let Some(rows) = &self.edits else {
+            return self.features.iter().enumerate().for_each(|(world, run)| unchanged(world, 0, run, &mut f));
+        };
+        for (world, start, run) in rows.runs(&self.features) {
+            match start {
+                Some(start) => unchanged(world, start, run, &mut f),
+                None => run.iter().for_each(|source| f(world, source)),
+            }
         }
     }
 
@@ -315,21 +353,16 @@ impl GeoJsonIndex {
     /// (enabling O(log N) in-place tile patching on subsequent `update_geojson` calls without
     /// adding any allocation to cold or small renders).
     pub(crate) fn tile_with_rows(&self, z: u8, x: u32, y: u32) -> (Layer, Option<Vec<(u8, usize)>>) {
-        if self.cluster.is_none()
-            && !self.options.line_metrics
-            && let Some(rows) = &self.edits
-        {
+        if self.cluster.is_none() && !self.options.line_metrics && self.edits.is_some() {
             let clip = TileClip::new(z, x, y, &self.options);
             let mut ordinals = Vec::new();
             let mut features = Vec::new();
-            for (world, run) in rows.runs(&self.features) {
-                for source in run {
-                    clip.emit(source, |f| {
-                        features.push(f);
-                        ordinals.push((world as u8, source.row));
-                    });
-                }
-            }
+            self.visit(&clip, |world, source| {
+                clip.emit(source, |f| {
+                    features.push(f);
+                    ordinals.push((world as u8, source.row));
+                });
+            });
             let layer = Layer { name: String::new(), extent: EXTENT as u32, features };
             let ordinals = (layer.features.len() > 256).then_some(ordinals);
             return (layer, ordinals);
@@ -404,14 +437,6 @@ impl TileClip {
         let (y0, y1) = ((y as f64 - b) / z2, (y as f64 + 1.0 + b) / z2);
         let tolerance = if z == options.maxzoom { 0.0 } else { options.tolerance / (z2 * EXTENT) };
         Self { x, y, z2, x0, x1, y0, y1, tolerance, sq: tolerance * tolerance, line_metrics: options.line_metrics }
-    }
-
-    fn layer<'a>(&self, input: impl Iterator<Item = &'a GFeature>) -> Layer {
-        let mut features = Vec::new();
-        for source in input {
-            self.emit(source, |f| features.push(f));
-        }
-        Layer { name: String::new(), extent: EXTENT as u32, features }
     }
 
     // Only measured lines emit more than one feature per clipped geometry.
@@ -789,6 +814,13 @@ fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_bounds_never_shrink() {
+        for v in [0.1, 0.3, 1.0 / 3.0, 0.7, 1.0, 0.5 + f64::EPSILON, 1.0 - f64::EPSILON] {
+            assert!(f64::from(round_down(v)) <= v && f64::from(-round_down(-v)) >= v);
+        }
+    }
     use crate::geojson_index;
     use serde_json::json;
 

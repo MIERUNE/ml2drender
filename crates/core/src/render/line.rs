@@ -5,7 +5,6 @@ mod atlas;
 mod proptests;
 mod style;
 mod tessellate;
-mod thin;
 mod tile;
 mod warped;
 
@@ -21,9 +20,6 @@ use tessellate::{
     trim_path, unit,
 };
 pub(super) use tessellate::{EXTRUDE_SCALE, MAX_OFFSET_MITER_LENGTH, offset_fallback, offset_near_join};
-#[cfg(test)]
-use thin::thin_points;
-use thin::{End, Join, THIN_MAX_PX, ThinLine};
 use tile::{FeaturePaints, LineScratch, LineTile, StrokeClip};
 #[cfg(test)]
 use warped::edge_anchored;
@@ -826,7 +822,7 @@ fn draw_tessellated(
         let dash = tile.dash.unwrap_or_else(|| style.dash(dashes, Some(f), &tf.tile)).map(|i| dashes[i].texture());
         match dash {
             None => {
-                if let Some(layout) = tile.thin_layout
+                if let Some(layout) = tile.feature_layout(style, f)
                     && let Some(painter) = style.thin_painter(values, layout, true, &tf.tile, tile.clip)
                 {
                     tile.draw_thin(&painter, target, geom, i, scratch);
@@ -836,7 +832,7 @@ fn draw_tessellated(
             Some(texture) => {
                 if let Some(affine) = tile.affine
                     && values.width * dpr <= 3.0
-                    && let layout = tile.thin_layout.unwrap_or_else(|| style.thin_layout(Some(f), &tf.tile))
+                    && let Some(layout) = tile.feature_layout(style, f)
                     && layout.cap != super::line_segment::Cap::Square
                     && let Some(painter) = style.thin_painter(values, layout, false, &tf.tile, tile.clip)
                 {
@@ -888,9 +884,6 @@ struct VertexScratch {
     point_of: Vec<u32>,
     broken: Vec<bool>,
     turns: Vec<(f64, f64)>,
-    thin_pts: Vec<(P, f64, f64)>,
-    thin_paths: Vec<(usize, usize)>,
-    thin_ends: Vec<End>,
     along: Vec<f64>,
     along_anchors: Vec<f64>,
     dash_shift: Vec<f64>,
@@ -1026,76 +1019,6 @@ fn draw_feature(
     };
     let floorwidth_f = floorwidth as f32;
     let dash = dash.filter(|d| !d.is_solid(sdfgamma, floorwidth_f));
-    // Thin Mercator lines: shade each segment from the distance to its centre line instead of
-    // rasterizing the extruded strip triangle by triangle.
-    let radius = outset * ctx.transform.pixel_ratio;
-    if !target.counting_fragments()
-        && radius > 0.0
-        && radius <= THIN_MAX_PX
-        && rotations.is_none()
-        && globe_warp.is_none()
-        && ctx.transform.warp().is_none()
-        && pattern.is_none()
-        && gradient.is_none()
-        && offset == 0.0
-        && gapwidth == 0.0
-    {
-        let thin_opts = if let Some(layout) = tile.thin_layout {
-            let cap_round = match layout.cap {
-                super::line_segment::Cap::Butt => Some(false),
-                super::line_segment::Cap::Round => Some(true),
-                super::line_segment::Cap::Square => None,
-            };
-            cap_round.map(|cap_round| {
-                let join = match layout.join {
-                    super::line_segment::Join::Round => Join::Round(layout.round_limit),
-                    super::line_segment::Join::Bevel => Join::Miter(1.05),
-                    super::line_segment::Join::Miter => Join::Miter(layout.miter_limit),
-                };
-                (cap_round, join)
-            })
-        } else {
-            let l = |name| ctx.layout(layer, name, Some(f), &tf.tile);
-            let cap_round = match l(crate::expression::style::Layout::LineCap).as_str() {
-                Some("butt") | None => Some(false),
-                Some("round") => Some(true),
-                _ => None,
-            };
-            cap_round.map(|cap_round| {
-                let join = match l(crate::expression::style::Layout::LineJoin).as_str() {
-                    Some("round") => Join::Round(num(&l(crate::expression::style::Layout::LineRoundLimit))),
-                    Some("bevel") => Join::Miter(1.05),
-                    _ => Join::Miter(num(&l(crate::expression::style::Layout::LineMiterLimit))),
-                };
-                (cap_round, join)
-            })
-        };
-        if let Some((cap_round, join)) = thin_opts {
-            let thin = ThinLine {
-                outset,
-                inset,
-                blur2,
-                c,
-                cap_round,
-                polygon: f.ty == GeomType::Polygon,
-                join,
-                dash: dash.map(|d| (d, sdfgamma, floorwidth_f, scale_x)),
-            };
-            if thin.draw(
-                target,
-                tf.mask,
-                ctx,
-                b,
-                to_world,
-                tr,
-                &mut scratch.thin_pts,
-                &mut scratch.thin_paths,
-                &mut scratch.thin_ends,
-            ) {
-                return;
-            }
-        }
-    }
     let near_tile = |p: [f64; 2]| {
         (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[0])
             && (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[1])
@@ -1504,105 +1427,43 @@ mod tests {
     }
 
     #[test]
-    fn thin_points_keep_restarted_line_distances() {
-        // Past half of `MAX_LINE_DISTANCE` the builder restarts `linesofar` at the next point
-        // with another vertex pair there (here the extra point before the sharp corner); the
-        // segment after it must start from zero.
-        let mut b = Builder::default();
-        b.add_line(&[[0.0, 0.0], [20000.0, 0.0], [20000.0, 100.0]], false, "miter", "butt", 2.0, 1.05, 1.0);
-        let (pts, paths) = thin_points(b.as_slice(), |p| p).unwrap();
-        assert_eq!(paths, [(0, pts.len())]);
-        // The restart: the point is reached past half the limit and left from zero.
-        assert!(pts.iter().any(|p| p.1 > 16000.0 && p.2 == 0.0), "{pts:?}");
-        // Every segment runs forward from the distance it leaves its start with.
-        assert!(pts.windows(2).all(|w| w[1].1 > w[0].2), "{pts:?}");
-    }
-
-    #[test]
-    fn thin_solid_spans_match_per_pixel_depth_path() {
-        let mask = raster::Mask::from_quad(64, 32, [[3., 2.], [58., 2.], [58., 30.], [3., 30.]]);
-        let background = [22, 91, 45, 128];
-        for c in [[0.25, 0.5, 0.75, 1.], [0.15, 0.24, 0.06, 0.35]] {
-            for blur2 in [1., 1.3, 2.25] {
-                let line = ThinLine {
-                    outset: 2.,
-                    inset: 0.,
-                    blur2,
-                    c,
-                    cap_round: false,
-                    polygon: false,
-                    join: Join::Miter(5.),
-                    dash: None,
-                };
-                let draw = |cull| {
-                    let mut t = Target::cleared(64, 32, background);
-                    // A depth test that always passes forces the general pixel loop.
-                    t.cull = cull;
-                    t.occ = vec![0; t.px.len()];
-                    for (a, b) in [([-5., 8.5], [70., 8.5]), ([61., 11.5], [0., 24.25]), ([26.75, -3.], [28.5, 35.])] {
-                        line.segment(&mut t, &mask, a, b, 0., 1., [End::Butt; 2], 1., 2., raster::opaque_pixel(c));
-                    }
-                    t.px
-                };
-                let pixels = draw(false);
-                assert!(pixels.iter().any(|&px| px != background));
-                assert_eq!(pixels, draw(true));
-            }
-        }
-    }
-
-    #[test]
-    fn thin_segments_beside_a_tile_only_lose_pixels_outside_it() {
-        let background = [22, 91, 45, 128];
-        let quad = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-        let whole = raster::Mask::from_quad(48, 40, quad(0., 0., 48., 40.));
-        let tile = raster::Mask::from_quad(48, 40, quad(13., 11., 34., 29.));
-        assert_eq!(tile.outer_bounds(), [13, 11, 34, 29]);
-        let line = ThinLine {
-            outset: 2.,
-            inset: 0.,
-            blur2: 1.,
-            c: [0.15, 0.24, 0.06, 0.35],
-            cap_round: false,
-            polygon: false,
-            join: Join::Miter(5.),
-            dash: None,
-        };
-        let draw = |mask, a, b, end| {
-            let mut t = Target::cleared(48, 40, background);
-            line.segment(&mut t, mask, a, b, 0., 1., [end; 2], 1., 2., None);
-            t.px
-        };
-        let mut touched = 0;
-        for end in [End::Butt, End::RoundCap] {
-            for i in 0..240 {
-                // Slide segments of several slopes across every edge in quarter pixels.
-                let s = i as f64 * 0.25 - 6.;
-                for d in [[0., 9.], [9., 0.], [7., 5.], [-6., 8.], [9., 0.01]] {
-                    for a in [[s, 15.], [20., s]] {
-                        let b = [a[0] + d[0], a[1] + d[1]];
-                        let (full, clipped) = (draw(&whole, a, b, end), draw(&tile, a, b, end));
-                        for (k, (&f, &c)) in full.iter().zip(&clipped).enumerate() {
-                            let inside = tile.get(k % 48, k / 48);
-                            assert_eq!(c, if inside { f } else { background }, "{a:?} {b:?} at {k}");
-                            touched += usize::from(c != background);
-                        }
-                    }
-                }
-            }
-        }
-        assert!(touched > 0);
-    }
-
-    #[test]
-    fn thin_miter_tips_reach_past_a_large_miter_limit() {
+    fn joins_that_vary_by_feature_match_separate_layers() {
+        use crate::{Renderer, View};
         use serde_json::json;
-        // A hairpin opening to the left: its miter tip points right along y = 64, about ten
-        // half widths past the join at (64, 64).
-        let geometry = json!({"type":"LineString","coordinates":[[-20, 2], [0, 0], [-20, -2]]});
-        let a = thin_line_alpha(geometry, json!({"line-join":"miter","line-miter-limit":20}));
-        let reach = (64..128).take_while(|&x| a[63 * 128 + x] > 0 || a[64 * 128 + x] > 0).count();
-        assert!(reach >= 8, "miter tip covers only {reach} px");
+        // Each feature turns back sharply, so every join looks different. The first is the default join.
+        let joins = ["miter", "round", "bevel"];
+        let features: Vec<_> = (0..3usize)
+            .map(|i| {
+                let y = 3.5 - 3.0 * i as f64;
+                json!({"type":"Feature","properties":{"i":i,"join":joins[i]},
+                    "geometry":{"type":"LineString","coordinates":[[-4, y], [3, y], [-3, y - 1.5]]}})
+            })
+            .collect();
+        let draw = |layers: serde_json::Value| {
+            let style = json!({"version":8,"layers":layers,
+                "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}}});
+            let view = View { center: [0., 0.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
+            Renderer::new(&style.to_string(), view).unwrap().render().unwrap()
+        };
+        for paint in [
+            json!({"line-width":1}),
+            json!({"line-width":3}),
+            json!({"line-width":2,"line-dasharray":[4, 1]}),
+            json!({"line-width":3,"line-opacity":["-", 1, ["*", 0.2, ["get", "i"]]]}),
+        ] {
+            let varying = draw(json!([{"id":"l","type":"line","source":"s","paint":paint,
+                "layout":{"line-join":["get", "join"]}}]));
+            let separate = draw(
+                (0..3)
+                    .map(|i| {
+                        json!({"id":i.to_string(),"type":"line","source":"s","paint":paint,
+                            "filter":["==", ["get", "i"], i],"layout":{"line-join":joins[i]}})
+                    })
+                    .collect(),
+            );
+            assert!(varying.iter().any(|&v| v != 0));
+            assert!(varying == separate, "{paint}");
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ thread_local! {
     static STYLES: RefCell<Handles<CompiledStyle>> = const { RefCell::new(Handles::new()) };
     static GLYPHS: RefCell<Handles<GlyphCache>> = const { RefCell::new(Handles::new()) };
     static SPRITES: RefCell<Handles<SpriteCache>> = const { RefCell::new(Handles::new()) };
-    static INDEXES: RefCell<Handles<Box<ml2drender::FeatureIndex>>> = const { RefCell::new(Handles::new()) };
+    static INDEXES: RefCell<Handles<(*mut Renderer, Box<ml2drender::FeatureIndex>)>> = const { RefCell::new(Handles::new()) };
     static OUT: RefCell<FrameOutput> = const { RefCell::new(FrameOutput::Owned(Vec::new())) };
     /// Numeric results of point, camera and tile matrix queries, read via `xy_ptr`.
     static XY: RefCell<[f64; 6]> = const { RefCell::new([0.0; 6]) };
@@ -164,7 +164,9 @@ pub extern "C" fn style_free(handle: u32) {
 /// `r` must be a live renderer handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_enable_feature_queries(r: *mut Renderer) {
-    unsafe { &mut *r }.enable_feature_queries();
+    let r = unsafe { &mut *r };
+    r.enable_feature_queries();
+    r.defer_feature_hits();
 }
 
 /// Detach the index without disturbing the last render's RGBA output.
@@ -174,7 +176,7 @@ pub unsafe extern "C" fn renderer_enable_feature_queries(r: *mut Renderer) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_take_feature_index(r: *mut Renderer) -> u32 {
     let Some(index) = unsafe { &mut *r }.take_feature_index() else { return 0 };
-    INDEXES.with_borrow_mut(|indexes| indexes.insert(index))
+    INDEXES.with_borrow_mut(|indexes| indexes.insert((r, index)))
 }
 
 #[unsafe(no_mangle)]
@@ -187,12 +189,17 @@ pub extern "C" fn feature_index_free(handle: u32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn feature_index_query(handle: u32, ptr: *const u8, len: usize) -> u32 {
     let request = String::from_utf8_lossy(unsafe { bytes(ptr, len) });
-    let result = INDEXES.with_borrow(|indexes| {
-        let (_, index) = indexes
+    let result = INDEXES.with_borrow_mut(|indexes| {
+        let (_, (renderer, index)) = indexes
             .entries
-            .iter()
+            .iter_mut()
             .find(|(id, _)| *id == handle)
             .ok_or_else(|| ml2drender::Error::Unsupported("feature index expired".into()))?;
+        if index.awaits_hits() {
+            // `renderer_free` settles them, so the renderer is still alive.
+            unsafe { &mut **renderer }.settle_hits();
+        }
+        index.complete();
         index.query_json(&request)
     });
     let ok = result.is_ok();
@@ -822,6 +829,32 @@ pub unsafe extern "C" fn renderer_render_frame_ms(
     frame_output(unsafe { &mut *r }.render_frame_ms_output(oldest as u64, Some(now_ms), symbol_fade_duration))
 }
 
+/// Like renderer_render_frame_ms, with a host poll between phases and layers.
+/// Status 3 means the host cancelled the draw and there is no output.
+///
+/// # Safety
+/// `r` must be live. The import must not reenter Wasm or throw.
+#[cfg(all(feature = "interruptible", target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_render_interruptible(
+    r: *mut Renderer,
+    oldest: f64,
+    now_ms: f64,
+    symbol_fade_duration: f64,
+) -> u32 {
+    #[link(wasm_import_module = "ml2drender")]
+    unsafe extern "C" {
+        fn interrupted() -> u32;
+    }
+    clear_out();
+    let poll = || unsafe { interrupted() != 0 };
+    match unsafe { &mut *r }.render_frame_ms_until(oldest as u64, Some(now_ms), symbol_fade_duration, Some(&poll)) {
+        Ok(Some(frame)) => frame_output(Ok(frame)),
+        Ok(None) => 3,
+        Err(e) => frame_output(Err(e)),
+    }
+}
+
 fn frame_output(result: Result<(FrameOutput, bool), ml2drender::Error>) -> u32 {
     match result {
         Ok((rgba, pending)) => {
@@ -1322,7 +1355,10 @@ pub unsafe extern "C" fn renderer_free(r: *mut Renderer) {
 /// Same as `renderer_free`. The host must consume or clear OUT afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_free_keep_output(r: *mut Renderer) {
-    drop(unsafe { Box::from_raw(r) });
+    let mut renderer = unsafe { Box::from_raw(r) };
+    // An index may outlive the renderer, so finish its hits first.
+    renderer.settle_hits();
+    drop(renderer);
 }
 
 #[cfg(test)]

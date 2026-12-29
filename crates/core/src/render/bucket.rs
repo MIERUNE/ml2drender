@@ -206,9 +206,10 @@ const LINE_DRAW_PROPERTIES: [&str; 8] = [
     "line-dasharray",
     "line-pattern",
 ];
+const LINE_DRAW_LAYOUT: [&str; 4] = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"];
 
 /// Any peer can populate a shared bucket first. A fill or line can discard
-/// all but its first feature only if every peer evaluates constant paint.
+/// all but its first feature only if every peer draws them all the same.
 /// Spatial paint and layout also need the bucket to retain coordinates.
 /// Count readers so editing one layer need not visit its unchanged peers.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -235,7 +236,7 @@ impl BucketInputs {
             ex::style::LayerType::Fill => FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant()),
             ex::style::LayerType::Line => {
                 LINE_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())
-                    || !layer.layout(crate::expression::style::Layout::LineCap).is_feature_constant()
+                    || LINE_DRAW_LAYOUT.iter().any(|&p| !layer.layout(p).is_feature_constant())
             }
             _ => false,
         }

@@ -107,8 +107,8 @@ impl Perspective {
             let (s, c) = az.to_radians().sin_cos();
             return [m / scale * s, m / scale * c];
         }
-        let (s, c) = phi.sin_cos();
-        let (sl, cl) = lam.sin_cos();
+        let (s, c) = phi.fast_sin_cos();
+        let (sl, cl) = lam.fast_sin_cos();
         let z = self.sin0 * s + self.cos0 * c * cl;
         let k = match self.kind {
             PerspectiveKind::Vertical { height_ratio: h } if z >= 1. / (1. + h) => self.a * h / (h + (1. - z)),
@@ -151,7 +151,7 @@ impl Perspective {
                 return [f64::NAN; 2];
             }
         };
-        let (s, c) = angle.sin_cos();
+        let (s, c) = angle.fast_sin_cos();
         let east = s * (x / rho);
         let north = s * (y / rho);
         let along = self.cos0 * c - self.sin0 * north;

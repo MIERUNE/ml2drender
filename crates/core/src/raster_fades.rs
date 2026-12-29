@@ -8,6 +8,7 @@ use crate::style;
 use crate::tile::{RenderTile, TileId};
 use std::rc::Rc;
 
+#[derive(Clone)]
 pub(crate) struct ActiveRasterFade {
     parent_id: TileId,
     parent_tex: Rc<image::Texture>,
@@ -15,13 +16,14 @@ pub(crate) struct ActiveRasterFade {
     end_ms: f64,
 }
 
+#[derive(Clone)]
 pub(crate) struct DepartingRaster {
     tile: RenderTile,
     parent: TileId,
     started_ms: f64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RasterHistory {
     /// Only the previous draw can supply outgoing tiles. A cached tile may
     /// belong to an unrelated view, or to a different copy of the world.
@@ -30,7 +32,7 @@ pub(crate) struct RasterHistory {
     pub(crate) drawn: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RasterFades {
     pub(crate) rendered: HashMap<usize, RasterHistory>,
     /// Active child-over-parent crossfades (`(layer_index, child_tile) -> fade`).

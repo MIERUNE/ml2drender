@@ -1,6 +1,6 @@
 //! One tile of a fill layer: where its polygons go on the screen, and which are off it.
 
-use super::{FillBucket, FillPolygon, clip_globe_rings, extend_from_crs, extend_screen};
+use super::{FillBucket, FillGroup, FillPolygon, clip_globe_rings, extend_from_crs, extend_screen};
 use crate::render::{
     BEND_PX, Ctx, EXTENT, GeomType, Granularity, HashMap, PROJECTED_SEGMENT, Rc, RenderTile, SMOOTH_BUFFER, Split,
     TileClipInv, TileFeatures, TileScreenQuad, TileSmooth, Transform, bounds_overlap, classify_ring_indices, mvt,
@@ -233,6 +233,38 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
         self.projection.transform.world_to_screen((self.to_world)(p))
     }
 
+    /// For a small Mercator clip, scan a shared paint group once for both
+    /// passes. Keep consecutive polygons together in the original draw order.
+    /// Bound both the scratch list and the outline paints held until layer end.
+    pub(super) fn clipped_groups<'a>(&self, first: usize, out: &'a mut Vec<FillGroup>) -> Option<&'a [FillGroup]> {
+        const MAX_RUNS: usize = 64;
+        let area = self.area?;
+        let polygons = &self.bucket.polygons;
+        let clip_area = (area[2] - area[0]) * (area[3] - area[1]);
+        if polygons.len() < 256 || clip_area > (EXTENT as f32).powi(2) / 16. {
+            return None;
+        }
+        out.clear();
+        for (i, polygon) in polygons.iter().enumerate() {
+            if !bounds_overlap(polygon.bounds, area) {
+                continue;
+            }
+            if let Some((_, range)) = out.last_mut()
+                && range.end == i
+            {
+                range.end += 1;
+            } else if out.len() + 1 == MAX_RUNS {
+                // Scan the remaining suffix normally. Both passes still
+                // test each polygon with `shape`, including gaps in this range.
+                out.push((first, i..polygons.len()));
+                break;
+            } else {
+                out.push((first, i..i + 1));
+            }
+        }
+        Some(out)
+    }
+
     /// Whether `area` rules out all of the polygons.
     pub(super) fn all_outside(&self, polygons: std::ops::Range<usize>) -> bool {
         self.area.is_some_and(|area| !self.bucket.polygons[polygons].iter().any(|p| bounds_overlap(p.bounds, area)))
@@ -339,4 +371,53 @@ pub(super) fn edge_triangles(
         triangles.extend(indices.iter().map(|&i| base + i));
     }
     (points, triangles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{Mask, dummy_tile};
+
+    #[test]
+    fn shared_fill_clip_keeps_order_and_falls_back_for_fragmented_ranges() {
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version": 8, "sources": {"s": {"type": "vector"}},
+            "layers": [{"id": "f", "type": "fill", "source": "s", "source-layer": "buildings"}]
+        }));
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let features = (0..300)
+            .map(|i| {
+                // Three runs around x=256, then many isolated hits around x=128.
+                let x = match i {
+                    1 | 2 | 6 | 298 | 299 => 4096,
+                    _ if i % 2 == 0 => 2048,
+                    _ => 6144,
+                };
+                mvt::Feature {
+                    id: None,
+                    ty: GeomType::Polygon,
+                    properties: crate::expression::Properties::Object(Default::default()),
+                    geometry: mvt::Geometry::from_paths(vec![vec![
+                        [x, 4096],
+                        [x + 32, 4096],
+                        [x + 32, 4128],
+                        [x, 4128],
+                        [x, 4096],
+                    ]]),
+                }
+            })
+            .collect();
+        let layer = mvt::Layer { name: "buildings".into(), extent: 8192, features };
+        let tf = TileFeatures { tile: dummy_tile(), layer: &layer, mask: &Mask::empty(), buckets: None };
+        let bucket = Rc::new(FillBucket::new(&style.layers[0], &ctx, &tf, 0.));
+        let mut out = Vec::new();
+        let clipped = |x| fill_tile(&ctx, &tf, bucket.clone(), [0.; 2], [x, 250, x + 16, 266], None, None);
+        assert_eq!(clipped(250).clipped_groups(0, &mut out).unwrap(), &[(0, 1..3), (0, 6..7), (0, 298..300)]);
+        let fragmented = clipped(120).clipped_groups(0, &mut out).unwrap();
+        assert_eq!(fragmented.len(), 64);
+        assert_eq!(fragmented[63], (0, 130..300));
+        assert!(clipped(64).clipped_groups(0, &mut out).unwrap().is_empty());
+    }
 }

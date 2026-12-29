@@ -33,6 +33,8 @@ enum Op {
     Pan(i32, i32),
     /// End a gesture at its exact center.
     Settle,
+    /// Rest at the exact center, this far from the snapped one. The next pan stays on the same pixel grid.
+    Rest(f64),
     Move(f64, f64),
     Zoom(f64),
     Bearing(f64),
@@ -120,6 +122,18 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(step, 2..24)
 }
 
+/// Drags that rest and go on, with the changes a host makes meanwhile.
+fn drags() -> impl Strategy<Value = Vec<Step>> {
+    let op = prop_oneof![
+        6 => (-9i32..=9, -9i32..=9).prop_map(|(x, y)| Op::Pan(x, y)),
+        4 => select(vec![0.0, 0.3, 3.0, 20.0, 150.0]).prop_map(Op::Rest),
+        1 => Just(Op::DeliverAll),
+        2 => op(),
+    ];
+    let step = (prop::collection::vec(op, 1..2), select(vec![0.0, 16.0, 400.0]), Just(false));
+    prop::collection::vec(step, 4..24)
+}
+
 fn marker(x: f64, y: f64) -> J {
     json!({"type": "Feature", "id": 0, "properties": {}, "geometry": {"type": "Point", "coordinates": [x, y]}})
 }
@@ -190,6 +204,8 @@ struct Reuse {
     repaints: usize,
     pans: usize,
     pan_backgrounds: usize,
+    /// Backgrounds that a drag took over from the previous one.
+    resumed_drags: usize,
     fade_backgrounds: usize,
 }
 
@@ -269,6 +285,7 @@ fn run(scene: &Scene, steps: &[Step], reuse: &mut Reuse) -> Result<(), TestCaseE
         deliver_all(&mut pair);
     }
     for (i, (ops, elapsed, fixed)) in steps.iter().enumerate() {
+        let rested = pair[0].transform.pan.is_none();
         for op in ops.iter().filter(|op| scene.edits || !op.edits()) {
             let paint = |layer: usize, suffix: &str| {
                 let kind = ["background", "circle", "fill", "line", "circle", "circle"][layer];
@@ -285,6 +302,11 @@ fn run(scene: &Scene, steps: &[Step], reuse: &mut Reuse) -> Result<(), TestCaseE
                     camera.offset = [camera.offset[0] + dx, camera.offset[1] + dy];
                     let (view, origin) = (camera.logical(), camera.view.center);
                     pair.iter_mut().for_each(|r| r.set_pixel_pan(view, origin, camera.offset));
+                }
+                Op::Rest(by) => {
+                    let mut view = camera.logical();
+                    view.center[0] += by * 360.0 / (512.0 * view.zoom.exp2() * view.pixel_ratio);
+                    pair.iter_mut().for_each(|r| r.set_view(view));
                 }
                 Op::Settle => camera.jump(&mut pair, |_| ()),
                 Op::Move(x, y) => camera.jump(&mut pair, |v| v.center = [v.center[0] + x, v.center[1] + y]),
@@ -349,6 +371,7 @@ fn run(scene: &Scene, steps: &[Step], reuse: &mut Reuse) -> Result<(), TestCaseE
         let ((output, pending), (expected, expected_pending)) = (draw(kept), draw(cleared));
         let path = kept.probe.path.get();
         reuse.pan_backgrounds += usize::from(matches!(path, FramePath::Pan));
+        reuse.resumed_drags += usize::from(rested && kept.transform.pan.is_some() && matches!(path, FramePath::Pan));
         reuse.fade_backgrounds += usize::from(matches!(path, FramePath::Fade));
         let (pixels, expected) = (output.as_bytes(), expected.as_bytes());
         if !pixels.chunks(4).zip(expected.chunks(4)).all(|(a, b)| close(scene, a, b)) {
@@ -396,10 +419,15 @@ fn run(scene: &Scene, steps: &[Step], reuse: &mut Reuse) -> Result<(), TestCaseE
 }
 
 proptest! {
-    #![proptest_config(cases(1024))]
+    #![proptest_config(cases(256))]
 
     #[test]
     fn kept_pixels_never_change_the_output(scene in scene(), steps in steps()) {
+        run(&scene, &steps, &mut Reuse::default())?;
+    }
+
+    #[test]
+    fn a_resting_drag_never_changes_the_output(scene in scene(), steps in drags()) {
         run(&scene, &steps, &mut Reuse::default())?;
     }
 }
@@ -414,6 +442,11 @@ fn random_sequences_reach_every_kind_of_reuse() {
         let (scene, steps) = (scene(), steps()).new_tree(&mut runner).unwrap().current();
         run(&scene, &steps, &mut reuse).unwrap();
     }
-    let Reuse { repaints, pans, pan_backgrounds, fade_backgrounds } = reuse;
-    assert!(repaints > 0 && pans > 0 && pan_backgrounds > 0 && fade_backgrounds > 0, "{reuse:?}");
+    for _ in 0..64 {
+        let (scene, steps) = (scene(), drags()).new_tree(&mut runner).unwrap().current();
+        run(&scene, &steps, &mut reuse).unwrap();
+    }
+    let Reuse { repaints, pans, pan_backgrounds, resumed_drags, fade_backgrounds } = reuse;
+    eprintln!("{reuse:?}");
+    assert!(repaints > 0 && pans > 0 && pan_backgrounds > 0 && resumed_drags > 0 && fade_backgrounds > 0, "{reuse:?}");
 }

@@ -24,6 +24,7 @@ impl Image {
     }
 
     /// Copy a `w`×`h` region at `(x, y)` (out-of-range pixels are transparent).
+    #[cfg(test)]
     pub fn sub_image(&self, x: usize, y: usize, w: usize, h: usize) -> Image {
         let mut data = vec![0; w * h * 4];
         // The part inside the sheet, row by row.
@@ -36,6 +37,7 @@ impl Image {
     }
 
     /// `ImageAtlas` icon entry: the image with a 1px transparent border.
+    #[cfg(test)]
     pub fn with_padding(&self) -> Image {
         let (w, h) = (self.w + 2, self.h + 2);
         let mut data = vec![0; w * h * 4];
@@ -48,6 +50,7 @@ impl Image {
 
     /// `ImageAtlas` pattern entry: the image with a 1px border of wrapped edge pixels
     /// (corners stay transparent).
+    #[cfg(test)]
     pub fn with_wrapped_padding(&self) -> Image {
         let (w, h) = (self.w + 2, self.h + 2);
         let mut data = vec![0; w * h * 4];
@@ -143,7 +146,10 @@ pub(crate) struct Level {
 }
 
 pub struct Texture {
-    levels: Vec<Level>,
+    base: Level,
+    mipmaps: bool,
+    opaque: bool,
+    mips: std::cell::OnceCell<Vec<Level>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,31 +160,57 @@ pub enum Filter {
 
 impl Texture {
     pub(crate) fn bytes(&self) -> usize {
-        self.levels.iter().map(|l| l.px.len() * 4).sum()
+        self.base.px.len() * 4 + self.mips.get().map_or(0, |ms| ms.iter().map(|l| l.px.len() * 4).sum::<usize>())
     }
 
-    /// Decode a raster tile directly into its first mip level when opaque.
+    #[inline]
+    pub(crate) fn is_opaque(&self) -> bool {
+        self.opaque
+    }
+
+    /// Decode a raster tile directly into its first mip level when possible.
     pub(crate) fn decode_tile(bytes: &[u8]) -> Option<Self> {
         let img = if bytes.starts_with(b"\x89PNG") {
             let mut reader = png_reader(bytes)?;
             // Check the expanded frame. A PNG with a transparent RGB key
             // (tRNS) decodes to RGBA and still needs premultiplication.
-            if reader.output_color_type() == (png::ColorType::Rgb, png::BitDepth::Eight) {
-                let n = reader.output_buffer_size()? / 3;
-                let mut px = Vec::new();
-                px.try_reserve_exact(n).ok()?;
-                px.resize(n, [0; 4]);
-                let info = reader.next_frame(px.as_flattened_mut()).ok()?;
-                px.truncate(info.buffer_size() / 3);
-                // Expand from the end so writes cannot touch unread triples.
-                for i in (0..px.len()).rev() {
-                    let rgb = &px.as_flattened()[3 * i..][..3];
-                    px[i] = [rgb[0], rgb[1], rgb[2], 255];
+            match reader.output_color_type() {
+                (png::ColorType::Rgb, png::BitDepth::Eight) => {
+                    let n = reader.output_buffer_size()? / 3;
+                    let mut px = Vec::new();
+                    px.try_reserve_exact(n).ok()?;
+                    px.resize(n, [0; 4]);
+                    let info = reader.next_frame(px.as_flattened_mut()).ok()?;
+                    px.truncate(info.buffer_size() / 3);
+                    // Expand from the end so writes cannot touch unread triples.
+                    for i in (0..px.len()).rev() {
+                        let rgb = &px.as_flattened()[3 * i..][..3];
+                        px[i] = [rgb[0], rgb[1], rgb[2], 255];
+                    }
+                    drop(reader);
+                    return Some(Self::from_level_opaque(
+                        Level { w: info.width as usize, h: info.height as usize, px },
+                        true,
+                        true,
+                    ));
                 }
-                drop(reader);
-                return Some(Self::from_level(Level { w: info.width as usize, h: info.height as usize, px }, true));
+                (png::ColorType::Rgba, png::BitDepth::Eight) => {
+                    let n = reader.output_buffer_size()? / 4;
+                    let mut px = Vec::new();
+                    px.try_reserve_exact(n).ok()?;
+                    px.resize(n, [0; 4]);
+                    let info = reader.next_frame(px.as_flattened_mut()).ok()?;
+                    px.truncate(info.buffer_size() / 4);
+                    drop(reader);
+                    let opaque = premultiply_in_place(&mut px);
+                    return Some(Self::from_level_opaque(
+                        Level { w: info.width as usize, h: info.height as usize, px },
+                        true,
+                        opaque,
+                    ));
+                }
+                _ => decode_png(reader)?,
             }
-            decode_png(reader)?
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
             let mut dec = zune_jpeg::JpegDecoder::new_with_options(
@@ -195,7 +227,7 @@ impl Texture {
             px.try_reserve_exact(n).ok()?;
             px.resize(n, [0; 4]);
             dec.decode_into(px.as_flattened_mut()).ok()?;
-            return Some(Self::from_level(Level { w: w.max(1), h: h.max(1), px }, true));
+            return Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, true, true));
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
             let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
             let (w, h) = dec.dimensions();
@@ -214,18 +246,26 @@ impl Texture {
                     let rgb = &px.as_flattened()[3 * i..][..3];
                     px[i] = [rgb[0], rgb[1], rgb[2], 255];
                 }
-                return Some(Self::from_level(Level { w: w.max(1), h: h.max(1), px }, true));
+                return Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, true, true));
             }
-            let mut buf = vec![0; buf_size];
-            dec.read_image(&mut buf).ok()?;
-            return Some(Self::from_rgba(w, h, &buf, true));
+            let n = w.checked_mul(h)?;
+            if buf_size != n.checked_mul(4)? {
+                return None;
+            }
+            let mut px = Vec::new();
+            px.try_reserve_exact(n).ok()?;
+            px.resize(n, [0; 4]);
+            dec.read_image(&mut px.as_flattened_mut()[..buf_size]).ok()?;
+            let opaque = premultiply_in_place(&mut px);
+            return Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, true, opaque));
         } else {
             Image::decode(bytes)?
         };
         Some(Self::new(&img, true))
     }
 
-    /// `premultiplyAlpha` (rounded) on upload; `mipmaps` like `gl.generateMipmap` (box filter).
+    /// `premultiplyAlpha` (rounded) on upload; `mipmaps` like `gl.generateMipmap` (box filter),
+    /// generated lazily on the first minified sample.
     pub fn new(img: &Image, mipmaps: bool) -> Texture {
         Self::from_rgba(img.w, img.h, &img.data, mipmaps)
     }
@@ -235,10 +275,12 @@ impl Texture {
     }
 
     pub(crate) fn from_premultiplied(w: usize, h: usize, px: Vec<[u8; 4]>, mipmaps: bool) -> Texture {
-        Self::from_level(Level { w: w.max(1), h: h.max(1), px }, mipmaps)
+        let opaque = px.iter().all(|p| p[3] == 255);
+        Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, mipmaps, opaque)
     }
 
     fn from_rgba(w: usize, h: usize, data: &[u8], mipmaps: bool) -> Texture {
+        let mut opaque = true;
         let px = data
             .as_chunks::<4>()
             .0
@@ -247,35 +289,39 @@ impl Texture {
                 let a = p[3];
                 if a == 255 {
                     *p
-                } else if a == 0 {
-                    [0, 0, 0, 0]
                 } else {
-                    // Exact `round(c * a / 255) = (c * a + 127) / 255` without integer division.
-                    let a = a as u32;
-                    let m = |c: u8| {
-                        let t = c as u32 * a + 127;
-                        ((t + 1 + (t >> 8)) >> 8) as u8
-                    };
-                    [m(p[0]), m(p[1]), m(p[2]), p[3]]
+                    opaque = false;
+                    premultiply_pixel(*p)
                 }
             })
             .collect();
-        Self::from_level(Level { w: w.max(1), h: h.max(1), px }, mipmaps)
+        Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, mipmaps, opaque)
     }
 
+    fn from_level_opaque(base: Level, mipmaps: bool, opaque: bool) -> Self {
+        Texture { base, mipmaps, opaque, mips: std::cell::OnceCell::new() }
+    }
+
+    #[cfg(test)]
     fn from_level(base: Level, mipmaps: bool) -> Self {
-        let mut levels = vec![base];
-        while mipmaps && levels.last().is_some_and(|l| l.w > 1 || l.h > 1) {
-            let l = levels.last().unwrap();
-            let (w, h) = ((l.w / 2).max(1), (l.h / 2).max(1));
+        let opaque = base.px.iter().all(|p| p[3] == 255);
+        Self::from_level_opaque(base, mipmaps, opaque)
+    }
+
+    #[inline(never)]
+    fn build_mips(&self) -> Vec<Level> {
+        let mut mips = Vec::new();
+        let mut prev = &self.base;
+        while prev.w > 1 || prev.h > 1 {
+            let (w, h) = ((prev.w / 2).max(1), (prev.h / 2).max(1));
             let mut px = Vec::with_capacity(w * h);
             for y in 0..h {
-                let row = |y: usize| &l.px[y * l.w..(y + 1) * l.w];
+                let row = |y: usize| &prev.px[y * prev.w..(y + 1) * prev.w];
                 let a = row(y * 2);
-                let b = row((y * 2 + 1).min(l.h - 1));
+                let b = row((y * 2 + 1).min(prev.h - 1));
                 for x in 0..w {
                     let i = x * 2;
-                    let j = (i + 1).min(l.w - 1);
+                    let j = (i + 1).min(prev.w - 1);
                     let pixels = [a[i], a[j], b[i], b[j]].map(u32::from_ne_bytes);
                     // Sum alternate bytes in independent 16-bit lanes. Four
                     // samples plus the rounding bias fit in ten bits.
@@ -287,37 +333,47 @@ impl Texture {
                     px.push((average(0) | (average(8) << 8)).to_ne_bytes());
                 }
             }
-            levels.push(Level { w, h, px });
+            mips.push(Level { w, h, px });
+            prev = mips.last().unwrap();
         }
-        Texture { levels }
+        mips
+    }
+
+    #[inline]
+    fn mip_level(&self, idx: usize) -> &Level {
+        if idx == 0 || !self.mipmaps || (self.base.w == 1 && self.base.h == 1) {
+            return &self.base;
+        }
+        let mips = self.mips.get_or_init(|| self.build_mips());
+        &mips[(idx - 1).min(mips.len() - 1)]
     }
 
     pub fn size(&self) -> (usize, usize) {
-        (self.levels[0].w, self.levels[0].h)
+        (self.base.w, self.base.h)
     }
 
     /// Share the mip and minification thresholds between the scalar and four-pixel samplers.
     #[inline]
     pub(crate) fn level(&self, mag: Filter, min: Filter, lambda: f32) -> (&Level, Filter) {
-        let level = if lambda <= 0.5 || self.levels.len() == 1 {
-            0
-        } else {
-            ((lambda + 0.5).ceil() as usize - 1).min(self.levels.len() - 1)
-        };
-        (&self.levels[level], if lambda > 0.0 { min } else { mag })
+        let filter = if lambda > 0.0 { min } else { mag };
+        if lambda <= 0.5 || !self.mipmaps {
+            return (&self.base, filter);
+        }
+        let level = (lambda + 0.5).ceil() as usize - 1;
+        (self.mip_level(level), filter)
     }
 
     /// Select the mip level and filter directly from squared Jacobian norm `rho2` without `log2`.
     #[inline(always)]
     pub(crate) fn level_from_rho2(&self, mag: Filter, min: Filter, rho2: f64) -> (&Level, Filter) {
         if rho2 <= 1.0 {
-            (&self.levels[0], mag)
-        } else if rho2 <= 2.0 || self.levels.len() == 1 {
-            (&self.levels[0], min)
+            (&self.base, mag)
+        } else if rho2 <= 2.0 || !self.mipmaps {
+            (&self.base, min)
         } else {
             let exp = (((rho2.to_bits() - 1) >> 52) as i32) - 1022;
-            let level = (exp >> 1).min(self.levels.len() as i32 - 1) as usize;
-            (&self.levels[level], min)
+            let level = (exp >> 1) as usize;
+            (self.mip_level(level), min)
         }
     }
 
@@ -385,9 +441,48 @@ impl Texture {
     }
 }
 
+/// Exact `round(c * a / 255) = (c * a + 127) / 255` without integer division.
+#[inline(always)]
+pub(crate) fn premultiply_pixel(p: [u8; 4]) -> [u8; 4] {
+    let a = p[3];
+    if a == 255 {
+        p
+    } else if a == 0 {
+        [0, 0, 0, 0]
+    } else {
+        let a = a as u32;
+        let m = |c: u8| {
+            let t = c as u32 * a + 127;
+            ((t + 1 + (t >> 8)) >> 8) as u8
+        };
+        [m(p[0]), m(p[1]), m(p[2]), p[3]]
+    }
+}
+
+#[inline]
+fn premultiply_in_place(px: &mut [[u8; 4]]) -> bool {
+    let mut opaque = true;
+    for p in px {
+        let a = p[3];
+        if a != 255 {
+            opaque = false;
+            *p = premultiply_pixel(*p);
+        }
+    }
+    opaque
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn all_levels(tex: &Texture) -> Vec<&Level> {
+        let mut out = vec![&tex.base];
+        if tex.mipmaps && (tex.base.w > 1 || tex.base.h > 1) {
+            out.extend(tex.mips.get_or_init(|| tex.build_mips()).iter());
+        }
+        out
+    }
 
     fn png_tile(color: png::ColorType, depth: png::BitDepth, trns: Option<&[u8]>, pixels: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -424,15 +519,20 @@ mod tests {
         ] {
             let expected = Texture::new(&Image::decode(&bytes).unwrap(), true);
             let actual = Texture::decode_tile(&bytes).unwrap();
-            assert_eq!(expected.levels.len(), actual.levels.len());
-            for (a, b) in expected.levels.iter().zip(&actual.levels) {
+            assert_eq!(expected.is_opaque(), actual.is_opaque());
+            // Mipmaps stay deferred until a minified level is requested.
+            assert!(actual.mips.get().is_none());
+            let (el, al) = (all_levels(&expected), all_levels(&actual));
+            assert_eq!(el.len(), al.len());
+            for (a, b) in el.iter().zip(&al) {
                 assert_eq!((a.w, a.h), (b.w, b.h));
                 assert_eq!(a.px, b.px);
             }
         }
         let keyed = Texture::decode_tile(&png_tile(Rgb, Eight, Some(&key), &rgb)).unwrap();
-        assert_eq!(keyed.levels[0].px[0], [0; 4]);
-        assert_eq!(keyed.levels[0].px[1], [rgb[3], rgb[4], rgb[5], 255]);
+        assert!(!keyed.is_opaque());
+        assert_eq!(keyed.base.px[0], [0; 4]);
+        assert_eq!(keyed.base.px[1], [rgb[3], rgb[4], rgb[5], 255]);
         let tile = png_tile(Rgb, Eight, None, &rgb);
         assert!(Texture::decode_tile(&tile[..tile.len() / 2]).is_none());
         assert!(Texture::decode_tile(b"\x89PNG").is_none());
@@ -450,8 +550,10 @@ mod tests {
         for bytes in [jpg, webp_opaque, webp_alpha] {
             let expected = Texture::new(&Image::decode(&bytes).unwrap(), true);
             let actual = Texture::decode_tile(&bytes).unwrap();
-            assert_eq!(expected.levels.len(), actual.levels.len());
-            for (a, b) in expected.levels.iter().zip(&actual.levels) {
+            assert_eq!(expected.is_opaque(), actual.is_opaque());
+            let (el, al) = (all_levels(&expected), all_levels(&actual));
+            assert_eq!(el.len(), al.len());
+            for (a, b) in el.iter().zip(&al) {
                 assert_eq!((a.w, a.h), (b.w, b.h));
                 assert_eq!(a.px, b.px);
             }
@@ -461,7 +563,7 @@ mod tests {
             for c in 0u8..=255 {
                 let tex = Texture::from_rgba(1, 1, &[c, 0, 0, a], false);
                 let expected = ((c as u32 * a as u32 + 127) / 255) as u8;
-                assert_eq!(tex.levels[0].px[0], [expected, 0, 0, a]);
+                assert_eq!(tex.base.px[0], [expected, 0, 0, a]);
             }
         }
     }
@@ -471,8 +573,12 @@ mod tests {
         for (w, h) in [(1, 17), (19, 1), (2, 2), (9, 7), (64, 64)] {
             let px = (0..w * h).map(|i| [(i * 131) as u8, 255, (i * 31 + i / w) as u8, (i * 73) as u8]).collect();
             let texture = Texture::from_level(Level { w, h, px }, true);
-            for pair in texture.levels.windows(2) {
-                let (src, dst) = (&pair[0], &pair[1]);
+            assert!(texture.mips.get().is_none());
+            // Sampling at level 0 does not materialize mipmaps.
+            let _ = texture.level(Filter::Linear, Filter::Linear, 0.0);
+            assert!(texture.mips.get().is_none());
+            for pair in all_levels(&texture).windows(2) {
+                let (src, dst) = (pair[0], pair[1]);
                 assert_eq!((dst.w, dst.h), ((src.w / 2).max(1), (src.h / 2).max(1)));
                 for y in 0..dst.h {
                     for x in 0..dst.w {

@@ -59,6 +59,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
+  renderInterruptible?(flag: Int32Array, handle: number, oldest: number, nowMs: number, duration: number): number;
   renderer_attributions?(handle: number): number | void;
   renderer_take_failures?(handle: number): number;
   renderer_render(handle: number, oldest: number): number;
@@ -138,8 +139,22 @@ export async function loadWasm(module: WebAssembly.Module | undefined): Promise<
     }
     module = await bundled;
   }
-  const instance = await WebAssembly.instantiate(module);
-  return instance.exports as unknown as WasmExports;
+  let flag: Int32Array | undefined;
+  const instance = await WebAssembly.instantiate(module, {
+    ml2drender: { interrupted: () => flag ? Atomics.load(flag, 0) : 0 },
+  });
+  const wasm = instance.exports as unknown as WasmExports;
+  const render = instance.exports.renderer_render_interruptible;
+  if (typeof render !== 'function') return wasm;
+  return {
+    ...wasm,
+    renderInterruptible(current, ...args) {
+      // Only the synchronous call may observe this draw's flag. Other
+      // renderers can share the instance between calls.
+      flag = current;
+      try { return render(...args); } finally { flag = undefined; }
+    },
+  };
 }
 
 export function readGlyphNeeds(w: WasmExports, count: number): GlyphRequest[] {

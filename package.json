@@ -14,6 +14,7 @@
     "fixtures": "sh scripts/fetch-fixtures.sh",
     "build": "cargo build --release",
     "build:wasm": "cargo rustc -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm -- -C link-arg=--compress-relocations && mkdir -p packages/ml2drender/wasm && cp target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm packages/ml2drender/wasm/",
+    "build:wasm:interruptible": "cargo rustc --locked -p ml2drender-wasm --features interruptible --target wasm32-unknown-unknown --profile wasm -- -C link-arg=--compress-relocations && cp target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm target/ml2drender-interruptible.wasm",
     "build:native": "node scripts/build-native.ts",
     "build:python": "uvx --from 'maturin>=1.16,<2' maturin build -m crates/python/Cargo.toml -o target/python",
     "build:apple": "sh scripts/build-apple.sh",

@@ -187,6 +187,55 @@ pub fn draw_quad(
         let (pw, ph) = f.tex.size();
         Some((f, scale, ox, oy, pw as f64 * scale, ph as f64 * scale))
     });
+    // Standard unwarped tile quad (`warp == [0, 0, 1]`, `g == 1`): `ratio == 1.0` everywhere, so
+    // interpolate 2 varyings `[u, v]` directly without per-pixel perspective division and draw as
+    // a single convex quad.
+    if !q.subdivided && q.warp == [0.0, 0.0, 1.0] && fade_uv.is_none() {
+        let pts = [verts[0].0, verts[1].0, verts[2].0, verts[3].0];
+        let uv2 = [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let (a, b) = ([1, 0, 2], [1, 2, 3]);
+        let lambda = mip_lambda(a.map(|i| verts[i].0), a.map(|i| verts[i].1), tw as f64, th as f64);
+        let level = tex.level(params.mag, Filter::Linear, lambda);
+        let opaque = neutral && tex.is_opaque();
+        let mut shade = |t: &[f32; 2]| {
+            let texel = Texture::sample_level(level.0, level.1, t[0], t[1]);
+            if opaque {
+                let channel = |v: f32| ((v - 0.5) + 0.5) * params.opacity;
+                Some([channel(texel[0]), channel(texel[1]), channel(texel[2]), params.opacity])
+            } else {
+                Some(params.shade(texel, neutral))
+            }
+        };
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let shade4 = simd::Shade::new(params, neutral);
+            let mut run4 = |t: &[core::arch::wasm32::v128; 2], k: &super::x4::K| {
+                let c = if opaque {
+                    shade4.shade_uv_opaque(level, t[0], t[1], k)
+                } else {
+                    shade4.shade_uv(level, t[0], t[1], k)
+                };
+                super::x4::Shaded { draw: k.all_ones, c, uniform: None }
+            };
+            let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv2[i]));
+            if let Some(quad) = raster::convex_quad(a, b, &pts) {
+                super::x4::quad(target, mask, quad, tri(a), tri(b), &mut shade, &mut run4);
+            } else {
+                for t in [a, b] {
+                    let (p, v) = tri(t);
+                    super::x4::triangle(target, mask, p, v, &mut shade, &mut run4);
+                }
+            }
+            return;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            for t in [a, b] {
+                raster::triangle(target, mask, t.map(|i| pts[i]), t.map(|i| uv2[i]), &mut shade);
+            }
+            return;
+        }
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let shade4 = simd::Shade::new(params, neutral);
     for y in 0..g {
@@ -277,12 +326,21 @@ mod simd {
             x4::Shaded { draw: u32x4_splat(u32::MAX), c, uniform: None }
         }
 
+        /// Fast path for neutral color adjustments on an opaque texture (`alpha == 255` everywhere):
+        /// samples only RGB channels and skips alpha unpacking, interpolation, and division.
+        #[inline]
+        pub fn shade_uv_opaque(&self, level: (&Level, Filter), u: v128, v: v128, k: &x4::K) -> [v128; 4] {
+            let rgb = x4::sample_rgb(level, u, v, k);
+            let channel = |v| f32x4_mul(f32x4_add(f32x4_sub(v, self.half), self.half), self.opacity);
+            [channel(rgb[0]), channel(rgb[1]), channel(rgb[2]), self.opacity]
+        }
+
         /// The texture `level` sampled at normalized coordinates `(u, v)` and shaded.
         #[inline]
         pub fn shade_uv(&self, level: (&Level, Filter), u: v128, v: v128, k: &x4::K) -> [v128; 4] {
             let texel = x4::sample(level, u, v, k);
             let a = texel[3];
-            if self.neutral && i32x4_all_true(f32x4_eq(a, f32x4_splat(1.0))) {
+            if self.neutral && i32x4_all_true(f32x4_eq(a, k.one)) {
                 let channel = |v| f32x4_mul(f32x4_add(f32x4_sub(v, self.half), self.half), self.opacity);
                 return [channel(texel[0]), channel(texel[1]), channel(texel[2]), self.opacity];
             }

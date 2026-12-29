@@ -288,6 +288,29 @@ fn shade_and_blend_sdf4<const MODE: u8>(
     crate::render::x4::blend(target, i, c, draw);
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn sample_glyph_255_row_if_nonzero(
+    row0: &[u8],
+    row1: &[u8],
+    bw: usize,
+    tx_m05: f32,
+    fy: f32,
+    cutoff_positive: bool,
+) -> Option<f32> {
+    let x0 = tx_m05.floor();
+    let ix = ((x0 as i32).clamp(-1, bw as i32 + 1) + 1) as usize;
+    let (a, b, c, d) = (row0[ix], row0[ix + 1], row1[ix], row1[ix + 1]);
+    if cutoff_positive && (a | b | c | d) == 0 {
+        return None;
+    }
+    let fx = tx_m05 - x0;
+    let top = a as f32 + (b as f32 - a as f32) * fx;
+    let bot = c as f32 + (d as f32 - c as f32) * fx;
+    Some(top + (bot - top) * fy)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn sample_glyph_255_row(row0: &[u8], row1: &[u8], bw: usize, tx_m05: f32, fy: f32) -> f32 {
     let x0 = tx_m05.floor();
@@ -431,7 +454,6 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        let _ = (u_start, cutoff_positive);
         for y in y0..y1 {
             let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32 - 0.5;
             let ty0 = ty.floor();
@@ -444,11 +466,11 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
             let du_f = du as f32;
             for x in x0..x1 {
                 let i = row_base + x;
-                if target.visible(i) {
-                    let dist255 = sample_glyph_255_row(row0, row1, g.bw, tx, fy);
-                    if let Some(c) = params.shade_scalar::<MODE>(dist255) {
-                        target.blend(i, c);
-                    }
+                if target.visible(i)
+                    && let Some(dist255) = sample_glyph_255_row_if_nonzero(row0, row1, g.bw, tx, fy, cutoff_positive)
+                    && let Some(c) = params.shade_scalar::<MODE>(dist255)
+                {
+                    target.blend(i, c);
                 }
                 tx += du_f;
             }
@@ -842,8 +864,46 @@ pub(super) fn draw_textured_quad<const N: usize>(
         use core::arch::wasm32::*;
         let f = |x: f32| f32x4_splat(std::hint::black_box(x));
         let to = total_opacity;
-        let (fill, halo, one, tov) = (paint.fill.map(|c| f(c * to)), paint.halo.map(|c| f(c * to)), f(1.0), f(to));
+        // Fast path for non-SDF color icons: skip all SDF smoothstep/halo setup, hoist the icon
+        // mip level and dimensions once per quad, and skip blending transparent 4-pixel footprints.
+        if !sdf && let Tex::Image(img) = tex {
+            let level = img.icon().level(m.filter, m.filter, 0.0);
+            let (wf, hf) = (f(level.0.w as f32), f(level.0.h as f32));
+            let full_opacity = to == 1.0;
+            let tov = f(to);
+            let one = f(1.0);
+            let mut shade4 = |v: &[v128; N], k: &x4::K| {
+                let (tx, ty) = if N == 3 {
+                    let depth = f32x4_div(one, v[2]);
+                    (f32x4_mul(v[0], depth), f32x4_mul(v[1], depth))
+                } else {
+                    (v[0], v[1])
+                };
+                let Some(c) = x4::sample_icon(level, f32x4_div(tx, wf), f32x4_div(ty, hf), k) else {
+                    return x4::Shaded { draw: k.zero, c: [k.zero; 4], uniform: None };
+                };
+                let c = if full_opacity { c } else { c.map(|x| f32x4_mul(x, tov)) };
+                x4::Shaded { draw: k.all_ones, c, uniform: None }
+            };
+            if let Some(q) = raster::convex_quad(a, b, &pts) {
+                x4::quad(target, None, q, tri(a), tri(b), &mut shade, &mut shade4);
+            } else {
+                for t in [a, b] {
+                    let (p, v) = tri(t);
+                    x4::triangle(target, None, p, v, &mut shade, &mut shade4);
+                }
+            }
+            return;
+        }
+        let (fill, halo, one) = (paint.fill.map(|c| f(c * to)), paint.halo.map(|c| f(c * to)), f(1.0));
         let (base, edge, gamma, gamma_halo) = (f(0.75), f(edge), f(gamma), f(gamma_halo));
+        let img_level = match tex {
+            Tex::Image(img) => {
+                let level = img.icon().level(Filter::Linear, Filter::Linear, 0.0);
+                Some((level, f(level.0.w as f32), f(level.0.h as f32)))
+            }
+            Tex::Glyph(_) => None,
+        };
         let steps = |depth| {
             let radius = f32x4_mul(gamma, depth);
             let halo_radius = f32x4_mul(gamma_halo, depth);
@@ -867,21 +927,15 @@ pub(super) fn draw_textured_quad<const N: usize>(
         let mut shade4 = |v: &[v128; N], k: &x4::K| {
             let depth = v.get(2).map_or(one, |w| f32x4_div(one, *w));
             let v = [f32x4_mul(v[0], depth), f32x4_mul(v[1], depth)];
-            let draw = u32x4_splat(u32::MAX);
+            let draw = k.all_ones;
             let dist = match tex {
-                Tex::Image(img) => {
-                    let filter = if sdf { Filter::Linear } else { m.filter };
-                    let level = img.icon().level(filter, filter, 0.0);
-                    let c = x4::sample_icon(
-                        level,
-                        f32x4_div(v[0], f32x4_splat(level.0.w as f32)),
-                        f32x4_div(v[1], f32x4_splat(level.0.h as f32)),
-                        k,
-                    );
-                    if !sdf {
-                        return x4::Shaded { draw, c: c.map(|x| f32x4_mul(x, tov)), uniform: None };
+                Tex::Image(_) => {
+                    let (level, wf, hf) = img_level.unwrap();
+                    match x4::sample_icon(level, f32x4_div(v[0], wf), f32x4_div(v[1], hf), k) {
+                        Some(c) => c[3],
+                        // A zero SDF sample still contributes when large halo blur pushes `cutoff <= 0`.
+                        None => k.zero,
                     }
-                    c[3]
                 }
                 Tex::Glyph(g) => sample_glyph4(g, &v),
             };
