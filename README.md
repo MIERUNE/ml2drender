@@ -357,6 +357,22 @@ If your framework owns the camera, use `createBrowserSession` with `attachMapCan
 `session.presented` gives coordinates at once and feature queries as promises, so `await` the queries in either case.
 `createMapSession` always draws on the calling thread.
 
+#### Move only the camera
+
+When nothing but the camera changed, call `session.submitView(view)`. It keeps the rest of the latest valid
+submission, so a pan never scans your sources, however large they are, and needs neither version tokens nor
+immutable data. When a worker draws, only the view crosses the message port. The outcome matches submitting
+the same declaration again with that view.
+
+```ts
+await session.submit({ style, overlays, view });
+await session.submitView({ ...view, center: next }); // during a gesture
+await session.submit({ style: edited, overlays, view }); // after any other change
+```
+
+Edits made in place to the style, sources or state stay unseen until the next `submit`. The
+[Svelte example](examples/svelte) tracks the camera separately and picks the right call by itself.
+
 #### Skip unchanged sources
 
 Pass `sourceVersions: { points: version }` on a snapshot or an individual overlay to skip

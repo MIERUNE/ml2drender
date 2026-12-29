@@ -10,7 +10,7 @@
 ```
 
 - One Svelte flush coalesces base style, view, and overlay changes into one `session.submit()`.
-- Nested `$state` mutations (such as `view.center[0]` or paint properties) are tracked automatically without forcing callers to clone. Pass `sourceVersions` for large stable GeoJSON sources so camera updates skip scanning them.
+- Nested `$state` mutations (such as `view.center[0]` or paint properties) are tracked automatically without forcing callers to clone. Camera updates use `session.submitView()` and never scan the sources. Pass `sourceVersions` for large stable GeoJSON sources so that other updates skip them too.
 - `<Marker>` subscribes directly to `session.presented` so HTML markers stay aligned with the painted canvas and hide automatically when behind a globe horizon.
 - Switching `projection` between `'mercator'` and `'globe'` updates gesture and motion math in place without remounting the canvas.
 
