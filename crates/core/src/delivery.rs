@@ -398,6 +398,7 @@ impl Renderer {
                 continue;
             }
             seen_groups[group] = true;
+            let mut scan = symbol::layout::GlyphScan::new(layer, &ctx);
             for (rt, tl, buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let Some(l) = self.source_layer(src, layer, tl.as_ref()) else { continue };
@@ -419,7 +420,7 @@ impl Renderer {
                     continue;
                 }
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
-                if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, &mut plan.dependencies) {
+                if let Some(labels) = scan.collect(&tf, &mut plan.dependencies) {
                     #[cfg(test)]
                     self.probe.labels(self, layer, rt, buckets, labels.len());
                     plan.labels.insert((index, rt), labels);
