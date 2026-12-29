@@ -3,7 +3,7 @@
 //! where the settled state is "visible iff placed").
 
 use super::anchors::{self, P};
-use super::layout::{CollisionBox, Resolved, SymbolBucket, SymbolInstance, overlap_mode};
+use super::layout::{CollisionBox, PlacedSymbol, Resolved, SizeData, SymbolBucket, SymbolInstance, overlap_mode};
 use super::shaping::{self, WritingMode};
 use crate::render::{Ctx, EXTENT, num};
 use crate::style::Layer;
@@ -522,6 +522,17 @@ impl TileState {
         }
         r
     }
+
+    /// `symbolIntersectsTileEdges`, for the text and icon box of a label.
+    fn intersects_label(&self, [text, icon]: [Option<[f64; 4]>; 2]) -> Intersect {
+        let mut r = text.map_or_else(Intersect::default, |b| self.intersects(b));
+        if let Some(b) = icon {
+            let ri = self.intersects(b);
+            r.flags |= ri.flags;
+            r.min_section = r.min_section.max(ri.min_section);
+        }
+        r
+    }
 }
 
 /// Tiles of a layer's buckets, by (overscaled z, wrap, x, y).
@@ -566,7 +577,7 @@ pub fn place(
         } else {
             Vec::new()
         };
-    let plans: Vec<Option<(Resolved, Vec<(f64, usize, usize, usize)>)>> = layers
+    let plans: Vec<Plan> = layers
         .iter()
         .map(|lb| {
             let first = lb.buckets.first()?;
@@ -613,15 +624,23 @@ pub fn place(
         let (res, _) = plans[li].as_ref().expect("a layer with buckets");
         BucketPlacer::new(ctx, &layers[li], res, &layers[li].buckets[bi], padding, &owned[li], tiled)
     };
-    let mut seen: crate::hash::HashSet<(usize, usize, usize)> = Default::default();
     let mut tile = tiled.then(|| TileState::new(t, padding));
+    let mut hidden = Vec::new();
+    // The instances of each bucket that the second pass leaves out (tile views only).
+    let mut done: Vec<Vec<Vec<bool>>> = if tiled {
+        layers.iter().map(|l| l.buckets.iter().map(|b| vec![false; b.instances.len()]).collect()).collect()
+    } else {
+        Vec::new()
+    };
     if let Some(ts) = &mut tile {
         // Point labels crossing a tile border, by bucket part (`priority`), then crossing both
         // borders, the longer cut-off part, the anchor and the text. A bucket part is a layer's
         // labels with one sort key, in all its tiles: the order does not depend on the tile
         // holding a label, so that a tile drawn with its neighbors (a margin) places the same
         // labels as alone, where they come from its buffer.
-        let mut intersections: Vec<(usize, Intersect, usize, usize, usize)> = Vec::new();
+        let mut labels: Vec<Candidate> = Vec::new();
+        let mut intersections: Vec<(usize, Intersect, usize)> = Vec::new();
+        let mut can_skip = can_skip_far(ctx, layers, &plans, queries);
         let mut part: Option<(usize, f64)> = None;
         for li in (0..layers.len()).rev() {
             let Some((res, parts)) = &plans[li] else { continue };
@@ -642,10 +661,20 @@ pub fn place(
                     if p.skipped(i) {
                         continue;
                     }
-                    let s = p.intersects(i, ts);
+                    let boxes = p.first_boxes(i);
+                    let s = ts.intersects_label(boxes);
                     if s.flags != 0 {
-                        intersections.push((ts.priority, s, li, bi, i));
+                        intersections.push((ts.priority, s, labels.len()));
                     }
+                    let area = if can_skip { p.reach(i, boxes) } else { None };
+                    can_skip &= area.is_some();
+                    let area = area.unwrap_or_default();
+                    labels.push(Candidate {
+                        at: (li, bi, i),
+                        area,
+                        drawn: can_skip && (touch(area, ts.borders) || touch(p.drawn_area(i), ts.borders)),
+                        second: s.flags == 0 || p.has_variable_anchors,
+                    });
                 }
             }
         }
@@ -653,7 +682,7 @@ pub fn place(
         let mut keyed: Vec<_> = intersections
             .into_iter()
             .map(|x| {
-                let (_, _, li, bi, i) = x;
+                let (li, bi, i) = labels[x.2].at;
                 let b = &layers[li].buckets[bi];
                 let inst = &b.instances[i];
                 let text: &str = &b.features[inst.feature].text;
@@ -669,10 +698,14 @@ pub fn place(
                 .then(aa[0].total_cmp(&ba[0]))
                 .then(at.cmp(bt))
         });
-        let intersections = keyed.into_iter().map(|(x, _, _)| x);
-        for (priority, _, li, bi, i) in intersections {
+        let first: Vec<(usize, usize)> = keyed.into_iter().map(|((priority, _, l), ..)| (priority, l)).collect();
+        if can_skip {
+            hidden = skip_far(&labels, &first, ts.borders, &mut done);
+        }
+        for (priority, l) in first {
             ts.priority = priority;
-            if seen.contains(&(li, bi, i)) {
+            let (li, bi, i) = labels[l].at;
+            if done[li][bi][i] {
                 continue;
             }
             let p = &placers[&(li, bi)];
@@ -685,7 +718,7 @@ pub fn place(
             if !placed && p.has_variable_anchors {
                 continue;
             }
-            seen.insert((li, bi, i));
+            done[li][bi][i] = true;
         }
         ts.populate = false;
     }
@@ -694,7 +727,7 @@ pub fn place(
         for &(_, bi, start, end) in parts {
             let p = placers.entry((li, bi)).or_insert_with(|| placer(li, bi));
             for i in p.order(start, end) {
-                if !seen.contains(&(li, bi, i)) {
+                if !tiled || !done[li][bi][i] {
                     let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
                     let query = queries.get_mut(li).map(|b| &mut b[bi]);
                     #[cfg(feature = "label-reports")]
@@ -704,8 +737,79 @@ pub fn place(
             }
         }
     }
+    for (li, bi, i) in hidden {
+        let placed = &mut out[li][bi][i];
+        (placed.text, placed.icon) = (false, false);
+    }
     *scratch = Some(index);
     (out, debug_out)
+}
+
+/// A point label in a tile view, in the order of the second pass.
+struct Candidate {
+    /// Layer, bucket and instance.
+    at: (usize, usize, usize),
+    /// All it can take up, see `BucketPlacer::reach`.
+    area: [f64; 4],
+    /// Whether it can be seen in the tile.
+    drawn: bool,
+    /// Whether the second pass may place it (it does not cross a border, or has other anchors).
+    second: bool,
+}
+
+type Plan = Option<(Resolved, Vec<(f64, usize, usize, usize)>)>;
+
+/// Whether the labels far from a tile can be left out: nothing else reads them, and no label
+/// follows a line across the border.
+fn can_skip_far(ctx: &Ctx, layers: &[LayerBuckets], plans: &[Plan], queries: &[Vec<QueryBoxes>]) -> bool {
+    #[cfg(feature = "scene-capture")]
+    if ctx.cells.is_some() {
+        return false;
+    }
+    queries.is_empty()
+        && !ctx.transform.warp().is_some_and(|w| w.is_globe())
+        && layers.iter().zip(plans).all(|(l, plan)| {
+            let follows_line = plan.as_ref().is_some_and(|(res, _)| res.placement == "line-center");
+            !l.debug && !(follows_line && l.buckets.iter().any(|b| !b.instances.is_empty()))
+        })
+}
+
+/// Whether two areas overlap or nearly do.
+fn touch(a: [f64; 4], b: [f64; 4]) -> bool {
+    const BY: f64 = 2.0;
+    a[0] <= b[2] + BY && a[2] >= b[0] - BY && a[1] <= b[3] + BY && a[3] >= b[1] - BY
+}
+
+/// Mark the labels that neither reach the tile nor can hide one that does as done. A tile keeps
+/// the labels of its neighbors, and most of them lie far outside. `first`: the labels of the
+/// first pass, as (priority, label). Returns the labels to place but not to draw.
+///
+/// A label only hides labels placed after it that it overlaps. Going backwards, keep each label
+/// that touches the tile or a label kept before.
+fn skip_far(
+    labels: &[Candidate],
+    first: &[(usize, usize)],
+    tile: [f64; 4],
+    done: &mut [Vec<Vec<bool>>],
+) -> Vec<(usize, usize, usize)> {
+    labels.iter().for_each(|l| done[l.at.0][l.at.1][l.at.2] = true);
+    let mut kept: Vec<[f64; 4]> = Vec::new();
+    let mut hidden = Vec::new();
+    let second = labels.iter().filter(|l| l.second);
+    for &Candidate { at, area, drawn, .. } in first.iter().map(|&(_, l)| &labels[l]).chain(second).rev() {
+        if !drawn && !kept.iter().any(|&k| touch(area, k)) {
+            continue;
+        }
+        // Two labels inside the tile need no check against each other.
+        if !inside_tile(area, tile) {
+            kept.push(area);
+        }
+        done[at.0][at.1][at.2] = false;
+        if !drawn {
+            hidden.push(at);
+        }
+    }
+    hidden
 }
 
 /// A bucket's placement settings (`PlacementContext`).
@@ -826,8 +930,8 @@ impl<'a> BucketPlacer<'a> {
             && self.owned.contains(&(t.overscaled_z, x.div_euclid(n) as i32, x.rem_euclid(n) as u32, y as u32))
     }
 
-    /// `symbolIntersectsTileEdges`: the text box (at the first variable anchor) and the icon box.
-    fn intersects(&self, i: usize, ts: &TileState) -> Intersect {
+    /// The text box (at the first variable anchor) and the icon box.
+    fn first_boxes(&self, i: usize) -> [Option<[f64; 4]>; 2] {
         let inst = &self.bucket.instances[i];
         let first = inst.anchor_offsets.first();
         let shift = |b: &CollisionBox| {
@@ -835,17 +939,94 @@ impl<'a> BucketPlacer<'a> {
                 variable_layout_shift(anchor, b.x2 - b.x1, b.y2 - b.y1, *offset, inst.text_box_scale)
             })
         };
-        let mut r = Intersect::default();
-        if let Some(b) = &inst.text_box {
-            r = ts.intersects(self.project_box(b, &self.text_params, shift(b)));
-        }
-        if let Some(b) = &inst.icon_box {
+        let text = inst.text_box.as_ref().map(|b| self.project_box(b, &self.text_params, shift(b)));
+        let icon = inst.icon_box.as_ref().map(|b| {
             let s = if self.has_icon_text_fit && self.icon_mode == Overlap::Never { shift(b) } else { None };
-            let ri = ts.intersects(self.project_box(b, &self.icon_params, s));
-            r.flags |= ri.flags;
-            r.min_section = r.min_section.max(ri.min_section);
+            self.project_box(b, &self.icon_params, s)
+        });
+        [text, icon]
+    }
+
+    /// The bounds of all boxes that placing instance `i` may try, including the `first_boxes`.
+    /// `None` if they are not known.
+    fn reach(&self, i: usize, first_boxes: [Option<[f64; 4]>; 2]) -> Option<[f64; 4]> {
+        let inst = &self.bucket.instances[i];
+        if inst.collision_circle_diameter.is_some() {
+            return None;
         }
-        r
+        let mut area: Option<[f64; 4]> = None;
+        let mut known = true;
+        let mut add = |b: [f64; 4]| {
+            known &= b.iter().all(|v| v.is_finite());
+            area = Some(area.map_or(b, |a| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]));
+        };
+        first_boxes.into_iter().flatten().for_each(&mut add);
+        if !inst.anchor_offsets.is_empty() || inst.vertical_text_box.is_some() || inst.vertical_icon_box.is_some() {
+            let icons = [&inst.icon_box, &inst.vertical_icon_box];
+            for b in icons.into_iter().flatten() {
+                add(self.project_box(b, &self.icon_params, None));
+            }
+            for text in [&inst.text_box, &inst.vertical_text_box].into_iter().flatten() {
+                add(self.project_box(text, &self.text_params, None));
+                for (anchor, offset) in &inst.anchor_offsets {
+                    let (width, height) = (text.x2 - text.x1, text.y2 - text.y1);
+                    let s = Some(variable_layout_shift(anchor, width, height, *offset, inst.text_box_scale));
+                    add(self.project_box(text, &self.text_params, s));
+                    for b in icons.into_iter().flatten() {
+                        add(self.project_box(b, &self.icon_params, s));
+                    }
+                }
+            }
+        }
+        area.filter(|_| known)
+    }
+
+    /// The bounds of the glyphs and icons of instance `i`, wherever it is placed, in the same px
+    /// as its boxes. They can lie outside the boxes: with a negative letter spacing, for one.
+    fn drawn_area(&self, i: usize) -> [f64; 4] {
+        let bucket = self.bucket;
+        let inst = &bucket.instances[i];
+        let zoom = self.ctx.transform.zoom;
+        // How far any corner is from the anchor, as `draw_symbol` places them.
+        let radius = |symbols: &[PlacedSymbol], size: &SizeData, unit: f64, which: &[Option<usize>]| {
+            which.iter().flatten().fold(0.0f64, |radius, &s| {
+                let sym = &symbols[s];
+                let mut scale = size.shader_size(zoom, sym.size) * unit;
+                let mut offset = 0;
+                for p in bucket.quads.patches(sym.quads).into_iter().flatten() {
+                    let [x, y] = p.min_font_scale;
+                    scale = scale.max(f64::from(x.max(y)) / 256.0);
+                    let [a, b] = [p.pixel_offset_tl, p.pixel_offset_br];
+                    offset = [a[0], a[1], b[0], b[1]].iter().fold(offset, |m, v| m.max(v.unsigned_abs()));
+                }
+                let corners = bucket.quads(sym).iter().flat_map(|q| q.corners.as_flattened());
+                let far = corners.fold(0, |m, v| m.max(v.unsigned_abs()));
+                radius.max((f64::from(far) / 32.0 * scale + f64::from(offset) / 16.0) * std::f64::consts::SQRT_2)
+            })
+        };
+        let [a, b, c] = inst.text;
+        let texts = [a, b.filter(|_| b != a), c.filter(|_| c != a && c != b), inst.vertical_text];
+        let mut r = radius(&bucket.text, &bucket.text_size, 1.0 / 24.0, &texts).max(radius(
+            &bucket.icon,
+            &bucket.icon_size,
+            1.0,
+            &[inst.icon, inst.vertical_icon],
+        ));
+        // Variable anchors shift the text, and an icon fitted to it.
+        let size =
+            texts.iter().flatten().next().map_or(0.0, |&s| bucket.text_size.shader_size(zoom, bucket.text[s].size));
+        let mut shift = 0.0f64;
+        for (anchor, offset) in &inst.anchor_offsets {
+            for b in [&inst.text_box, &inst.vertical_text_box].into_iter().flatten() {
+                let [x, y] = variable_layout_shift(anchor, b.x2 - b.x1, b.y2 - b.y1, *offset, inst.text_box_scale);
+                shift = shift.max(x.hypot(y) / inst.text_box_scale * size / 24.0);
+            }
+        }
+        r += shift;
+        let at =
+            |p: &BoxParams| self.proj.project([inst.anchor[0] + p.translation[0], inst.anchor[1] + p.translation[1]]);
+        let (t, i) = (at(&self.text_params), at(&self.icon_params));
+        [t[0].min(i[0]) - r, t[1].min(i[1]) - r, t[0].max(i[0]) + r, t[1].max(i[1]) + r]
     }
 
     /// `getProjectedCollisionBoundaries` at pitch 0 (with globe perspective & pitch-with-map).

@@ -242,6 +242,62 @@ fn tile_view_labels_match_across_tile_borders() {
 }
 
 #[test]
+fn labels_far_from_a_tile_are_skipped_without_a_trace() {
+    // Colliding icons on 3 x 3 tiles, some of them drawn much larger than their collision box:
+    // the box has the size at the next zoom.
+    let mut seed = 5u64;
+    let mut rand = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let features: Vec<_> = (0..300)
+        .map(|i| {
+            let (x, y) = (200.0 + rand() * 3.0, 119.0 + rand() * 3.0);
+            let lat = (std::f64::consts::PI * (1.0 - 2.0 * y / 256.0)).sinh().atan().to_degrees();
+            let point = serde_json::json!({"type": "Point", "coordinates": [x / 256.0 * 360.0 - 180.0, lat]});
+            serde_json::json!({"type": "Feature", "properties": {"kind": i % 9, "large": 12}, "geometry": point})
+        })
+        .collect();
+    let sources = serde_json::json!({"g": {"type": "geojson", "buffer": 512, "data": {"type": "FeatureCollection", "features": features}}});
+    let layer = |id: &str, filter: serde_json::Value, size: serde_json::Value| serde_json::json!({"id": id, "type": "symbol", "source": "g", "filter": filter, "layout": {"icon-image": "marker", "icon-size": size}});
+    let shrinking = serde_json::json!(["interpolate", ["linear"], ["zoom"], 7, ["get", "large"], 8, 1]);
+    let style = serde_json::json!({"version": 8, "sprite": "/sprite", "sources": sources, "layers": [
+        layer("small", serde_json::json!([">", ["get", "kind"], 1]), serde_json::json!(3)),
+        layer("large", serde_json::json!(["==", ["get", "kind"], 0]), serde_json::json!(6)),
+        layer("shrinking", serde_json::json!(["==", ["get", "kind"], 1]), shrinking),
+    ]})
+    .to_string();
+    let png = encode_png(&[0, 0, 0, 100].repeat(64), 8, 8).unwrap();
+    // Feature queries read the placement of all labels, so nothing is skipped.
+    let render = |view: View, all: bool| {
+        let mut r = Renderer::new(&style, view).unwrap();
+        if all {
+            r.enable_feature_queries();
+        }
+        for need in r.needs() {
+            let json = r#"{"marker":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
+            r.provide(&need.url, Some(if need.url.ends_with(".json") { json.as_bytes() } else { &png }));
+        }
+        assert!(r.needs().is_empty());
+        let attempts = || {
+            let mut n = 0;
+            crate::cache_profile::record(|w| n = w.placement_attempts);
+            n
+        };
+        let before = attempts();
+        let rgba = r.render().unwrap();
+        (rgba, attempts() - before)
+    };
+    for (x, y, bearing) in [(201, 120, 0.0), (200, 120, 0.0), (201, 121, 30.0)] {
+        let view = View { bearing, ..View::tile(8, x, y, 256) };
+        let ((skipping, some), (complete, every)) = (render(view, false), render(view, true));
+        assert!(skipping.iter().any(|&v| v > 0));
+        assert_eq!(skipping, complete, "tile {x}/{y}, bearing {bearing}");
+        assert!(some * 4 < every * 3, "{some} of {every} labels placed");
+    }
+}
+
+#[test]
 fn tile_view_margin_changes_nothing() {
     // Overlapping icons of two layers (one with sort keys) around a block of z12 tiles. A tile
     // drawn with its neighbors (a margin) places its labels from them; alone, from its buffer.

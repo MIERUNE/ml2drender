@@ -41,8 +41,22 @@ A CPU profile of 64 tiles of 256 px at z17 takes 0.70 ms per tile, against 0.48 
 | `draw::collect_pass_items` | 10.2 | 3.6 |
 | `Ctx::eval_context` | 15.2 | 2.0 |
 
-A label that lies entirely outside the tile is never seen. Point labels that cross the border are placed before the others, so such a label should not displace them either. Skipping these labels early could speed up every tile without a new API. This is untested: line labels, variable anchors and icons drawn past their collision box need a check.
+## Skipping labels far from the tile
+
+A label that lies entirely outside the tile is never seen, and it matters only if it can hide one that is. Going through the point labels backwards, placement now keeps those that can be seen and those whose collision boxes touch a kept one, and leaves out the rest. A label kept only for its collisions is not drawn. All labels are kept with feature queries, collision boxes, character cells, on a globe, and in a style with `line-center` labels. What can be seen is measured from the glyphs and icons, because they can lie far outside the collision box, for example with a negative letter spacing.
+
+Main-thread instructions per 256 px tile, including one renderer setup per 16 tiles, before and after. Styles without skipped labels vary by up to 3% between runs.
+
+| Tiles | Before (million) | After (million) | Change |
+| --- | ---: | ---: | ---: |
+| Bright, z15 | 18.8 | 18.7 | −1% |
+| Bright, z17 | 11.7 | 10.6 | −9% |
+| No labels, z17 | 5.6 | 5.7 | +1% |
+| Basic, z16 | 5.6 | 5.6 | 0% |
+| Basic, z17 | 3.7 | 3.6 | −3% |
+
+CPU time agrees: 0.66 to 0.61 ms at z17, 1.83 to 1.75 ms for 512 px tiles at z16, and no measurable change at z15 or for Basic. At z17 a tile considers 313 point labels, of which about five lie inside. The Wasm module grows by 9 KB (3.5 KB compressed). The tiles are identical, also in the 4,352 tiles that `scripts/compare-wasm.ts` now draws of the render-test styles with labels.
 
 ## Reproduction
 
-Fetch the fixtures with `scripts/fetch-fixtures.sh`. Serve `local://` from `fixtures/render/assets`, use the Berlin tile 14/8802/5374 (2 × 2 blocks also need its east and south neighbors), and substitute `Open Sans Semibold,Arial Unicode MS Bold` for the missing regular and italic stacks as `scripts/bench.ts` does. For a block of n × n tiles at zoom z, compare `renderTile({z: z - log2(n), x: X / n, y: Y / n, tileSize: n * size})` with the n² single tiles. Create a new renderer for each sample and read `process.threadCpuUsage()` around the draws. Leave out the first five of 16 samples.
+Fetch the fixtures with `scripts/fetch-fixtures.sh`. Serve `local://` from `fixtures/render/assets`, use the Berlin tile 14/8802/5374 (2 × 2 blocks also need its east and south neighbors), and substitute `Open Sans Semibold,Arial Unicode MS Bold` for the missing regular and italic stacks as `scripts/bench.ts` does. For a block of n × n tiles at zoom z, compare `renderTile({z: z - log2(n), x: X / n, y: Y / n, tileSize: n * size})` with the n² single tiles. Create a new renderer for each sample and read `process.threadCpuUsage()` around the draws. Leave out the first five of 16 samples. For the effect of skipping, draw 4 × 4 single tiles from the same corner with both builds. Count the instructions of a process with `/usr/bin/time -l` for 80 and for 200 rounds, each on a new renderer, and divide the difference by the tiles. Take the median of five runs.
