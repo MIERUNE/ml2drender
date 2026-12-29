@@ -23,6 +23,10 @@ import {
   brokenInstances, check, encoder, markTrap, numericOutput, outputText, withBytes, withOutput, withText,
 } from './wasm-memory.ts';
 
+// A CJK view needs over a hundred glyph ranges. Each one can move every label,
+// so drawing for each costs seconds on a slow device without helping the reader.
+const GLYPH_REDRAW_MS = 100;
+
 /** A WASM renderer shared by overlapping renders; freed once retired and idle. */
 interface Core {
   previousOutput?: symbol;
@@ -35,6 +39,10 @@ interface Core {
   hasExportSource: boolean;
   retired: boolean;
   subscriptions?: Map<Download, Subscription>;
+  /** When the last draw ended, for spacing redraws while glyphs arrive. */
+  drawnAt?: number;
+  /** A redraw waiting for more glyphs. */
+  glyphRedraw?: ReturnType<typeof setTimeout>;
   backgroundErrors?: Map<string, unknown>;
   /** When to request a failed background download again. */
   retries?: Map<string, { failures: number; at: number }>;
@@ -172,7 +180,7 @@ export class WasmBackend implements Backend {
     this.wasm = wasm;
     this.style = style;
     this.snapshot = snapshot;
-    if (overlapGlyphs && !loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
+    if (!loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
     this.reuseStyle = reuseStyle;
     this.loadResource = loadResource;
     this.hostImages = hostImages;
@@ -375,7 +383,7 @@ export class WasmBackend implements Backend {
       this.releaseGlyphStyle();
       this.style = this.reuseStyle && next instanceof Uint8Array ? json : next;
       this.snapshot = snapshot;
-      if (this.overlapGlyphs && !this.loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
+      if (!this.loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
     });
   }
 
@@ -747,6 +755,12 @@ export class WasmBackend implements Backend {
       const previous = core.previousOutput;
       core.previousOutput = undefined;
       check(w, finish(core.handle, oldest));
+      if (notify) {
+        // This picture includes every glyph that has arrived.
+        clearTimeout(core.glyphRedraw);
+        core.glyphRedraw = undefined;
+        core.drawnAt = performance.now();
+      }
       const update = !view.tiled && !source.length && w.out_update?.();
       const width = Math.round(view.width * view.pixelRatio);
       return withOutput(w, bytes => {
@@ -824,8 +838,12 @@ export class WasmBackend implements Backend {
     const subscriptions = core.subscriptions ??= new Map();
     subscriptions.set(entry, subscription);
     const current = () => !this.disposed && !core.retired && subscription.needed && !subscription.controller.signal.aborted;
-    let redraw = true;
-    void waited.then(() => { core.retries?.delete(key); }, error => {
+    const glyphs = !!subscription.glyphFonts || !!this.glyphPattern?.test(key);
+    let redraw = true, spaced = false;
+    void waited.then(() => {
+      core.retries?.delete(key);
+      spaced = glyphs;
+    }, error => {
       if (subscription.controller.signal.aborted) {
         redraw = false;
         return;
@@ -841,8 +859,23 @@ export class WasmBackend implements Backend {
     }).finally(() => {
       downloads.close();
       if (subscriptions.get(entry) === subscription) subscriptions.delete(entry);
-      if (redraw && current()) notify();
+      if (redraw && current()) {
+        if (spaced) this.notifyGlyphs(core, notify);
+        else notify();
+      } else if (core.glyphRedraw !== undefined) this.notifyGlyphs(core, notify);
     });
+  }
+
+  /** Space out redraws while more resources are on the way. The last one redraws at once. */
+  private notifyGlyphs(core: Core, notify: () => void): void {
+    const fire = () => {
+      clearTimeout(core.glyphRedraw);
+      core.glyphRedraw = undefined;
+      if (!this.disposed && !core.retired) notify();
+    };
+    const wait = (core.drawnAt ?? -Infinity) + GLYPH_REDRAW_MS - performance.now();
+    if (wait <= 0 || ![...core.subscriptions!.values()].some(s => s.needed)) fire();
+    else core.glyphRedraw ??= setTimeout(fire, wait);
   }
 
   private detachAll(core: Core): void {

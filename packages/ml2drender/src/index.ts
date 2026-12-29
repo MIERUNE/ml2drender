@@ -137,7 +137,8 @@ export interface InitOptions extends CommonInitOptions {
    * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true. */
   symbolFadeDuration?: number;
   /** Opt into progressive non-tiled views. Redraw on notification to pick up
-   * loaded resources or receive a background error. Panning away silences
+   * loaded resources or receive a background error. Glyphs that arrive close
+   * together share a notification. Panning away silences
    * pending tiles unless they overlap a gap at another zoom. After setStyle or
    * editLayers succeeds, only URLs still needed by the current view can
    * trigger notifications or surface queued errors.

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  createCache, type GlyphLoader, type GlyphRequest, type InitOptions, MapRenderer, type StyleSpecification,
+  createCache, createMapSession, type GlyphLoader, type GlyphRequest, type InitOptions, MapRenderer, type StyleSpecification,
 } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -475,6 +475,79 @@ for (const ttlMs of [0, 300_000]) {
     MapRenderer.init(styleWithText('A'), { wasm, loadGlyphs: 'nope' as unknown as InitOptions['loadGlyphs'] }),
     TypeError,
   );
+}
+
+// Progressive sessions share one redraw among glyphs that arrive close together.
+// Tiles and the last download redraw at once.
+for (const byCodePoint of [false, true]) {
+  const pending = new Map<string, () => void>();
+  const wait = (key: string) => new Promise<void>(resolve => { pending.set(key, resolve); });
+  const session = createMapSession({
+    wasm,
+    loadResource: async url => {
+      await wait(url);
+      return url.startsWith('data') ? new TextEncoder().encode('{"type":"FeatureCollection","features":[]}') : allRangeFiles.get(url) ?? null;
+    },
+    ...(byCodePoint && {
+      loadGlyphs: async (requests: readonly GlyphRequest[]) => {
+        await wait(requests[0].font);
+        return requests.map(({ codepoints }) => glyphPbf(codepoints));
+      },
+    }),
+  });
+  let notices = 0;
+  const settled = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
+  const finish = async (key: string) => {
+    pending.get(key)!();
+    await settled();
+  };
+  const label = (id: string, font: string) => ({
+    id, type: 'symbol' as const, source: 'point', layout: { 'text-field': 'A', 'text-font': [font], 'text-allow-overlap': true },
+  });
+  const fonts = byCodePoint ? ['one'] : ['one', 'two', 'three'];
+  assert.equal((await session.submit({
+    view: { center: [0, 0], zoom: 0, width: 64, height: 64 },
+    style: {
+      version: 8, glyphs: '{fontstack}/{range}.pbf',
+      sources: {
+        point: { type: 'geojson', data: { type: 'Point', coordinates: [0, 0] } },
+        first: { type: 'geojson', data: 'data-first' }, last: { type: 'geojson', data: 'data-last' },
+      },
+      layers: [
+        ...fonts.map(font => label(font, font)),
+        { id: 'first', type: 'circle', source: 'first' }, { id: 'last', type: 'circle', source: 'last' },
+      ],
+    },
+  })).status, 'applied');
+  assert.ok((await session.render())?.isLoading);
+  await settled();
+  session.subscribe(() => { notices++; });
+  const key = (font: string) => byCodePoint ? font : `${font}/0-255.pbf`;
+  // Restart the interval, as the first draw may have been slow.
+  await session.render();
+  for (const font of fonts.slice(0, 2)) await finish(key(font));
+  assert.equal(notices, 0, 'glyphs wait for others');
+  await settled(150);
+  assert.equal(notices, 1, 'waiting glyphs share a redraw');
+
+  if (!byCodePoint) {
+    await session.render();
+    await finish(key('three'));
+    assert.equal(notices, 1);
+    await session.render();
+    await settled(150);
+    assert.equal(notices, 1, 'a draw for another reason already shows them');
+  }
+  await session.render();
+  await finish('data-first');
+  assert.equal(notices, 2, 'other resources redraw at once');
+  await session.render();
+  await finish('data-last');
+  assert.equal(notices, 3, 'the last download redraws at once');
+  assert.equal((await session.render())!.isLoading, false);
+  await settled(150);
+  assert.equal(notices, 3);
+  session.dispose();
 }
 
 // 8. Progressive mode (onInvalidate) works with loadGlyphs.

@@ -158,7 +158,8 @@ export interface DisplaySession {
   /** Capture inputs including image bytes now. A different valid submission supersedes any unpublished one.
    * After a rejection the latest valid submission still applies. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
-  /** Notify the host on publication and progressive resource arrival. Returns an unsubscribe function. */
+  /** Notify the host on publication and progressive resource arrival. Glyphs that arrive close together
+   * share a notification. Returns an unsubscribe function. */
   subscribe(invalidate: () => void): () => void;
   /** Draw the applied revision. Supply nondecreasing milliseconds for reproducible Wasm fades.
    * During a north-up Mercator drag, pass the same panOrigin on each draw to allow snapping
