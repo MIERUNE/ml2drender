@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
-  type ResourceFailure, type StyleSpecification, type View, type WorkerPresentedMap,
+  type MapOverlay, type ResourceFailure, type StyleSpecification, type View, type WorkerPresentedMap,
 } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -629,6 +629,84 @@ for (const explicit of [true, false]) {
     const baseOnly = (await worker.render(2000))!;
     assert.deepEqual([...baseOnly.image.data.subarray((32 * 128 + 64 + 20) * 4, (32 * 128 + 64 + 20) * 4 + 4)], [0xea, 0x74, 0x37, 0xff]);
     assert.deepEqual([...baseOnly.image.data.subarray((32 * 128 + 54) * 4, (32 * 128 + 54) * 4 + 4)], [0xff, 0x33, 0x66, 0xff]);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Rebuilding overlay wrappers must not clone an unchanged immutable selection.
+// Both scopes use the same local source and feature IDs, with opposite colors.
+for (const immutable of [false, true]) {
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({
+    wasm, immutable, overlayErrorPolicy: 'retain-last-valid', cache: { ttlMs: Infinity },
+  }));
+  const worker = createWorkerSession(port1, { immutable });
+  const style: StyleSpecification = { version: 8, sources: {}, layers: [] };
+  let reads = 0;
+  let selected = true;
+  const left = [{ source: 'point', id: 1, get state() { reads++; return { selected }; } }];
+  const right = [{ source: 'point', id: 1, state: { selected: false } }];
+  const overlay = (scope: string, x: number, featureState?: MapOverlay['featureState']): MapOverlay => ({
+    scope, featureState,
+    style: {
+      sources: dotStyle(x).sources,
+      layers: [{ id: 'dot', type: 'circle', source: 'point', paint: {
+        'circle-radius': 6, 'circle-color': ['case', ['boolean', ['feature-state', 'selected'], false], 'red', 'blue'],
+      } }],
+    },
+    ...(scope === 'left' && { sourceVersions: { point: 1 } }),
+  });
+  const pair = () => [overlay('left', -16, left), overlay('right', 16, right)];
+  const blue = [0, 0, 255, 255], red = [255, 0, 0, 255];
+  async function colors(expected: number[]) {
+    const frame = (await worker.render())!;
+    const pixel = (x: number) => [...frame.image.data.slice((32 * 128 + x) * 4, (32 * 128 + x + 1) * 4)];
+    assert.deepEqual(pixel(48), expected);
+    assert.deepEqual(pixel(80), blue);
+  }
+  try {
+    const first = pair();
+    assert.equal((await worker.submit({ style, view, overlays: first })).status, 'applied');
+    await colors(red);
+    await worker.submit({ style, view, overlays: first });
+    if (!immutable) selected = false;
+    await worker.submit({ style, view, overlays: pair().reverse() });
+    await colors(immutable ? red : blue);
+    assert.equal(reads, immutable ? 1 : 3);
+    if (immutable) {
+      const before = reads;
+      await Promise.all([1, 2, 0].map(dx =>
+        worker.submit({ style, overlays: pair(), view: { ...view, center: [dx * degree, 0] } })));
+      assert.equal(reads, before, 'pan bursts keep the same confirmed state');
+      await colors(red);
+
+      const changed = [overlay('left', -16, right), pair()[1]];
+      assert.equal((await worker.submit({ style, overlays: changed, view: { ...view, width: -1 } })).status, 'rejected');
+      await worker.submit({ style, view, overlays: changed });
+      await colors(blue);
+      await worker.submit({ style, view, overlays: pair() });
+      await colors(red);
+      const removed = worker.submit({ style, view, overlays: [pair()[1]] });
+      const restored = worker.submit({ style, view, overlays: pair() });
+      await Promise.all([removed, restored]);
+      await colors(red);
+      const broken = overlay('left', -16, right);
+      broken.style.layers = [{ id: 'dot', type: 'circle', source: 'point', paint: { 'circle-radius': -1 } }];
+      const retained = await worker.submit({ style, view, overlays: [broken, pair()[1]] });
+      assert.equal(retained.status, 'unchanged');
+      assert.equal(retained.diagnostics[0]?.recovery, 'retained');
+      await colors(red);
+      // Repair the style, keeping the selection from the broken declaration.
+      await worker.submit({ style, view, overlays: changed });
+      await colors(blue);
+      await worker.submit({ style, view, overlays: pair() });
+      await worker.submit({ style, view, overlays: [overlay('left', -16), pair()[1]] });
+      await colors(blue);
+    }
   } finally {
     worker.dispose();
     stop();

@@ -342,6 +342,14 @@ to the worker. Once the worker confirms it, pans and other updates with the same
 skip copying that source across the message port. This also works during a burst of
 updates if every intervening submission keeps the source and token in the same scope.
 
+For immutable snapshots, pass `{ immutable: true }` to `createWorkerSession` to skip
+transferring unchanged top-level branches. The proxy also matches each overlay's
+`featureState` array by reference within its `scope`, even if components rebuild or
+reorder the overlays. Keep the array when only the view changes. Replace it and any
+changed entries when the selection changes. Set `immutable: true` on the worker's
+`createMapSession` as well to skip scanning reused arrays. Leave both options off
+if you edit data in place.
+
 While a worker submission is pending, `presentFrame` and `present` return `false` without
 drawing. The previous display remains queryable. If a frame was skipped, the proxy
 notifies `subscribe` listeners once the submissions settle, even if the last declaration
