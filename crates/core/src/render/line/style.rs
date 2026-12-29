@@ -1,0 +1,215 @@
+//! What a line layer's style says about drawing it: values every tile shares, and those of one feature.
+
+use super::atlas::DashEntry;
+use super::shared_line_dims;
+use super::tessellate::{overscaling, sharp_corner_offset};
+use crate::expression::{
+    Value,
+    style::{Layout, Paint},
+};
+use crate::render::line_segment::{self, PathPainter, ThinLayout};
+use crate::render::raster::{Rgba, Target};
+use crate::render::{BucketFeature, Ctx, EXTENT, color, dummy_tile, num, pattern};
+use crate::style::Layer;
+use crate::tile::RenderTile;
+use std::rc::Rc;
+
+pub(super) const MIN_OPACITY: f64 = 0.01;
+
+/// The properties of a `LinePaint`, in the order of `Layer::line_plan`.
+pub(super) const PAINT_KEYS: [Paint; 6] =
+    [Paint::LineOpacity, Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur, Paint::LineColor];
+
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(super) struct LinePaint {
+    pub(super) opacity: f64,
+    pub(super) width: f64,
+    pub(super) gap: f64,
+    pub(super) offset: f64,
+    pub(super) blur: f64,
+    pub(super) c: Rgba,
+}
+
+impl LinePaint {
+    /// `None` if the line is transparent. Layout lives in the bucket. Paint can change at fractional
+    /// zooms even when the bucket is reused.
+    pub(super) fn new(layer: &Layer, ctx: &Ctx, f: Option<&BucketFeature>, tile: &RenderTile) -> Option<Self> {
+        let p = |name| ctx.paint(layer, name, f, tile);
+        let opacity = num(&p(Paint::LineOpacity));
+        if opacity < MIN_OPACITY {
+            return None;
+        }
+        Some(Self {
+            opacity,
+            width: num(&p(Paint::LineWidth)),
+            gap: num(&p(Paint::LineGapWidth)),
+            offset: num(&p(Paint::LineOffset)),
+            blur: num(&p(Paint::LineBlur)),
+            c: color(&p(Paint::LineColor), opacity),
+        })
+    }
+}
+
+/// A line layer in one frame.
+pub(super) struct LineStyle<'a> {
+    pub(super) layer: &'a Layer,
+    pub(super) ctx: &'a Ctx<'a>,
+    pub(super) dpr: f64,
+    pub(super) floor_zoom: f64,
+    pub(super) has_gradient: bool,
+    pub(super) has_pattern: bool,
+    /// The image of a `line-pattern` that is the same for every feature.
+    pub(super) const_pattern: Option<Option<&'a Rc<crate::sprite::StyleImage>>>,
+    pub(super) transitioning: bool,
+    /// Whether every feature has the same `LinePaint`.
+    pub(super) shared_paint: bool,
+    pub(super) shared_dims: Option<LinePaint>,
+    /// Whether every feature has the same `ThinLayout`.
+    pub(super) shared_layout: bool,
+    shared_dash: bool,
+    const_floor_width: Option<f64>,
+    /// Whether thin strokes can be drawn from their centre lines, and whether the view is flat Mercator too.
+    pub(super) can_thin: bool,
+    pub(super) can_thin_flat: bool,
+}
+
+impl<'a> LineStyle<'a> {
+    pub(super) fn new(
+        layer: &'a Layer,
+        ctx: &'a Ctx<'a>,
+        target: &Target,
+        has_gradient: bool,
+        has_pattern: bool,
+    ) -> Self {
+        let dpr = ctx.transform.pixel_ratio;
+        let floor_zoom = ctx.transform.zoom.floor();
+        let transitioning = ctx.has_paint_transition(layer.index);
+        let pattern_prop = layer.paint(Paint::LinePattern);
+        let const_pattern = (has_pattern && pattern_prop.is_feature_constant()).then(|| {
+            let v = ctx.eval(pattern_prop, None, &dummy_tile(), floor_zoom);
+            pattern::image_name(&v).and_then(|n| ctx.images.get(n))
+        });
+        let width = layer.paint(Paint::LineWidth);
+        let const_floor_width = (!transitioning && width.is_feature_constant())
+            .then(|| num(&ctx.eval_paint(layer, width, None, &dummy_tile(), floor_zoom)));
+        let can_thin = !target.counting_fragments() && !has_gradient && !has_pattern && dpr > 0.0 && dpr.is_finite();
+        Self {
+            layer,
+            ctx,
+            dpr,
+            floor_zoom,
+            has_gradient,
+            has_pattern,
+            const_pattern,
+            transitioning,
+            shared_paint: !transitioning && PAINT_KEYS.iter().all(|&key| layer.paint(key).is_feature_constant()),
+            shared_dims: shared_line_dims(layer, ctx),
+            shared_layout: ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
+                .iter()
+                .all(|&name| layer.layout(name).is_feature_constant()),
+            shared_dash: layer.paint(Paint::LineDasharray).is_feature_constant(),
+            const_floor_width,
+            can_thin,
+            can_thin_flat: can_thin && ctx.transform.warp().is_none(),
+        }
+    }
+
+    pub(super) fn paint(&self, f: Option<&BucketFeature>, tile: &RenderTile) -> Option<LinePaint> {
+        LinePaint::new(self.layer, self.ctx, f, tile)
+    }
+
+    /// The dash of all features in the tile, or `None` if it depends on the feature. Patterns take
+    /// over the whole layer.
+    pub(super) fn shared_dash(&self, dashes: &mut Vec<DashEntry>, tile: &RenderTile) -> Option<Option<usize>> {
+        if self.has_pattern { Some(None) } else { self.shared_dash.then(|| self.dash(dashes, None, tile)) }
+    }
+
+    /// The index in `dashes` of a dashed line, by dasharray and cap (MapLibre's LineAtlas). Dashes
+    /// use the integer camera zoom.
+    pub(super) fn dash(
+        &self,
+        dashes: &mut Vec<DashEntry>,
+        f: Option<&BucketFeature>,
+        tile: &RenderTile,
+    ) -> Option<usize> {
+        let Self { layer, ctx, .. } = *self;
+        let Value::Array(a) = ctx.eval_paint(layer, layer.paint(Paint::LineDasharray), f, tile, self.floor_zoom) else {
+            return None;
+        };
+        if a.is_empty() {
+            return None;
+        }
+        // A non-data-driven dasharray uses the layer's cap only if that is constant too.
+        let round = (!self.shared_dash || layer.layout(Layout::LineCap).is_feature_constant())
+            && ctx.layout(layer, Layout::LineCap, f, tile).as_str() == Some("round");
+        let found = dashes.iter().position(|d| {
+            d.round == round && d.lengths.len() == a.len() && d.lengths.iter().copied().eq(a.iter().map(num))
+        });
+        Some(found.unwrap_or_else(|| {
+            dashes.push(DashEntry { lengths: a.iter().map(num).collect(), round, texture: Default::default() });
+            dashes.len() - 1
+        }))
+    }
+
+    /// The line width that dashes are scaled by, at the integer zoom. A stroke can grow from zero
+    /// between integer zooms. Avoid infinite texture coordinates.
+    pub(super) fn dash_width(&self, f: &BucketFeature, tile: &RenderTile, width: f64) -> f64 {
+        let Self { layer, ctx, floor_zoom, .. } = *self;
+        if floor_zoom == ctx.transform.zoom {
+            return width;
+        }
+        let w = self
+            .const_floor_width
+            .unwrap_or_else(|| num(&ctx.eval_paint(layer, layer.paint(Paint::LineWidth), Some(f), tile, floor_zoom)));
+        if w > 0.0 { w } else { width }
+    }
+
+    pub(super) fn thin_layout(&self, f: Option<&BucketFeature>, tile: &RenderTile) -> ThinLayout {
+        let l = |name| self.ctx.layout(self.layer, name, f, tile);
+        ThinLayout {
+            cap: line_segment::Cap::parse(l(Layout::LineCap).as_str()),
+            join: line_segment::Join::parse(l(Layout::LineJoin).as_str()),
+            miter_limit: num(&l(Layout::LineMiterLimit)),
+            round_limit: num(&l(Layout::LineRoundLimit)),
+        }
+    }
+
+    /// The painter of a stroke thin enough to draw from its centre line.
+    pub(super) fn thin_painter(
+        &self,
+        values: LinePaint,
+        layout: ThinLayout,
+        solid: bool,
+        tile: &RenderTile,
+        clip: [usize; 4],
+    ) -> Option<PathPainter> {
+        let Self { ctx, dpr, .. } = *self;
+        if values.gap != 0.0
+            // Projected views and dashes measure an offset line along its tessellation.
+            || !(values.offset == 0.0 || (self.can_thin_flat && solid && values.offset.is_finite()))
+            || !(values.width > 0.0 && values.width.is_finite())
+            || !(values.blur >= 0.0 && values.blur.is_finite())
+            || !layout.is_eligible()
+            || !values.c.iter().all(|v| (0.0..=1.0).contains(v))
+        {
+            return None;
+        }
+        let outset_px = values.width * 0.5 * dpr + 0.5;
+        let blur_px = values.blur * dpr + 1.0;
+        if !(outset_px <= line_segment::MAX_OUTSET_PX
+            && outset_px > 0.0
+            && blur_px > 0.0
+            && (blur_px as f32).is_normal())
+        {
+            return None;
+        }
+        let [a, b] = [[0.0, 0.0], [1.0, 0.0]].map(|p| ctx.transform.world_to_screen(p));
+        let shift = line_segment::Shift {
+            by: values.offset * dpr,
+            axis: [(b[0] - a[0]) / dpr, (b[1] - a[1]) / dpr],
+            corner: sharp_corner_offset(overscaling(tile)) * ctx.tile_px(tile) * dpr / EXTENT,
+        };
+        Some(PathPainter::new(clip, layout, values.c, outset_px, blur_px, shift, ctx.transform.pan.is_some()))
+    }
+}
