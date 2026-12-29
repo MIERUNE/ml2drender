@@ -53,7 +53,7 @@ A slow tile and a fading label can coexist. Polling on every animation frame unt
 
 ### Retry after a failed download
 
-The [Sans-IO principle](../decisions/0001-pure-rust-sans-io-core.md) leaves retry policy to the host. Today the Wasm session adapter records a deadline per failed URL. The delay starts at one second and doubles up to one minute. Expiry alone does not wake the session. A later draw can retry after the deadline, but a host requesting immediate recovery before it expires cannot bypass it.
+The [Sans-IO principle](../decisions/0001-pure-rust-sans-io-core.md) leaves retry policy to the host. In progressive mode (`@ml2drender/wasm`), `createMapSession` accepts `retryPolicy: 'backoff' | 'manual'` (default `'backoff'`: 1s..60s exponential delay on later draws; `'manual'`: never retries automatically on pans, fades, or clock advances) and exposes `session.retryFailed()` on `DisplaySession` / `MapSession` to clear failure backoff and schedule a redraw immediately on host demand (coalescing repeated calls and skipping 404/`null` and pending downloads). Progressive subscriptions also pass per-subscription `AbortSignal`s so retiring a core or disposing detaches its consumers quietly without reporting cancellation as a download failure (while panning within one live core keeps departed tiles quieted rather than aborted so return trips and zoom previews can reuse them).
 
 ### Proposed recovery contract
 

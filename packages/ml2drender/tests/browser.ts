@@ -574,6 +574,7 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
         commit();
         return true;
       },
+      retryFailed: () => false,
       dispose() {},
     };
     const controller = attachMapCanvas(displaySession, canvas as unknown as HTMLCanvasElement, {
@@ -618,6 +619,7 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
         if (accept) commit();
         return accept;
       },
+      retryFailed: () => false,
       dispose() {},
     };
     let present: DisplayPresenter['present'] = (_frame, commit) => commit(() => { drawn++; });
