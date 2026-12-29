@@ -14,6 +14,7 @@ use std::{
     rc::Rc,
 };
 
+#[derive(Clone)]
 struct Label {
     bucket: Rc<SymbolBucket>,
     index: usize,
@@ -72,6 +73,7 @@ fn key(bucket: &SymbolBucket, index: usize, scale: f64) -> (i64, i64, u64) {
 // Time is measured in fade durations. GL JS Placement::stillRecent keeps
 // the last placement for one duration while zoom changes. Use the same
 // cadence for fade targets, while still computing current collision boxes.
+#[derive(Clone)]
 struct ZoomPlacement {
     time: f64,
     zoom: f64,
@@ -91,7 +93,7 @@ fn zoom_adjustment(from: f64, to: f64) -> f32 {
     ((from - to) / 1.5).clamp(0., 1.) as f32
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Fades {
     last: Option<(f64, f64)>,
     zoom_commit: Option<ZoomPlacement>,

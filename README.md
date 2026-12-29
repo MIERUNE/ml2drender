@@ -361,8 +361,8 @@ if you edit data in place.
 
 The proxy can hold submissions long enough to show the first frame of a new
 revision. During a refresh of the displayed revision, it can send new input
-immediately. A synchronous Wasm call already running in the worker still runs
-to completion. Consecutive camera updates held for the same declaration can share a single
+immediately. By default a synchronous Wasm call already running in the worker
+runs to completion. Consecutive camera updates held for the same declaration can share a single
 worker request. Once the worker accepts the latest view, the earlier calls in that
 group resolve as `superseded`. An invalid view leaves the last valid view in effect.
 
@@ -371,6 +371,36 @@ drawing. The previous display remains queryable. A new revision notifies `subscr
 listeners to draw its first frame. If the proxy skipped a frame and no new revision
 was published, it requests a retry when the submissions settle, even if the last
 declaration was rejected or unchanged.
+
+#### Interrupt a worker refresh (experimental)
+
+For a progressive map on a cross-origin isolated page, a new submission can
+stop a refresh of the displayed revision while Wasm is drawing. Build the
+optional module with `pnpm build:wasm:interruptible` and serve
+`target/ml2drender-interruptible.wasm` as `application/wasm`. The regular
+package keeps its standalone Wasm module with no host imports.
+
+```ts
+// In the worker module
+import { createMapSession, serveWorkerSession } from '@ml2drender/wasm';
+
+const wasm = await WebAssembly.compileStreaming(fetch('/ml2drender-interruptible.wasm'));
+serveWorkerSession(self, host => createMapSession({ ...host, wasm, progressive: true }));
+```
+
+```ts
+// In the application
+const session = createWorkerSession(worker, { interruptible: true });
+```
+
+The proxy shares a four-byte flag for each eligible refresh. The renderer
+checks it between phases and visible layers. An interrupted render resolves
+to `undefined`. The displayed image and its feature queries stay in place.
+The first frame of a revision and the retry after a skipped refresh run to
+completion. A single expensive layer can still delay input. The extra checks
+and fade history snapshots cost time and memory, so measure with your style.
+Without `SharedArrayBuffer` or with the standard module the proxy keeps the
+usual scheduling behavior.
 
 #### Keep valid overlays while editing a style
 

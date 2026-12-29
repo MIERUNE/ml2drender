@@ -417,7 +417,11 @@ export interface CoreState {
 export interface FrameOptions {
   nowMs?: number;
   panOrigin?: ReadonlyView;
+  /** Private to the worker proxy. A flag belongs to one refresh only. */
+  interrupt?: Int32Array;
 }
+
+export const interruptedFrame = Symbol('interrupted frame');
 
 export interface ScreenCamera {
   project(lng: number, lat: number): [x: number, y: number] | null;

@@ -2003,6 +2003,42 @@ fn symbol_pan_renderer() -> Renderer {
 }
 
 #[test]
+fn interrupting_a_frame_keeps_displayed_hits_and_fade_history() {
+    let make = || {
+        let mut r = symbol_pan_renderer();
+        r.enable_feature_queries();
+        r.render_frame_ms(0, Some(0.), 180.).unwrap();
+        r
+    };
+    let req = r#"{"bounds":[0,0,128,96]}"#;
+    let mut reference = make();
+    let first = reference.take_feature_index().unwrap().query_json(req).unwrap();
+    let next = symbol_pan_view(-32., 0.);
+    reference.set_view(next);
+    let expected = reference.render_frame_ms(0, Some(64.), 180.).unwrap();
+    let hits = reference.take_feature_index().unwrap().query_json(req).unwrap();
+    // Try every checkpoint, including the final one after the layer pass.
+    for stop in 1..=32 {
+        let mut r = make();
+        r.set_view(symbol_pan_view(100., 0.));
+        let polls = std::cell::Cell::new(0);
+        let interrupt = || {
+            polls.set(polls.get() + 1);
+            polls.get() == stop
+        };
+        if r.render_frame_ms_until(0, Some(32.), 180., Some(&interrupt)).unwrap().is_some() {
+            assert!(polls.get() > 4);
+            return;
+        }
+        assert_eq!(r.take_feature_index().unwrap().query_json(req).unwrap(), first);
+        r.set_view(next);
+        assert!(r.render_frame_ms(0, Some(64.), 180.).unwrap() == expected, "checkpoint {stop}");
+        assert_eq!(r.take_feature_index().unwrap().query_json(req).unwrap(), hits);
+    }
+    panic!("no completed frame");
+}
+
+#[test]
 fn progressive_pan_keeps_only_pixels_below_symbols() {
     let view = symbol_pan_view;
     let make = symbol_pan_renderer;

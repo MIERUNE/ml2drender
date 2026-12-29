@@ -9,7 +9,7 @@ import type {
   SourceQueryOptions, SourceQueryResult, SourceTarget,
 } from './query.ts';
 import {
-  notifyAll, rejected, sameValue, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints,
+  interruptFlag, notifyAll, rejected, sameValue, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints, type WorkerHints,
   type RevisionToken, type SubmitOutcome,
 } from './session.ts';
 
@@ -91,6 +91,10 @@ export interface WorkerMapSession {
 
 /** Host options for {@link createWorkerSession}. @experimental */
 export interface WorkerSessionOptions {
+  /** Allow new input to interrupt a refresh of the displayed revision between layers.
+   * Requires shared memory and a worker using the optional `interruptible` Wasm build.
+   * Otherwise the draw runs to completion. Defaults to false. */
+  interruptible?: boolean;
   /** Optional resource loader executed on the host thread and bridged to the worker when requested.
    * Omit to let the worker fetch resources directly with its own `fetch` or custom loader. */
   loadResource?: ResourceLoader;
@@ -207,7 +211,7 @@ function sameDeclaration(a: Submission, b: Submission): boolean {
 type HostMessage =
   | { readonly type: 'init'; readonly hasHostLoader: boolean }
   | ({ readonly type: 'submit'; readonly id: number } & Submission)
-  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints }
+  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints; readonly interrupt?: Int32Array }
   | { readonly type: 'present'; readonly sequence: number }
   | { readonly type: 'project'; readonly id: number; readonly sequence: number; readonly lngLat: readonly [number, number] }
   | { readonly type: 'unproject'; readonly id: number; readonly sequence: number; readonly point: readonly [number, number] }
@@ -461,6 +465,8 @@ export function createWorkerSession(
   // Protect the first frame of each revision so a fast drag cannot starve the
   // display. A refresh of an already shown revision can yield to new input.
   const drawing = new Set<number>();
+  const interrupts = new Map<number, Int32Array>();
+  const interruptible = options.interruptible && typeof SharedArrayBuffer !== 'undefined' && globalThis.crossOriginIsolated !== false;
   let canYield = false;
   const held: { id: number; latest: Submission; result: Promise<SubmitOutcome> }[] = [];
   let heldCount = 0; // Count callers, including those sharing a worker request.
@@ -471,7 +477,14 @@ export function createWorkerSession(
     // A submit inside commit must reach the worker after the presentation.
     // Capture even these reentrant calls synchronously, before user code can mutate them.
     if (duringCommit && 'id' in payload) duringCommit.push(structuredClone(payload));
-    else endpoint.postMessage(wrap(payload));
+    else {
+      endpoint.postMessage(wrap(payload));
+      // Signal only after a successful post. A failed clone must leave the
+      // active draw alone. The worker still validates every submission.
+      if (payload.type === 'submit' || payload.type === 'dispose') {
+        for (const flag of interrupts.values()) Atomics.store(flag, 0, 1);
+      }
+    }
   }
 
   function holdSubmission(message: Submission) {
@@ -639,6 +652,9 @@ export function createWorkerSession(
         return;
       }
       case 'renderResult': {
+        const flag = interrupts.get(msg.id);
+        interrupts.delete(msg.id);
+        if (!msg.frame && flag && Atomics.load(flag, 0) && submissions) skipped = true;
         const entry = pending.get(msg.id);
         if (!entry) return;
         pending.delete(msg.id);
@@ -659,6 +675,7 @@ export function createWorkerSession(
         return;
       }
       case 'rpcError': {
+        interrupts.delete(msg.id);
         const entry = pending.get(msg.id);
         if (!entry) return;
         pending.delete(msg.id);
@@ -818,7 +835,11 @@ export function createWorkerSession(
       releaseHeld();
       return rpc<MapFrame | undefined>(id => {
         const refresh = canYield && !submissions && displayed?.revision === latestRevision;
-        send({ type: 'render', id, nowMs, hints });
+        if (refresh && interruptible) {
+          const interrupt = new Int32Array(new SharedArrayBuffer(4));
+          send({ type: 'render', id, nowMs, hints, interrupt });
+          interrupts.set(id, interrupt);
+        } else send({ type: 'render', id, nowMs, hints });
         // If an unchanged or rejected submit prevents presentation, protect
         // the retry so a stream of such submits cannot starve the display.
         canYield = false;
@@ -842,6 +863,7 @@ export function createWorkerSession(
       endpoint.removeEventListener('messageerror', onEndpointError);
       listeners.clear();
       rejectAll(new Error('Worker session is disposed'));
+      interrupts.clear();
       held.length = 0;
       heldCount = 0;
       confirmed.clear();
@@ -992,7 +1014,8 @@ export function serveWorkerSession(
         const s = ensureSession(false);
         // Timers run once the worker has nothing left to compute for this draw.
         const waiting = setTimeout(() => send({ type: 'renderWaiting', id: msg.id }), 0);
-        void s.render(msg.nowMs, msg.hints).finally(() => clearTimeout(waiting)).then(
+        const hints: WorkerHints | undefined = msg.interrupt ? { ...msg.hints, [interruptFlag]: msg.interrupt } : msg.hints;
+        void s.render(msg.nowMs, hints).finally(() => clearTimeout(waiting)).then(
           frame => {
             if (disposed) return;
             if (!frame) {

@@ -1,6 +1,6 @@
 import {
   type Backend, type CameraMath, type CoreBox, type CoreState, type CoreView,
-  type FeatureIndex, type FrameOptions, type RenderResult, type ScreenCamera,
+  type FeatureIndex, type FrameOptions, type RenderResult, type ScreenCamera, interruptedFrame,
   type StyleSnapshot, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { Arrivals, glyphPattern } from './arrivals.ts';
@@ -128,10 +128,13 @@ export class WasmBackend implements Backend {
           const len = this.wasm.renderer_attributions(handle);
           attributions = len === 0 ? [] : JSON.parse(outputText(this.wasm));
         }
-        const result = (this.settings.onInvalidate || this.settings.fadeDuration || nowMs !== undefined) && !view.tiled
+        const result = frame?.interrupt && this.settings.onInvalidate && !view.tiled && this.wasm.renderInterruptible
+          ? this.wasm.renderInterruptible(frame.interrupt, handle, oldest, nowMs ?? performance.now(), this.settings.fadeDuration)
+          : (this.settings.onInvalidate || this.settings.fadeDuration || nowMs !== undefined) && !view.tiled
           ? this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), this.settings.fadeDuration)
             ?? this.wasm.renderer_render_frame(handle, oldest, this.settings.fadeDuration ? (nowMs ?? performance.now()) / this.settings.fadeDuration : NaN)
           : this.wasm.renderer_render(handle, oldest);
+        if (result === 3) throw interruptedFrame;
         fading = result === 2;
         this.isFading = fading;
         if (result && frame && !('projjson' in view)) camera = screenCamera(this.wasm, handle, view);

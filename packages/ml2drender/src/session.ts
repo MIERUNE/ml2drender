@@ -1,7 +1,7 @@
 import {
   type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ImageEncoder,
   type ReadonlyView, type RenderedImage, type RenderResult, type ScreenCamera, type StyleSpecification, type View,
-  StyleSnapshot, coreState, coreView, pixelSize, renderedImage, serializeStylePatch, styleJson, validateState,
+  StyleSnapshot, coreState, coreView, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, styleJson, validateState,
 } from './api.ts';
 import { capture, captureStyle, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
@@ -142,6 +142,10 @@ export interface PresentedMapStore {
   /** Deliver the current value synchronously, then each display change. */
   subscribe(listener: (map: PresentedMap | undefined) => void): () => void;
 }
+
+// Keep the worker's control word out of application-supplied render hints.
+export const interruptFlag = Symbol('worker refresh');
+export type WorkerHints = RenderHints & { [interruptFlag]?: Int32Array };
 
 export interface RenderHints {
   /** Start view of an active north-up Mercator drag. Backends may snap motion to whole
@@ -808,7 +812,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     });
   }
 
-  async function draw(active: Applied, nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined> {
+  async function draw(active: Applied, nowMs?: number, hints?: WorkerHints): Promise<MapFrame | undefined> {
     if (nowMs !== undefined) {
       if (!Number.isFinite(nowMs) || nowMs < lastTime) throw new RangeError('nowMs must be finite and nondecreasing');
       lastTime = nowMs;
@@ -820,7 +824,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // A paused presentation loop can skip many revisions. Only draws need cancellation.
       const controller = active.controller ??= new AbortController();
       // Let the new draw join downloads before cancelling older draws.
-      const drawing = active.backend.render(active.view, active.state, controller.signal, { nowMs, panOrigin });
+      const drawing = active.backend.render(active.view, active.state, controller.signal, {
+        nowMs, panOrigin, interrupt: hints?.[interruptFlag],
+      });
       if (active === current) abortSuperseded();
       const result = await drawing;
       if (active !== current) {
@@ -851,7 +857,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       frames.set(frame, { camera: result.camera, query });
       return frame;
     } catch (error) {
-      if (active !== current) return undefined;
+      if (active !== current || error === interruptedFrame) return undefined;
       throw error;
     }
   }

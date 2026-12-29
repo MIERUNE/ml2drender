@@ -2154,7 +2154,7 @@ impl Renderer {
         self.fades = None;
         self.raster_fades = None;
         self.step_paint_transitions(None);
-        self.render_inner(Some(oldest), None, None, None)
+        Ok(self.render_inner(Some(oldest), None, None, None, None).expect("uninterruptible draw"))
     }
 
     /// Render successive camera views with symbol fades. Supply a monotonic timestamp
@@ -2167,7 +2167,9 @@ impl Renderer {
     /// Like [Self::render_frame], with shareable output for bindings.
     #[doc(hidden)]
     pub fn render_frame_output(&mut self, oldest: u64, time: Option<f64>) -> Result<(FrameOutput, bool), Error> {
-        self.render_frame_with_clocks(oldest, time.filter(|t| t.is_finite()), None)
+        Ok(self
+            .render_frame_with_clocks(oldest, time.filter(|t| t.is_finite()), None, None)?
+            .expect("uninterruptible draw"))
     }
 
     /// Render successive camera views with symbol and raster fades. Supply a monotonic
@@ -2201,12 +2203,25 @@ impl Renderer {
         now_ms: Option<f64>,
         symbol_fade_duration: f64,
     ) -> Result<(FrameOutput, bool), Error> {
+        Ok(self.render_frame_ms_until(oldest, now_ms, symbol_fade_duration, None)?.expect("uninterruptible draw"))
+    }
+
+    /// A host may abandon a refresh when newer input is waiting. No partial
+    /// image or query index is published. A cancelled draw returns Ok(None).
+    #[doc(hidden)]
+    pub fn render_frame_ms_until(
+        &mut self,
+        oldest: u64,
+        now_ms: Option<f64>,
+        symbol_fade_duration: f64,
+        interrupt: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<(FrameOutput, bool)>, Error> {
         let now_ms = now_ms.filter(|t| t.is_finite());
         let symbol_time = now_ms
             .filter(|_| symbol_fade_duration.is_finite() && symbol_fade_duration > 0.0)
             .map(|t| t / symbol_fade_duration)
             .filter(|t| t.is_finite());
-        self.render_frame_with_clocks(oldest, symbol_time, now_ms)
+        self.render_frame_with_clocks(oldest, symbol_time, now_ms, interrupt)
     }
 
     fn render_frame_with_clocks(
@@ -2214,9 +2229,13 @@ impl Renderer {
         oldest: u64,
         symbol_time: Option<f64>,
         now_ms: Option<f64>,
-    ) -> Result<(FrameOutput, bool), Error> {
+        interrupt: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<(FrameOutput, bool)>, Error> {
         if self.tiled() {
-            return self.render_output(oldest).map(|rgba| (rgba, false));
+            return self.render_output(oldest).map(|rgba| Some((rgba, false)));
+        }
+        if interrupt.is_some_and(|stop| stop()) {
+            return Ok(None);
         }
         let pending = self.frame_needs();
         let glyph_only = pending.glyph_only;
@@ -2242,6 +2261,10 @@ impl Renderer {
         if symbol_time.is_none() {
             self.change_pixels(Change::EndFade);
         }
+        // A partial layer pass must not become the previous frame for
+        // cross-tile matching or raster fades. Only cancellable draws pay for
+        // a snapshot. The buckets and textures themselves remain shared.
+        let history = interrupt.map(|_| (self.fades.clone(), self.raster_fades.clone()));
         let mut fades = self.fades.take();
         let animation = symbol_time.map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
         let mut raster_fades = self.raster_fades.take();
@@ -2255,16 +2278,17 @@ impl Renderer {
             self.ensure_glyph_plan();
             self.glyphs.reserve_planned();
         }
-        let result = self.render_inner((!defer_eviction).then_some(oldest), animation, raster_animation, None);
+        let result =
+            self.render_inner((!defer_eviction).then_some(oldest), animation, raster_animation, None, interrupt);
         if reserve {
             self.glyphs.store.release();
         }
         let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
-            if glyph_wait && !raster_pending && !paint_pending && result.is_ok() {
+            if glyph_wait && !raster_pending && !paint_pending && result.is_some() {
                 // Wait for a second preview at this camera before copying pixels.
                 f.waiting_for_glyphs = true;
-            } else if f.pending && !self.preview && !raster_pending && !paint_pending && result.is_ok() {
+            } else if f.pending && !self.preview && !raster_pending && !paint_pending && result.is_some() {
                 f.waiting_for_glyphs = false;
                 f.stationary = true;
             } else {
@@ -2277,6 +2301,11 @@ impl Renderer {
             self.glyph_preview = false;
             self.evict(oldest.min(self.clock));
         }
+        if result.is_none() {
+            (self.fades, self.raster_fades) = history.expect("only cancellable draws stop early");
+            self.invalidate_frame();
+            return Ok(None);
+        }
         if let (Some(rf), Some(ms)) = (&mut raster_fades, now_ms) {
             rf.prune(ms, &self.style, &self.sources);
         }
@@ -2286,7 +2315,7 @@ impl Renderer {
         if now_ms.is_some() {
             self.raster_fades = raster_fades;
         }
-        result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending || paint_pending))
+        Ok(result.map(|rgba| (rgba, self.fades.as_ref().is_some_and(|f| f.pending) || raster_pending || paint_pending)))
     }
 
     fn render_inner(
@@ -2295,13 +2324,17 @@ impl Renderer {
         mut animation: Option<(&mut symbol::fade::Fades, f64)>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
         prepare: Option<(usize, OutputReservation)>,
-    ) -> Result<FrameOutput, Error> {
+        interrupt: Option<&dyn Fn() -> bool>,
+    ) -> Option<FrameOutput> {
         use frame_cache::{FramePlan, Start};
         if prepare.is_none() {
             self.glyphs.store.settle();
         }
         if let Some((rf, _)) = &mut raster_animation {
             rf.pending = false;
+        }
+        if interrupt.is_some_and(|stop| stop()) {
+            return None;
         }
         let space = self.output_space.take();
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
@@ -2320,7 +2353,7 @@ impl Renderer {
             {
                 self.captured_scene = None;
             }
-            return Ok(FrameOutput::Owned(vec![0; len]));
+            return Some(FrameOutput::Owned(vec![0; len]));
         }
         if let Some(oldest) = evict_before {
             self.evict(oldest);
@@ -2340,7 +2373,7 @@ impl Renderer {
             FramePlan::Repaint(rf) => {
                 #[cfg(test)]
                 self.probe.path.set(frame_bench::FramePath::Repaint);
-                return Ok(self.render_dirty_regions(rf, &visible, raster_animation, index));
+                return Some(self.render_dirty_regions(rf, &visible, raster_animation, index));
             }
             FramePlan::Draw { start, keep_frame, seed_pan } => (start, keep_frame, seed_pan),
         };
@@ -2420,6 +2453,9 @@ impl Renderer {
                 stop
             }
         };
+        if interrupt.is_some_and(|stop| stop()) {
+            return None;
+        }
         let (mut target, mut out) = view.targets(mercator_drawn, prefix, background, space, clear);
         #[cfg(feature = "scene-capture")]
         if self.scene_capture {
@@ -2445,6 +2481,9 @@ impl Renderer {
                 self.place_symbols(placement.as_ref().unwrap_or(out_ctx), &mut frame)
             })
         };
+        if interrupt.is_some_and(|stop| stop()) {
+            return None;
+        }
         let mut fade_background = None;
         let mut save = None;
         if let Some((fades, time)) = &mut animation {
@@ -2513,6 +2552,9 @@ impl Renderer {
         // background, if present, is removed from this count at index zero.
         let mut opaque_above = opaque_drawn.iter().filter(|&&drawn| drawn).count();
         for (i, layer) in self.style.layers.iter().enumerate().skip(start) {
+            if visible[i] && interrupt.is_some_and(|stop| stop()) {
+                return None;
+            }
             if visible[i] && layer.layer_type() == &LayerType::Symbol {
                 // Earlier roads may already have evaluated the filters for arrows.
                 // Only cross an icon layer if every tile is known empty. A missing
@@ -2531,7 +2573,7 @@ impl Renderer {
                         pixels: target.px,
                         _reservation: reservation,
                     });
-                    return Ok(FrameOutput::Owned(Vec::new()));
+                    return Some(FrameOutput::Owned(Vec::new()));
                 }
             }
             opaque_above -= usize::from(opaque_drawn[i]);
@@ -2652,6 +2694,9 @@ impl Renderer {
             }
             _ => render::heatmap::reapply(&mut target, &full.heatmaps),
         }
+        if interrupt.is_some_and(|stop| stop()) {
+            return None;
+        }
         let retain_after = full_target
             && RetainedFrame::fades_settled(animation.map(|(f, _)| &*f), raster_animation.map(|(rf, _)| &*rf));
         if let Some(idx) = &mut index {
@@ -2686,7 +2731,7 @@ impl Renderer {
         {
             self.captured_scene = scene;
         }
-        Ok(rgba)
+        Some(rgba)
     }
 
     pub(crate) fn store_feature_index(&mut self, index: Option<Box<FeatureIndex>>) {
