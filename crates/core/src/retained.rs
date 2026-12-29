@@ -1327,7 +1327,7 @@ impl Renderer {
         clear: Option<[u8; 4]>,
         mut raster_animation: Option<(&mut RasterFades, f64)>,
     ) {
-        let (w, h) = (target.w, target.h);
+        let w = target.w;
         let clear_px = clear.unwrap_or_default();
         // With no dirty pixels, the previous raster cover is still visible but
         // no draw call will mark it for RasterFades::prune.
@@ -1351,63 +1351,16 @@ impl Renderer {
                 if !visible[i] {
                     continue;
                 }
-                match layer.layer_type() {
-                    LayerType::Background => {
-                        let _ = render::draw_background(target, layer, ctx, render::Pass::All);
-                    }
-                    LayerType::Symbol => {
-                        if let Some(si) = placed.leaders[layer.layout_zoom_group_index()] {
-                            symbol::draw::draw_symbol_layer(
-                                target,
-                                layer,
-                                ctx,
-                                0.0,
-                                &placed.layers[si].1,
-                                &placed.placements[si],
-                                #[cfg(feature = "scene-capture")]
-                                None,
-                            );
-                        }
-                    }
-                    LayerType::Hillshade | LayerType::ColorRelief => {
-                        if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
-                            let _ = self.draw_dem_layer(target, layer, ctx, src, w, h);
-                        }
-                    }
-                    LayerType::Raster => {
-                        if let Some(src) = layer.source().and_then(|s| self.sources.get(s))
-                            && let Some(params) = render::raster_layer::RasterParams::new(layer, ctx)
-                        {
-                            let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
-                            let _ = self.draw_raster(target, &params, ctx, src, i, ra);
-                        }
-                    }
-                    LayerType::Fill | LayerType::Line | LayerType::Circle => {
-                        if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
-                            continue;
-                        }
-                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                            continue;
-                        };
-                        let resolved = frame.get(self, name, src);
-                        let pad = layer_max_pad.get(i).copied().map(render::PaintPadHint::Clip);
-                        self.with_tiles(resolved, ctx, src, layer, (w, h, rect), |tiles| {
-                            self.draw_vector_layer(
-                                target,
-                                layer,
-                                ctx,
-                                src,
-                                tiles,
-                                render::Pass::All,
-                                None,
-                                pad,
-                                #[cfg(feature = "scene-capture")]
-                                None,
-                            );
-                        });
-                    }
-                    _ => {}
-                }
+                self.draw_layer(
+                    target,
+                    ctx,
+                    frame,
+                    placed,
+                    i,
+                    layer,
+                    raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms)),
+                    super::LayerPass::Region { pad: layer_max_pad.get(i).copied() },
+                );
             }
         }
     }
