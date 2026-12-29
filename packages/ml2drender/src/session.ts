@@ -1,7 +1,7 @@
 import {
-  type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ReadonlyView, type RenderedImage,
-  type RenderResult, type ScreenCamera, type StyleSpecification, type View, StyleSnapshot, coreState, coreView, pixelSize, renderedImage,
-  serializeStylePatch, styleJson, validateState,
+  type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ImageEncoder,
+  type ReadonlyView, type RenderedImage, type RenderResult, type ScreenCamera, type StyleSpecification, type View,
+  StyleSnapshot, coreState, coreView, pixelSize, renderedImage, serializeStylePatch, styleJson, validateState,
 } from './api.ts';
 import { capture, captureStyle, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
@@ -402,7 +402,7 @@ function sourceReuser(
   };
 }
 
-function softwareFrame(backend: Backend, input: CoreView, result: RenderResult, revision: number, sequence: number): MapFrame {
+function softwareFrame(backend: ImageEncoder, input: CoreView, result: RenderResult, revision: number, sequence: number): MapFrame {
   const { lng, lat, width, height, zoom, bearing, pixelRatio, margin } = input;
   const center = Object.freeze([lng, lat] as const);
   const view = Object.freeze({ center, width, height, zoom, bearing, pixelRatio, margin });
