@@ -3,7 +3,10 @@ import {
 } from './api.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
 import type { MapOverlay } from './overlays.ts';
-import type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry } from './query.ts';
+import type {
+  ClusterFeature, ClusterLeavesOptions, FeatureQueryOptions, FeatureQueryResult, QueryGeometry,
+  SourceQueryOptions, SourceQueryResult, SourceTarget,
+} from './query.ts';
 import {
   notifyAll, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints,
   type RevisionToken, type SubmitOutcome,
@@ -39,6 +42,15 @@ export interface WorkerPresentedMap {
   /** Query rendered features on this displayed frame inside the worker.
    * Rejects if `queryable` was off, the frame was replaced, or the session was disposed. */
   queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): Promise<FeatureQueryResult>;
+  /** Query features from loaded tiles of a vector or GeoJSON source on this displayed frame inside the worker.
+   * Rejects if `queryable` was off, the frame was replaced, or the session was disposed. */
+  querySourceFeatures(source: SourceTarget, options?: SourceQueryOptions): Promise<SourceQueryResult>;
+  /** Lowest zoom level at which a cluster splits into multiple children on this displayed frame inside the worker. */
+  getClusterExpansionZoom(source: SourceTarget, clusterId: number): Promise<number>;
+  /** Immediate children (sub-clusters or leaf points) of a cluster on this displayed frame inside the worker. */
+  getClusterChildren(source: SourceTarget, clusterId: number): Promise<ClusterFeature[]>;
+  /** Original leaf points belonging to a cluster on this displayed frame inside the worker. */
+  getClusterLeaves(source: SourceTarget, clusterId: number, options?: ClusterLeavesOptions): Promise<ClusterFeature[]>;
 }
 
 /** Readable store of the currently displayed worker frame, usable with Svelte and React `useSyncExternalStore`. @experimental */
@@ -65,6 +77,9 @@ export interface WorkerMapSession {
   presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
   /** Same revision checks as presentFrame, with synchronous access to the software image. */
   present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
+  /** Clear failure backoff for failed progressive downloads in the worker and request a redraw
+   * if any can be retried. Resolves to false when disposed or when no failed downloads exist. */
+  retryFailed(): Promise<boolean>;
   /** Detach listeners, reject pending RPCs, and notify the worker to dispose its session.
    * Caller remains responsible for calling `worker.terminate()` or `port.close()`. Safe to repeat. */
   dispose(): void;
@@ -138,6 +153,36 @@ type HostMessage =
       readonly geometry?: QueryGeometry;
       readonly options?: FeatureQueryOptions;
     }
+  | {
+      readonly type: 'querySource';
+      readonly id: number;
+      readonly sequence: number;
+      readonly source: SourceTarget;
+      readonly options?: SourceQueryOptions;
+    }
+  | {
+      readonly type: 'clusterExpansionZoom';
+      readonly id: number;
+      readonly sequence: number;
+      readonly source: SourceTarget;
+      readonly clusterId: number;
+    }
+  | {
+      readonly type: 'clusterChildren';
+      readonly id: number;
+      readonly sequence: number;
+      readonly source: SourceTarget;
+      readonly clusterId: number;
+    }
+  | {
+      readonly type: 'clusterLeaves';
+      readonly id: number;
+      readonly sequence: number;
+      readonly source: SourceTarget;
+      readonly clusterId: number;
+      readonly options?: ClusterLeavesOptions;
+    }
+  | { readonly type: 'retryFailed'; readonly id: number }
   | { readonly type: 'resource'; readonly id: number; readonly bytes: Awaited<ReturnType<ResourceLoader>>; readonly error?: string }
   | { readonly type: 'dispose' };
 
@@ -316,6 +361,22 @@ export function createWorkerSession(
       async queryRenderedFeatures(geometry, queryOptions) {
         ensureActive();
         return rpc<FeatureQueryResult>(id => send({ type: 'query', id, sequence, geometry, options: queryOptions }));
+      },
+      async querySourceFeatures(source, queryOptions) {
+        ensureActive();
+        return rpc<SourceQueryResult>(id => send({ type: 'querySource', id, sequence, source, options: queryOptions }));
+      },
+      async getClusterExpansionZoom(source, clusterId) {
+        ensureActive();
+        return rpc<number>(id => send({ type: 'clusterExpansionZoom', id, sequence, source, clusterId }));
+      },
+      async getClusterChildren(source, clusterId) {
+        ensureActive();
+        return rpc<ClusterFeature[]>(id => send({ type: 'clusterChildren', id, sequence, source, clusterId }));
+      },
+      async getClusterLeaves(source, clusterId, leavesOptions) {
+        ensureActive();
+        return rpc<ClusterFeature[]>(id => send({ type: 'clusterLeaves', id, sequence, source, clusterId, options: leavesOptions }));
       },
     });
   }
@@ -545,6 +606,10 @@ export function createWorkerSession(
     present(frame, draw) {
       return presentFrame(frame, () => { draw(frame.image); });
     },
+    retryFailed() {
+      if (disposed) return Promise.resolve(false);
+      return rpc<boolean>(id => send({ type: 'retryFailed', id }));
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -731,20 +796,33 @@ export function serveWorkerSession(
         );
         return;
       }
+      case 'retryFailed': {
+        send({ type: 'rpcResult', id: msg.id, value: session ? session.retryFailed() : false });
+        return;
+      }
       case 'project':
       case 'unproject':
-      case 'query': {
+      case 'query':
+      case 'querySource':
+      case 'clusterExpansionZoom':
+      case 'clusterChildren':
+      case 'clusterLeaves': {
         const cur = session?.presented.getSnapshot();
         if (!cur || cur.sequence !== msg.sequence) {
           send({ type: 'rpcError', id: msg.id, message: 'Presented frame is no longer active' });
           return;
         }
         try {
-          const value = msg.type === 'project'
-            ? cur.project(msg.lngLat)
-            : msg.type === 'unproject'
-              ? cur.unproject(msg.point)
-              : cur.queryRenderedFeatures(msg.geometry, msg.options);
+          let value: unknown;
+          switch (msg.type) {
+            case 'project': value = cur.project(msg.lngLat); break;
+            case 'unproject': value = cur.unproject(msg.point); break;
+            case 'query': value = cur.queryRenderedFeatures(msg.geometry, msg.options); break;
+            case 'querySource': value = cur.querySourceFeatures(msg.source, msg.options); break;
+            case 'clusterExpansionZoom': value = cur.getClusterExpansionZoom(msg.source, msg.clusterId); break;
+            case 'clusterChildren': value = cur.getClusterChildren(msg.source, msg.clusterId); break;
+            case 'clusterLeaves': value = cur.getClusterLeaves(msg.source, msg.clusterId, msg.options); break;
+          }
           send({ type: 'rpcResult', id: msg.id, value });
         } catch (error) {
           send({ type: 'rpcError', id: msg.id, message: errorMessage(error) });
