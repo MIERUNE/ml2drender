@@ -256,7 +256,8 @@ for (let step = 0; step < steps;) {
       if (accepted(expected.status)) {
         current = burst.at(-1);
         if (time !== undefined) time += int(3) * 16;
-        const frames = await Promise.all([live, worker, fresh].map(s => s.render(time, panOrigin && { panOrigin })));
+        const hints = { panOrigin, maxPixelRatio: chance(6) ? 0.75 : undefined };
+        const frames = await Promise.all([live, worker, fresh].map(s => s.render(time, hints)));
         const image = frames[2]!.image;
         for (const [n, name] of ['live', 'worker'].entries()) {
           deepEqual(frames[n]!.image.data, image.data, `${name} pixels differ from a new session`);

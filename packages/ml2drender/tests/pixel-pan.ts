@@ -80,4 +80,30 @@ for (const pixelRatio of [1, 1.25, 1.5, 2]) {
     }
   } finally { session.dispose(); }
 }
+// A lower pixel ratio during motion changes the pixels but not the requested view.
+{
+  const view: View = { center: [0.01, 0], zoom: 10.25, bearing: 20, width: 161, height: 117, pixelRatio: 2 };
+  const session = createMapSession({ wasm, queryable: true }), low = createMapSession({ wasm, queryable: true });
+  try {
+    await session.submit({ style, view });
+    await low.submit({ style, view: { ...view, pixelRatio: 1.25 } });
+    const target = (await low.render(0))!;
+    assert.ok(low.present(target, () => {}));
+    const sharp = (await session.render(0))!;
+    const frame = (await session.render(0, { maxPixelRatio: 1.25 }))!;
+    assert.ok(session.present(frame, () => {}));
+    assert.deepEqual([frame.width, frame.height], [target.width, target.height]);
+    assert.deepEqual([frame.image.width, frame.image.height], [target.width, target.height]);
+    assert.deepEqual(frame.image.data, target.image.data);
+    const shown = session.presented.getSnapshot()!, expected = low.presented.getSnapshot()!;
+    assert.equal(shown.view.pixelRatio, 2);
+    assert.deepEqual(shown.project([0, 0]), expected.project([0, 0]));
+    assert.deepEqual(shown.queryRenderedFeatures().features, expected.queryRenderedFeatures().features);
+    assert.deepEqual((await session.render(0, { maxPixelRatio: 3 }))!.image.data, sharp.image.data);
+    await assert.rejects(session.render(0, { maxPixelRatio: 0 }), RangeError);
+  } finally {
+    session.dispose();
+    low.dispose();
+  }
+}
 console.log('ok: pixel-pan');
