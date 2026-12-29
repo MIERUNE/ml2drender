@@ -245,3 +245,33 @@ for mode in settled time time time; do
   node docs/measurements/map-session/pan-picking.mjs "$BASE_WASM" "$candidate" fixtures/render/assets "$mode"
 done
 ```
+
+
+## Frame reuse and invalidation
+
+This comparison uses `d6e782e` and `c95ba66` on Apple silicon with Node 26.13.0. The candidate moves the choice of starting pixels into `FramePlan` and the four pixel caches into `KeptPixels`. A new stationary fade snapshot now allocates a small descriptor on the heap. Subsequent frames borrow the snapshot. Both builds use the same retention budgets.
+
+The [Berlin replay](map-session/pan-picking.mjs) compares 800 pairs of Bright v9 frames across four zooms, four pixel ratios and two fade durations. All pixels, loading flags, redraw flags and 3,200 ordered picking results matched. The [presentation replay](map-session/frame-updates.mjs) adds 256 pairs of GeoJSON frames with hover edits and direction changes. It compares the image and hits as well as the physical shift, dirty rectangles and link to the previous output. Each pixel ratio exercised 14 shifts and 41 stationary updates with dirty rectangles.
+
+Moving frame times below are medians of three process medians at z15.25. Each process alternates the order by pass, skips the warm-up pass and times 378 frames per build and setting. Memory is the Wasm linear memory capacity at the end of a run. It includes space the allocator can reuse.
+
+| DPR | Picking | Wall p50 (ms) | Thread CPU p50 (ms) | Wasm memory (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| 1 | On | 0.975 → 0.977 | 0.977 → 0.981 | 10.375 → 10.375 |
+| 1 | Off | 0.557 → 0.558 | 0.559 → 0.559 | 7.4375 → 7.4375 |
+| 2 | On | 1.566 → 1.570 | 1.570 → 1.573 | 16.5625 → 16.5625 |
+| 2 | Off | 1.053 → 1.055 | 1.054 → 1.057 | 14.6875 → 14.6875 |
+
+The wall medians differed by less than 0.3% in all four settings. The maximum Wasm memory across the 32 correctness runs was 16.6875 MiB in both builds. Capacity matched in 30 runs. With 180 ms fades at z15.25, it rose by 64 KiB at 1× and fell by 128 KiB at 1.25×. The module went from 5,018,845 to 5,016,582 bytes, or 1,856,590 to 1,855,668 bytes with gzip at level 9. Both revisions precede the source query changes in #550.
+
+All 3,048 static fixture comparisons matched, including 1,360 standard, 800 hillshade and 888 raster cases.
+
+Build the two modules with the Cargo command above, then run the following from the candidate checkout. Use the Berlin assets and glyph fallbacks described above for `REPLAY_ASSETS`. The static comparison uses the GL JS render fixtures pinned by `scripts/fetch-fixtures.sh`.
+
+```sh
+node scripts/compare-wasm.ts "$BASE_WASM" "$CANDIDATE_WASM" --fixtures fixtures/render
+node docs/measurements/map-session/frame-updates.mjs "$BASE_WASM" "$CANDIDATE_WASM"
+for mode in check time time time; do
+  node docs/measurements/map-session/pan-picking.mjs "$BASE_WASM" "$CANDIDATE_WASM" "$REPLAY_ASSETS" "$mode"
+done
+```
