@@ -931,10 +931,11 @@ pub(super) fn draw_textured_quad<const N: usize>(
             let dist = match tex {
                 Tex::Image(_) => {
                     let (level, wf, hf) = img_level.unwrap();
-                    let Some(c) = x4::sample_icon(level, f32x4_div(v[0], wf), f32x4_div(v[1], hf), k) else {
-                        return x4::Shaded { draw: k.zero, c: [k.zero; 4], uniform: None };
-                    };
-                    c[3]
+                    match x4::sample_icon(level, f32x4_div(v[0], wf), f32x4_div(v[1], hf), k) {
+                        Some(c) => c[3],
+                        // A zero SDF sample still contributes when large halo blur pushes `cutoff <= 0`.
+                        None => k.zero,
+                    }
                 }
                 Tex::Glyph(g) => sample_glyph4(g, &v),
             };
