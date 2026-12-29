@@ -425,6 +425,29 @@ mod tests {
     }
 
     #[test]
+    fn quad_chains_match_the_general_scan_across_clips_and_ties() {
+        let mut scan = Scan::default();
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let clip = [1, 1, 8, 8];
+        // All vertical orderings, including horizontal edges and switches on
+        // clipped rows. The x coordinates allow the chains to cross.
+        let ys = [-1., 0.5, 1.5, 2., 4.5, 6., 7.5, 9.];
+        for code in 0..8usize.pow(4) {
+            let points = std::array::from_fn::<_, 4, _>(|i| [[2.5, 9., 5.5, 0.][i], ys[(code >> (3 * i)) & 7]]);
+            for mut edges in [[[0, 1], [1, 2], [2, 3], [3, 0]], [[1, 0], [2, 1], [3, 2], [0, 3]]] {
+                actual.clear();
+                expected.clear();
+                assert!(scan.runs(clip, &points, &edges, |y, l, r, n| actual.push((y, l, r, n))));
+                // Keep the same directed edges but bypass the ordered-quad path.
+                edges.swap(1, 2);
+                assert!(scan.runs(clip, &points, &edges, |y, l, r, n| expected.push((y, l, r, n))));
+                assert_eq!(actual, expected, "{points:?} {edges:?}");
+            }
+        }
+    }
+
+    #[test]
     fn scan_batches_track_crossings_expirations_and_gaps() {
         // Two strips cross while all four edges stay active. A third starts
         // as the first ends, then the last rectangle follows a gap.

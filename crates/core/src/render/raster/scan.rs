@@ -319,6 +319,67 @@ fn exact_edge_products(points: &[[f64; 2]]) -> bool {
 }
 
 impl Scan {
+    // A directed quad whose opposite vertices are top and bottom is two
+    // monotone chains. Each chain changes edge at most once. Keep the same
+    // pixel-center tests as the general sweep, even when the chains cross.
+    #[inline]
+    fn quad(
+        clip: [usize; 4],
+        p: &[[f64; 2]],
+        outline: &[[u32; 2]],
+        f: &mut impl FnMut(usize, usize, usize, usize),
+    ) -> bool {
+        let [a, b, c, d, ..] = p else { return false };
+        // simple_ring_outline emits either orientation in vertex order.
+        let (b, d) = match outline {
+            [[0, 1], [1, 2], [2, 3], [3, 0]] => (b, d),
+            [[1, 0], [2, 1], [3, 2], [0, 3]] => (d, b),
+            _ => return false,
+        };
+        // Rotate the directed cycle so that a and c bound both middle vertices in y.
+        let (a, b, c, d) = if a[1] <= c[1] { (a, b, c, d) } else { (c, d, a, b) };
+        let (a, b, c, d) = if b[1] <= a[1] && d[1] >= c[1] {
+            (b, c, d, a)
+        } else if d[1] <= a[1] && b[1] >= c[1] {
+            (d, a, b, c)
+        } else if (a[1]..=c[1]).contains(&b[1]) && (a[1]..=c[1]).contains(&d[1]) {
+            (a, b, c, d)
+        } else {
+            return false;
+        };
+        let [lo, top, hi, bottom] = clip.map(|x| x as i64);
+        let row = |p: &[f64; 2]| ((p[1] - 0.5).floor() as i64 + 1).max(top).min(bottom);
+        let mut y = row(a);
+        let end = row(c);
+        if y >= end {
+            return true;
+        }
+        let (r, l) = (row(b), row(d));
+        let mut left = edge_of(*d, *a);
+        let mut right = edge_of(*a, *b);
+        loop {
+            if y == l {
+                left = edge_of(*c, *d);
+            }
+            if y == r {
+                right = edge_of(*b, *c);
+            }
+            let stop = (if y < l { l } else { end }).min(if y < r { r } else { end });
+            while y < stop {
+                let cy = y as f64 + 0.5;
+                let x0 = edge_cut_inv(lo, hi, left.0[0], left.2, left.3, left.1 * (cy - left.0[1]));
+                let x1 = edge_cut_inv(lo, hi, right.0[0], right.2, right.3, right.1 * (cy - right.0[1]));
+                if x0 < x1 {
+                    f(y as usize, x0 as usize, x1 as usize, 1);
+                }
+                y += 1;
+            }
+            if y == end {
+                return true;
+            }
+        }
+    }
+
     /// Calls `f(y, x0, x1, count)` for the pixels of each row that the triangles behind `outline` cover:
     /// `Setup::runs` of each of them, with the number of covering triangles. `outline` is
     /// `triangle_outline` of triangles with corners `p`, which wind around their interior
@@ -350,6 +411,9 @@ impl Scan {
                 }
                 break;
             }
+        }
+        if outline.len() == 4 && Self::quad(clip, p, outline, &mut f) {
+            return true;
         }
         self.edges.clear();
         let (lo, hi) = (clip[0] as i64, clip[2] as i64);
