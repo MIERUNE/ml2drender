@@ -137,21 +137,18 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 
 | Option | Default | Description |
 |---|---|---|
-| `onInvalidate` | unset | WASM only. Opt into partial non-tiled views while resources load. Schedule a redraw in this callback, including when the camera is stationary. Check `renderer.isLoading` on each frame. After a successful style or layer edit, notifications and queued errors apply only to URLs the current view still needs. Use a persistent renderer per camera with `cache: { ttlMs: Infinity, tiles: "lru" }`. Tile renders still wait for all resources. |
-| `onError` | unset | WASM only. Receive background resource failures in progressive mode. Without this callback, the next progressive render rejects with the first relevant error. |
-| `symbolFadeDuration` | `0` | WASM only. Fade labels and icons between non-tiled views, in milliseconds. Use one persistent renderer per camera with a positive cache TTL. Draw sequentially and request another frame while `renderer.isFading` is true. The first view is settled. Rendering a tile or expiring the cache resets the history. |
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| ArrayBuffer \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Any other value rejects the render with a `TypeError`. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
 | `onResourceError` | unset (sessions: `console.warn`) | `({ url, kind, message }) => void`. Receives each downloaded resource that could not be read, such as an HTML page served instead of a tile. The map is still drawn, as if the resource were empty or missing. Throw to fail the renders that wait for it. Not called for `null` or for downloads that failed. |
 | `sourceFilters` | none | Filters of vector and GeoJSON sources by source ID, evaluated independently of each layer's filter. See [Filtering a source](#filtering-a-source). |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `imageDecoder` | `'auto'` | `@ml2drender/wasm` only. Who decodes WebP and JPEG raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG raster tiles and image sources, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, non-RGB `VideoFrame` formats, and images the browser rejects use WASM in every mode. Other elevation tiles (PNG, JPEG, lossy or extended WebP) and sprites always do. |
-| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session, or a renderer with `onInvalidate`, keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
+| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
 | `cache.clock` | `performance.now` | Current time in milliseconds, for resource ages and retry delays. It is separate from the `nowMs` of a render. Inject one to test expiration. |
 | `cache.reuseStyle` | `false` without an explicit cache | Wasm only. Reuse up to four compiled styles per instance within an estimated 32 MiB, including exact JSON keys and inline GeoJSON indexes. An explicit cache enables this within its own budget. Set `false` to opt out for a particular renderer. |
 | `cache.shared` | none | Wasm only, with `ttlMs: 0`. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. |
 | `shared.preloadGlyphs(glyphs, { font, codepoints }, pbf)` | | Add characters to a cache from `createCache()` before text needs them. Choose the set yourself, such as those that earlier draws of the area used. Those absent from the PBF count as missing from the font. |
 | `cache.reuseSprites` | `true` | Wasm only, with `cache.shared`. Set `false` when the loader serves request-specific images under a fixed sprite URL. |
-| `overlapGlyphs` | `false` | Wasm only. In blocking draws, start glyph requests while slower sources are loading. With `onInvalidate`, start dependent tile and glyph requests between draws. The browser demo enables this. Progressive `MapSession` views do this automatically. |
+| `overlapGlyphs` | `false` | Wasm only. In blocking draws, start glyph requests while slower sources are loading. The browser demo enables this. Progressive `MapSession` views do this automatically. |
 | `localIdeographFontFamily` | `false` (sessions: `'sans-serif'`) | Wasm only. A CSS font family to draw Chinese, Japanese and Korean characters with the device's fonts, as GL JS does by default. Sessions with `loadGlyphs` default to `false`. Pass `false` to always use the style's glyphs. It avoids most glyph requests on such maps, but the picture depends on the device. Hosts without `OffscreenCanvas` keep downloading. |
 | `localIdeographLang` | page or browser language | Language tag for regional shapes of those characters, such as `'ja'`. |
 | `loadGlyphs` | none | Wasm only. `(requests, signal)` receives the missing characters of a draw as `{ font, codepoints }[]` and returns one glyph PBF (or `null`) for each, in the same order. Without it, glyphs come from `loadResource` in ranges of 256 characters. |
@@ -266,6 +263,8 @@ await update({ style, view, globalState: { selectedId } });
   as does an update that starts a new renderer.
   The globe's `atmosphere-blend` (0.8 if `sky` omits it) and the light position transition the same way.
   Feature state applies at once, as in MapLibre GL JS.
+- `symbolFadeDuration` (Wasm only, default `0`) fades labels and icons between views, in milliseconds. It requires
+  a positive cache TTL. The first view is settled. Render again while `frame.needsRedraw` is true.
 - A Wasm session draws what has loaded and notifies subscribers as more arrives. `frame.isLoading` tells such
   a frame from a complete one. Only `needsRedraw` requests a follow-up animation frame. Omitting `nowMs` uses the current time.
   After the first draw of a revision, downloads can advance between frames. For example, the session can
@@ -275,7 +274,7 @@ await update({ style, view, globalState: { selectedId } });
   download completes, use the browser's HTTP cache or cache responses in `loadResource`.
   Pass `progressive: false` for a single complete picture, such as an export. `render` then waits for every
   resource, so a view that keeps changing overtakes each frame before it is ready, and paint changes at once
-  unless you pass `nowMs`. This is also the default with a cache `onInvalidate` does not support. Native sessions always wait.
+  unless you pass `nowMs`. This is also the default with `cache.ttlMs: 0` or a `cache.tiles` other than `"lru"`. Native sessions always wait.
   A failed download goes to the session's `onError` option (`console.error` by default). The session
   keeps drawing what has loaded with `frame.isLoading` set. Later renders request the resource again,
   at first after a second and then after a delay that doubles up to a minute. Return `null` from `loadResource` for a tile that does not exist.
@@ -682,12 +681,34 @@ expired feature index throws. A throwing draw leaves the previous index active.
 The default session skips indexing. Enabling it retains all attributes of vector
 source layers used by circles, fills, lines or symbols and records geometry for each outstanding frame.
 
-### Updating a style
+### Drawing variants of a style
 
-Use `await renderer.editLayers(edits)` to apply paint, layout, filter and zoom changes together.
-If validation fails, the entire batch is rejected. Changes survive cache expiry on both backends.
-When the renderer needs a new core, it restores the latest values in at most one batch.
-Use `await renderer.setStyle(style)` to replace the style and start from its declarations.
+A `MapRenderer` makes independent images of one style. To draw variants of it, read `global-state` in paint
+properties, layout properties or filters, and pass `globalState` to each render. Tiles are reused.
+
+```ts
+const renderer = await MapRenderer.init({
+  ...style,
+  state: { building: { default: '#ddd' } },
+  layers: style.layers.map((layer) => layer.id === 'building' && layer.type === 'fill'
+    ? { ...layer, paint: { ...layer.paint, 'fill-color': ['global-state', 'building'] } }
+    : layer),
+});
+await renderer.renderView(view, { globalState: { building: '#c96' } });
+await renderer.renderView(view, { globalState: { building: '#69c' } });
+```
+
+For other changes, such as different layers or sources, create another renderer. For a map on screen, use
+a [session](#declarative-map-sessions): it accepts a new style at any time, draws while resources load and
+animates changes.
+
+These members of `MapRenderer` are deprecated and will be removed in 2.0:
+
+| Deprecated | Use instead |
+|---|---|
+| `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter`, `setLayerZoomRange` | `globalState`, another renderer, or a session |
+| `setStyle` | Another renderer, or a session |
+| `onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading`, `isFading` | A session. Sessions do not draw [projected CRSs](#rendererprojectedcrs) yet. |
 
 ### Keep an overlay across base style changes
 

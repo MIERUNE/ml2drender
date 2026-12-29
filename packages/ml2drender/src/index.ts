@@ -136,7 +136,8 @@ export interface InitOptions extends CommonInitOptions {
   /** Snapshot local graphemes at init. Requires a font-faces build. */
   localGlyphs?: readonly LocalGlyph[];
   /** Fade text and icons between sequential non-tiled views over this many milliseconds.
-   * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true. */
+   * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true.
+   * @deprecated Animate a map with {@link createMapSession}, which has the same option. */
   symbolFadeDuration?: number;
   /** Opt into progressive non-tiled views. Redraw on notification to pick up
    * loaded resources or receive a background error. Glyphs that arrive close
@@ -145,10 +146,12 @@ export interface InitOptions extends CommonInitOptions {
    * editLayers succeeds, only URLs still needed by the current view can
    * trigger notifications or surface queued errors.
    * Requires retained tiles and a positive TTL. Use one renderer per camera
-   * and draw sequentially. */
+   * and draw sequentially.
+   * @deprecated Draw a map as it loads with {@link createMapSession}. */
   onInvalidate?: () => void;
   /** Receive background resource-fetch failures triggered in `onInvalidate` mode immediately,
-   * instead of surfacing them on the next `renderView()` call. */
+   * instead of surfacing them on the next `renderView()` call.
+   * @deprecated Draw a map as it loads with {@link createMapSession}, which has the same option. */
   onError?: (error: unknown) => void;
 }
 
@@ -185,10 +188,12 @@ export class MapRenderer extends BaseMapRenderer {
     this.backend = backend;
   }
 
-  /** Whether the last completed view needs another render to advance symbol or raster fades. */
+  /** Whether the last completed view needs another render to advance symbol or raster fades.
+   * @deprecated Animate a map with {@link createMapSession} and read `needsRedraw` of its frames. */
   get isFading(): boolean { return this.backend.isFading; }
 
-  /** Whether the last rendered view was missing resources. */
+  /** Whether the last rendered view was missing resources.
+   * @deprecated Draw a map as it loads with {@link createMapSession} and read `isLoading` of its frames. */
   get isLoading(): boolean { return this.backend.isLoading; }
 
   /** @internal Browser experiment. Use the logical view for unsupported cameras or older Wasm builds. */
@@ -291,7 +296,10 @@ async function createBackend(
 export type RetryPolicy = 'backoff' | 'manual';
 
 /** Options for a declarative map session. */
-export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & SnapshotOptions & {
+export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError' | 'symbolFadeDuration'> & SnapshotOptions & {
+  /** Fade text and icons between views over this many milliseconds. Default: 0 (static).
+   * Requires a positive cache TTL. Render again while `needsRedraw` of the frame is true. */
+  symbolFadeDuration?: number;
   /** Draw what has loaded and notify subscribers when more arrives. After the first draw,
    * dependent downloads can start between frames, even while the host waits to redraw.
    * Set it to `false` for a single complete picture, such as an export. Then `render()`
