@@ -1,6 +1,8 @@
 //! Line layers: port of MapLibre's `LineBucket.addLine` geometry and the `line` shader.
 
 mod atlas;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod proptests;
 mod style;
 mod tessellate;
 mod thin;
