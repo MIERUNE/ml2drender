@@ -92,22 +92,30 @@ impl GridIndex {
         }
     }
 
-    fn cells(&self, x1: f64, y1: f64, x2: f64, y2: f64) -> impl Iterator<Item = usize> + use<> {
-        let cx = |x: f64, s: f64, n: usize| ((x * s).floor().max(0.0) as usize).min(n - 1);
-        let (cx1, cy1) = (cx(x1, self.x_scale, self.x_cells), cx(y1, self.y_scale, self.y_cells));
-        let (cx2, cy2) = (cx(x2, self.x_scale, self.x_cells), cx(y2, self.y_scale, self.y_cells));
-        let n = self.x_cells;
-        (cx1..=cx2).flat_map(move |x| (cy1..=cy2).map(move |y| n * y + x))
+    #[inline(always)]
+    fn cell_range(&self, x1: f64, y1: f64, x2: f64, y2: f64) -> (usize, usize, usize, usize) {
+        let clamp = |x: f64, s: f64, n: usize| ((x * s).floor().max(0.0) as usize).min(n - 1);
+        (
+            clamp(x1, self.x_scale, self.x_cells),
+            clamp(y1, self.y_scale, self.y_cells),
+            clamp(x2, self.x_scale, self.x_cells),
+            clamp(y2, self.y_scale, self.y_cells),
+        )
     }
 
     pub fn insert(&mut self, mode: Overlap, group: u32, b: [f64; 4]) {
         let uid = self.boxes.len() as u32;
-        for c in self.cells(b[0], b[1], b[2], b[3]) {
-            let cell = &mut self.box_cells[c];
-            if cell.is_empty() {
-                self.dirty_box_cells.push(c);
+        let (cx1, cy1, cx2, cy2) = self.cell_range(b[0], b[1], b[2], b[3]);
+        let n = self.x_cells;
+        for cx in cx1..=cx2 {
+            for cy in cy1..=cy2 {
+                let c = cy * n + cx;
+                let cell = &mut self.box_cells[c];
+                if cell.is_empty() {
+                    self.dirty_box_cells.push(c);
+                }
+                cell.push(uid);
             }
-            cell.push(uid);
         }
         self.boxes.push((b, mode, group));
         #[cfg(feature = "label-reports")]
@@ -116,12 +124,17 @@ impl GridIndex {
 
     pub fn insert_circle(&mut self, mode: Overlap, group: u32, x: f64, y: f64, r: f64) {
         let uid = self.circles.len() as u32;
-        for c in self.cells(x - r, y - r, x + r, y + r) {
-            let cell = &mut self.circle_cells[c];
-            if cell.is_empty() {
-                self.dirty_circle_cells.push(c);
+        let (cx1, cy1, cx2, cy2) = self.cell_range(x - r, y - r, x + r, y + r);
+        let n = self.x_cells;
+        for cx in cx1..=cx2 {
+            for cy in cy1..=cy2 {
+                let c = cy * n + cx;
+                let cell = &mut self.circle_cells[c];
+                if cell.is_empty() {
+                    self.dirty_circle_cells.push(c);
+                }
+                cell.push(uid);
             }
-            cell.push(uid);
         }
         self.circles.push(([x, y, r], mode, group));
         #[cfg(feature = "label-reports")]
@@ -146,36 +159,46 @@ impl GridIndex {
         if !has_boxes && !has_circles {
             return false;
         }
+        let (cx1, cy1, cx2, cy2) = self.cell_range(x1, y1, x2, y2);
+        let n = self.x_cells;
         let eps = 1e-6;
-        for cell in self.cells(x1, y1, x2, y2) {
-            if has_boxes {
-                for &uid in &self.box_cells[cell] {
-                    let uid = uid as usize;
-                    let (o, key, g) = self.boxes[uid];
-                    if x1 <= o[2] + eps
-                        && y1 <= o[3] + eps
-                        && x2 >= o[0] - eps
-                        && y2 >= o[1] - eps
-                        && (group == 0 || g == group)
-                        && !overlap_allowed(mode, key)
-                    {
-                        #[cfg(feature = "label-reports")]
-                        self.trace.hit_box(uid);
-                        return true;
+        if has_boxes {
+            let boxes = &self.boxes;
+            for cy in cy1..=cy2 {
+                let row = cy * n;
+                for cx in cx1..=cx2 {
+                    for &uid in &self.box_cells[row + cx] {
+                        let (o, key, g) = boxes[uid as usize];
+                        if x1 <= o[2] + eps
+                            && y1 <= o[3] + eps
+                            && x2 >= o[0] - eps
+                            && y2 >= o[1] - eps
+                            && (group == 0 || g == group)
+                            && !overlap_allowed(mode, key)
+                        {
+                            #[cfg(feature = "label-reports")]
+                            self.trace.hit_box(uid as usize);
+                            return true;
+                        }
                     }
                 }
             }
-            if has_circles {
-                for &uid in &self.circle_cells[cell] {
-                    let uid = uid as usize;
-                    let (c, key, g) = self.circles[uid];
-                    if circle_and_rect(c[0], c[1], c[2], x1, y1, x2, y2)
-                        && (group == 0 || g == group)
-                        && !overlap_allowed(mode, key)
-                    {
-                        #[cfg(feature = "label-reports")]
-                        self.trace.hit_circle(uid);
-                        return true;
+        }
+        if has_circles {
+            let circles = &self.circles;
+            for cy in cy1..=cy2 {
+                let row = cy * n;
+                for cx in cx1..=cx2 {
+                    for &uid in &self.circle_cells[row + cx] {
+                        let (c, key, g) = circles[uid as usize];
+                        if circle_and_rect(c[0], c[1], c[2], x1, y1, x2, y2)
+                            && (group == 0 || g == group)
+                            && !overlap_allowed(mode, key)
+                        {
+                            #[cfg(feature = "label-reports")]
+                            self.trace.hit_circle(uid as usize);
+                            return true;
+                        }
                     }
                 }
             }
@@ -193,30 +216,40 @@ impl GridIndex {
         if !has_boxes && !has_circles {
             return false;
         }
-        for cell in self.cells(x1, y1, x2, y2) {
-            if has_boxes {
-                for &uid in &self.box_cells[cell] {
-                    let uid = uid as usize;
-                    let (o, key, g) = self.boxes[uid];
-                    if circle_and_rect(x, y, r, o[0], o[1], o[2], o[3])
-                        && (group == 0 || g == group)
-                        && !overlap_allowed(mode, key)
-                    {
-                        #[cfg(feature = "label-reports")]
-                        self.trace.hit_box(uid);
-                        return true;
+        let (cx1, cy1, cx2, cy2) = self.cell_range(x1, y1, x2, y2);
+        let n = self.x_cells;
+        if has_boxes {
+            let boxes = &self.boxes;
+            for cy in cy1..=cy2 {
+                let row = cy * n;
+                for cx in cx1..=cx2 {
+                    for &uid in &self.box_cells[row + cx] {
+                        let (o, key, g) = boxes[uid as usize];
+                        if circle_and_rect(x, y, r, o[0], o[1], o[2], o[3])
+                            && (group == 0 || g == group)
+                            && !overlap_allowed(mode, key)
+                        {
+                            #[cfg(feature = "label-reports")]
+                            self.trace.hit_box(uid as usize);
+                            return true;
+                        }
                     }
                 }
             }
-            if has_circles {
-                for &uid in &self.circle_cells[cell] {
-                    let uid = uid as usize;
-                    let (c, key, g) = self.circles[uid];
-                    let (dx, dy, rr) = (x - c[0], y - c[1], r + c[2]);
-                    if rr * rr > dx * dx + dy * dy && (group == 0 || g == group) && !overlap_allowed(mode, key) {
-                        #[cfg(feature = "label-reports")]
-                        self.trace.hit_circle(uid);
-                        return true;
+        }
+        if has_circles {
+            let circles = &self.circles;
+            for cy in cy1..=cy2 {
+                let row = cy * n;
+                for cx in cx1..=cx2 {
+                    for &uid in &self.circle_cells[row + cx] {
+                        let (c, key, g) = circles[uid as usize];
+                        let (dx, dy, rr) = (x - c[0], y - c[1], r + c[2]);
+                        if rr * rr > dx * dx + dy * dy && (group == 0 || g == group) && !overlap_allowed(mode, key) {
+                            #[cfg(feature = "label-reports")]
+                            self.trace.hit_circle(uid as usize);
+                            return true;
+                        }
                     }
                 }
             }
@@ -376,16 +409,19 @@ impl TileProjection {
     }
 
     /// Tile units → world CSS px.
+    #[inline(always)]
     fn world(&self, p: P) -> P {
         [self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale]
     }
 
     /// Whether a tile point is on the map (see `Transform::in_domain`).
+    #[inline(always)]
     pub fn in_domain(&self, p: P) -> bool {
         self.transform.in_domain(self.world(p))
     }
 
     /// Tile units → CSS px of the collision grid.
+    #[inline(always)]
     pub fn project(&self, p: P) -> P {
         let s = self.transform.world_to_screen(self.world(p));
         let r = self.transform.pixel_ratio;
@@ -393,6 +429,7 @@ impl TileProjection {
     }
 
     /// On a globe: `(dist_ratio, perspective_ratio, occluded, pitched_correction)` at tile point `p`.
+    #[inline(always)]
     fn globe_perspective(&self, p: P) -> Option<(f64, f64, bool, f64)> {
         let warp = self.transform.warp().filter(|w| w.is_globe())?;
         let w = self.world(p);
@@ -689,12 +726,13 @@ pub fn place(
         }
         ts.populate = false;
     }
+    let has_seen = !seen.is_empty();
     for li in (0..layers.len()).rev() {
         let Some((_, parts)) = &plans[li] else { continue };
         for &(_, bi, start, end) in parts {
             let p = placers.entry((li, bi)).or_insert_with(|| placer(li, bi));
             for i in p.order(start, end) {
-                if !seen.contains(&(li, bi, i)) {
+                if !has_seen || !seen.contains(&(li, bi, i)) {
                     let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
                     let query = queries.get_mut(li).map(|b| &mut b[bi]);
                     #[cfg(feature = "label-reports")]
@@ -1596,5 +1634,16 @@ mod tests {
         grid.insert_circle(Overlap::Never, 0, 20.0, 20.0, 6.0);
         assert!(grid.hit_test([18.0, 18.0, 22.0, 22.0], Overlap::Never, 0));
         assert!(grid.dirty_box_cells.is_empty() && !grid.dirty_circle_cells.is_empty());
+
+        // Mixed boxes + circles spanning multiple cells across distinct groups.
+        grid.insert(Overlap::Never, 1, [60.0, 60.0, 130.0, 110.0]);
+        grid.insert_circle(Overlap::Never, 2, 160.0, 160.0, 20.0);
+        assert!(grid.hit_test([125.0, 105.0, 140.0, 120.0], Overlap::Never, 1));
+        assert!(!grid.hit_test([125.0, 105.0, 140.0, 120.0], Overlap::Never, 2));
+        assert!(grid.hit_test([142.0, 142.0, 150.0, 150.0], Overlap::Never, 2));
+        assert!(grid.hit_test_circle(135.0, 115.0, 10.0, Overlap::Never, 1));
+        assert!(!grid.hit_test_circle(135.0, 115.0, 10.0, Overlap::Never, 2));
+        assert!(grid.hit_test_circle(185.0, 160.0, 6.0, Overlap::Never, 2));
+        assert!(!grid.hit_test_circle(188.0, 160.0, 6.0, Overlap::Never, 2));
     }
 }
