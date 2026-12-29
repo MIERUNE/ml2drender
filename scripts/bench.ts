@@ -310,6 +310,8 @@ const cases: Case[] = tileGrids ? [
   {name: 'globe world pole z-0.5 (reuse)', style: 'globe', view: globePoleView, then: Array<View>(4).fill(globePoleView)},
   {name: 'globe translucent fills z1', style: 'globe-fill', view: globeFillView},
   {name: 'globe translucent fills z1 (reuse)', style: 'globe-fill', view: globeFillView, then: Array<View>(4).fill(globeFillView)},
+  {name: 'raster 1:1', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256}},
+  {name: 'raster 1:1, four clipped tiles', style: 'satellite', view: {center: terrain, zoom: 11, width: 384, height: 384}},
   // One raster tile; its margin reaches the other three.
   {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}},
   // The same in NAD83 Conus Albers: 128 px (3.7 km) inside the tile (7.9 km), and 3.7 km more each side.
