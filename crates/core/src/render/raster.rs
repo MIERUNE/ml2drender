@@ -13,6 +13,12 @@ use std::ops::Range;
 pub use blend::round;
 #[cfg(any(test, simd))]
 pub(super) use blend::unpremultiply;
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    target_arch = "x86_64",
+    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+))]
+pub(super) use blend::unpremultiply_pixel;
 use blend::unpremultiply_slice;
 pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
 pub use mask::{BitSet, Mask};
@@ -635,6 +641,26 @@ mod tests {
             let mut expected = t.px.clone();
             unpremultiply(&mut expected);
             assert_eq!(t.into_unpremultiplied(), expected.into_flattened());
+        }
+    }
+
+    #[test]
+    fn unpremultiply_matches_scalar_for_every_partial_alpha_mask() {
+        for mask in 0..=u16::MAX {
+            let mut pixels = std::array::from_fn::<_, 16, _>(|i| {
+                let a = if mask & (1 << i) != 0 {
+                    33 + i as u8 * 13
+                } else if i & 1 == 0 {
+                    0
+                } else {
+                    255
+                };
+                [i as u8, 80, 175, a]
+            });
+            let mut expected = pixels;
+            unpremultiply(&mut expected);
+            unpremultiply_slice(&mut pixels);
+            assert_eq!(pixels, expected, "mask {mask:#06x}");
         }
     }
 
