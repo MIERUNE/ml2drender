@@ -269,6 +269,16 @@ impl Geometry {
         (&flat.points, &flat.offsets)
     }
 
+    /// A query snapshot can outlive the tile. Copy just this feature's paths
+    /// without keeping the packed commands for the whole layer alive.
+    pub(crate) fn detached(&self) -> Self {
+        let (points, offsets) = self.parts();
+        match (points, offsets) {
+            ([point], []) => Self::Point(*point),
+            _ => Self::Ready(FlatPaths { points: points.into(), offsets: offsets.into() }),
+        }
+    }
+
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &[[i32; 2]]> {
         let (points, offsets) = self.parts();
         FlatPaths::parts(points, offsets)
@@ -1151,6 +1161,14 @@ mod tests {
     }
 
     #[test]
+    fn detached_geometry_preserves_path_boundaries() {
+        let single = Geometry::from_paths(vec![vec![[1, 2]]]);
+        assert!(matches!(single.detached(), Geometry::Point([1, 2])));
+        let multipart = Geometry::from_paths(vec![vec![], vec![[1, 2]], vec![]]);
+        assert_eq!(multipart.detached().to_vec(), multipart.to_vec());
+    }
+
+    #[test]
     fn inline_points_do_not_shift_packed_neighbors() {
         let features = [vec![vec![[1, 2]], vec![[3, 4]]], vec![vec![[-65, 128]]], vec![vec![[5, 6]], vec![[7, 8]]]]
             .map(|paths| Feature {
@@ -1180,6 +1198,9 @@ mod tests {
         let sliced = slice_layer(&decoded[0], parent, child, true);
         assert!(matches!(sliced.features[1].geometry, Geometry::Point([-260, 512])));
         for (expected, actual) in layer.features.iter().zip(output) {
+            let detached = actual.geometry.detached();
+            assert!(!matches!(detached, Geometry::Packed(_)));
+            assert!(expected.geometry.iter().eq(detached.iter()));
             assert!(expected.geometry.iter().eq(actual.geometry.iter()));
         }
     }
