@@ -425,6 +425,39 @@ mod tests {
     }
 
     #[test]
+    fn scan_batches_track_crossings_expirations_and_gaps() {
+        // Two strips cross while all four edges stay active. A third starts
+        // as the first ends, then the last rectangle follows a gap.
+        let strips = [(0, 6, 0, 1), (0, 7, 6, -1), (6, 8, 7, 0), (10, 12, 3, 0)];
+        let mut points = Vec::new();
+        let mut outline = Vec::new();
+        for (top, bottom, x, slope) in strips {
+            let x1 = (x + slope * (bottom - top)) as f64;
+            let (x, top, bottom) = (x as f64, top as f64, bottom as f64);
+            let i = points.len() as u32;
+            points.extend([[x, top], [x + 3., top], [x1 + 3., bottom], [x1, bottom]]);
+            outline.extend([[i, i + 1], [i + 1, i + 2], [i + 2, i + 3], [i + 3, i]]);
+        }
+        let mut pixels = [[0; 10]; 12];
+        assert!(Scan::default().runs([0, 0, 10, 12], &points, &outline, |y, left, right, count| {
+            pixels[y][left..right].fill(count);
+        }));
+        for (y, row) in pixels.iter().enumerate() {
+            let y = y as i32;
+            for (x, &count) in row.iter().enumerate() {
+                let expected = strips
+                    .iter()
+                    .filter(|&&(top, bottom, start, slope)| {
+                        let left = start + slope * (y - top) + slope.min(0);
+                        (top..bottom).contains(&y) && (left..left + 3).contains(&(x as i32))
+                    })
+                    .count();
+                assert_eq!(count, expected, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
     fn gl_line_respects_target_clip() {
         let clip = [4, 5, 12, 11];
         let segments = [

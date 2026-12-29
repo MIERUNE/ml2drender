@@ -197,6 +197,35 @@ fn point_and_viewport_queries_preserve_paint_order_and_escaped_properties() {
 }
 
 #[test]
+fn constant_fills_keep_tile_order_and_skip_points() {
+    let square = |x| {
+        json!({"type":"Feature","properties":{"x":x},"geometry":{"type":"Polygon",
+        "coordinates":[[[x,-10],[x+10,-10],[x+10,10],[x,10],[x,-10]]]}})
+    };
+    let point = json!({"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}});
+    let mut style = json!({"version":8,"sources":{"s":{"type":"geojson","data":{
+        "type":"FeatureCollection","features":[point, square(-20), square(10)]}}},
+        "layers":[{"id":"area","type":"fill","source":"s","paint":{"fill-opacity":0.5}}]});
+    let draw = |style: &J, queryable: bool| {
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+        r.set_keep_buckets(false);
+        if queryable {
+            r.enable_feature_queries();
+        }
+        r.render().unwrap()
+    };
+    let both = draw(&style, false);
+    assert!(both == draw(&style, true));
+    let alpha = |pixels: &[u8], x: usize| pixels[(256 * 512 + x) * 4 + 3];
+    assert!(alpha(&both, 235) > 0 && alpha(&both, 277) > 0);
+    style["layers"][0]["filter"] = json!([">", ["get", "x"], 0]);
+    let filtered = draw(&style, false);
+    assert!(filtered == draw(&style, true));
+    assert_eq!(alpha(&filtered, 235), 0);
+    assert_eq!(alpha(&filtered, 277), alpha(&both, 277));
+}
+
+#[test]
 fn fill_queries_rebuild_constant_paint_buckets_on_opt_in() {
     let square = |id, x| {
         json!({"type":"Feature","id":id,"properties":{},"geometry":{"type":"Polygon",
