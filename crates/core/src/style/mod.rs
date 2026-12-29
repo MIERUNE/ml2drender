@@ -147,6 +147,7 @@ impl Style {
         &crate::symbol::is_supported_script
     }
 
+    #[cfg(test)]
     pub fn parse(json: J) -> Self {
         Self::parse_with_filters(json, Default::default()).expect("no source filters")
     }

@@ -416,6 +416,7 @@ export interface CoreState {
 /** A session captures the camera together with the pixels, before backend reuse. */
 export interface FrameOptions {
   nowMs?: number;
+  panOrigin?: ReadonlyView;
 }
 
 export interface ScreenCamera {

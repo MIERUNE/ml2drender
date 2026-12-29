@@ -1083,12 +1083,18 @@ impl LineBucket {
         let globe = transform.warp().filter(|w| w.is_globe());
         let world_range = if globe.is_none() { transform.warp().and_then(|w| w.world_range(&tf.tile)) } else { None };
         let px_scale = world_range.map(|_| EXTENT / ctx.tile_px(&tf.tile));
+        let transitioning = ctx.has_paint_transition(layer.index);
+        let const_dim = |key| {
+            (!transitioning && layer.paint(key).is_feature_constant())
+                .then(|| num(&ctx.paint(layer, key, None, &tf.tile)))
+        };
+        let const_width = shared.map(|p| p.width).or_else(|| const_dim(Paint::LineWidth));
+        let const_gap = shared.map(|p| p.gap).or_else(|| const_dim(Paint::LineGapWidth));
+        let const_offset = shared.map(|p| p.offset).or_else(|| const_dim(Paint::LineOffset));
         let dimensions = |f: &BucketFeature| {
-            let value = |key| num(&ctx.paint(layer, key, Some(f), &tf.tile));
-            let (width, gap, offset) = match shared {
-                Some(p) => (p.width, p.gap, p.offset),
-                None => (value(Paint::LineWidth), value(Paint::LineGapWidth), value(Paint::LineOffset)),
-            };
+            let width = const_width.unwrap_or_else(|| num(&ctx.paint(layer, Paint::LineWidth, Some(f), &tf.tile)));
+            let gap = const_gap.unwrap_or_else(|| num(&ctx.paint(layer, Paint::LineGapWidth, Some(f), &tf.tile)));
+            let offset = const_offset.unwrap_or_else(|| num(&ctx.paint(layer, Paint::LineOffset, Some(f), &tf.tile)));
             let half = if gap > 0. { gap / 2. + width } else { width / 2. };
             (if width > 0. { half * transform.pixel_ratio } else { 0. }, offset)
         };

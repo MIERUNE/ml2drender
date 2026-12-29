@@ -5,7 +5,7 @@ import { getFrameUpdate, recordUpdate } from './frame-update.ts';
 import type { MapOverlay } from './overlays.ts';
 import type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry } from './query.ts';
 import type {
-  DisplayFrame, MapFrame, MapSession, MapSnapshot, RevisionToken, SubmitOutcome,
+  DisplayFrame, MapFrame, MapSession, MapSnapshot, RenderHints, RevisionToken, SubmitOutcome,
 } from './session.ts';
 
 type ResourceLoader = NonNullable<InitOptions['loadResource']>;
@@ -57,7 +57,7 @@ export interface WorkerMapSession {
   readonly presented: WorkerPresentedMapStore;
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
   subscribe(invalidate: () => void): () => void;
-  render(nowMs?: number): Promise<MapFrame | undefined>;
+  render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined>;
   presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
   present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
   /** Detach listeners, reject pending RPCs, and notify the worker to dispose its session.
@@ -122,7 +122,7 @@ interface WireFrame {
 type HostMessage =
   | { readonly type: 'init'; readonly hasHostLoader: boolean }
   | { readonly type: 'submit'; readonly id: number; readonly snapshot: MapSnapshot }
-  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number }
+  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints }
   | { readonly type: 'present'; readonly sequence: number }
   | { readonly type: 'project'; readonly id: number; readonly sequence: number; readonly lngLat: readonly [number, number] }
   | { readonly type: 'unproject'; readonly id: number; readonly sequence: number; readonly point: readonly [number, number] }
@@ -470,9 +470,9 @@ export function createWorkerSession(
       if (!disposed) listeners.add(fn);
       return () => { listeners.delete(fn); };
     },
-    render(nowMs) {
+    render(nowMs, hints) {
       if (disposed) return Promise.resolve(undefined);
-      return rpc<MapFrame | undefined>(id => send({ type: 'render', id, nowMs }));
+      return rpc<MapFrame | undefined>(id => send({ type: 'render', id, nowMs, hints }));
     },
     presentFrame,
     present(frame, draw) {
@@ -607,7 +607,7 @@ export function serveWorkerSession(
       }
       case 'render': {
         const s = ensureSession(false);
-        void s.render(msg.nowMs).then(
+        void s.render(msg.nowMs, msg.hints).then(
           frame => {
             if (disposed) return;
             if (!frame) {
