@@ -1101,10 +1101,14 @@ impl Renderer {
         let mut stop = self.style.layers.len();
         let mut geometry = false;
         for (i, layer) in self.style.layers.iter().enumerate() {
-            // A hidden symbol may still be fading out at this zoom.
             let symbol = layer.layer_type() == &LayerType::Symbol;
-            if !(symbol && progressive) && layer.is_hidden(&vis_ctx) {
-                continue;
+            if layer.is_hidden(&vis_ctx) {
+                // The labels of a symbol layer hidden at this zoom may still be fading out.
+                let fading = symbol
+                    && self.fades.as_ref().is_some_and(|fades| fades.has_labels(layer.layout_zoom_group_index()));
+                if !fading {
+                    continue;
+                }
             }
             if symbol {
                 stop = stop.min(i);
