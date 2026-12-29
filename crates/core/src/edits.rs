@@ -516,7 +516,9 @@ impl Renderer {
         let index = Rc::make_mut(index);
         let dirty = index.commit_update(update);
         let mut patched: Vec<(crate::TileId, usize)> = Vec::new();
-        let mut all_dirty = dirty.had_removals() || dirty.changed_rows().is_empty() || dirty.changed_rows().len() > 8;
+        let mut all_dirty = dirty.had_removals()
+            || dirty.changed_rows().is_empty()
+            || dirty.changed_rows().len() > super::MAX_DIRTY_CHANGES;
         let vector_layers = source.vector_layers.get_mut();
         let tile_rows = source.geojson_tile_rows.get_mut();
         vector_layers.retain(|&(_, t, _), layers| {
@@ -525,9 +527,8 @@ impl Renderer {
             }
             if !all_dirty
                 && let Some(ordinals) = tile_rows.get(&t)
-                && let super::VectorLayers::Ready(rc) = layers
-                && let Some(vec) = Rc::get_mut(rc)
-                && let Some(layer) = vec.first_mut()
+                && let super::VectorLayers::Ready(arc) = layers
+                && let Some(layer) = std::sync::Arc::make_mut(arc).first_mut()
                 && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
             {
                 return true;

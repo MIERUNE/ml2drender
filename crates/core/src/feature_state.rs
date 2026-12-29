@@ -7,8 +7,9 @@ use serde_json::Value as J;
 /// Source, source layer and feature ID.
 pub(crate) type FeatureStateKey = (String, Option<String>, String);
 
-/// More changed features than this redraw the whole frame.
-pub(crate) const MAX_DIRTY_STATES: usize = 8;
+/// More changed features or separate dirty rectangles than this redraw the whole frame.
+/// Each rectangle repeats per-layer work, so many small ones cost more than one full pass.
+pub(crate) const MAX_DIRTY_CHANGES: usize = 24;
 
 fn layer_feature_states_eq(
     a: &HashMap<String, std::sync::Arc<expression::Object>>,
@@ -260,7 +261,7 @@ impl Renderer {
             let diff = self
                 .retained_frame
                 .is_some()
-                .then(|| diff_feature_states(&self.feature_states, &HashMap::default(), MAX_DIRTY_STATES))
+                .then(|| diff_feature_states(&self.feature_states, &HashMap::default(), MAX_DIRTY_CHANGES))
                 .flatten();
             self.edit_feature_states(diff.as_deref(), |states| states.clear());
         }
@@ -295,7 +296,7 @@ impl Renderer {
                 .or_insert(state);
         }
         if self.retained_frame.is_some() {
-            let diff = diff_feature_states(&self.feature_states, &next, MAX_DIRTY_STATES);
+            let diff = diff_feature_states(&self.feature_states, &next, MAX_DIRTY_CHANGES);
             if diff.as_ref().is_none_or(|changed| !changed.is_empty()) {
                 self.edit_feature_states(diff.as_deref(), |states| *states = next);
             }
@@ -339,11 +340,11 @@ impl Renderer {
                     }
                 })
                 .map(|c| (c.source.to_owned(), c.layer.map(str::to_owned), c.id.clone()))
-                .take(MAX_DIRTY_STATES + 1)
+                .take(MAX_DIRTY_CHANGES + 1)
                 .collect();
             self.advance_feature_state();
             if !changed.is_empty() {
-                let few = (changed.len() <= MAX_DIRTY_STATES).then_some(&changed[..]);
+                let few = (changed.len() <= MAX_DIRTY_CHANGES).then_some(&changed[..]);
                 self.edit_feature_states(few, |states| {
                     for FeatureStateEntry { source, layer, id, state } in changes {
                         if let Some(state) = state {

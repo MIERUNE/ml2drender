@@ -508,14 +508,28 @@ export function recoverOverlays(
       // (e.g. a trap) must reject the request, even if it happened during validation.
       if (!(error instanceof Error)) throw error;
       if (field !== path && !error.message.startsWith('style error:')) throw error;
-      const retainable = prior && (overlay !== prior || sameBorrowed);
+      // A valid fallback can become invalid when the base switches source types.
+      // Check the fallback's own bindings, which may differ from the new ones.
+      let retainable = prior;
+      if (prior && !sameBorrowedSources(prior, prior, baseSources, prevBaseSources)) {
+        if (overlay === prior) {
+          retainable = undefined;
+        } else {
+          try {
+            checkStyle(backend, prior, baseSources, prior.style);
+          } catch (fallbackError) {
+            if (!(fallbackError instanceof Error) || !fallbackError.message.startsWith('style error:')) throw fallbackError;
+            retainable = undefined;
+          }
+        }
+      }
       failures.set(scope, { overlay, style: field === path ? undefined : { error, baseSources } });
       diagnostics.push(Object.freeze({
         code: 'invalid', scope, path: error instanceof OverlayError ? error.path : field,
         message: error.message, recovery: retainable ? 'retained' : 'omitted',
       }));
       if (!retainable) continue;
-      overlays.push(prior);
+      overlays.push(retainable);
     }
     indices.push(index);
   }

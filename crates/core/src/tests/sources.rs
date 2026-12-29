@@ -196,7 +196,7 @@ fn overzoom_keeps_shared_layers_and_exports() {
         let src = r.sources.get_mut("s").unwrap();
         src.all_layers = export;
         let data = ["land", "roads"].map(|name| mvt::Layer { name: name.into(), extent: 4096, features: vec![] });
-        src.tiles.insert(TileId { z: 1, x: 0, y: 0 }, Some(TileData::Vector(Rc::new(data.into()))));
+        src.tiles.insert(TileId { z: 1, x: 0, y: 0 }, Some(TileData::Vector(std::sync::Arc::new(data.into()))));
         let slice = r
             .tile_layers(&r.sources["s"])
             .into_iter()
@@ -239,7 +239,12 @@ fn overzoom_slices_are_shared_but_sources_and_children_are_distinct() {
                 geometry: mvt::Geometry::from_paths(vec![vec![[x, 3072]]]),
             }],
         };
-        renderer.sources.get_mut(id).unwrap().tiles.insert(parent, Some(TileData::Vector(Rc::new(vec![layer]))));
+        renderer
+            .sources
+            .get_mut(id)
+            .unwrap()
+            .tiles
+            .insert(parent, Some(TileData::Vector(std::sync::Arc::new(vec![layer]))));
     }
     let layers = |id: &str, tile: TileId| {
         renderer
