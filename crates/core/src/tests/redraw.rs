@@ -150,7 +150,7 @@ fn dirty_region_geojson_updates_match_fresh_renders_and_skip_cold_retention() {
         let mut r = Renderer::new(&make_style(opaque_bg, make_marker(stops[0][0], stops[0][1])), view).unwrap();
         // Cold render before any edit retains nothing (zero overhead).
         let first = r.render().unwrap();
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
         assert_eq!(
             first,
             Renderer::new(&make_style(opaque_bg, make_marker(stops[0][0], stops[0][1])), view)
@@ -163,12 +163,12 @@ fn dirty_region_geojson_updates_match_fresh_renders_and_skip_cold_retention() {
             r.update_geojson("marker", &[make_marker(lng, lat)], &[]).unwrap();
             if step >= 2 {
                 assert!(
-                    r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                    r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some(),
                     "step {step} should use dirty region"
                 );
             }
             let got = r.render().unwrap();
-            assert!(r.retained_frame.is_some());
+            assert!(r.kept.retained().is_some());
             let expected =
                 Renderer::new(&make_style(opaque_bg, make_marker(lng, lat)), view).unwrap().render().unwrap();
             assert_eq!(got, expected, "opaque_bg={opaque_bg} step={step}");
@@ -182,7 +182,7 @@ fn dirty_region_geojson_updates_match_fresh_renders_and_skip_cold_retention() {
         r.update_geojson("marker", &[make_marker(0.002, 51.499)], &[]).unwrap();
         r.update_geojson("marker", &[make_marker(-0.002, 51.501)], &[]).unwrap();
         r.update_geojson("edit_line", std::slice::from_ref(&moved_line), &[]).unwrap();
-        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
         let got = r.render().unwrap();
         let mut expected_r = Renderer::new(&make_style(opaque_bg, make_marker(-0.002, 51.501)), view).unwrap();
         expected_r.update_geojson("edit_line", &[moved_line], &[]).unwrap();
@@ -190,11 +190,11 @@ fn dirty_region_geojson_updates_match_fresh_renders_and_skip_cold_retention() {
 
         // View change and keep_buckets(false) drop retained frame immediately.
         r.set_view(View { zoom: view.zoom + 0.1, ..view });
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
         r.set_keep_buckets(false);
         r.update_geojson("marker", &[make_marker(0.0, 51.5)], &[]).unwrap();
         let _ = r.render().unwrap();
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
     }
 }
 
@@ -319,7 +319,7 @@ fn dirty_region_queries_reuse_untouched_layers_and_match_fresh_renders() {
 
         // Cold render retains nothing before the first edit.
         let _ = r.render().unwrap();
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
         let detached_initial = r.take_feature_index().unwrap();
         let detached_initial_hits = detached_initial.query_json(&full_bounds).unwrap();
 
@@ -329,24 +329,21 @@ fn dirty_region_queries_reuse_untouched_layers_and_match_fresh_renders() {
         let px1 = r.render().unwrap();
         let idx1 = r.take_feature_index().unwrap();
         let idx1_hits = idx1.query_json(&full_bounds).unwrap();
-        let bg_arc_1 = std::sync::Arc::clone(
-            r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap(),
-        );
-        let poly_arc_1 = std::sync::Arc::clone(
-            r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[2].as_ref().unwrap(),
-        );
-        let line_arc_1 = std::sync::Arc::clone(
-            r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[3].as_ref().unwrap(),
-        );
+        let bg_arc_1 =
+            std::sync::Arc::clone(r.kept.retained().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap());
+        let poly_arc_1 =
+            std::sync::Arc::clone(r.kept.retained().unwrap().query_layers.as_ref().unwrap()[2].as_ref().unwrap());
+        let line_arc_1 =
+            std::sync::Arc::clone(r.kept.retained().unwrap().query_layers.as_ref().unwrap()[3].as_ref().unwrap());
 
         // Second edit uses dirty region and reuses untouched background/poly/line LayerIndex Arcs in O(1).
         let m1_step2 = make_marker("m1", -0.003, 51.498, "c");
         let m2_step2 = make_marker("m2", 0.002, 51.501, "d");
         r.update_geojson("marker", &[m1_step2.clone(), m2_step2.clone()], &[]).unwrap();
-        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
         let px2 = r.render().unwrap();
         let idx2 = r.take_feature_index().unwrap();
-        let retained_layers_2 = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+        let retained_layers_2 = r.kept.retained().unwrap().query_layers.as_ref().unwrap();
         assert!(std::sync::Arc::ptr_eq(&bg_arc_1, retained_layers_2[1].as_ref().unwrap()));
         assert!(std::sync::Arc::ptr_eq(&poly_arc_1, retained_layers_2[2].as_ref().unwrap()));
         assert!(std::sync::Arc::ptr_eq(&line_arc_1, retained_layers_2[3].as_ref().unwrap()));
@@ -369,10 +366,10 @@ fn dirty_region_queries_reuse_untouched_layers_and_match_fresh_renders() {
         r.update_geojson("edit_poly", std::slice::from_ref(&poly3), &[]).unwrap();
         r.update_geojson("edit_line", std::slice::from_ref(&line3), &[]).unwrap();
         r.update_geojson("marker", &[], &[serde_json::json!("m1")]).unwrap();
-        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
         let px3 = r.render().unwrap();
         let idx3 = r.take_feature_index().unwrap();
-        let retained_layers_3 = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+        let retained_layers_3 = r.kept.retained().unwrap().query_layers.as_ref().unwrap();
         assert!(std::sync::Arc::ptr_eq(&bg_arc_1, retained_layers_3[1].as_ref().unwrap()));
 
         let mut fresh3 = Renderer::new(&make_style(vec![m2_step2], poly3, line3), view).unwrap();
@@ -493,17 +490,17 @@ fn dirty_region_feature_state_hover_reuses_all_query_layers_and_matches_fresh_re
             }
             // Cold render retains nothing before any feature-state mutation.
             let _ = r.render().unwrap();
-            assert!(r.retained_frame.is_none());
+            assert!(r.kept.retained().is_none());
 
             let full_req = serde_json::json!({ "bounds": [0, 0, view.width, view.height] }).to_string();
             let mut rev =
                 r.sync_feature_states_json(0, r#"[{"source":"pts","id":35,"state":{"hover":true}}]"#).unwrap();
             let _ = r.render().unwrap();
             let idx1 = r.take_feature_index();
-            assert!(r.retained_frame.is_some());
+            assert!(r.kept.retained().is_some());
             let saved_arcs: Option<Vec<_>> = r
-                .retained_frame
-                .as_ref()
+                .kept
+                .retained()
                 .unwrap()
                 .query_layers
                 .as_ref()
@@ -523,14 +520,14 @@ fn dirty_region_feature_state_hover_reuses_all_query_layers_and_matches_fresh_re
                 .unwrap();
             assert!(rev > 0);
             assert!(
-                r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some(),
                 "queryable={queryable} bearing={} should use dirty region",
                 view.bearing
             );
             let px2 = r.render().unwrap();
             let idx2 = r.take_feature_index();
             if let Some(before_arcs) = &saved_arcs {
-                let after_arcs = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+                let after_arcs = r.kept.retained().unwrap().query_layers.as_ref().unwrap();
                 for (a, b) in before_arcs.iter().zip(after_arcs.iter()) {
                     match (a, b) {
                         (Some(a), Some(b)) => assert!(std::sync::Arc::ptr_eq(a, b)),
@@ -559,7 +556,7 @@ fn dirty_region_feature_state_hover_reuses_all_query_layers_and_matches_fresh_re
 
             // Clear all feature states (mouseleave) also uses dirty region.
             r.clear_feature_states();
-            assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+            assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
             let px3 = r.render().unwrap();
             let fresh3 = Renderer::new(&style, view).unwrap().render().unwrap();
             assert_eq!(px3, fresh3, "px3 mismatch queryable={queryable}");
@@ -597,12 +594,12 @@ fn dirty_region_feature_state_hover_reuses_all_query_layers_and_matches_fresh_re
     let _ = r.render().unwrap();
     let _ = r.take_feature_index();
     let saved_poly =
-        std::sync::Arc::clone(r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap());
+        std::sync::Arc::clone(r.kept.retained().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap());
     r.set_feature_states_json(Some(r#"[{"source":"pts","id":36,"state":{"hover":true}}]"#)).unwrap();
-    assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+    assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
     let got = r.render().unwrap();
     let idx = r.take_feature_index().unwrap();
-    let after_poly = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap();
+    let after_poly = r.kept.retained().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap();
     assert!(std::sync::Arc::ptr_eq(&saved_poly, after_poly), "untouched fill layer index should be reused");
     let mut fresh = Renderer::new(&growing_style, view).unwrap();
     fresh.enable_feature_queries();
@@ -705,13 +702,8 @@ fn dirty_region_data_driven_and_feature_state_sizes_match_fresh_renders() {
         let mut rev = r.sync_feature_states_json(0, r#"[{"source":"roads","id":1,"state":{"hover":true}}]"#).unwrap();
         let _ = r.render().unwrap();
         let _ = r.take_feature_index();
-        let saved_dd_road = r
-            .retained_frame
-            .as_ref()
-            .unwrap()
-            .query_layers
-            .as_ref()
-            .map(|qls| std::sync::Arc::clone(qls[1].as_ref().unwrap()));
+        let saved_dd_road =
+            r.kept.retained().unwrap().query_layers.as_ref().map(|qls| std::sync::Arc::clone(qls[1].as_ref().unwrap()));
 
         // Step 2: hover data-driven road 2 (no feature-state size change -> ALL LayerIndex reused!).
         rev = r
@@ -720,11 +712,11 @@ fn dirty_region_data_driven_and_feature_state_sizes_match_fresh_renders() {
                 r#"[{"source":"roads","id":1,"state":null},{"source":"roads","id":2,"state":{"hover":true}}]"#,
             )
             .unwrap();
-        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
         let px2 = r.render().unwrap();
         let idx2 = r.take_feature_index();
         if let Some(saved) = &saved_dd_road {
-            let after = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap();
+            let after = r.kept.retained().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap();
             assert!(std::sync::Arc::ptr_eq(saved, after), "data-driven line-width color hover must reuse LayerIndex");
         }
         let mut fresh2 = Renderer::new(&style, view).unwrap();
@@ -744,11 +736,11 @@ fn dirty_region_data_driven_and_feature_state_sizes_match_fresh_renders() {
         let mut active = expression::Object::new();
         active.insert("active".into(), expression::Value::Bool(true));
         r.set_feature_state("pts", None, "10", &active);
-        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
         let px3 = r.render().unwrap();
         let idx3 = r.take_feature_index();
         if let Some(saved) = &saved_dd_road {
-            let after = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap();
+            let after = r.kept.retained().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap();
             assert!(std::sync::Arc::ptr_eq(saved, after), "untouched dd-roads LayerIndex must stay reused");
         }
         let mut fresh3 = Renderer::new(&style, view).unwrap();
@@ -767,7 +759,7 @@ fn dirty_region_data_driven_and_feature_state_sizes_match_fresh_renders() {
 
         // Step 4: shrink road 1 back 10 -> 0 via remove_feature_state AND clear all via clear_feature_states.
         r.remove_feature_state("roads", None, Some("1"), Some("wide"));
-        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
         let px4 = r.render().unwrap();
         let mut fresh4 = Renderer::new(&style, view).unwrap();
         if queryable {
@@ -781,7 +773,7 @@ fn dirty_region_data_driven_and_feature_state_sizes_match_fresh_renders() {
         assert_eq!(px4, fresh4.render().unwrap(), "step 4 queryable={queryable}");
 
         r.clear_feature_states();
-        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
         let px5 = r.render().unwrap();
         let idx5 = r.take_feature_index();
         let mut fresh5 = Renderer::new(&style, view).unwrap();
@@ -856,7 +848,7 @@ fn dirty_region_offscreen_miter_tip_matches_fresh_render() {
                 r.set_feature_states_json(Some(&states)).unwrap();
                 if step >= 2 {
                     assert!(
-                        r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                        r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some(),
                         "tip={tip} queryable={queryable} step={step} should use dirty region"
                     );
                 }
@@ -990,7 +982,7 @@ fn dirty_region_offscreen_fill_outline_and_missing_pattern_hover_match_fresh_ren
             r.set_feature_states_json(Some(&states)).unwrap();
             if step >= 2 {
                 assert!(
-                    r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                    r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some(),
                     "queryable={queryable} step={step} should use dirty region"
                 );
             }
@@ -1093,7 +1085,7 @@ fn dirty_region_fill_pattern_outline_does_not_bleed_outside_clip() {
         r.update_geojson("marker", &[make_marker(lng, lat)], &[]).unwrap();
         if step >= 2 {
             assert!(
-                r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some(),
                 "step {step} should use dirty region"
             );
         }
@@ -1192,8 +1184,8 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         let _ = r.render().unwrap();
         let held_idx2 = r.take_feature_index();
         let base_ptrs: Option<Vec<*const query::LayerIndex>> = r
-            .retained_frame
-            .as_ref()
+            .kept
+            .retained()
             .and_then(|rf| rf.query_layers.as_ref())
             .map(|qls| [1, 2, 3].into_iter().map(|i| std::sync::Arc::as_ptr(qls[i].as_ref().unwrap())).collect());
 
@@ -1210,11 +1202,11 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         r.update_geojson("pts", &[p2a, p2b], &[]).unwrap();
         r.update_geojson("polys", &[poly2], &[]).unwrap();
         r.update_geojson("lines", &[line2], &[]).unwrap();
-        assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+        assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
         let px3 = r.render().unwrap();
         let idx3 = r.take_feature_index();
         if let Some(expected_bases) = &base_ptrs {
-            let qls = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+            let qls = r.kept.retained().unwrap().query_layers.as_ref().unwrap();
             for (slot, &layer_idx) in [1, 2, 3].iter().enumerate() {
                 assert_eq!(
                     qls[layer_idx].as_ref().unwrap().delta_base_ptr(),
@@ -1239,7 +1231,7 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         let px4 = r.render().unwrap();
         let idx4 = r.take_feature_index();
         if let Some(expected_bases) = &base_ptrs {
-            let qls = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+            let qls = r.kept.retained().unwrap().query_layers.as_ref().unwrap();
             assert_eq!(qls[3].as_ref().unwrap().delta_base_ptr(), Some(expected_bases[2]));
         }
         let mut fresh4 = Renderer::new(&make_style(&cur_pts, &cur_polys, &cur_lines), view).unwrap();
@@ -1356,7 +1348,7 @@ fn dirty_region_feature_state_size_and_pattern_use_delta_layer_index() {
     let held_idx0 = r.take_feature_index().unwrap();
     let held_q0 = held_idx0.query_json(full_req).unwrap();
     let base_ptrs: Vec<*const query::LayerIndex> = {
-        let rf = r.retained_frame.as_ref().unwrap();
+        let rf = r.kept.retained().unwrap();
         assert!(
             rf.layer_max_pad[2].is_finite() && rf.layer_max_pad[2] > 10.0,
             "line-l observed max pad should be finite and reflect initial wide line: {:?}",
@@ -1387,12 +1379,12 @@ fn dirty_region_feature_state_size_and_pattern_use_delta_layer_index() {
     let mut s_lit = expression::Object::new();
     s_lit.insert("lit".into(), expression::Value::Bool(true));
     r.set_feature_state("polys", None, "11", &s_lit);
-    assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+    assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
     let px1 = r.render().unwrap();
     assert_ne!(px1, px0);
     let idx1 = r.take_feature_index().unwrap();
     {
-        let rf = r.retained_frame.as_ref().unwrap();
+        let rf = r.kept.retained().unwrap();
         assert!(
             rf.layer_max_pad[3].is_finite() && rf.layer_max_pad[3] >= 13.5,
             "pt-l max pad must grow after feature-state circle-radius hover (4->12): {:?}",
@@ -1436,11 +1428,11 @@ fn dirty_region_feature_state_size_and_pattern_use_delta_layer_index() {
         serde_json::json!({"source":"lines","id":2,"state":{"wide":true}}),
         serde_json::json!({"source":"pts","id":105,"state":{"big":true,"hide":true}}),
     ];
-    assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+    assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
     let px2 = r.render().unwrap();
     let idx2 = r.take_feature_index().unwrap();
     {
-        let qls = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+        let qls = r.kept.retained().unwrap().query_layers.as_ref().unwrap();
         for (k, layer_idx) in (1..=3).enumerate() {
             assert_eq!(qls[layer_idx].as_ref().unwrap().delta_base_ptr(), Some(base_ptrs[k]));
         }
@@ -1458,17 +1450,17 @@ fn dirty_region_feature_state_size_and_pattern_use_delta_layer_index() {
     r.update_geojson("polys", &[moved_a], &[]).unwrap();
     let _ = r.render().unwrap();
     let poly_base_after_ordinals =
-        std::sync::Arc::as_ptr(r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap());
+        std::sync::Arc::as_ptr(r.kept.retained().unwrap().query_layers.as_ref().unwrap()[1].as_ref().unwrap());
     let moved_b = poly_at(106, 0.0058, 51.5032);
     cur_polys[105] = moved_b.clone();
     r.update_geojson("polys", &[moved_b], &[]).unwrap();
     r.set_feature_state("polys", None, "11", &s_lit);
     states.push(serde_json::json!({"source":"polys","id":11,"state":{"lit":true}}));
-    assert!(r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+    assert!(r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
     let px3 = r.render().unwrap();
     let idx3 = r.take_feature_index().unwrap();
     {
-        let qls = r.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+        let qls = r.kept.retained().unwrap().query_layers.as_ref().unwrap();
         assert_eq!(qls[1].as_ref().unwrap().delta_base_ptr(), Some(poly_base_after_ordinals));
     }
     check("step 3 (combined update_geojson + feature-state fill-pattern)", &px3, &idx3, &cur_polys, &states);
@@ -1530,7 +1522,7 @@ fn dirty_region_feature_state_size_and_pattern_use_delta_layer_index() {
     rd.update_geojson("lines", &[l_warm], &[]).unwrap();
     let _ = rd.render().unwrap();
     let dd_bases: Vec<*const query::LayerIndex> = {
-        let qls = rd.retained_frame.as_ref().unwrap().query_layers.as_ref().unwrap();
+        let qls = rd.kept.retained().unwrap().query_layers.as_ref().unwrap();
         [1, 2].into_iter().map(|i| std::sync::Arc::as_ptr(qls[i].as_ref().unwrap())).collect()
     };
     // Move AND grow data-driven point (sz 4 -> 18), line (w 3 -> 12), and small 1-feature marker (sz 5 -> 14).
@@ -1543,11 +1535,11 @@ fn dirty_region_feature_state_size_and_pattern_use_delta_layer_index() {
     let m_big = serde_json::json!({"type":"Feature","id":1,"properties":{"sz":14.0},"geometry":{"type":"Point","coordinates":[0.0053,51.5029]}});
     marker[0] = m_big.clone();
     rd.update_geojson("marker", &[m_big], &[]).unwrap();
-    assert!(rd.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some());
+    assert!(rd.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some());
     let dd_px = rd.render().unwrap();
     let dd_idx = rd.take_feature_index().unwrap();
     {
-        let rf = rd.retained_frame.as_ref().unwrap();
+        let rf = rd.kept.retained().unwrap();
         assert!(rf.layer_max_pad[1] >= 15.5, "line-l max_pad must grow for w=12: {}", rf.layer_max_pad[1]);
         assert!(rf.layer_max_pad[2] >= 19.5, "pt-l max_pad must grow for sz=18: {}", rf.layer_max_pad[2]);
         assert!(rf.layer_max_pad[3] >= 15.5, "mk-l max_pad must grow for sz=14: {}", rf.layer_max_pad[3]);
@@ -1640,7 +1632,7 @@ fn dirty_region_symbol_pin_updates_independent_and_colliding_labels() {
             let next = serde_json::json!({"type":"Feature","id":10,"properties":{},"geometry":{"type":"Point","coordinates":[lng,lat]}});
             r.update_geojson("pin", &[next], &[]).unwrap();
             assert!(
-                r.retained_frame.as_ref().is_some_and(|rf| !rf.dirty_symbol_layers.is_empty()),
+                r.kept.retained().is_some_and(|rf| !rf.dirty_symbol_layers.is_empty()),
                 "independent={independent} step={step} should track dirty symbol layer"
             );
             let px = r.render().unwrap();
@@ -1683,9 +1675,9 @@ fn retained_translucent_pixels_are_converted_once_across_pans() {
     // Exercise a narrow strip, full-width rows, then both strips at once.
     for (dx, dy) in [(4.0, 0.0), (4.0, 3.0), (-1.0, -1.0)] {
         r.set_view(view(dx, dy));
-        assert!(r.retained_frame.as_ref().unwrap().dirty.is_some());
+        assert!(r.kept.retained().unwrap().dirty.is_some());
         assert_eq!(r.render().unwrap(), expected);
-        assert_eq!(r.retained_frame.as_ref().unwrap().rgba(), expected);
+        assert_eq!(r.kept.retained().unwrap().rgba(), expected);
         assert_eq!(r.render().unwrap(), expected);
     }
 }
@@ -1720,10 +1712,7 @@ fn pixel_pan_uses_an_absolute_origin_and_restores_the_logical_view() {
             r.set_pixel_pan(logical, view.center, offset);
             assert_eq!(r.clock, ticket);
             if i >= 2 {
-                assert!(
-                    r.retained_frame.as_ref().is_some_and(|rf| rf.dirty.is_some()),
-                    "ratio {pixel_ratio}, step {i}"
-                );
+                assert!(r.kept.retained().is_some_and(|rf| rf.dirty.is_some()), "ratio {pixel_ratio}, step {i}");
             }
             let (pixels, _) = r.render_frame_ms(0, Some(i as f64 * 16.), 180.).unwrap();
             let mut fresh = Renderer::new(style, logical).unwrap();
@@ -1787,13 +1776,15 @@ fn fractional_dpr_pan_reuses_roads_and_patterned_fills_below_symbols() {
             let v = View { center: [dx as f64 * 360. / size, tile::mercator_lat(0.5 + dy as f64 / size)], ..initial };
             r.set_pixel_pan(v, initial.center, [dx, dy]);
             reference.set_pixel_pan(v, initial.center, [dx, dy]);
-            reference.pan_background = None;
-            assert_eq!(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()), i >= 2);
+            reference.kept = Default::default();
+            assert_eq!(r.kept.pan().is_some_and(|b| !b.pixels.is_empty()), i >= 2);
             let time = Some(i as f64 * 16.);
             let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
             let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
             assert_eq!(pending, fading);
             assert!(pixels == expected, "pan step {i}");
+            assert_eq!(r.probe.path.get(), if i >= 2 { FramePath::Pan } else { FramePath::Clear });
+            assert_eq!(reference.probe.path.get(), FramePath::Clear);
             if queryable {
                 let hits = r.take_feature_index().unwrap();
                 let full = reference.take_feature_index().unwrap();
@@ -1802,7 +1793,7 @@ fn fractional_dpr_pan_reuses_roads_and_patterned_fills_below_symbols() {
                 }
             }
             if i >= 2 {
-                let bg = &r.pan_background.as_ref().unwrap().pixels;
+                let bg = &r.kept.pan().unwrap().pixels;
                 assert!(bg.contains(&[0, 0, 255, 255]));
                 assert!(bg.iter().any(|p| p[0] != p[1]));
             }
@@ -1851,8 +1842,8 @@ fn pixel_pan_repaints_circles_from_arriving_and_departing_tiles() {
                 let v = View { center: center(offset[0], offset[1]), ..initial };
                 r.set_pixel_pan(v, initial.center, offset);
                 reference.set_pixel_pan(v, initial.center, offset);
-                reference.retained_frame = None;
-                let reused = r.retained_frame.as_ref().is_some_and(|frame| frame.dirty.is_some());
+                reference.kept = Default::default();
+                let reused = r.kept.retained().is_some_and(|frame| frame.dirty.is_some());
                 assert_eq!(reused, bounded && i >= 2, "step {i} at {offset:?} for {radius}");
                 let time = Some(i as f64 * 16.);
                 let (pixels, _) = r.render_frame_ms(0, time, 180.).unwrap();
@@ -1954,20 +1945,20 @@ fn pixel_pan_keeps_the_background_when_a_new_tile_only_needs_glyphs() {
         for renderer in [&mut r, &mut reference] {
             renderer.set_pixel_pan(v, initial.center, [dx, 0]);
         }
-        reference.pan_background = None;
+        reference.kept = Default::default();
         let time = Some(i as f64 * 16.);
         let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
         let (full, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
         assert_eq!(pending, fading);
         assert!(pixels == full, "step {i}");
-        assert_eq!(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()), i > 0, "step {i}");
+        assert_eq!(r.kept.pan().is_some_and(|b| !b.pixels.is_empty()), i > 0, "step {i}");
         assert_eq!(pixels.iter().any(|&v| v != 0), dx > -96);
         if i == 2 {
             assert_eq!(r.needs(), [Resource { url: url.into() }]);
             assert!(r.fades.as_ref().unwrap().waiting_for_glyphs);
             r.provide(url, None);
             reference.provide(url, None);
-            assert!(r.pan_background.is_some());
+            assert!(r.kept.pan().is_some());
         } else {
             assert!(r.needs().is_empty());
         }
@@ -2023,8 +2014,8 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
         r.set_view(v);
         reference.set_view(v);
         // Keep the reference's fade history, but force a full redraw.
-        reference.pan_background = None;
-        if r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()) {
+        reference.kept = Default::default();
+        if r.kept.pan().is_some_and(|b| !b.pixels.is_empty()) {
             reused += 1;
         }
         let time = Some(i as f64 * 16.);
@@ -2034,10 +2025,10 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
         assert!(pixels == expected, "pan step {i}");
         assert!(pixels.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
         if i > 0 {
-            let base = r.pan_background.as_ref().unwrap();
+            let base = r.kept.pan().unwrap();
             assert!(base.pixels.contains(&[0, 0, 255, 255]));
             assert!(!base.pixels.contains(&[255, 0, 0, 255]));
-            assert!(r.retained_frame.is_none());
+            assert!(r.kept.retained().is_none());
         }
     }
     // Inverse Mercator may not round-trip the two vertical shifts exactly.
@@ -2045,17 +2036,17 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
 
     // A small residual is enough to change the rounding of circle edges.
     r.set_view(view(1.000001, 0.));
-    assert!(r.pan_background.as_ref().unwrap().pixels.is_empty());
+    assert!(r.kept.pan().unwrap().pixels.is_empty());
     r.render_frame_ms(0, Some(100.), 180.).unwrap();
 
     // An intermediate camera that was never drawn cannot be the next baseline.
     r.set_view(view(5., 0.));
     r.set_view(view(7., 0.));
-    assert!(r.pan_background.as_ref().unwrap().pixels.is_empty());
+    assert!(r.kept.pan().unwrap().pixels.is_empty());
     r.render_frame_ms(0, Some(120.), 180.).unwrap();
     r.set_view(view(9., 0.));
     r.set_feature_states_json(Some(r#"[{"source":"points","id":1,"state":{"hover":true}}]"#)).unwrap();
-    assert!(r.pan_background.is_none());
+    assert!(r.kept.pan().is_none());
     let (pixels, _) = r.render_frame_ms(0, Some(140.), 180.).unwrap();
     assert!(pixels.as_chunks::<4>().0.contains(&[0, 255, 0, 255]));
 
@@ -2065,7 +2056,7 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
     for (i, x) in [124., 126., 129., 125.].into_iter().enumerate() {
         r.set_view(view(x, 0.));
         if i >= 2 {
-            assert!(r.pan_background.as_ref().unwrap().pixels.is_empty());
+            assert!(r.kept.pan().unwrap().pixels.is_empty());
         }
         r.render_frame_ms(0, Some(i as f64 * 16.), 180.).unwrap();
     }
@@ -2074,7 +2065,58 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
     r.enable_feature_queries();
     r.render_frame_ms(0, Some(0.), 180.).unwrap();
     r.set_view(view(2., 0.));
-    assert!(r.pan_background.is_none());
+    assert!(r.kept.pan().is_none());
+}
+
+#[test]
+fn pixel_pans_across_feature_edits_match_full_redraws() {
+    for queryable in [false, true] {
+        let mut r = symbol_pan_renderer();
+        let mut reference = symbol_pan_renderer();
+        if queryable {
+            r.enable_feature_queries();
+            reference.enable_feature_queries();
+        }
+        let origin = symbol_pan_view(0., 0.).center;
+        // The first edit cancels a pending shift and switches future pans
+        // to the interactive edit policy, even after hover is cleared.
+        for (step, x) in [0, 4, 8, 12, 16, 20, 16, 12, 8, 4, 0, 0, 0].into_iter().enumerate() {
+            for renderer in [&mut r, &mut reference] {
+                renderer.set_pixel_pan(symbol_pan_view(x as f64, 0.), origin, [x, 0]);
+                match step {
+                    3 => renderer
+                        .set_feature_states_json(Some(r#"[{"source":"points","id":1,"state":{"hover":true}}]"#))
+                        .unwrap(),
+                    7 => renderer.set_feature_states_json(None).unwrap(),
+                    _ => (),
+                }
+            }
+            reference.invalidate_frame();
+            let time = Some(step as f64 * 16.);
+            let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
+            let (full, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
+            assert!(pixels == full, "step {step}, queryable {queryable}");
+            assert_eq!(pending, fading);
+            assert_eq!(reference.probe.path.get(), FramePath::Clear);
+            if step == 2 {
+                assert_eq!(r.probe.path.get(), FramePath::Pan);
+            }
+            if step >= 3 {
+                assert_ne!(r.probe.path.get(), FramePath::Pan);
+            }
+            if step == 3 || step == 7 {
+                assert_eq!(r.probe.path.get(), FramePath::Clear);
+            }
+            if queryable {
+                let req = r#"{"bounds":[0,0,128,96]}"#;
+                assert_eq!(
+                    r.take_feature_index().unwrap().query_json(req).unwrap(),
+                    reference.take_feature_index().unwrap().query_json(req).unwrap(),
+                    "step {step}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -2096,14 +2138,14 @@ fn queryable_pixel_pan_rebuilds_hits_across_tile_boundaries() {
         for renderer in [&mut r, &mut reference] {
             renderer.set_pixel_pan(v, origin, [x, 0]);
         }
-        reference.pan_background = None;
-        reused += usize::from(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()));
+        reference.kept = Default::default();
+        reused += usize::from(r.kept.pan().is_some_and(|b| !b.pixels.is_empty()));
         let time = Some(i as f64 * 16.);
         let (actual, pending) = r.render_frame_ms(0, time, 180.).unwrap();
         let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
         assert!(actual == expected, "pixels at {x}");
         assert_eq!(pending, fading);
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
         let hits = r.take_feature_index().unwrap();
         let full = reference.take_feature_index().unwrap();
         for req in [at_center, r#"{"bounds":[0,0,128,96]}"#, r#"{"bounds":[0,0,8,96]}"#] {
@@ -2144,7 +2186,7 @@ fn progressive_pan_reuses_pixels_with_empty_fade_histories() {
         let mut r = Renderer::new(&json, view(0.0)).unwrap();
         for (i, x) in [0.0, 1.0, 3.0, -2.0, -2.25].into_iter().enumerate() {
             r.set_view(view(x));
-            let reuse = r.retained_frame.as_ref().is_some_and(|frame| frame.dirty.is_some());
+            let reuse = r.kept.retained().is_some_and(|frame| frame.dirty.is_some());
             assert_eq!(reuse, matches!(i, 2 | 3), "step {i}, duration {duration}");
             let (pixels, pending) = r.render_frame_ms(0, Some(i as f64 * 16.0), duration).unwrap();
             assert!(!pending);
@@ -2229,19 +2271,19 @@ fn scroll_blit_integer_pans_match_fresh_renders() {
         }
         // Frame 0: cold render does NOT retain RetainedFrame.
         let _ = r.render().unwrap();
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
         // A pan with no reusable pixels must not enable retention.
         r.set_view(pan_by(v0, -256.0, 0.0));
         r.render().unwrap();
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
         r.set_view(v0);
         r.render().unwrap();
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
         // First small pan enables retention.
         let mut cur = pan_by(v0, -8.0, 0.0);
         r.set_view(cur);
         let _ = r.render().unwrap();
-        assert!(r.retained_frame.is_some());
+        assert!(r.kept.retained().is_some());
 
         // Subsequent integer pans (east, west, south, north, diagonal) must hit scroll blitting
         // and match a fresh render within at most 1/255 ULP rounding (0 diff on circles).
@@ -2249,7 +2291,7 @@ fn scroll_blit_integer_pans_match_fresh_renders() {
             cur = pan_by(cur, dx, dy);
             r.set_view(cur);
             assert!(
-                r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).is_some(),
+                r.kept.retained().and_then(|rf| rf.dirty.as_ref()).is_some(),
                 "bearing={bearing} q={queryable} pan ({dx},{dy}) should use scroll blit"
             );
             let px = r.render().unwrap();
@@ -2275,17 +2317,17 @@ fn scroll_blit_integer_pans_match_fresh_renders() {
         // Fractional pan (+8.5px) must NOT scroll blit (no blur) and matches fresh byte-for-byte.
         cur = pan_by(cur, -8.5, 0.0);
         r.set_view(cur);
-        assert!(r.retained_frame.is_none(), "fractional pan must drop retained frame");
+        assert!(r.kept.retained().is_none(), "fractional pan must drop retained frame");
         let px = r.render().unwrap();
         assert_eq!(px, Renderer::new(&style, cur).unwrap().render().unwrap());
-        assert!(r.retained_frame.is_none(), "fractional pan must not re-arm retention");
+        assert!(r.kept.retained().is_none(), "fractional pan must not re-arm retention");
 
         // At half overlap we still retain. One more pixel on either axis disqualifies the next pan.
         for (dx, dy, retain) in [(128.0, 0.0, true), (128.0, 1.0, false), (0.0, 1.0, true), (0.0, 256.0, false)] {
             cur = pan_by(cur, dx, dy);
             r.set_view(cur);
             r.render().unwrap();
-            assert_eq!(r.retained_frame.is_some(), retain, "pan ({dx},{dy})");
+            assert_eq!(r.kept.retained().is_some(), retain, "pan ({dx},{dy})");
         }
     }
 }
@@ -2333,7 +2375,7 @@ fn recolor_view() -> View {
 }
 
 fn dirty_share(r: &Renderer) -> Option<f64> {
-    let rects = r.retained_frame.as_ref()?.dirty.as_ref()?;
+    let rects = r.kept.retained()?.dirty.as_ref()?;
     Some(rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<usize>() as f64 / (160.0 * 160.0))
 }
 
@@ -2347,6 +2389,7 @@ fn partial_redraw_restores_the_same_background_as_a_full_draw() {
         r.render().unwrap();
         r.set_paint_property("area", "fill-opacity", 0.).unwrap();
         let partial = r.render_output(0).unwrap();
+        assert_eq!(r.probe.path.get(), FramePath::Repaint);
         assert!(matches!(&partial, FrameOutput::Retained(_, Some(update)) if !update.rects.is_empty()));
         r.invalidate_frame();
         assert!(partial.as_bytes() == r.render().unwrap(), "{color}");
@@ -2358,7 +2401,7 @@ fn recoloring_a_small_layer_repaints_only_its_shapes() {
     let mut r = Renderer::new(&recolor_style(0.0).to_string(), recolor_view()).unwrap();
     r.render().unwrap();
     r.set_paint_property("area", "fill-color", "#111").unwrap();
-    assert!(r.retained_frame.is_none(), "the first edit draws the whole frame");
+    assert!(r.kept.retained().is_none(), "the first edit draws the whole frame");
     r.render().unwrap();
     for (layer, property, value) in [
         ("area", "fill-color", serde_json::json!("#f00")),
@@ -2381,7 +2424,7 @@ fn recoloring_a_small_layer_repaints_only_its_shapes() {
         ("road", "line-width", serde_json::json!(9)),
     ] {
         r.set_paint_property(layer, property, value).unwrap();
-        assert!(r.retained_frame.is_none(), "{layer} {property}");
+        assert!(r.kept.retained().is_none(), "{layer} {property}");
         r.render().unwrap();
     }
 }
@@ -2398,7 +2441,7 @@ fn color_transitions_repaint_in_place_until_they_end() {
             let (pixels, pending) = r.render_frame_ms(0, Some(start + step as f64 * 100.0), 0.0).unwrap();
             assert_eq!(pending, step < 3, "{layer} {step}");
             // A layer across the whole view gives up after its first step.
-            assert_eq!(r.retained_frame.is_some(), in_place || step == 0 || step >= 3, "{layer} {step}");
+            assert_eq!(r.kept.retained().is_some(), in_place || step == 0 || step >= 3, "{layer} {step}");
             assert_eq!(pixels == previous, step == 4, "{layer} {step}");
             previous = pixels;
         }
@@ -2462,10 +2505,10 @@ fn recolored_frames_match_full_redraws() {
             let [r, full] = &mut pair;
             full.invalidate_frame();
             let changed = !r.paint_transitions.is_empty() || dirty_share(r).is_some();
-            let held = r.retained_frame.is_some();
+            let held = r.kept.retained().is_some();
             let actual = r.render_frame_ms(0, clock, 0.0).unwrap();
             let expected = full.render_frame_ms(0, clock, 0.0).unwrap();
-            in_place += usize::from(held && changed && r.retained_frame.is_some());
+            in_place += usize::from(held && changed && r.kept.retained().is_some());
             assert!(actual == expected, "seed {seed} step {step} kind {kind} clock {clock:?}");
             if let (Some(a), Some(b)) = (r.take_feature_index(), full.take_feature_index()) {
                 let request = serde_json::json!({"bounds": [0, 0, 160, 160]}).to_string();
@@ -2534,8 +2577,11 @@ fn pans_during_a_color_transition_match_full_redraws() {
                 if i == 1 {
                     r.invalidate_frame();
                 }
-                reused += usize::from(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()));
                 frames.push(r.render_frame_ms(0, Some(step as f64 * 50.), 180.).unwrap());
+                if i == 1 || frames.last().unwrap().1 {
+                    assert_ne!(r.probe.path.get(), FramePath::Pan, "step {step}");
+                }
+                reused += usize::from(r.probe.path.get() == FramePath::Pan);
             }
             assert_eq!(frames[0].1, frames[1].1, "replace {replace_style}, step {step}");
             assert!(frames[0].0 == frames[1].0, "replace {replace_style}, step {step}");
@@ -2607,7 +2653,7 @@ fn scattered_changes_up_to_the_limit_match_fresh_renders() {
                 }
                 r.update_geojson("s", &moved, &[]).unwrap();
             }
-            let dirty = r.retained_frame.as_ref().and_then(|rf| rf.dirty.as_ref()).map(Vec::len);
+            let dirty = r.kept.retained().and_then(|rf| rf.dirty.as_ref()).map(Vec::len);
             assert_eq!(dirty, partial.then_some(n), "{n} changes, states {states}");
             let pixels = r.render().unwrap();
             let mut fresh = make(&points);

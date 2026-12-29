@@ -6,49 +6,47 @@ status: draft
 
 # One decision for reusing pixels between frames
 
-Can the renderer decide once per frame which earlier pixels it reuses, and let drawing only carry out that decision?
+The renderer chooses a source of pixels before allocating a frame. The same module, [frame_cache.rs](../../crates/core/src/frame_cache.rs), now owns the four kinds of reusable pixels and handles changes that invalidate them. Sharing the drawing code between full and partial redraws is still open.
 
-The renderer keeps pixels from earlier frames in four places. Each was added for one workload and measured on its own. Together they are hard to reason about, because the conditions for using, saving and dropping them are spread over `lib.rs`, `retained.rs`, `frame_cache.rs`, `edits.rs` and `symbol/fade.rs`. A missing condition shows up as stale pixels, often only after a particular sequence of edits and camera moves. This proposal changes where the decisions are made. It should not change any output.
-
-This describes `3d24d1c9`. [Spatial invalidation](spatial-invalidation.md) covers which edits and pans qualify and why.
+[Spatial invalidation](spatial-invalidation.md) covers which edits and pans qualify and why. The rules below include the transition fix from #551.
 
 ## What is kept today
 
 | Kept pixels | Contents | Alpha | Purpose |
 | --- | --- | --- | --- |
-| `prepared_base` | Layers below the first symbol | Premultiplied | Draw a static tile while its glyphs download |
-| `pan_background` | Layers below the trailing symbols | Premultiplied | Shift the map under labels during a pan |
-| `fades.background` | Layers below the first symbol | Premultiplied | Repeat a stationary symbol fade or a preview that waits for glyphs |
-| `retained_frame` | The whole settled frame, with placement, query layers and DEM inputs | Straight | Repaint only dirty rectangles after an edit or a pan |
+| `kept.prepared` | Layers below the first symbol | Premultiplied | Draw a static tile while its glyphs download |
+| `kept.pan` | Layers below the trailing symbols | Premultiplied | Shift the map under labels during a pan |
+| `kept.fade` | Layers below the first symbol | Premultiplied | Repeat a stationary symbol fade or a preview that waits for glyphs |
+| `kept.retained` | The whole settled frame, with placement, query layers and DEM inputs | Straight | Repaint only dirty rectangles after an edit or a pan |
 
-`output_space` also holds a buffer, but only its capacity is reused. It never supplies earlier pixels and stays outside this proposal, apart from the reservation it hands to `prepared_base`.
+`output_space` also holds a buffer, but only its capacity is reused. It never supplies earlier pixels and stays outside this proposal, apart from the reservation it hands to `kept.prepared`.
 
 ### When each one is used
 
-`render_inner` takes the kept pixels out of the renderer and checks them in this order.
+An empty projection returns a transparent frame immediately. A static preparation draws up to the first visible symbol without restoring earlier pixels. For other draws, `Candidates::plan` in `frame_cache.rs` selects a starting point before target allocation.
 
 | Order | Pixels | Conditions at draw time |
 | --- | --- | --- |
-| 1 | `retained_frame` | An interactive edit was seen or `retain_for_view` is set, `can_retain_pixels` holds, no symbol fade is pending, no prepared base applies, and the size, query layers and edited symbol layers are compatible (`prepare_redraw`) |
-| 2 | `prepared_base` | The ticket matches, neither clock runs and queries are off |
-| 3 | `pan_background` | A shift is pending, a clock runs, the frame is not a preview unless only glyphs are missing, and queries are off |
-| 4 | `fades.background` | The symbol clock runs, and queries and scene capture are off |
+| 1 | `kept.retained` | An interactive edit was seen or `retain_for_view` is set, `can_retain_pixels` holds, no symbol fade is pending, no prepared base applies, and the size, query layers and edited symbol layers are compatible (`prepare_redraw`) |
+| 2 | `kept.prepared` | The ticket matches, neither clock runs and queries are off |
+| 3 | `kept.pan` | A shift is pending and a clock runs. Previews must wait only for glyphs. Creating a background requires no prior interactive edit and either a direct pixel pan or disabled queries. With queries, the renderer rebuilds hits across the entire viewport in layer order |
+| 4 | `kept.fade` | The symbol clock runs, and queries and scene capture are off |
 | 5 | None | Clear and draw every layer |
 
-`retained_frame` returns early. The other three set the first layer to draw and continue through the same loop.
+`kept.retained` returns early. The other three set the first layer to draw and continue through the same loop.
 
 ### When each one is saved
 
 | Pixels | Saved |
 | --- | --- |
-| `prepared_base` | `prepare_base` stops drawing at the first visible symbol layer. The output has at most 1,048,576 pixels |
-| `pan_background` | `set_view_inner` creates an empty entry on the first eligible pan. The next draw fills it, and later pans add a shift |
-| `fades.background` | A draw saves it from the second stationary frame, up to 4,194,304 pixels |
-| `retained_frame` | The end of a draw that passed the retention checks and left no fade pending |
+| `kept.prepared` | `prepare_base` stops drawing at the first visible symbol layer. The output has at most 1,048,576 pixels |
+| `kept.pan` | `restore_pan` creates an empty entry on the first eligible pan. The next draw fills it, and later pans add a shift |
+| `kept.fade` | A stationary frame with a pending fade or a glyph-only preview still waiting for glyphs, up to 4,194,304 pixels. The draw starts at layer zero, has no heatmaps, queries or scene capture, and needs no intermediate projection buffer |
+| `kept.retained` | The end of a draw that passed the retention checks and left no fade pending |
 
 ### When each one is dropped
 
-| Event | `prepared_base` | `pan_background` | `fades.background` | `retained_frame` |
+| Event | `kept.prepared` | `kept.pan` | `kept.fade` | `kept.retained` |
 | --- | --- | --- | --- | --- |
 | Scene or option change (`invalidate_frame`) | Drop | Drop | Drop | Drop |
 | Eligible pan, no symbols | Drop | Drop | Drop | Shift |
@@ -58,82 +56,49 @@ This describes `3d24d1c9`. [Spatial invalidation](spatial-invalidation.md) cover
 | Other glyph arrival | Keep | Drop | Drop | Drop |
 | Glyph provider change | Keep | Drop | Drop | Drop |
 | Preview frame with resources outstanding | Drop | Drop, unless a direct pan only waits for glyphs | Drop, unless it repeats a wait for glyphs | Drop |
-| GeoJSON or feature-state edit with known bounds | Drop | Not dropped here | Drop | Mark dirty |
+| GeoJSON or feature-state edit with known bounds | Drop | Drop | Drop | Mark dirty |
 | Recolored layer with known bounds | Drop | Drop | Drop | Mark dirty |
 | Paint transition step, retained frame present | Drop | Drop | Drop | Mark dirty, or drop if unbounded |
-| Paint transition step, no retained frame | Keep | **Keep (stale)** | Keep, but dropped at the end of the previous animated draw | None |
+| Paint transition step, no retained frame | Keep | Drop | Keep, but dropped at the end of the previous animated draw | None |
 | First frame of a new clock | Keep | Keep | Keep | Drop |
+| End of symbol fade, including disabling the clock | Keep | Keep | Drop | Keep |
+| Empty projected view | Drop | Drop | Drop | Unused |
 | Static draw | Use or drop | Drop | Drop with the fade history | Use, replace or drop |
 
 A glyph arrival that also supplies a tile, sprite or image counts as a scene change.
 
-## Why this is fragile
+## What can go wrong
 
-**A missing rule already caused stale pixels.** #523 let color transitions keep a retained frame by relaxing `can_retain_pixels`. `set_view_inner` calls the same function before keeping a pan background. A color changed through global state or a whole new style therefore panned with its earlier color below the symbols until the transition ended or the background was replaced. The random sequences in #523 did not find it because they had no symbol layer. The table row marked stale shows this case. The fix drops the background on every step of a transition and adds a test with pans.
+**A missing rule already caused stale pixels.** #523 let color transitions keep a retained frame by relaxing `can_retain_pixels`. The pan path uses the same eligibility check before keeping a background. A color changed through global state or a whole new style therefore panned with its earlier color below the symbols until the transition ended or the background was replaced. The random sequences in #523 did not find it because they had no symbol layer. The regression test in #551 covers this case. Each transition step drops the background before panning can reuse the previous color.
 
-**Some safety is implicit.** A bounded GeoJSON edit does not drop `pan_background`. This is safe only because a retained frame and a pan background never exist together: a view qualifies for one or the other, and an edit without a retained frame drops everything. Nothing in the edit states that rule. Assertions before and after each draw and at each bounded edit held in all core tests, but that is evidence for today's conditions, not a guarantee.
+**A bounded edit used to rely on which caches could coexist.** GeoJSON edits assumed there could be no pan background when a settled frame was present. A repaint now replaces the whole set with the dirty frame. The test `pixel_lifetimes_do_not_depend_on_other_caches_being_empty` fills all four slots deliberately to check what survives each change.
 
 **The same question is asked at several times.** Whether a frame can be retained is checked when an edit records its rectangles, when the camera moves, before drawing and after drawing. The checks share helpers but not a result. The state can change in between, so each later check has to repeat the earlier ones.
 
-**Conditions are written in terms of other optimizations.** `pan_background` requires no prepared base. `fades.background` yields to `pan_background`. The first save of `fades.background` requires that no prefix was restored. Adding a fifth kind means reviewing every existing condition.
+**Conditions are written in terms of other optimizations.** `kept.pan` requires no prepared base. `kept.fade` yields to `kept.pan`. The first save of `kept.fade` requires that no prefix was restored. Adding a fifth kind means reviewing every existing condition.
 
 **Two loops draw layers.** `paint_regions` repeats the layer dispatch of `render_inner` for the cases that partial redraws allow. A layer type that draws differently in one of them produces a seam at the edge of a dirty rectangle.
 
-## Proposal
+## Design
 
 ### Decide first, then draw
 
-Compute one value before allocating a target. The names are placeholders.
+`Renderer::take_frame_candidates` moves the three owned candidates out before the draw borrows the camera. The planner borrows the stationary background from `kept.fade` while the symbol clock runs. `FramePlan::Repaint` owns a compatible settled frame. `FramePlan::Draw` carries the starting point, permission to retain the result and an optional empty pan background to fill at the symbol boundary.
 
-```rust
-enum FramePlan {
-    /// The projected view shows no map.
-    Empty,
-    /// Repaint the dirty rectangles of a settled frame.
-    Repaint(Box<RetainedFrame>),
-    /// Draw layers in order, optionally on top of earlier pixels.
-    Draw { start: Start, keep: Keep },
-    /// Draw up to the first symbol and wait for glyphs.
-    Prepare { stop: usize, reservation: OutputReservation },
-}
+`Start` distinguishes clearing, preparing a static prefix, resuming a prefix, scrolling a background and restoring a fade background. Scrolling carries the physical shift together with the pixels. A first eligible pan still needs an ordinary draw or a fade background before it can save pixels for the next pan.
 
-enum Start {
-    Clear,
-    Above { layer: usize, pixels: Below },
-}
+Two checks depend on work inside the frame.
 
-/// What this draw may save. The end of the draw can still decline.
-struct Keep {
-    frame: bool,
-    below_symbols: Option<BelowUse>,
-}
-```
-
-Planning owns the priority between the kinds. Drawing receives a plan and does not look at `prepared_base`, `pan_background`, `fades.background` or `retained_frame`.
-
-Two parts cannot be decided up front, and the types should say so:
-
-- **Falling back from a repaint.** After an edit to a symbol source, `prepare_redraw` has to place symbols before it knows whether the change stays within the budget. Run this step inside planning. If it fails, the plan becomes `Draw`.
-- **Keeping the result.** Placement and drawing can start a fade, so `keep` is only permission. The end of the draw saves a frame only if both clocks are settled.
+- **Falling back from a repaint.** After an edit to a symbol source, `prepare_redraw` may need to place symbols before it knows whether the change fits the budget. Planning falls back to `Draw` if it fails.
+- **Keeping the result.** Placement and drawing can start a fade. The renderer checks whether to save a stationary background after placement and saves the whole frame only if both clocks settle.
 
 ### Hold the pixels in one place
 
-Move the four fields into one private struct, `KeptPixels`, in its own module. The other modules can report a change but cannot reach the fields.
+`Renderer::change_pixels` matches on `Change` for edits, glyph arrivals, previews, transitions and clock changes. A bounded repaint supplies a frame with its dirty rectangles already coalesced and checked. A glyph delivery during a glyph-only preview discards placement but keeps the background. A change of glyph provider keeps only the static prefix.
 
-```rust
-enum Change<'a> {
-    Scene,
-    Camera { pan: Option<Pan> },
-    Glyphs { preview: bool },
-    GlyphSource,
-    Repaint { rects: &'a [[usize; 4]] },
-    TransitionStep { rects: Option<&'a [[usize; 4]]> },
-}
-```
+A camera change has two phases. `take_pan_candidates` saves the old transform, settled frame and background only for a potential translation. Rebuilding the camera invalidates the scene. `restore_pan` checks the new transform, layers and coverage before restoring a compatible candidate. A second camera change before a pending shift is drawn cannot reuse that shift.
 
-The match over `Change` is then the table above, in code. Adding a kind of change or a kind of pixels forces a decision for every combination. The bounded edit rows become one rule for GeoJSON, feature state and recoloring, and a transition step has to answer for the pan background.
-
-`prepared_base`, `pan_background` and `fades.background` all hold premultiplied pixels below a symbol layer. They have different lifetimes, but could share one type for the pixels and the first layer to draw. Try this after the fields have moved. Keep them separate if sharing the type hides the lifetime.
+The three premultiplied buffers have different lifetimes. A prepared prefix owns a reservation for one ticket. A pan background carries a pending shift. The stationary fade background can be borrowed across draws and is dropped when the symbol clock stops, including when a static draw interrupts a fade.
 
 ### What stays separate
 
@@ -148,21 +113,17 @@ A trait for backends. A GPU backend may prefer to redraw every frame from cached
 
 ## Steps
 
-Each step is one pull request with identical output.
-
-1. **Record the current behavior in tests.** Add a test that lists the reuse chosen for each row of the tables above, using a test-only probe. This also checks the tables.
-2. **Extract planning.** Compute `FramePlan` at the top of `render_inner` from the existing fields. Keep the conditions as they are, including those that look redundant.
-3. **Move the fields into `KeptPixels`** and replace direct writes with `Change`.
+1. **Record the current behavior in tests.** The test-only `FramePath` probe distinguishes all seven paths, including the transparent early return. The tests check the path alongside pixels, pending animation and feature queries where applicable.
+2. **Extract planning.** Implemented in `frame_cache.rs`. [Replay results](../measurements/pan-regions.md#frame-reuse-and-invalidation) cover static draws and pans.
+3. **Consolidate the pixels.** Implemented in `KeptPixels` with a shared invalidation policy and [paired measurements](../measurements/pan-regions.md#frame-reuse-and-invalidation).
 4. **Share the layer loop.** Let full draws and `paint_regions` call one function per layer. Projection, heatmaps, the opaque pass and offscreen blending stay in the full draw.
 5. **Simplify.** Remove conditions that the types now guarantee, one at a time.
 
-Splitting the remaining state of `Renderer` by lifetime can follow, once steps 2 and 3 show where the boundaries are.
+Steps 4 and 5 remain open.
 
-### Order with open work
+### Integration constraints
 
-#535 and #539 landed after this revision, so recheck the tables against them. #540 still splits `render_inner` and should land first. #546 allows `pan_background` with queries, which changes the third row of the draw table. #547 keeps symbol fade history across styles and touches the same invalidation. Start step 2 after these are merged or closed, and update the tables first. Step 1 can start earlier, but its expectations will change with #546.
-
-Avoid new reuse conditions until step 3 lands. Each one would have to be moved again.
+Direct pixel pans with queries (#546) rebuild the index for the overlap even when its pixels survive. Compatible symbol fades can keep their matching history across style replacement (#547). Moving the pixel fields must preserve both behaviors. Keep changes to the size budget separate from the refactor so the replays compare the same set of eligible frames.
 
 ## Checks before adoption
 
@@ -174,6 +135,6 @@ Avoid new reuse conditions until step 3 lands. Each one would have to be moved a
 
 ## Open questions
 
-- Can `retained_frame` and `pan_background` become alternatives of one enum? The assertions above suggest so. Check again with #546, which allows a pan background with queries enabled.
+- Can `kept.retained` and `kept.pan` become alternatives of one enum? Prove the invariant for every draw mode before merging the two slots.
 - Can `retain_for_view` and `seen_interactive_edit` become one policy that says how much memory a renderer may spend on reuse? They answer the same question for different callers, but only the first resets when the camera changes.
 - Does a static draw between two animated frames need to discard the fade clocks, or only ignore them?

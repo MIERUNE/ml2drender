@@ -97,7 +97,7 @@ fn check_glyph_previews(projection: &str) {
     let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
     assert_eq!(r.needs().len(), 3);
-    let snapshot = |r: &Renderer| r.fades.as_ref().unwrap().background.as_ref().map(|(_, px)| px.as_ptr());
+    let snapshot = |r: &Renderer| r.kept.fade().map(|(_, px)| px.as_ptr());
     let draw = |r: &mut Renderer, t| r.render_frame(0, Some(t)).unwrap().0;
     let empty = draw(&mut r, 0.);
     assert!(snapshot(&r).is_none());
@@ -121,6 +121,7 @@ fn check_glyph_previews(projection: &str) {
     assert_eq!(snapshot(&r).unwrap(), saved);
     assert_eq!(r.needs().len(), 1);
     draw(&mut r, 0.2);
+    assert_eq!(r.probe.path.get(), FramePath::Fade);
     let placement = |r: &Renderer| Rc::clone(&r.fades.as_ref().unwrap().placed.as_ref().unwrap().layers[0].1[0]);
     assert_eq!(label_ptr(&r), labels);
     let placed = placement(&r);
@@ -160,7 +161,7 @@ fn live_edits_invalidate_glyph_previews() {
     let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
     let draw = |r: &mut Renderer, ms| r.render_frame_ms(0, Some(ms), 180.).unwrap().0;
-    let cached = |r: &Renderer| r.fades.as_ref().is_some_and(|f| f.background.is_some() && f.placed.is_some());
+    let cached = |r: &Renderer| r.fades.as_ref().is_some_and(|f| r.kept.fade().is_some() && f.placed.is_some());
     assert_eq!(r.needs(), [Resource { url: "/Test Font/0-255".into() }]);
     draw(&mut r, 0.);
     assert_eq!(&draw(&mut r, 16.)[..4], &[255, 0, 0, 255]);
@@ -213,7 +214,7 @@ fn glyph_previews_follow_raster_crossfades() {
     assert!(mid[0].abs_diff(128) <= 1 && mid[2].abs_diff(128) <= 1);
     assert_eq!(draw(&mut r, 801.), [0, 0, 255, 255]);
     assert_eq!(draw(&mut r, 817.), [0, 0, 255, 255]);
-    assert!(r.fades.as_ref().unwrap().background.is_none());
+    assert!(r.kept.fade().is_none());
 }
 
 #[test]
@@ -383,7 +384,7 @@ fn cell_capture_skips_external_glyphs_and_pixel_only_prefixes() {
     r.set_external_glyphs(true);
     assert!(r.prepare_base());
     r.enable_scene_capture();
-    assert!(r.prepared_base.is_none());
+    assert!(r.kept.prepared().is_none());
     assert!(!r.prepare_base());
     assert_eq!(r.glyph_needs().len(), 1);
     r.set_text_cells(Some(TextCells {
@@ -424,19 +425,22 @@ fn static_base_survives_glyphs_but_not_a_new_view() {
         let view = View { pixel_ratio, margin: 8, ..View::tile(0, 0, 0, 128) };
         let mut r = make(view, &style);
         assert!(r.prepare_base());
+        assert_eq!(r.probe.path.get(), FramePath::Prepare);
         assert!(!r.prepare_base());
         supply(&mut r);
-        assert!(r.prepared_base.is_some());
+        assert!(r.kept.prepared().is_some());
         let mut reference = make(view, &style);
         supply(&mut reference);
         assert!(r.render().unwrap() == reference.render().unwrap());
-        assert!(r.prepared_base.is_none());
+        assert_eq!(r.probe.path.get(), FramePath::Prepared);
+        assert_eq!(reference.probe.path.get(), FramePath::Clear);
+        assert!(r.kept.prepared().is_none());
 
         let mut r = make(view, &style);
         assert!(r.prepare_base());
         let next = View { center: [20., 0.], ..view };
         r.set_view(next);
-        assert!(r.prepared_base.is_none());
+        assert!(r.kept.prepared().is_none());
         supply(&mut r);
         let mut reference = make(next, &style);
         supply(&mut reference);
@@ -447,7 +451,7 @@ fn static_base_survives_glyphs_but_not_a_new_view() {
     let view = View::tile(0, 0, 0, 128);
     let mut r = make(view, &style);
     assert!(r.prepare_base());
-    assert_eq!(r.prepared_base.as_ref().unwrap().next_layer, 1);
+    assert_eq!(r.kept.prepared().unwrap().next_layer, 1);
     supply(&mut r);
     let mut reference = make(view, &style);
     supply(&mut reference);
@@ -477,23 +481,23 @@ fn static_base_survives_multiple_range_responses() {
         let data = range.url.ends_with("/0-255").then_some(font.as_slice());
         reference.provide(&range.url, data);
         r.provide(&range.url, data);
-        assert!(r.prepared_base.is_some());
+        assert!(r.kept.prepared().is_some());
     }
     assert!(r.needs().is_empty());
     assert!(r.render().unwrap() == reference.render().unwrap());
-    assert!(r.prepared_base.is_none());
+    assert!(r.kept.prepared().is_none());
 
     // A switch to host glyphs retires outstanding range URLs, but keeps the static pixels.
     let mut switched = make();
     assert_eq!(switched.needs().len(), 2);
     assert!(switched.prepare_base());
-    let pixels = switched.prepared_base.as_ref().unwrap().pixels.as_ptr();
+    let pixels = switched.kept.prepared().unwrap().pixels.as_ptr();
     switched.set_external_glyphs(true);
     assert!(switched.glyph_urls.borrow().is_empty());
     assert!(switched.needs().is_empty());
     assert_eq!(switched.glyph_needs().len(), 1);
     switched.provide_glyphs("Test", &['A' as u32, '字' as u32], Some(&font));
-    assert_eq!(switched.prepared_base.as_ref().unwrap().pixels.as_ptr(), pixels);
+    assert_eq!(switched.kept.prepared().unwrap().pixels.as_ptr(), pixels);
     assert!(switched.render().unwrap() == reference.render().unwrap());
 }
 
@@ -535,7 +539,7 @@ fn static_base_only_crosses_proven_empty_icons() {
         };
         let mut r = make();
         assert!(r.prepare_base());
-        let base = r.prepared_base.as_ref().unwrap();
+        let base = r.kept.prepared().unwrap();
         assert_eq!(base.next_layer, stop);
         assert_eq!(base.pixels[0], if stop == 4 { [0, 0, 255, 255] } else { [255, 0, 0, 255] });
         assert!(finish(r) == finish(make()));
@@ -584,7 +588,7 @@ fn static_base_stops_for_an_icon_on_either_tile() {
         };
         let mut r = make();
         assert!(r.prepare_base());
-        assert_eq!(r.prepared_base.as_ref().unwrap().next_layer, if arrow_lon.is_some() { 1 } else { 2 });
+        assert_eq!(r.kept.prepared().unwrap().next_layer, if arrow_lon.is_some() { 1 } else { 2 });
         let pixels = finish(r);
         assert!(pixels == finish(make()));
         let red = pixels.as_chunks::<4>().0.iter().position(|px| *px == [255, 0, 0, 255]);

@@ -334,7 +334,7 @@ fn output_reservation_follows_the_static_base_until_resume_or_cancellation() {
     let mut second = make();
     assert!(!second.prepare_base(), "the first renderer has already reserved output");
     assert!(first.prepare_base());
-    assert_eq!(first.prepared_base.as_ref().unwrap().pixels.as_ptr(), ptr);
+    assert_eq!(first.kept.prepared().unwrap().pixels.as_ptr(), ptr);
     assert!(!second.prepare_base(), "the same reservation now belongs to the pixels");
     first.provide_glyphs("Test Font", &[65], None);
     assert!(!second.prepare_base(), "delivery alone does not release the pixels");
