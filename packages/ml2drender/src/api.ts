@@ -522,7 +522,7 @@ export interface StyleMutator {
   readonly snapshot: StyleSnapshot;
   /** Apply synchronously so a session can publish the revision in the same turn. */
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
-  /** For `styleJson`. */
+  /** For `prepareStyle`. */
   readonly sourceFilters?: string;
   /** Apply a direct edit array or a revisioned session patch atomically. */
   editLayers(editsJson: string, captured?: readonly StyleEdit[]): void;
@@ -619,7 +619,6 @@ export function resourceBytes(value: unknown, url: string): Uint8Array<ArrayBuff
   throw new TypeError(`loadResource must resolve to a Uint8Array, an ArrayBuffer or null, not ${tag} (${url})`);
 }
 
-/** The style as JSON text. */
 /** `InitOptions.sourceFilters` as the member of the style that the core reads them from. */
 export function sourceFiltersJson({ sourceFilters }: Pick<InitOptions, 'sourceFilters'>): string | undefined {
   if (sourceFilters === undefined) return undefined;
@@ -629,12 +628,14 @@ export function sourceFiltersJson({ sourceFilters }: Pick<InitOptions, 'sourceFi
   return `"ml2drender:source-filters":${JSON.stringify(sourceFilters)}`;
 }
 
-export function styleJson(style: StyleSpecification, sourceFilters?: string): string {
+/** Capture the style once, before adding renderer-only source filters. */
+export function prepareStyle(style: StyleSpecification, sourceFilters?: string, composed = false): [string, StyleSnapshot] {
   if (!style || typeof style !== 'object' || !Array.isArray(style.layers)) {
     throw new Error('Style must contain a layers array');
   }
   const json = JSON.stringify(style);
-  return sourceFilters ? `${json.slice(0, -1)},${sourceFilters}}` : json;
+  const snapshot = new StyleSnapshot(style, composed, json);
+  return [sourceFilters ? `${json.slice(0, -1)},${sourceFilters}}` : json, snapshot];
 }
 
 export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
@@ -869,7 +870,17 @@ function restoresOriginal(layer: LayerSpecification, edit: LayerEdit): boolean {
 
 /** Keep one successful write per field since setStyle, shared by replay and toStyle(). */
 export class StyleSnapshot {
-  readonly #base: StyleSpecification;
+  #captured: StyleSpecification | string;
+  readonly glyphs: string | undefined;
+  readonly baseLayerCount: number;
+
+  // A static render usually needs just the glyph URL and layer count. Materialize
+  // the original JSON once if an edit, TileJSON lookup or toStyle needs it.
+  get #base(): StyleSpecification {
+    if (typeof this.#captured === 'string') this.#captured = JSON.parse(this.#captured) as StyleSpecification;
+    return this.#captured;
+  }
+
   readonly #edits = new Map<string, LayerEdit>();
   readonly #sources = new Map<string, SourceUpdate>();
   readonly #inserted = new Set<string>();
@@ -883,7 +894,6 @@ export class StyleSnapshot {
   #revision = 0;
 
   get revision(): number { return this.#revision; }
-  get glyphs(): string | undefined { return this.#base.glyphs; }
 
   // Only a TileJSON response can unlock tile requests during a custom glyph batch.
   isTileDocument(url: string): boolean {
@@ -898,15 +908,14 @@ export class StyleSnapshot {
     return this.#tileDocuments.has(url);
   }
 
-  // The compiled snapshot excludes the edits replayed on a fresh core.
-  get baseLayerCount(): number { return this.#originalOrder?.length ?? this.#base.layers.length; }
-
   /** A snapshot containing request-local overlays must never enter the style cache. */
   readonly composed: boolean;
 
-  constructor(style: StyleSpecification, composed = false) {
+  constructor(style: StyleSpecification, composed = false, json?: string) {
     this.composed = composed;
-    this.#base = cloneStyleForProjection(style);
+    this.glyphs = style.glyphs;
+    this.baseLayerCount = style.layers.length;
+    this.#captured = captureProjectionStyle(style, json);
   }
 
   /** Sessions own immutable captures, so a large data update needs no second
@@ -1037,8 +1046,7 @@ export abstract class BaseMapRenderer {
    * @deprecated Create a renderer per style. To change the style of a map on screen, use `createMapSession`.
    */
   async setStyle(style: StyleSpecification): Promise<void> {
-    const json = styleJson(style, this.#backend.sourceFilters);
-    const snapshot = new StyleSnapshot(style);
+    const [json, snapshot] = prepareStyle(style, this.#backend.sourceFilters);
     await this.#write(() => this.#backend.setStyle(json, snapshot));
   }
 
@@ -1220,7 +1228,7 @@ export function renderedImage(backend: ImageEncoder, view: CoreView | CoreBox, r
  * before `structuredClone` because `projectedStyle` turns GeoJSON sources into
  * vector tile sources and never reads `source.data`.
  */
-export function cloneStyleForProjection(style: StyleSpecification): StyleSpecification {
+function captureProjectionStyle(style: StyleSpecification, json?: string): StyleSpecification | string {
   if (!style || typeof style !== 'object' || !style.sources || typeof style.sources !== 'object') {
     return structuredClone(style);
   }
@@ -1234,7 +1242,8 @@ export function cloneStyleForProjection(style: StyleSpecification): StyleSpecifi
       sources[id] = source;
     }
   }
-  return structuredClone(stripped ? { ...style, sources } : style);
+  if (stripped) return structuredClone({ ...style, sources });
+  return json ?? structuredClone(style);
 }
 
 /** Build the style for reprojected sources without instantiating a renderer. */

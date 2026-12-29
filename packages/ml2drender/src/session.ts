@@ -1,7 +1,7 @@
 import {
   type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ImageEncoder,
   type ReadonlyView, type RenderedImage, type RenderResult, type CameraState, type ScreenCamera, type StyleSpecification, type View,
-  StyleSnapshot, coreState, coreView, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, styleJson, validateState,
+  coreState, coreView, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, prepareStyle, validateState,
 } from './api.ts';
 import { capture, captureStyle, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
@@ -789,7 +789,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (initialized) {
         // The checked constructor has already installed the complete declaration.
       } else if (edits === null) {
-        backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
+        backend.setStyle(...prepareStyle(next, backend.sourceFilters, !!input.overlays?.length));
       } else if (edits.length) {
         try {
           backend.editLayers(serializeStylePatch(edits, backend.snapshot.revision), edits);
@@ -799,7 +799,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
           // This also attributes the failure without validating it all on every paint change.
           checkBase();
           if (request.composed && !checkFragments) validateOverlays(backend, input, previous?.input);
-          backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
+          backend.setStyle(...prepareStyle(next, backend.sourceFilters, !!input.overlays?.length));
         }
       } else if (staged) {
         // init() is lazy. Materialize a fresh core without fetching resources or invoking editLayers('[]').
