@@ -701,6 +701,15 @@ All of them also accept two options:
 
 The `renderTile` methods place labels so that tiles rendered separately join, like MapLibre Native's tile mode: a point label crossing a tile border is drawn whole in both tiles or in neither. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border. Each tile then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it (Planetiler's OpenMapTiles profile keeps 64–256 px for POIs and places). The other methods place labels for the image alone, as MapLibre GL JS does, so labels near a tile's border may differ from `renderView` of the same area.
 
+For a static file, `renderEncoded(target, format, options?)` accepts the same tile, camera or box and per-render options on both `renderer` and `renderer.projected(crs)`. It returns a `Promise<Uint8Array>` containing the file. In Wasm, only the encoded output crosses into JavaScript.
+
+```ts
+const png = await renderer.renderEncoded({ z: 5, x: 28, y: 12 }, 'png');
+const jpeg = await renderer.renderEncoded({ bbox: [139, 35, 140, 36], size: 1024 }, { jpeg: 85 });
+```
+
+The available formats are `'png'`, `'webp'` and `{ jpeg: quality }`. Use the image methods below when you need attribution entries, editable pixels or multiple formats from a single draw.
+
 A `RenderedImage` has:
 
 - `width` and `height`.

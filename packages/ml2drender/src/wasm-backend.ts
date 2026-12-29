@@ -1,6 +1,6 @@
 import {
   type Backend, type CameraMath, type CoreBox, type CoreState, type CoreView,
-  type FeatureIndex, type FrameOptions, type RenderResult, type ScreenCamera,
+  type FeatureIndex, type FrameOptions, type ImageFormat, pixelSize, type RenderResult, type ScreenCamera,
   type StyleSnapshot, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { Arrivals, glyphPattern } from './arrivals.ts';
@@ -22,6 +22,14 @@ import {
   brokenInstances, check, encoder, markTrap, numericOutput, outputText, withBytes, withOutput, withText,
 } from './wasm-memory.ts';
 import { type Core, type GlyphRequests, released, type Requests, WasmResourceLoader } from './wasm-resources.ts';
+
+function encodePixels(w: WasmExports, ptr: number, len: number, width: number, height: number, format: ImageFormat) {
+  if (format === 'png') return w.encode_png(ptr, len, width, height);
+  if (format === 'webp') return w.encode_webp(ptr, len, width, height);
+  return w.encode_jpeg(ptr, len, width, height, format.jpeg);
+}
+
+type Finish = (handle: number, oldest: number) => number;
 
 /** What a backend is created with. None of it changes afterwards. */
 export interface BackendSettings {
@@ -103,7 +111,11 @@ export class WasmBackend implements Backend {
     );
   }
 
-  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
+  async renderEncoded(view: CoreView | CoreBox, format: ImageFormat, state: CoreState, signal?: AbortSignal) {
+    return (await this.render(view, state, signal, undefined, format)).bytes;
+  }
+
+  async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions, format?: ImageFormat): Promise<RenderResult> {
     const nowMs = frame?.nowMs;
     if (frame?.panOrigin && this.wasm.renderer_screen_center && this.wasm.renderer_set_pixel_pan && !('projjson' in view)) {
       view = panView(view, frame.panOrigin);
@@ -124,7 +136,7 @@ export class WasmBackend implements Backend {
       },
       (handle, oldest) => {
         // Read metadata before render replaces the shared output buffer with RGBA.
-        if (this.wasm.renderer_attributions) {
+        if (!format && this.wasm.renderer_attributions) {
           const len = this.wasm.renderer_attributions(handle);
           attributions = len === 0 ? [] : JSON.parse(outputText(this.wasm));
         }
@@ -138,6 +150,7 @@ export class WasmBackend implements Backend {
         if (result && this.settings.queryable) index = takeFeatureIndex(this.wasm, handle);
         return result;
       },
+      format,
     );
     return { bytes, isLoading: loading, isFading: fading, camera, index, attributions };
   }
@@ -147,12 +160,10 @@ export class WasmBackend implements Backend {
   }
 
   // Encoding needs no renderer. A frame can outlive the one that drew it.
-  async encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
+  async encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: ImageFormat): Promise<Uint8Array<ArrayBuffer>> {
     return this.guardInstance(() => {
       const w = this.wasm;
-      const run = (ptr: number, len: number) => format === 'png'
-        ? w.encode_png(ptr, len, width, height)
-        : format === 'webp' ? w.encode_webp(ptr, len, width, height) : w.encode_jpeg(ptr, len, width, height, format.quality);
+      const run = (ptr: number, len: number) => encodePixels(w, ptr, len, width, height, format);
       let retainedPtr = 0;
       const live = this.idleCore();
       if (
@@ -486,10 +497,11 @@ export class WasmBackend implements Backend {
     state: CoreState | undefined,
     signal: AbortSignal | undefined,
     onLoading: ((loading: boolean) => void) | undefined,
-    finish: (handle: number, oldest: number) => number,
+    finish: Finish,
+    format?: ImageFormat,
   ): Promise<Uint8Array<ArrayBuffer>> {
     try {
-      return await this.runOnce(view, source, state, signal, onLoading, finish);
+      return await this.runOnce(view, source, state, signal, onLoading, finish, format);
     } catch (error) {
       this.noteCrash(error);
       throw error;
@@ -502,7 +514,8 @@ export class WasmBackend implements Backend {
     state: CoreState | undefined,
     signal: AbortSignal | undefined,
     onLoading: ((loading: boolean) => void) | undefined,
-    finish: (handle: number, oldest: number) => number,
+    finish: Finish,
+    format?: ImageFormat,
   ): Promise<Uint8Array<ArrayBuffer>> {
     throwIfAborted(signal);
     assertDrawable(view);
@@ -513,6 +526,7 @@ export class WasmBackend implements Backend {
     let arrivals: Arrivals | undefined;
     let downloads: RenderDownloads | undefined;
     let prepared = false;
+    let released = false;
     try {
       const notify = !view.tiled && !source.length ? this.settings.onInvalidate : undefined;
       this.pauseDiscovery();
@@ -620,6 +634,17 @@ export class WasmBackend implements Backend {
       if (notify) {
         this.resources.markDrawn(core, ticket, this.isLoading);
       }
+      if (format) {
+        // OUT owns the pixels. Reclaim tiles before allocating encoder scratch
+        // space, but only if this is the last draw of a disposable renderer.
+        if (w.renderer_free_keep_output && this.settings.ttlMs === 0 && core.active === 1) {
+          this.release(core, w.renderer_free_keep_output);
+          released = true;
+        }
+        const { width, height } = pixelSize(view);
+        check(w, encodePixels(w, w.out_ptr(), w.out_len(), width, height, format));
+        return withOutput(w, bytes => bytes.slice());
+      }
       const update = !view.tiled && !source.length && w.out_update?.();
       const width = Math.round(view.width * view.pixelRatio);
       return withOutput(w, bytes => {
@@ -654,13 +679,13 @@ export class WasmBackend implements Backend {
       arrivals?.close();
       // Mark the instance before release tries to trim tiles or free the core.
       markTrap(w, error);
-      if (prepared && !brokenInstances.has(w)) w.renderer_discard_base?.(core.handle, ticket);
+      if (prepared && !released && !brokenInstances.has(w)) w.renderer_discard_base?.(core.handle, ticket);
       downloads?.cancel(error);
       throw error;
     } finally {
       downloads?.close();
       this.tickets.delete(ticket);
-      if (!brokenInstances.has(w)) this.release(core);
+      if (!released && !brokenInstances.has(w)) this.release(core);
     }
   }
 
@@ -770,7 +795,7 @@ export class WasmBackend implements Backend {
     return core;
   }
 
-  private release(core: Core) {
+  private release(core: Core, free = this.wasm.renderer_free) {
     core.active--;
     if (core.active !== 0) return;
     if (core.sharingViews) {
@@ -784,7 +809,7 @@ export class WasmBackend implements Backend {
     if (core.retired) {
       core.pixelBuffer = undefined;
       core.pixelWidth = undefined;
-      this.wasm.renderer_free(core.handle);
+      free(core.handle);
     } else if (this.settings.tiles !== 'lru') {
       this.wasm.renderer_trim_tiles(core.handle, this.settings.tiles === 'parent' ? 1 : 0);
     }

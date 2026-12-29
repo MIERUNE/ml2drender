@@ -54,6 +54,7 @@ const allocated: number[] = [];
 const freed: number[] = [];
 let trap = false;
 let encodeTrap = false;
+let directEncodes = 0;
 let creationTrap = false;
 let instances = 0;
 try {
@@ -82,6 +83,7 @@ try {
         return api.renderer_render(...args);
       },
       encode_png(...args: number[]) {
+        if (args[0] === api.out_ptr() && args[1] === api.out_len()) directEncodes++;
         if (encodeTrap) throw new WebAssembly.RuntimeError('simulated encode trap');
         return api.encode_png(...args);
       },
@@ -94,6 +96,12 @@ try {
   const shared = { wasm: module, cache: { ttlMs: 0, reuseStyle: true } };
   const small = { ...view, width: 8, height: 8 };
   const red = await MapRenderer.init(background('red'), shared);
+  const editable = await red.renderView(small);
+  const png = await red.renderEncoded(small, 'png');
+  assert.equal(directEncodes, 1, 'encode directly from the Wasm output before releasing it');
+  assert.deepEqual(png, await editable.toPng());
+  editable.data.fill(0);
+  assert.notDeepEqual(png, await editable.toPng(), 'the editable path still reads caller changes');
   const image = await red.renderView(small);
   const draw = async (color: string) => (await MapRenderer.init(background(color), shared)).renderView(small);
   assert.deepEqual((await draw('red')).data, image.data);
@@ -183,6 +191,14 @@ try {
   assert.equal(freed.length, freeCount, 'a trapped allocator must not free temporary handles');
   assert.deepEqual((await draw('red')).data, image.data);
   assert.equal(instances, 4);
+
+  const direct = await MapRenderer.init(background('red'), shared);
+  encodeTrap = true;
+  await assert.rejects(direct.renderEncoded(small, 'png'), WebAssembly.RuntimeError);
+  encodeTrap = false;
+  await assert.rejects(direct.renderView(small), /crashed/);
+  assert.deepEqual((await draw('red')).data, image.data);
+  assert.equal(instances, 5, 'a trap after releasing a zero-TTL renderer retires the instance');
 } finally {
   WebAssembly.instantiate = instantiate;
 }
