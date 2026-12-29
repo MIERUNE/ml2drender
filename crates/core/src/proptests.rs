@@ -3,6 +3,7 @@
 //! cache reuse. Submodules cover renderers whose data or resources change.
 
 mod delivery;
+mod reuse;
 mod updates;
 
 use crate::expression::{Object, Properties, Value};
