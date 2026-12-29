@@ -1,0 +1,216 @@
+//! Dash atlas (`LineAtlas.addDash`) and line-gradient ramp (`renderColorRamp`) textures.
+
+use crate::render::Ctx;
+use crate::render::raster::{self, Rgba};
+use crate::style::Layer;
+
+pub(super) const LINE_ATLAS_WIDTH: usize = 256;
+
+// Layout needs to know whether a line is dashed before we know whether the tile has any lines.
+pub(super) struct DashEntry {
+    pub(super) lengths: Vec<f64>,
+    pub(super) round: bool,
+    pub(super) texture: std::cell::OnceCell<Dash>,
+}
+
+impl DashEntry {
+    pub(super) fn texture(&self) -> &Dash {
+        self.texture.get_or_init(|| make_dash(&self.lengths, self.round))
+    }
+}
+
+/// One line-atlas entry (`LineAtlas.addDash`): a signed-distance row (or 2n+1 rows for
+/// round caps) of `LINE_ATLAS_WIDTH` texels, values offset by 128.
+pub(in crate::render) struct Dash {
+    pub(super) rows: Vec<[u8; LINE_ATLAS_WIDTH]>,
+    pub(super) n: usize,
+    full: bool,
+    /// Sum of the dasharray, in line widths.
+    pub(super) length: f64,
+}
+
+struct DashRange {
+    left: f64,
+    right: f64,
+    is_dash: bool,
+    zero_length: bool,
+}
+
+fn dash_ranges(dasharray: &[f64], stretch: f64) -> Vec<DashRange> {
+    let odd = dasharray.len() % 2 == 1;
+    let mut ranges = Vec::with_capacity(dasharray.len());
+    ranges.push(DashRange {
+        left: if odd { -dasharray[dasharray.len() - 1] * stretch } else { 0.0 },
+        right: dasharray[0] * stretch,
+        is_dash: true,
+        zero_length: dasharray[0] == 0.0,
+    });
+    let mut current = dasharray[0];
+    let mut is_dash = true;
+    for &d in &dasharray[1..] {
+        is_dash = !is_dash;
+        let left = current * stretch;
+        current += d;
+        ranges.push(DashRange { left, right: current * stretch, is_dash, zero_length: d == 0.0 });
+    }
+    ranges
+}
+
+pub(super) fn make_dash(dasharray: &[f64], round: bool) -> Dash {
+    let n = if round { 7 } else { 0 };
+    let length: f64 = dasharray.iter().sum();
+    let w = LINE_ATLAS_WIDTH;
+    let mut rows = vec![[0u8; LINE_ATLAS_WIDTH]; 2 * n + 1];
+    if length != 0.0 && !dasharray.is_empty() {
+        let stretch = w as f64 / length;
+        let mut ranges = dash_ranges(dasharray, stretch);
+        let clamp = |v: f64| v.clamp(0.0, 255.0) as u8;
+        if round {
+            let half = stretch / 2.0;
+            for y in -(n as i64)..=n as i64 {
+                let row = &mut rows[(n as i64 + y) as usize];
+                let dist_middle = y as f64 / n as f64 * (half + 1.0);
+                let mut ci = 0;
+                for (x, out) in row.iter_mut().enumerate() {
+                    let x = x as f64;
+                    if x / ranges[ci].right > 1.0 && ci + 1 < ranges.len() {
+                        ci += 1;
+                    }
+                    let r = &ranges[ci];
+                    let min_dist = (x - r.left).abs().min((x - r.right).abs());
+                    let sd = if r.is_dash {
+                        let edge = half - dist_middle.abs();
+                        (min_dist * min_dist + edge * edge).sqrt()
+                    } else {
+                        half - (min_dist * min_dist + dist_middle * dist_middle).sqrt()
+                    };
+                    *out = clamp(sd + 128.0);
+                }
+            }
+        } else {
+            // Merge adjacent runs exposed by removing zero-length dashes or gaps.
+            ranges.retain(|r| !r.zero_length);
+            ranges.dedup_by(|next, prev| {
+                if next.is_dash != prev.is_dash {
+                    return false;
+                }
+                prev.right = next.right;
+                true
+            });
+            if let (Some(first), Some(last)) = (ranges.first(), ranges.last())
+                && first.is_dash == last.is_dash
+            {
+                let (fl, lr) = (last.left - w as f64, first.right + w as f64);
+                let last_i = ranges.len() - 1;
+                ranges[0].left = fl;
+                ranges[last_i].right = lr;
+            }
+            let mut ci = 0;
+            for (x, out) in rows[0].iter_mut().enumerate() {
+                let x = x as f64;
+                if x / ranges[ci].right > 1.0 && ci + 1 < ranges.len() {
+                    ci += 1;
+                }
+                let r = &ranges[ci];
+                let min_dist = (x - r.left).abs().min((x - r.right).abs());
+                *out = clamp(if r.is_dash { min_dist } else { -min_dist } + 128.0);
+            }
+        }
+    }
+    // Removing zero-length gaps can leave a single continuous dash, e.g. [2, 0].
+    let full = !round && rows[0].iter().all(|&v| v == 255);
+    Dash { rows, n, full, length }
+}
+
+impl Dash {
+    pub(super) fn is_solid(&self, gamma: f32, floorwidth: f32) -> bool {
+        // Even a full row can attenuate a thin stroke when smoothstep ends above 1.
+        self.full && gamma > 0.0 && floorwidth > 0.0 && gamma / floorwidth <= 0.5
+    }
+
+    pub(in crate::render) fn coverage(&self, phase: f32, across: f32, gamma: f32) -> f32 {
+        let sdf = self.sample(phase, self.n as f32 * (1.0 - across));
+        raster::smoothstep(0.5 - gamma, 0.5 + gamma, sdf)
+    }
+
+    /// Bilinear `REPEAT` sample at texture x `u` (0..1 per period) and row offset `r` in
+    /// 0..=2n, returning 0..1.
+    #[inline]
+    pub(super) fn sample(&self, u: f32, r: f32) -> f32 {
+        let w = LINE_ATLAS_WIDTH as f32;
+        let tx = u * w - 0.5;
+        let x0 = tx.floor();
+        let fx = tx - x0;
+        let a = (x0 as i64).rem_euclid(LINE_ATLAS_WIDTH as i64) as usize;
+        // Wrap the next texel in integer space. If x0 is too large for f32 to represent
+        // x0 + 1 exactly, tx has no fractional bits and the second texel has zero weight.
+        let b = (a + 1) % LINE_ATLAS_WIDTH;
+        let row = |y: usize| self.rows[y][a] as f32 * (1.0 - fx) + self.rows[y][b] as f32 * fx;
+        // Branch on the atlas shape, which is constant across the stroke. A round cap
+        // can hit row zero too, but testing its coordinate would branch per pixel.
+        if self.n == 0 && !r.is_nan() {
+            return row(0) / 255.0;
+        }
+        let r = r.clamp(0.0, (2 * self.n) as f32);
+        let y0 = r as usize; // Clamped to nonnegative rows, so truncation gives the floor.
+        let y1 = (y0 + 1).min(2 * self.n);
+        let fy = r - y0 as f32;
+        (row(y0) * (1.0 - fy) + row(y1) * fy) / 255.0
+    }
+}
+
+/// A color ramp row per line clip (`renderColorRamp`), stored like MapLibre's texture:
+/// unpremultiplied bytes, premultiplied with rounding on upload.
+pub(super) struct Gradient {
+    pub(super) width: usize,
+    pub(super) rows: Vec<Vec<[u8; 4]>>,
+    pub(super) nearest: bool,
+}
+
+impl Gradient {
+    pub(super) fn new(layer: &Layer, ctx: &Ctx, clips: &[(f64, f64)], width: usize) -> Gradient {
+        let prop = layer.paint(crate::expression::style::Paint::LineGradient);
+        let nearest = prop.is_step();
+        let rows = clips
+            .iter()
+            .map(|&(start, end)| {
+                (0..width)
+                    .map(|i| {
+                        let t = i as f64 / (width - 1) as f64;
+                        let c = prop
+                            .evaluate_color(&ctx.eval_context(f64::NAN).with_line_progress(start * (1.0 - t) + end * t))
+                            .unwrap_or(crate::expression::color::Color::TRANSPARENT);
+                        let [red, green, blue, alpha] = c.premultiplied_rgba();
+                        let a = (alpha * 255.0).round();
+                        let un = |v: f64| {
+                            if alpha == 0.0 { 0.0 } else { (v * 255.0 / alpha).round().clamp(0.0, 255.0) }
+                        };
+                        let pm = |v: f64| (un(v) * a / 255.0).round() as u8;
+                        [pm(red), pm(green), pm(blue), a as u8]
+                    })
+                    .collect()
+            })
+            .collect();
+        Gradient { width, rows, nearest }
+    }
+
+    /// `CLAMP_TO_EDGE` sample of row `split` (1-based) at `u`.
+    pub(super) fn sample(&self, u: f32, split: usize) -> Rgba {
+        let Some(row) = split.checked_sub(1).and_then(|r| self.rows.get(r)) else {
+            return [0.0; 4];
+        };
+        // A zero-length clip has no normalized progress. Use its first texel.
+        // Clamp before scaling so interpolation and the adjacent index stay finite.
+        let u = if u.is_nan() { 0.0 } else { u.clamp(0.0, 1.0) };
+        let w = self.width as f32;
+        let texel = |i: i64| row[i.clamp(0, self.width as i64 - 1) as usize].map(|v| v as f32 / 255.0);
+        if self.nearest {
+            return texel((u * w).floor() as i64);
+        }
+        let t = u * w - 0.5;
+        let i0 = t.floor();
+        let f = t - i0;
+        let (a, b) = (texel(i0 as i64), texel(i0 as i64 + 1));
+        std::array::from_fn(|k| a[k] * (1.0 - f) + b[k] * f)
+    }
+}

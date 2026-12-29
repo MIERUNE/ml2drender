@@ -10,7 +10,7 @@ import { clearUpdate, getUpdateToken, patchPixelBuffer, readUpdate, recordUpdate
 import { HostImages, isSimpleLosslessWebp } from './host-images.ts';
 import type { IdeographFont, Ideographs } from './ideographs.ts';
 import { equalBytes, syncImages, type ImageSet } from './images.ts';
-import type { GlyphLoader, GlyphRequest, InitOptions } from './index.ts';
+import type { GlyphLoader, GlyphRequest, InitOptions, RetryPolicy } from './index.ts';
 import { brokenInstances, type WasmCache } from './shared-cache.ts';
 import type { StyleEdit } from './snapshot.ts';
 import {
@@ -31,7 +31,7 @@ interface Core {
   sharingViews?: boolean;
   hasExportSource: boolean;
   retired: boolean;
-  subscriptions?: Map<Promise<void>, Subscription>;
+  subscriptions?: Map<Download, Subscription>;
   backgroundErrors?: Map<string, unknown>;
   /** When to request a failed background download again. */
   retries?: Map<string, { failures: number; at: number }>;
@@ -42,7 +42,7 @@ interface Core {
 }
 
 /** A background download that a core draws again for. */
-interface Subscription { url?: string; glyphFonts?: readonly string[]; needed: boolean }
+interface Subscription { url?: string; glyphFonts?: readonly string[]; needed: boolean; controller: AbortController }
 
 /** A download that renders share. */
 interface Download extends SharedDownload {
@@ -127,6 +127,7 @@ export class WasmBackend implements Backend {
   private readonly fadeDuration: number;
   private readonly queryable: boolean;
   private readonly reusePixelBuffer: boolean;
+  private readonly retryPolicy: RetryPolicy;
 
   constructor(
     module: WebAssembly.Module | undefined,
@@ -153,8 +154,10 @@ export class WasmBackend implements Backend {
     sourceFilters?: string,
     reusePixelBuffer = false,
     onResourceError?: InitOptions['onResourceError'],
+    retryPolicy: RetryPolicy = 'backoff',
   ) {
     this.reusePixelBuffer = reusePixelBuffer;
+    this.retryPolicy = retryPolicy;
     this.sourceFilters = sourceFilters;
     this.shared = shared;
     this.reuseSprites = reuseSprites;
@@ -447,7 +450,7 @@ export class WasmBackend implements Backend {
   }
 
   private refreshNotifications(core: Core, edits?: readonly StyleEdit[]): void {
-    if (!core.subscriptions?.size && !core.backgroundErrors?.size) return;
+    if (!core.subscriptions?.size && !core.backgroundErrors?.size && !core.retries?.size) return;
     // Scalar paint updates cannot change visibility or glyphs. Expressions
     // and legacy functions may require new vector tile attributes.
     if (edits?.every(edit => edit.type === 'paint' && (edit.value === null || typeof edit.value !== 'object'))) {
@@ -468,16 +471,33 @@ export class WasmBackend implements Backend {
         ? needed.has(sub.url)
         : !!sub.glyphFonts?.some(font => neededFonts.has(font));
     }
-    if (core.backgroundErrors) {
-      for (const key of core.backgroundErrors.keys()) {
+    const prune = (map: Map<string, unknown> | undefined) => {
+      if (!map) return;
+      for (const key of map.keys()) {
         if (key.startsWith('glyphs:')) {
           const fonts = key.slice('glyphs:'.length).split('\0');
-          if (!fonts.some(font => neededFonts.has(font))) core.backgroundErrors.delete(key);
+          if (!fonts.some(font => neededFonts.has(font))) map.delete(key);
         } else if (!needed.has(key)) {
-          core.backgroundErrors.delete(key);
+          map.delete(key);
         }
       }
+    };
+    prune(core.backgroundErrors);
+    prune(core.retries);
+  }
+
+  retryFailed(): boolean {
+    if (this.disposed || !this.core || this.core.retired) return false;
+    let retried = false;
+    if (this.core.retries?.size) {
+      this.core.retries.clear();
+      retried = true;
     }
+    if (this.core.backgroundErrors?.size) {
+      this.core.backgroundErrors.clear();
+      retried = true;
+    }
+    return retried;
   }
 
   // Local handles are unique to this snapshot. No other renderer can hit
@@ -653,8 +673,10 @@ export class WasmBackend implements Backend {
           // and stale requests below, including a pan back to a pending tile.
           const previews = urls.length > urlCount ? new Set(urls.splice(urlCount)) : undefined;
           for (const sub of subscriptions.values()) {
-            if (sub.url !== undefined) sub.needed = previews?.has(sub.url) ?? false;
+            sub.needed = sub.url !== undefined ? (previews?.has(sub.url) ?? false) : false;
           }
+        } else if (subscriptions) {
+          for (const sub of subscriptions.values()) sub.needed = false;
         }
         // In a blocking draw, a batch before the last tile with labels would only add another.
         const wait = arrivals?.loadingGlyphs ||
@@ -763,27 +785,44 @@ export class WasmBackend implements Backend {
   }
 
   /** Download in the background and notify. An optional download leaves the picture as it is
-   * when it fails, and later renders request it again after a growing delay. */
+   * when it fails, and later renders request it again per `retryPolicy`. */
   private follow(core: Core, url: string, ticket: number, notify: () => void, optional: boolean): void {
     if (optional && this.postponed(core, url)) return;
-    this.watch(core, this.fetch(core, url, ticket), { url, needed: true }, url, notify, optional);
+    const existing = core.pending.get(url);
+    const sub = existing && core.subscriptions?.get(existing);
+    if (existing && sub) {
+      existing.waiters.set(core, Math.max(existing.waiters.get(core) ?? 0, ticket));
+      sub.needed = true;
+      return;
+    }
+    const controller = new AbortController();
+    const downloads = new RenderDownloads(controller.signal);
+    const waited = this.fetch(core, url, ticket, downloads);
+    const entry = core.pending.get(url);
+    if (entry) this.watch(core, entry, waited, downloads, { url, needed: true, controller }, url, notify, optional);
+    else downloads.close();
   }
 
   /** `key` names the download among this core's failures. */
   private watch(
-    core: Core, request: Promise<void>, subscription: Subscription, key: string, notify: () => void, optional: boolean,
+    core: Core,
+    entry: Download,
+    waited: Promise<void>,
+    downloads: RenderDownloads,
+    subscription: Subscription,
+    key: string,
+    notify: () => void,
+    optional: boolean,
   ): void {
     const subscriptions = core.subscriptions ??= new Map();
-    // Refresh the ticket every frame, but subscribe only once.
-    const existing = subscriptions.get(request);
-    if (existing) {
-      existing.needed = true;
-      return;
-    }
-    subscriptions.set(request, subscription);
-    const current = () => !this.disposed && !core.retired && subscription.needed;
+    subscriptions.set(entry, subscription);
+    const current = () => !this.disposed && !core.retired && subscription.needed && !subscription.controller.signal.aborted;
     let redraw = true;
-    void request.then(() => { core.retries?.delete(key); }, error => {
+    void waited.then(() => { core.retries?.delete(key); }, error => {
+      if (subscription.controller.signal.aborted) {
+        redraw = false;
+        return;
+      }
       redraw = !optional;
       if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(this.wasm);
       if (this.disposed || core.retired) return;
@@ -793,9 +832,21 @@ export class WasmBackend implements Backend {
       else if (optional) console.error(error);
       else (core.backgroundErrors ??= new Map()).set(key, error);
     }).finally(() => {
-      subscriptions.delete(request);
+      downloads.close();
+      if (subscriptions.get(entry) === subscription) subscriptions.delete(entry);
       if (redraw && current()) notify();
     });
+  }
+
+  private detachAll(core: Core): void {
+    const subscriptions = core.subscriptions;
+    if (!subscriptions?.size) return;
+    const reason = new DOMException('Renderer retired.', 'AbortError');
+    for (const [entry, sub] of [...subscriptions]) {
+      sub.needed = false;
+      subscriptions.delete(entry);
+      sub.controller.abort(reason);
+    }
   }
 
   private postponed(core: Core, key: string): boolean {
@@ -805,10 +856,13 @@ export class WasmBackend implements Backend {
   private postpone(core: Core, key: string): void {
     const now = this.clock();
     const retries = core.retries ??= new Map();
-    // Forget downloads that no render has asked for since.
-    for (const [old, { at }] of retries) if (now - at > MAX_RETRY_MS) retries.delete(old);
+    // Forget backoff entries that no render has asked for since; keep manual failures until retryFailed().
+    for (const [old, { at }] of retries) if (Number.isFinite(at) && now - at > MAX_RETRY_MS) retries.delete(old);
     const failures = (retries.get(key)?.failures ?? 0) + 1;
-    retries.set(key, { failures, at: now + Math.min(MAX_RETRY_MS, 1000 * 2 ** (failures - 1)) });
+    const at = this.retryPolicy === 'manual'
+      ? Infinity
+      : now + Math.min(MAX_RETRY_MS, 1000 * 2 ** (failures - 1));
+    retries.set(key, { failures, at });
   }
 
   // Share the download, but deliver it once per core with that core's newest ticket.
@@ -915,8 +969,18 @@ export class WasmBackend implements Backend {
     const fonts = requests.map(r => r.font);
     const key = `glyphs:${fonts.join('\0')}`;
     if (optional && this.postponed(core, key)) return;
-    for (const request of this.fetchGlyphBatches(core, requests, ticket)) {
-      this.watch(core, request, { glyphFonts: fonts, needed: true }, key, notify, optional);
+    for (const batch of this.acquireGlyphBatches(core, requests)) {
+      const existing = core.subscriptions?.get(batch);
+      if (existing) {
+        batch.waiters.set(core, Math.max(batch.waiters.get(core) ?? 0, ticket));
+        existing.needed = true;
+        continue;
+      }
+      const controller = new AbortController();
+      const downloads = new RenderDownloads(controller.signal);
+      join(batch, core, ticket);
+      const waited = waitFor(batch, downloads);
+      this.watch(core, batch, waited, downloads, { glyphFonts: fonts, needed: true, controller }, key, notify, optional);
     }
   }
 
@@ -924,6 +988,12 @@ export class WasmBackend implements Backend {
   // exact code points it requested so concurrent renders cannot lose or misattribute glyphs.
   private fetchGlyphBatches(core: Core, requests: GlyphRequest[], ticket: number, downloads?: RenderDownloads): Promise<void>[] {
     throwIfAborted(downloads?.signal);
+    const batches = this.acquireGlyphBatches(core, requests);
+    for (const batch of batches) join(batch, core, ticket);
+    return batches.map(batch => waitFor(batch, downloads));
+  }
+
+  private acquireGlyphBatches(core: Core, requests: GlyphRequest[]): PendingGlyphBatch[] {
     const matched = new Set<PendingGlyphBatch>();
     const remaining: GlyphRequest[] = [];
     for (const req of requests) {
@@ -941,12 +1011,11 @@ export class WasmBackend implements Backend {
       }
       if (missing.length) remaining.push({ font: req.font, codepoints: missing });
     }
-    for (const batch of matched) join(batch, core, ticket);
     const batches: PendingGlyphBatch[] = [...matched];
     if (remaining.length) {
       const w = this.wasm;
       const controller = new AbortController();
-      const waiters = new Map([[core, ticket]]);
+      const waiters = new Map<Core, number>();
       const covered = new Map(remaining.map(r => [r.font, new Set(r.codepoints)]));
       // Pass fresh copies so a loader mutating its arguments cannot corrupt our record.
       const snapshot = remaining.map(r => ({ font: r.font, codepoints: [...r.codepoints] }));
@@ -988,7 +1057,7 @@ export class WasmBackend implements Backend {
       core.pendingGlyphs.add(created);
       batches.push(created);
     }
-    return batches.map(batch => waitFor(batch, downloads));
+    return batches;
   }
 
   private createCore(
@@ -1059,6 +1128,7 @@ export class WasmBackend implements Backend {
     const { core } = this;
     if (!core) return;
     core.retired = true;
+    this.detachAll(core);
     if (released(core)) {
       core.pixelBuffer = undefined;
       core.pixelWidth = undefined;

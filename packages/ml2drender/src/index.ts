@@ -44,7 +44,10 @@ export {
   type WorkerEndpoint, type WorkerMapSession, type WorkerPresentedMap, type WorkerPresentedMapStore,
   type WorkerServerContext, type WorkerServerOptions, type WorkerSessionFactory, type WorkerSessionOptions,
 } from './worker-session.ts';
-export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
+export type {
+  ClusterFeature, ClusterLeavesOptions, FeatureGeometry, FeatureQueryOptions, FeatureQueryResult,
+  QueryGeometry, QueryPoint, RenderedFeature, SourceFeature, SourceQueryOptions, SourceQueryResult, SourceTarget,
+} from './query.ts';
 
 export type {
   Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
@@ -203,6 +206,7 @@ export class MapRenderer extends BaseMapRenderer {
 
 async function createBackend(
   style: StyleSpecification, options: InitOptions, queryable = false, onArrival?: () => void, reusePixelBuffer = false,
+  retryPolicy: RetryPolicy = 'backoff',
 ): Promise<WasmBackend> {
   const ttlMs = cacheTtl(options);
   const tiles = cacheTiles(options);
@@ -258,9 +262,12 @@ async function createBackend(
     options.wasm, instance, wasm, input, snapshot, reuseStyle, loadResource, ttlMs, tiles, duration, queryable,
     cacheClock(options), decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'), options.onInvalidate, options.onError, onArrival,
     shared, options.loadGlyphs, options.cache?.reuseSprites, options.overlapGlyphs,
-    ideographs, sourceFilters, reusePixelBuffer, options.onResourceError,
+    ideographs, sourceFilters, reusePixelBuffer, options.onResourceError, retryPolicy,
   );
 }
+
+/** How a progressive session handles failed background downloads. */
+export type RetryPolicy = 'backoff' | 'manual';
 
 /** Options for a declarative map session. */
 export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & SnapshotOptions & {
@@ -269,9 +276,15 @@ export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & Sna
    * with the default cache, and to `false` with `cache.ttlMs: 0` or a `cache.tiles` other than `"lru"`. */
   progressive?: boolean;
   /** Receive a failed download in progressive mode. Defaults to `console.error`. The session keeps
-   * drawing the resources it has. Later renders request the failed one again, at first after a
-   * second and then after a delay that doubles up to a minute. */
+   * drawing the resources it has. With `retryPolicy: 'backoff'` (default), later renders request a
+   * failed URL again after a growing delay; with `retryPolicy: 'manual'`, retries happen only when
+   * the host calls `session.retryFailed()`. */
   onError?: (error: unknown) => void;
+  /** When to retry a failed progressive download. `'backoff'` (default) retries on later renders
+   * after an exponential delay (1s..60s) and also honors `session.retryFailed()`. `'manual'` never
+   * retries automatically on later renders, pans, or clock advances; only `session.retryFailed()`
+   * requests a retry. */
+  retryPolicy?: RetryPolicy;
   /**
    * Reuse one RGBA pixel buffer across successive renders of this session, patching only dirty
    * rectangles from Wasm linear memory on stationary partial redraws instead of copying the full
@@ -286,14 +299,16 @@ export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & Sna
 /** Create a declarative map session. Submissions can start before Wasm finishes loading. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
   const {
-    queryable, reusePixelBuffer = false, onError = (error: unknown) => console.error(error), onResourceError = warnFailure,
+    queryable, reusePixelBuffer = false, retryPolicy = 'backoff',
+    onError = (error: unknown) => console.error(error), onResourceError = warnFailure,
   } = options;
   if (typeof reusePixelBuffer !== 'boolean') throw new TypeError('reusePixelBuffer must be a boolean');
+  if (retryPolicy !== 'backoff' && retryPolicy !== 'manual') throw new TypeError("retryPolicy must be 'backoff' or 'manual'");
   return createSession(async (style, invalidate) => {
     const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
     return createBackend(
       style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError, onResourceError }, queryable, invalidate,
-      reusePixelBuffer,
+      reusePixelBuffer, retryPolicy,
     );
   }, options, !!(options.cache?.shared || options.cache?.reuseStyle));
 }

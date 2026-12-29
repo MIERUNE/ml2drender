@@ -1,0 +1,481 @@
+//! Line geometry extrusion and tessellation: port of MapLibre's `LineBucket.addLine`.
+
+use crate::render::EXTENT;
+use std::ops::Range;
+
+pub(in crate::render) const EXTRUDE_SCALE: f64 = 63.0;
+const COS_HALF_SHARP_CORNER: f64 = 0.7933533402912352; // cos(75° / 2)
+const SHARP_CORNER_OFFSET: f64 = 15.0;
+const DEG_PER_TRIANGLE: f64 = 20.0;
+pub(in crate::render) const MAX_OFFSET_MITER_LENGTH: f64 = 2.0;
+const OFFSET_FALLBACK_START: f64 = 3.0;
+const OFFSET_FALLBACK_END: f64 = 8.0;
+const MAX_LINE_DISTANCE: f64 = 32768.0; // 2^(15 - 1) / LINE_DISTANCE_SCALE (1/2)
+
+pub(super) type P = [f64; 2];
+
+pub(super) fn sub(a: P, b: P) -> P {
+    [a[0] - b[0], a[1] - b[1]]
+}
+pub(super) fn add(a: P, b: P) -> P {
+    [a[0] + b[0], a[1] + b[1]]
+}
+pub(super) fn mult(a: P, k: f64) -> P {
+    [a[0] * k, a[1] * k]
+}
+pub(super) fn mag(a: P) -> f64 {
+    (a[0] * a[0] + a[1] * a[1]).sqrt()
+}
+pub(super) fn unit(a: P) -> P {
+    let m = mag(a);
+    [a[0] / m, a[1] / m]
+}
+pub(super) fn perp(a: P) -> P {
+    [-a[1], a[0]]
+}
+pub(super) fn dist(a: P, b: P) -> f64 {
+    mag(sub(a, b))
+}
+fn js_round(v: f64) -> f64 {
+    crate::expression::js::round(v)
+}
+
+/// `Math.round(63 * v)` as stored in the vertex attributes: the extrude bytes go into a
+/// `Uint8Array` offset by 128 (decoded as `byte - 128`), `a_offset_normal` into an `Int8Array`.
+/// Both wrap to the same signed byte; the shader divides it by 63 again.
+fn quantize(v: f64) -> i8 {
+    ((js_round(EXTRUDE_SCALE * v) as i64 + 128).rem_euclid(256) - 128) as i8
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Vertex {
+    pub(super) pos: [f64; 2],
+    /// Extrude vector and offset normal, quantized like the byte attributes (`quantize`).
+    pub(super) extrude: [i8; 2],
+    pub(super) offset: [i8; 2],
+    pub(super) round: bool,
+    pub(super) up: bool,
+    /// One vertex per original point, excluding sharp-corner inserts and join fans.
+    pub(super) source_point: bool,
+    pub(super) linesofar: f64,
+    /// Gradient texture coordinates: progress within the clip, and its row (1-based). The
+    /// shader reads the progress as f32.
+    pub(super) uv_x: f32,
+    pub(super) split: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Builder {
+    pub(super) vertices: Vec<Vertex>,
+    /// Index of each line's first vertex, relative to `vertex_base`.
+    pub(super) line_starts: Vec<u32>,
+    /// Each line's `linesofar` per unit of distance (`lineMetrics` clips scale it).
+    pub(super) line_scales: Vec<f64>,
+    pub(super) vertex_base: usize,
+    distance: f64,
+    /// `lineMetrics` clip of the current feature (geojson-vt start/end fractions).
+    pub(super) clip: Option<(f64, f64)>,
+    pub(super) clips: Vec<(f64, f64)>,
+    total_distance: f64,
+    scaled_distance: f64,
+    pub(super) max_line_length: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LineSlice<'a> {
+    pub(super) vertices: &'a [Vertex],
+    pub(super) line_starts: &'a [u32],
+    pub(super) line_scales: &'a [f64],
+}
+
+pub(super) fn path_ranges(starts: &[u32], len: usize) -> impl Iterator<Item = Range<usize>> + Clone + '_ {
+    starts.iter().enumerate().map(move |(i, &start)| {
+        let end = starts.get(i + 1).map_or(len, |&next| next as usize);
+        start as usize..end
+    })
+}
+
+impl<'a> LineSlice<'a> {
+    pub(super) fn paths(self) -> impl Iterator<Item = &'a [Vertex]> + 'a {
+        path_ranges(self.line_starts, self.vertices.len()).map(move |range| &self.vertices[range])
+    }
+
+    /// A fan at a round join can advance the same side repeatedly. Replay
+    /// each strip in emission order and reset both sides between paths.
+    pub(super) fn triangles(self) -> impl Iterator<Item = [usize; 3]> + 'a {
+        path_ranges(self.line_starts, self.vertices.len()).flat_map(move |range| {
+            let mut sides = [None; 2];
+            range.filter_map(move |i| {
+                let [left, right] = sides;
+                sides[self.vertices[i].up as usize] = Some(i);
+                Some([left?, i, right?])
+            })
+        })
+    }
+}
+
+/// Raw and tessellated paths ignore duplicate endpoints and degenerate lines.
+pub(super) fn trim_path(vertices: &[P], is_polygon: bool) -> Option<Range<usize>> {
+    let mut len = vertices.len();
+    while len >= 2 && vertices[len - 1] == vertices[len - 2] {
+        len -= 1;
+    }
+    let mut first = 0;
+    while first < len.saturating_sub(1) && vertices[first] == vertices[first + 1] {
+        first += 1;
+    }
+    if len < first + if is_polygon { 3 } else { 2 } {
+        return None;
+    }
+    Some(first..len)
+}
+
+impl Builder {
+    #[cfg(test)]
+    pub(super) fn as_slice(&self) -> LineSlice<'_> {
+        LineSlice { vertices: &self.vertices, line_starts: &self.line_starts, line_scales: &self.line_scales }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn add_half_vertex(&mut self, p: P, ex: f64, ey: f64, ox: f64, oy: f64, round: bool, up: bool) {
+        let total =
+            if self.clip.is_some() { self.scaled_distance * (MAX_LINE_DISTANCE - 1.0) } else { self.scaled_distance };
+        // Stored as an integer of half the distance (LINE_DISTANCE_SCALE), decoded times two.
+        let linesofar = ((total * 0.5) as i64 as f64) * 2.0;
+        // A collapsed clip has a constant color and no distance along its ramp.
+        let uv_x = match self.clip {
+            Some((s, e)) if e != s => ((self.scaled_distance - s) / (e - s)) as f32,
+            _ => 0.0,
+        };
+        let split = self.clips.len() as u32;
+        self.vertices.push(Vertex {
+            pos: p,
+            extrude: [quantize(ex), quantize(ey)],
+            offset: [quantize(ox), quantize(oy)],
+            round,
+            up,
+            source_point: false,
+            linesofar,
+            uv_x,
+            split,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_current_vertex(
+        &mut self,
+        p: P,
+        normal: P,
+        end_left: f64,
+        end_right: f64,
+        round: bool,
+        offset_normal: Option<P>,
+        fallback: f64,
+    ) {
+        let on = offset_normal.unwrap_or(normal);
+        let lx = normal[0] + normal[1] * end_left;
+        let ly = normal[1] - normal[0] * end_left;
+        let rx = -normal[0] + normal[1] * end_right;
+        let ry = -normal[1] - normal[0] * end_right;
+        let ox = on[0] + (normal[0] - on[0]) * fallback;
+        let oy = on[1] + (normal[1] - on[1]) * fallback;
+        self.add_half_vertex(p, lx, ly, ox, oy, round, false);
+        self.add_half_vertex(p, rx, ry, -ox, -oy, round, true);
+        // The distance attribute has limited bits; restart it on long lines.
+        if self.distance > MAX_LINE_DISTANCE / 2.0 && self.total_distance == 0.0 {
+            self.distance = 0.0;
+            self.update_scaled_distance();
+            self.add_current_vertex(p, normal, end_left, end_right, round, offset_normal, fallback);
+        }
+    }
+
+    fn update_scaled_distance(&mut self) {
+        self.scaled_distance = match self.clip {
+            Some((s, e)) => s + (e - s) * self.distance / self.total_distance,
+            None => self.distance,
+        };
+    }
+
+    fn update_distance(&mut self, a: P, b: P) {
+        self.distance += dist(a, b);
+        self.update_scaled_distance();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn add_line(
+        &mut self,
+        vertices: &[P],
+        is_polygon: bool,
+        join: &str,
+        cap: &str,
+        mut miter_limit: f64,
+        round_limit: f64,
+        overscaling: f64,
+    ) {
+        let Some(range) = trim_path(vertices, is_polygon) else { return };
+        let vertices = &vertices[range];
+        let len = vertices.len();
+        self.line_starts
+            .push(u32::try_from(self.vertices.len() - self.vertex_base).expect("too many line vertices in feature"));
+        self.distance = 0.0;
+        self.scaled_distance = 0.0;
+        self.total_distance = 0.0;
+        if let Some(c) = self.clip {
+            self.clips.push(c);
+            self.total_distance = vertices.windows(2).map(|w| dist(w[0], w[1])).sum();
+            self.update_scaled_distance();
+            self.max_line_length = self.max_line_length.max(self.total_distance);
+        }
+        self.line_scales.push(match self.clip {
+            Some((s, e)) => (e - s) * (MAX_LINE_DISTANCE - 1.0) / self.total_distance,
+            None => 1.0,
+        });
+        if join == "bevel" {
+            miter_limit = 1.05;
+        }
+        let sharp_corner_offset = sharp_corner_offset(overscaling);
+        let mut current: Option<P> = None;
+        let mut prev_vertex: Option<P>;
+        let mut prev_normal: Option<P> = None;
+        let mut next_normal: Option<P> = None;
+        if is_polygon {
+            current = Some(vertices[len - 2]);
+            next_normal = Some(perp(unit(sub(vertices[0], vertices[len - 2]))));
+        }
+        let mut prev: Option<P> = None;
+        for i in 0..len {
+            let next_vertex =
+                if i == len - 1 { if is_polygon { Some(vertices[1]) } else { None } } else { Some(vertices[i + 1]) };
+            if next_vertex.is_some_and(|n| n == vertices[i]) {
+                continue;
+            }
+            if next_normal.is_some() {
+                prev_normal = next_normal;
+            }
+            if current.is_some() {
+                prev = current;
+            }
+            prev_vertex = prev;
+            let mut cur = vertices[i];
+            next_normal = match next_vertex {
+                Some(n) => Some(perp(unit(sub(n, cur)))),
+                None => prev_normal,
+            };
+            let pn = prev_normal.unwrap_or(next_normal.unwrap());
+            prev_normal = Some(pn);
+            let nn = next_normal.unwrap();
+            let mut join_normal = add(pn, nn);
+            if join_normal != [0.0, 0.0] {
+                join_normal = unit(join_normal);
+            }
+            let cos_angle = pn[0] * nn[0] + pn[1] * nn[1];
+            let cos_half = join_normal[0] * nn[0] + join_normal[1] * nn[1];
+            let miter_length = if cos_half != 0.0 { 1.0 / cos_half } else { f64::INFINITY };
+            let approx_angle = 2.0 * (2.0 - 2.0 * cos_half).sqrt();
+            let is_sharp = cos_half < COS_HALF_SHARP_CORNER && prev_vertex.is_some() && next_vertex.is_some();
+            let turns_left = pn[0] * nn[1] - pn[1] * nn[0] > 0.0;
+            let offset_normal = mult(join_normal, miter_length.min(MAX_OFFSET_MITER_LENGTH));
+            let fallback = offset_fallback(miter_length);
+
+            if is_sharp && i > 0 {
+                let pv = prev_vertex.unwrap();
+                let l = dist(cur, pv);
+                if l > 2.0 * sharp_corner_offset {
+                    let d = mult(sub(cur, pv), sharp_corner_offset / l);
+                    let new_prev = sub(cur, [d[0].round(), d[1].round()]);
+                    self.update_distance(pv, new_prev);
+                    self.add_current_vertex(
+                        new_prev,
+                        pn,
+                        0.0,
+                        0.0,
+                        false,
+                        Some(offset_near_join(pn, offset_normal)),
+                        fallback,
+                    );
+                    prev_vertex = Some(new_prev);
+                }
+            }
+            let middle = prev_vertex.is_some() && next_vertex.is_some();
+            let mut cj = if middle {
+                join
+            } else if is_polygon {
+                "butt"
+            } else {
+                cap
+            };
+            if middle && cj == "round" {
+                if miter_length < round_limit {
+                    cj = "miter";
+                } else if miter_length <= 2.0 {
+                    cj = "fakeround";
+                }
+            }
+            if cj == "miter" && miter_length > miter_limit {
+                cj = "bevel";
+            }
+            if cj == "bevel" {
+                if miter_length > 2.0 {
+                    cj = "flipbevel";
+                }
+                if miter_length < miter_limit {
+                    cj = "miter";
+                }
+            }
+            if let Some(pv) = prev_vertex {
+                self.update_distance(pv, cur);
+            }
+            let on = Some(offset_normal);
+            let first_vertex = self.vertices.len();
+            match cj {
+                "miter" => {
+                    join_normal = mult(join_normal, miter_length);
+                    self.add_current_vertex(cur, join_normal, 0.0, 0.0, false, on, 0.0);
+                }
+                "flipbevel" => {
+                    if miter_length > 100.0 {
+                        join_normal = mult(nn, -1.0);
+                    } else {
+                        let bevel_length = miter_length * mag(add(pn, nn)) / mag(sub(pn, nn));
+                        join_normal = mult(perp(join_normal), bevel_length * if turns_left { -1.0 } else { 1.0 });
+                    }
+                    self.add_current_vertex(cur, join_normal, 0.0, 0.0, false, on, fallback);
+                    self.add_current_vertex(cur, mult(join_normal, -1.0), 0.0, 0.0, false, on, fallback);
+                }
+                "bevel" | "fakeround" => {
+                    let offset = -(miter_length * miter_length - 1.0).sqrt();
+                    let (oa, ob) = if turns_left { (offset, 0.0) } else { (0.0, offset) };
+                    if prev_vertex.is_some() {
+                        self.add_current_vertex(cur, pn, oa, ob, false, on, 0.0);
+                    }
+                    if cj == "fakeround" {
+                        let n = ((approx_angle * 180.0 / std::f64::consts::PI) / DEG_PER_TRIANGLE).round() as i64;
+                        for m in 1..n {
+                            let mut t = m as f64 / n as f64;
+                            if t != 0.5 {
+                                let t2 = t - 0.5;
+                                let a = 1.0904 + cos_angle * (-3.2452 + cos_angle * (3.55645 - cos_angle * 1.43519));
+                                let b = 0.848013 + cos_angle * (-1.06021 + cos_angle * 0.215638);
+                                t += t * t2 * (t - 1.0) * (a * t2 * t2 + b);
+                            }
+                            let e = mult(unit(add(mult(sub(nn, pn), t), pn)), if turns_left { -1.0 } else { 1.0 });
+                            let (ox, oy) = if turns_left {
+                                (-offset_normal[0], -offset_normal[1])
+                            } else {
+                                (offset_normal[0], offset_normal[1])
+                            };
+                            self.add_half_vertex(cur, e[0], e[1], ox, oy, false, turns_left);
+                        }
+                    }
+                    if next_vertex.is_some() {
+                        self.add_current_vertex(cur, nn, -oa, -ob, false, on, 0.0);
+                    }
+                }
+                "butt" => self.add_current_vertex(cur, join_normal, 0.0, 0.0, false, on, 0.0),
+                "square" => {
+                    let o = if prev_vertex.is_some() { 1.0 } else { -1.0 };
+                    self.add_current_vertex(cur, join_normal, o, o, false, on, 0.0);
+                }
+                "round" => {
+                    if prev_vertex.is_some() {
+                        self.add_current_vertex(cur, pn, 0.0, 0.0, false, on, fallback);
+                        self.add_current_vertex(cur, pn, 1.0, 1.0, true, on, fallback);
+                    }
+                    if next_vertex.is_some() {
+                        self.add_current_vertex(cur, nn, -1.0, -1.0, true, on, fallback);
+                        self.add_current_vertex(cur, nn, 0.0, 0.0, false, on, fallback);
+                    }
+                }
+                _ => {}
+            }
+            // A cached strip must yield the same solid centerline as the raw path,
+            // even after a wider stroke has forced tessellation.
+            if let Some(v) = self.vertices.get_mut(first_vertex) {
+                v.source_point = true;
+            }
+            if is_sharp && i < len - 1 {
+                let nv = next_vertex.unwrap();
+                let l = dist(cur, nv);
+                if l > 2.0 * sharp_corner_offset {
+                    let d = mult(sub(nv, cur), sharp_corner_offset / l);
+                    let new_cur = add(cur, [d[0].round(), d[1].round()]);
+                    self.update_distance(cur, new_cur);
+                    self.add_current_vertex(
+                        new_cur,
+                        nn,
+                        0.0,
+                        0.0,
+                        false,
+                        Some(offset_near_join(nn, offset_normal)),
+                        fallback,
+                    );
+                    cur = new_cur;
+                }
+            }
+            current = Some(cur);
+        }
+    }
+}
+
+/// How much larger a tile is drawn than the source's last zoom level intends.
+pub(super) fn overscaling(tile: &crate::tile::RenderTile) -> f64 {
+    2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32)
+}
+
+/// Tile units from a sharp corner to the extra vertices that `add_line` puts on its segments.
+pub(super) fn sharp_corner_offset(overscaling: f64) -> f64 {
+    if overscaling <= 16.0 { SHARP_CORNER_OFFSET * EXTENT / (512.0 * overscaling) } else { 0.0 }
+}
+
+/// How far an offset hairpin turns from its shortened corner to the normals of its segments.
+pub(in crate::render) fn offset_fallback(miter_length: f64) -> f64 {
+    ((miter_length - OFFSET_FALLBACK_START) / (OFFSET_FALLBACK_END - OFFSET_FALLBACK_START)).clamp(0.0, 1.0)
+}
+
+/// `offsetNormalNearJoin`: the vector `line-offset` moves a vertex on a segment close to a join
+/// along, `normal` being the segment's unit normal and `offset_normal` the join's. The vertex moves
+/// along the segment as far as the offset corner does, or a corner offset past it folds the offset
+/// line back on itself, and stays one `line-offset` away from the segment.
+pub(in crate::render) fn offset_near_join(normal: P, offset_normal: P) -> P {
+    let across = offset_normal[0] * normal[0] + offset_normal[1] * normal[1];
+    let mut along = sub(offset_normal, mult(normal, across));
+    let max_along = (MAX_OFFSET_MITER_LENGTH * MAX_OFFSET_MITER_LENGTH - 1.0).sqrt();
+    let len = (along[0] * along[0] + along[1] * along[1]).sqrt();
+    if len > max_along {
+        along = mult(along, max_along / len);
+    }
+    add(along, normal)
+}
+
+/// `addOffsetDistances`: per vertex, how much longer the `line-offset` line is than the line up to
+/// it, per unit of offset (times the line's `linesofar` per distance if `scaled`), scaled by `k`
+/// into `out`. Between two vertices of a segment, the offset line is longer by the change in how
+/// far their offset vectors reach along it; the vertices of a join share a position and add nothing.
+pub(super) fn offset_distances_into(b: LineSlice<'_>, scaled: bool, k: f64, out: &mut Vec<f64>) {
+    out.clear();
+    out.reserve(b.vertices.len());
+    for (idx, path) in b.paths().enumerate() {
+        let scale = if scaled { b.line_scales[idx] } else { 1.0 };
+        let mut d = 0.0;
+        let mut prev: Option<(P, P)> = None;
+        for v in path {
+            let side = if v.up { -1.0 } else { 1.0 };
+            let o = v.offset.map(|o| side * o as f64 / EXTRUDE_SCALE);
+            if let Some((p, po)) = prev {
+                let (dx, dy) = (v.pos[0] - p[0], v.pos[1] - p[1]);
+                if dx != 0.0 || dy != 0.0 {
+                    d += ((o[0] - po[0]) * dx + (o[1] - po[1]) * dy) / (dx * dx + dy * dy).sqrt();
+                }
+            }
+            out.push(d * scale * k);
+            prev = Some((v.pos, o));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn offset_distances(b: LineSlice<'_>, scaled: bool) -> Vec<f64> {
+    let mut out = Vec::new();
+    offset_distances_into(b, scaled, 1.0, &mut out);
+    out
+}
