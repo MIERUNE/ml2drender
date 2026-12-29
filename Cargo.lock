@@ -639,6 +639,7 @@ dependencies = [
  "brotli",
  "brotli-decompressor",
  "earcut",
+ "fdeflate",
  "fearless_simd",
  "flatgeom",
  "harfrust",
