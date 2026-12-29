@@ -49,6 +49,29 @@ pub struct Target {
 /// Premultiplied color in 0..1.
 pub type Rgba = [f32; 4];
 
+/// Short, unmasked spans are frequent in polygon interiors. Cover them with
+/// two fixed-size stores from the ends. Only a replacement can safely write
+/// overlapping pixels twice. Leave long spans to the regular fill loop.
+#[inline]
+fn fill_solid(pixels: &mut [[u8; 4]], px: [u8; 4]) {
+    #[inline]
+    fn ends<const N: usize>(pixels: &mut [[u8; 4]], px: [u8; 4]) {
+        let last = pixels.len() - N;
+        pixels[..N].copy_from_slice(&[px; N]);
+        pixels[last..].copy_from_slice(&[px; N]);
+    }
+
+    match pixels.len() {
+        0 => {}
+        1 => pixels[0] = px,
+        2..=3 => ends::<2>(pixels, px),
+        4..=7 => ends::<4>(pixels, px),
+        8..=15 => ends::<8>(pixels, px),
+        16..=31 => ends::<16>(pixels, px),
+        _ => pixels.fill(px),
+    }
+}
+
 impl Target {
     pub fn new(w: usize, h: usize) -> Target {
         Self::cleared(w, h, [0; 4])
@@ -257,7 +280,7 @@ impl Target {
                 }
             }
         } else {
-            pixels.fill(px);
+            fill_solid(pixels, px);
         }
     }
 
@@ -266,7 +289,7 @@ impl Target {
         let layer = self.layer;
         let pixels = &mut self.px[range.clone()];
         if !self.cull {
-            pixels.fill(px);
+            fill_solid(pixels, px);
             if !self.occ.is_empty() {
                 self.occ[range.clone()].fill(layer);
             }
@@ -725,6 +748,21 @@ mod tests {
             }
         }
         assert!(opaque_pixel([1.0, 1.0, 1.0, 0.99]).is_none());
+    }
+
+    #[test]
+    fn solid_spans_keep_neighbors_and_match_slice_fill() {
+        for offset in 0..4 {
+            for len in 0..=65 {
+                let mut actual = [[4, 5, 6, 255]; 70];
+                let mut expected = actual;
+                let range = offset..offset + len;
+                let px = [13, 59, 157, 255];
+                expected[range.clone()].fill(px);
+                fill_solid(&mut actual[range], px);
+                assert_eq!(actual, expected, "{offset} + {len}");
+            }
+        }
     }
 
     #[test]
