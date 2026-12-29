@@ -49,6 +49,7 @@ fn unpremultiply_matches_all_channel_alpha_pairs() {
     }
 }
 
+#[inline]
 pub(in crate::render) fn unpremultiply(pixels: &mut [[u8; 4]]) {
     for p in pixels {
         if p[3] == 255 || p[3] == 0 {

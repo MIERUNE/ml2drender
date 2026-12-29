@@ -109,7 +109,7 @@ pnpm lint                          # cargo fmt --check・clippy -D warnings(ネ�
 ## WASM
 
 - x86_64 のネイティブビルド(CLI・napi・python)は x86-64-v2(`.cargo/config.toml`。SSE4.1 の丸め命令で libm 呼び出しを避ける。出力は変わらない)。
-- `pnpm build:wasm` で専用 `wasm` プロファイル(opt-level 3 / fat LTO / codegen-units 1 / panic abort / strip)と simd128 を使用。成果物は `target/wasm32-unknown-unknown/wasm/` から公開パッケージへコピーする。
+- `pnpm build:wasm` で専用 `wasm` プロファイル(opt-level 3 / fat LTO / codegen-units 1 / panic abort / strip)と simd128 を使用。`.cargo/config.toml` でインライン展開の上限を下げてサイズを抑えているので、呼び出しの多い小さな関数には `#[inline]` を付ける([計測](docs/measurements/integration/renderer-wasm-size.md#inlining-limit))。成果物は `target/wasm32-unknown-unknown/wasm/` から公開パッケージへコピーする。
 - 明示的 SIMD(`core::arch::wasm32`)は `wasm32` かつ `simd128` のときだけ使う。ネイティブのテストランナーはこの経路を通らないため、`x4.rs` 等を変更したら `node scripts/compare-wasm.ts before.wasm after.wasm`(微小な丸め差を許容する変更は `--allow-diff`)で変更前後の WASM 出力を比較し、意図しない差がないことを確認する(差がある場合は変わったケース・画素数・最大差を PR に記す)。回転・globe・投影・feature-state による部分再描画も比較するので、線や塗りの描画を整理したときにも使う。
 
 ## 既知の非対応(仕様上・設計上の理由で通らないもの)

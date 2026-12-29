@@ -109,6 +109,7 @@ impl LatitudeCache {
 
     /// Sine and cosine of the latitude at a normalized Web Mercator y.
     /// Use a dedicated cache for this operation.
+    #[inline]
     pub fn mercator_sin_cos(&self, y: f64) -> (f64, f64) {
         cached_row_in(y, self.cells(), || mercator_sin_cos_val(y))
     }

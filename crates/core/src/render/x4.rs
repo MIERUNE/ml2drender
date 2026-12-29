@@ -176,6 +176,7 @@ fn row<const N: usize>(
 
 /// `Target::blend` of the four pixels from `i` where `draw` is set (`raster::blend_pixel`'s
 /// operations, with the lanes holding pixels instead of channels).
+#[inline]
 pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
     use fearless_simd::{SimdInto, WasmSimd128};
 
