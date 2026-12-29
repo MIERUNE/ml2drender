@@ -25,6 +25,7 @@ pub(super) struct FillPainter<'p, 'a> {
     /// The opaque interiors that hide their own outline.
     pub(super) covered: &'p mut raster::BitSet,
     pub(super) mask: &'p Mask,
+    pub(super) clip: [usize; 4],
     pub(super) rect: Option<[usize; 4]>,
     pub(super) fill: FeatureFill<'a>,
     /// The pixel that replaces what is below. A zoom- or feature-dependent color can also be opaque,
@@ -63,7 +64,7 @@ impl FillPainter<'_, '_> {
             return;
         }
         if let Some(px) = self.opaque {
-            let Some(setup) = raster::Setup::new(self.rect.unwrap_or(self.target.clip), p) else { return };
+            let Some(setup) = raster::Setup::new(self.clip, p) else { return };
             setup.runs(|y, x0, x1| {
                 fill_opaque_run(self.target, self.covered, self.rect, self.mask, self.constant_opaque, px, y, x0, x1);
             });
@@ -157,7 +158,7 @@ impl FillPainter<'_, '_> {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let (simd, k) = (pattern::SimdFillSampler::new(&sampler), x4::K::new());
         let mask = self.rect.is_none().then_some(self.mask);
-        scan.runs(self.rect.unwrap_or(self.target.clip), screen, boundary, |y, x0, x1, count| {
+        scan.runs(self.clip, screen, boundary, |y, x0, x1, count| {
             let dy = y as f64 + 0.5 - p0[1];
             let row_v = [v0[0] as f64 + gy[0] * dy, v0[1] as f64 + gy[1] * dy];
             sampler.draw_run(
@@ -180,7 +181,7 @@ impl FillPainter<'_, '_> {
     /// Fill a boundary row by row over the whole polygon instead of triangle by triangle. Returns
     /// whether it could.
     fn scan(&mut self, scan: &mut raster::Scan, screen: &[[f64; 2]], boundary: &[[u32; 2]], c: Rgba) -> bool {
-        let scanned = scan.runs(self.rect.unwrap_or(self.target.clip), screen, boundary, |y, x0, x1, count| {
+        let scanned = scan.runs(self.clip, screen, boundary, |y, x0, x1, count| {
             if let Some(px) = self.opaque {
                 fill_opaque_run(self.target, self.covered, self.rect, self.mask, self.constant_opaque, px, y, x0, x1);
             } else {
@@ -211,7 +212,7 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
     screen: &mut Vec<[f64; 2]>,
     scratch: &mut FillScratch,
 ) {
-    let clip = painter.target.clip;
+    let clip = tile.clip;
     let Some(shape) = tile.shape(i, clip) else { return };
     let FillShape { polygon, points, ring_lens, smooth, edge } = shape;
     let color = match painter.fill.paint {

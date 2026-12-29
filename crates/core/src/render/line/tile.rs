@@ -13,9 +13,21 @@ use crate::expression::{
 use crate::render::line_segment::{self, DashPaint, PathPainter, ThinLayout, TileAffine};
 use crate::render::raster::{Mask, Target};
 use crate::render::{
-    BucketFeature, EXTENT, PaintPadHint, PaintScan, TileClipInv, TileFeatures, TileScreenQuad, color,
-    line_paint_pad_px, num,
+    BEND_PX, BucketFeature, EXTENT, PaintPadHint, PaintScan, SMOOTH_BUFFER, TileClipInv, TileFeatures, TileScreenQuad,
+    color, line_paint_pad_px, num,
 };
+
+#[inline]
+fn bounds_i16_in_smooth(b: [i16; 4]) -> bool {
+    const LO: i16 = -(SMOOTH_BUFFER as i16);
+    const HI: i16 = (EXTENT + SMOOTH_BUFFER) as i16;
+    b[0] >= LO && b[1] >= LO && b[2] <= HI && b[3] <= HI
+}
+
+#[inline]
+fn bounds_i16_culled(b: [i16; 4], area: [f32; 4], smooth_only: bool) -> bool {
+    !bounds_i16_overlap(b, area) && (!smooth_only || bounds_i16_in_smooth(b))
+}
 
 /// Buffers reused across the features of one layer.
 #[derive(Default)]
@@ -76,15 +88,25 @@ impl<'a> LineTile<'a> {
             let w = to_world(p);
             ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
         };
+        let quad = if smooth { ctx.tile_screen_quad(tile) } else { None };
+        let clip_inv = if ctx.transform.warp().is_none() {
+            TileClipInv::new(&to_screen, clip)
+        } else if let Some(q) = quad {
+            let overzoom = 2f64.powf((ctx.transform.zoom - tile.overscaled_z as f64).max(0.0));
+            let extra = (overzoom * BEND_PX + tr[0].hypot(tr[1])) * style.dpr;
+            TileClipInv::from_quad(q, clip, extra)
+        } else {
+            None
+        };
         Self {
             tf,
             clip,
             mask,
             tr,
             smooth,
-            quad: if smooth { ctx.tile_screen_quad(tile) } else { None },
+            quad,
             warped: projected.map(|warp| WarpedTile::new(warp, tile)),
-            clip_inv: if ctx.transform.warp().is_none() { TileClipInv::new(&to_screen, clip) } else { None },
+            clip_inv,
             affine: style.can_thin_flat.then(|| {
                 let [s0, s1] = [[0.0, 0.0], [EXTENT, 0.0]].map(to_screen);
                 TileAffine::new(s0, [(s1[0] - s0[0]) / EXTENT, (s1[1] - s0[1]) / EXTENT])
@@ -121,11 +143,12 @@ impl<'a> LineTile<'a> {
         bucket: &LineBucket,
         scratch: &mut LineScratch,
     ) {
+        let smooth_only = self.clip_inv.as_ref().is_some_and(TileClipInv::smooth_only);
         let area = self.shared.and_then(|v| {
             let pad = v.width * 0.5 + v.blur + v.offset.abs() * MAX_OFFSET_MITER_LENGTH;
             self.clip_inv.as_ref()?.padded(pad * dpr + 2.5)
         });
-        if area.is_some_and(|area| bucket.outside(area)) {
+        if !smooth_only && area.is_some_and(|area| bucket.outside(area)) {
             return;
         }
         let geom = &*bucket.geom.borrow();
@@ -135,14 +158,25 @@ impl<'a> LineTile<'a> {
             && let (Some(quad), LineGeom::Raw(raw)) = (self.quad, geom)
         {
             let fits = |&&fl: &&FeatureLines| {
+                if area.is_some_and(|area| bounds_i16_culled(fl.bounds, area, smooth_only)) {
+                    return true;
+                }
                 let paths = raw.paths(fl, &mut scratch.unpacked);
                 painter.draw_quad_raw_feature(target, self.mask, quad, paths, fl.is_polygon(), &mut scratch.segments)
             };
             from = raw.lines.iter().take_while(fits).count();
         }
-        for (i, fl) in geom.lines().iter().enumerate().skip(from) {
-            if area.is_none_or(|area| bounds_i16_overlap(fl.bounds, area)) {
-                self.draw_thin(painter, target, geom, i, scratch);
+        if smooth_only {
+            for (i, fl) in geom.lines().iter().enumerate().skip(from) {
+                if !area.is_some_and(|area| bounds_i16_culled(fl.bounds, area, true)) {
+                    self.draw_thin(painter, target, geom, i, scratch);
+                }
+            }
+        } else {
+            for (i, fl) in geom.lines().iter().enumerate().skip(from) {
+                if area.is_none_or(|area| bounds_i16_overlap(fl.bounds, area)) {
+                    self.draw_thin(painter, target, geom, i, scratch);
+                }
             }
         }
     }
@@ -292,7 +326,8 @@ impl<'a> StrokeClip<'a> {
     }
 
     pub(super) fn skips_bucket(&self, bucket: &LineBucket) -> bool {
-        self.area.is_some_and(|area| bucket.outside(area))
+        let smooth_only = self.inv.is_some_and(TileClipInv::smooth_only);
+        !smooth_only && self.area.is_some_and(|area| bucket.outside(area))
     }
 
     /// How far a stroke reaches in device pixels.
@@ -305,7 +340,7 @@ impl<'a> StrokeClip<'a> {
             return false;
         }
         let (Some(inv), Some(miter)) = (self.inv, self.miter) else { return false };
-        inv.padded(self.pad(values, miter)).is_some_and(|area| !bounds_i16_overlap(fl.bounds, area))
+        inv.padded(self.pad(values, miter)).is_some_and(|area| bounds_i16_culled(fl.bounds, area, inv.smooth_only()))
     }
 
     /// `pad` for a later `PaintPadHint::Clip`, infinite if unknown.
@@ -352,7 +387,8 @@ impl<'t, 'a> FeaturePaints<'t, 'a> {
 
     /// The paint of a feature, or `None` if it leaves no pixels in the clip.
     pub(super) fn visible(&mut self, fl: FeatureLines, f: &BucketFeature) -> Option<LinePaint> {
-        if self.clip.area.is_some_and(|area| !bounds_i16_overlap(fl.bounds, area)) {
+        let smooth_only = self.clip.inv.is_some_and(TileClipInv::smooth_only);
+        if self.clip.area.is_some_and(|area| bounds_i16_culled(fl.bounds, area, smooth_only)) {
             return None;
         }
         let values = self.evaluate(f)?;

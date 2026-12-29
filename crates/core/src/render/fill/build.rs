@@ -25,6 +25,7 @@ impl FillBucket {
         let mut features = if direct { Vec::new() } else { ctx.bucket_features(layer, tf, Some("fill-sort-key")) };
         let count = if direct { tf.layer.features.len() } else { features.len() };
         let projection = if count == 0 { None } else { MeshProjection::new(ctx, &tf.tile) };
+        let loader = (count > 0).then(|| BucketPaths::loader(ctx, tf, Granularity::Fill));
         let mut rings = BucketPaths::default();
         let mut mesh = MeshBuilder::default();
         let mut groups = Vec::new();
@@ -35,7 +36,7 @@ impl FillBucket {
                 continue;
             }
             representative.get_or_insert(i);
-            rings.load_with_rounding(ctx, tf, index, rounding.as_mut(), Granularity::Fill);
+            rings.load_with_loader(tf, index, rounding.as_mut(), loader.as_ref().unwrap());
             let first = mesh.polygons.len();
             // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
             if rings.iter().len() == 1 {
@@ -356,6 +357,36 @@ impl MeshBuilder {
                 rings: true,
                 ..self.polygon(start, ring_start)
             };
+        }
+        // On a flat projected tile, a polygon inside the smooth buffer whose bounding box
+        // diagonal fits within `step` guarantees every earcut triangle edge <= `step`.
+        // `is_flat` would always return true, so defer triangulation just like Mercator.
+        if projection.flat && projection.tol.is_finite() && !off_map {
+            let points = &self.points[start..];
+            if !points.is_empty() {
+                let bounds = FillPolygon::bounds_of(points);
+                if f64::from(bounds[0]) >= -SMOOTH_BUFFER
+                    && f64::from(bounds[2]) <= EXTENT + SMOOTH_BUFFER
+                    && f64::from(bounds[1]) >= -SMOOTH_BUFFER
+                    && f64::from(bounds[3]) <= EXTENT + SMOOTH_BUFFER
+                {
+                    let dx = f64::from(bounds[2]) - f64::from(bounds[0]);
+                    let dy = f64::from(bounds[3]) - f64::from(bounds[1]);
+                    if dx * dx + dy * dy <= projection.step * projection.step {
+                        return FillPolygon {
+                            crs: 0,
+                            bounds,
+                            outline: Default::default(),
+                            points: start..self.points.len(),
+                            ring_lens: ring_start..self.ring_lens.len(),
+                            triangles: Default::default(),
+                            edge: false,
+                            ring_outline: false,
+                            rings: false,
+                        };
+                    }
+                }
+            }
         }
         self.indices.clear();
         self.earcut.get_or_insert_with(earcut::Earcut::new).earcut_slice(

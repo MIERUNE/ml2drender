@@ -294,6 +294,7 @@ impl LineBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, prefer_raw: bool) -> Self {
         let mut features = ctx.bucket_features(layer, tf, Some("line-sort-key"));
         let mut paths = super::BucketPaths::default();
+        let loader = super::BucketPaths::loader(ctx, tf, super::Granularity::Line);
         let overscaling = overscaling(&tf.tile);
         let shared_layout = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
             .iter()
@@ -315,6 +316,7 @@ impl LineBucket {
             // Densifying has projected most points. Keep them for the first draw, unless a cubic
             // stood in for the projection.
             let warp = ctx.transform.warp().filter(|w| !w.is_globe() && ctx.tile_cubic(w, &tf.tile).is_none());
+            let project = warp.map(|w| Ctx::tile_projector(w, &tf.tile));
             let mut crs = super::CrsOffsets::default();
             for (i, f) in
                 features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
@@ -322,11 +324,10 @@ impl LineBucket {
                 let is_polygon = f.ty == GeomType::Polygon;
                 let points_start = points.len();
                 let paths_start = path_starts.len();
-                paths.load(ctx, tf, f);
+                paths.load_with_loader(tf, f.index, None, &loader);
                 for (k, line) in paths.iter().enumerate() {
                     if let Some(range) = trim_path(line, is_polygon) {
-                        if let Some(warp) = warp {
-                            let project = Ctx::tile_projector(warp, &tf.tile);
+                        if let Some(project) = &project {
                             for (&q, &p) in paths.path_crs(k)[range.clone()].iter().zip(&line[range.clone()]) {
                                 crs.push(if q == super::UNPROJECTED { project(p) } else { q });
                             }
@@ -386,7 +387,7 @@ impl LineBucket {
             let vertices_start = b.vertices.len();
             let lines_start = b.line_starts.len();
             b.vertex_base = vertices_start;
-            paths.load(ctx, tf, f);
+            paths.load_with_loader(tf, f.index, None, &loader);
             for line in paths.iter() {
                 b.add_line(
                     line,
@@ -703,7 +704,7 @@ pub fn draw_line(
     for tf in tiles {
         let (clip, mask) = match tf.mask.rectangle_clip(target.clip) {
             Some(clip) => (clip, None),
-            None => (target.clip, Some(tf.mask)),
+            None => (tf.mask.bounding_clip(target.clip), Some(tf.mask)),
         };
         if clip[0] >= clip[2] || clip[1] >= clip[3] {
             continue;
