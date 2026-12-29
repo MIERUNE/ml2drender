@@ -10,8 +10,9 @@ import { HostImages } from './host-images.ts';
 import { type CacheOptions, type SharedCache, WasmCache } from './shared-cache.ts';
 import { WasmBackend } from './wasm-backend.ts';
 import {
-  encoder, isLocalStyle, loadWasm, packCodepoints, packGlyphs, type PixelPan, sharedWasm, withBytes,
+  isLocalStyle, loadWasm, packCodepoints, packGlyphs, type PixelPan, sharedWasm,
 } from './wasm-bridge.ts';
+import { encoder, withBytes } from './wasm-memory.ts';
 
 export { getFrameUpdate, type FrameUpdate } from './frame-update.ts';
 export type { MapImage } from './images.ts';

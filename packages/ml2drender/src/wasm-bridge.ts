@@ -3,22 +3,18 @@ import {
 } from './api.ts';
 import { constrainY, worldSize } from './camera.ts';
 import type { GlyphRequest, LocalGlyph } from './index.ts';
-import { brokenInstances, type CacheExports, Styles } from './shared-cache.ts';
+import { type CacheExports, Styles } from './shared-cache.ts';
+import {
+  brokenInstances, check, decoder, encoder, type MemoryExports, numericOutput, outputText, withBytes, withOutput, withText,
+} from './wasm-memory.ts';
 
-export interface WasmExports extends CacheExports {
-  memory: WebAssembly.Memory;
-  alloc(len: number): number;
-  dealloc(ptr: number, len: number): void;
-  out_ptr(): number;
-  out_len(): number;
+export interface WasmExports extends CacheExports, MemoryExports {
   out_update?(): number;
-  clear_out?(): void;
   style_compile(ptr: number, len: number): number;
   validate_overlay(ptr: number, len: number): number;
   validate_style(ptr: number, len: number): number;
   style_compile_with_local_glyphs?(ptr: number, len: number, glyphs: number, size: number): number;
   renderer_set_compiled_style?(handle: number, style: number): number;
-  style_free(handle: number): void;
   renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
   renderer_new_checked?: WasmExports['renderer_new'];
@@ -88,7 +84,6 @@ export interface WasmExports extends CacheExports {
   fit_size(dx: number, dy: number, size: number): void;
   camera_bbox(x: number, y: number, zoom: number, unit: number, width: number, height: number): void;
   tile_matrix(projjsonPtr: number, projjsonLen: number, gridPtr: number, gridLen: number, z: number, x: number, y: number): number;
-  xy_ptr(): number;
 }
 
 export type PixelPan = { origin: View['center']; dx: number; dy: number };
@@ -117,9 +112,6 @@ export type ViewArgs = [lng: number, lat: number, zoom: number, bearing: number,
 export const OVERLAP_RENDERS = 16;
 export const MAX_RETRY_MS = 60_000;
 
-export const encoder = new TextEncoder();
-export const decoder = new TextDecoder();
-
 /** The bundled module, compiled once. */
 let bundled: Promise<WebAssembly.Module> | undefined;
 
@@ -147,24 +139,6 @@ export async function loadWasm(module: WebAssembly.Module | undefined): Promise<
   }
   const instance = await WebAssembly.instantiate(module);
   return instance.exports as unknown as WasmExports;
-}
-
-// Consume the view synchronously, before another Wasm call can replace it.
-export function withOutput<T>(w: WasmExports, read: (view: Uint8Array<ArrayBuffer>) => T): T {
-  try {
-    return read(new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()));
-  } finally {
-    w.clear_out?.();
-  }
-}
-
-export function outputText(w: WasmExports): string {
-  return withOutput(w, bytes => decoder.decode(bytes));
-}
-
-/** Throw the message of a failed call, which left it in the output. */
-export function check(w: WasmExports, ok: unknown): asserts ok {
-  if (!ok) throw new Error(outputText(w));
 }
 
 export function readGlyphNeeds(w: WasmExports, count: number): GlyphRequest[] {
@@ -201,32 +175,6 @@ export function packCodepoints(codepoints: readonly number[]): Uint8Array {
 // keep both the transfer buffer and a reassembled copy in WASM memory.
 export const PART_BYTES = 1 << 20;
 export const WOFF2_SIGNATURE = 0x774f4632; // wOF2
-
-export function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len: number) => T): T {
-  if (bytes.length === 0) {
-    try {
-      return call(0, 0);
-    } catch (error) {
-      if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
-      throw error;
-    }
-  }
-  const ptr = w.alloc(bytes.length);
-  new Uint8Array(w.memory.buffer, ptr, bytes.length).set(bytes);
-  try {
-    return call(ptr, bytes.length);
-  } catch (error) {
-    // A trap may have left the allocator unusable, even in an outer withBytes.
-    if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
-    throw error;
-  } finally {
-    if (!brokenInstances.has(w)) w.dealloc(ptr, bytes.length);
-  }
-}
-
-export function withText<T>(w: WasmExports, text: string, call: (ptr: number, len: number) => T): T {
-  return withBytes(w, encoder.encode(text), call);
-}
 
 // Each local font snapshot has its own cache key. Never share the result of
 // is-supported-script or a label bucket between two different font tables.
@@ -360,16 +308,16 @@ export function viewArgs(view: CoreView | CoreBox): ViewArgs {
 // handle can expire immediately after this render, even with the frame on screen.
 export function screenCamera(w: WasmExports, handle: number, view: CoreView): ScreenCamera {
   if (!w.renderer_screen_camera(handle)) throw new Error('Expected a style camera');
-  const [zoom, weight] = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+  const [zoom, weight] = numericOutput(w, 2);
   const { bearing, width, height, pixelRatio } = view;
   // The requested view stays logical. Capture the actual center for picking
   // before another render can change this handle.
   const [lng, lat] = 'pan' in view && w.renderer_screen_center?.(handle)
-    ? new Float64Array(w.memory.buffer, w.xy_ptr(), 2) : [view.lng, view.lat];
+    ? numericOutput(w, 2) : [view.lng, view.lat];
   function point(inverse: number, x: number, y: number): [number, number] | null {
     if (brokenInstances.has(w)) throw new Error('The renderer crashed earlier');
     if (!w.screen_point(lng, lat, zoom, bearing, width, height, pixelRatio, weight, inverse, x, y)) return null;
-    const pair = new Float64Array(w.memory.buffer, w.xy_ptr(), 2);
+    const pair = numericOutput(w, 2);
     return [pair[0], pair[1]];
   }
   return { project: (lng, lat) => point(0, lng, lat), unproject: (x, y) => point(1, x, y) };
