@@ -1,5 +1,5 @@
 import {
-  type Backend, type FeatureState, type StyleSpecification,
+  type FeatureState, type StyleSpecification, type StyleValidator,
   validateState,
 } from './api.ts';
 import type { MapSnapshot, RevisionToken, SessionDiagnostic } from './session.ts';
@@ -401,12 +401,12 @@ function checkable(style: StyleSpecification, previous?: Pick<StyleSpecification
 }
 
 /** Check the base in its own namespace, so that a diagnostic names the caller's IDs. */
-export function validateBase(backend: Backend, style: StyleSpecification, previous?: StyleSpecification) {
+export function validateBase(backend: StyleValidator, style: StyleSpecification, previous?: StyleSpecification) {
   backend.validateStyle(checkable(style, previous));
 }
 
 function checkStyle(
-  backend: Backend,
+  backend: StyleValidator,
   overlay: MapOverlay,
   baseSources: StyleSpecification['sources'],
   old?: MapOverlay['style'],
@@ -442,7 +442,7 @@ function sameBorrowedSources(
 
 // The ordinary renderer accepts lenient full styles. Check overlay declarations
 // separately before a replacement, or when an inactive layer evades edit validation.
-export function validateOverlays(backend: Backend, next: MapSnapshot, previous?: MapSnapshot) {
+export function validateOverlays(backend: StyleValidator, next: MapSnapshot, previous?: MapSnapshot) {
   const checked = new Map(previous?.overlays?.map(overlay => [overlay.scope, overlay]));
   const baseSources = next.style.sources ?? {};
   const prevBaseSources = previous?.style.sources ?? {};
@@ -468,7 +468,7 @@ export interface FailedOverlay {
  * `failed` holds the invalid overlays of the latest submission. Checking a style can be slow, so
  * an unchanged one keeps its verdict. */
 export function recoverOverlays(
-  backend: Backend, next: MapSnapshot, previous?: MapSnapshot, failed?: ReadonlyMap<string, FailedOverlay>,
+  backend: StyleValidator, next: MapSnapshot, previous?: MapSnapshot, failed?: ReadonlyMap<string, FailedOverlay>,
 ) {
   const slots = validateSlots(next.slots);
   const anchors = new Set(next.style.layers.map(layer => layer.id));
