@@ -171,6 +171,10 @@ export interface DisplaySession {
    * @experimental
    */
   presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
+  /** Clear failure backoff for failed progressive downloads and request a redraw if any can be
+   * retried. Coalesces repeated calls before the next render. Returns false when disposed or when
+   * no failed downloads are recorded. */
+  retryFailed(): boolean;
   /** Cancel pending work, detach subscribers and release the renderer. Safe to repeat. */
   dispose(): void;
 }
@@ -182,6 +186,19 @@ export interface MapSession extends DisplaySession {
   /** Draw synchronously. Return values, including promises, are ignored.
    * The camera and hits are published as soon as draw returns without throwing. */
   present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
+}
+
+// One failing subscriber must not hide the change from the others.
+export function notifyAll<T extends unknown[]>(subscriptions: Set<(...args: T) => void>, ...args: T): void {
+  const errors: unknown[] = [];
+  for (const notify of [...subscriptions]) {
+    try {
+      if (subscriptions.has(notify)) notify(...args);
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw errors[0];
 }
 
 type Initialize = (style: StyleSpecification, invalidate: () => void) => Promise<Backend>;
@@ -437,19 +454,6 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
   let superseded: AbortController[] = [];
   const listeners = new Set<() => void>();
   const observers = new Set<() => void>();
-
-  function notifyAll(subscriptions: Set<() => void>) {
-    // One failing subscriber must not hide the change from the others.
-    const errors: unknown[] = [];
-    for (const notify of [...subscriptions]) {
-      try {
-        if (subscriptions.has(notify)) notify();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length) throw errors[0];
-  }
 
   function settle(last: Pending | undefined, status: 'superseded' | 'disposed') {
     for (let entry = last; entry; entry = entry.fallback) entry.resolve({ status });
@@ -878,6 +882,11 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     presentFrame,
     present(frame, draw) {
       return presentFrame(frame, () => { draw(frame.image); });
+    },
+    retryFailed() {
+      if (disposed || !current?.backend.retryFailed?.()) return false;
+      notifyAll(listeners);
+      return true;
     },
     dispose() {
       if (disposed) return;

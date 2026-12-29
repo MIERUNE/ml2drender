@@ -30,7 +30,7 @@ Today the renderer can save pixels before the first symbol during a stationary f
 
 The first constraint for hover is picking. In `crates/core/src/lib.rs`, both snapshot capture and restoration require `index.is_none()`. Skipping lower layers also skips their query records. Measure a queryable session first. Compare it with an otherwise identical session driven by a scripted selection without picking to isolate the potential gain. If the queryable case needs a second large cache or cannot preserve hit order, keep the full redraw.
 
-For a prototype, keep at most one snapshot per renderer within the existing 16 MiB pixel budget. Choose a stable boundary before the earliest layer that can change, including animated layers. Use feature-state dependencies and scoped source and source-layer identity to rule out unrelated edits. A cached prefix must contain no pixels from a later opaque pass. Keep existing exclusions for heatmaps and unsupported warps. Redraw on uncertain dependencies, camera changes or changes to resources used below the boundary.
+For a prototype, keep at most one snapshot per renderer within the existing 64 MiB pixel budget. Choose a stable boundary before the earliest layer that can change, including animated layers. Use feature-state dependencies and scoped source and source-layer identity to rule out unrelated edits. A cached prefix must contain no pixels from a later opaque pass. Keep existing exclusions for heatmaps and unsupported warps. Redraw on uncertain dependencies, camera changes or changes to resources used below the boundary.
 
 ## Proposed replay and acceptance criteria
 

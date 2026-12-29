@@ -1,817 +1,46 @@
 //! Symbol bucket construction (`SymbolBucket.populate` + `performSymbolLayout`): text and icon
 //! evaluation, shaping, anchors, quads and collision boxes for one tile of one layer.
 
+mod bucket;
+mod glyphs;
+mod quads;
+
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+#[cfg(feature = "scene-capture")]
 use std::sync::Arc;
 
-use crate::hash::FxHasher;
-
 use super::anchors::{self, Anchor, P};
-use super::arabic;
-use super::glyphs::{BORDER, Glyphs};
-use super::shaping::{self, IMAGE_PADDING, ONE_EM, PositionedIcon, SHAPING_DEFAULT_OFFSET, Shaping, Tex, WritingMode};
+use super::glyphs::Glyphs;
+use super::shaping::{self, ONE_EM, PositionedIcon, Shaping, WritingMode};
 use super::unicode;
-use crate::expression::style::resolve_tokens;
-use crate::expression::{Kind, Value};
-use crate::expression::{js::round as js_round, value::Formatted};
+use crate::expression::Value;
+use crate::expression::js::round as js_round;
 use crate::hash::HashMap;
 use crate::mvt::GeomType;
 use crate::render::{BucketFeature, Ctx, EXTENT, TileFeatures, num, num2};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::RenderTile;
 
-const SIZE_PACK_FACTOR: f64 = 128.0;
-const MAX_PACKED_SIZE: f64 = 255.0 * SIZE_PACK_FACTOR;
-const BASELINE_OFFSET: f64 = 7.0;
-
-#[inline]
-pub(super) fn to_i16(v: f64) -> i16 {
-    if !v.is_finite() {
-        return 0;
-    }
-    v.trunc() as i64 as i16
-}
-
-/// JS typed-array store into an Int16 slot.
-pub fn int16(v: f64) -> f64 {
-    to_i16(v) as f64
-}
-
-/// `SizeData` for `text-size` / `icon-size`.
-#[derive(Debug, Clone)]
-pub enum SizeData {
-    Constant(f64),
-    Source,
-    Camera { stops: Vec<f64>, sizes: Vec<f64>, layout_size: f64, interp: Option<crate::expression::Interpolation> },
-    Composite { min_zoom: f64, max_zoom: f64, interp: Option<crate::expression::Interpolation> },
-}
-
-impl SizeData {
-    fn new(p: &PropertyValue, tile_zoom: f64, ctx: &Ctx) -> SizeData {
-        let crate::expression::analysis::ZoomCurve { kind, stops, interpolation: interp, .. } = p.curve();
-        let eval = |z: f64| num(&p.evaluate(&ctx.eval_context(z)));
-        match kind {
-            Kind::Constant => SizeData::Constant(eval(tile_zoom + 1.0)),
-            Kind::Source => SizeData::Source,
-            Kind::Composite => {
-                let mut lower = 0;
-                while lower < stops.len() && stops[lower] <= tile_zoom {
-                    lower += 1;
-                }
-                let lower = lower.saturating_sub(1);
-                let mut upper = lower;
-                while upper < stops.len() && stops[upper] < tile_zoom + 1.0 {
-                    upper += 1;
-                }
-                let upper = upper.min(stops.len().saturating_sub(1));
-                SizeData::Composite {
-                    min_zoom: stops.get(lower).copied().unwrap_or(0.0),
-                    max_zoom: stops.get(upper).copied().unwrap_or(0.0),
-                    interp,
-                }
-            }
-            Kind::Camera if stops.is_empty() => SizeData::Constant(eval(tile_zoom + 1.0)),
-            Kind::Camera => {
-                let sizes = stops
-                    .iter()
-                    .map(|&z| {
-                        eval(if z == f64::NEG_INFINITY { stops.get(1).copied().unwrap_or(tile_zoom) - 1.0 } else { z })
-                    })
-                    .collect();
-                SizeData::Camera { stops: stops.into_owned(), sizes, layout_size: eval(tile_zoom + 1.0), interp }
-            }
-        }
-    }
-
-    /// `evaluateSizeForZoom`: (`u_size_t`, `u_size`).
-    pub fn for_zoom(&self, zoom: f64) -> (f64, f64) {
-        match self {
-            SizeData::Constant(s) => (0.0, *s),
-            SizeData::Source => (0.0, 0.0),
-            SizeData::Camera { stops, sizes, layout_size, interp } => {
-                let mut lower = stops.len() - 1;
-                while lower > 0 && stops[lower] > zoom {
-                    lower -= 1;
-                }
-                let upper = (lower + 1).min(stops.len() - 1);
-                let t = interp.map_or(0.0, |i| i.factor(zoom, stops[lower], stops[upper]).clamp(0.0, 1.0));
-                (0.0, (sizes[lower] + (sizes[upper] - sizes[lower]) * t).min(*layout_size))
-            }
-            SizeData::Composite { min_zoom, max_zoom, interp } => {
-                (interp.map_or(0.0, |i| i.factor(zoom, *min_zoom, *max_zoom).clamp(0.0, 1.0)), 0.0)
-            }
-        }
-    }
-
-    /// The size a vertex gets in the shader (`a_size` / `u_size`).
-    pub fn shader_size(&self, zoom: f64, packed: [f64; 2]) -> f64 {
-        let (t, u) = self.for_zoom(zoom);
-        match self {
-            SizeData::Source => packed[0] / SIZE_PACK_FACTOR,
-            SizeData::Composite { .. } => (packed[0] + (packed[1] - packed[0]) * t as f32 as f64) / SIZE_PACK_FACTOR,
-            _ => u,
-        }
-    }
-
-    /// `evaluateSizeForFeature` (CPU side, unpacked like the placed symbol arrays).
-    pub fn for_feature(&self, zoom: f64, packed: [f64; 2]) -> f64 {
-        let (t, u) = self.for_zoom(zoom);
-        match self {
-            SizeData::Source => packed[0] / SIZE_PACK_FACTOR,
-            SizeData::Composite { .. } => {
-                packed[0] / SIZE_PACK_FACTOR + (packed[1] / SIZE_PACK_FACTOR - packed[0] / SIZE_PACK_FACTOR) * t
-            }
-            _ => u,
-        }
-    }
-}
-
-/// A glyph or icon quad (`SymbolQuad`), pre-quantized to the shader's Int16/Float32 domains.
-#[derive(Clone)]
-pub struct Quad {
-    /// tl, tr, bl, br: `[int16(js_round(x * 32)), int16(js_round((glyph_offset_y + y) * 32))]`.
-    pub corners: [[i16; 2]; 4],
-    pub tex: Tex,
-    /// Horizontal glyph offset along a line label (`glyph_offset[0]` as f32).
-    pub glyph_offset_x: f32,
-    pub section: u32,
-}
-
-/// Stretchable icons can have a different texture rectangle and fixed offsets
-/// for each part. Glyphs and ordinary icons use the entire padded texture.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct IconPatch {
-    /// Texture rect within the padded image: x, y, w, h.
-    pub rect: [f32; 4],
-    /// `int16(v * 16)` for `pixel_offset_tl`.
-    pub pixel_offset_tl: [i16; 2],
-    /// `int16(v * 16)` for `pixel_offset_br`.
-    pub pixel_offset_br: [i16; 2],
-    /// `int16(v * 256)` for `min_font_scale`.
-    pub min_font_scale: [i16; 2],
-}
-
-impl IconPatch {
-    #[inline]
-    pub fn full(tex: &Tex) -> Self {
-        let (w, h) = tex.rect_size();
-        Self {
-            rect: [0., 0., w as f32, h as f32],
-            pixel_offset_tl: [0; 2],
-            pixel_offset_br: [0; 2],
-            min_font_scale: [0; 2],
-        }
-    }
-
-    fn pack(rect: [f64; 4], pixel_offset_tl: P, pixel_offset_br: P, min_font_scale: P) -> Self {
-        Self {
-            rect: rect.map(|v| v as f32),
-            pixel_offset_tl: [to_i16(pixel_offset_tl[0] * 16.0), to_i16(pixel_offset_tl[1] * 16.0)],
-            pixel_offset_br: [to_i16(pixel_offset_br[0] * 16.0), to_i16(pixel_offset_br[1] * 16.0)],
-            min_font_scale: [to_i16(min_font_scale[0] * 256.0), to_i16(min_font_scale[1] * 256.0)],
-        }
-    }
-}
-
-impl Quad {
-    fn pack(corners: [P; 4], tex: Tex, glyph_offset: P, section: usize) -> Self {
-        let y = glyph_offset[1];
-        Self {
-            corners: corners.map(|o| [to_i16(js_round(o[0] * 32.0)), to_i16(js_round((y + o[1]) * 32.0))]),
-            tex,
-            glyph_offset_x: glyph_offset[0] as f32,
-            section: section as u32,
-        }
-    }
-}
-
-/// Contiguous range of quads inside [`QuadArena`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct QuadSlice {
-    chunk: u32,
-    start: u32,
-    len: u32,
-    /// A nonempty run ends after index zero, so this costs just one word.
-    patch_end: Option<std::num::NonZeroUsize>,
-}
-
-impl QuadSlice {
-    #[inline]
-    pub fn len(self) -> usize {
-        self.len as usize
-    }
-}
-
-/// Chunked arena for symbol [`Quad`]s: avoids per-symbol `Vec<Quad>` heap allocations
-/// and avoids single-buffer `Vec` doubling reallocations in WASM linear memory.
-#[derive(Default)]
-pub struct QuadArena {
-    chunks: Vec<Vec<Quad>>,
-    patches: Vec<IconPatch>,
-}
-
-impl QuadArena {
-    const INITIAL_CHUNK_CAP: usize = 32;
-    const MAX_CHUNK_CAP: usize = 1024;
-
-    #[cfg(test)]
-    pub(crate) fn cache_bytes(&self) -> usize {
-        use crate::cache_profile::bytes;
-        // Symbols share chunks. Include the arena's directory and each allocation once.
-        bytes(&self.chunks) + self.chunks.iter().map(bytes).sum::<usize>() + bytes(&self.patches)
-    }
-
-    /// Reserve a contiguous slot for `count` quads and populate it via `fill`.
-    pub(super) fn push_from(
-        &mut self,
-        count: usize,
-        fill: impl FnOnce(&mut Vec<Quad>, &mut Vec<IconPatch>),
-    ) -> QuadSlice {
-        if count == 0 {
-            return QuadSlice::default();
-        }
-        let needs_new = self.chunks.last().is_none_or(|c| c.capacity() - c.len() < count);
-        if needs_new {
-            let next_cap = self
-                .chunks
-                .last()
-                .map_or(Self::INITIAL_CHUNK_CAP, |c| c.capacity().saturating_mul(2).min(Self::MAX_CHUNK_CAP));
-            self.chunks.push(Vec::with_capacity(next_cap.max(count)));
-        }
-        let chunk_idx = self.chunks.len() - 1;
-        let chunk = &mut self.chunks[chunk_idx];
-        let start = chunk.len();
-        let first_patch = self.patches.len();
-        fill(chunk, &mut self.patches);
-        let len = chunk.len() - start;
-        debug_assert_eq!(len, count);
-        let patch_end = std::num::NonZeroUsize::new(self.patches.len()).filter(|end| end.get() > first_patch);
-        debug_assert!(patch_end.is_none() || self.patches.len() - first_patch == len);
-        QuadSlice { chunk: chunk_idx as u32, start: start as u32, len: len as u32, patch_end }
-    }
-
-    #[inline]
-    pub(super) fn patches(&self, s: QuadSlice) -> Option<&[IconPatch]> {
-        s.patch_end.map(|end| &self.patches[end.get() - s.len()..end.get()])
-    }
-
-    #[inline]
-    pub fn slice(&self, s: QuadSlice) -> &[Quad] {
-        if s.len == 0 {
-            return &[];
-        }
-        let start = s.start as usize;
-        &self.chunks[s.chunk as usize][start..start + s.len as usize]
-    }
-}
-
-/// `PlacedSymbol`: one text justification or one icon of a symbol instance.
-pub struct PlacedSymbol {
-    pub anchor: P,
-    pub quads: QuadSlice,
-    /// Packed sizes (`SIZE_PACK_FACTOR`), for source/composite sizes.
-    pub size: [f64; 2],
-    pub line_offset: P,
-    pub line_start: usize,
-    pub line_length: usize,
-    pub segment: Option<usize>,
-    pub writing_mode: WritingMode,
-    /// Index into `SymbolBucket::features`.
-    pub feature: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CollisionBox {
-    pub anchor: P,
-    pub x1: f64,
-    pub y1: f64,
-    pub x2: f64,
-    pub y2: f64,
-}
-
-pub struct SymbolInstance {
-    /// Int16 anchor.
-    pub anchor: P,
-    /// right, center, left justified text symbols.
-    pub text: [Option<usize>; 3],
-    pub vertical_text: Option<usize>,
-    pub icon: Option<usize>,
-    pub vertical_icon: Option<usize>,
-    pub text_box: Option<CollisionBox>,
-    pub vertical_text_box: Option<CollisionBox>,
-    pub icon_box: Option<CollisionBox>,
-    pub vertical_icon_box: Option<CollisionBox>,
-    /// Index in `SymbolBucket::features`, shared with the placed glyphs and icons.
-    pub feature: usize,
-    pub num_glyph_vertices: usize,
-    pub num_vertical_glyph_vertices: usize,
-    pub num_icon_vertices: usize,
-    pub collision_circle_diameter: Option<f64>,
-    pub text_box_scale: f64,
-    /// `text-variable-anchor(-offset)`: anchors with their offsets (em units).
-    pub anchor_offsets: Vec<(String, P)>,
-    /// The label in character cells.
-    #[cfg(feature = "scene-capture")]
-    pub cells: Option<Arc<crate::scene::CellText>>,
-}
-
-#[derive(Clone)]
-pub struct SymbolFeature {
-    pub f: BucketFeature,
-    /// Temporary layout paths. Adjacent line labels may merge them.
-    pub geometry: Vec<Vec<P>>,
-    pub text: Option<FeatureText>,
-    icon: Option<FeatureIcon>,
-    pub sort_key: Option<f64>,
-}
-
-/// Per-feature metadata retained by a built [`SymbolBucket`] for placement, fade matching, and
-/// paint evaluation. Drops layout-only geometry, font stacks, icon names, and formatted sections.
-pub struct BucketSymbol {
-    pub f: BucketFeature,
-    /// Concatenated text for cross-tile border tie-breaking (`tiled` views only).
-    pub text: Box<str>,
-    /// Per-section `text-color` overrides; empty unless formatted text overrides color.
-    pub text_colors: Box<[Option<crate::expression::color::Color>]>,
-    /// Content hashes for stationary fade matching.
-    pub text_hash: Option<u64>,
-    pub icon_hash: Option<u64>,
-    pub sort_key: Option<f64>,
-}
-
-impl BucketSymbol {
-    fn from_feature(feature: SymbolFeature, tiled: bool) -> Self {
-        let (text, text_colors, text_hash) = match feature.text {
-            Some(FeatureText { formatted: t, .. }) => {
-                let mut hash = FxHasher::default();
-                for section in &t.sections {
-                    section.text.hash(&mut hash);
-                }
-                let text = if tiled {
-                    t.sections.iter().map(|s| s.text.as_str()).collect::<String>().into_boxed_str()
-                } else {
-                    Box::default()
-                };
-                let text_colors = if t.sections.iter().any(|s| s.text_color.is_some()) {
-                    t.sections.iter().map(|s| s.text_color).collect()
-                } else {
-                    Box::default()
-                };
-                (text, text_colors, Some(hash.finish()))
-            }
-            None => (Box::default(), Box::default(), None),
-        };
-        let icon_hash = feature.icon.map(|icon| icon.hash);
-        Self { f: feature.f, text, text_colors, text_hash, icon_hash, sort_key: feature.sort_key }
-    }
-}
-
-pub struct SymbolBucket {
-    /// Layer whose glyphs were resolved before this bucket was built.
-    pub(crate) glyph_layer: Option<usize>,
-    pub tile: RenderTile,
-    pub features: Vec<BucketSymbol>,
-    pub instances: Vec<SymbolInstance>,
-    pub text: Vec<PlacedSymbol>,
-    pub icon: Vec<PlacedSymbol>,
-    /// Shared arena holding all text and icon quads for this bucket.
-    pub quads: QuadArena,
-    /// Tile coordinates shared by all anchors on a line. Distances are measured after projection.
-    pub line_vertices: Vec<[i16; 2]>,
-    pub text_size: SizeData,
-    pub icon_size: SizeData,
-    pub sdf_icons: bool,
-    pub icons_need_linear: bool,
-    /// Whether any label is in a cursive script, whose joined letters a halo drawn in the same
-    /// pass as the text would cut through (`hasCursiveText`).
-    pub has_cursive_text: bool,
-    pub icons_in_text: bool,
-    /// `(sort key, first instance, end instance)`.
-    pub sort_key_ranges: Vec<(f64, usize, usize)>,
-    pub tile_pixel_ratio: f64,
-    pub can_overlap: bool,
-    pub sort_features_by_y: bool,
-    // Anchors and feature indices are immutable after layout. Retain just the
-    // last bearing, shared by placement, both draw passes and hit testing.
-    pub(super) viewport_order: std::cell::RefCell<Option<(u64, Rc<[usize]>)>>,
-    /// `text-writing-mode` (point placement) includes vertical.
-    pub allow_vertical_placement: bool,
-    /// `text-writing-mode` in order (point placement).
-    pub writing_modes: Vec<WritingMode>,
-    /// Tile-space anchor points of labels that had no PBF/local glyphs (e.g. emoji in terminal styles).
-    #[cfg(feature = "scene-capture")]
-    pub fallback_labels: Vec<(P, usize)>,
-}
-
-impl SymbolBucket {
-    fn push_line(&mut self, line: &[P]) -> Range<usize> {
-        let start = self.line_vertices.len();
-        self.line_vertices.extend(line.iter().map(|p| p.map(to_i16)));
-        start..self.line_vertices.len()
-    }
-
-    #[inline]
-    pub(super) fn line_vertex(&self, index: usize) -> P {
-        self.line_vertices[index].map(f64::from)
-    }
-
-    #[inline]
-    pub fn quads(&self, sym: &PlacedSymbol) -> &[Quad] {
-        self.quads.slice(sym.quads)
-    }
-}
-
-/// Layout properties with `auto` resolved (`SymbolStyleLayer.recalculate`).
-pub struct Resolved {
-    pub placement: String,
-    pub text_rotation_alignment: String,
-    pub text_pitch_alignment: String,
-    pub icon_rotation_alignment: String,
-    pub icon_pitch_alignment: String,
-    pub z_order: String,
-    pub sort_by_key: bool,
-}
-
-impl Resolved {
-    pub fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Resolved {
-        Self::at_zoom(layer, ctx, tile, tile.overscaled_z as f64)
-    }
-
-    /// Placement and drawing use the current camera even when reusing a tile bucket.
-    pub fn for_view(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Resolved {
-        Self::at_zoom(layer, ctx, tile, ctx.transform.zoom)
-    }
-
-    fn at_zoom(layer: &Layer, ctx: &Ctx, tile: &RenderTile, zoom: f64) -> Resolved {
-        let s = |n: crate::expression::style::Layout| {
-            ctx.eval(layer.layout(n), None, tile, zoom).as_str().unwrap_or("").to_string()
-        };
-        let placement = s(crate::expression::style::Layout::SymbolPlacement);
-        let auto = |v: String| {
-            if v == "auto" { if placement != "point" { "map".into() } else { "viewport".into() } } else { v }
-        };
-        let text_rotation_alignment = auto(s(crate::expression::style::Layout::TextRotationAlignment));
-        let icon_rotation_alignment =
-            if layer.layout(crate::expression::style::Layout::IconRotationAlignment).is_feature_constant() {
-                auto(s(crate::expression::style::Layout::IconRotationAlignment))
-            } else {
-                auto("auto".into())
-            };
-        let pitch = |v: String, rot: &str| {
-            if v == "auto" { if rot == "map" { "map".into() } else { "viewport".into() } } else { v }
-        };
-        let text_pitch_alignment =
-            pitch(s(crate::expression::style::Layout::TextPitchAlignment), &text_rotation_alignment);
-        let icon_pitch_alignment =
-            pitch(s(crate::expression::style::Layout::IconPitchAlignment), &icon_rotation_alignment);
-        // Character cells can neither turn nor follow a line.
-        #[cfg(feature = "scene-capture")]
-        let (text_rotation_alignment, text_pitch_alignment) = if ctx.cells.is_some() {
-            ("viewport".to_owned(), "viewport".to_owned())
-        } else {
-            (text_rotation_alignment, text_pitch_alignment)
-        };
-        let z_order = s(crate::expression::style::Layout::SymbolZOrder);
-        let sort_by_key =
-            z_order != "viewport-y" && !layer.layout(crate::expression::style::Layout::SymbolSortKey).is_constant();
-        Resolved {
-            placement,
-            text_rotation_alignment,
-            text_pitch_alignment,
-            icon_rotation_alignment,
-            icon_pitch_alignment,
-            z_order,
-            sort_by_key,
-        }
-    }
-
-    pub fn text_along_line(&self) -> bool {
-        self.text_rotation_alignment != "viewport" && self.placement != "point"
-    }
-}
-
-/// `getOverlapMode`.
-pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, kind: &str) -> &'static str {
-    use crate::expression::style::Layout as K;
-    let key = if kind == "text" { K::TextOverlap } else { K::IconOverlap };
-    let names = ctx.images.names();
-    let lookup = |name: &str| names.contains(name);
-    let eval_ctx = ctx.eval_context(tile.overscaled_z as f64).with_image_lookup(&lookup);
-    layer.layout_properties().overlap_mode(key, &eval_ctx).unwrap_or("never")
-}
-
-#[derive(Clone)]
-pub struct FeatureText {
-    pub formatted: Arc<Formatted>,
-    font_stack: Rc<str>,
-}
-
-fn font_stack(font: &Value) -> Rc<str> {
-    match font {
-        Value::Array(a) if a.len() == 1 => Rc::from(a[0].as_str().unwrap_or("")),
-        Value::Array(a) => a.iter().map(|v| v.as_str().unwrap_or("")).collect::<Vec<_>>().join(",").into(),
-        _ => Rc::from(""),
-    }
-}
-
-/// Text inputs shared by all features in a tile. Feature-dependent values are resolved later.
-#[derive(Default)]
-struct LabelStyle {
-    has_text: bool,
-    /// `text-field`, if the same expression result for every feature (before token resolution).
-    text_field: Option<Arc<Formatted>>,
-    /// The font stack, if the same for every feature.
-    font: Option<Rc<str>>,
-    /// `text-transform`, if the same for every feature.
-    transform: Option<Value>,
-    /// Whether `text-field` is resolved for `{token}`s.
-    text_tokens: bool,
-}
-
-fn value_to_formatted(v: &Value) -> Arc<Formatted> {
-    match v {
-        Value::Formatted(t) => Arc::clone(t),
-        Value::Null => Arc::new(Formatted::new(vec![])),
-        v => Arc::new(Formatted::from(v.to_js_string())),
-    }
-}
-
-impl LabelStyle {
-    fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
-        let text_prop = layer.layout(crate::expression::style::Layout::TextField);
-        let text_field = if text_prop.is_constant() {
-            let v = ctx.layout(layer, crate::expression::style::Layout::TextField, None, tile);
-            let empty = match &v {
-                Value::String(s) => s.is_empty(),
-                Value::Formatted(t) => t.is_empty(),
-                Value::Null => true,
-                _ => false,
-            };
-            if empty {
-                return Self::default();
-            }
-            Some(value_to_formatted(&v))
-        } else if text_prop.is_feature_constant() {
-            Some(value_to_formatted(&ctx.layout(layer, crate::expression::style::Layout::TextField, None, tile)))
-        } else {
-            None
-        };
-        let font_prop = layer.layout(crate::expression::style::Layout::TextFont);
-        let font = font_prop
-            .is_feature_constant()
-            .then(|| ctx.layout(layer, crate::expression::style::Layout::TextFont, None, tile));
-        if font_prop.is_constant() && matches!(&font, Some(Value::Array(a)) if a.is_empty()) {
-            return Self::default();
-        }
-        let transform = layer
-            .layout(crate::expression::style::Layout::TextTransform)
-            .is_feature_constant()
-            .then(|| ctx.layout(layer, crate::expression::style::Layout::TextTransform, None, tile));
-        LabelStyle {
-            has_text: true,
-            text_field,
-            font: font.as_ref().map(font_stack),
-            transform,
-            text_tokens: layer.layout_properties().resolves_tokens(crate::expression::style::Layout::TextField),
-        }
-    }
-}
-
-/// The text of a feature (`text-field` with tokens and `text-transform`), if the layer has text.
-fn feature_text(style: &LabelStyle, f: &BucketFeature, row: &[Value]) -> Option<FeatureText> {
-    if !style.has_text {
-        return None;
-    }
-    // Only dynamic properties occupy a slot, in the order requested by prepare_labels.
-    let mut values = row.iter();
-    let mut text = match &style.text_field {
-        Some(template) => Arc::clone(template),
-        None => value_to_formatted(values.next().expect("text-field")),
-    };
-    let font_stack = match &style.font {
-        Some(stack) => Rc::clone(stack),
-        None => font_stack(values.next().expect("text-font")),
-    };
-    let transform = style.transform.as_ref().unwrap_or_else(|| values.next().expect("text-transform"));
-    let case_transform = matches!(transform.as_str(), Some("uppercase" | "lowercase"));
-    let needs_arabic = || text.sections.iter().any(|s| !s.text.is_ascii() && s.text.chars().any(unicode::is_arabic));
-    if style.text_tokens || case_transform || needs_arabic() {
-        let formatted = Arc::make_mut(&mut text);
-        if style.text_tokens {
-            for s in &mut formatted.sections {
-                s.text = resolve_tokens(&f.feature.properties, &s.text);
-            }
-        }
-        for s in &mut formatted.sections {
-            match transform.as_str() {
-                Some("uppercase") => s.text = s.text.to_uppercase(),
-                Some("lowercase") => s.text = s.text.to_lowercase(),
-                _ => {}
-            }
-            if let Cow::Owned(shaped) = arabic::shape(&s.text) {
-                s.text = shaped;
-            }
-        }
-    }
-    Some(FeatureText { formatted: text, font_stack })
-}
-
-// Keep the name hash even for missing images. Fade matching and line clipping
-// distinguish a named icon from an empty icon-image.
-#[derive(Clone)]
-struct FeatureIcon {
-    hash: u64,
-    image: Option<Rc<crate::sprite::StyleImage>>,
-}
-
-impl FeatureIcon {
-    fn resolve(ctx: &Ctx, name: &str) -> Option<Self> {
-        if name.is_empty() {
-            return None;
-        }
-        let mut hash = FxHasher::default();
-        name.hash(&mut hash);
-        Some(Self { hash: hash.finish(), image: ctx.images.get(name).cloned() })
-    }
-
-    fn from_value(ctx: &Ctx, value: &Value) -> Option<Self> {
-        match value {
-            Value::ResolvedImage(i) => Self::resolve(ctx, &i.name),
-            Value::String(s) => Self::resolve(ctx, s),
-            _ => None,
-        }
-    }
-}
-
-// The VM sees a literal token template as feature-independent. Only the
-// renderer expands its fields, so share the template but not the result.
-enum IconInput<'a> {
-    Shared(Option<FeatureIcon>),
-    Template(Arc<str>),
-    Dynamic(&'a PropertyValue),
-}
-
-impl<'a> IconInput<'a> {
-    fn new(layer: &'a Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
-        let key = crate::expression::style::Layout::IconImage;
-        let prop = layer.layout(key);
-        if !prop.is_feature_constant() {
-            return Self::Dynamic(prop);
-        }
-        let value = ctx.eval(prop, None, tile, tile.overscaled_z as f64);
-        if let Value::String(s) = &value
-            && s.contains('{')
-            && layer.layout_properties().resolves_tokens(key)
-        {
-            return Self::Template(Arc::clone(s));
-        }
-        Self::Shared(FeatureIcon::from_value(ctx, &value))
-    }
-
-    fn get(&self, ctx: &Ctx, tile: &RenderTile, f: &BucketFeature) -> Option<FeatureIcon> {
-        match self {
-            Self::Shared(icon) => icon.clone(),
-            Self::Template(s) => FeatureIcon::resolve(ctx, &resolve_tokens(&f.feature.properties, s)),
-            Self::Dynamic(prop) => {
-                FeatureIcon::from_value(ctx, &ctx.eval(prop, Some(f), tile, tile.overscaled_z as f64))
-            }
-        }
-    }
-}
-
-/// Glyph-only previews may still need the same filtered labels on the next
-/// delivery. The completed layout consumes them, leaving just the code points.
-#[derive(Default)]
-pub struct GlyphPlan {
-    pub previewed: bool,
-    pub dependencies: super::glyphs::Dependencies,
-    pub labels: HashMap<(usize, RenderTile), Vec<SymbolFeature>>,
-}
-
-/// Delay geometry, icon lookup and sorting until the bucket is built.
-fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyle) -> Vec<SymbolFeature> {
-    let features = ctx.bucket_features(layer, tf, None);
-    if features.is_empty() {
-        return Vec::new();
-    }
-    let names = ctx.images.names();
-    let lookup = |name: &str| names.contains(name);
-    let env = ctx.eval_environment(tf.tile.overscaled_z as f64).with_image_lookup(&lookup);
-    use crate::expression::style::Layout;
-    let dynamic = || {
-        [
-            style.text_field.is_none().then_some(Layout::TextField),
-            style.font.is_none().then_some(Layout::TextFont),
-            style.transform.is_none().then_some(Layout::TextTransform),
-        ]
-        .into_iter()
-        .flatten()
-    };
-    let mut text_scan = if style.has_text && dynamic().next().is_some() {
-        let plan = layer.text_field_plan.get_or_init(|| Rc::new(layer.property_plan(dynamic())));
-        let scan = plan.scan(&env);
-        Some(scan)
-    } else {
-        None
-    };
-    features
-        .into_iter()
-        .map(|f| {
-            let row = text_scan.as_mut().map_or(&[][..], |scan| f.properties(scan, None));
-            #[cfg(test)]
-            for (key, value) in dynamic().zip(row) {
-                assert_eq!(value.to_json(), ctx.layout(layer, key, Some(&f), &tf.tile).to_json());
-            }
-            let text = feature_text(style, &f, row);
-            SymbolFeature { f, geometry: Vec::new(), text, icon: None, sort_key: None }
-        })
-        .collect()
-}
-
-/// Glyph ranges a tile's features need: `(font stack, range)`.
-pub fn glyph_dependencies(
-    layer: &Layer,
-    ctx: &Ctx,
-    tf: &TileFeatures,
-    out: &mut crate::symbol::glyphs::Dependencies,
-) -> Option<Vec<SymbolFeature>> {
-    let style = LabelStyle::new(layer, ctx, &tf.tile);
-    if !style.has_text || tf.layer.features.is_empty() {
-        return None;
-    }
-    let res = Resolved::new(layer, ctx, &tf.tile);
-    let keep_upright = ctx.layout(layer, crate::expression::style::Layout::TextKeepUpright, None, &tf.tile).is_truthy();
-    let allow_vertical = res.placement == "point"
-        && matches!(ctx.layout(layer, crate::expression::style::Layout::TextWritingMode, None, &tf.tile), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")));
-    let labels = prepare_labels(layer, ctx, tf, &style);
-    // Code points by font stack: Latin-1 (0..256) in a 256-bit mask and higher code points
-    // deduplicated by sort before updating the BTreeSets.
-    let mut found: Vec<(&str, [u64; 4], Vec<u32>)> = Vec::new();
-    let check_vertical = (res.text_along_line() && keep_upright) || allow_vertical;
-    for ft in &labels {
-        let Some(FeatureText { formatted: text, font_stack }) = &ft.text else { continue };
-        // Vertical labels may swap punctuation for its vertical form.
-        let vertical_forms =
-            check_vertical && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
-        for s in text.sections.iter().filter(|s| s.image.is_none()) {
-            let stack = s.font_stack.as_deref().unwrap_or(font_stack);
-            let i = match found.iter().position(|(f, _, _)| *f == stack) {
-                Some(i) => i,
-                None => {
-                    found.push((stack, [0; 4], Vec::new()));
-                    found.len() - 1
-                }
-            };
-            let (_, ascii, extra) = &mut found[i];
-            if !vertical_forms && s.text.is_ascii() {
-                for &b in s.text.as_bytes() {
-                    ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
-                }
-            } else {
-                for c in s.text.chars() {
-                    let cp = c as u32;
-                    if cp < 256 {
-                        ascii[(cp >> 6) as usize] |= 1u64 << (cp & 63);
-                    } else {
-                        extra.push(cp);
-                    }
-                    if vertical_forms && let Some(v) = unicode::verticalized(c) {
-                        let vcp = v as u32;
-                        if vcp < 256 {
-                            ascii[(vcp >> 6) as usize] |= 1u64 << (vcp & 63);
-                        } else {
-                            extra.push(vcp);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for (stack, ascii, mut extra) in found {
-        let set = match out.get_mut(stack) {
-            Some(set) => set,
-            None => out.entry(stack.to_owned()).or_default(),
-        };
-        for (word_idx, mut bits) in ascii.into_iter().enumerate() {
-            let base = (word_idx as u32) << 6;
-            while bits != 0 {
-                let tz = bits.trailing_zeros();
-                set.insert(base + tz);
-                bits &= bits - 1;
-            }
-        }
-        if !extra.is_empty() {
-            crate::sort_cold_by(&mut extra, u32::cmp);
-            extra.dedup();
-            set.extend(extra);
-        }
-    }
-    Some(labels)
-}
+pub(super) use bucket::IconPatch;
+pub use bucket::{
+    BucketSymbol, CollisionBox, PlacedSymbol, QuadArena, QuadSlice, Resolved, SizeData, SymbolBucket, SymbolFeature,
+    SymbolInstance, int16, overlap_mode,
+};
+use bucket::{MAX_PACKED_SIZE, SIZE_PACK_FACTOR};
+#[cfg(test)]
+pub(super) use bucket::{Quad, to_i16};
+#[cfg(feature = "label-reports")]
+use glyphs::feature_text;
+use glyphs::{FeatureIcon, IconInput, LabelStyle, prepare_labels};
+pub use glyphs::{FeatureText, GlyphPlan, glyph_dependencies};
+pub use quads::evaluate_variable_offset;
+pub(crate) use quads::is_outside;
+use quads::{
+    BASELINE_OFFSET, CollisionShape, collision_box, glyph_quads, icon_quads, polygon_label_points, shaped_label_length,
+};
 
 // A tile's layout environment is fixed while its symbol bucket is built.
 // Resolve feature-independent inputs once, at the zoom used by each consumer.
@@ -999,8 +228,7 @@ impl Builder<'_> {
         let layer = self.layer;
         let tile = tf.tile;
         let zoom = tile.overscaled_z as f64;
-        let overscaling = 2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32);
-        let tile_pixel_ratio = EXTENT / (512.0 * overscaling);
+        let tile_pixel_ratio = EXTENT / (512.0 * overscaling(&tile));
         let res = Resolved::new(layer, self.ctx, &tile);
         let can_overlap = overlap_mode(layer, self.ctx, &tile, "text") != "never"
             || overlap_mode(layer, self.ctx, &tile, "icon") != "never"
@@ -1077,7 +305,6 @@ impl Builder<'_> {
                 can_cache_shaping.then_some(&mut shaping_cache),
                 &mut compare_text,
                 &mut sdf_icons,
-                overscaling,
             );
         }
         #[cfg(feature = "scene-capture")]
@@ -1185,7 +412,6 @@ impl Builder<'_> {
         shaping_cache: Option<&mut HashMap<&'a str, Option<Rc<HorizontalLabel>>>>,
         compare_text: &mut HashMap<String, Vec<P>>,
         sdf_icons: &mut Option<bool>,
-        overscaling: f64,
     ) {
         let tile = bucket.tile;
         let f = &feature.f;
@@ -1206,8 +432,6 @@ impl Builder<'_> {
         let layout_text_size_this_zoom = num(&get(&inputs.text_size));
         let layout_text_size = num(&get(&inputs.next_text));
         let layout_icon_size = num(&get(&inputs.next_icon));
-        let line_height = num(&get(&inputs.text_line_height)) * ONE_EM;
-        let along_line = res.text_along_line();
         #[cfg(feature = "scene-capture")]
         let cells = self.ctx.cells;
         #[cfg(feature = "scene-capture")]
@@ -1215,162 +439,24 @@ impl Builder<'_> {
         #[cfg(feature = "scene-capture")]
         let (layout_text_size, layout_text_size_this_zoom) =
             cells.map_or((layout_text_size, layout_text_size_this_zoom), |c| (c.size[1], c.size[1]));
-        #[cfg(feature = "scene-capture")]
-        let mut cell_text = None;
-
-        // (justification, shaping) in insertion order.
-        let mut horizontal: Vec<(&'static str, Rc<HorizontalLabel>)> = Vec::new();
-        let mut fixed_label = None;
-        let mut vertical: Option<Rc<Shaping>> = None;
-        let keep_upright = inputs.keep_upright;
-        let mut text_offset = [0.0, 0.0];
         let variable = self.variable_anchor_offset(f, &tile);
-        if let Some(FeatureText { formatted: text, font_stack }) = &feature.text {
-            let base_spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
-            let spacing =
-                if base_spacing == 0.0 || text.sections.iter().all(|s| unicode::allows_letter_spacing(&s.text)) {
-                    base_spacing
-                } else {
-                    0.0
-                };
-            let anchor = get(&inputs.text_anchor);
-            let text_anchor = anchor.as_str().unwrap_or("center");
-            if variable.is_none() {
-                let radial = num(&get(&inputs.text_radial_offset));
-                text_offset = if radial != 0.0 {
-                    evaluate_variable_offset(text_anchor, [radial * ONE_EM, f64::INFINITY])
-                } else {
-                    let o = num2(&get(&inputs.text_offset));
-                    [o[0] * ONE_EM, o[1] * ONE_EM]
-                };
-            }
-            let justification = get(&inputs.text_justify);
-            let mut justify = if along_line { "center" } else { justification.as_str().unwrap_or("center") };
-            let max_width =
-                if res.placement == "point" { num(&get(&inputs.text_max_width)) * ONE_EM } else { f64::INFINITY };
-            let shape_new = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
-                shaping::shape_text(
-                    text,
-                    self.glyphs,
-                    self.ctx.images,
-                    font_stack,
-                    max_width,
-                    line_height,
-                    anchor,
-                    justify,
-                    spacing,
-                    text_offset,
-                    mode,
-                    allow_vertical,
-                    layout_text_size,
-                    layout_text_size_this_zoom,
-                )
-            };
-            let plain = match text.sections.as_slice() {
-                [s] if self.reuse_shaping && s.image.is_none() && s.scale.is_none() => Some(s),
-                _ => None,
-            };
+        let ShapedLabel {
+            horizontal,
+            vertical,
+            offset: text_offset,
+            cached,
             #[cfg(feature = "scene-capture")]
-            if let Some(c) = cells
-                && let Some((_, mut t)) = shaping::shape_cells(text, c, max_width, "center", "center", [0.0; 2])
-            {
-                t.justify = match justify {
-                    "auto" if variable.is_some() => None,
-                    "auto" => Some(shaping::justification(shaping::anchor_justification(text_anchor))),
-                    j => Some(shaping::justification(j)),
-                };
-                cell_text = Some(Arc::new(t));
-            }
-            let shape_mode = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
-                #[cfg(feature = "scene-capture")]
-                if let Some(c) = cells {
-                    return shaping::shape_cells(text, c, max_width, anchor, justify, text_offset)
-                        .map(|(s, _)| Rc::new(s));
-                }
-                let shape = || shape_new(anchor, justify, mode, allow_vertical);
-                let Some(section) = plain else { return shape().map(Rc::new) };
-                let font = section.font_stack.as_deref().unwrap_or(font_stack);
-                let key = shaping::ShapeKey {
-                    font,
-                    anchor,
-                    justify,
-                    numbers: [max_width, line_height, spacing, text_offset[0], text_offset[1]].map(f64::to_bits),
-                    vertical: mode == WritingMode::Vertical,
-                    allow_vertical,
-                };
-                self.glyphs.shaped.get(key, &section.text, shape)
-            };
-            let shape = |anchor: &str, justify: &str| shape_mode(anchor, justify, WritingMode::Horizontal, false);
-            let can_vertical = (bucket.allow_vertical_placement || (along_line && keep_upright))
-                && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
-            // Vertical point labels (`text-writing-mode`) use left justification.
-            let point_vertical = || {
-                (bucket.allow_vertical_placement && can_vertical)
-                    .then(|| shape_mode(text_anchor, "left", WritingMode::Vertical, true))
-                    .flatten()
-            };
-            let static_j = |j: &str| -> &'static str {
-                match j {
-                    "left" => "left",
-                    "right" => "right",
-                    _ => "center",
-                }
-            };
-            if let (false, Some(offsets)) = (along_line, &variable) {
-                let mut justifications: Vec<&'static str> = Vec::new();
-                if justify == "auto" {
-                    for (a, _) in offsets {
-                        let j = shaping::anchor_justification(a);
-                        if !justifications.contains(&j) {
-                            justifications.push(j);
-                        }
-                    }
-                } else {
-                    justifications.push(static_j(justify));
-                }
-                let mut single_line = false;
-                for j in justifications {
-                    if single_line {
-                        let first = Rc::clone(&horizontal[0].1);
-                        horizontal.push((j, first));
-                    } else if let Some(s) = shape("center", j) {
-                        single_line = s.lines.len() == 1;
-                        horizontal.push((j, HorizontalLabel::new(s)));
-                    }
-                }
-                vertical = point_vertical();
-            } else {
-                if justify == "auto" {
-                    justify = shaping::anchor_justification(text_anchor);
-                }
-                let build = || shape(text_anchor, justify).map(HorizontalLabel::new);
-                let shaped = if let Some(cache) = shaping_cache
-                    && !can_vertical
-                    && spacing == base_spacing
-                    && let [s] = text.sections.as_slice()
-                    && s.image.is_none()
-                    && s.scale.is_none()
-                    && s.font_stack.is_none()
-                {
-                    let entry = cache.entry(&s.text).or_insert_with(build);
-                    let shaped = entry.clone();
-                    if matches!(inputs.text_rotate, LayoutInput::Shared(_)) {
-                        fixed_label = entry.as_mut();
-                    }
-                    shaped
-                } else {
-                    build()
-                };
-                if let Some(s) = shaped {
-                    horizontal.push((static_j(justify), s));
-                }
-                vertical = point_vertical();
-                // Verticalized line label.
-                if can_vertical && along_line && keep_upright {
-                    vertical = shape_mode(text_anchor, justify, WritingMode::Vertical, false);
-                }
-            }
-        }
+                cells: cell_text,
+        } = self.shape_label(
+            feature,
+            &tile,
+            res,
+            inputs,
+            shaping_cache,
+            variable.as_deref(),
+            bucket.allow_vertical_placement,
+            [layout_text_size, layout_text_size_this_zoom],
+        );
 
         let mut shaped_icon = None;
         if let Some(img) = feature.icon.as_ref().and_then(|icon| icon.image.as_ref()) {
@@ -1395,22 +481,7 @@ impl Builder<'_> {
         if horizontal.is_empty() && vertical.is_none() && shaped_icon.is_none() {
             #[cfg(feature = "scene-capture")]
             if self.retain_text && feature.text.is_some() {
-                let mut capture = |pt: P| {
-                    if (0.0..=EXTENT).contains(&pt[0]) && (0.0..=EXTENT).contains(&pt[1]) {
-                        bucket.fallback_labels.push((pt, fi));
-                    }
-                };
-                if f.ty == GeomType::Polygon && res.placement == "point" {
-                    for pt in polygon_label_points(&feature.geometry) {
-                        capture(pt);
-                    }
-                } else {
-                    for line in &feature.geometry {
-                        if let Some(&pt) = line.get(line.len() / 2) {
-                            capture(pt);
-                        }
-                    }
-                }
+                capture_unshaped(bucket, feature, fi, res);
             }
             return;
         }
@@ -1438,7 +509,6 @@ impl Builder<'_> {
             v => [num(v) * tpr; 4],
         };
         let text_max_angle = num(&get(&inputs.text_max_angle)) / 180.0 * std::f64::consts::PI;
-        let text_repeat_distance = symbol_min_distance / 2.0;
         let fit = get(&inputs.icon_text_fit);
         let fit = fit.as_str().unwrap_or("none");
         let mut vertical_icon = None;
@@ -1477,7 +547,7 @@ impl Builder<'_> {
             vertical_icon: vertical_icon.as_ref(),
             text_box_scale,
             text_padding,
-            text_along_line: along_line,
+            text_along_line: res.text_along_line(),
             text_offset,
             icon_box_scale,
             icon_padding,
@@ -1486,100 +556,291 @@ impl Builder<'_> {
             layout_icon_size,
             inputs,
             has_icon_text_fit: fit != "none",
-            variable: &variable,
+            variable: variable.as_deref(),
             #[cfg(feature = "scene-capture")]
             cells: cell_text.as_ref(),
         };
-        let visible = |a: &Anchor| self.tiled || !is_outside([a.x, a.y]);
-        let add_point = |bucket: &mut SymbolBucket, [x, y]: P| {
-            let anchor = Anchor { x, y, segment: None };
-            if visible(&anchor) {
-                self.add_symbol(bucket, feature, anchor, 0..0, &ctx);
-            }
+        let spacing = AnchorSpacing {
+            min_distance: symbol_min_distance,
+            max_angle: text_max_angle,
+            window,
+            label_length,
+            box_scale: text_max_box_scale,
         };
-        let geometry = &feature.geometry;
-        let ty = f.ty;
         match res.placement.as_str() {
             "line" => {
-                let clipped = preclipped.unwrap_or_else(|| anchors::clip_line(geometry, 0.0, 0.0, EXTENT, EXTENT));
-                for line in clipped {
-                    let found = anchors::line_anchors(
-                        &line,
-                        symbol_min_distance,
-                        text_max_angle,
-                        window,
-                        label_length,
-                        text_max_box_scale,
-                        overscaling,
-                        EXTENT,
-                    );
-                    // Don't retain lines for which every candidate is rejected.
-                    let mut span = None;
-                    for anchor in found {
-                        let too_close = match default_shaping {
-                            Some(s) => {
-                                if let Some(others) = compare_text.get_mut(&s.text) {
-                                    let close = others
-                                        .iter()
-                                        .rev()
-                                        .any(|o| anchors::dist(*o, [anchor.x, anchor.y]) < text_repeat_distance);
-                                    if !close {
-                                        others.push([anchor.x, anchor.y]);
-                                    }
-                                    close
-                                } else {
-                                    compare_text.insert(s.text.clone(), vec![[anchor.x, anchor.y]]);
-                                    false
-                                }
-                            }
-                            None => false,
-                        };
-                        if !too_close && visible(&anchor) {
-                            let range = span.get_or_insert_with(|| bucket.push_line(&line));
-                            self.add_symbol(bucket, feature, anchor, range.clone(), &ctx);
-                        }
-                    }
-                }
+                let lines =
+                    preclipped.unwrap_or_else(|| anchors::clip_line(&feature.geometry, 0.0, 0.0, EXTENT, EXTENT));
+                self.add_along_lines(bucket, feature, &lines, &spacing, compare_text, &ctx);
             }
-            "line-center" => {
-                for line in geometry.iter().filter(|l| l.len() > 1) {
-                    if let Some(anchor) =
-                        anchors::center_anchor(line, text_max_angle, window, label_length * text_max_box_scale)
-                        && visible(&anchor)
-                    {
-                        let range = bucket.push_line(line);
-                        self.add_symbol(bucket, feature, anchor, range, &ctx);
-                    }
-                }
-            }
-            _ if ty == GeomType::Polygon => {
-                for poi in polygon_label_points(geometry) {
-                    add_point(bucket, poi);
-                }
-            }
-            _ if ty == GeomType::LineString => {
-                for line in geometry.iter().filter(|l| l.len() >= 2) {
-                    add_point(bucket, line[0]);
-                }
-            }
-            _ if ty == GeomType::Point => {
-                for p in geometry.iter().flatten() {
-                    add_point(bucket, *p);
-                }
-            }
-            _ => {}
+            "line-center" => self.add_at_line_centers(bucket, feature, &spacing, &ctx),
+            _ => self.add_at_points(bucket, feature, &ctx),
         }
 
         // Only the cache still owns the label. Once a fixed rotation has produced
         // quads, later placements need the bounds and line count but no glyph runs.
         drop(horizontal);
-        if let Some(label) = fixed_label.and_then(Rc::get_mut)
+        if let Some(label) = cached.and_then(Rc::get_mut)
             && label.quads.get().is_some_and(|(angle, _)| angle.is_finite())
             && let Some(shaping) = Rc::get_mut(&mut label.shaping)
         {
             for line in &mut shaping.lines {
                 line.glyphs = Vec::new();
             }
+        }
+    }
+
+    /// Shapes the text of a feature for each justification and writing mode it can be placed with.
+    #[allow(clippy::too_many_arguments)]
+    fn shape_label<'a, 'c>(
+        &self,
+        feature: &'a SymbolFeature,
+        tile: &RenderTile,
+        res: &Resolved,
+        inputs: &LayoutInputs,
+        shaping_cache: Option<&'c mut HashMap<&'a str, Option<Rc<HorizontalLabel>>>>,
+        variable: Option<&[(String, P)]>,
+        allow_vertical: bool,
+        [size, size_this_zoom]: [f64; 2],
+    ) -> ShapedLabel<'c> {
+        let mut label = ShapedLabel::default();
+        let Some(FeatureText { formatted: text, font_stack }) = &feature.text else { return label };
+        let get = |input| LayoutInput::get(input, self.ctx, tile, &feature.f);
+        let line_height = num(&get(&inputs.text_line_height)) * ONE_EM;
+        let along_line = res.text_along_line();
+        #[cfg(feature = "scene-capture")]
+        let cells = self.ctx.cells;
+        let base_spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
+        let spacing = if base_spacing == 0.0 || text.sections.iter().all(|s| unicode::allows_letter_spacing(&s.text)) {
+            base_spacing
+        } else {
+            0.0
+        };
+        let anchor = get(&inputs.text_anchor);
+        let text_anchor = anchor.as_str().unwrap_or("center");
+        if variable.is_none() {
+            let radial = num(&get(&inputs.text_radial_offset));
+            label.offset = if radial != 0.0 {
+                evaluate_variable_offset(text_anchor, [radial * ONE_EM, f64::INFINITY])
+            } else {
+                let o = num2(&get(&inputs.text_offset));
+                [o[0] * ONE_EM, o[1] * ONE_EM]
+            };
+        }
+        let justification = get(&inputs.text_justify);
+        let mut justify = if along_line { "center" } else { justification.as_str().unwrap_or("center") };
+        let max_width =
+            if res.placement == "point" { num(&get(&inputs.text_max_width)) * ONE_EM } else { f64::INFINITY };
+        let offset = label.offset;
+        let shape_new = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
+            shaping::shape_text(
+                text,
+                self.glyphs,
+                self.ctx.images,
+                font_stack,
+                max_width,
+                line_height,
+                anchor,
+                justify,
+                spacing,
+                offset,
+                mode,
+                allow_vertical,
+                size,
+                size_this_zoom,
+            )
+        };
+        let plain = match text.sections.as_slice() {
+            [s] if self.reuse_shaping && s.image.is_none() && s.scale.is_none() => Some(s),
+            _ => None,
+        };
+        #[cfg(feature = "scene-capture")]
+        if let Some(c) = cells
+            && let Some((_, mut t)) = shaping::shape_cells(text, c, max_width, "center", "center", [0.0; 2])
+        {
+            t.justify = match justify {
+                "auto" if variable.is_some() => None,
+                "auto" => Some(shaping::justification(shaping::anchor_justification(text_anchor))),
+                j => Some(shaping::justification(j)),
+            };
+            label.cells = Some(Arc::new(t));
+        }
+        let shape_mode = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
+            #[cfg(feature = "scene-capture")]
+            if let Some(c) = cells {
+                return shaping::shape_cells(text, c, max_width, anchor, justify, offset).map(|(s, _)| Rc::new(s));
+            }
+            let shape = || shape_new(anchor, justify, mode, allow_vertical);
+            let Some(section) = plain else { return shape().map(Rc::new) };
+            let font = section.font_stack.as_deref().unwrap_or(font_stack);
+            let key = shaping::ShapeKey {
+                font,
+                anchor,
+                justify,
+                numbers: [max_width, line_height, spacing, offset[0], offset[1]].map(f64::to_bits),
+                vertical: mode == WritingMode::Vertical,
+                allow_vertical,
+            };
+            self.glyphs.shaped.get(key, &section.text, shape)
+        };
+        let shape = |anchor: &str, justify: &str| shape_mode(anchor, justify, WritingMode::Horizontal, false);
+        let can_vertical = (allow_vertical || (along_line && inputs.keep_upright))
+            && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
+        // Vertical point labels (`text-writing-mode`) use left justification.
+        let point_vertical = || {
+            (allow_vertical && can_vertical)
+                .then(|| shape_mode(text_anchor, "left", WritingMode::Vertical, true))
+                .flatten()
+        };
+        let static_j = |j: &str| -> &'static str {
+            match j {
+                "left" => "left",
+                "right" => "right",
+                _ => "center",
+            }
+        };
+        if let (false, Some(offsets)) = (along_line, variable) {
+            let mut justifications: Vec<&'static str> = Vec::new();
+            if justify == "auto" {
+                for (a, _) in offsets {
+                    let j = shaping::anchor_justification(a);
+                    if !justifications.contains(&j) {
+                        justifications.push(j);
+                    }
+                }
+            } else {
+                justifications.push(static_j(justify));
+            }
+            let mut single_line = false;
+            for j in justifications {
+                if single_line {
+                    let first = Rc::clone(&label.horizontal[0].1);
+                    label.horizontal.push((j, first));
+                } else if let Some(s) = shape("center", j) {
+                    single_line = s.lines.len() == 1;
+                    label.horizontal.push((j, HorizontalLabel::new(s)));
+                }
+            }
+            label.vertical = point_vertical();
+        } else {
+            if justify == "auto" {
+                justify = shaping::anchor_justification(text_anchor);
+            }
+            let build = || shape(text_anchor, justify).map(HorizontalLabel::new);
+            let shaped = if let Some(cache) = shaping_cache
+                && !can_vertical
+                && spacing == base_spacing
+                && let [s] = text.sections.as_slice()
+                && s.image.is_none()
+                && s.scale.is_none()
+                && s.font_stack.is_none()
+            {
+                let entry = cache.entry(&s.text).or_insert_with(build);
+                let shaped = entry.clone();
+                if matches!(inputs.text_rotate, LayoutInput::Shared(_)) {
+                    label.cached = entry.as_mut();
+                }
+                shaped
+            } else {
+                build()
+            };
+            if let Some(s) = shaped {
+                label.horizontal.push((static_j(justify), s));
+            }
+            label.vertical = point_vertical();
+            // Verticalized line label.
+            if can_vertical && along_line && inputs.keep_upright {
+                label.vertical = shape_mode(text_anchor, justify, WritingMode::Vertical, false);
+            }
+        }
+        label
+    }
+
+    /// Whether the anchor is inside the tile. A tile view also keeps those in the buffer.
+    fn keeps_anchor(&self, anchor: &Anchor) -> bool {
+        self.tiled || !is_outside([anchor.x, anchor.y])
+    }
+
+    /// Repeats a symbol along lines, away from others with the same text.
+    fn add_along_lines(
+        &self,
+        bucket: &mut SymbolBucket,
+        feature: &SymbolFeature,
+        lines: &[Vec<P>],
+        spacing: &AnchorSpacing,
+        compare_text: &mut HashMap<String, Vec<P>>,
+        c: &AddSymbol,
+    ) {
+        let overscaling = overscaling(&bucket.tile);
+        let text = c.horizontal.first().map(|(_, label)| &label.shaping.text);
+        for line in lines {
+            let found = anchors::line_anchors(
+                line,
+                spacing.min_distance,
+                spacing.max_angle,
+                spacing.window,
+                spacing.label_length,
+                spacing.box_scale,
+                overscaling,
+                EXTENT,
+            );
+            // Don't retain lines for which every candidate is rejected.
+            let mut span = None;
+            for anchor in found {
+                let at = [anchor.x, anchor.y];
+                let too_close = text.is_some_and(|text| match compare_text.get_mut(text) {
+                    Some(others) => {
+                        let close = others.iter().rev().any(|o| anchors::dist(*o, at) < spacing.min_distance / 2.0);
+                        if !close {
+                            others.push(at);
+                        }
+                        close
+                    }
+                    None => {
+                        compare_text.insert(text.clone(), vec![at]);
+                        false
+                    }
+                });
+                if !too_close && self.keeps_anchor(&anchor) {
+                    let range = span.get_or_insert_with(|| bucket.push_line(line));
+                    self.add_symbol(bucket, feature, anchor, range.clone(), c);
+                }
+            }
+        }
+    }
+
+    fn add_at_line_centers(
+        &self,
+        bucket: &mut SymbolBucket,
+        feature: &SymbolFeature,
+        spacing: &AnchorSpacing,
+        c: &AddSymbol,
+    ) {
+        for line in feature.geometry.iter().filter(|l| l.len() > 1) {
+            let length = spacing.label_length * spacing.box_scale;
+            if let Some(anchor) = anchors::center_anchor(line, spacing.max_angle, spacing.window, length)
+                && self.keeps_anchor(&anchor)
+            {
+                let range = bucket.push_line(line);
+                self.add_symbol(bucket, feature, anchor, range, c);
+            }
+        }
+    }
+
+    /// Places a symbol inside each polygon, at the start of each line or at each point.
+    fn add_at_points(&self, bucket: &mut SymbolBucket, feature: &SymbolFeature, c: &AddSymbol) {
+        let mut add = |[x, y]: P| {
+            let anchor = Anchor { x, y, segment: None };
+            if self.keeps_anchor(&anchor) {
+                self.add_symbol(bucket, feature, anchor, 0..0, c);
+            }
+        };
+        let geometry = &feature.geometry;
+        match feature.f.ty {
+            GeomType::Polygon => polygon_label_points(geometry).for_each(add),
+            GeomType::LineString => geometry.iter().filter(|l| l.len() >= 2).for_each(|line| add(line[0])),
+            GeomType::Point => geometry.iter().flatten().for_each(|p| add(*p)),
+            GeomType::Unknown => {}
         }
     }
 
@@ -1801,7 +1062,12 @@ impl Builder<'_> {
             collision_circle_diameter: circle_diameter,
             // `SymbolInstanceArray.textBoxScale` and `TextAnchorOffsetArray.textOffset` are Float32.
             text_box_scale: c.text_box_scale as f32 as f64,
-            anchor_offsets: c.variable.iter().flatten().map(|(a, o)| (a.clone(), o.map(|v| v as f32 as f64))).collect(),
+            anchor_offsets: c
+                .variable
+                .into_iter()
+                .flatten()
+                .map(|(a, o)| (a.clone(), o.map(|v| v as f32 as f64)))
+                .collect(),
             #[cfg(feature = "scene-capture")]
             cells: c.cells.cloned(),
         });
@@ -1840,6 +1106,29 @@ impl HorizontalLabel {
     }
 }
 
+/// The shaped text of one feature.
+#[derive(Default)]
+struct ShapedLabel<'c> {
+    /// (justification, shaping) in insertion order.
+    horizontal: Vec<(&'static str, Rc<HorizontalLabel>)>,
+    vertical: Option<Rc<Shaping>>,
+    /// `text-offset`, unless variable anchors have their own.
+    offset: P,
+    /// The bucket's cached copy, if every feature has the same rotation.
+    cached: Option<&'c mut Rc<HorizontalLabel>>,
+    #[cfg(feature = "scene-capture")]
+    cells: Option<Arc<crate::scene::CellText>>,
+}
+
+/// Where symbols fit along lines, in tile units.
+struct AnchorSpacing {
+    min_distance: f64,
+    max_angle: f64,
+    window: f64,
+    label_length: f64,
+    box_scale: f64,
+}
+
 struct AddSymbol<'a> {
     fi: usize,
     horizontal: &'a [(&'static str, Rc<HorizontalLabel>)],
@@ -1857,319 +1146,36 @@ struct AddSymbol<'a> {
     layout_icon_size: f64,
     inputs: &'a LayoutInputs<'a>,
     has_icon_text_fit: bool,
-    variable: &'a Option<Vec<(String, P)>>,
+    variable: Option<&'a [(String, P)]>,
     #[cfg(feature = "scene-capture")]
     cells: Option<&'a Arc<crate::scene::CellText>>,
 }
 
-fn polygon_label_points(geometry: &[Vec<P>]) -> impl Iterator<Item = P> {
-    crate::render::classify_rings(geometry, 0)
-        .into_iter()
-        .map(|polygon| anchors::pole_of_inaccessibility(&polygon, 16.0))
+/// Tiles drawn past their source's maximum zoom cover several screen tiles.
+fn overscaling(tile: &RenderTile) -> f64 {
+    2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32)
 }
 
-pub(crate) fn is_outside(p: P) -> bool {
-    p[0] < 0.0 || p[0] >= EXTENT || p[1] < 0.0 || p[1] >= EXTENT
-}
-
-fn shaped_label_length(text: Option<&Shaping>, icon: Option<&PositionedIcon>) -> f64 {
-    text.map_or(0.0, |t| t.right - t.left).max(icon.map_or(0.0, |i| i.right - i.left))
-}
-
-/// `evaluateVariableOffset`: radial offsets come as `[r, INFINITY]`.
-pub fn evaluate_variable_offset(anchor: &str, offset: P) -> P {
-    let (mut x, mut y) = (0.0, 0.0);
-    if offset[1] != f64::INFINITY {
-        let (ox, oy) = (offset[0].abs(), offset[1].abs());
-        match anchor {
-            "top-right" | "top-left" | "top" => y = oy - BASELINE_OFFSET,
-            "bottom-right" | "bottom-left" | "bottom" => y = -oy + BASELINE_OFFSET,
-            _ => {}
+/// Keeps the position of text without any glyphs, so that a scene can still show it.
+#[cfg(feature = "scene-capture")]
+fn capture_unshaped(bucket: &mut SymbolBucket, feature: &SymbolFeature, fi: usize, res: &Resolved) {
+    let mut capture = |pt: P| {
+        if pt.iter().all(|v| (0.0..=EXTENT).contains(v)) {
+            bucket.fallback_labels.push((pt, fi));
         }
-        match anchor {
-            "top-right" | "bottom-right" | "right" => x = -ox,
-            "top-left" | "bottom-left" | "left" => x = ox,
-            _ => {}
-        }
+    };
+    if feature.f.ty == GeomType::Polygon && res.placement == "point" {
+        polygon_label_points(&feature.geometry).for_each(capture);
     } else {
-        let r = offset[0].max(0.0);
-        let hyp = r / std::f64::consts::SQRT_2;
-        match anchor {
-            "top-right" | "top-left" => y = hyp - BASELINE_OFFSET,
-            "bottom-right" | "bottom-left" => y = -hyp + BASELINE_OFFSET,
-            "bottom" => y = -r + BASELINE_OFFSET,
-            "top" => y = r - BASELINE_OFFSET,
-            _ => {}
-        }
-        match anchor {
-            "top-right" | "bottom-right" => x = -hyp,
-            "top-left" | "bottom-left" => x = hyp,
-            "left" => x = r,
-            "right" => x = -r,
-            _ => {}
-        }
+        feature.geometry.iter().filter_map(|line| line.get(line.len() / 2)).for_each(|pt| capture(*pt));
     }
-    [x, y]
-}
-
-enum CollisionShape<'a> {
-    Text(&'a Shaping),
-    Icon(&'a PositionedIcon),
-}
-
-/// `CollisionFeature`: one Int16 box, or (along lines) just the circle diameter.
-fn collision_box(
-    anchor: &Anchor,
-    shape: CollisionShape,
-    scale: f64,
-    padding: [f64; 4],
-    align_line: bool,
-    rotate: f64,
-    circle: &mut Option<f64>,
-) -> Option<CollisionBox> {
-    let (mut b, collision_padding) = match shape {
-        CollisionShape::Text(s) => ([s.left, s.top, s.right, s.bottom], None),
-        CollisionShape::Icon(i) => {
-            let b = if i.image.content.is_some()
-                && (i.image.text_fit_width.is_some() || i.image.text_fit_height.is_some())
-            {
-                shaping::apply_text_fit(i)
-            } else {
-                [i.left, i.top, i.right, i.bottom]
-            };
-            (b, i.collision_padding)
-        }
-    };
-    if align_line {
-        let (mut top, mut bottom) = (b[1], b[3]);
-        if let Some(cp) = collision_padding {
-            top -= cp[1];
-            bottom += cp[3];
-        }
-        let height = bottom - top;
-        if height > 0.0 {
-            let d = height.max(10.0);
-            *circle = Some(circle.map_or(d, |c| c.max(d)));
-        }
-        return None;
-    }
-    b = [b[0] * scale - padding[3], b[1] * scale - padding[0], b[2] * scale + padding[1], b[3] * scale + padding[2]];
-    if let Some(cp) = collision_padding {
-        b[0] -= cp[0] * scale;
-        b[1] -= cp[1] * scale;
-        b[2] += cp[2] * scale;
-        b[3] += cp[3] * scale;
-    }
-    if rotate != 0.0 {
-        let r = rotate.to_radians();
-        let (s, c) = r.sin_cos();
-        let pts = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]]
-            .map(|p| [p[0] * c - p[1] * s, p[0] * s + p[1] * c]);
-        b = [
-            pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
-            pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
-            pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
-            pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
-        ];
-    }
-    Some(CollisionBox {
-        anchor: [int16(anchor.x), int16(anchor.y)],
-        x1: int16(b[0]),
-        y1: int16(b[1]),
-        x2: int16(b[2]),
-        y2: int16(b[3]),
-    })
-}
-
-fn rotate_quad(corners: &mut [P; 4], radians: f64) {
-    if radians == 0.0 {
-        return;
-    }
-    let (s, c) = radians.sin_cos();
-    // `_matMult([cos, -sin, sin, cos])`
-    for p in corners.iter_mut() {
-        *p = [c * p[0] - s * p[1], s * p[0] + c * p[1]];
-    }
-}
-
-/// `getGlyphQuads`: vertical glyphs are pre-rotated -90° (the label is turned at render).
-fn glyph_quads(
-    arena: &mut QuadArena,
-    shaping: &Shaping,
-    text_offset: P,
-    along_line: bool,
-    text_rotate_deg: f64,
-    allow_vertical_placement: bool,
-) -> QuadSlice {
-    let rotate = text_rotate_deg * std::f64::consts::PI / 180.0;
-    let count: usize = shaping.lines.iter().map(|l| l.glyphs.len()).sum();
-    arena.push_from(count, |quads, _| {
-        for line in &shaping.lines {
-            for g in &line.glyphs {
-                let (mut rect_buffer, mut pixel_ratio) = (BORDER as f64 + 1.0, 1.0);
-                let is_image = matches!(g.tex, Tex::Image(_));
-                if matches!(&g.tex, Tex::Glyph(glyph) if glyph.double) {
-                    pixel_ratio = 2.;
-                }
-                if let Tex::Image(img) = &g.tex {
-                    pixel_ratio = img.pixel_ratio;
-                    rect_buffer = IMAGE_PADDING / pixel_ratio;
-                }
-                let rotate_vertical = (along_line || allow_vertical_placement) && g.vertical;
-                let half_advance = g.metrics.advance * g.scale / 2.0;
-                let mut line_offset = 0.0;
-                if allow_vertical_placement && shaping.verticalizable {
-                    let scaled_glyph_offset = (g.scale - 1.0) * ONE_EM;
-                    let image_offset = (ONE_EM - g.metrics.width * g.scale) / 2.0;
-                    line_offset = line.line_offset / 2.0 - if is_image { -image_offset } else { scaled_glyph_offset };
-                }
-                let glyph_offset = if along_line { [g.x + half_advance, g.y] } else { [0.0, 0.0] };
-                let mut built_in = if along_line {
-                    [0.0, 0.0]
-                } else {
-                    [g.x + half_advance + text_offset[0], g.y + text_offset[1] - line_offset]
-                };
-                let mut verticalized_offset = [0.0, 0.0];
-                if rotate_vertical {
-                    verticalized_offset = built_in;
-                    built_in = [0.0, 0.0];
-                }
-                let (rw, rh) = g.tex.rect_size();
-                let x1 = (g.metrics.left - rect_buffer) * g.scale - half_advance + built_in[0];
-                let y1 = (-g.metrics.top - rect_buffer) * g.scale + built_in[1];
-                let x2 = x1 + rw * g.scale / pixel_ratio;
-                let y2 = y1 + rh * g.scale / pixel_ratio;
-                let mut corners = [[x1, y1], [x2, y1], [x1, y2], [x2, y2]];
-                if rotate_vertical {
-                    let center = [-half_advance, half_advance - SHAPING_DEFAULT_OFFSET];
-                    let (s, c) = (-std::f64::consts::FRAC_PI_2).sin_cos();
-                    let x_half = ONE_EM / 2.0 - half_advance;
-                    let y_image = if is_image { x_half } else { 0.0 };
-                    let correction = [5.0 - SHAPING_DEFAULT_OFFSET - x_half, -y_image];
-                    for p in corners.iter_mut() {
-                        // `_rotateAround(-PI/2, center)`, then the offsets.
-                        let (dx, dy) = (p[0] - center[0], p[1] - center[1]);
-                        *p = [
-                            center[0] + c * dx - s * dy + correction[0] + verticalized_offset[0],
-                            center[1] + s * dx + c * dy + correction[1] + verticalized_offset[1],
-                        ];
-                    }
-                }
-                rotate_quad(&mut corners, rotate);
-                quads.push(Quad::pack(corners, g.tex.clone(), glyph_offset, g.section));
-            }
-        }
-    })
-}
-
-/// `getIconQuads`, including nine-patch stretching for `icon-text-fit`.
-/// `getIconQuads`. The parts of a stretchable image that are not stretched (the pixel offsets)
-/// grow with `icon_size` (the size at the zoom the tile is laid out for), border included, like
-/// the rest of the icon.
-fn icon_quads(
-    arena: &mut QuadArena,
-    icon: &PositionedIcon,
-    rotate_deg: f64,
-    has_icon_text_fit: bool,
-    icon_size: f64,
-) -> QuadSlice {
-    let image = &icon.image;
-    let pixel_scale = icon_size / image.pixel_ratio;
-    let (image_w, image_h) = (image.w as f64, image.h as f64);
-    let mut b = [icon.left, icon.top, icon.right, icon.bottom];
-    let full_x = [[0.0, image_w]];
-    let full_y = [[0.0, image_h]];
-    let stretch_x = image.stretch_x.as_deref().unwrap_or(&full_x);
-    let stretch_y = image.stretch_y.as_deref().unwrap_or(&full_y);
-    let sum = |r: &[[f64; 2]]| r.iter().map(|r| r[1] - r[0]).sum::<f64>();
-    let (stretch_w, stretch_h) = (sum(stretch_x), sum(stretch_y));
-    let (fixed_w, fixed_h) = (image_w - stretch_w, image_h - stretch_h);
-    let (mut so_x, mut sc_w, mut so_y, mut sc_h) = (0.0, stretch_w, 0.0, stretch_h);
-    let (mut fo_x, mut fc_w, mut fo_y, mut fc_h) = (0.0, fixed_w, 0.0, fixed_h);
-    if let (Some(c), true) = (image.content, has_icon_text_fit) {
-        let (cw, ch) = (c[2] - c[0], c[3] - c[1]);
-        if image.text_fit_width.is_some() || image.text_fit_height.is_some() {
-            b = shaping::apply_text_fit(icon);
-        }
-        let within = |r: &[[f64; 2]], min: f64, max: f64| {
-            r.iter().map(|r| min.max(max.min(r[1])) - min.max(max.min(r[0]))).sum::<f64>()
-        };
-        so_x = within(stretch_x, 0.0, c[0]);
-        so_y = within(stretch_y, 0.0, c[1]);
-        sc_w = within(stretch_x, c[0], c[2]);
-        sc_h = within(stretch_y, c[1], c[3]);
-        fo_x = c[0] - so_x;
-        fo_y = c[1] - so_y;
-        fc_w = cw - sc_w;
-        fc_h = ch - sc_h;
-    }
-    let (icon_left, icon_top, icon_w, icon_h) = (b[0], b[1], b[2] - b[0], b[3] - b[1]);
-    #[derive(Clone, Copy)]
-    struct Cut {
-        fixed: f64,
-        stretch: f64,
-    }
-    let em =
-        |stretch_offset: f64, stretch_size: f64, size: f64, offset: f64| stretch_offset / stretch_size * size + offset;
-    let px = |fixed_offset: f64, fixed_size: f64, stretch_offset: f64, stretch_size: f64| {
-        fixed_offset - fixed_size * stretch_offset / stretch_size
-    };
-    let make = |l: Cut, t: Cut, r: Cut, bo: Cut| {
-        let left_em = em(l.stretch - so_x, sc_w, icon_w, icon_left);
-        let left_px = px(l.fixed - fo_x, fc_w, l.stretch, stretch_w);
-        let top_em = em(t.stretch - so_y, sc_h, icon_h, icon_top);
-        let top_px = px(t.fixed - fo_y, fc_h, t.stretch, stretch_h);
-        let right_em = em(r.stretch - so_x, sc_w, icon_w, icon_left);
-        let right_px = px(r.fixed - fo_x, fc_w, r.stretch, stretch_w);
-        let bottom_em = em(bo.stretch - so_y, sc_h, icon_h, icon_top);
-        let bottom_px = px(bo.fixed - fo_y, fc_h, bo.stretch, stretch_h);
-        let mut corners = [[left_em, top_em], [right_em, top_em], [left_em, bottom_em], [right_em, bottom_em]];
-        rotate_quad(&mut corners, rotate_deg * std::f64::consts::PI / 180.0);
-        let (x1, x2) = (l.stretch + l.fixed, r.stretch + r.fixed);
-        let (y1, y2) = (t.stretch + t.fixed, bo.stretch + bo.fixed);
-        let patch = IconPatch::pack(
-            [IMAGE_PADDING + x1, IMAGE_PADDING + y1, x2 - x1, y2 - y1],
-            [left_px * pixel_scale, top_px * pixel_scale],
-            [right_px * pixel_scale, bottom_px * pixel_scale],
-            [fc_w * pixel_scale / icon_w, fc_h * pixel_scale / icon_h],
-        );
-        (Quad::pack(corners, Tex::Image(image.clone()), [0.; 2], 0), patch)
-    };
-    if !has_icon_text_fit || (image.stretch_x.is_none() && image.stretch_y.is_none()) {
-        let c = |stretch: f64| Cut { fixed: 0.0, stretch };
-        return arena.push_from(1, |quads, patches| {
-            let (quad, patch) = make(c(-1.0), c(-1.0), c(image_w + 1.0), c(image_h + 1.0));
-            if patch != IconPatch::full(&quad.tex) {
-                patches.push(patch);
-            }
-            quads.push(quad);
-        });
-    }
-    let cuts = |zones: &[[f64; 2]], fixed: f64, stretch: f64| {
-        let mut out = vec![Cut { fixed: -IMAGE_PADDING, stretch: 0.0 }];
-        for z in zones {
-            let last = *out.last().unwrap();
-            out.push(Cut { fixed: z[0] - last.stretch, stretch: last.stretch });
-            out.push(Cut { fixed: z[0] - last.stretch, stretch: last.stretch + (z[1] - z[0]) });
-        }
-        out.push(Cut { fixed: fixed + IMAGE_PADDING, stretch });
-        out
-    };
-    let (xc, yc) = (cuts(stretch_x, fixed_w, stretch_w), cuts(stretch_y, fixed_h, stretch_h));
-    let count = (xc.len() - 1) * (yc.len() - 1);
-    arena.push_from(count, |quads, patches| {
-        for xi in 0..xc.len() - 1 {
-            for yi in 0..yc.len() - 1 {
-                let (quad, patch) = make(xc[xi], yc[yi], xc[xi + 1], yc[yi + 1]);
-                quads.push(quad);
-                patches.push(patch);
-            }
-        }
-    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use super::super::shaping::Tex;
     use super::*;
     use crate::expression::{Feature, Properties};
     use crate::tile::{TileId, Transform};

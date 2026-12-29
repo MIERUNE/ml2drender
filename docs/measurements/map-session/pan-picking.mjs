@@ -80,7 +80,8 @@ async function compare(pixelRatio, fade, check, queryable = true, zoom = 15.25) 
         await draw(x, y, true, false);
       }
       await draw(90, 68, false, false);
-      console.log({ zoom, pixelRatio, fade, pairs: mode === 'settled' ? 2 : time / 16 });
+      const MiB = runs.map(({ wasm }) => memories.get(wasm).buffer.byteLength / 2 ** 20);
+      console.log({ zoom, pixelRatio, fade, pairs: mode === 'settled' ? 2 : time / 16, MiB });
     } else {
       for (let pass = 0; pass <= 6; pass++) {
         runs.reverse();

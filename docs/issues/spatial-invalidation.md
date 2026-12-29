@@ -46,12 +46,14 @@ This covers `*-color` and `*-opacity` of these layers and the circle stroke. Oth
 
 The renderer redraws everything when it cannot bound the change or when a partial redraw would save little.
 
-- **Camera and output.** The camera changed outside an [eligible pan](#pans), the output size changed, the output is a tile or has a margin, the view uses the globe or another projection, the view extends past the edge of the world, or the frame exceeds 4 million pixels (16 MiB).
+- **Camera and output.** The camera changed outside an [eligible pan](#pans), the output size changed, the output is a tile or has a margin, the view uses the globe or another projection, the view extends past the edge of the world, or the frame exceeds 16 million pixels (64 MiB).
 - **Style.** Any visible layer is a heatmap, has layer opacity below 1 or uses a blend mode other than normal.
 - **Edited layers.** The change reaches a symbol layer or a fill with rounded corners. GeoJSON edits also fall back when a circle or line varies in size by feature.
 - **Replaced sources.** Either version exceeds the [limit on internal bounds](#replacing-a-small-geojson-source), or the source is clustered.
 - **Animation.** A symbol or raster fade is running, or a paint transition that does more than [recolor layers](#recoloring-a-layer).
-- **Extent.** More than eight feature states changed at once, more than eight rectangles remain after merging, or they cover more than half of the frame.
+- **Extent.** More than 24 feature states changed at once, more than 24 rectangles remain after merging, or they cover more than half of the frame.
+
+Each rectangle repeats some work per layer, about 0.2 ms on a 22-layer city map at 800 × 600. At DPR 1, about 32 scattered rectangles cost as much as a full redraw there. The limit of 24 leaves a margin.
 
 The first interactive edit also draws the whole frame unless an eligible pan has already retained it. Single images and tile servers keep no extra pixels. They do carry the code. The Wasm size deltas reported in #390, #391 and #392 add up to 54,721 bytes before compression.
 
@@ -73,7 +75,7 @@ The first interactive edit also draws the whole frame unless an eligible pan has
 
 Submission still [grows with the collection](../measurements/edit-in-place.md) because the session scans it to find the change. Test an explicit patch from hosts that already know what changed. Grow the collection tenfold with the edit fixed, and require the edit time to stay nearly flat.
 
-In-place updates apply to tiles with more than 256 features, when an edit changes at most eight rows, removes none and preserves the number of clipped features for each changed row in each tile and world copy. A point that enters or leaves a buffered tile forces a rebuild there. Measure how often real drags trigger this fallback.
+In-place updates apply to tiles with more than 256 features, when an edit changes at most 24 rows, removes none and preserves the number of clipped features for each changed row in each tile and world copy. A point that enters or leaves a buffered tile forces a rebuild there. Measure how often real drags trigger this fallback.
 
 ### Changes shared by several consumers
 

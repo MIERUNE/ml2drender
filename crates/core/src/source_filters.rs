@@ -194,13 +194,13 @@ mod tests {
             |r: &mut Renderer| r.take_feature_index().unwrap().query_json(r#"{"bounds":[0,0,256,64]}"#).unwrap();
         r.set_global_state(state(1800));
         assert_eq!(drawn(&mut r), [-60, -30, 0, 60]);
-        assert!(r.retained_frame.is_none(), "the initial override can be a one-shot render");
+        assert!(r.kept.retained().is_none(), "the initial override can be a one-shot render");
         r.set_global_state_json(Some(r#"{"year":1800,"unused":true}"#)).unwrap();
         assert_eq!(drawn(&mut r), [-60, -30, 0, 60]);
-        assert!(r.retained_frame.is_none(), "unrelated changes do not enable retention");
+        assert!(r.kept.retained().is_none(), "unrelated changes do not enable retention");
         for year in [1900, 1700, 1800] {
             r.set_global_state(state(year));
-            assert!(r.retained_frame.is_none());
+            assert!(r.kept.retained().is_none());
             let first = r.render_output(0).unwrap();
             let first_hits = query(&mut r);
             r.set_global_state(state(year));
@@ -216,7 +216,7 @@ mod tests {
         }
         r.set_view(View { zoom: 1., ..VIEW });
         r.render().unwrap();
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
     }
 
     #[test]

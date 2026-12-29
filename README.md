@@ -314,9 +314,9 @@ Set `pixelPan: true` in `attachMapCanvas` to reuse pixels during north-up Mercat
 The application still receives the exact requested view. While moving, the displayed center can differ
 by up to half an output pixel per axis. Use the presented map for picking and projection. The controller
 redraws at the exact center when motion ends. If every symbol layer is above the vector layers,
-the renderer can reuse one extra RGBA image (up to 16 MiB) and rebuild the picking index for
+the renderer can reuse one extra RGBA image (up to 64 MiB) and rebuild the picking index for
 the displayed view. Styles with geometry above symbols keep the exact center throughout the drag.
-So do images larger than 4,194,304 output pixels, such as 1440 × 800 CSS pixels at a pixel ratio of 2.
+So do images larger than 16,777,216 output pixels, such as 3840 × 2160 CSS pixels at a pixel ratio of 2.
 See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
 
 #### Skip unchanged sources
@@ -337,6 +337,16 @@ When submitting from a reactive effect, read the token from reactive state and u
 it together with the data. A skipped source may no longer register its nested properties
 as dependencies of the effect.
 
+With the experimental `createWorkerSession` proxy, the first submission sends the source
+to the worker. Once the worker confirms it, pans and other updates with the same token
+skip copying that source across the message port. This also works during a burst of
+updates if every intervening submission keeps the source and token in the same scope.
+
+While a worker submission is pending, `presentFrame` and `present` return `false` without
+drawing. The previous display remains queryable. If a frame was skipped, the proxy
+notifies `subscribe` listeners once the submissions settle, even if the last declaration
+was rejected or unchanged. Hosts with their own draw loop can render again on that signal.
+
 #### Keep valid overlays while editing a style
 
 By default, a bad overlay rejects the entire submission. For an editor where a broken
@@ -355,7 +365,10 @@ if ('diagnostics' in result) {
 The session validates changed overlays separately and applies the resulting map in one
 revision. A scoped style or state validation error reports `code: 'invalid'` and either
 `recovery: 'retained'` (reuse that scope's last applied style, anchor and state) or
-`'omitted'` (no applied version). Overlay order follows the new declaration. An unchanged
+`'omitted'` (no compatible applied version). When a borrowed base source changes, the
+previous overlay must still be valid with the new source. For example, a circle layer
+cannot survive a switch from GeoJSON to raster under the same source ID.
+Overlay order follows the new declaration. An unchanged
 effective map returns `unchanged` with the current diagnostics. A corrected scope takes
 effect on the next valid submission. Removing a scope forgets its previous content.
 
@@ -766,6 +779,7 @@ CRSs are given as PROJJSON (`GeographicCRS` or `ProjectedCRS`, or a `BoundCRS` o
 
 The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts. Each host runs the same loop: ask the renderer what it `needs`, fetch it, `provide` the bytes, repeat until nothing is needed, then `render`.
 
+- **Browser tests of MapLibre GL JS apps:** [`@ml2drender/testing`](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-testing#readme) runs Playwright and Vitest tests without WebGL, and paints the map with ml2drender. Not published yet.
 - **Node.js (Node-API):** [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme), from [`crates/napi`](https://github.com/Kanahiro/ml2drender/tree/main/crates/napi).
 - **Python:** [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), from [`crates/python`](https://github.com/Kanahiro/ml2drender/tree/main/crates/python) (PyO3, abi3).
 - **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
@@ -969,6 +983,7 @@ rustup target add wasm32-wasip1  # once, for the WASM render suite
 pnpm test:render:wasm  # SIMD render tests → target/test-report/wasm/render/
 pnpm build:native      # Node-API addon → packages/ml2drender-node/native/
 pnpm test:node         # Node-API addon tests
+pnpm test:testing      # @ml2drender/testing against software WebGL (after pnpm build:wasm)
 pnpm test:python       # Python binding tests (uses uv)
 pnpm build:apple       # Swift package's XCFramework → crates/apple/ (then swift test --package-path crates/apple on macOS)
 pnpm build:docs        # API reference (TypeDoc) → target/docs/

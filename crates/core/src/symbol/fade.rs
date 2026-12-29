@@ -65,7 +65,6 @@ pub struct Fades {
     // below the first symbol layer. Placement still changes on every delivery.
     pub waiting_for_glyphs: bool,
     pub placed: Option<Placed>,
-    pub background: Option<(usize, Vec<[u8; 4]>)>,
 }
 
 type Buckets = Vec<Rc<SymbolBucket>>;
@@ -114,12 +113,11 @@ impl Fades {
     pub fn invalidate_frame(&mut self) {
         self.stationary = false;
         self.waiting_for_glyphs = false;
-        self.background = None;
         self.placed = None;
     }
 
     /// Follow compatible symbol layers kept by a replacement style while retiring cached
-    /// placements, query boxes, and backgrounds. Layers whose source changed kind or whose
+    /// placements and query boxes. Layers whose source changed kind or whose
     /// draw-time layout interpretation changed drop their history cleanly.
     pub(crate) fn remap(
         &mut self,

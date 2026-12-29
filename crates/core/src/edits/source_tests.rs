@@ -565,17 +565,17 @@ fn replacing_a_small_source_redraws_only_its_surroundings() {
         };
         let mut r = open(&data(0));
         r.render().unwrap();
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
         for step in 0..10 {
             let next = data(step);
             r.apply_layer_edits_json(&patch(step as u64, json!([update("tool", next.clone())]))).unwrap();
             // Views across the antimeridian and the first edit of a renderer redraw everything.
             if case % 3 == 1 || step == 0 {
-                assert!(r.retained_frame.is_none());
+                assert!(r.kept.retained().is_none());
             } else {
                 steps += 1;
             }
-            partial += usize::from(r.retained_frame.as_ref().is_some_and(|f| f.dirty.is_some()));
+            partial += usize::from(r.kept.retained().is_some_and(|f| f.dirty.is_some()));
             let mut fresh = open(&next);
             assert!(r.render().unwrap() == fresh.render().unwrap(), "case {case} step {step}: {view:?} {next}");
             if queries {
@@ -615,9 +615,9 @@ fn replacing_a_large_clustered_or_labelled_source_redraws_the_frame() {
         // Any earlier interactive edit starts retaining frames.
         r.seen_interactive_edit = true;
         r.render().unwrap();
-        assert!(r.retained_frame.is_some());
+        assert!(r.kept.retained().is_some());
         r.apply_layer_edits_json(&patch(r.style_revision, json!([update("tool", points(n, 20.))]))).unwrap();
-        assert_eq!(r.retained_frame.is_some(), expected, "{n} {cluster} {layer}");
+        assert_eq!(r.kept.retained().is_some(), expected, "{n} {cluster} {layer}");
         assert!(r.render().unwrap() == open(20.).render().unwrap());
     }
 }
@@ -664,7 +664,7 @@ fn a_state_change_and_a_patch_in_one_frame_refresh_every_query_box() {
         if !patch_first {
             r.update_geojson("tool", &[square(2, 10.)], &[]).unwrap();
         }
-        let frame = r.retained_frame.as_ref().unwrap();
+        let frame = r.kept.retained().unwrap();
         assert!(matches!(frame.dirty_sources["tool"], crate::retained::DirtyFeatures::Patched(_)));
         let mut fresh = open(10.);
         fresh.set_feature_states_json(on).unwrap();
@@ -716,12 +716,12 @@ fn partial_redraws_reuse_dem_tiles_until_they_change() {
                 r.provide(&need.url, Some(&second));
             }
         }
-        let partial = r.retained_frame.as_ref().is_some_and(|f| f.dirty.is_some());
+        let partial = r.kept.retained().is_some_and(|f| f.dirty.is_some());
         assert_eq!(partial, ![0, 3].contains(&i), "{i}");
         let mut fresh = Renderer::new(&style(x).to_string(), view).unwrap();
         load(&mut fresh, if i < 3 { &first } else { &second });
         assert!(r.render().unwrap() == fresh.render().unwrap(), "{i}");
-        let tiles = r.retained_frame.as_ref().unwrap().dems["d"].clone();
+        let tiles = r.kept.retained().unwrap().dems["d"].clone();
         let same = kept.replace(tiles.clone()).is_some_and(|before| Rc::ptr_eq(&before, &tiles));
         assert_eq!(same, partial, "{i}");
     }

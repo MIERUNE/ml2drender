@@ -1,4 +1,5 @@
 import type { GlyphRequest } from './index.ts';
+import { brokenInstances } from './wasm-memory.ts';
 
 /** Instance-local handles used by the Wasm binding. */
 export interface CacheExports {
@@ -48,10 +49,6 @@ interface Contents {
   sprites: number;
   since: number;
 }
-
-// A trap poisons the allocator. Keep this check independent of any renderer
-// so the finalizer cannot retain a cache through a closure over its owner.
-export const brokenInstances = new WeakSet<CacheExports>();
 
 function release(w: CacheExports, contents: Contents) {
   if (brokenInstances.has(w)) return;
