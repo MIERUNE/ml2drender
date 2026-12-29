@@ -7,6 +7,7 @@ use super::{
 use crate::{
     hash::{FxHasher, HashMap},
     render::EXTENT,
+    tile::Transform,
 };
 use std::{
     hash::{Hash, Hasher},
@@ -25,10 +26,25 @@ impl Label {
     // delayed by resource loads must not skip a newly discovered transition.
     fn advance(&mut self, elapsed: f32) {
         let mut opacity = self.placement.fade.unwrap_or([1.; 2]);
-        for (a, visible) in opacity.iter_mut().zip(self.target) {
-            *a = (*a + if visible { elapsed } else { -elapsed }).clamp(0., 1.);
-        }
+        advance_opacity(&mut opacity, self.target, elapsed);
         self.placement.fade = Some(opacity);
+    }
+
+    // Keep the current buckets in place for query boxes. Append one draw row
+    // per retained bucket, even when several old labels share it.
+    fn retain(&self, buckets: &mut Buckets, rows: &mut Placements, indices: &mut HashMap<*const SymbolBucket, usize>) {
+        let i = *indices.entry(Rc::as_ptr(&self.bucket)).or_insert_with(|| {
+            buckets.push(Rc::clone(&self.bucket));
+            rows.push(vec![InstancePlacement::default(); self.bucket.instances.len()]);
+            rows.len() - 1
+        });
+        rows[i][self.index] = self.placement.clone();
+    }
+}
+
+fn advance_opacity(opacity: &mut [f32; 2], target: [bool; 2], elapsed: f32) {
+    for (a, visible) in opacity.iter_mut().zip(target) {
+        *a = (*a + if visible { elapsed } else { -elapsed }).clamp(0., 1.);
     }
 }
 
@@ -53,9 +69,32 @@ fn key(bucket: &SymbolBucket, index: usize, scale: f64) -> (i64, i64, u64) {
     (x.round() as i64, y.round() as i64, hash.finish())
 }
 
+// Time is measured in fade durations. GL JS Placement::stillRecent keeps
+// the last placement for one duration while zoom changes. Use the same
+// cadence for fade targets, while still computing current collision boxes.
+struct ZoomPlacement {
+    time: f64,
+    zoom: f64,
+    center: [f64; 2],
+}
+
+impl ZoomPlacement {
+    fn near(&self, t: &Transform) -> bool {
+        // A simultaneous pan to a different screen needs fresh labels.
+        (self.center[0] * t.world_size - t.center[0]).abs() < t.width
+            && (self.center[1] * t.world_size - t.center[1]).abs() < t.height
+    }
+}
+
+// Placement::zoomAdjustment shortens overlapping fades on zoom-out.
+fn zoom_adjustment(from: f64, to: f64) -> f32 {
+    ((from - to) / 1.5).clamp(0., 1.) as f32
+}
+
 #[derive(Default)]
 pub struct Fades {
-    last: Option<f64>,
+    last: Option<(f64, f64)>,
+    zoom_commit: Option<ZoomPlacement>,
     groups: HashMap<usize, Vec<Label>>,
     pub pending: bool,
     // Arm after a complete frame. Only copy pixels if the next frame still
@@ -128,6 +167,7 @@ impl Fades {
         ctx: &crate::expression::EvalContext,
     ) {
         self.invalidate_frame();
+        self.zoom_commit = None;
         let mut group_map: HashMap<usize, Option<usize>> = HashMap::default();
         for &(old_idx, old_group) in &old.symbols {
             let Some(&new_idx) = layers.get(&old_idx) else {
@@ -164,13 +204,40 @@ impl Fades {
             .any(|labels| labels.iter().any(|l| l.placement.fade != Some(l.target.map(|v| u8::from(v) as f32))));
     }
 
-    pub fn update(&mut self, time: f64, zoom: f64, style: &crate::style::Style, placed: &mut Placed) {
+    pub fn update(
+        &mut self,
+        time: f64,
+        t: &Transform,
+        style: &crate::style::Style,
+        placed: &mut Placed,
+        preview: bool,
+    ) {
         let Placed { layers, leaders, placements, debug, .. } = placed;
-        let previous = self.last.replace(time);
-        let elapsed = (time - previous.unwrap_or(time)).clamp(0., 1.) as f32;
+        let zoom = t.zoom;
+        let previous = self.last.replace((time, zoom));
+        let (last, last_zoom) = previous.unwrap_or((time, zoom));
+        let elapsed = (time - last).clamp(0., 1.) as f32;
+        // Incomplete placements must not delay the next glyph or tile delivery.
+        let moving = !preview && zoom != last_zoom;
+        let commit = self.zoom_commit.as_ref().filter(|c| !preview && c.near(t));
+        let hold = moving && commit.is_some_and(|c| time - c.time < 1.);
+        // Hidden layers start leaving immediately, so charge them only the
+        // distance since the last frame instead of the whole placement interval.
+        let hidden_adjustment = if commit.is_some() && elapsed < 1. { zoom_adjustment(last_zoom, zoom) } else { 0. };
+        // On the first stationary redraw the deferred targets were already
+        // known on the preceding frame. Advance those targets for the time
+        // spent stopped, even if the host suspended its animation clock.
+        // Cache invalidation clears `stationary` but must not change the fade clock.
+        let stopped = !moving && self.pending && commit.is_some_and(|c| last > c.time || c.zoom != zoom);
+        let adjustment =
+            commit.filter(|_| stopped || (moving && elapsed < 1.)).map_or(0., |c| zoom_adjustment(c.zoom, zoom));
+        if !hold {
+            self.zoom_commit = moving.then(|| ZoomPlacement { time, zoom, center: t.center.map(|v| v / t.world_size) });
+        }
         let scale = 512. * zoom.floor().exp2();
         self.pending = false;
         // A layer crossing minzoom/maxzoom still needs its old buckets to fade out.
+        let visible_groups = layers.len();
         for &(index, group) in &style.symbols {
             if leaders[group].is_none() && self.groups.get(&group).is_some_and(|labels| !labels.is_empty()) {
                 leaders[group] = Some(layers.len());
@@ -181,7 +248,7 @@ impl Fades {
                 }
             }
         }
-        for ((layer, buckets), rows) in layers.iter_mut().zip(placements) {
+        for (i, ((layer, buckets), rows)) in layers.iter_mut().zip(placements).enumerate() {
             let group = style.layers[*layer].layout_zoom_group_index();
             let history = self.groups.entry(group).or_default();
             // The same visible instances in the same order also match in FIFO
@@ -211,9 +278,28 @@ impl Fades {
                 }
                 continue;
             }
+            if hold && i < visible_groups {
+                self.pending |= !history.is_empty() || rows.iter().flatten().any(|p| p.text || p.icon);
+                let mut indices = HashMap::default();
+                for row in &mut *rows {
+                    row.fill(InstancePlacement::default());
+                }
+                for label in &mut *history {
+                    label.advance(elapsed);
+                    label.retain(buckets, rows, &mut indices);
+                }
+                continue;
+            }
+            let (before, after) = if i >= visible_groups {
+                (elapsed, hidden_adjustment)
+            } else if stopped {
+                (0., elapsed + adjustment)
+            } else {
+                (elapsed, adjustment)
+            };
             let mut old = HashMap::default();
             for mut label in history.drain(..).rev() {
-                label.advance(elapsed);
+                label.advance(before);
                 old.entry(key(&label.bucket, label.index, scale)).or_insert_with(Vec::new).push(label);
             }
             for (bucket, row) in buckets.iter().zip(rows.iter_mut()) {
@@ -223,9 +309,10 @@ impl Fades {
                     }
                     let target = [p.text, p.icon];
                     let prior = old.get_mut(&key(bucket, index, scale)).and_then(Vec::pop);
-                    let opacity = prior.as_ref().and_then(|l| l.placement.fade).unwrap_or_else(|| {
+                    let mut opacity = prior.as_ref().and_then(|l| l.placement.fade).unwrap_or_else(|| {
                         if previous.is_none() { target.map(|v| u8::from(v) as f32) } else { [0.; 2] }
                     });
+                    advance_opacity(&mut opacity, target, after);
                     self.pending |= opacity != target.map(|v| u8::from(v) as f32);
                     if !p.text
                         && opacity[0] > 0.
@@ -244,19 +331,15 @@ impl Fades {
             // Outgoing labels retain their previous anchor and orientation.
             let mut indices = HashMap::default();
             for mut label in old.into_values().flatten() {
+                label.target = [false; 2];
+                label.advance(after);
                 let [text, icon] = label.placement.fade.unwrap();
                 if text == 0. && icon == 0. {
                     continue;
                 }
                 self.pending = true;
-                label.target = [false; 2];
                 label.placement.outgoing = [true; 2];
-                let i = *indices.entry(Rc::as_ptr(&label.bucket)).or_insert_with(|| {
-                    buckets.push(Rc::clone(&label.bucket));
-                    rows.push(vec![InstancePlacement::default(); label.bucket.instances.len()]);
-                    rows.len() - 1
-                });
-                rows[i][label.index] = label.placement.clone();
+                label.retain(buckets, rows, &mut indices);
                 history.push(label);
             }
         }

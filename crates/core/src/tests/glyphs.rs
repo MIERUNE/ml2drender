@@ -79,11 +79,13 @@ fn glyph_preview_reuses_geometry_but_does_not_cache_partial_labels() {
 #[test]
 fn glyph_previews_reuse_labels_but_reposition_on_delivery() {
     for projection in ["mercator", "globe"] {
-        check_glyph_previews(projection);
+        for queryable in [false, true] {
+            check_glyph_previews(projection, queryable);
+        }
     }
 }
 
-fn check_glyph_previews(projection: &str) {
+fn check_glyph_previews(projection: &str, queryable: bool) {
     let style = serde_json::json!({
         "version":8, "state":{"bg":{"default":"red"}}, "glyphs":"/{fontstack}/{range}",
         "projection":{"type":projection},
@@ -93,14 +95,18 @@ fn check_glyph_previews(projection: &str) {
         ]}}},
         "layers":[
             {"id":"bg","type":"background","paint":{"background-color":["global-state","bg"]}},
+            {"id":"marker","type":"circle","source":"g","paint":{"circle-color":"green"}},
             {"id":"label","type":"symbol","source":"g",
              "layout":{"text-field":["get","name"],"text-font":["Test Font"],"text-allow-overlap":true}}
         ]
     });
     let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    if queryable {
+        r.enable_feature_queries();
+    }
     assert_eq!(r.needs().len(), 3);
-    let snapshot = |r: &Renderer| r.kept.fade().map(|(_, px)| px.as_ptr());
+    let snapshot = |r: &Renderer| r.kept.fade().map(|base| base.pixels.as_ptr());
     let draw = |r: &mut Renderer, t| r.render_frame(0, Some(t)).unwrap().0;
     let empty = draw(&mut r, 0.);
     assert!(snapshot(&r).is_none());
@@ -108,6 +114,7 @@ fn check_glyph_previews(projection: &str) {
     r.provide("/Test Font/256-511", None);
     assert!(draw(&mut r, 0.1) == empty);
     let saved = snapshot(&r).unwrap();
+    let before = r.take_feature_index();
     assert!(r.fades.as_ref().unwrap().placed.is_some());
     let label_ptr = |r: &Renderer| {
         r.glyph_plan.borrow().as_ref().unwrap().labels.values().find(|v| !v.is_empty()).unwrap().as_ptr()
@@ -131,6 +138,14 @@ fn check_glyph_previews(projection: &str) {
     assert!(draw(&mut r, 1.3) != empty);
     assert!(Rc::ptr_eq(&placement(&r), &placed));
     assert_eq!(snapshot(&r).unwrap(), saved);
+    if queryable {
+        // The saved background is shared, while each frame owns its symbol hits.
+        let query = r#"{"bounds":[0,0,128,128]}"#;
+        let old = before.unwrap().query_json(query).unwrap();
+        let new = r.take_feature_index().unwrap().query_json(query).unwrap();
+        assert!(old.contains("marker") && !old.contains("label"));
+        assert!(new.contains("marker") && new.contains("label"));
+    }
 
     r.set_global_state_json(Some(r#"{"bg":"blue"}"#)).unwrap();
     assert!(snapshot(&r).is_none());

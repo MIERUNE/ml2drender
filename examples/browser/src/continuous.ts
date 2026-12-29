@@ -128,7 +128,7 @@ export function continuousView(
 
   worker.onInvalidate = () => {
     dirty = true;
-    if (!animation) animation = requestAnimationFrame(schedule);
+    schedule();
   };
   map.on('move', schedule);
   map.on('moveend', schedule);

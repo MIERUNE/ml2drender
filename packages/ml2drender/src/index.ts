@@ -120,7 +120,8 @@ export interface InitOptions extends CommonInitOptions {
    * Other draws continue loading and paint normally when ready.
    * Painting pauses at the first visible symbol layer, skipping icon-only layers
    * whose filters have already ruled out every feature on every tile.
-   * Progressive views already consume arrivals as they render.
+   * With `onInvalidate`, also start dependent tile and glyph requests between draws.
+   * Progressive MapSession views do this automatically.
    */
   overlapGlyphs?: boolean;
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
@@ -290,8 +291,10 @@ export type RetryPolicy = 'backoff' | 'manual';
 
 /** Options for a declarative map session. */
 export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & SnapshotOptions & {
-  /** Draw what has loaded and notify subscribers when more arrives. Set it to `false` for a single
-   * complete picture, such as an export: `render()` then waits for every resource. Defaults to `true`
+  /** Draw what has loaded and notify subscribers when more arrives. After the first draw,
+   * dependent downloads can start between frames, even while the host waits to redraw.
+   * Set it to `false` for a single complete picture, such as an export. Then `render()`
+   * waits for every resource. Defaults to `true`
    * with the default cache, and to `false` with `cache.ttlMs: 0` or a `cache.tiles` other than `"lru"`. */
   progressive?: boolean;
   /** Receive a failed download in progressive mode. Defaults to `console.error`. The session keeps

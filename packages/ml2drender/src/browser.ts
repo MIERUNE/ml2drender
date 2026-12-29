@@ -101,7 +101,8 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
   pixelRatio?: () => number;
   /** Optional clock in milliseconds. Defaults to `performance.now`. */
   now?: () => number;
-  /** Optional frame scheduler. Defaults to `requestAnimationFrame`. */
+  /** Scheduler for animations and explicit `scheduleDraw()` calls. New revisions and
+   * resource arrivals can start a draw before the next animation frame. */
   scheduleFrame?: (callback: FrameRequestCallback) => number;
   /** Optional frame canceller. Defaults to `cancelAnimationFrame`. */
   cancelFrame?: (handle: number) => void;
@@ -320,6 +321,10 @@ export function attachMapCanvas<P extends DisplayPresenter>(
 
   let disposed = false;
   let dirty = false;
+  let invalidated = false;
+  let loading = false;
+  let batchUntil = 0;
+  let batch: ReturnType<typeof setTimeout> | undefined;
   let busy = false;
   let frameId: number | undefined;
   let activeAnimation: MercatorAnimation | undefined;
@@ -340,7 +345,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   function settlePan() {
     if (!panOrigin) return;
     panOrigin = undefined;
-    scheduleDraw();
+    invalidate();
   }
 
   function requestFrame() {
@@ -371,14 +376,46 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     requestFrame();
   }
 
+  // A draw also starts downloads. Don't wait for a display refresh to discover
+  // the next tile or glyph range. Batch synchronous changes and serialize draws.
+  function invalidate() {
+    if (disposed || invalidated) return;
+    invalidated = true;
+    if (!busy) queueFlush();
+  }
+
+  function queueFlush() {
+    // Fetch completions arrive in separate tasks. Give a burst of arrivals a
+    // chance to share one draw, without moving the deadline on each arrival.
+    if (!loading) {
+      queueMicrotask(flush);
+      return;
+    }
+    // During a fade the next animation tick can also consume the batch. Bound
+    // the fallback by half a 60 Hz frame, including time already spent drawing.
+    const delay = batchUntil && !activeAnimation && !panOrigin ? Math.max(0, batchUntil - now()) : 0;
+    batch = setTimeout(flush, delay);
+  }
+
+  function flush() {
+    batch = undefined;
+    if (!disposed && invalidated && !busy) void draw();
+  }
+
   async function draw() {
-    // Clear dirty before awaiting render so an invalidation arriving mid-draw schedules a follow-up.
+    // An animation tick can consume the pending update first.
+    clearTimeout(batch);
+    batch = undefined;
+    invalidated = false;
     dirty = false;
     busy = true;
     let needsRedraw = false;
     try {
-      const frame = await session.render(now(), panOrigin && readProjection() === 'mercator' ? { panOrigin } : undefined);
+      const started = now();
+      const frame = await session.render(started, panOrigin && readProjection() === 'mercator' ? { panOrigin } : undefined);
       if (disposed) return;
+      loading = !!frame?.isLoading;
+      batchUntil = loading && frame?.needsRedraw ? started + 8 : 0;
       if (frame) {
         // Even a frame that was not shown can belong to a fade that needs the next one.
         needsRedraw = frame.needsRedraw;
@@ -392,7 +429,8 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       if (!disposed) onError(error);
     } finally {
       busy = false;
-      if (!disposed && (dirty || needsRedraw || activeAnimation)) {
+      if (invalidated && !disposed) queueFlush();
+      else if (!disposed && (dirty || needsRedraw || activeAnimation)) {
         if (needsRedraw) dirty = true;
         requestFrame();
       }
@@ -416,10 +454,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     if (dirty && !busy) void draw();
   }
 
-  const unsubscribe = session.subscribe(() => {
-    dirty = true;
-    requestFrame();
-  });
+  const unsubscribe = session.subscribe(invalidate);
 
   // Track viewport size changes without forcing a layout if onResize is not requested.
   let observer: ResizeObserver | undefined;
@@ -683,12 +718,12 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   // A restored canvas is blank, so the next draw must upload every pixel.
   function redrawRestored() {
     presenter.reset();
-    scheduleDraw();
+    invalidate();
   }
   canvas.addEventListener('contextrestored', redrawRestored);
 
   // Trigger an initial draw if the session already has a revision waiting to render.
-  scheduleDraw();
+  invalidate();
 
   return {
     motion,
@@ -698,6 +733,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     dispose() {
       if (disposed) return;
       disposed = true;
+      clearTimeout(batch);
       stopMotion();
       if (frameId !== undefined) {
         cancelFrame(frameId);

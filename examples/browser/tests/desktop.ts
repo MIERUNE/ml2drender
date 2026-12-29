@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { WorkerRequest, WorkerResponse } from '../src/render-worker.ts';
+import type { WorkerModule, WorkerRequest, WorkerResponse } from '../src/render-worker.ts';
 
 const workers: MockWorker[] = [];
 class MockWorker {
   onmessage!: (event: { data: WorkerResponse }) => void;
-  posted: WorkerRequest[] = [];
+  posted: (WorkerRequest | WorkerModule)[] = [];
   constructor() { workers.push(this); }
-  postMessage(message: WorkerRequest) { this.posted.push(message); }
+  postMessage(message: WorkerRequest | WorkerModule) { this.posted.push(message); }
   finish(id: number) {
     const request = this.posted.find(m => 'id' in m && m.id === id);
     this.onmessage({ data: request?.kind === 'render' || request?.kind === 'view'
@@ -22,6 +22,7 @@ const { TileWorker } = await import('../src/worker-client.ts');
 
 test('desktop workers prefer siblings on ties and overlap at most two projected tiles', async () => {
   const pool = new TileWorker();
+  pool.prepare(false);
   const [a, b] = workers;
   const signal = new AbortController().signal;
   const get = (x: number) => pool.getTile({ source: 'v', z: 4, x, y: 0 }, { projjson: {} }, signal);
@@ -41,9 +42,35 @@ test('desktop workers prefer siblings on ties and overlap at most two projected 
   assert.deepEqual((await Promise.all(rest)).map(r => r.renderMs), [2, 3, 4, 5, 6]);
 });
 
+test('a GL pane needs no worker and a continuous pane starts one before Wasm is ready', async () => {
+  workers.length = 0;
+  const pool = new TileWorker(2);
+  assert.equal(workers.length, 0);
+  pool.prepare(true);
+  assert.equal(workers.length, 1);
+  const wasm = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  pool.setModule(wasm);
+  const style = { version: 8 as const, sources: {}, layers: [] };
+  const first = pool.init(style, true);
+  const [a] = workers;
+  assert.deepEqual(a.posted.map(m => m.kind), ['module', 'init']);
+  a.onmessage({ data: { kind: 'ready', generation: 1 } });
+  await first;
+  assert.equal(workers.length, 1);
+
+  const tiles = pool.init(style);
+  const b = workers[1];
+  assert.equal(workers.length, 2);
+  assert.deepEqual(b.posted.map(m => m.kind), ['module', 'init']);
+  assert.equal(b.posted[0], a.posted[0]);
+  for (const worker of workers) worker.onmessage({ data: { kind: 'ready', generation: 2 } });
+  await tiles;
+});
+
 test('continuous mode initializes only worker zero and clears idle workers until tiled mode resumes', async () => {
   workers.length = 0;
   const pool = new TileWorker();
+  pool.prepare(false);
   const [a, b] = workers;
   const style = { version: 8 as const, sources: {}, layers: [] };
 
@@ -66,6 +93,7 @@ test('continuous mode initializes only worker zero and clears idle workers until
 test('Mercator tiles start in pairs and refill up to four on the same desktop worker', async () => {
   workers.length = 0;
   const pool = new TileWorker();
+  pool.prepare(false);
   const signal = new AbortController().signal;
   const tiles = Array.from({ length: 12 }, (_, x) => pool.render({ z: 4, x, y: 0 }, undefined, signal));
   assert.deepEqual(workers.map(w => w.posted.length), [2, 2]);
@@ -82,6 +110,7 @@ test('Mercator tiles start in pairs and refill up to four on the same desktop wo
 test('a projected tile in flight keeps the worker at two jobs', async () => {
   workers.length = 0;
   const pool = new TileWorker(1);
+  pool.prepare(false);
   const [worker] = workers;
   const signal = new AbortController().signal;
   const projected = pool.render({ z: 4, x: 0, y: 0 }, { projjson: {} }, signal);
@@ -97,6 +126,7 @@ test('a projected tile in flight keeps the worker at two jobs', async () => {
 test('cancelled images do not increase desktop concurrency', async () => {
   workers.length = 0;
   const pool = new TileWorker(1);
+  pool.prepare(false);
   const [worker] = workers;
   const controller = new AbortController();
   const first = pool.render({ z: 4, x: 0, y: 0 }, undefined, controller.signal);

@@ -16,6 +16,23 @@ For a WebGL reference, run `pnpm --filter demo-browser dev` and open `/replay/` 
 
 Chrome with GL JS 6.15.0 at DPR 1 on 16419e4 gave 0.00 px worst centroid error across 36 frames and at most two differing pixels per frame.
 
+## Zoom with label fades
+
+A local Chrome comparison used MapLibre GL JS 6.15.0 and two Wasm builds with the same JS host. The baseline used the Rust code at `65bebb19`. The second build kept the previous fade targets during continuous zoom for up to one fade duration and shortened fades on zoom-out. Collision checks and feature queries still use the current view. Partial frames bypass the hold so newly delivered resources can appear immediately.
+
+The comparison used the Bright fixture described below. Warm the three views at zoom 16.4, 14.1 and 15.25, waiting for idle at each. Replay the zoom phase of `trajectory(steps, 512)` with 180 ms symbol fades. Advance the GL JS clock with `setNow` and pass the same timestamp to `MapSession.render` at 60 Hz. Compare each rendered frame before advancing the clock. No resources were outstanding during the measured motion.
+
+Each cell gives the mean and worst percentage of pixels where any RGB channel differed from GL JS by more than 16 levels. These measurements include all layers.
+
+| Steps | DPR | Baseline mean / worst | Updated mean / worst |
+| ---: | ---: | ---: | ---: |
+| 32 | 1 | 2.26% / 4.67% | 0.18% / 1.06% |
+| 60 | 1 | 2.24% / 6.80% | 0.39% / 2.21% |
+| 120 | 1 | 1.33% / 4.48% | 0.46% / 2.69% |
+| 60 | 2 | 2.08% / 5.92% | 0.43% / 2.27% |
+
+After another 18 frames at zoom 15.25, both Wasm builds produced identical RGBA pixels in each run. The comparison measures agreement with GL JS under a controlled clock. It does not measure initial load time or display latency.
+
 ## Timing
 
 With the render fixtures available as for `pnpm bench`, run `pnpm bench:continuous`. Each style has one warm-up and five measured runs with a fresh renderer per run. Each run primes the initial view before sampling 60 frames per phase at 512², DPR 1. Local resources are cached and missing Open Sans Regular and Italic stacks use Noto Sans Regular. Each JSON line contains nearest-rank wall time percentiles for renderView and the style-wide peak WASM linear memory in bytes. Worker messaging, network and screen presentation are outside the measurement.
@@ -30,3 +47,36 @@ One local run on macOS arm64, Node 26.13, WASM SIMD, 16419e4 (ms). These are obs
 | Basic | Pan | 0.66 | 0.80 | 0.87 | 10.56 |
 | Basic | Zoom | 0.73 | 1.78 | 3.40 | 10.56 |
 | Basic | Rotate | 0.77 | 0.92 | 1.34 | 10.56 |
+
+## Browser demo startup
+
+The default two-pane demo compares native GL JS with a continuous Wasm view. A local Chrome check held Wasm compilation open and used a GeoJSON point served from the same origin. Previously both panes waited and the demo started four render workers on desktop. With independent startup, GL JS requested the point and finished drawing while Wasm was still pending. The demo started one render worker for the continuous view. Switching that pane to tiles started a second worker and switching back reused the first. These counts exclude GL JS's own workers.
+
+A separate single-pane check allowed one view request into the worker and held all further draws. The local vector source used TileJSON, a single point tile and a text layer displaying A. With `glyphs=late` in the URL hash, only TileJSON was requested during the 250 ms observation window. With the default `overlapGlyphs` setting in the demo, the worker also requested the tile and the Test font range 0–255 before the second view. A redraw is still necessary to display the results.
+
+## Chrome session replay
+
+Run `pnpm bench:browser` after the setup above and `pnpm fixtures`. Install Chrome or set `CHROME` to a Chromium executable. The runner starts a loopback Vite server and prints one JSON line per pixel ratio. Use `node examples/browser/replay/run-experience.mjs --markdown` for the table in the Benchmark job summary. That job runs the browser check on the proposed merge only. Compare runs on the same machine and Chrome version. Timing, memory and symbol counts are observations without thresholds.
+
+The fixture is Berlin Bright at zoom 15.25 on a 512 × 512 CSS pixel canvas. Each pixel ratio gets a new page. A queryable MapSession draws on the main thread with progressive loading and a 180 ms symbol fade. Requests use local HTTP with a minimum delay of 20 ms, 60 ms for the southeast tile and 90 ms for glyphs. Both densities use the 1× sprite sheet. Missing Open Sans Regular and Italic stacks and the missing Semibold 7680–7935 range use Noto Sans Regular.
+
+- `setup` covers Wasm fetch and compilation plus style fetch and parsing. The [map experience](../issues/map-experience-metrics.md) clock starts when attaching the canvas and submitting the first view. Loading runs through `attachMapCanvas` so that a paused animation clock does not gate resource discovery. First map paint excludes solid backgrounds. The first text query counts the first draw started after a glyph response with a hit in a text-only symbol layer. This excludes boxes reserved before any glyphs arrive. A hit can still precede visible text during a fade. Complete requires all resources and fades to settle. Times end at canvas upload and exclude compositor and display latency.
+- `firstGlyphRequest` records the first call to the glyph loader relative to the same start. `firstGlyphResponse` records the first completed glyph download. `frames` counts accepted frames through the end of the initial fade. `drawMs` sums elapsed time from render to canvas upload for those frames, excluding subsequent readback and queries.
+- Each motion samples 60 submissions on animation frames. Times include submission, rendering and canvas upload. The nearest-rank p99 is the maximum of 60 samples. Overrun sums draw time beyond 1/60 s. Missed refreshes are estimated by rounding consecutive animation timestamps to 60 Hz intervals, including the interval after the last draw. This estimate depends on actual refresh rate and host load.
+- A separate replay compares every canvas pixel to the submitted RGBA during loading and 12 samples per motion. Blank maps after first paint, missing labels, stale pixels and failed loads fail the check. During stationary loading, count each unique symbol key shown, withdrawn, or seen again after withdrawal. A permanent withdrawal can reflect collision resolution as more tiles arrive. A return flags potential flicker. Queries cannot detect changes of opacity or anchor within one key.
+- Peak memory is the Wasm linear memory capacity of the timing session. At DPR 2 a subsequent 1440 × 800 view at zoom 16 pans with pixel snapping and crosses the former 16 MiB frame retention limit. The second measurement includes that pan. Both measurements exclude the JS heap, canvas and browser processes.
+
+### Background reuse during loading
+
+With feature queries enabled, a stationary draw can share the pixels and immutable query layers below the first symbol while glyphs arrive and labels fade. The 16 MiB pixel limit still applies. Symbols and later overlays get fresh query records.
+
+This local Chrome comparison used the loading phase above with both Wasm modules compiled in advance. Each sample started a new session. At each DPR, the two builds alternated for one warm-up pair and ten measured pairs. The table gives median times in milliseconds. Both builds included the zoom changes above and fetched ten resources totaling 1,849,855 bytes.
+
+| DPR | Background reuse with queries | First map | First text query | Complete | Cumulative draw time |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| 1 | Off | 28.8 | 121.6 | 313.2 | 57.1 |
+| 1 | On | 28.4 | 118.2 | 309.8 | 29.3 |
+| 2 | Off | 37.9 | 130.5 | 323.1 | 123.9 |
+| 2 | On | 35.6 | 126.4 | 316.6 | 55.2 |
+
+These measurements predate the reserved text boxes on main. The main saving was draw time after the first map appeared. First paint varied with resource delivery and Wasm warm-up. Reloading the page and recompiling for each sample gave inconsistent first-paint results at DPR 2. A separate replay delivered the four glyph ranges one at a time on a fixed clock. Both builds produced identical RGBA pixels, ordered feature keys and loading and redraw flags across 26 frames at each DPR.

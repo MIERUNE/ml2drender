@@ -65,7 +65,7 @@ test('continuous views stay at full scale and skip intermediate cameras while bu
   assert.equal(next, undefined);
   worker.onInvalidate!();
   worker.onInvalidate!();
-  runFrame();
+  assert.equal(next, undefined, 'resource arrivals do not depend on the animation clock');
   await Promise.resolve();
   assert.deepEqual(views.map(v => v.zoom), [4, 4.1, 4.4, 4.4, 4.4]);
   finish!();
