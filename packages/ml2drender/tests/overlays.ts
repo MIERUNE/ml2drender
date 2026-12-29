@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import type { Backend } from '../src/api.ts';
+import type { Backend, StyleValidator } from '../src/api.ts';
 import type { InitOptions, MapOverlay, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
 import { composeStyle, recoverOverlays, validateOverlays } from '../src/overlays.ts';
 import { createSession } from '../src/session.ts';
@@ -66,12 +66,12 @@ function checkReuse() {
   assert.deepEqual(planEdits(before, after)!.map(edit => edit.type), ['paint']);
 
   const checked: string[] = [];
-  const backend = { validateOverlay: (json: string) => { checked.push(json); } } as Backend;
-  validateOverlays(backend, snapshot([overlay('c', 3), overlay('a', 2), overlay('b', 1)], second), second);
+  const validator: StyleValidator = { validateOverlay: (json: string) => { checked.push(json); }, validateStyle: () => {} };
+  validateOverlays(validator, snapshot([overlay('c', 3), overlay('a', 2), overlay('b', 1)], second), second);
   assert.equal(checked.length, 1, 'only the added overlay is checked');
 
   // Non-style backend failures (e.g. Wasm traps) must propagate instead of recovering the scope.
-  const trapping = { validateOverlay: () => { throw new Error('wasm trap'); } } as unknown as Backend;
+  const trapping: StyleValidator = { validateOverlay: () => { throw new Error('wasm trap'); }, validateStyle: () => {} };
   assert.throws(() => recoverOverlays(trapping, snapshot([overlay('a', 1)])), /wasm trap/);
 }
 
