@@ -18,8 +18,14 @@ mod cache_profile;
 mod camera;
 mod draw_view;
 mod edits;
+mod export;
 mod failures;
+mod feature_state;
+use export::union;
 pub use failures::ResourceFailure;
+#[cfg(test)]
+use feature_state::feature_states_eq;
+use feature_state::{FeatureStateKey, MAX_DIRTY_STATES};
 #[cfg(test)]
 mod frame_bench;
 mod frame_cache;
@@ -41,7 +47,9 @@ mod projection;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod proptests;
 mod query;
+mod raster_fades;
 mod render;
+use raster_fades::RasterFades;
 mod retained;
 #[cfg(feature = "scene-capture")]
 mod scene;
@@ -282,228 +290,6 @@ impl ActiveProjection {
     }
 }
 
-struct ActiveRasterFade {
-    parent_id: TileId,
-    parent_tex: Rc<image::Texture>,
-    started_ms: f64,
-    end_ms: f64,
-}
-
-struct DepartingRaster {
-    tile: RenderTile,
-    parent: TileId,
-    started_ms: f64,
-}
-
-#[derive(Default)]
-struct RasterHistory {
-    /// Only the previous draw can supply outgoing tiles. A cached tile may
-    /// belong to an unrelated view, or to a different copy of the world.
-    visible: hash::HashSet<(TileId, i32)>,
-    departing: Vec<DepartingRaster>,
-    drawn: bool,
-}
-
-#[derive(Default)]
-struct RasterFades {
-    rendered: HashMap<usize, RasterHistory>,
-    /// Active child-over-parent crossfades (`(layer_index, child_tile) -> fade`).
-    active: HashMap<(usize, TileId), ActiveRasterFade>,
-    /// Whether any raster tile drawn in the current frame is still fading (`t < 1.0`).
-    pending: bool,
-}
-
-impl RasterFades {
-    // Raster fades use draw indices to look up their source in prune().
-    fn reorder(&mut self, destination: &[usize], len: usize) {
-        self.rendered = std::mem::take(&mut self.rendered)
-            .into_iter()
-            .filter_map(|(layer, ids)| (destination[layer] < len).then_some((destination[layer], ids)))
-            .collect();
-        self.active = std::mem::take(&mut self.active)
-            .into_iter()
-            .filter_map(|((layer, tile), fade)| {
-                (destination[layer] < len).then_some(((destination[layer], tile), fade))
-            })
-            .collect();
-    }
-
-    /// Follow layers kept by a replacement style. Drop history for tiles their sources no longer hold.
-    fn remap(&mut self, layers: &HashMap<usize, usize>, style: &style::Style, sources: &HashMap<String, Source>) {
-        let held = |layer: usize, id: &TileId| {
-            let source = style.layers.get(layer).and_then(|l| sources.get(l.source()?));
-            source.is_some_and(|s| matches!(s.tiles.get(id), Some(Some(TileData::Raster(_)))))
-        };
-        self.rendered = std::mem::take(&mut self.rendered)
-            .into_iter()
-            .filter_map(|(layer, mut history)| {
-                let layer = *layers.get(&layer)?;
-                history.visible.retain(|(id, _)| held(layer, id));
-                history.departing.retain(|d| held(layer, &d.tile.canonical) && held(layer, &d.parent));
-                Some((layer, history))
-            })
-            .collect();
-        self.active = std::mem::take(&mut self.active)
-            .into_iter()
-            .filter_map(|((layer, id), fade)| {
-                let layer = *layers.get(&layer)?;
-                held(layer, &id).then_some(((layer, id), fade))
-            })
-            .collect();
-    }
-
-    fn resolve_fades(
-        &mut self,
-        layer: usize,
-        resolved: &mut Vec<(RenderTile, TileId)>,
-        src: &Source,
-        duration_ms: f64,
-        now_ms: f64,
-        clock: u64,
-    ) -> HashMap<TileId, ParentFade> {
-        let min_z = match &src.data {
-            Data::Tiled(tj) => tj.minzoom,
-            _ => 0,
-        };
-        let duration_ok = duration_ms.is_finite() && duration_ms > 0.0;
-        let mut out = HashMap::default();
-        let history = self.rendered.entry(layer).or_default();
-        history.drawn = true;
-        let mut visible = hash::HashSet::default();
-        visible.reserve(resolved.len());
-
-        for &(tile, data_id) in resolved.iter() {
-            if !matches!(src.tiles.get(&data_id), Some(Some(TileData::Raster(_)))) {
-                continue;
-            }
-            visible.insert((data_id, tile.wrap));
-            if out.contains_key(&data_id) {
-                continue;
-            }
-            let key = (layer, data_id);
-            if !duration_ok {
-                self.active.remove(&key);
-                continue;
-            }
-            if let Some(fade) = self.active.get_mut(&key) {
-                let t = ((now_ms - fade.started_ms) / duration_ms).clamp(0.0, 1.0);
-                if t < 1.0 {
-                    fade.end_ms = fade.started_ms + duration_ms;
-                    self.pending = true;
-                    out.insert(
-                        data_id,
-                        ParentFade { parent_id: fade.parent_id, tex: Rc::clone(&fade.parent_tex), t: t as f32 },
-                    );
-                } else {
-                    self.active.remove(&key);
-                }
-                continue;
-            }
-            if history.visible.contains(&(data_id, tile.wrap)) {
-                continue;
-            }
-            if let Some((parent_id, parent_tex)) = (min_z..data_id.z).rev().find_map(|z| {
-                let p = data_id.parent_at(z);
-                if !history.visible.contains(&(p, tile.wrap)) {
-                    return None;
-                }
-                match src.tiles.get(&p) {
-                    Some(Some(TileData::Raster(tex))) => Some((p, Rc::clone(tex))),
-                    _ => None,
-                }
-            }) {
-                // A reversal starts at the current mixture, even if a child
-                // comes back before it has finished fading out.
-                let started_ms = history
-                    .departing
-                    .iter()
-                    .find(|d| d.tile.canonical == data_id && d.tile.wrap == tile.wrap && d.parent == parent_id)
-                    .map_or(now_ms, |d| reverse_fade(d.started_ms, now_ms, duration_ms));
-                if now_ms >= started_ms + duration_ms {
-                    continue;
-                }
-                self.active.insert(
-                    key,
-                    ActiveRasterFade {
-                        parent_id,
-                        parent_tex: Rc::clone(&parent_tex),
-                        started_ms,
-                        end_ms: started_ms + duration_ms,
-                    },
-                );
-                self.pending = true;
-                out.insert(
-                    data_id,
-                    ParentFade { parent_id, tex: parent_tex, t: ((now_ms - started_ms) / duration_ms) as f32 },
-                );
-            }
-        }
-
-        // Zooming out keeps the finer quad as the base of the blend. The
-        // existing mixed-zoom masks let the parent fill uncovered regions.
-        if duration_ok {
-            for &(child, wrap) in history.visible.difference(&visible) {
-                let parent = (child.z.saturating_sub(2)..child.z)
-                    .rev()
-                    .map(|z| child.parent_at(z))
-                    .find(|&p| visible.contains(&(p, wrap)) && !out.contains_key(&p));
-                let Some(parent) = parent else { continue };
-                let started_ms = self
-                    .active
-                    .remove(&(layer, child))
-                    .filter(|f| f.parent_id == parent)
-                    .map_or(now_ms, |f| reverse_fade(f.started_ms, now_ms, duration_ms));
-                let tile = RenderTile { canonical: child, overscaled_z: child.z, wrap };
-                history.departing.push(DepartingRaster { tile, parent, started_ms });
-            }
-        }
-        history.departing.retain(|d| {
-            let child = d.tile.canonical;
-            if !duration_ok
-                || !visible.contains(&(d.parent, d.tile.wrap))
-                || visible.contains(&(child, d.tile.wrap))
-                || now_ms >= d.started_ms + duration_ms
-                || !matches!(src.tiles.get(&child), Some(Some(TileData::Raster(_))))
-            {
-                return false;
-            }
-            let Some(Some(TileData::Raster(tex))) = src.tiles.get(&d.parent) else { return false };
-            let weight = (1. - (now_ms - d.started_ms) / duration_ms).clamp(0., 1.);
-            stamp(&mut src.last_used.borrow_mut(), child, clock);
-            resolved.push((d.tile, child));
-            out.insert(child, ParentFade { parent_id: d.parent, tex: Rc::clone(tex), t: weight as f32 });
-            self.pending = true;
-            true
-        });
-        history.visible = visible;
-        out
-    }
-
-    fn prune(&mut self, now_ms: f64, style: &style::Style, sources: &HashMap<String, Source>) {
-        self.active.retain(|&(layer, id), fade| {
-            now_ms < fade.end_ms
-                && self.rendered.get(&layer).is_some_and(|history| history.drawn)
-                && style
-                    .layers
-                    .get(layer)
-                    .and_then(|l| l.source())
-                    .and_then(|s| sources.get(s))
-                    .is_some_and(|src| src.tiles.contains_key(&id))
-        });
-        self.rendered.retain(|&layer, history| {
-            let Some(src) = style.layers.get(layer).and_then(|l| l.source()).and_then(|s| sources.get(s)) else {
-                return false;
-            };
-            history.visible.retain(|(id, _)| src.tiles.contains_key(id));
-            std::mem::take(&mut history.drawn) && !history.visible.is_empty()
-        });
-    }
-}
-
-fn reverse_fade(started_ms: f64, now_ms: f64, duration_ms: f64) -> f64 {
-    now_ms - (duration_ms - (now_ms - started_ms)).clamp(0., duration_ms)
-}
-
 // Counts the renderers that share a Wasm heap. An output reserved while others
 // load or draw adds to their peak, so only a lone renderer reserves one.
 // Native hosts can move a renderer between threads, which this cannot follow.
@@ -717,179 +503,6 @@ pub struct Renderer {
     feature_state_revision: u32,
 }
 
-fn layer_feature_states_eq(
-    a: &HashMap<String, std::sync::Arc<expression::Object>>,
-    b: &HashMap<String, std::sync::Arc<expression::Object>>,
-) -> bool {
-    a.len() == b.len() && a.iter().all(|(id, obj)| b.get(id).is_some_and(|other| obj.cache_eq(other)))
-}
-
-fn feature_states_eq(a: &render::FeatureStates, b: &render::FeatureStates) -> bool {
-    a.len() == b.len()
-        && a.iter().all(|(src, sa)| {
-            b.get(src).is_some_and(|sb| {
-                layer_feature_states_eq(&sa.geojson, &sb.geojson)
-                    && sa.layers.len() == sb.layers.len()
-                    && sa
-                        .layers
-                        .iter()
-                        .all(|(l, ma)| sb.layers.get(l).is_some_and(|mb| layer_feature_states_eq(ma, mb)))
-            })
-        })
-}
-
-/// Source, source layer and feature ID.
-type FeatureStateKey = (String, Option<String>, String);
-
-/// More changed features than this redraw the whole frame.
-const MAX_DIRTY_STATES: usize = 8;
-
-/// Remove one property of a feature's state, or all of them without `key`, and what is then empty.
-fn remove_feature_state_entry(
-    states: &mut render::FeatureStates,
-    source: &str,
-    source_layer: Option<&str>,
-    id: &str,
-    key: Option<&str>,
-) {
-    let Some(src) = states.get_mut(source) else { return };
-    let map = match source_layer {
-        None => Some(&mut src.geojson),
-        Some(layer) => src.layers.get_mut(layer),
-    };
-    if let Some(map) = map
-        && let Some(obj) = map.get_mut(id)
-    {
-        if let Some(key) = key.filter(|_| obj.len() > 1) {
-            std::sync::Arc::make_mut(obj).remove(key);
-        } else if key.is_none_or(|key| obj.contains_key(key)) {
-            map.remove(id);
-        }
-    }
-    src.layers.retain(|_, m| !m.is_empty());
-    if src.is_empty() {
-        states.remove(source);
-    }
-}
-
-fn diff_feature_states(
-    a: &render::FeatureStates,
-    b: &render::FeatureStates,
-    limit: usize,
-) -> Option<Vec<FeatureStateKey>> {
-    let mut out = Vec::new();
-    let mut push_map_diff = |src: &str,
-                             layer: Option<&str>,
-                             ma: Option<&HashMap<String, std::sync::Arc<expression::Object>>>,
-                             mb: Option<&HashMap<String, std::sync::Arc<expression::Object>>>|
-     -> bool {
-        if let Some(ma) = ma {
-            for (id, obj) in ma {
-                if !mb.and_then(|m| m.get(id)).is_some_and(|other| obj.cache_eq(other)) {
-                    if out.len() >= limit {
-                        return false;
-                    }
-                    out.push((src.to_owned(), layer.map(str::to_owned), id.clone()));
-                }
-            }
-        }
-        if let Some(mb) = mb {
-            for id in mb.keys() {
-                if ma.is_none_or(|m| !m.contains_key(id)) {
-                    if out.len() >= limit {
-                        return false;
-                    }
-                    out.push((src.to_owned(), layer.map(str::to_owned), id.clone()));
-                }
-            }
-        }
-        true
-    };
-    for (src, sa) in a {
-        let sb = b.get(src);
-        if !push_map_diff(src, None, Some(&sa.geojson), sb.map(|s| &s.geojson)) {
-            return None;
-        }
-        for (layer, ma) in &sa.layers {
-            if !push_map_diff(src, Some(layer), Some(ma), sb.and_then(|s| s.layers.get(layer))) {
-                return None;
-            }
-        }
-        if let Some(sb) = sb {
-            for (layer, mb) in &sb.layers {
-                if !sa.layers.contains_key(layer) && !push_map_diff(src, Some(layer), None, Some(mb)) {
-                    return None;
-                }
-            }
-        }
-    }
-    for (src, sb) in b {
-        if a.contains_key(src) {
-            continue;
-        }
-        if !push_map_diff(src, None, None, Some(&sb.geojson)) {
-            return None;
-        }
-        for (layer, mb) in &sb.layers {
-            if !push_map_diff(src, Some(layer), None, Some(mb)) {
-                return None;
-            }
-        }
-    }
-    Some(out)
-}
-
-fn json_feature_id_key(id: Option<&J>) -> Option<String> {
-    match id? {
-        J::String(s) => Some(s.clone()),
-        J::Number(n) => n
-            .as_u64()
-            .map(|u| u.to_string())
-            .or_else(|| n.as_i64().map(|i| i.to_string()))
-            .or_else(|| n.as_f64().filter(|x| x.is_finite()).map(expression::js::number_to_string)),
-        _ => None,
-    }
-}
-
-fn parse_feature_states(json: &str) -> Result<Vec<J>, Error> {
-    match serde_json::from_str(json).map_err(|e| Error::Style(format!("feature state: {e}")))? {
-        J::Array(entries) => Ok(entries),
-        _ => Err(Error::Style("feature state must be a JSON array".into())),
-    }
-}
-
-struct FeatureStateEntry<'a> {
-    source: &'a str,
-    layer: Option<&'a str>,
-    id: String,
-    state: Option<std::sync::Arc<expression::Object>>,
-}
-
-impl<'a> FeatureStateEntry<'a> {
-    fn parse(entry: &'a J) -> Result<Self, Error> {
-        let source = entry["source"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::Style("feature state entry requires a non-empty string source".into()))?;
-        let layer = match entry.get("sourceLayer") {
-            None | Some(J::Null) => None,
-            Some(J::String(s)) => Some(s.as_str()),
-            _ => return Err(Error::Style("feature state sourceLayer must be a string".into())),
-        };
-        let id = json_feature_id_key(entry.get("id"))
-            .ok_or_else(|| Error::Style("feature state entry requires a string or finite number id".into()))?;
-        let state = match entry.get("state") {
-            Some(J::Null) => None,
-            Some(value @ J::Object(_)) => {
-                let expression::Value::Object(obj) = expression::Value::from_json(value) else { unreachable!() };
-                Some(obj)
-            }
-            _ => return Err(Error::Style("feature state entry requires a state object".into())),
-        };
-        Ok(Self { source, layer, id, state })
-    }
-}
-
 /// `getCoordinatesCenterTileID`: the tile an image source is drawn in, and its corners in
 /// that tile's units (rounded, like MapLibre).
 fn image_tile(coordinates: &[[f64; 2]; 4], identity: bool) -> Option<(TileId, [[f64; 2]; 4])> {
@@ -981,27 +594,6 @@ pub(crate) fn sort_cold_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> st
         }
         order[cur] = cur;
     }
-}
-
-/// The union of polygon rings (MVT orientation: outer rings positive in y-down coordinates, holes
-/// negative): its polygons, each an outer ring and its holes, closed, in the same orientation.
-fn union(rings: Vec<Vec<[f64; 2]>>) -> Vec<Vec<Vec<[f64; 2]>>> {
-    use i_overlay::core::fill_rule::FillRule;
-    use i_overlay::float::simplify::SimplifyShape;
-    let open: Vec<Vec<[f64; 2]>> = rings
-        .into_iter()
-        .map(|mut r| {
-            if r.len() > 1 && r[0] == r[r.len() - 1] {
-                r.pop();
-            }
-            r
-        })
-        .collect();
-    let mut shapes = open.simplify_shape(FillRule::NonZero);
-    for r in shapes.iter_mut().flatten() {
-        r.push(r[0]);
-    }
-    shapes
 }
 
 /// A parsed style and its inline GeoJSON indexes, reusable by multiple renderers
@@ -1357,7 +949,9 @@ impl Renderer {
 
     /// Replace the style from a precompiled handle, reusing compatible cached resources.
     pub fn set_compiled_style(&mut self, compiled: &CompiledStyle) {
-        if self.style.sprites != compiled.style.sprites {
+        let sprites_changed = self.style.sprites != compiled.style.sprites;
+        let glyphs_changed = self.style.glyphs != compiled.style.glyphs;
+        if sprites_changed {
             // Match sync_pixel_ratio. An empty projected view leaves the
             // previous resource density active until the next usable camera.
             let cache = self.sprites.cache();
@@ -1402,9 +996,18 @@ impl Renderer {
         self.glyph_urls.get_mut().clear();
         *self.glyph_plan.get_mut() = None;
         self.requested.get_mut().clear();
-        self.fades = None;
+        let mut symbol_fades = self.fades.take();
         let mut raster_fades = self.raster_fades.take();
         let mut transitions = std::mem::take(&mut self.paint_transitions);
+        let zoom = self.view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
+        let same_projection = self.style.globeness_with_state(zoom, self.global_state.as_ref())
+            == compiled.style.globeness_with_state(zoom, self.global_state.as_ref())
+            && self.style.is_identity_with_state(zoom, self.global_state.as_ref())
+                == compiled.style.is_identity_with_state(zoom, self.global_state.as_ref());
+        if sprites_changed || glyphs_changed || !same_projection {
+            symbol_fades = None;
+        }
+        let mut matched_layers: Option<HashMap<usize, usize>> = None;
         if transitions.clocked() {
             let ctx = self.eval_context(self.transform.zoom);
             let (layers, changes) = transition::style_changes(&self.style, &compiled.style, &ctx);
@@ -1420,10 +1023,33 @@ impl Renderer {
             transitions.replace_atmosphere(previous, next, compiled.style.transition, None, |a, b| {
                 a.evaluate(&ctx).structural_eq(&b.evaluate(&ctx))
             });
+            matched_layers = Some(layers);
         } else {
             transitions.settle();
             raster_fades = None;
         }
+        if let Some(fades) = &mut symbol_fades {
+            let ctx = self.eval_context(self.transform.zoom);
+            let layers = matched_layers.unwrap_or_else(|| {
+                let mut prev: HashMap<&str, &style::Layer> = HashMap::default();
+                for layer in &self.style.layers {
+                    prev.insert(layer.id(), layer);
+                }
+                let mut map = HashMap::default();
+                for layer in &compiled.style.layers {
+                    let Some(&before) = prev.get(layer.id()) else { continue };
+                    if before.layer_type() == layer.layer_type()
+                        && before.source() == layer.source()
+                        && before.source_layer() == layer.source_layer()
+                    {
+                        map.insert(before.index, layer.index);
+                    }
+                }
+                map
+            });
+            fades.remap(&self.style, &compiled.style, &layers, &retained_sources, &ctx);
+        }
+        self.fades = symbol_fades;
         self.paint_transitions = transitions;
         self.raster_fades = raster_fades;
         self.style = compiled.style.clone();
@@ -1637,7 +1263,7 @@ impl Renderer {
         // Snapped lines cost more to draw. Keep the exact view if no pixels could be reused.
         let reusable = || {
             let stop = self.scrollable_layers(view.zoom, true)?;
-            (stop == self.style.layers.len() || self.can_keep_background()).then_some(pan)
+            (stop == self.style.layers.len() || self.can_keep_background(true)).then_some(pan)
         };
         let fits = Self::fits_retained((w * ratio).round() as usize, (h * ratio).round() as usize);
         self.set_view_inner(view, if valid && fits { reusable() } else { None });
@@ -1702,7 +1328,7 @@ impl Renderer {
                 {
                     let _ = self.try_scroll_blit(rf, scroll);
                 }
-            } else if self.can_keep_background()
+            } else if self.can_keep_background(self.pixel_pan.is_some())
                 && (self.fades.is_some() || self.raster_fades.is_some())
                 && self.can_retain_pixels(
                     (view.width as f64 * view.pixel_ratio).round() as usize,
@@ -1850,186 +1476,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// Merge `state` properties into the `feature-state` of `(source, source_layer, id)`.
-    /// Mirrors MapLibre GL JS's `setFeatureState`: existing keys not in `state` are preserved.
-    pub fn set_feature_state(
-        &mut self,
-        source: &str,
-        source_layer: Option<&str>,
-        id: &str,
-        state: &expression::Object,
-    ) {
-        if state.is_empty() {
-            return;
-        }
-        let already_same = self
-            .feature_states
-            .get(source)
-            .and_then(|s| s.map_for(source_layer))
-            .and_then(|m| m.get(id))
-            .is_some_and(|prev| !state.iter().any(|(k, v)| !prev.get(k).is_some_and(|pv| pv.cache_eq(v))));
-        if already_same {
-            return;
-        }
-        self.advance_feature_state();
-        let changed = [(source.to_owned(), source_layer.map(str::to_owned), id.to_owned())];
-        self.edit_feature_states(Some(&changed), |states| {
-            let entry = states
-                .entry(source.to_owned())
-                .or_default()
-                .map_for_mut(source_layer)
-                .entry(id.to_owned())
-                .or_insert_with(|| std::sync::Arc::new(expression::Object::new()));
-            let obj = std::sync::Arc::make_mut(entry);
-            for (k, v) in state.iter() {
-                obj.insert(k.to_owned(), v.clone());
-            }
-        });
-    }
-
-    /// Remove `feature-state` entries matching `(source, source_layer, id, key)`, mirroring
-    /// MapLibre GL JS's `removeFeatureState`.
-    pub fn remove_feature_state(
-        &mut self,
-        source: &str,
-        source_layer: Option<&str>,
-        id: Option<&str>,
-        key: Option<&str>,
-    ) {
-        self.advance_feature_state();
-        let Some(src) = self.feature_states.get(source) else { return };
-        match (source_layer, id) {
-            (None, None) => self.edit_feature_states(None, |states| {
-                states.remove(source);
-            }),
-            (Some(layer), None) => {
-                if src.layers.contains_key(layer) {
-                    self.edit_feature_states(None, |states| {
-                        let src = states.get_mut(source).unwrap();
-                        src.layers.remove(layer);
-                        if src.is_empty() {
-                            states.remove(source);
-                        }
-                    });
-                }
-            }
-            (layer, Some(id)) => {
-                let state = src.map_for(layer).and_then(|m| m.get(id));
-                if state.is_some_and(|obj| key.is_none_or(|k| obj.contains_key(k))) {
-                    let changed = [(source.to_owned(), layer.map(str::to_owned), id.to_owned())];
-                    self.edit_feature_states(Some(&changed), |states| {
-                        remove_feature_state_entry(states, source, layer, id, key);
-                    });
-                }
-            }
-        }
-    }
-
-    /// Clear all `feature-state` overrides.
-    pub fn clear_feature_states(&mut self) {
-        self.advance_feature_state();
-        if !self.feature_states.is_empty() {
-            let diff = self
-                .retained_frame
-                .is_some()
-                .then(|| diff_feature_states(&self.feature_states, &HashMap::default(), MAX_DIRTY_STATES))
-                .flatten();
-            self.edit_feature_states(diff.as_deref(), |states| states.clear());
-        }
-    }
-
-    /// Replace all `feature-state` overrides from a JSON array of
-    /// `{ "source": string, "sourceLayer"?: string, "id": string | number, "state": object }`
-    /// entries. `None` or empty string clears all feature states.
-    pub fn set_feature_states_json(&mut self, json: Option<&str>) -> Result<(), Error> {
-        let Some(json) = json.filter(|s| !s.is_empty()) else {
-            self.clear_feature_states();
-            return Ok(());
-        };
-        if self.feature_states_json.as_deref() == Some(json) {
-            return Ok(());
-        }
-        let entries = parse_feature_states(json)?;
-        let mut next: render::FeatureStates = HashMap::default();
-        for entry in &entries {
-            let FeatureStateEntry { source, layer, id, state } = FeatureStateEntry::parse(entry)?;
-            let state = state.ok_or_else(|| Error::Style("feature state entry requires a state object".into()))?;
-            next.entry(source.to_owned())
-                .or_default()
-                .map_for_mut(layer)
-                .entry(id)
-                .and_modify(|target| {
-                    let obj = std::sync::Arc::make_mut(target);
-                    for (k, v) in state.iter() {
-                        obj.insert(k.clone(), v.clone());
-                    }
-                })
-                .or_insert(state);
-        }
-        if self.retained_frame.is_some() {
-            let diff = diff_feature_states(&self.feature_states, &next, MAX_DIRTY_STATES);
-            if diff.as_ref().is_none_or(|changed| !changed.is_empty()) {
-                self.edit_feature_states(diff.as_deref(), |states| *states = next);
-            }
-        } else if !feature_states_eq(&self.feature_states, &next) {
-            self.edit_feature_states(None, |states| *states = next);
-        }
-        self.advance_feature_state();
-        self.feature_states_json = Some(json.into());
-        Ok(())
-    }
-
-    fn advance_feature_state(&mut self) {
-        self.feature_states_json = None;
-        // Keep the revision positive across the signed Wasm i32 boundary.
-        self.feature_state_revision = self.feature_state_revision % i32::MAX as u32 + 1;
-    }
-
-    /// Synchronize feature state on one renderer. Base zero replaces the complete selection
-    /// with the array accepted by [Self::set_feature_states_json]. Otherwise each entry replaces
-    /// one feature's entire state, or removes it for an explicit `state: null`.
-    /// Returns the next revision, or zero without making changes if the base is stale.
-    pub fn sync_feature_states_json(&mut self, base: u32, json: &str) -> Result<u32, Error> {
-        if base == 0 {
-            self.set_feature_states_json(Some(json))?;
-        } else if base != self.feature_state_revision {
-            return Ok(0);
-        } else {
-            // Parse the whole patch before touching any live entries.
-            let entries = parse_feature_states(json)?;
-            let changes = entries.iter().map(FeatureStateEntry::parse).collect::<Result<Vec<_>, _>>()?;
-            if entries.is_empty() {
-                return Ok(self.feature_state_revision);
-            }
-            let changed: Vec<FeatureStateKey> = changes
-                .iter()
-                .filter(|FeatureStateEntry { source, layer, id, state }| {
-                    let prev = self.feature_states.get(*source).and_then(|s| s.map_for(*layer)).and_then(|m| m.get(id));
-                    match (prev, state) {
-                        (Some(prev), Some(state)) => !prev.cache_eq(state),
-                        (prev, state) => prev.is_some() != state.is_some(),
-                    }
-                })
-                .map(|c| (c.source.to_owned(), c.layer.map(str::to_owned), c.id.clone()))
-                .take(MAX_DIRTY_STATES + 1)
-                .collect();
-            self.advance_feature_state();
-            if !changed.is_empty() {
-                let few = (changed.len() <= MAX_DIRTY_STATES).then_some(&changed[..]);
-                self.edit_feature_states(few, |states| {
-                    for FeatureStateEntry { source, layer, id, state } in changes {
-                        if let Some(state) = state {
-                            states.entry(source.to_owned()).or_default().map_for_mut(layer).insert(id, state);
-                        } else {
-                            remove_feature_state_entry(states, source, layer, &id, None);
-                        }
-                    }
-                });
-            }
-        }
-        Ok(self.feature_state_revision)
-    }
-
     /// For hosts running overlapping renders on one renderer (each one's `set_view`, `needs`,
     /// `provide` rounds interleaved with the others'): tiles needed or provided from now on are
     /// kept for render `ticket`. Give each render an increasing ticket, set it before each of its
@@ -2122,309 +1568,6 @@ impl Renderer {
     /// Whether the view is a tile of a grid (`View::tiled`, `ProjectedView::tiled`).
     fn tiled(&self) -> bool {
         self.projected.as_ref().map_or(self.view.tiled, ActiveProjection::tiled)
-    }
-
-    /// With a source, `needs()` asks for the data (only) that `export_tile` takes from it; with
-    /// `None`, for what `render` draws. A vector source's tiles keep all their layers from then on.
-    pub fn set_export_source(&mut self, source: Option<&str>) -> Result<(), Error> {
-        if source.is_some() || self.export.is_some() {
-            self.invalidate_frame();
-        }
-        if let Some(id) = source {
-            let src = self.sources.get_mut(id).filter(|s| s.kind.is_exportable());
-            let src = src.ok_or_else(|| Error::Unsupported(format!("no source {id:?} to export")))?;
-            self.output_space = None;
-            if src.enable_all_layers() {
-                // Decoded with the style's layers only.
-                *self.glyph_plan.get_mut() = None;
-            }
-        }
-        self.export = source.map(String::from);
-        Ok(())
-    }
-
-    /// The export source (`set_export_source`) in the projected view, as the source type of the same
-    /// data on the output's grid takes it:
-    /// - vector / GeoJSON: a vector tile (MVT, extent 4096) of its layers as they are (a GeoJSON
-    ///   source's named after it), projected;
-    /// - raster / image: a PNG of the output's size, the source drawn by a raster layer with default
-    ///   paint;
-    /// - raster-dem: a PNG of the output's size, its elevations (interpolated bilinearly) in the
-    ///   `terrarium` encoding.
-    ///
-    /// Keeps the cached tiles of tickets `oldest` and later, like `render_retaining` (0: those of
-    /// the current view).
-    pub fn export_tile(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {
-        let Some(id) = self.export.clone() else { return Err(Error::Unsupported("no export source set".into())) };
-        let Some(ActiveProjection::Projected(_, warp)) = &self.projected else {
-            return Err(Error::Unsupported("export needs a projected view".into()));
-        };
-        let warp = Rc::clone(warp);
-        if !self.needs().is_empty() {
-            return Err(Error::NotReady);
-        }
-        self.evict(oldest);
-        let src = &self.sources[&id];
-        let (w, h) = (warp.size[0] - 2 * warp.margin, warp.size[1] - 2 * warp.margin);
-        match src.kind {
-            SourceKind::Vector | SourceKind::GeoJson if warp.is_empty() => Ok(vec![]),
-            SourceKind::Vector | SourceKind::GeoJson => Ok(self.export_vector(&id, src, &warp)),
-            _ if warp.is_empty() => encode_png(&vec![0; w * h * 4], w as u32, h as u32),
-            SourceKind::RasterDem => {
-                let rgba = crop(self.export_dem(src, &warp), warp.size[0], warp.margin);
-                encode_png(&rgba, w as u32, h as u32)
-            }
-            _ => {
-                // The Mercator picture of the source, warped.
-                let t = &self.transform;
-                let [mw, mh] = t.pixel_size();
-                let mut picture = render::raster::Target::new(mw, mh);
-                let ctx = self.ctx();
-                let params = render::raster_layer::RasterParams::default_paint();
-                self.draw_raster(&mut picture, &params, &ctx, src, 0, None);
-                let mut out = render::raster::Target::new(warp.size[0], warp.size[1]);
-                warp.composite(&mut picture, t, &mut out);
-                encode_png(&crop(out.into_unpremultiplied(), warp.size[0], warp.margin), w as u32, h as u32)
-            }
-        }
-    }
-
-    /// Terrarium-encoded RGBA of the raster-dem source `src` at each pixel of `warp` (margins
-    /// included); elevation 0 off the map.
-    fn export_dem(&self, src: &Source, warp: &reproject::Warp) -> Vec<u8> {
-        let resolved = self.resolve(src).0;
-        let dems = self.backfilled_dems(src, &resolved);
-        // Highest zoom first, for the fallback parents of missing tiles.
-        let mut order: Vec<usize> = (0..resolved.len()).filter(|&i| dems[i].is_some()).collect();
-        sort_usize_by(&mut order, |a, b| resolved[b].0.canonical.z.cmp(&resolved[a].0.canonical.z));
-        let mut rgba = Vec::with_capacity(warp.size[0] * warp.size[1] * 4);
-        let mut last = 0;
-        for m in warp.pixel_world() {
-            let mut elevation = 0.0;
-            if m[0].is_finite() {
-                // Usually the tile of the previous pixel.
-                let found = std::iter::once(last).chain(0..order.len()).filter(|&k| k < order.len()).find_map(|k| {
-                    let t = resolved[order[k]].0;
-                    let n = (1u64 << t.canonical.z) as f64;
-                    let (x, y) =
-                        ((m[0] * n - t.wrap as f64 * n - t.canonical.x as f64), (m[1] * n - t.canonical.y as f64));
-                    ((0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)).then_some((k, x, y))
-                });
-                if let Some((k, x, y)) = found {
-                    last = k;
-                    let dem = dems[order[k]].as_ref().unwrap();
-                    let d = dem.dim() as f64;
-                    elevation = dem.elevation_at(x * d, y * d);
-                }
-            }
-            // Terrarium: (r * 256 + g + b / 256) - 32768. `clamp` keeps NaN, which would
-            // encode as -32768 m, so write it as 0 m like a pixel without data.
-            let elevation = if elevation.is_nan() { 0.0 } else { elevation };
-            let v = (elevation + 32768.0).clamp(0.0, 65535.0 + 255.0 / 256.0);
-            rgba.extend_from_slice(&[
-                (v / 256.0).floor() as u8,
-                (v % 256.0).floor() as u8,
-                ((v.fract()) * 256.0).floor() as u8,
-                255,
-            ]);
-        }
-        rgba
-    }
-
-    /// The vector tile of a vector or GeoJSON source `src` (see `export_tile`).
-    fn export_vector(&self, id: &str, src: &Source, warp: &reproject::Warp) -> Vec<u8> {
-        const EXTENT: f64 = 4096.0;
-        const BUFFER: f64 = 128.0;
-        // The pieces of polygons the source tiles cut, by layer and properties (ids need not be the
-        // same in each tile), with the longest segment of their tiles and their id if they share it.
-        struct CutPolygon {
-            rings: Vec<Vec<[f64; 2]>>,
-            segment: f64,
-            id: Option<u64>,
-        }
-        struct CutKey(usize, std::sync::Arc<expression::Object>);
-        fn is_json_value(value: &expression::Value) -> bool {
-            matches!(
-                value,
-                expression::Value::Null
-                    | expression::Value::Bool(_)
-                    | expression::Value::Number(_)
-                    | expression::Value::String(_)
-                    | expression::Value::Array(_)
-                    | expression::Value::Object(_)
-            )
-        }
-        fn hash_object(obj: &expression::Object, state: &mut impl std::hash::Hasher) {
-            use std::hash::{Hash, Hasher};
-            let mut acc = 0u64;
-            for (k, v) in obj.iter() {
-                let mut entry = hash::FxHasher::default();
-                k.hash(&mut entry);
-                hash_value(v, &mut entry);
-                acc = acc.wrapping_add(entry.finish());
-            }
-            obj.len().hash(state);
-            acc.hash(state);
-        }
-        fn eq_object(a: &expression::Object, b: &expression::Object) -> bool {
-            a.len() == b.len() && a.iter().all(|(k, va)| b.get(k.as_ref()).is_some_and(|vb| eq_value(va, vb)))
-        }
-        fn hash_value(value: &expression::Value, state: &mut impl std::hash::Hasher) {
-            use std::hash::Hash;
-            match value {
-                expression::Value::Null => 0u8.hash(state),
-                expression::Value::Bool(b) => {
-                    1u8.hash(state);
-                    b.hash(state);
-                }
-                expression::Value::Number(n) if n.is_finite() => {
-                    2u8.hash(state);
-                    (if *n == 0.0 { 0.0f64.to_bits() } else { n.to_bits() }).hash(state);
-                }
-                expression::Value::Number(_) => 0u8.hash(state),
-                expression::Value::String(s) => {
-                    3u8.hash(state);
-                    s.hash(state);
-                }
-                expression::Value::Array(items) => {
-                    4u8.hash(state);
-                    items.len().hash(state);
-                    for item in items.iter() {
-                        hash_value(item, state);
-                    }
-                }
-                expression::Value::Object(entries) => {
-                    5u8.hash(state);
-                    hash_object(entries, state);
-                }
-                other => {
-                    6u8.hash(state);
-                    other.to_json().to_string().hash(state);
-                }
-            }
-        }
-        fn eq_value(a: &expression::Value, b: &expression::Value) -> bool {
-            match (a, b) {
-                (expression::Value::Null, expression::Value::Null) => true,
-                (expression::Value::Null, expression::Value::Number(n))
-                | (expression::Value::Number(n), expression::Value::Null) => !n.is_finite(),
-                (expression::Value::Bool(a), expression::Value::Bool(b)) => a == b,
-                (expression::Value::Number(a), expression::Value::Number(b)) => {
-                    if a.is_finite() && b.is_finite() {
-                        a == b
-                    } else {
-                        !a.is_finite() && !b.is_finite()
-                    }
-                }
-                (expression::Value::String(a), expression::Value::String(b)) => a == b,
-                (expression::Value::Array(a), expression::Value::Array(b)) => {
-                    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| eq_value(x, y))
-                }
-                (expression::Value::Object(a), expression::Value::Object(b)) => {
-                    std::sync::Arc::ptr_eq(a, b) || eq_object(a, b)
-                }
-                (a, b) if !is_json_value(a) && !is_json_value(b) => a.to_json() == b.to_json(),
-                _ => false,
-            }
-        }
-        impl PartialEq for CutKey {
-            fn eq(&self, other: &Self) -> bool {
-                self.0 == other.0 && (std::sync::Arc::ptr_eq(&self.1, &other.1) || eq_object(&self.1, &other.1))
-            }
-        }
-        impl Eq for CutKey {}
-        impl std::hash::Hash for CutKey {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                self.0.hash(state);
-                hash_object(&self.1, state);
-            }
-        }
-        let mut layers: Vec<mvt::Layer> = Vec::new();
-        let mut cut = hash::IndexMap::<CutKey, CutPolygon>::default();
-        for (rt, tl, _) in self.tile_layers(src) {
-            let n = (1u64 << rt.canonical.z) as f64;
-            let segment = 1.0 / n / 32.0;
-            let (ox, oy) = (rt.wrap as f64 * n + rt.canonical.x as f64, rt.canonical.y as f64);
-            for l in tl.iter().flat_map(|ls| ls.iter()) {
-                let name = if src.kind == SourceKind::GeoJson { id } else { &l.name };
-                let e = l.extent as f64;
-                let index = match layers.iter().position(|o| o.name == name) {
-                    Some(i) => i,
-                    None => {
-                        layers.push(mvt::Layer { name: name.to_owned(), extent: EXTENT as u32, features: vec![] });
-                        layers.len() - 1
-                    }
-                };
-                for f in &l.features {
-                    let mut geom: Vec<Vec<[f64; 2]>> =
-                        f.geometry.iter().map(|r| r.iter().map(|p| [p[0] as f64, p[1] as f64]).collect()).collect();
-                    let crosses_edge = if f.ty == mvt::GeomType::Polygon {
-                        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-                        for p in geom.iter().flatten() {
-                            (lo, hi) = ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]);
-                        }
-                        // In the buffer only: the neighbor the polygon is in draws it.
-                        if hi[0] <= 0.0 || hi[1] <= 0.0 || lo[0] >= e || lo[1] >= e {
-                            continue;
-                        }
-                        lo[0] < 0.0 || lo[1] < 0.0 || hi[0] > e || hi[1] > e
-                    } else {
-                        // Clip points and lines to the tile so that neighbors do not overlap.
-                        for axis in 0..2 {
-                            reproject::clip_if_needed(&mut geom, f.ty, 0.0, e, axis);
-                        }
-                        if geom.is_empty() {
-                            continue;
-                        }
-                        false
-                    };
-                    for p in geom.iter_mut().flatten() {
-                        *p = [(ox + p[0] / e) / n, (oy + p[1] / e) / n];
-                    }
-                    if crosses_edge {
-                        // Merge cut pieces below so the tile boundaries add no edges.
-                        let props = f.properties.to_object();
-                        let id = f.id.as_ref().and_then(mvt::FeatureId::wire_id);
-                        let entry = cut.entry(CutKey(index, props)).or_insert_with(|| CutPolygon {
-                            rings: Vec::new(),
-                            segment,
-                            id,
-                        });
-                        entry.rings.extend(geom);
-                        entry.segment = entry.segment.max(segment);
-                        if entry.id != id {
-                            entry.id = None;
-                        }
-                        continue;
-                    }
-                    let geometry = warp.project(f.ty, geom, segment, EXTENT, BUFFER);
-                    if !geometry.is_empty() {
-                        layers[index].features.push(mvt::Feature {
-                            id: f.id.clone(),
-                            ty: f.ty,
-                            properties: f.properties.clone(),
-                            geometry: mvt::Geometry::Ready(geometry),
-                        });
-                    }
-                }
-            }
-        }
-        for (CutKey(index, props), polygon) in cut {
-            let properties = expression::Properties::Object(props);
-            // A feature for each polygon of the union, so that separate features stay apart.
-            for shape in union(polygon.rings) {
-                let geometry = warp.project(mvt::GeomType::Polygon, shape, polygon.segment, EXTENT, BUFFER);
-                if !geometry.is_empty() {
-                    layers[index].features.push(mvt::Feature {
-                        id: polygon.id.map(mvt::FeatureId::Mvt),
-                        ty: mvt::GeomType::Polygon,
-                        properties: properties.clone(),
-                        geometry: mvt::Geometry::Ready(geometry),
-                    });
-                }
-            }
-        }
-        mvt::encode(&layers)
     }
 
     /// Release tile data after the last outstanding render or export finishes.
@@ -3836,7 +2979,6 @@ impl Renderer {
                 && prepare.is_none()
                 && prefix.is_none()
                 && (animation.is_some() || raster_animation.is_some())
-                && !self.queries_enabled
         });
         let space = self.output_space.take().and_then(std::cell::OnceCell::into_inner);
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
@@ -3906,6 +3048,18 @@ impl Renderer {
                 None,
             );
             base.pixels = surface.px;
+            // The overlap contains pixels, not hits. Index the whole viewport
+            // in style order before the symbol pass appends its own records.
+            if let Some(index) = index.as_deref_mut() {
+                for (layer, &show) in self.style.layers.iter().zip(&visible[..base.stop]) {
+                    if show
+                        && query::supports_layer(layer.layer_type())
+                        && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
+                    {
+                        self.index_vector_layer(index, layer, &ctx, src, frame.get(self, name, src), (w, h));
+                    }
+                }
+            }
         }
         // Both kinds of background contain premultiplied pixels just before
         // the first symbol. Placement and fades still run across the full view.
@@ -3993,22 +3147,7 @@ impl Renderer {
         // Composite any intermediate Mercator pixels before the next direct layer
         // and once more at the end. Direct rasters and DEMs already draw into `out`.
         let mut warped_pending = false;
-        // Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets.
-        let mut last_bucket_use: HashMap<(&str, usize), (usize, bool)> = HashMap::default();
-        if !self.keep_buckets {
-            for (i, layer) in self.style.layers.iter().enumerate() {
-                if visible[i]
-                    && matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
-                    && self.layer_opacity(layer) != Some(0.0)
-                    && let Some(src) = layer.source()
-                {
-                    let entry = last_bucket_use.entry((src, layer.bucket_id)).or_default();
-                    entry.0 = i;
-                    entry.1 |= *layer.layer_type() == LayerType::Fill
-                        && layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance);
-                }
-            }
-        }
+        let last_bucket_use = self.last_bucket_use(&visible);
         // Anti-alias non-globe projection domain boundaries once immediately after the last visible
         // surface layer (non-`Circle` / non-`Symbol`), so interleaved surface layers above earlier
         // markers are still covered while top markers/labels stay crisp and unclipped.
@@ -4102,42 +3241,11 @@ impl Renderer {
                 wp.composite(&mut target, t, o);
                 warped_pending = false;
             }
-            if let (Some(wp), Some(o), Some((src, params, blend))) = (draw_warp, &mut out, &raster)
-                && matches!(src.data, Data::Tiled(_))
-            {
+            if let (Some(wp), Some(o), Some((src, params, blend))) = (draw_warp, &mut out, &raster) {
                 let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
-                let (resolved, fades) = self.resolve_raster(src, i, params.fade_duration, ra);
-                let tiles: Vec<_> = resolved
-                    .iter()
-                    .filter_map(|(_, id)| match src.tiles.get(id) {
-                        Some(Some(TileData::Raster(tex))) => Some((*id, tex.as_ref())),
-                        _ => None,
-                    })
-                    .collect();
-                if *blend == render::raster::LayerBlend::Normal {
-                    render::raster_layer::draw_direct_tiled(o, wp, &tiles, params, &fades);
-                } else {
-                    let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
-                    if render::raster_layer::draw_direct_tiled(&mut off, wp, &tiles, params, &fades) {
-                        o.composite(&off, 1.0, *blend);
-                    }
+                if self.draw_projected_raster(o, wp, src, i, params, *blend, ra) {
+                    continue;
                 }
-                continue;
-            }
-            if let (Some(wp), Some(o), Some((src, params, blend))) = (draw_warp, &mut out, &raster)
-                && let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data
-            {
-                let corners = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
-                let warp_params = image_warp(&corners);
-                if *blend == render::raster::LayerBlend::Normal {
-                    render::raster_layer::draw_direct_image(o, wp, corners, warp_params, tex, params);
-                } else {
-                    let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
-                    if render::raster_layer::draw_direct_image(&mut off, wp, corners, warp_params, tex, params) {
-                        o.composite(&off, 1.0, *blend);
-                    }
-                }
-                continue;
             }
             if let (Some(wp), Some(o), Some((src, params, blend))) = (draw_warp, &mut out, &raster)
                 && blended_raster
@@ -4145,7 +3253,7 @@ impl Renderer {
                 // Draw alone into the Mercator picture, warp, then blend into the map.
                 let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
                 if self.draw_raster(&mut target, params, &ctx, src, i, ra) {
-                    let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
+                    let mut off = o.offscreen();
                     wp.composite(&mut target, t, &mut off);
                     o.composite(&off, 1.0, *blend);
                 }
@@ -4208,16 +3316,10 @@ impl Renderer {
                         symbol::draw::draw_collision_debug(main, lctx, debug);
                     }
                     if let Some(index) = index.as_deref_mut()
-                        && let Some(boxes) = placed.queries.as_ref().and_then(|rows| rows.get(i))
                         && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
                     {
                         let resolved = frame.get(self, name, src);
-                        index.begin_layer(layer, main.clip);
-                        index.symbols(lctx, (lw, lh), &placed.layers[i].1, boxes, &|bi| {
-                            let (tile, layers, _) = resolved.layers.get(bi)?;
-                            debug_assert_eq!(*tile, placed.layers[i].1[bi].tile);
-                            self.source_layer(src, layer, layers.as_ref())
-                        });
+                        self.index_symbols(index, layer, lctx, src, resolved, &placed, ((lw, lh), main.clip));
                     }
                 }
                 continue;
@@ -4265,15 +3367,8 @@ impl Renderer {
             }
             if let Some((src, params, blend)) = raster {
                 let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
-                if blend == render::raster::LayerBlend::Normal {
-                    let drawn = self.draw_raster(main, &params, lctx, src, i, ra);
-                    warped_pending |= draw_warp.is_some() && drawn;
-                } else {
-                    let mut off = render::raster::Target { clip: main.clip, ..render::raster::Target::new(lw, lh) };
-                    if self.draw_raster(&mut off, &params, lctx, src, i, ra) {
-                        main.composite(&off, 1.0, blend);
-                    }
-                }
+                let drawn = main.draw_blended(blend, |dst| self.draw_raster(dst, &params, lctx, src, i, ra));
+                warped_pending |= draw_warp.is_some() && drawn;
                 continue;
             }
             if !matches!(layer.layer_type(), LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Heatmap)
@@ -4288,8 +3383,8 @@ impl Renderer {
                 continue;
             }
             let clip = main.clip;
-            let mut offscreen = (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal)
-                .then(|| render::raster::Target { clip, ..render::raster::Target::new(lw, lh) });
+            let mut offscreen =
+                (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal).then(|| main.offscreen());
             // A per-feature alpha cannot represent group opacity on overlapping geometry.
             #[cfg(feature = "scene-capture")]
             let vector_scene = scene.as_mut().filter(|_| offscreen.is_none());
@@ -4325,17 +3420,7 @@ impl Renderer {
             if let Some(&(last, rounded)) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.bucket_id))
                 && last == i
             {
-                let key = render::BucketKey::geometry(layer, lctx);
-                for buckets in src.buckets.borrow().values() {
-                    let mut cache = buckets.borrow_mut();
-                    cache.remove(&key);
-                    cache.retain(
-                        |k, _| !matches!(k, render::BucketKey::Globe {layout,..} if *layout == layer.bucket_id),
-                    );
-                    if rounded {
-                        cache.retain(|k, _| !matches!(k, render::BucketKey::RoundedFill {layout,..} if *layout == layer.bucket_id));
-                    }
-                }
+                Self::release_buckets(src, layer, lctx, rounded);
             }
             if let Some(off) = &offscreen {
                 #[cfg(feature = "scene-capture")]
@@ -4358,16 +3443,7 @@ impl Renderer {
                 if boundary_aa_before.is_some() && !boundary_aa_done {
                     wp.apply_boundary_aa(o);
                 }
-                if let (Some(atmosphere), Some(ActiveProjection::Globe { view, .. })) =
-                    (self.style.atmosphere.as_ref().or(self.paint_transitions.departing_atmosphere()), &self.projected)
-                {
-                    let mut env = expression::Environment::at_zoom(t.zoom);
-                    if let Some(state) = &self.global_state {
-                        env = env.with_global_state(state.clone());
-                    }
-                    let departing = self.style.atmosphere.is_none();
-                    atmosphere.draw(o, view, wp, &env, &self.paint_transitions, departing, self.keep_buckets);
-                }
+                self.draw_atmosphere(o, wp, t.zoom);
             }
             _ => render::heatmap::reapply(&mut target, &heatmaps),
         }
@@ -4400,6 +3476,112 @@ impl Renderer {
             self.captured_scene = scene;
         }
         Ok(rgba)
+    }
+
+    /// Draws a tiled raster or an image straight into the projected picture. Returns whether the
+    /// source is one of these, even if nothing was visible.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_projected_raster(
+        &self,
+        target: &mut render::raster::Target,
+        warp: &reproject::Warp,
+        src: &Source,
+        layer_index: usize,
+        params: &render::raster_layer::RasterParams,
+        blend: render::raster::LayerBlend,
+        raster_animation: Option<(&mut RasterFades, f64)>,
+    ) -> bool {
+        use render::raster_layer::{draw_direct_image, draw_direct_tiled};
+        match &src.data {
+            Data::Tiled(_) => {
+                let (resolved, fades) = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
+                let tiles: Vec<_> = resolved
+                    .iter()
+                    .filter_map(|(_, id)| match src.tiles.get(id) {
+                        Some(Some(TileData::Raster(tex))) => Some((*id, tex.as_ref())),
+                        _ => None,
+                    })
+                    .collect();
+                target.draw_blended(blend, |dst| draw_direct_tiled(dst, warp, &tiles, params, &fades));
+            }
+            Data::Image { coordinates, texture: Some(Some(tex)), .. } => {
+                let corners = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
+                let warp_params = image_warp(&corners);
+                target.draw_blended(blend, |dst| draw_direct_image(dst, warp, corners, warp_params, tex, params));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The sky and glow around a globe, including while a removed one fades out.
+    fn draw_atmosphere(&self, target: &mut render::raster::Target, warp: &reproject::Warp, zoom: f64) {
+        let Some(ActiveProjection::Globe { view, .. }) = &self.projected else { return };
+        let current = self.style.atmosphere.as_ref();
+        let Some(atmosphere) = current.or(self.paint_transitions.departing_atmosphere()) else { return };
+        let mut env = expression::Environment::at_zoom(zoom);
+        if let Some(state) = &self.global_state {
+            env = env.with_global_state(state.clone());
+        }
+        atmosphere.draw(target, view, warp, &env, &self.paint_transitions, current.is_none(), self.keep_buckets);
+    }
+
+    /// Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets, and
+    /// whether any of these layers rounds its corners.
+    fn last_bucket_use(&self, visible: &[bool]) -> HashMap<(&str, usize), (usize, bool)> {
+        let mut last: HashMap<(&str, usize), (usize, bool)> = HashMap::default();
+        if self.keep_buckets {
+            return last;
+        }
+        for (i, layer) in self.style.layers.iter().enumerate() {
+            if visible[i]
+                && matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
+                && self.layer_opacity(layer) != Some(0.0)
+                && let Some(src) = layer.source()
+            {
+                let entry = last.entry((src, layer.bucket_id)).or_default();
+                entry.0 = i;
+                entry.1 |= *layer.layer_type() == LayerType::Fill
+                    && layer.paint_properties().is_set(expression::style::Paint::FillRoundedCornerDistance);
+            }
+        }
+        last
+    }
+
+    /// Frees the buckets of a layout group once its last layer is drawn.
+    fn release_buckets(src: &Source, layer: &style::Layer, ctx: &render::Ctx, rounded: bool) {
+        use render::BucketKey;
+        let key = BucketKey::geometry(layer, ctx);
+        for buckets in src.buckets.borrow().values() {
+            buckets.borrow_mut().retain(|k, _| match k {
+                BucketKey::Globe { layout, .. } => *layout != layer.bucket_id,
+                BucketKey::RoundedFill { layout, .. } if rounded => *layout != layer.bucket_id,
+                _ => *k != key,
+            });
+        }
+    }
+
+    /// Adds the placed icons and labels of a layer to the query index.
+    #[allow(clippy::too_many_arguments)]
+    fn index_symbols(
+        &self,
+        index: &mut FeatureIndex,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        src: &Source,
+        resolved: &ResolvedTiles,
+        placed: &symbol::fade::Placed,
+        (size, clip): ((usize, usize), [usize; 4]),
+    ) {
+        let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { return };
+        let Some(boxes) = placed.queries.as_ref().and_then(|rows| rows.get(group)) else { return };
+        let buckets = &placed.layers[group].1;
+        index.begin_layer(layer, clip);
+        index.symbols(ctx, size, buckets, boxes, &|bi| {
+            let (tile, layers, _) = resolved.layers.get(bi)?;
+            debug_assert_eq!(*tile, buckets[bi].tile);
+            self.source_layer(src, layer, layers.as_ref())
+        });
     }
 
     /// Draws a fill, line or circle layer. `pass` applies to fills, `pad` to lines and circles.

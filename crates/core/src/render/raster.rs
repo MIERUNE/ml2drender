@@ -643,6 +643,25 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
 }
 
 impl Target {
+    /// An empty target of the same size and clip, for a layer composited as a whole.
+    pub fn offscreen(&self) -> Target {
+        Target { clip: self.clip, ..Target::new(self.w, self.h) }
+    }
+
+    /// Runs `draw` here, or offscreen if the result needs blending. `draw` returns whether it
+    /// drew anything.
+    pub fn draw_blended(&mut self, blend: LayerBlend, draw: impl FnOnce(&mut Target) -> bool) -> bool {
+        if blend == LayerBlend::Normal {
+            return draw(self);
+        }
+        let mut layer = self.offscreen();
+        let drawn = draw(&mut layer);
+        if drawn {
+            self.composite(&layer, 1.0, blend);
+        }
+        drawn
+    }
+
     /// GL JS's `drawLayerComposite`: the layer drawn offscreen into `layer`, times `opacity`,
     /// composited with `mode` into the pixels of `self` it isn't hidden from.
     pub fn composite(&mut self, layer: &Target, opacity: f32, mode: LayerBlend) {

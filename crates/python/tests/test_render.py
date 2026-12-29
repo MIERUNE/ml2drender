@@ -397,6 +397,41 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TypeError):
             ml2drender.MapRenderer(STYLE, cache_tiles="all")
 
+    async def test_unreadable_resources(self):
+        async def html(url):
+            return b"<!doctype html>"
+
+        async def missing(url):
+            return None
+
+        failure = ml2drender.ResourceFailure(
+            "test://points.geojson",
+            "geojson",
+            "Could not read GeoJSON test://points.geojson: the response is an HTML or XML document",
+        )
+        view = ml2drender.View((140.0, 37.0), 4.0, 64, 32)
+        expected = await render(STYLE, view, missing)
+        self.assertEqual(await render(STYLE, view, html), expected)  # Silent by default.
+        for workers in (0, 1):
+            failures = []
+            renderer = ml2drender.MapRenderer(STYLE, html, max_workers=workers, on_resource_error=failures.append)
+            images = await asyncio.gather(renderer.render_view(view), renderer.render_view(view))
+            self.assertEqual([i.data for i in images], [expected] * 2)
+            self.assertEqual(failures, [failure])
+
+            failures.clear()
+            await ml2drender.MapRenderer(
+                STYLE, missing, max_workers=workers, on_resource_error=failures.append
+            ).render_view(view)
+            self.assertEqual(failures, [])
+
+            def reject(failure):
+                raise LookupError(failure.message)
+
+            strict = ml2drender.MapRenderer(STYLE, html, max_workers=workers, on_resource_error=reject)
+            with self.assertRaisesRegex(LookupError, "HTML or XML"):
+                await strict.render_view(view)
+
     async def test_reuse(self):
         loaded = []
 

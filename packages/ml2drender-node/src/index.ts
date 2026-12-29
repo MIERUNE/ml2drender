@@ -9,10 +9,11 @@
  * @module
  */
 import { createRequire } from 'node:module';
+import { RenderDownloads, type SharedDownload, waitFor } from '../../ml2drender/src/downloads.ts';
 import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/feature-state.ts';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  abortReason, type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
+  type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
   fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
   type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention, warnFailure,
 } from '../../ml2drender/src/api.ts';
@@ -116,10 +117,7 @@ function load(): Binding {
 
 const binding = load();
 
-interface PendingFetch {
-  readonly controller: AbortController;
-  promise: Promise<void>;
-  waiters: number;
+interface PendingFetch extends SharedDownload {
   maxTicket: number;
 }
 
@@ -369,16 +367,18 @@ class NativeBackend implements Backend {
     native.setExportSource(source);
   }
 
-  #fetch(core: Core, url: string, ticket: number, signal?: AbortSignal): Promise<void> {
-    throwIfAborted(signal);
+  #fetch(core: Core, url: string, ticket: number, downloads?: RenderDownloads): Promise<void> {
+    throwIfAborted(downloads?.signal);
     let entry = core.pending.get(url);
     if (entry) {
-      entry.waiters++;
       if (ticket > entry.maxTicket) entry.maxTicket = ticket;
     } else {
       const controller = new AbortController();
-      const created: PendingFetch = { controller, promise: Promise.resolve(), waiters: 1, maxTicket: ticket };
-      created.promise = Promise.resolve()
+      const created: PendingFetch = {
+        controller, request: Promise.resolve(), liveWaiters: 0, maxTicket: ticket,
+        forget: () => core.pending.get(url) === created && core.pending.delete(url),
+      };
+      created.request = Promise.resolve()
         .then(() => this.#loadResource(url, controller.signal))
         .then(async (loaded) => {
           if (controller.signal.aborted || this.#disposed || core.inFlight === 0) return;
@@ -392,40 +392,11 @@ class NativeBackend implements Backend {
             for (const failure of JSON.parse(failures) as ResourceFailure[]) this.#onResourceError(failure);
           }
         })
-        .finally(() => {
-          if (core.pending.get(url) === created) core.pending.delete(url);
-        });
-      created.promise.catch(() => {});
+        .finally(created.forget);
       core.pending.set(url, created);
       entry = created;
     }
-    if (!signal) return entry.promise;
-    const active = entry;
-    return new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        active.waiters--;
-        if (active.waiters === 0) {
-          if (core.pending.get(url) === active) core.pending.delete(url);
-          active.controller.abort(abortReason(signal));
-        }
-        reject(abortReason(signal));
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-      active.promise.then(() => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve();
-      }, (error) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      });
-    });
+    return waitFor(entry, downloads);
   }
 
   async #run(
@@ -440,6 +411,7 @@ class NativeBackend implements Backend {
     const core = this.#acquireForRender();
     const ticket = ++this.#ticket;
     core.tickets.add(ticket);
+    let downloads: RenderDownloads | undefined;
     try {
       for (let round = 0; ; round++) {
         throwIfAborted(signal);
@@ -459,9 +431,14 @@ class NativeBackend implements Backend {
         if (step.kind === 'done') return step.bytes;
         if (step.kind === 'cancelled') continue;
         if (round >= 32) throw new Error('Resource requests did not settle');
-        await Promise.all(step.urls.map(url => this.#fetch(core, url, ticket, signal)));
+        if (signal || step.urls.length > 1) downloads ??= new RenderDownloads(signal);
+        await Promise.all(step.urls.map(url => this.#fetch(core, url, ticket, downloads)));
       }
+    } catch (error) {
+      downloads?.cancel(error);
+      throw error;
     } finally {
+      downloads?.close();
       core.tickets.delete(ticket);
       core.inFlight--;
       if (core.inFlight === 0) {

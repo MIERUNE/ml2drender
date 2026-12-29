@@ -313,6 +313,11 @@ impl Renderer {
     /// Move the paint transitions to `now_ms`, or end them. A retained frame shows their previous
     /// step, including the last one of a transition that ends now.
     pub(super) fn step_paint_transitions(&mut self, now_ms: Option<f64>) {
+        // The pixels below the symbols show the previous step too. A pan can keep them without a
+        // retained frame.
+        if !self.paint_transitions.animated_layers().is_empty() {
+            self.pan_background = None;
+        }
         let animated = match &self.retained_frame {
             Some(_) => self.paint_transitions.animated_layers().clone(),
             None => Default::default(),
@@ -1141,10 +1146,10 @@ impl Renderer {
         (geometry || stop == self.style.layers.len()).then_some(stop)
     }
 
-    /// Whether pixels below the symbols may be kept apart from the frame. Edited and
-    /// queryable maps need the full frame and its query records. Never pay for both copies.
-    pub(super) fn can_keep_background(&self) -> bool {
-        !self.queries_enabled && !self.seen_interactive_edit
+    /// Edited maps retain the full frame. Direct pixel pans can rebuild
+    /// the picking index independently of the pixels below the symbols.
+    pub(super) fn can_keep_background(&self, direct: bool) -> bool {
+        !self.seen_interactive_edit && (direct || !self.queries_enabled)
     }
 
     pub(super) fn pan_scroll(&self, old: &Transform, (sx, sy): (isize, isize)) -> Option<Scroll> {
@@ -1406,6 +1411,22 @@ impl Renderer {
         }
     }
 
+    pub(super) fn index_vector_layer(
+        &self,
+        index: &mut FeatureIndex,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        src: &Source,
+        resolved: &ResolvedTiles,
+        (w, h): (usize, usize),
+    ) {
+        let clip = [0, 0, w, h];
+        index.begin_layer(layer, clip);
+        self.with_tiles(resolved, ctx, src, layer, (w, h, clip), |tiles| {
+            render::query_vector_layer(layer, ctx, tiles, clip, None, index);
+        });
+    }
+
     pub(super) fn render_dirty_regions(
         &mut self,
         mut rf: Box<RetainedFrame>,
@@ -1518,22 +1539,17 @@ impl Renderer {
                 }
                 if !used_delta {
                     if layer.layer_type() == &LayerType::Symbol {
-                        if let Some(si) = rf.placed.leaders[layer.layout_zoom_group_index()]
-                            && let Some(boxes) = rf.placed.queries.as_ref().and_then(|rows| rows.get(si))
-                        {
-                            let buckets = &rf.placed.layers[si].1;
-                            next_index.begin_layer(layer, viewport_clip);
-                            next_index.symbols(&ctx, (w, h), buckets, boxes, &|bi| {
-                                let (tile, layers, _) = resolved.layers.get(bi)?;
-                                debug_assert_eq!(*tile, buckets[bi].tile);
-                                self.source_layer(src, layer, layers.as_ref())
-                            });
-                        }
+                        self.index_symbols(
+                            &mut next_index,
+                            layer,
+                            &ctx,
+                            src,
+                            resolved,
+                            &rf.placed,
+                            ((w, h), viewport_clip),
+                        );
                     } else {
-                        next_index.begin_layer(layer, viewport_clip);
-                        self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
-                            render::query_vector_layer(layer, &ctx, tiles, viewport_clip, None, &mut next_index);
-                        });
+                        self.index_vector_layer(&mut next_index, layer, &ctx, src, resolved, (w, h));
                     }
                 }
                 if let Some(built) = next_index.finish_layer() {
