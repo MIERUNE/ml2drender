@@ -27,7 +27,7 @@ Two parts of the current code matter for hierarchical sources. A [`Resource`](..
 
 ## Hierarchical sources
 
-Use these cases to test the proposed boundary before fixing a batch API. A hierarchy node, a fetch and a drawable batch can have different identities and lifetimes. Keep the source's addressing rules separate from any Morton or Hilbert ordering used to speed up local searches. A source with an existing index should be usable without building a second tree.
+Use these cases to test the proposed boundary before fixing a batch API. A hierarchy node, a fetch and a drawable batch can have different identities and lifetimes. Keep the source's addressing rules separate from any Morton or Hilbert ordering used to speed up local searches. A source with an existing index should be usable without building a second tree. For byte-range reads, key cached data by resource identity, revision and byte interval so that a file update cannot mix old hierarchy pages with new payloads.
 
 | Source | Test case | Failure to catch |
 | --- | --- | --- |
@@ -35,16 +35,25 @@ Use these cases to test the proposed boundary before fixing a batch API. A hiera
 | [COPC](https://copc.io/) | Follow an octree entry with `pointCount = -1` to another hierarchy page. Visit a node with zero points and a populated child. Fetch two different byte ranges from one file. | The reader decodes a page as points, skips descendants or caches different chunks under one URL. |
 | [Entwine Point Tile](https://entwine.io/en/latest/entwine-point-tile.html) | Deliver an additive point hierarchy as separate resources. Use its own fixture. EPT omits nodes with zero points and treats a missing child key as the end of a branch, so it cannot express the empty COPC node above. | Traversal assumes one file or loses points from coarser levels. |
 
-First check whether the boundary can express the existing ancestor fallback without changing its output. Then replay small synthetic hierarchies without a 3D renderer. Track what the view needs, what has arrived and what the frame actually shows. Check the displayed batch IDs and their picking results after each arrival, including a late response after a camera change.
+First check whether the boundary can express the existing ancestor fallback without changing its output. Then replay small synthetic hierarchies without a 3D renderer. Track three sets separately. The view requests detail, the cache holds available data, and the last successfully presented frame identifies the batches and revisions used for picking. Test a parent P with two visible children A and B. In this example replacement switches the whole parent at once.
+
+| Event | Replacement shown and pickable | Addition shown and pickable |
+| --- | --- | --- |
+| Only P is ready and its frame is presented. | P | P |
+| A is ready and the next frame is presented. | P | P and A |
+| B arrives but presentation fails. | P | P and A |
+| Presentation succeeds on retry. | A and B | P, A and B |
+
+Probe a feature unique to each batch after every step. Repeat with reversed arrival order and a late response after a camera change.
 
 - **Replacement.** Keep the parent until every visible child is resolved. An empty leaf is resolved and leaves nothing to draw. An empty child with children of its own depends on them. Decide what a failed child does, since waiting for it would keep the parent forever. Pan a child into view after its siblings have replaced the parent.
 - **Addition.** Retain ancestor contributions as children arrive.
-- **Determinism.** Choose the displayed set from the view and the data available, not from arrival order or earlier cameras. A point budget needs a fixed order for the nodes it drops. Otherwise an incremental frame cannot match a fresh renderer given the same data.
+- **Determinism.** Given the same view, available data and budget, choose the same batches for the next frame regardless of arrival order or earlier cameras. A point budget needs a fixed order for the nodes it drops. Otherwise an incremental frame cannot match a fresh renderer given the same data.
 - **Single image.** Nothing intermediate is shown, so a replaced parent's content need not be fetched. Its hierarchy entry may still be needed to find the children. Additive ancestors are part of the final image and must be fetched.
 
 Let the source interpret its detail metric. For example, a 3D Tiles source can project geometric error into pixels, while a COPC source can estimate projected point spacing and apply a point budget. The host schedules I/O and can merge adjacent ranges independently of the selected nodes.
 
-Drawing can use the same hierarchy for a different question. The source decides what to fetch and at what detail. Drawing decides which of the resident data to visit and in what order. Pass the bounds of each batch, and any parent links the source already has, so that culling can reuse them. Drawing may subdivide a coarse batch further but should not have to. [Rendering backends](rendering-backends.md#spatial-indexes-for-drawing) covers that side.
+Drawing can use the same hierarchy for a different question. The source decides what to fetch and at what detail. Drawing decides which of the resident data to visit and in what order. Pass conservative bounds, their coordinate space and any existing parent links. Distinguish the bounds of a single payload from bounds that cover a whole subtree. Only the latter can exclude all descendants. Drawing may subdivide a coarse batch further but should not have to. [Rendering backends](rendering-backends.md#spatial-indexes-for-drawing) covers that side.
 
 These experiments leave [3D rendering](rendering-backends.md) and the existing 2D fast path unchanged.
 

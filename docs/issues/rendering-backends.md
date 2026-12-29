@@ -73,7 +73,7 @@ Prepared layers can retain tile coordinates, paths, text and reusable meshes. A 
 
 Share style evaluation, tile selection, projection, and placement logic where possible. Let each output supply its own text metrics and position snapping. The key boundary is before geometry loses information needed by another output.
 
-- [FillBucket](../../crates/core/src/render/mod.rs) retains rings and triangle indices. Its rings are cut at tile edges, so SVG needs them [joined](#join-tile-pieces-for-export) first.
+- [FillBucket](../../crates/core/src/render/fill.rs) retains rings and triangle indices. Its rings are cut at tile edges, so SVG needs them [joined](#join-tile-pieces-for-export) first.
 - [LineGeom](../../crates/core/src/render/line.rs) can replace raw lines with tessellated geometry. Expose paths before that conversion for path consumers.
 - [Symbol drawing](../../crates/core/src/symbol/draw.rs) can use placed glyphs and icons. Keep label text available for terminal output. SDF glyph images alone cannot supply vector font outlines.
 
@@ -138,12 +138,14 @@ To check a first version, open an area with buildings across a tile edge in Blen
 
 A hierarchy can help drawing as well as retrieval. The two uses share bounds but not purpose or lifetime. [Hierarchical sources](source-abstraction.md#hierarchical-sources) covers what to fetch. Drawing would use an index to skip batches outside the view, find what a dirty region touches, choose groups of triangles or points for the GPU, and test rays for picking and label occlusion.
 
-- **Reuse source bounds.** Bounds from a COPC node or a 3D Tiles tile can cull a batch directly. Build a finer index only when a batch is too coarse, and only once something needs it. Drawing without an index must give the same result.
+- **Reuse source bounds.** Before culling a batch, transform its bounds into the test space and allow for strokes, translations and halos. Keep candidates when a safe bound is unavailable. Build a finer index only when a batch is too coarse, and only once something needs it. Drawing without an index must give the same result.
 - **Keep the draw order.** An index selects candidates. In 2D they must return to style and feature order before painting, so a Morton or Hilbert order cannot become the paint order. Opaque 3D geometry with a depth buffer can be reordered more freely. Translucent geometry generally needs back-to-front order.
-- **Share the displayed set.** Decide once which parents and children a frame shows. Drawing and picking must use the same set, or a hidden parent could receive a click.
+- **Share the displayed set.** Decide once which parents and children a frame shows. Publish the camera, batch revisions, masks and picking results together when presentation succeeds. A failed presentation leaves the previous frame pickable.
 - **Separate lifetimes.** An index over batch-local coordinates can survive camera changes. One over screen positions, as for label collisions, usually cannot.
 
-In the 2D [point experiments](../measurements/spatial-candidates.md), a linear coordinate scan gave most of the saving on a narrow strip, and an index did not help when nearly every point was visible. Expect more from pitched views, very large batches and GPU draw groups. For each prototype, compare against that linear scan and report build time and memory.
+In the 2D [point experiments](../measurements/spatial-candidates.md), a linear coordinate scan gave most of the saving on a narrow strip, and an index did not help when nearly every point was visible. A separate unpublished 2D prototype suggests that repeatedly repainting a small region over many features in one tile can justify a local index. These preliminary results come from synthetic data. The benefit of indexing real map tiles remains open.
+
+Compare against a linear scan on real tiles. Report absolute frame time with picking on and off, how often the index is used, its construction cost, the number of frames needed to recover that cost and the memory retained until eviction.
 
 ## First layout experiment
 
