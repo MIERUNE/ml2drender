@@ -210,6 +210,8 @@ type WorkerMessage =
   | { readonly type: 'resourceError'; readonly failure: ResourceFailure }
   | { readonly type: 'submitResult'; readonly id: number; readonly outcome: SubmitOutcome }
   | { readonly type: 'renderResult'; readonly id: number; readonly frame?: WireFrame }
+  /** The render waits for something other than the worker's own work, such as a download. */
+  | { readonly type: 'renderWaiting'; readonly id: number }
   | { readonly type: 'rpcResult'; readonly id: number; readonly value: unknown }
   | { readonly type: 'rpcError'; readonly id: number; readonly message: string }
   | { readonly type: 'load'; readonly id: number; readonly url: string }
@@ -409,6 +411,10 @@ export function createWorkerSession(
   let confirmed: SentVersions = new Map();
   let confirmedRefs: SnapshotRefs | undefined;
   let duringCommit: Array<Extract<HostMessage, { id: number }>> | undefined;
+  // A submission that reached the worker during a draw would make the frame stale before it can be shown,
+  // so a drag faster than the draws would show nothing. Hold submissions until the frame was presented.
+  const drawing = new Set<number>();
+  let held: Array<Extract<HostMessage, { type: 'submit' }>> = [];
   let latestRevision = 0;
   let displayed: WorkerPresentedMap | undefined;
 
@@ -417,6 +423,25 @@ export function createWorkerSession(
     // Capture even these reentrant calls synchronously, before user code can mutate them.
     if (duringCommit && 'id' in payload) duringCommit.push(structuredClone(payload));
     else endpoint.postMessage(wrap(payload));
+  }
+
+  function sendSubmit(message: Extract<HostMessage, { type: 'submit' }>) {
+    // Capture now, before user code can mutate the snapshot.
+    if (drawing.size) held.push(structuredClone(message));
+    else send(message);
+  }
+
+  function releaseHeld() {
+    const messages = held;
+    held = [];
+    for (const message of messages) send(message);
+  }
+
+  /** Stop holding submissions for one draw, or for all of them. */
+  function endDraw(id?: number) {
+    if (id === undefined) drawing.clear();
+    else drawing.delete(id);
+    if (!disposed && !drawing.size) releaseHeld();
   }
 
   function rejectAll(error: Error) {
@@ -550,8 +575,14 @@ export function createWorkerSession(
         if (!entry) return;
         pending.delete(msg.id);
         entry.resolve(msg.frame ? materializeFrame(msg.frame) : undefined);
+        // The caller normally presents the frame before this timer runs.
+        if (msg.frame) setTimeout(() => endDraw(msg.id), 0);
+        else endDraw(msg.id);
         return;
       }
+      case 'renderWaiting':
+        endDraw(msg.id);
+        return;
       case 'rpcResult': {
         const entry = pending.get(msg.id);
         if (!entry) return;
@@ -564,6 +595,7 @@ export function createWorkerSession(
         if (!entry) return;
         pending.delete(msg.id);
         entry.reject(new Error(msg.message));
+        endDraw(msg.id);
         return;
       }
       case 'cancel':
@@ -623,7 +655,7 @@ export function createWorkerSession(
     confirmedRefs = sharedRefs;
     submissions++;
     try {
-      const outcome = await rpc<SubmitOutcome>(id => send({
+      const outcome = await rpc<SubmitOutcome>(id => sendSubmit({
         type: 'submit', id, snapshot: encoded, ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }),
       }));
       if (submissions === 1 && (outcome.status === 'applied' || outcome.status === 'unchanged')) {
@@ -658,7 +690,7 @@ export function createWorkerSession(
     const meta = frames.get(frame);
     if (!meta || disposed || presenting || meta.revision !== latestRevision) return false;
     if (displayed && meta.sequence <= displayed.sequence) return false;
-    if (submissions) {
+    if (submissions > held.length) {
       skipped = true;
       return false;
     }
@@ -675,6 +707,7 @@ export function createWorkerSession(
         displayed = makePresented(frame);
       } finally {
         flushDeferred();
+        endDraw();
       }
       notifyAll(observers, displayed);
       return true;
@@ -706,7 +739,12 @@ export function createWorkerSession(
     },
     render(nowMs, hints) {
       if (disposed) return Promise.resolve(undefined);
-      return rpc<MapFrame | undefined>(id => send({ type: 'render', id, nowMs, hints }));
+      // Draw the latest submission, even if that makes an earlier frame stale.
+      releaseHeld();
+      return rpc<MapFrame | undefined>(id => {
+        send({ type: 'render', id, nowMs, hints });
+        drawing.add(id);
+      });
     },
     presentFrame,
     present(frame, draw) {
@@ -725,6 +763,7 @@ export function createWorkerSession(
       endpoint.removeEventListener('messageerror', onEndpointError);
       listeners.clear();
       rejectAll(new Error('Worker session is disposed'));
+      held = [];
       confirmed.clear();
       confirmedRefs = undefined;
       symbols.clear();
@@ -871,7 +910,9 @@ export function serveWorkerSession(
       }
       case 'render': {
         const s = ensureSession(false);
-        void s.render(msg.nowMs, msg.hints).then(
+        // Timers run once the worker has nothing left to compute for this draw.
+        const waiting = setTimeout(() => send({ type: 'renderWaiting', id: msg.id }), 0);
+        void s.render(msg.nowMs, msg.hints).finally(() => clearTimeout(waiting)).then(
           frame => {
             if (disposed) return;
             if (!frame) {
