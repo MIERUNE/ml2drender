@@ -530,7 +530,7 @@ impl Renderer {
         // placement before decoding, but keep an eligible preview background.
         let glyph_key = self.glyphs.take_url(url);
         // During a drag, new vector tiles only change their own area of the background.
-        let mut pan = if glyph_key.is_none() && self.transform.pan.is_some() { self.kept.take_pan() } else { None };
+        let mut pan = if glyph_key.is_none() { self.kept.take_drag(&self.transform) } else { None };
         let mut arrived = Vec::new();
         if glyph_key.is_some() {
             self.glyphs_arrived();

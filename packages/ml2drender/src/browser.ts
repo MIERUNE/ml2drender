@@ -1,6 +1,6 @@
 import type { ReadonlyView, RenderedImage, View } from './api.ts';
 import {
-  transformGlobeView, transformMercatorView, type GlobeProjection, type MercatorTransform,
+  transformGlobeView, transformMercatorView, worldSize, type GlobeProjection, type MercatorTransform,
 } from './camera.ts';
 import { getFrameUpdate } from './frame-update.ts';
 import { createCameraMotion, type MercatorAnimation, type MercatorMotion } from './motion.ts';
@@ -252,6 +252,15 @@ function canvasPoint(canvas: HTMLCanvasElement, clientX: number, clientY: number
   return [clientX - box.left, clientY - box.top];
 }
 
+/** Whether a pan that starts at `view` can count its pixels from `origin`. */
+function sharesPixelGrid(origin: ReadonlyView, view: ReadonlyView): boolean {
+  if (origin.zoom !== view.zoom || origin.width !== view.width || origin.height !== view.height
+      || (origin.pixelRatio ?? 1) !== (view.pixelRatio ?? 1)) return false;
+  // The renderer counts them in 32 bits.
+  const degrees = Math.max(...origin.center.map((c, i) => Math.abs(c - view.center[i])));
+  return degrees / 360 * worldSize(view.zoom) < 1e6;
+}
+
 function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, contentRect?: { width: number; height: number }, insets?: CanvasInsets): ViewportSize | undefined {
   const rect = contentRect ?? contentBox(canvas, insets);
   const width = Math.round(rect.width);
@@ -342,6 +351,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   let activeAnimation: MercatorAnimation | undefined;
   let lastSize: ViewportSize | undefined;
   let panOrigin: ReadonlyView | undefined;
+  let lastPanOrigin: ReadonlyView | undefined;
   let cachedInsets: CanvasInsets | undefined;
   let lastDrawn: ReadonlyView | undefined;
   let turnedAt = -Infinity;
@@ -361,6 +371,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
 
   function settlePan() {
     if (!panOrigin) return;
+    lastPanOrigin = panOrigin;
     panOrigin = undefined;
     invalidate();
   }
@@ -550,6 +561,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   const pointers = new Map<number, [number, number]>();
   let dragStartView: ReadonlyView | undefined;
   let dragStartPoint: [number, number] | undefined;
+  let dragOrigin: ReadonlyView | undefined;
   let rotating = false;
   let samples: PointerSample[] = [];
   let pinchStart: {
@@ -563,6 +575,8 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     const view = getView();
     if (!view) return;
     dragStartView = pixelPan ? { ...view, center: [...view.center] } : view;
+    // On the pixel grid of the last drag, the renderer can go on from the background it kept.
+    dragOrigin = lastPanOrigin && sharesPixelGrid(lastPanOrigin, dragStartView) ? lastPanOrigin : dragStartView;
     dragStartPoint = point;
     rotating = rotate && dragRotate;
     samples = rotating ? [] : [{ t: now(), x: point[0], y: point[1] }];
@@ -641,7 +655,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     samples.push({ t, x: point[0], y: point[1] });
     const cutoff = t - 100;
     while (samples.length > 2 && samples[0].t < cutoff) samples.shift();
-    if (pixelPan) panOrigin = dragStartView;
+    if (pixelPan) panOrigin = dragOrigin;
     propose(transformView(dragStartView, { from: dragStartPoint, to: point }));
   }
 

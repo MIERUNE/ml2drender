@@ -22,6 +22,9 @@ pub(crate) struct PanBackground {
     pub(crate) pending: Option<Scroll>,
     // Vector tiles delivered since the pixels were drawn, by source.
     pub(crate) arrived: Vec<(String, TileId)>,
+    // The snapped camera of these pixels while the map rests at its exact center.
+    // The next pan on the same pixel grid goes on from here.
+    pub(crate) resting: Option<Transform>,
 }
 
 // Physical pixels to repaint at each edge, including paint from tiles that

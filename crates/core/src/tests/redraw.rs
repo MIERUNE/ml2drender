@@ -2184,6 +2184,61 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
 }
 
 #[test]
+fn the_next_pixel_pan_goes_on_from_the_resting_background() {
+    let origin = symbol_pan_view(0., 0.).center;
+    let pan = |r: &mut Renderer, x: i32| r.set_pixel_pan(symbol_pan_view(x as f64 + 0.3, 0.), origin, [x, 0]);
+    let rest = |r: &mut Renderer, x: f64| r.set_view(symbol_pan_view(x, 0.));
+    type Move<'a> = &'a dyn Fn(&mut Renderer);
+    // What happens between two drags, and whether the second one can use the background.
+    let cases: [(&str, &[Move], i32, bool); 8] = [
+        ("rest", &[&|r| rest(r, 4.3)], 6, true),
+        ("same place", &[&|r| rest(r, 4.3)], 4, true),
+        ("a last move", &[&|r| rest(r, 24.3), &|r| rest(r, 25.6)], 27, true),
+        ("a jump", &[&|r| rest(r, 4.3), &|r| rest(r, 140.)], 142, false),
+        ("too far", &[&|r| rest(r, 4.3)], 150, false),
+        (
+            "another zoom",
+            &[&|r| r.set_view(View { zoom: 7.5, ..symbol_pan_view(4.3, 0.) }), &|r| rest(r, 4.3)],
+            6,
+            false,
+        ),
+        (
+            "an edit",
+            &[&|r| rest(r, 4.3), &|r| r.set_paint_property("dot", "circle-radius", serde_json::json!(5)).unwrap()],
+            6,
+            false,
+        ),
+        (
+            "another grid",
+            &[&|r| rest(r, 4.3), &|r| {
+                r.set_pixel_pan(symbol_pan_view(6., 0.), symbol_pan_view(4.3, 0.).center, [2, 0])
+            }],
+            6,
+            false,
+        ),
+    ];
+    for (name, between, end, reused) in cases {
+        let mut pair = [symbol_pan_renderer(), symbol_pan_renderer()];
+        let mut time = 0.;
+        let mut step = |change: Move| {
+            pair.iter_mut().for_each(&change);
+            pair[1].invalidate_frame();
+            time += 16.;
+            let [kept, full] = pair.each_mut().map(|r| r.render_frame_ms(0, Some(time), 180.).unwrap());
+            assert!(kept == full, "{name} at {time}");
+            pair[0].probe.path.get()
+        };
+        for x in [0, 2, 4] {
+            step(&|r| pan(r, x));
+        }
+        for change in between {
+            assert_ne!(step(change), FramePath::Pan, "{name}");
+        }
+        assert_eq!(step(&|r| pan(r, end)) == FramePath::Pan, reused, "{name}");
+    }
+}
+
+#[test]
 fn pixel_pans_across_feature_edits_match_full_redraws() {
     for queryable in [false, true] {
         let mut r = symbol_pan_renderer();
@@ -2223,9 +2278,10 @@ fn pixel_pans_across_feature_edits_match_full_redraws() {
                 _ => FramePath::Clear,
             };
             assert_eq!(r.probe.path.get(), path, "step {step}, queryable {queryable}");
-            let background = matches!(step, 1 | 2 | 4..=6 | 8..=10);
+            // Step 11 ends the drag and keeps its background until the next edit.
+            let background = matches!(step, 1 | 2 | 4..=6 | 8..=11);
             assert_eq!(r.kept.pan().is_some(), background, "step {step}");
-            assert_eq!(r.kept.retained().is_some(), step >= 3 && !background, "step {step}");
+            assert_eq!(r.kept.retained().is_some(), step >= 3 && (!background || step == 11), "step {step}");
             if queryable {
                 let req = r#"{"bounds":[0,0,128,96]}"#;
                 assert_eq!(

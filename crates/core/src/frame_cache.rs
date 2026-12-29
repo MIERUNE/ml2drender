@@ -94,14 +94,18 @@ impl KeptPixels {
     }
 
     pub(super) fn save_backgrounds(&mut self, pan: Option<Box<PanBackground>>, fade: Option<FadeBackground>) {
-        self.pan = pan;
+        if pan.is_some() || !self.pan.as_ref().is_some_and(|b| b.resting.is_some()) {
+            self.pan = pan;
+        }
         if let Some(background) = fade {
             self.fade = Some(Box::new(background));
         }
     }
 
-    pub(super) fn take_pan(&mut self) -> Option<Box<PanBackground>> {
-        self.pan.take()
+    /// The background of a drag that is going on or resting. Other pans keep theirs only
+    /// until something changes.
+    pub(super) fn take_drag(&mut self, transform: &Transform) -> Option<Box<PanBackground>> {
+        self.pan.take().filter(|b| transform.pan.is_some() || b.resting.is_some())
     }
 
     /// Keep the background of a drag across a delivery that only changed the tiles it recorded.
@@ -221,7 +225,7 @@ impl Renderer {
     pub(super) fn take_frame_candidates(&mut self) -> Candidates {
         Candidates {
             prepared: self.kept.prepared.take(),
-            pan: self.kept.pan.take(),
+            pan: self.kept.pan.take_if(|b| b.resting.is_none()),
             retained: self.kept.retained.take(),
         }
     }
@@ -267,7 +271,40 @@ impl Renderer {
     }
 
     pub(super) fn restore_pan(&mut self, pan: PanCandidates, view: View) {
-        let PanCandidates { old_t, background, saved_rf } = pan;
+        let PanCandidates { mut old_t, mut background, mut saved_rf } = pan;
+        if self.pixel_pan.is_some() {
+            if let Some(resting) = background.as_mut().and_then(|b| b.resting.take()) {
+                old_t = resting;
+                // The settled frame shows the exact view instead.
+                saved_rf = None;
+                if old_t.pan == self.transform.pan {
+                    // The drag starts where the last one ended.
+                    let stop = self.scrollable_layers(view.zoom, true);
+                    self.kept.pan = background.filter(|b| Some(b.stop) == stop);
+                    return;
+                }
+            }
+        } else if let Some(b) = background.as_mut()
+            && b.pending.is_none()
+            && !b.pixels.is_empty()
+            && !self.projection.is_active()
+        {
+            if old_t.pan.is_some() {
+                b.resting = Some(old_t.clone());
+            }
+            // The last move of a fast drag may only be drawn at rest. From more than half a
+            // viewport away, the next drag could not use these pixels.
+            let t = &self.transform;
+            let near = |a: &Transform| (0..2).all(|i| (a.center[i] - t.center[i]).abs() <= [t.width, t.height][i] / 2.);
+            if b.resting.as_ref().is_some_and(near) {
+                self.kept.pan = background;
+                return;
+            }
+            // These pixels belong to the resting camera, not to `old_t`.
+            if b.resting.is_some() {
+                background = None;
+            }
+        }
         if !self.projection.is_active()
             && let Some(shift) = self.scroll_blit_shift(&old_t)
             && let Some(stop) = self.scrollable_layers(view.zoom, self.pixel_pan.is_some())
@@ -301,6 +338,7 @@ impl Renderer {
                             pixels: Vec::new(),
                             pending: Some(Scroll::new(shift)),
                             arrived: Vec::new(),
+                            resting: None,
                         })
                     });
                 self.kept.pan = Some(base);
@@ -330,7 +368,7 @@ impl Renderer {
             }
             Change::GlyphSource | Change::GlyphArrival => {
                 // Glyphs only change the labels above the background of a drag.
-                let pan = kept.pan.take().filter(|_| self.transform.pan.is_some());
+                let pan = kept.take_drag(&self.transform);
                 *kept = KeptPixels { prepared: kept.prepared.take(), pan, ..Default::default() };
                 self.invalidate_placement();
             }
@@ -338,7 +376,7 @@ impl Renderer {
             Change::Preview { .. } => {
                 // A missing tile shows resident data cut to its own area, so that a drag can go on
                 // shifting the background. `provide_resource` decides what an arrival changes.
-                let pan = kept.pan.take().filter(|_| self.transform.pan.is_some());
+                let pan = kept.take_drag(&self.transform);
                 *kept = KeptPixels { pan, ..Default::default() };
                 self.invalidate_placement();
             }
@@ -466,8 +504,13 @@ mod tests {
                 pixels: Vec::new(),
                 _reservation: OutputReservation::acquire().unwrap(),
             });
-            r.kept.pan =
-                Some(Box::new(PanBackground { stop: 0, pixels: vec![[0; 4]], pending: None, arrived: Vec::new() }));
+            r.kept.pan = Some(Box::new(PanBackground {
+                stop: 0,
+                pixels: vec![[0; 4]],
+                pending: None,
+                arrived: Vec::new(),
+                resting: None,
+            }));
             r.kept.fade = Some(Box::new(FadeBackground { stop: 0, pixels: vec![[0; 4]], queries: Vec::new() }));
             r.kept.settle(frame());
             r.change_pixels(change);
