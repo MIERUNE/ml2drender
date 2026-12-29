@@ -153,6 +153,10 @@ export interface DisplaySession {
    * @experimental
    */
   presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
+  /** Clear failure backoff for failed progressive downloads and request a redraw if any can be
+   * retried. Coalesces repeated calls before the next render. Returns false when disposed or when
+   * no failed downloads are recorded. */
+  retryFailed(): boolean;
   /** Cancel pending work, detach subscribers and release the renderer. Safe to repeat. */
   dispose(): void;
 }
@@ -856,6 +860,11 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     presentFrame,
     present(frame, draw) {
       return presentFrame(frame, () => { draw(frame.image); });
+    },
+    retryFailed() {
+      if (disposed || !current?.backend.retryFailed?.()) return false;
+      notifyAll(listeners);
+      return true;
     },
     dispose() {
       if (disposed) return;
