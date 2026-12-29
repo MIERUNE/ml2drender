@@ -468,7 +468,7 @@ impl Renderer {
         // Never allocate a second waiting output or queue behind the first one.
         let reservation = self.output_space.take_reservation().or_else(OutputReservation::acquire);
         let Some(reservation) = reservation else { return false };
-        self.render_inner(None, None, None, Some((stop, reservation))).is_ok() && self.kept.prepared.is_some()
+        self.render_inner(None, None, None, Some((stop, reservation)), None).is_some() && self.kept.prepared.is_some()
     }
 }
 

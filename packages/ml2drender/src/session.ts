@@ -1,7 +1,7 @@
 import {
   type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ImageEncoder,
   type ReadonlyView, type RenderedImage, type RenderResult, type ScreenCamera, type StyleSpecification, type View,
-  StyleSnapshot, coreState, coreView, pixelSize, renderedImage, serializeStylePatch, styleJson, validateState,
+  StyleSnapshot, coreState, coreView, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, styleJson, validateState,
 } from './api.ts';
 import { capture, captureStyle, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
@@ -143,6 +143,10 @@ export interface PresentedMapStore {
   subscribe(listener: (map: PresentedMap | undefined) => void): () => void;
 }
 
+// Keep the worker's control word out of application-supplied render hints.
+export const interruptFlag = Symbol('worker refresh');
+export type WorkerHints = RenderHints & { [interruptFlag]?: Int32Array };
+
 export interface RenderHints {
   /** Start view of an active north-up Mercator drag. Backends may snap motion to whole
    * output pixels. Omit the hint on release to draw the exact logical center. A later drag at the
@@ -162,9 +166,10 @@ export interface DisplaySession {
   /** Capture inputs including image bytes now. A different valid submission supersedes any unpublished one.
    * After a rejection the latest valid submission still applies. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
-  /** Notify the host on publication and progressive resource arrival. Glyphs that arrive close together
-   * share a notification. Returns an unsubscribe function. */
-  subscribe(invalidate: () => void): () => void;
+  /** Notify the host with the new revision on publication, or without a revision for
+   * resource updates and retries. Nearby glyph arrivals share a notification.
+   * Returns an unsubscribe function. */
+  subscribe(invalidate: (revision?: number) => void): () => void;
   /** Draw the applied revision. Supply nondecreasing milliseconds for reproducible Wasm fades.
    * During a north-up Mercator drag, pass the same panOrigin on each draw to allow snapping
    * to whole output pixels. Omit it for a final draw at the exact requested center. */
@@ -255,8 +260,9 @@ function changesDownloads(before: StyleSpecification, after: StyleSpecification)
     .some(id => a[id] !== b[id] && (loads(a[id]) || loads(b[id])));
 }
 
-function sameValue(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
+export function sameValue(a: unknown, b: unknown): boolean {
+  // Encoded worker declarations use NaN for an already acknowledged source.
+  if (a === b || (Number.isNaN(a) && Number.isNaN(b))) return true;
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
   if (Array.isArray(a)) {
     if (!Array.isArray(b) || a.length !== b.length) return false;
@@ -364,7 +370,7 @@ interface Applied extends Composition {
   loading: boolean;
 }
 
-function rejected(path: string, error: unknown): SubmitOutcome {
+export function rejected(path: string, error: unknown): SubmitOutcome {
   if (error instanceof OverlayError) path = error.path;
   return {
     status: 'rejected',
@@ -459,7 +465,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
   // Draws of older revisions on the current backend. Cancel them only after a
   // newer draw has joined their downloads.
   let superseded: AbortController[] = [];
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(revision?: number) => void>();
   const observers = new Set<() => void>();
 
   function settle(last: Pending | undefined, status: 'superseded' | 'disposed') {
@@ -785,7 +791,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       previous.controller?.abort();
       previous.backend.dispose();
     }
-    notifyAll(listeners);
+    notifyAll(listeners, current?.revision);
   }
 
   function abortSuperseded() {
@@ -810,7 +816,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     });
   }
 
-  async function draw(active: Applied, nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined> {
+  async function draw(active: Applied, nowMs?: number, hints?: WorkerHints): Promise<MapFrame | undefined> {
     if (nowMs !== undefined) {
       if (!Number.isFinite(nowMs) || nowMs < lastTime) throw new RangeError('nowMs must be finite and nondecreasing');
       lastTime = nowMs;
@@ -825,7 +831,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // A paused presentation loop can skip many revisions. Only draws need cancellation.
       const controller = active.controller ??= new AbortController();
       // Let the new draw join downloads before cancelling older draws.
-      const drawing = active.backend.render(view, active.state, controller.signal, { nowMs, panOrigin });
+      const drawing = active.backend.render(view, active.state, controller.signal, {
+        nowMs, panOrigin, interrupt: hints?.[interruptFlag],
+      });
       if (active === current) abortSuperseded();
       const result = await drawing;
       if (active !== current) {
@@ -856,7 +864,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       frames.set(frame, { camera: result.camera, query });
       return frame;
     } catch (error) {
-      if (active !== current) return undefined;
+      if (active !== current || error === interruptedFrame) return undefined;
       throw error;
     }
   }
@@ -902,7 +910,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       },
     }),
     subscribe(notify) {
-      const subscription = () => notify();
+      const subscription = (revision?: number) => notify(revision);
       if (!disposed) listeners.add(subscription);
       return () => { listeners.delete(subscription); };
     },

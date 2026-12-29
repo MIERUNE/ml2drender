@@ -290,6 +290,10 @@ await update({ style, view, globalState: { selectedId } });
 
 `attachMapCanvas` from `@ml2drender/wasm` replaces the drawing loop above. It also adds pan, zoom and rotation
 by pointer, touch, wheel and keyboard. Your application still owns the view and submits every change.
+The canvas batches nearby resource arrivals during loading. A new camera or style bypasses
+that delay so the next draw can start its downloads promptly. If you implement your own
+loop, `session.subscribe` passes the revision number on publication and `undefined`
+for resource updates and retries.
 Give the canvas a size in CSS.
 
 ```ts
@@ -361,10 +365,56 @@ changed entries when the selection changes. Set `immutable: true` on the worker'
 `createMapSession` as well to skip scanning reused arrays. Leave both options off
 if you edit data in place.
 
-While a worker submission is pending, `presentFrame` and `present` return `false` without
-drawing. The previous display remains queryable. If a frame was skipped, the proxy
-notifies `subscribe` listeners once the submissions settle, even if the last declaration
-was rejected or unchanged. Hosts with their own draw loop can render again on that signal.
+The proxy can hold submissions long enough to show the first frame of a new
+revision. During a refresh of the displayed revision, it can send new input
+immediately. By default a synchronous Wasm call already running in the worker
+runs to completion. Consecutive camera updates held for the same declaration can share a single
+worker request. Once the worker accepts the latest view, the earlier calls in that
+group resolve as `superseded`. An invalid view leaves the last valid view in effect.
+
+While a submission sent to the worker is pending, `presentFrame` and `present` return `false` without
+drawing. The previous display remains queryable. A new revision notifies `subscribe`
+listeners to draw its first frame. If the proxy skipped a frame and no new revision
+was published, it requests a retry when the submissions settle, even if the last
+declaration was rejected or unchanged.
+
+#### Interrupt a worker refresh (experimental)
+
+For a progressive map on a cross-origin isolated page, a new submission can
+stop a refresh of the displayed revision while Wasm is drawing. Build the
+optional module with `pnpm build:wasm:interruptible` and serve
+`target/ml2drender-interruptible.wasm` as `application/wasm`. The regular
+package keeps its standalone Wasm module with no host imports.
+
+```ts
+// In the worker module
+import { createMapSession, serveWorkerSession } from '@ml2drender/wasm';
+
+const wasm = await WebAssembly.compileStreaming(fetch('/ml2drender-interruptible.wasm'));
+serveWorkerSession(self, host => createMapSession({ ...host, wasm, progressive: true }));
+self.postMessage('ready');
+```
+
+```ts
+// In the application
+import { createWorkerSession } from '@ml2drender/wasm';
+
+const worker = new Worker(new URL('./map.worker.ts', import.meta.url), { type: 'module' });
+await new Promise<void>((resolve, reject) => {
+  worker.addEventListener('message', () => resolve(), { once: true });
+  worker.addEventListener('error', reject, { once: true });
+});
+const session = createWorkerSession(worker, { interruptible: true });
+```
+
+The proxy shares a four-byte flag for each eligible refresh. The renderer
+checks it between phases and visible layers. An interrupted render resolves
+to `undefined`. The displayed image and its feature queries stay in place.
+The first frame of a revision and the retry after a skipped refresh run to
+completion. A single expensive layer can still delay input. The extra checks
+and fade history snapshots cost time and memory, so measure with your style.
+Without `SharedArrayBuffer` or with the standard module the proxy keeps the
+usual scheduling behavior.
 
 #### Keep valid overlays while editing a style
 

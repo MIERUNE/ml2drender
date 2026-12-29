@@ -2118,6 +2118,42 @@ fn symbol_pan_renderer() -> Renderer {
 }
 
 #[test]
+fn interrupting_a_frame_keeps_displayed_hits_and_fade_history() {
+    let make = || {
+        let mut r = symbol_pan_renderer();
+        r.enable_feature_queries();
+        r.render_frame_ms(0, Some(0.), 180.).unwrap();
+        r
+    };
+    let req = r#"{"bounds":[0,0,128,96]}"#;
+    let mut reference = make();
+    let first = reference.take_feature_index().unwrap().query_json(req).unwrap();
+    let next = symbol_pan_view(-32., 0.);
+    reference.set_view(next);
+    let expected = reference.render_frame_ms(0, Some(64.), 180.).unwrap();
+    let hits = reference.take_feature_index().unwrap().query_json(req).unwrap();
+    // Try every checkpoint, including the final one after the layer pass.
+    for stop in 1..=32 {
+        let mut r = make();
+        r.set_view(symbol_pan_view(100., 0.));
+        let polls = std::cell::Cell::new(0);
+        let interrupt = || {
+            polls.set(polls.get() + 1);
+            polls.get() == stop
+        };
+        if r.render_frame_ms_until(0, Some(32.), 180., Some(&interrupt)).unwrap().is_some() {
+            assert!(polls.get() > 4);
+            return;
+        }
+        assert_eq!(r.take_feature_index().unwrap().query_json(req).unwrap(), first);
+        r.set_view(next);
+        assert!(r.render_frame_ms(0, Some(64.), 180.).unwrap() == expected, "checkpoint {stop}");
+        assert_eq!(r.take_feature_index().unwrap().query_json(req).unwrap(), hits);
+    }
+    panic!("no completed frame");
+}
+
+#[test]
 fn progressive_pan_keeps_only_pixels_below_symbols() {
     let view = symbol_pan_view;
     let make = symbol_pan_renderer;
@@ -2308,7 +2344,8 @@ fn queryable_pixel_pan_rebuilds_hits_across_tile_boundaries() {
     let mut first = None;
     let mut reused = 0;
     let at_center = r#"{"bounds":[64,48,64,48]}"#;
-    for (i, x) in [0, 4, 12, 48, 90, 124, 132, 138, 124, 72, 19, 0].into_iter().enumerate() {
+    // A fade tick can repeat the last sample between pointer moves.
+    for (i, x) in [0, 4, 12, 12, 16, 48, 90, 124, 132, 138, 124, 72, 19, 0].into_iter().enumerate() {
         let v = view(x as f64, 0.);
         for renderer in [&mut r, &mut reference] {
             renderer.set_pixel_pan(v, origin, [x, 0]);
@@ -2320,6 +2357,9 @@ fn queryable_pixel_pan_rebuilds_hits_across_tile_boundaries() {
         let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
         assert!(actual == expected, "pixels at {x}");
         assert_eq!(pending, fading);
+        if (2..=4).contains(&i) {
+            assert_eq!(r.probe.path.get(), FramePath::Pan, "step {i}");
+        }
         assert!(r.kept.retained().is_none());
         let hits = r.take_feature_index().unwrap();
         let full = reference.take_feature_index().unwrap();
@@ -2334,6 +2374,59 @@ fn queryable_pixel_pan_rebuilds_hits_across_tile_boundaries() {
         }
     }
     assert!(reused >= 6);
+}
+
+#[test]
+fn pixel_pan_replaces_parent_slices_across_preview_boundaries() {
+    let initial = View { zoom: 0., ..symbol_pan_view(0., 0.) };
+    let make = || {
+        let style = r#"{"version":8,"sources":{"v":{"type":"vector","tiles":["/v/{z}/{x}/{y}"]}},
+            "layers":[{"id":"dots","type":"circle","source":"v","source-layer":"points","paint":{"circle-radius":9}},
+                      {"id":"label","type":"symbol","source":"v","source-layer":"points","layout":{"icon-image":"pin"}}]}"#;
+        let bytes = mvt::encode(&[mvt::Layer {
+            name: "points".into(),
+            extent: 4096,
+            features: vec![mvt::Feature {
+                id: Some(mvt::FeatureId::Mvt(1)),
+                ty: mvt::GeomType::Point,
+                properties: Default::default(),
+                geometry: mvt::Geometry::from_paths(vec![vec![[1984, 2040]]]),
+            }],
+        }]);
+        let mut r = Renderer::new(style, initial).unwrap();
+        r.enable_feature_queries();
+        assert_eq!(r.needs()[0].url, "/v/0/0/0");
+        r.provide("/v/0/0/0", Some(&bytes));
+        r
+    };
+    let mut r = make();
+    let mut full = make();
+    // Reuse the z0 parent, cross the z2 boundary, then replace a slice
+    // with an empty tile while the other requests are still pending.
+    for (i, x) in [-146, -144, -140, -140, -124, -120, -116, -112, -108].into_iter().enumerate() {
+        let view = View { zoom: 2., center: [x as f64 * 360. / 4096., 0.], ..initial };
+        for renderer in [&mut r, &mut full] {
+            if i == 6 {
+                renderer.provide("/v/2/1/1", None);
+            }
+            renderer.set_pixel_pan(view, initial.center, [x, 0]);
+        }
+        full.kept = Default::default();
+        let time = Some(i as f64 * 16.);
+        let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
+        let (expected, fading) = full.render_frame_ms(0, time, 180.).unwrap();
+        assert!(pixels == expected, "pixels at step {i}");
+        assert_eq!(pending, fading);
+        // Even the crossing at step 4 can reuse the overlapping pixels.
+        // The arriving tile at step 6 may exceed the partial repaint budget.
+        if i >= 2 && i != 6 {
+            assert_eq!(r.probe.path.get(), FramePath::Pan, "step {i}");
+        }
+        let req = r#"{"bounds":[0,0,128,96]}"#;
+        let hits = r.take_feature_index().unwrap().query_json(req).unwrap();
+        assert_eq!(hits, full.take_feature_index().unwrap().query_json(req).unwrap());
+        assert_eq!(hits == "[]", i >= 6, "step {i}");
+    }
 }
 
 /// Liberty and Bright draw road arrows below bridges and buildings, but only from z16.

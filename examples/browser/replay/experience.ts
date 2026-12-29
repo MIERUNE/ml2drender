@@ -1,7 +1,7 @@
-import { attachMapCanvas, createCanvasPresenter, createMapSession, type MapFrame, type StyleSpecification } from '@ml2drender/wasm';
+import { attachMapCanvas, createCanvasPresenter, createMapSession, createWorkerSession, type MapFrame, type StyleSpecification, type View } from '@ml2drender/wasm';
 import wasmUrl from '@ml2drender/wasm/renderer.wasm?url';
-import { trajectory } from './trajectory.ts';
-import { labelStats, motionStats } from './experience-metrics.ts';
+import { center, trajectory } from './trajectory.ts';
+import { labelStats, motionStats, panResponse } from './experience-metrics.ts';
 
 const canvas = document.querySelector('canvas')!;
 const next = () => new Promise<number>(resolve => requestAnimationFrame(resolve));
@@ -11,12 +11,30 @@ async function resource(url: string) {
   return response;
 }
 
+const assets = '/fixtures/render/assets/';
+async function bright() {
+  const style: StyleSpecification = await (await resource(assets + 'styles/bright-v9.json')).json();
+  style.sources.maplibre = { type: 'vector', tiles: ['local://tiles/{z}-{x}-{y}.mvt'], maxzoom: 14 };
+  return style;
+}
+
+async function load(url: string) {
+  if (!url.startsWith('local://')) throw Error(url);
+  const file = decodeURIComponent(url.slice(8)).replace('bright-v9@2x.', 'bright-v9.')
+    .replace('Open Sans Semibold,Arial Unicode MS Bold/7680-7935.pbf', 'Noto Sans Regular/7680-7935.pbf')
+    .replace(/^glyphs\/Open Sans (Regular|Italic),Arial Unicode MS Regular\//, 'glyphs/Noto Sans Regular/');
+  // Hold back one tile, then the glyphs, so intermediate pictures are observable.
+  const latency = file.startsWith('glyphs/') ? 90 : file.endsWith('8803-5375.mvt') ? 60 : 20;
+  const [data] = await Promise.all([
+    resource(assets + file).then(r => r.arrayBuffer()), new Promise(resolve => setTimeout(resolve, latency)),
+  ]);
+  return new Uint8Array(data);
+}
+
 async function replay(pixelRatio: number, verify: boolean, memoryBytes: () => number) {
   const start = performance.now();
   const wasm = await WebAssembly.compileStreaming(resource(wasmUrl));
-  const assets = '/fixtures/render/assets/';
-  const style: StyleSpecification = await (await resource(assets + 'styles/bright-v9.json')).json();
-  style.sources.maplibre = { type: 'vector', tiles: ['local://tiles/{z}-{x}-{y}.mvt'], maxzoom: 14 };
+  const style = await bright();
   const setup = performance.now() - start;
   const textLayers = new Set(style.layers.filter(layer =>
     layer.type === 'symbol' && layer.layout?.['text-field'] && !layer.layout['icon-image']
@@ -28,20 +46,13 @@ async function replay(pixelRatio: number, verify: boolean, memoryBytes: () => nu
     wasm, immutable: true, queryable: true, progressive: true, symbolFadeDuration: 180,
     onError(error) { failure = error; },
     async loadResource(url) {
-      if (!url.startsWith('local://')) throw Error(url);
-      const file = decodeURIComponent(url.slice(8)).replace('bright-v9@2x.', 'bright-v9.')
-        .replace('Open Sans Semibold,Arial Unicode MS Bold/7680-7935.pbf', 'Noto Sans Regular/7680-7935.pbf')
-        .replace(/^glyphs\/Open Sans (Regular|Italic),Arial Unicode MS Regular\//, 'glyphs/Noto Sans Regular/');
-      // Hold back one tile, then the glyphs, so intermediate pictures are observable.
-      const latency = file.startsWith('glyphs/') ? 90 : file.endsWith('8803-5375.mvt') ? 60 : 20;
-      if (file.startsWith('glyphs/')) firstGlyphRequest ||= performance.now() - origin;
-      const [data] = await Promise.all([
-        resource(assets + file).then(r => r.arrayBuffer()), new Promise(resolve => setTimeout(resolve, latency)),
-      ]);
-      if (file.startsWith('glyphs/')) firstGlyphResponse ||= performance.now() - origin;
+      const glyph = url.startsWith('local://glyphs/');
+      if (glyph) firstGlyphRequest ||= performance.now() - origin;
+      const data = await load(url);
+      if (glyph) firstGlyphResponse ||= performance.now() - origin;
       requests++;
       bytes += data.byteLength;
-      return new Uint8Array(data);
+      return data;
     },
   });
   const presenter = createCanvasPresenter(canvas);
@@ -171,4 +182,81 @@ async function replay(pixelRatio: number, verify: boolean, memoryBytes: () => nu
   }
 }
 
-Object.assign(window, { replay });
+async function workerPan(pixelRatio: number) {
+  const style = await bright();
+  const worker = new Worker(new URL('./experience.worker.ts', import.meta.url), { type: 'module' });
+  const count = 96;
+  const zoom = 15.25;
+  const degree = 360 / (512 * 2 ** zoom);
+  const stride = 2;
+  const gap = 65;
+  const crossing = Math.floor(gap / stride); // Zero-based index of the first input east of the boundary.
+  const camera = (step: number): View => ({
+    center: [center[0] + (step * stride - 256 - gap) * degree, center[1]], zoom, width: 512, height: 512, pixelRatio,
+  });
+  const base = camera(0);
+  const inputs: number[] = [];
+  const frames: { index: number; at: number }[] = [];
+  const done = Promise.withResolvers<MapFrame>();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let firstEast: number | undefined;
+  let requests = 0, superseded = 0, draws = 0;
+  const session = createWorkerSession(worker, {
+    immutable: true, onError: done.reject, onResourceError: done.reject,
+    loadResource(url) {
+      if (url.includes('/14-8803-')) firstEast ??= performance.now();
+      requests++;
+      return load(url);
+    },
+  });
+  function submit(view: View) {
+    void session.submit({ style, view }).then(result => {
+      if (result.status === 'superseded') superseded++;
+      if (result.status === 'rejected') done.reject(Error(JSON.stringify(result.diagnostics)));
+    }, done.reject);
+  }
+  function input() {
+    inputs.push(performance.now());
+    submit(camera(inputs.length));
+    if (inputs.length === count) clearInterval(timer);
+  }
+  const controller = attachMapCanvas({
+    ...session,
+    render(now) {
+      // Include repeated and unpresented draws up to the first final position.
+      if (inputs.length && frames.at(-1)?.index !== count - 1) draws++;
+      return session.render(now, inputs.length && inputs.length < count ? { panOrigin: base } : undefined);
+    },
+    presentFrame(frame, commit) {
+      if (!session.presentFrame(frame, commit)) return false;
+      const at = performance.now();
+      const step = Math.round((frame.view.center[0] - base.center[0]) / (stride * degree));
+      if (step > 0) frames.push({ index: step - 1, at });
+      if (!frame.isLoading && !frame.needsRedraw) {
+        if (!step && timer === undefined) timer = setInterval(input, 8);
+        if (step === count) done.resolve(frame as MapFrame);
+      }
+      return true;
+    },
+  }, canvas, { onError: done.reject });
+  const timeout = setTimeout(() => done.reject(Error('Worker pan did not settle')), 20000);
+  try {
+    submit(base);
+    const frame = await done.promise;
+    const { width, height, data } = frame.image;
+    const actual = canvas.getContext('2d')!.getImageData(0, 0, width, height).data;
+    const pixels = new Uint32Array(data.buffer, data.byteOffset, data.length / 4);
+    if (!pixels.some(p => p !== pixels[0])) throw Error('Blank worker canvas');
+    if (!actual.every((v, i) => v === data[i])) throw Error('Stale worker canvas');
+    if (firstEast === undefined) throw Error('Missing east tile request');
+    return { ...panResponse(inputs, frames), draws, superseded, requests, eastRequestMs: firstEast - inputs[crossing] };
+  } finally {
+    clearInterval(timer);
+    clearTimeout(timeout);
+    controller.dispose();
+    session.dispose();
+    worker.terminate();
+  }
+}
+
+Object.assign(window, { replay, workerPan });

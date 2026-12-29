@@ -15,7 +15,8 @@ export type MapCanvasProjection = 'mercator' | GlobeProjection;
  */
 export interface MapCanvasSession {
   readonly presented: { getSnapshot(): { readonly view: Required<ReadonlyView> } | undefined };
-  subscribe(invalidate: () => void): () => void;
+  /** Pass the new revision when publishing a camera or style to bypass resource batching. */
+  subscribe(invalidate: (revision?: number) => void): () => void;
   render(nowMs?: number, hints?: RenderHints): Promise<DisplayFrame | undefined>;
   presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
 }
@@ -340,9 +341,13 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   const ResizeObserverCtor = options.ResizeObserver
     ?? (typeof globalThis.ResizeObserver === 'function' ? globalThis.ResizeObserver : undefined);
 
+  // Half a 60 Hz frame. Camera and resource draws also advance the fade.
+  const fadeInterval = 8;
   let disposed = false;
   let dirty = false;
+  let fadeAfter = 0;
   let invalidated = false;
+  let published = false;
   let loading = false;
   let batchUntil = 0;
   let batch: ReturnType<typeof setTimeout> | undefined;
@@ -426,14 +431,26 @@ export function attachMapCanvas<P extends DisplayPresenter>(
 
   function scheduleDraw() {
     if (disposed) return;
+    fadeAfter = 0;
     dirty = true;
     requestFrame();
   }
 
   // A draw also starts downloads. Don't wait for a display refresh to discover
   // the next tile or glyph range. Batch synchronous changes and serialize draws.
-  function invalidate() {
-    if (disposed || invalidated) return;
+  function invalidate(revision?: number) {
+    if (disposed) return;
+    if (revision !== undefined) {
+      // The new view may need different tiles. Don't let a timer for arrivals
+      // in the previous view postpone discovering them.
+      published = true;
+      if (batch !== undefined) {
+        clearTimeout(batch);
+        batch = undefined;
+        queueMicrotask(flush);
+      }
+    }
+    if (invalidated) return;
     invalidated = true;
     if (!busy) queueFlush();
   }
@@ -441,7 +458,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   function queueFlush() {
     // Fetch completions arrive in separate tasks. Give a burst of arrivals a
     // chance to share one draw, without moving the deadline on each arrival.
-    if (!loading) {
+    if (!loading || published) {
       queueMicrotask(flush);
       return;
     }
@@ -462,7 +479,10 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     clearTimeout(sharpenTimer);
     batch = undefined;
     invalidated = false;
+    const newRevision = published;
+    published = false;
     dirty = false;
+    fadeAfter = 0;
     busy = true;
     let needsRedraw = false;
     try {
@@ -473,14 +493,17 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       if (disposed) return;
       if (frame && adaptivePixelRatio) adaptPixelRatio(frame, started, now());
       loading = !!frame?.isLoading;
-      batchUntil = loading && frame?.needsRedraw ? started + 8 : 0;
+      batchUntil = loading && frame?.needsRedraw ? started + fadeInterval : 0;
       if (frame) {
         // Even a frame that was not shown can belong to a fade that needs the next one.
         needsRedraw = frame.needsRedraw;
-        await presenter.present(frame, commit => {
+        const shown = await presenter.present(frame, commit => {
           if (disposed) return false;
           return session.presentFrame(frame, commit);
         });
+        // A camera update just sampled the fade. Avoid starting a second
+        // synchronous draw on a nearby tick while more inputs are arriving.
+        if (shown && newRevision && needsRedraw && !dirty) fadeAfter = started + fadeInterval;
       }
     } catch (error) {
       needsRedraw = false;
@@ -515,7 +538,13 @@ export function attachMapCanvas<P extends DisplayPresenter>(
         if (activeAnimation) requestFrame();
       }
     }
-    if (dirty && !busy) void draw();
+    if (dirty && !busy) {
+      if (!invalidated && fadeAfter && now() < fadeAfter) {
+        // Defer only the redundant tick, never an explicit draw or new data.
+        fadeAfter = 0;
+        requestFrame();
+      } else void draw();
+    }
   }
 
   const unsubscribe = session.subscribe(invalidate);

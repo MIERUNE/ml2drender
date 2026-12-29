@@ -829,6 +829,32 @@ pub unsafe extern "C" fn renderer_render_frame_ms(
     frame_output(unsafe { &mut *r }.render_frame_ms_output(oldest as u64, Some(now_ms), symbol_fade_duration))
 }
 
+/// Like renderer_render_frame_ms, with a host poll between phases and layers.
+/// Status 3 means the host cancelled the draw and there is no output.
+///
+/// # Safety
+/// `r` must be live. The import must not reenter Wasm or throw.
+#[cfg(all(feature = "interruptible", target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_render_interruptible(
+    r: *mut Renderer,
+    oldest: f64,
+    now_ms: f64,
+    symbol_fade_duration: f64,
+) -> u32 {
+    #[link(wasm_import_module = "ml2drender")]
+    unsafe extern "C" {
+        fn interrupted() -> u32;
+    }
+    clear_out();
+    let poll = || unsafe { interrupted() != 0 };
+    match unsafe { &mut *r }.render_frame_ms_until(oldest as u64, Some(now_ms), symbol_fade_duration, Some(&poll)) {
+        Ok(Some(frame)) => frame_output(Ok(frame)),
+        Ok(None) => 3,
+        Err(e) => frame_output(Err(e)),
+    }
+}
+
 fn frame_output(result: Result<(FrameOutput, bool), ml2drender::Error>) -> u32 {
     match result {
         Ok((rgba, pending)) => {

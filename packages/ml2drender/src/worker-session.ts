@@ -1,14 +1,15 @@
 import {
-  resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
+  coreView, resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
 } from './api.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
+import { capture } from './snapshot.ts';
 import type { MapOverlay } from './overlays.ts';
 import type {
   ClusterFeature, ClusterLeavesOptions, FeatureQueryOptions, FeatureQueryResult, QueryGeometry,
   SourceQueryOptions, SourceQueryResult, SourceTarget,
 } from './query.ts';
 import {
-  notifyAll, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints,
+  interruptFlag, notifyAll, rejected, sameValue, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints, type WorkerHints,
   type RevisionToken, type SubmitOutcome,
 } from './session.ts';
 
@@ -68,9 +69,12 @@ export interface WorkerPresentedMapStore {
  */
 export interface WorkerMapSession {
   readonly presented: WorkerPresentedMapStore;
-  /** Matching sourceVersions skip transfer of sources confirmed by the worker. */
+  /** Matching sourceVersions skip transfer of sources confirmed by the worker.
+   * During a draw, consecutive camera-only submissions may share a single update.
+   * Earlier views then resolve as `superseded` once the worker accepts the latest view. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
-  subscribe(invalidate: () => void): () => void;
+  /** Receives the published revision for new declarations and no revision for other redraws. */
+  subscribe(invalidate: (revision?: number) => void): () => void;
   render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined>;
   /** While a submission is unresolved, returns false without drawing and schedules
    * another invalidation once the worker has confirmed the active revision. */
@@ -87,6 +91,10 @@ export interface WorkerMapSession {
 
 /** Host options for {@link createWorkerSession}. @experimental */
 export interface WorkerSessionOptions {
+  /** Allow new input to interrupt a refresh of the displayed revision between layers.
+   * Requires shared memory and a worker using the optional `interruptible` Wasm build.
+   * Otherwise the draw runs to completion. Defaults to false. */
+  interruptible?: boolean;
   /** Optional resource loader executed on the host thread and bridged to the worker when requested.
    * Omit to let the worker fetch resources directly with its own `fetch` or custom loader. */
   loadResource?: ResourceLoader;
@@ -156,11 +164,54 @@ const SIMPLE_DELTA_FIELDS: readonly ('images' | 'slots' | 'globalState' | 'featu
 
 type WireSnapshot = Partial<MapSnapshot> & { readonly view: MapSnapshot['view'] };
 
+interface Submission {
+  readonly snapshot: WireSnapshot;
+  readonly reuse?: readonly DeltaField[];
+  readonly reuseOverlayStates?: ReadonlySet<string>;
+}
+
+// Only combine ordinary cameras. Let the session report malformed inputs and
+// pitch diagnostics in order, so a bad view can never replace a valid one.
+function ordinaryCamera(view: MapSnapshot['view']): boolean {
+  try {
+    if (!Array.isArray(view.center) || view.center.length !== 2 || 'pitch' in view) return false;
+    coreView(view, false);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A mutable style still needs a synchronous read on each submit. Compare it to
+// our own copy and allocate only changed branches. Versioned sources may have
+// non-JSON placeholders that only the worker can resolve.
+function captureSubmission(message: Submission, previous?: Submission): Submission | SubmitOutcome {
+  if (!previous?.snapshot.style || message.snapshot.sourceVersions || previous.snapshot.sourceVersions) {
+    return structuredClone(message);
+  }
+  const { style, ...rest } = message.snapshot;
+  let owned: WireSnapshot['style'];
+  try {
+    owned = capture(style, previous.snapshot.style) as WireSnapshot['style'];
+  } catch (error) {
+    return rejected('snapshot', error);
+  }
+  const copy = structuredClone({ ...message, snapshot: rest });
+  return { ...copy, snapshot: { ...copy.snapshot, style: owned } };
+}
+
+function sameDeclaration(a: Submission, b: Submission): boolean {
+  // Images have non-JSON buffers and scoped deltas depend on the preceding acknowledgement.
+  if (a.snapshot.images || b.snapshot.images || a.reuseOverlayStates || b.reuseOverlayStates) return false;
+  const { view: av, ...left } = a.snapshot;
+  const { view: bv, ...right } = b.snapshot;
+  return ordinaryCamera(av) && ordinaryCamera(bv) && sameValue(a.reuse, b.reuse) && sameValue(left, right);
+}
+
 type HostMessage =
   | { readonly type: 'init'; readonly hasHostLoader: boolean }
-  | { readonly type: 'submit'; readonly id: number; readonly snapshot: WireSnapshot;
-      readonly reuse?: readonly DeltaField[]; readonly reuseOverlayStates?: ReadonlySet<string> }
-  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints }
+  | ({ readonly type: 'submit'; readonly id: number } & Submission)
+  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints; readonly interrupt?: Int32Array }
   | { readonly type: 'present'; readonly sequence: number }
   | { readonly type: 'project'; readonly id: number; readonly sequence: number; readonly lngLat: readonly [number, number] }
   | { readonly type: 'unproject'; readonly id: number; readonly sequence: number; readonly point: readonly [number, number] }
@@ -205,7 +256,7 @@ type HostMessage =
   | { readonly type: 'dispose' };
 
 type WorkerMessage =
-  | { readonly type: 'invalidate' }
+  | { readonly type: 'invalidate'; readonly revision?: number }
   | { readonly type: 'error'; readonly message: string }
   | { readonly type: 'resourceError'; readonly failure: ResourceFailure }
   | { readonly type: 'submitResult'; readonly id: number; readonly outcome: SubmitOutcome }
@@ -395,7 +446,7 @@ export function createWorkerSession(
   options: WorkerSessionOptions = {},
 ): WorkerMapSession {
   const { loadResource, immutable = false, onError = (error: unknown) => console.error(error), onResourceError = warnFailure } = options;
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(revision?: number) => void>();
   const observers = new Set<(map: WorkerPresentedMap | undefined) => void>();
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: unknown) => void }>();
   const loaders = new Map<number, AbortController>();
@@ -411,10 +462,14 @@ export function createWorkerSession(
   let confirmed: SentVersions = new Map();
   let confirmedRefs: SnapshotRefs | undefined;
   let duringCommit: Array<Extract<HostMessage, { id: number }>> | undefined;
-  // A submission that reached the worker during a draw would make the frame stale before it can be shown,
-  // so a drag faster than the draws would show nothing. Hold submissions until the frame was presented.
+  // Protect the first frame of each revision so a fast drag cannot starve the
+  // display. A refresh of an already shown revision can yield to new input.
   const drawing = new Set<number>();
-  let held: Array<Extract<HostMessage, { type: 'submit' }>> = [];
+  const interrupts = new Map<number, Int32Array>();
+  const interruptible = options.interruptible && typeof SharedArrayBuffer !== 'undefined' && globalThis.crossOriginIsolated !== false;
+  let canYield = false;
+  const held: { id: number; latest: Submission; result: Promise<SubmitOutcome> }[] = [];
+  let heldCount = 0; // Count callers, including those sharing a worker request.
   let latestRevision = 0;
   let displayed: WorkerPresentedMap | undefined;
 
@@ -422,19 +477,42 @@ export function createWorkerSession(
     // A submit inside commit must reach the worker after the presentation.
     // Capture even these reentrant calls synchronously, before user code can mutate them.
     if (duringCommit && 'id' in payload) duringCommit.push(structuredClone(payload));
-    else endpoint.postMessage(wrap(payload));
+    else {
+      endpoint.postMessage(wrap(payload));
+      // Signal only after a successful post. A failed clone must leave the
+      // active draw alone. The worker still validates every submission.
+      if (payload.type === 'submit' || payload.type === 'dispose') {
+        for (const flag of interrupts.values()) Atomics.store(flag, 0, 1);
+      }
+    }
   }
 
-  function sendSubmit(message: Extract<HostMessage, { type: 'submit' }>) {
-    // Capture now, before user code can mutate the snapshot.
-    if (drawing.size) held.push(structuredClone(message));
-    else send(message);
+  function holdSubmission(message: Submission) {
+    const last = held.at(-1);
+    if (last && sameDeclaration(last.latest, message)) {
+      last.latest = message;
+      heldCount++;
+      return last;
+    }
+    const id = ++nextId;
+    const result = new Promise<SubmitOutcome>((resolve, reject) => pending.set(id, { resolve, reject }));
+    const group = { id, latest: message, result };
+    held.push(group);
+    heldCount++;
+    return group;
   }
 
   function releaseHeld() {
-    const messages = held;
-    held = [];
-    for (const message of messages) send(message);
+    if (!heldCount) return;
+    heldCount = 0;
+    for (const { id, latest } of held.splice(0)) {
+      try {
+        send({ type: 'submit', id, ...latest });
+      } catch (error) {
+        pending.get(id)?.reject(error);
+        pending.delete(id);
+      }
+    }
   }
 
   /** Stop holding submissions for one draw, or for all of them. */
@@ -552,7 +630,10 @@ export function createWorkerSession(
     if (!msg) return;
     switch (msg.type) {
       case 'invalidate':
-        notifyAll(listeners);
+        // Publication already requests a replacement for any skipped frame.
+        // Resource notifications alone cannot confirm the pending submission.
+        if (msg.revision !== undefined) skipped = false;
+        notifyAll(listeners, msg.revision);
         return;
       case 'error':
         onError(new Error(msg.message));
@@ -571,6 +652,9 @@ export function createWorkerSession(
         return;
       }
       case 'renderResult': {
+        const flag = interrupts.get(msg.id);
+        interrupts.delete(msg.id);
+        if (!msg.frame && flag && Atomics.load(flag, 0) && submissions) skipped = true;
         const entry = pending.get(msg.id);
         if (!entry) return;
         pending.delete(msg.id);
@@ -591,6 +675,7 @@ export function createWorkerSession(
         return;
       }
       case 'rpcError': {
+        interrupts.delete(msg.id);
         const entry = pending.get(msg.id);
         if (!entry) return;
         pending.delete(msg.id);
@@ -655,10 +740,16 @@ export function createWorkerSession(
     confirmedRefs = sharedRefs;
     submissions++;
     try {
-      const outcome = await rpc<SubmitOutcome>(id => sendSubmit({
-        type: 'submit', id, snapshot: encoded, ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }),
-      }));
-      if (submissions === 1 && (outcome.status === 'applied' || outcome.status === 'unchanged')) {
+      const message = { snapshot: encoded, ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }) };
+      // Capture now, before user code can mutate the snapshot. A shared declaration
+      // can still fail validation, in which case every caller receives the rejection.
+      const captured = drawing.size ? captureSubmission(message, held.at(-1)?.latest) : message;
+      if ('status' in captured) return captured;
+      const group = drawing.size ? holdSubmission(captured) : undefined;
+      const outcome = await (group?.result ?? rpc<SubmitOutcome>(id => send({ type: 'submit', id, ...captured })));
+      if (outcome.status !== 'applied' && outcome.status !== 'unchanged') return outcome;
+      if (group && group.latest !== captured) return { status: 'superseded' };
+      if (submissions === 1) {
         confirmed = sent;
         confirmedRefs = nextRefs;
       }
@@ -690,7 +781,7 @@ export function createWorkerSession(
     const meta = frames.get(frame);
     if (!meta || disposed || presenting || meta.revision !== latestRevision) return false;
     if (displayed && meta.sequence <= displayed.sequence) return false;
-    if (submissions > held.length) {
+    if (submissions > heldCount) {
       skipped = true;
       return false;
     }
@@ -705,6 +796,7 @@ export function createWorkerSession(
         if (disposed) return false;
         send({ type: 'present', sequence: meta.sequence });
         displayed = makePresented(frame);
+        canYield = true;
       } finally {
         flushDeferred();
         endDraw();
@@ -733,7 +825,7 @@ export function createWorkerSession(
     }),
     submit,
     subscribe(invalidate) {
-      const fn = () => invalidate();
+      const fn = (revision?: number) => invalidate(revision);
       if (!disposed) listeners.add(fn);
       return () => { listeners.delete(fn); };
     },
@@ -742,8 +834,16 @@ export function createWorkerSession(
       // Draw the latest submission, even if that makes an earlier frame stale.
       releaseHeld();
       return rpc<MapFrame | undefined>(id => {
-        send({ type: 'render', id, nowMs, hints });
-        drawing.add(id);
+        const refresh = canYield && !submissions && displayed?.revision === latestRevision;
+        if (refresh && interruptible) {
+          const interrupt = new Int32Array(new SharedArrayBuffer(4));
+          send({ type: 'render', id, nowMs, hints, interrupt });
+          interrupts.set(id, interrupt);
+        } else send({ type: 'render', id, nowMs, hints });
+        // If an unchanged or rejected submit prevents presentation, protect
+        // the retry so a stream of such submits cannot starve the display.
+        canYield = false;
+        if (!refresh) drawing.add(id);
       });
     },
     presentFrame,
@@ -763,7 +863,9 @@ export function createWorkerSession(
       endpoint.removeEventListener('messageerror', onEndpointError);
       listeners.clear();
       rejectAll(new Error('Worker session is disposed'));
-      held = [];
+      interrupts.clear();
+      held.length = 0;
+      heldCount = 0;
       confirmed.clear();
       confirmedRefs = undefined;
       symbols.clear();
@@ -834,7 +936,7 @@ export function serveWorkerSession(
           onResourceError: failure => send({ type: 'resourceError', failure }),
         })
       : sessionOrFactory;
-    unsubscribe = session.subscribe(() => send({ type: 'invalidate' }));
+    unsubscribe = session.subscribe(revision => send({ type: 'invalidate', revision }));
     return session;
   }
 
@@ -912,7 +1014,8 @@ export function serveWorkerSession(
         const s = ensureSession(false);
         // Timers run once the worker has nothing left to compute for this draw.
         const waiting = setTimeout(() => send({ type: 'renderWaiting', id: msg.id }), 0);
-        void s.render(msg.nowMs, msg.hints).finally(() => clearTimeout(waiting)).then(
+        const hints: WorkerHints | undefined = msg.interrupt ? { ...msg.hints, [interruptFlag]: msg.interrupt } : msg.hints;
+        void s.render(msg.nowMs, hints).finally(() => clearTimeout(waiting)).then(
           frame => {
             if (disposed) return;
             if (!frame) {
