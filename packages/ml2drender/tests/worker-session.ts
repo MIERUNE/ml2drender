@@ -308,14 +308,18 @@ for (const explicit of [true, false]) {
   const worker = createWorkerSession(port1);
   const first = { style: dotStyle(0), view };
   const next = { style: dotStyle(20), view };
+  // Submissions right after a draw wait for its frame. Let that pass, so that they are sent at once.
+  const sent = () => new Promise(resolve => { setTimeout(resolve, 5); });
   try {
     await worker.submit(first);
     const frame = (await worker.render())!;
+    await sent();
     const pending = worker.submit(next);
     assert.equal(worker.presentFrame(frame, () => assert.fail('unconfirmed revision')), false);
     await pending;
     assert.equal(worker.presented.getSnapshot(), undefined);
     const current = (await worker.render())!;
+    await sent();
     let wakes = 0;
     worker.subscribe(() => { wakes++; });
     for (const candidate of [next, { ...next, view: { ...view, width: -1 } }]) {
@@ -351,6 +355,79 @@ for (const explicit of [true, false]) {
     assert.equal((await submitted!).status, 'applied');
     assert.equal(worker.presented.getSnapshot(), beforeThrow);
     assert.equal((await beforeThrow.queryRenderedFeatures([64, 32])).features.length, 1);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Submissions made during a draw wait until its frame was shown, so a fast drag cannot starve the display.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true }));
+  const worker = createWorkerSession(port1);
+  const style = dotStyle(0);
+  const at = (x: number) => ({ style, view: { ...view, zoom: 0, center: [x, 0] as [number, number] } });
+  try {
+    await worker.submit(at(0));
+    const submitted = [];
+    for (let i = 1; i <= 5; i++) {
+      const drawing = worker.render();
+      const moving = at(i);
+      submitted.push(worker.submit(moving));
+      moving.view.center[0] = 50; // The declaration is captured by submit().
+      const frame = (await drawing)!;
+      assert.ok(worker.present(frame, () => {}), `frame ${i} is shown`);
+      assert.equal(frame.view.center[0], i - 1);
+      const shown = worker.presented.getSnapshot()!;
+      assert.equal((await shown.queryRenderedFeatures()).features.length, 1, 'the worker shows the same frame');
+    }
+    for (const outcome of await Promise.all(submitted)) assert.equal(outcome.status, 'applied');
+
+    // A render that follows a submission draws it, and a frame that is never presented does not hold others back.
+    const early = worker.render();
+    const last = worker.submit(at(7));
+    const late = (await worker.render())!;
+    await early;
+    assert.equal(late.view.center[0], 7);
+    assert.equal((await last).status, 'applied');
+    await worker.render();
+    assert.equal((await worker.submit(at(8))).status, 'applied');
+
+    // Disposal settles held submissions too.
+    const unfinished = worker.render().catch(() => {});
+    const dropped = worker.submit(at(9));
+    worker.dispose();
+    await assert.rejects(dropped, /disposed/);
+    await unfinished;
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// A draw that waits for a download does not hold submissions back.
+{
+  const { port1, port2 } = new MessageChannel();
+  let asked!: () => void;
+  const waiting = new Promise<void>(resolve => { asked = resolve; });
+  const stop = serveWorkerSession(port2, createMapSession({
+    wasm, progressive: false, loadResource: () => { asked(); return new Promise(() => {}); },
+  }));
+  const worker = createWorkerSession(port1);
+  try {
+    await worker.submit({
+      style: { version: 8, sources: { p: { type: 'geojson', data: 'https://example.com/p.json' } }, layers: [{ id: 'p', type: 'circle', source: 'p' }] },
+      view,
+    });
+    const blocked = worker.render();
+    await waiting;
+    assert.equal((await worker.submit({ style: dotStyle(0), view })).status, 'applied');
+    assert.equal(await blocked, undefined);
   } finally {
     worker.dispose();
     stop();

@@ -516,7 +516,7 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
   const host = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
     getView: () => view,
     onViewChange(v) { proposals++; view = v; host.scheduleDraw(); },
-    projection: () => projection, pixelPan: true, inertia: end === 'inertia', reducedMotion: () => false,
+    projection: () => projection, inertia: end === 'inertia', reducedMotion: () => false,
     now: () => clock,
     scheduleFrame(cb) { tick = cb; return 1; },
     cancelFrame() { tick = undefined; },
@@ -576,6 +576,38 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
     else await Promise.resolve();
     assert.equal(hints.at(-1), undefined, end);
     if (end !== 'inertia') assert.equal(proposals, beforeRelease, 'settlement only needs a draw');
+  } finally { host.dispose(); }
+}
+
+// pixelPan: false draws the exact view throughout a drag.
+{
+  const canvas = mockCanvas();
+  let view: View = { center: [0, 0], zoom: 5, width: 200, height: 100 };
+  let tick: FrameRequestCallback | undefined;
+  const hints: unknown[] = [];
+  const session = {
+    subscribe() { return () => {}; },
+    async render(_time, hint) { hints.push(hint); return undefined; },
+  } as MapSession;
+  const host = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    getView: () => view,
+    onViewChange(v) { view = v; host.scheduleDraw(); },
+    pixelPan: false,
+    scheduleFrame(cb) { tick = cb; return 1; },
+    cancelFrame() { tick = undefined; },
+  });
+  try {
+    // The initial draw runs in a microtask. Only the requested drag draw needs a frame.
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(hints, [undefined]);
+    canvas.dispatch('pointerdown', { pointerId: 1, button: 0, clientX: 55, clientY: 55 });
+    canvas.dispatch('pointermove', { pointerId: 1, button: 0, clientX: 65, clientY: 55 });
+    assert.ok(tick);
+    tick(16);
+    await Promise.resolve();
+    assert.ok(view.center[0] < 0);
+    assert.deepEqual(hints, [undefined, undefined]);
   } finally { host.dispose(); }
 }
 

@@ -87,8 +87,8 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
   dragRotate?: boolean;
   /** Enable drag pan inertia on pointer release. Disabled automatically under reduced motion. Default true. */
   inertia?: boolean;
-  /** Snap north-up Mercator drags and their inertia to whole output pixels.
-   * The final draw uses the exact requested center. Default false. */
+  /** Snap north-up Mercator drags and their inertia to whole output pixels, so that most pixels can be reused.
+   * The final draw uses the exact requested center. Default true. */
   pixelPan?: boolean;
   /** Enable double-click zoom. Default true. */
   doubleClickZoom?: boolean;
@@ -308,7 +308,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   const interactive = options.interactive !== false && !!onViewChange;
   const dragRotate = options.dragRotate !== false;
   const inertia = options.inertia !== false;
-  const pixelPan = options.pixelPan === true;
+  const pixelPan = options.pixelPan !== false;
   const doubleClickZoom = options.doubleClickZoom !== false;
   const keyboard = options.keyboard !== false;
   const isReducedMotion = options.reducedMotion ?? defaultReducedMotion;
