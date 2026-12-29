@@ -210,7 +210,9 @@ impl Renderer {
                                 {
                                     scene = draw.scene.as_deref_mut().filter(|_| capture);
                                 }
-                                (draw.index.as_deref_mut(), draw.padding.get_mut(i).map(render::PaintPadHint::Observe))
+                                let index =
+                                    draw.index.as_deref_mut().and_then(|index| (!index.skip(i)).then_some(index));
+                                (index, draw.padding.get_mut(i).map(render::PaintPadHint::Observe))
                             }
                             None => (None, clip_pad.map(render::PaintPadHint::Clip)),
                         };

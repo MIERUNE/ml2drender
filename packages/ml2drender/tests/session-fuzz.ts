@@ -59,13 +59,19 @@ function feature(id: number): Json {
   return { type: 'Feature', id, properties: { k: int(2) }, geometry: { type: 'Polygon', coordinates: [ring] } };
 }
 
+const recent: Json[] = [];
+/** Often repeats earlier data, so that a base and an overlay, or two revisions, can share a version token. */
 function source(): Json {
-  return {
+  if (recent.length && chance(3)) return structuredClone(pick(recent));
+  const next = {
     type: 'geojson',
     data: { type: 'FeatureCollection', features: some([0, 1, 2, 3], 4).map(feature) },
     ...(chance(6) && { promoteId: 'k' }),
     ...(chance(6) && { filter: ['==', ['get', 'k'], 1] }),
   };
+  recent.push(next);
+  if (recent.length > 4) recent.shift();
+  return next;
 }
 
 function layer(id: string, sources: string[]): Json {
@@ -250,7 +256,8 @@ for (let step = 0; step < steps;) {
       if (accepted(expected.status)) {
         current = burst.at(-1);
         if (time !== undefined) time += int(3) * 16;
-        const frames = await Promise.all([live, worker, fresh].map(s => s.render(time, panOrigin && { panOrigin })));
+        const hints = { panOrigin, maxPixelRatio: chance(6) ? 0.75 : undefined };
+        const frames = await Promise.all([live, worker, fresh].map(s => s.render(time, hints)));
         const image = frames[2]!.image;
         for (const [n, name] of ['live', 'worker'].entries()) {
           deepEqual(frames[n]!.image.data, image.data, `${name} pixels differ from a new session`);

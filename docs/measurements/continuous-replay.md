@@ -115,10 +115,10 @@ still has to finish before the worker can process another camera.
 ### Background reuse during a Worker pan
 
 A label fade can redraw the last drag position before the next input arrives.
-The renderer now keeps the pixels below the labels across that draw. While
-vector tiles load, it also checks which tiles supply the visible geometry,
-including parent and child fallbacks. A change to that list triggers a full
-repaint. Each frame still gets a fresh feature index and symbol pass.
+The build measured here (`a6c5bc4e`) kept the pixels below the labels across
+that draw and repainted when the list of visible vector tiles or their
+fallbacks changed. The subsequent implementation from `28322d53` can repaint
+only the affected regions when tiles arrive.
 
 This separate Chrome run used the same controller for both Wasm builds, with
 `72ca3238` as the baseline. The table shows medians of five runs per build
@@ -158,8 +158,35 @@ after one warm-up pair. All runs issued 12 requests.
 
 The clearest change was fewer draws. DPR 2 showed 93–96 positions in both
 configurations, with one fewer at the median. The timing ranges overlapped.
-An input posted during a synchronous Wasm call still waits for that call to
-finish before the worker can process it.
+With the standalone module, an input posted during a synchronous Wasm call
+still waits for that call to finish before the worker can process it.
+
+### Interruptible Worker refreshes
+
+After integrating `f2f689a6`, two local Chrome tests used the optional Wasm
+module on a cross-origin isolated page. Each alternated the proxy's
+`interruptible` option for one warm-up pair and five measured pairs. These
+medians compare the two settings within each test.
+
+* A stress test stacked 80 translucent circle layers (radius 120 CSS pixels)
+  at the center of a 512 × 512 view at DPR 2, zoom 2. The worker signalled
+  the host as it started a refresh. The host moved the center 30 degrees
+  east immediately. Time from submission to acknowledgement fell from
+  46.28 to 0.62 ms. Time through presentation of the replacement frame
+  fell from 84.88 to 39.03 ms, excluding canvas upload. A separate check
+  sent input on poll 8 inside Wasm. The refresh stopped on poll 9 and the
+  previous frame still returned all 80 hits at the center.
+* The Berlin Bright Worker replay at DPR 2 showed all 96 positions and
+  issued 12 requests in every run. The median number of interrupted
+  refreshes was one with the option on. Input-to-canvas p95 went from
+  2.48 to 2.75 ms and p99 from 6.25 to 6.64 ms. The short draws left
+  little work to cancel.
+
+The check is cooperative. A single layer, a retained partial repaint or
+the first frame at a new camera can still run to completion. The option
+defaults to off. Run `pnpm build:wasm:interruptible` followed by
+`node packages/ml2drender/tests/interruptible.ts` for the deterministic
+interruption, retry and query checks.
 
 ### Background reuse during loading
 

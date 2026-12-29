@@ -128,13 +128,17 @@ export class WasmBackend implements Backend {
           const len = this.wasm.renderer_attributions(handle);
           attributions = len === 0 ? [] : JSON.parse(outputText(this.wasm));
         }
-        const result = frame?.interrupt && this.settings.onInvalidate && !view.tiled && this.wasm.renderInterruptible
-          ? this.wasm.renderInterruptible(frame.interrupt, handle, oldest, nowMs ?? performance.now(), this.settings.fadeDuration)
-          : (this.settings.onInvalidate || this.settings.fadeDuration || nowMs !== undefined) && !view.tiled
-          ? this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), this.settings.fadeDuration)
-            ?? this.wasm.renderer_render_frame(handle, oldest, this.settings.fadeDuration ? (nowMs ?? performance.now()) / this.settings.fadeDuration : NaN)
-          : this.wasm.renderer_render(handle, oldest);
-        if (result === 3) throw interruptedFrame;
+        const { onInvalidate, fadeDuration } = this.settings;
+        let result: number;
+        if (view.tiled || (!onInvalidate && !fadeDuration && nowMs === undefined)) {
+          result = this.wasm.renderer_render(handle, oldest);
+        } else if (frame?.interrupt && onInvalidate && this.wasm.renderInterruptible) {
+          result = this.wasm.renderInterruptible(frame.interrupt, handle, oldest, nowMs ?? performance.now(), fadeDuration);
+          if (result === 3) throw interruptedFrame;
+        } else {
+          result = this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), fadeDuration)
+            ?? this.wasm.renderer_render_frame(handle, oldest, fadeDuration ? (nowMs ?? performance.now()) / fadeDuration : NaN);
+        }
         fading = result === 2;
         this.isFading = fading;
         if (result && frame && !('projjson' in view)) camera = screenCamera(this.wasm, handle, view);

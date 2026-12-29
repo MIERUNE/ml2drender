@@ -168,8 +168,16 @@ impl Meridian {
             ],
         }
     }
+    #[inline]
     fn series(c: &[f64; 4], x: f64) -> f64 {
-        x + c.iter().enumerate().map(|(k, c)| c * (2.0 * (k + 1) as f64 * x).sin()).sum::<f64>()
+        // Clenshaw recurrence for Σ c[k]·sin(2(k+1)x): one sin/cos instead of four.
+        let (s2, c2) = (2.0 * x).fast_sin_cos();
+        let k = 2.0 * c2;
+        let b3 = c[3];
+        let b2 = c[2] + k * b3;
+        let b1 = c[1] + k * b2 - b3;
+        let b0 = c[0] + k * b1 - b2;
+        x + b0 * s2
     }
     pub(super) fn arc(&self, phi: f64) -> f64 {
         self.r * Self::series(&self.fwd, phi)

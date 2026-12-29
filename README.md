@@ -326,6 +326,12 @@ redraws at the exact center when motion ends. If every symbol layer shown at the
 the renderer can reuse one extra RGBA image (up to 64 MiB) and rebuild the picking index for
 the displayed view. Styles with geometry above visible symbols keep the exact center throughout the drag.
 So do images larger than 16,777,216 output pixels, such as 3840 × 2160 CSS pixels at a pixel ratio of 2.
+
+On displays with a pixel ratio above 1.25, `attachMapCanvas` also lowers the pixel ratio while the zoom or bearing
+changes and drawing takes longer than 20 ms, so slow devices show more frames of a softer picture. The map is drawn
+sharply again as soon as the motion ends or pauses. Set `adaptivePixelRatio: false` to turn this off. A custom presenter
+gets smaller frames meanwhile, and the canvas needs a CSS size.
+With your own draw loop, pass `maxPixelRatio` to `session.render()`.
 See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
 
 #### Skip unchanged sources
@@ -386,10 +392,18 @@ import { createMapSession, serveWorkerSession } from '@ml2drender/wasm';
 
 const wasm = await WebAssembly.compileStreaming(fetch('/ml2drender-interruptible.wasm'));
 serveWorkerSession(self, host => createMapSession({ ...host, wasm, progressive: true }));
+self.postMessage('ready');
 ```
 
 ```ts
 // In the application
+import { createWorkerSession } from '@ml2drender/wasm';
+
+const worker = new Worker(new URL('./map.worker.ts', import.meta.url), { type: 'module' });
+await new Promise<void>((resolve, reject) => {
+  worker.addEventListener('message', () => resolve(), { once: true });
+  worker.addEventListener('error', reject, { once: true });
+});
 const session = createWorkerSession(worker, { interruptible: true });
 ```
 

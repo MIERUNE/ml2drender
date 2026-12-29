@@ -488,7 +488,8 @@ for (const immutable of [false, true]) {
 
 // A redraw of an already displayed position may give way to a new camera.
 // Check message order without relying on the worker's download timeout.
-{
+// The standalone Wasm build must work even when interruption is requested.
+for (const interruptible of [false, true]) {
   const { port1, port2 } = new MessageChannel();
   const session = createMapSession({ wasm, queryable: true });
   const events: string[] = [];
@@ -496,7 +497,7 @@ for (const immutable of [false, true]) {
     ...session,
     submit(snapshot) { events.push('submit'); return session.submit(snapshot); },
   });
-  const worker = createWorkerSession(port1);
+  const worker = createWorkerSession(port1, { interruptible });
   const style = dotStyle(0);
   const marker = () => new Promise<void>(resolve => {
     const receive = (event: MessageEvent) => {

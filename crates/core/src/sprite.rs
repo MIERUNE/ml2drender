@@ -252,6 +252,12 @@ impl Sprites {
         std::mem::take(&mut self.current.unreadable) | other
     }
 
+    /// Whether `url` belongs to a sprite sheet of either density.
+    pub(crate) fn uses(&self, url: &str) -> bool {
+        let sheets = [Some(&self.current), self.other.as_deref()];
+        sheets.into_iter().flatten().flat_map(|s| &s.sources).any(|s| s.json_url == url || s.png_url == url)
+    }
+
     /// Return whether the current view acquired any new images.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) -> bool {
         let count = self.current.images.len();
@@ -424,6 +430,7 @@ impl crate::Renderer {
     }
 
     fn insert_image(&mut self, name: &str, image: Rc<StyleImage>) {
+        self.settle_hits();
         self.sprites.set_runtime(name, Some(image));
         self.images_changed();
     }
@@ -434,6 +441,7 @@ impl crate::Renderer {
         if !self.sprites.current.images.get(name).is_some_and(|im| im.runtime) {
             return Err(crate::Error::Style(format!("no registered image {name:?}")));
         }
+        self.settle_hits();
         self.sprites.set_runtime(name, None);
         self.images_changed();
         Ok(())
@@ -486,6 +494,7 @@ impl crate::Renderer {
             return Err(Style("unexpected trailing image bytes".into()));
         }
         // No mutation until every image can be installed.
+        self.settle_hits();
         if base == 0 {
             let names: Vec<_> =
                 self.sprites.images().iter().filter(|(_, im)| im.runtime).map(|(n, _)| n.clone()).collect();

@@ -91,6 +91,9 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
   /** Snap north-up Mercator drags and their inertia to whole output pixels, so that most pixels can be reused.
    * The final draw uses the exact requested center. Default true. */
   pixelPan?: boolean;
+  /** Lower the pixel ratio, to 1.25 at the least, while the zoom or bearing changes and drawing cannot keep up.
+   * The map is drawn sharply again when the motion ends or pauses. Default true. */
+  adaptivePixelRatio?: boolean;
   /** Enable double-click zoom. Default true. */
   doubleClickZoom?: boolean;
   /** Enable arrow and +/- keyboard navigation on a focused canvas. Default true.
@@ -260,6 +263,14 @@ function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, conten
   return { width, height, pixelRatio };
 }
 
+// Lower the pixel ratio when draws take longer than SLOW_DRAW, aiming at TARGET_DRAW (milliseconds).
+const SLOW_DRAW = 20;
+const TARGET_DRAW = 16;
+// Sprites and raster tiles have another density at a ratio of 1 and would have to be loaded again.
+const MIN_MOTION_RATIO = 1.25;
+// Draw sharply again when the zoom and bearing have not changed for this long.
+const MOTION_PAUSE = 150;
+
 /**
  * Connect a {@link MapCanvasSession} ({@link MapSession}, {@link DisplaySession}, or
  * {@link WorkerMapSession}) to a browser `<canvas>` with framework-neutral draw scheduling,
@@ -310,6 +321,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   const dragRotate = options.dragRotate !== false;
   const inertia = options.inertia !== false;
   const pixelPan = options.pixelPan !== false;
+  const adaptivePixelRatio = options.adaptivePixelRatio !== false;
   const doubleClickZoom = options.doubleClickZoom !== false;
   const keyboard = options.keyboard !== false;
   const isReducedMotion = options.reducedMotion ?? defaultReducedMotion;
@@ -336,6 +348,11 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   let lastSize: ViewportSize | undefined;
   let panOrigin: ReadonlyView | undefined;
   let cachedInsets: CanvasInsets | undefined;
+  let lastDrawn: ReadonlyView | undefined;
+  let turnedAt = -Infinity;
+  let lastTurnMs = 0;
+  let maxPixelRatio: number | undefined;
+  let sharpenTimer: ReturnType<typeof setTimeout> | undefined;
 
   function refreshInsets(): CanvasInsets {
     cachedInsets = readCanvasInsets(canvas);
@@ -351,6 +368,32 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     if (!panOrigin) return;
     panOrigin = undefined;
     invalidate();
+  }
+
+  function sharpen() {
+    clearTimeout(sharpenTimer);
+    lastTurnMs = 0;
+    if (maxPixelRatio === undefined) return;
+    maxPixelRatio = undefined;
+    invalidate();
+  }
+
+  /** Choose the pixel ratio of the next draws from how long this one took. */
+  function adaptPixelRatio({ view }: DisplayFrame, started: number, ended: number) {
+    const turned = !!lastDrawn && (view.zoom !== lastDrawn.zoom || view.bearing !== lastDrawn.bearing);
+    lastDrawn = view;
+    if (turned) {
+      // One slow draw can be an exception, so go by the faster one of two in a row.
+      const ms = started - turnedAt < MOTION_PAUSE ? Math.min(lastTurnMs, ended - started) : 0;
+      lastTurnMs = ended - started;
+      turnedAt = ended;
+      const ratio = Math.min(view.pixelRatio, maxPixelRatio ?? Infinity);
+      if (ms > SLOW_DRAW && ratio > MIN_MOTION_RATIO) {
+        // Steps of a quarter, always at least one step down.
+        maxPixelRatio = Math.max(MIN_MOTION_RATIO, Math.floor(ratio * Math.sqrt(TARGET_DRAW / ms) * 4) / 4);
+        lastTurnMs = 0;
+      }
+    }
   }
 
   function requestFrame() {
@@ -422,6 +465,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   async function draw() {
     // An animation tick can consume the pending update first.
     clearTimeout(batch);
+    clearTimeout(sharpenTimer);
     batch = undefined;
     invalidated = false;
     const newRevision = published;
@@ -432,8 +476,11 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     let needsRedraw = false;
     try {
       const started = now();
-      const frame = await session.render(started, panOrigin && readProjection() === 'mercator' ? { panOrigin } : undefined);
+      const pan = readProjection() === 'mercator' ? panOrigin : undefined;
+      const hints = pan || maxPixelRatio ? { ...(pan && { panOrigin: pan }), ...(maxPixelRatio && { maxPixelRatio }) } : undefined;
+      const frame = await session.render(started, hints);
       if (disposed) return;
+      if (frame && adaptivePixelRatio) adaptPixelRatio(frame, started, now());
       loading = !!frame?.isLoading;
       batchUntil = loading && frame?.needsRedraw ? started + fadeInterval : 0;
       if (frame) {
@@ -452,6 +499,9 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       if (!disposed) onError(error);
     } finally {
       busy = false;
+      if (maxPixelRatio !== undefined && !disposed) {
+        sharpenTimer = setTimeout(sharpen, Math.max(0, turnedAt + MOTION_PAUSE - now()));
+      }
       if (invalidated && !disposed) queueFlush();
       else if (!disposed && (dirty || needsRedraw || activeAnimation)) {
         if (needsRedraw) dirty = true;
@@ -465,7 +515,10 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     if (disposed) return;
     if (activeAnimation) {
       const sample = activeAnimation.sample(now());
-      if (!sample || sample.done) settlePan();
+      if (!sample || sample.done) {
+        settlePan();
+        sharpen();
+      }
       if (!sample) {
         activeAnimation = undefined;
       } else {
@@ -658,7 +711,10 @@ export function attachMapCanvas<P extends DisplayPresenter>(
           }
         }
       }
-      if (!activeAnimation) settlePan();
+      if (!activeAnimation) {
+        settlePan();
+        sharpen();
+      }
       samples = [];
     }
   }
@@ -763,6 +819,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       if (disposed) return;
       disposed = true;
       clearTimeout(batch);
+      clearTimeout(sharpenTimer);
       stopMotion();
       if (frameId !== undefined) {
         cancelFrame(frameId);

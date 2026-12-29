@@ -975,4 +975,85 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
   assert.equal(canvas.listenerCount(), 0);
 }
 
+// Slow draws during a zoom or rotation lower the pixel ratio until the motion ends or pauses.
+{
+  const canvas = mockCanvas();
+  let view: View = { center: [5, 10], zoom: 5, bearing: 0, width: 200, height: 100, pixelRatio: 2 };
+  let clock = 0, cost = 60;
+  const drawn: (number | undefined)[] = [];
+  const invalidations: (() => void)[] = [];
+  const session = {
+    subscribe(f: () => void) { invalidations.push(f); return () => {}; },
+    async render(_time, hint) {
+      drawn.push(hint?.maxPixelRatio);
+      clock += cost;
+      return { ...makeMapFrame(drawn.length, makeImage(1, 1)), view };
+    },
+    presentFrame() { return true; },
+  } as unknown as MapSession;
+  const attach = (adaptivePixelRatio?: boolean) => attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    getView: () => view, onViewChange: v => { view = v; }, now: () => clock, adaptivePixelRatio,
+    scheduleFrame: () => 1, cancelFrame() {},
+  });
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  const step = async (change: Partial<View>) => {
+    drawn.length = 0;
+    view = { ...view, ...change };
+    for (const f of invalidations) f();
+    await settle();
+    return drawn.at(-1);
+  };
+  let host = attach();
+  await settle();
+  // Panning never lowers it, and neither does one slow draw.
+  for (const x of [1, 2, 3]) assert.equal(await step({ center: [x, 10] }), undefined);
+  for (const bearing of [1, 2]) assert.equal(await step({ bearing }), undefined);
+  assert.equal(await step({ bearing: 3 }), 1.25);
+  // It stays low when draws get faster, and for tiles that arrive in between.
+  cost = 5;
+  assert.equal(await step({ zoom: 5.1 }), 1.25);
+  assert.equal(await step({}), 1.25);
+  clock += 200;
+  assert.equal(await step({}), 1.25);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(drawn.at(-1), undefined, 'a pause draws sharply without a new submission');
+
+  // A little too slow takes a smaller step, and an exception among fast draws does nothing.
+  cost = 20.5;
+  for (const bearing of [4, 5]) assert.equal(await step({ bearing }), undefined);
+  assert.equal(await step({ bearing: 6 }), 1.75);
+  clock += 200;
+  await step({});
+  await new Promise(resolve => setTimeout(resolve, 5));
+  for (const bearing of [7, 8, 9, 10, 11]) {
+    cost = bearing % 2 ? 5 : 60;
+    assert.equal(await step({ bearing }), undefined);
+  }
+
+  // The end of a gesture does not wait for a pause.
+  cost = 60;
+  const pointer = { pointerId: 1, button: 2, clientX: 55, clientY: 55 };
+  canvas.dispatch('pointerdown', pointer);
+  for (const x of [60, 65, 70]) {
+    canvas.dispatch('pointermove', { ...pointer, clientX: x });
+    await step({});
+  }
+  assert.equal(drawn.at(-1), 1.25);
+  drawn.length = 0;
+  canvas.dispatch('pointerup', pointer);
+  await settle();
+  assert.deepEqual(drawn, [undefined]);
+  host.dispose();
+  invalidations.length = 0;
+
+  // Off, or without room below the ratio of the view.
+  host = attach(false);
+  for (const bearing of [20, 21, 22, 23]) assert.equal(await step({ bearing }), undefined);
+  host.dispose();
+  invalidations.length = 0;
+  host = attach();
+  for (const bearing of [30, 31, 32, 33]) assert.equal(await step({ bearing, pixelRatio: 1 }), undefined);
+  host.dispose();
+}
+
 console.log('ok: browser canvas presenter, rAF scheduling, resize, gestures, inertia and teardown');

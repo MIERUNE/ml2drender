@@ -1965,6 +1965,121 @@ fn pixel_pan_keeps_the_background_when_a_new_tile_only_needs_glyphs() {
     }
 }
 
+/// Vector tiles arrive during a drag in any order, next to parents, children and slices that stand in for them.
+#[test]
+fn pixel_pans_while_tiles_load_match_full_redraws() {
+    let polygon = |ty, path: &[[i32; 2]]| mvt::Feature {
+        ty,
+        id: Some(mvt::FeatureId::Mvt(1)),
+        geometry: mvt::Geometry::from_paths(vec![path.to_vec()]),
+        properties: Default::default(),
+    };
+    let tile = |seed: i32| {
+        let edge = 300 + seed * 37 % 1500;
+        let points = [[40, 60], [4090, 2000], [2048, 4000], [edge, edge]];
+        let square = [[-80, edge], [4176, edge], [4176, 3000], [-80, 3000]];
+        let layer = |name: &str, features| mvt::Layer { name: name.into(), extent: 4096, features };
+        mvt::encode(&[
+            layer("area", vec![polygon(mvt::GeomType::Polygon, &square)]),
+            layer("road", vec![polygon(mvt::GeomType::LineString, &[[-80, edge], [2000, 100 + edge], [4176, 900]])]),
+            layer("dot", points.iter().map(|&p| polygon(mvt::GeomType::Point, &[p])).collect()),
+        ])
+    };
+    let (mut reused, mut loads) = (0, 0);
+    for (maxzoom, ratio, start) in [(14, 1.0, 7.0), (14, 1.5, 8.0), (7, 2.0, 7.0), (14, 1.0, 9.0), (7, 1.25, 8.0)] {
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {"s": {"type": "vector", "tiles": ["/{z}/{x}/{y}"], "maxzoom": maxzoom}},
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#b84f24", "background-opacity": 0.5}},
+                {"id": "area", "type": "fill", "source": "s", "source-layer": "area",
+                    "paint": {"fill-color": "green", "fill-opacity": 0.4}},
+                {"id": "road", "type": "line", "source": "s", "source-layer": "road",
+                    "paint": {"line-width": 7, "line-opacity": 0.6}},
+                {"id": "dot", "type": "circle", "source": "s", "source-layer": "dot",
+                    "paint": {"circle-radius": 11, "circle-color": "blue", "circle-opacity": 0.5, "circle-translate": [6, -4]}},
+                {"id": "top", "type": "symbol", "source": "s", "source-layer": "dot", "layout": {"icon-image": "pin"}}
+            ]
+        })
+        .to_string();
+        let origin = View {
+            center: [0.4, 0.3],
+            zoom: 8.0,
+            bearing: 0.0,
+            width: 420,
+            height: 300,
+            pixel_ratio: ratio,
+            margin: 0,
+            tiled: false,
+        };
+        let make = || {
+            let mut r = Renderer::new(&style, View { zoom: start, ..origin }).unwrap();
+            r.enable_feature_queries();
+            r.add_image("pin", &encode_png(&[255, 0, 0, 255].repeat(64), 8, 8).unwrap(), 1.0, false).unwrap();
+            for Resource { url } in r.needs() {
+                r.provide(&url, Some(&tile(3)));
+            }
+            r
+        };
+        let (mut r, mut reference) = (make(), make());
+        let mut waiting: Vec<String> = Vec::new();
+        let mut random = 7_u32;
+        let mut next = |n: u32| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 16) % n
+        };
+        let world = 512.0 * 256.0;
+        for step in 0..60 {
+            // Move right, then back up and to the left. Some frames only draw arrivals.
+            let k = if step % 4 == 3 { step - 1 } else { step };
+            let offset = if k < 35 { [k * 17, -k * 3] } else { [35 * 17 - (k - 35) * 29, -105 - (k - 35) * 11] };
+            let start = Transform::new(origin.center, origin.zoom, 0., 420., 300., ratio);
+            let center = [0, 1].map(|i| start.center[i] + offset[i] as f64 / ratio);
+            let view =
+                View { center: [center[0] / world * 360.0 - 180.0, tile::mercator_lat(center[1] / world)], ..origin };
+            for renderer in [&mut r, &mut reference] {
+                if step == 0 {
+                    renderer.set_view(origin);
+                } else {
+                    renderer.set_pixel_pan(view, origin.center, offset);
+                }
+            }
+            let mut i = 0;
+            while i < waiting.len() {
+                if next(5) != 0 {
+                    i += 1;
+                    continue;
+                }
+                let url = waiting.swap_remove(i);
+                let data = (next(6) != 0).then(|| tile(url.bytes().map(i32::from).sum()));
+                r.provide(&url, data.as_deref());
+                reference.provide(&url, data.as_deref());
+            }
+            // Keep the reference's fade history, but force a full redraw.
+            reference.kept = Default::default();
+            let time = Some(step as f64 * 16.0);
+            let loading = !r.needs().is_empty();
+            for Resource { url } in r.needs() {
+                if !waiting.contains(&url) {
+                    waiting.push(url);
+                }
+            }
+            assert_eq!(r.needs(), reference.needs());
+            let (pixels, pending) = r.render_frame_ms(0, time, 180.0).unwrap();
+            let (expected, fading) = reference.render_frame_ms(0, time, 180.0).unwrap();
+            assert_eq!(pending, fading);
+            assert!(pixels == expected, "maxzoom {maxzoom}, ratio {ratio}, step {step}");
+            let query = r#"{"bounds":[0,0,420,300]}"#;
+            let hits = |r: &mut Renderer| r.take_feature_index().unwrap().query_json(query).unwrap();
+            assert_eq!(hits(&mut r), hits(&mut reference), "step {step}");
+            loads += usize::from(loading);
+            reused += usize::from(loading && r.probe.path.get() == frame_bench::FramePath::Pan);
+        }
+    }
+    // Loading must not turn a drag into full redraws.
+    assert!(reused * 3 > loads * 2, "{reused} of {loads}");
+}
+
 fn symbol_pan_view(x: f64, y: f64) -> View {
     View {
         center: [x * 360.0 / 262144.0, tile::mercator_lat(0.5 + y / 262144.0)],
@@ -2206,7 +2321,7 @@ fn queryable_pixel_pan_rebuilds_hits_across_tile_boundaries() {
 }
 
 #[test]
-fn pixel_pan_reuses_only_matching_preview_tiles() {
+fn pixel_pan_replaces_parent_slices_across_preview_boundaries() {
     let initial = View { zoom: 0., ..symbol_pan_view(0., 0.) };
     let make = || {
         let style = r#"{"version":8,"sources":{"v":{"type":"vector","tiles":["/v/{z}/{x}/{y}"]}},
@@ -2246,7 +2361,11 @@ fn pixel_pan_reuses_only_matching_preview_tiles() {
         let (expected, fading) = full.render_frame_ms(0, time, 180.).unwrap();
         assert!(pixels == expected, "pixels at step {i}");
         assert_eq!(pending, fading);
-        assert_eq!(r.probe.path.get() == FramePath::Pan, matches!(i, 2 | 3 | 5 | 7 | 8), "step {i}");
+        // Even the crossing at step 4 can reuse the overlapping pixels.
+        // The arriving tile at step 6 may exceed the partial repaint budget.
+        if i >= 2 && i != 6 {
+            assert_eq!(r.probe.path.get(), FramePath::Pan, "step {i}");
+        }
         let req = r#"{"bounds":[0,0,128,96]}"#;
         let hits = r.take_feature_index().unwrap().query_json(req).unwrap();
         assert_eq!(hits, full.take_feature_index().unwrap().query_json(req).unwrap());

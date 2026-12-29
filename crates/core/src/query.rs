@@ -1,4 +1,5 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
+pub(crate) mod deferred;
 mod fill;
 mod line;
 mod source;
@@ -367,6 +368,10 @@ pub struct FeatureIndex {
     layers: Vec<Arc<LayerIndex>>,
     building: Option<LayerIndex>,
     sources: HashMap<String, SourceSnapshot>,
+    /// Collect vector layers in `skipped` instead of indexing them.
+    pub(crate) defer: bool,
+    skipped: Vec<usize>,
+    deferred: Option<Arc<deferred::Deferred>>,
 }
 
 fn cells(bounds: Bounds) -> [u32; 4] {
@@ -523,7 +528,7 @@ impl FeatureIndex {
     /// Query rendered features (default / `op: "rendered"`), loaded source features (`op: "source"`),
     /// or cluster inspection (`op: "clusterExpansionZoom" | "clusterChildren" | "clusterLeaves"`).
     pub fn query_json(&self, request: &str) -> Result<String, Error> {
-        debug_assert!(self.building.is_none());
+        debug_assert!(self.building.is_none() && self.deferred.is_none());
         let json_error = |e: serde_json::Error| Error::Style(e.to_string());
         let q: J = serde_json::from_str(request).map_err(json_error)?;
         match q.get("op").and_then(J::as_str) {

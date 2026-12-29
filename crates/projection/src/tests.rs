@@ -4,14 +4,29 @@ use super::*;
 #[test]
 fn repeated_world_rows_preserve_projection_bits() {
     for spec in [
+        "+proj=longlat +a=6378137 +rf=298.257223563",
+        "+proj=webmerc +a=6378137",
+        "+proj=merc +lat_ts=30 +lon_0=100 +x_0=1000 +y_0=-500 +a=6378137 +rf=298.257223563",
         "+proj=laea +lat_0=52 +lon_0=10 +a=6378137 +rf=298.257222101",
         "+proj=laea +lat_0=0 +R=6371000",
         "+proj=laea +lat_0=90 +a=6378137 +rf=298.257223563",
         "+proj=aea +lat_1=29.5 +lat_2=45.5 +lon_0=-96 +x_0=400 +y_0=300 +a=6378137 +rf=298.257223563",
         "+proj=lcc +lat_1=-30 +lat_2=-60 +lon_0=15 +R=6371000",
+        "+proj=eqdc +lat_0=40 +lat_1=20 +lat_2=60 +lon_0=-96 +a=6378137 +rf=298.257223563",
         "+proj=stere +lat_0=90 +lat_ts=70 +lon_0=-45 +a=6378137 +rf=298.257223563",
         "+proj=stere +lat_0=-90 +lat_ts=-71 +R=6371000",
+        "+proj=sterea +lat_0=52.15616055555555 +lon_0=5.38763888888889 +k_0=0.9999079 +x_0=155000 +y_0=463000 +a=6377397.155 +rf=299.1528128",
         "+proj=tmerc +lon_0=10 +k_0=0.9996 +a=6378137 +rf=298.257223563",
+        "+proj=eqearth +lon_0=12 +a=6378137 +rf=298.257223563",
+        "+proj=moll +lon_0=0 +R=6371000",
+        "+proj=robin +lon_0=0 +R=6371000",
+        "+proj=sinu +lon_0=0 +a=6378137 +rf=298.257223563",
+        "+proj=natearth +lon_0=0 +R=6371000",
+        "+proj=eck4 +lon_0=0 +R=6371000",
+        "+proj=eck6 +lon_0=0 +R=6371000",
+        "+proj=eqc +lat_ts=30 +lat_0=10 +lon_0=15 +a=6378137 +rf=298.257223563",
+        "+proj=cea +lat_ts=30 +lon_0=0 +a=6378137 +rf=298.257223563",
+        "+proj=mill +lon_0=0 +R=6371000",
     ] {
         let projection = Projection::from_proj_string(spec).unwrap();
         let cache = super::LatitudeCache::default();

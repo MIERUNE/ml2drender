@@ -93,7 +93,7 @@ fn zoom_adjustment(from: f64, to: f64) -> f32 {
     ((from - to) / 1.5).clamp(0., 1.) as f32
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Fades {
     last: Option<(f64, f64)>,
     zoom_commit: Option<ZoomPlacement>,
@@ -147,6 +147,18 @@ fn compatible_symbol_layout(
 }
 
 impl Fades {
+    /// Cancellation invalidates stationary placement along with the pixels.
+    /// Only the cross-frame history needs to survive a partial draw.
+    pub(crate) fn history(&self) -> Self {
+        Self {
+            last: self.last,
+            zoom_commit: self.zoom_commit.clone(),
+            groups: self.groups.clone(),
+            pending: self.pending,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn has_history(&self) -> bool {
         self.pending || self.waiting_for_glyphs || !self.groups.is_empty()
     }

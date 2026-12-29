@@ -6,7 +6,7 @@
 //! Tile eviction and raster crossfade history have independent lifetimes.
 
 use super::{
-    LayerType, OutputReservation, PreparedBase, Renderer, RetainedFrame, SourceKind, Transform, View,
+    LayerType, OutputReservation, PreparedBase, Renderer, RetainedFrame, Transform, View,
     retained::{PanBackground, Scroll},
     symbol,
 };
@@ -100,6 +100,15 @@ impl KeptPixels {
         }
     }
 
+    pub(super) fn take_pan(&mut self) -> Option<Box<PanBackground>> {
+        self.pan.take()
+    }
+
+    /// Keep the background of a drag across a delivery that only changed the tiles it recorded.
+    pub(super) fn keep_pan(&mut self, pan: Box<PanBackground>) {
+        self.pan = Some(pan);
+    }
+
     #[cfg(test)]
     pub(super) fn pan(&self) -> Option<&PanBackground> {
         self.pan.as_deref()
@@ -133,7 +142,8 @@ pub(super) enum Start<'a> {
     Clear,
     Prepare(usize, OutputReservation),
     Prepared(Box<PreparedBase>),
-    Pan(Box<PanBackground>),
+    /// The background, its shift, and more pixels to repaint after it.
+    Scroll(Box<PanBackground>, Scroll, Vec<[usize; 4]>),
     Fade(&'a FadeBackground),
 }
 
@@ -179,30 +189,19 @@ impl Candidates {
         let mut seed_pan = None;
         if let Some(mut base) = self.pan
             && animated
-            && (base.pending.is_some() || renderer.pixel_pan.is_some())
+            && (!renderer.preview || renderer.glyph_preview || renderer.transform.pan.is_some())
+            // Without a shift the pixels already match this camera.
+            && let Some(shift) =
+                base.pending.take().or_else(|| renderer.transform.pan.is_some().then(|| Scroll::new((0, 0))))
         {
-            // An edge repaint alone cannot replace fallback geometry in the
-            // overlap. Compare the actual vector covers during a tile preview.
-            // Resource deliveries invalidate the background independently.
-            let preview = (renderer.preview && !renderer.glyph_preview).then(|| {
-                renderer
-                    .used_sources()
-                    .into_iter()
-                    .filter_map(|id| renderer.sources.get(id))
-                    .filter(|src| src.kind == SourceKind::Vector)
-                    .map(|src| renderer.resolve(src).0)
-                    .collect()
-            });
-            if base.preview != preview {
-                base.pixels.clear();
-                base.preview = preview;
-            }
-            // A fade tick at the same drag position has no pending shift. Keep
-            // its background for both the tick and the next pointer sample.
+            let arrived = std::mem::take(&mut base.arrived);
             if !base.pixels.is_empty() {
-                return FramePlan::Draw { start: Start::Pan(base), keep_frame: false, seed_pan: None };
+                if let Some(rects) = renderer.arrived_rects(&arrived, w, h) {
+                    let start = Start::Scroll(base, shift, rects);
+                    return FramePlan::Draw { start, keep_frame: false, seed_pan: None };
+                }
+                base.pixels.clear();
             }
-            base.pending = None;
             seed_pan = Some(base);
         }
         let start = if let Some(base) = prepared {
@@ -300,8 +299,8 @@ impl Renderer {
                         Box::new(PanBackground {
                             stop,
                             pixels: Vec::new(),
-                            preview: None,
                             pending: Some(Scroll::new(shift)),
+                            arrived: Vec::new(),
                         })
                     });
                 self.kept.pan = Some(base);
@@ -330,15 +329,16 @@ impl Renderer {
                 }
             }
             Change::GlyphSource | Change::GlyphArrival => {
-                *kept = KeptPixels { prepared: kept.prepared.take(), ..Default::default() };
+                // Glyphs only change the labels above the background of a drag.
+                let pan = kept.pan.take().filter(|_| self.transform.pan.is_some());
+                *kept = KeptPixels { prepared: kept.prepared.take(), pan, ..Default::default() };
                 self.invalidate_placement();
             }
             Change::Preview { glyph_wait: true } if waiting() => {}
-            Change::Preview { glyph_wait } => {
-                // A new tile can introduce labels even if the geometry is ready.
-                let pan = kept.pan.take().filter(|b| {
-                    self.transform.pan.is_some() && (!self.glyph_preview || (glyph_wait && !b.pixels.is_empty()))
-                });
+            Change::Preview { .. } => {
+                // A missing tile shows resident data cut to its own area, so that a drag can go on
+                // shifting the background. `provide_resource` decides what an arrival changes.
+                let pan = kept.pan.take().filter(|_| self.transform.pan.is_some());
                 *kept = KeptPixels { pan, ..Default::default() };
                 self.invalidate_placement();
             }
@@ -466,7 +466,8 @@ mod tests {
                 pixels: Vec::new(),
                 _reservation: OutputReservation::acquire().unwrap(),
             });
-            r.kept.pan = Some(Box::new(PanBackground { stop: 0, pixels: vec![[0; 4]], preview: None, pending: None }));
+            r.kept.pan =
+                Some(Box::new(PanBackground { stop: 0, pixels: vec![[0; 4]], pending: None, arrived: Vec::new() }));
             r.kept.fade = Some(Box::new(FadeBackground { stop: 0, pixels: vec![[0; 4]], queries: Vec::new() }));
             r.kept.settle(frame());
             r.change_pixels(change);
