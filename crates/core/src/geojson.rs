@@ -44,6 +44,7 @@ struct Slice {
 
 #[derive(Debug, Clone)]
 enum Geom {
+    Point([f64; 2]),
     Points(Vec<[f64; 3]>),
     Lines(Vec<Slice>),
     /// Polygons, each a list of rings (outer first).
@@ -227,8 +228,12 @@ fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool, identity: bool) -
 impl GeoJsonIndex {
     pub fn new(data: &J, mut options: Options) -> GeoJsonIndex {
         options.maxzoom = options.maxzoom.min(crate::tile::MAX_TILE_ZOOM);
-        let mut features = Vec::new();
         let sq_tolerance = (options.tolerance / ((1u64 << options.maxzoom) as f64 * EXTENT)).powi(2);
+        let mut features = match data["type"].as_str() {
+            Some("FeatureCollection") => Vec::with_capacity(data["features"].as_array().map_or(0, Vec::len)),
+            Some(_) => Vec::with_capacity(1),
+            None => Vec::new(),
+        };
         let mut add = |f: &J, geometry: &J, index: usize| {
             convert_feature(&mut features, f, geometry, index, sq_tolerance, &options);
         };
@@ -250,15 +255,24 @@ impl GeoJsonIndex {
             // The cluster index serves all future tiles, including unclustered leaves.
             let mut points = Vec::new();
             for f in std::mem::take(&mut features).into_iter().flatten() {
-                let Geom::Points(ps) = f.geom else { continue };
-                for [x, y, _] in ps {
-                    if (0.0..1.0).contains(&x) {
-                        points.push(crate::supercluster::Point {
-                            id: f.id.clone(),
-                            xy: [x, y],
-                            props: f.props.clone(),
-                        });
+                match f.geom {
+                    Geom::Point([x, y]) => {
+                        if (0.0..1.0).contains(&x) {
+                            points.push(crate::supercluster::Point { id: f.id, xy: [x, y], props: f.props });
+                        }
                     }
+                    Geom::Points(ps) => {
+                        for [x, y, _] in ps {
+                            if (0.0..1.0).contains(&x) {
+                                points.push(crate::supercluster::Point {
+                                    id: f.id.clone(),
+                                    xy: [x, y],
+                                    props: f.props.clone(),
+                                });
+                            }
+                        }
+                    }
+                    _ => continue,
                 }
             }
             Arc::new(crate::supercluster::ClusterIndex::new(points, o))
@@ -424,6 +438,7 @@ impl TileClip {
             }
         };
         let (ty, geometry) = match &f.geom {
+            Geom::Point([px, py]) => (GeomType::Point, Geometry::Point(tp(&[*px, *py, 0.0]))),
             Geom::Points(ps) => match ps.as_slice() {
                 [] => return,
                 [p] => (GeomType::Point, Geometry::Point(tp(p))),
@@ -500,13 +515,21 @@ pub(crate) fn promoted_id(value: Value) -> Value {
     }
 }
 
+fn empty_props() -> Arc<Object> {
+    static EMPTY: std::sync::OnceLock<Arc<Object>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Object::default())))
+}
+
 fn convert_feature(out: &mut Vec<GFeature>, f: &J, geometry: &J, index: usize, sq_tolerance: f64, o: &Options) {
     if geometry.is_null() {
         return;
     }
-    let props = match Value::from_json(&f["properties"]) {
-        Value::Object(o) => o,
-        _ => Default::default(),
+    let props = match f.get("properties") {
+        Some(J::Object(map)) if !map.is_empty() => match Value::from_json(&f["properties"]) {
+            Value::Object(o) => o,
+            _ => empty_props(),
+        },
+        _ => empty_props(),
     };
     let id = if let Some(p) = &o.promote_id {
         props.get(p.as_str()).cloned().map(promoted_id)
@@ -550,7 +573,10 @@ fn convert_geometry(geometry: &J, sq_tolerance: f64, o: &Options, depth: usize, 
         ls.as_array().into_iter().flatten().filter_map(|l| convert_line(l, sq_tolerance, poly, o.identity)).collect()
     };
     let geom = match geometry["type"].as_str() {
-        Some("Point") => Geom::Points(point(coords).into_iter().collect()),
+        Some("Point") => match point(coords) {
+            Some([x, y, _]) => Geom::Point([x, y]),
+            None => Geom::Points(Vec::new()),
+        },
         Some("MultiPoint") => Geom::Points(coords.as_array().into_iter().flatten().filter_map(point).collect()),
         Some("LineString") => Geom::Lines(convert_line(coords, sq_tolerance, false, o.identity).into_iter().collect()),
         Some("MultiLineString") if o.line_metrics => {
@@ -570,6 +596,9 @@ fn convert_geometry(geometry: &J, sq_tolerance: f64, o: &Options, depth: usize, 
 }
 
 fn with_bbox(row: usize, id: Option<Value>, geom: Geom, props: Arc<Object>) -> GFeature {
+    if let Geom::Point([x, y]) = geom {
+        return GFeature { row, id, geom, props, min_x: x, max_x: x, min_y: y, max_y: y };
+    }
     let (mut min_x, mut max_x, mut min_y, mut max_y) =
         (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     let mut upd = |p: &[f64; 3]| {
@@ -579,6 +608,7 @@ fn with_bbox(row: usize, id: Option<Value>, geom: Geom, props: Arc<Object>) -> G
         max_y = max_y.max(p[1]);
     };
     match &geom {
+        Geom::Point(_) => unreachable!(),
         Geom::Points(ps) => ps.iter().for_each(&mut upd),
         Geom::Lines(ls) => ls.iter().flat_map(|l| &l.points).for_each(&mut upd),
         Geom::Polygons(ps) => ps.iter().flatten().flat_map(|l| &l.points).for_each(&mut upd),
@@ -617,6 +647,7 @@ fn wrap(features: Vec<GFeature>, options: &Options) -> Parts {
 fn shift(mut f: GFeature, dx: f64) -> GFeature {
     let mv = |p: &mut [f64; 3]| p[0] += dx;
     match &mut f.geom {
+        Geom::Point(p) => p[0] += dx,
         Geom::Points(ps) => ps.iter_mut().for_each(mv),
         Geom::Lines(ls) => ls.iter_mut().flat_map(|l| &mut l.points).for_each(mv),
         Geom::Polygons(ps) => ps.iter_mut().flatten().flat_map(|l| &mut l.points).for_each(mv),
@@ -643,6 +674,10 @@ fn clip(f: &GFeature, start: f64, end: f64, axis: Axis, track_metrics: bool) -> 
     }
     let a = |p: &[f64; 3]| if axis == Axis::X { p[0] } else { p[1] };
     let geom = match &f.geom {
+        Geom::Point([x, y]) => {
+            let v = if axis == Axis::X { *x } else { *y };
+            if v >= start && v <= end { Geom::Point([*x, *y]) } else { return None }
+        }
         Geom::Points(ps) => Geom::Points(ps.iter().filter(|p| a(p) >= start && a(p) <= end).copied().collect()),
         Geom::Lines(ls) => {
             let mut nl = Vec::new();
@@ -665,6 +700,7 @@ fn clip(f: &GFeature, start: f64, end: f64, axis: Axis, track_metrics: bool) -> 
         ),
     };
     let empty = match &geom {
+        Geom::Point(_) => false,
         Geom::Points(p) => p.is_empty(),
         Geom::Lines(l) => l.is_empty(),
         Geom::Polygons(p) => p.is_empty(),
