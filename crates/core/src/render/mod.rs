@@ -876,6 +876,10 @@ mod tests {
         // CW and CCW quads, closed and open, and convex octagons.
         check_matches(&[[0., 0.], [10., 0.], [10., 10.], [0., 10.], [0., 0.]]);
         check_matches(&[[0., 0.], [0., 10.], [10., 10.], [10., 0.], [0., 0.]]);
+        let mut concave_quad = [[0., 0.], [10., 0.], [2., 2.], [0., 10.]];
+        check_matches(&concave_quad);
+        concave_quad.reverse();
+        check_matches(&concave_quad);
         check_matches(&[[2., 0.], [6., 0.], [8., 2.], [8., 6.], [6., 8.], [2., 8.], [0., 6.], [0., 2.]]);
 
         let mut building = [[0., 0.], [10., 0.], [10., 4.], [4., 4.], [4., 10.], [0., 10.]];

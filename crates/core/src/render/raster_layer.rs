@@ -145,6 +145,37 @@ impl Quad {
     }
 }
 
+/// At 1:1 scale both filters return the original texel at its center.
+/// Small power-of-two dimensions make those normalized UVs exact in f32.
+/// With neutral paint and full alpha the shader rounds back to the same bytes.
+fn copy_aligned(target: &mut Target, pts: [P; 4], level: &crate::image::Level) -> bool {
+    let [x, y] = pts[0];
+    let (w, h) = (level.w, level.h);
+    if !w.is_power_of_two() || !h.is_power_of_two() || w.max(h) > 8192 || x.fract() != 0.0 || y.fract() != 0.0 {
+        return false;
+    }
+    let (right, bottom) = (x + w as f64, y + h as f64);
+    if pts != [[x, y], [right, y], [x, bottom], [right, bottom]] {
+        return false;
+    }
+    // Float-to-usize casts clip negative coordinates to the framebuffer.
+    let [left, top, stop, end] = target.clip;
+    let (x0, x1) = (left.max(x as usize), stop.min(right as usize));
+    let (y0, y1) = (top.max(y as usize), end.min(bottom as usize));
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let len = x1 - x0;
+    let src = (y0 as f64 - y) as usize * w + (x0 as f64 - x) as usize;
+    let dst = y0 * target.w + x0;
+    for row in 0..y1 - y0 {
+        let a = src + row * w;
+        let b = dst + row * target.w;
+        target.px[b..b + len].copy_from_slice(&level.px[a..a + len]);
+    }
+    true
+}
+
 pub fn draw_quad(
     target: &mut Target,
     ctx: &Ctx,
@@ -197,6 +228,15 @@ pub fn draw_quad(
         let lambda = mip_lambda(a.map(|i| verts[i].0), a.map(|i| verts[i].1), tw as f64, th as f64);
         let level = tex.level(params.mag, Filter::Linear, lambda);
         let opaque = neutral && tex.is_opaque();
+        if opaque
+            && params.opacity == 1.0
+            && mask.is_none()
+            && !target.cull
+            && !target.counting_fragments()
+            && copy_aligned(target, pts, level.0)
+        {
+            return;
+        }
         let mut shade = |t: &[f32; 2]| {
             let texel = Texture::sample_level(level.0, level.1, t[0], t[1]);
             if opaque {
@@ -1435,6 +1475,51 @@ mod tests {
                 assert!(run(&mixed, &row, &row).is_none());
             }
         }
+    }
+
+    #[test]
+    fn aligned_copy_matches_raster_triangles_and_respects_clip() {
+        let level =
+            crate::image::Level { w: 32, h: 8, px: (0..=255u8).map(|v| [v, 255 - v, v.rotate_left(3), 255]).collect() };
+        let params = RasterParams::default_paint();
+        let uv = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
+        for [x, y] in [[0., 0.], [-9., -3.], [14., 5.], [-32., 1.]] {
+            let pts = [[x, y], [x + 32., y], [x, y + 8.], [x + 32., y + 8.]];
+            for clip in [[0, 0, 32, 8], [3, 1, 29, 7]] {
+                let blank = || {
+                    let mut t = Target::cleared(32, 8, [1, 2, 3, 64]);
+                    t.clip = clip;
+                    t
+                };
+                let mut got = blank();
+                assert!(copy_aligned(&mut got, pts, &level));
+                for filter in [Filter::Nearest, Filter::Linear] {
+                    let mut expected = blank();
+                    for tri in [[1, 0, 2], [1, 2, 3]] {
+                        raster::triangle(&mut expected, None, tri.map(|i| pts[i]), tri.map(|i| uv[i]), &mut |t| {
+                            Some(params.shade(Texture::sample_level(&level, filter, t[0], t[1]), true))
+                        });
+                    }
+                    assert_eq!(got.px, expected.px);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_copy_rejects_subpixel_and_transformed_quads() {
+        let level = crate::image::Level { w: 2, h: 2, px: vec![[255; 4]; 4] };
+        let mut dst = Target::cleared(4, 4, [0; 4]);
+        let pts = [[0., 0.], [2., 0.], [0., 2.], [2., 2.]];
+        for q in [
+            pts.map(|[x, y]| [x + 0.25, y]),
+            pts.map(|[x, y]| [2. - y, x]),
+            pts.map(|[x, y]| [x * 2., y]),
+            [pts[0], pts[1], pts[2], [2., 2.0f64.next_up()]],
+        ] {
+            assert!(!copy_aligned(&mut dst, q, &level));
+        }
+        assert_eq!(dst.px, [[0; 4]; 16]);
     }
 
     #[test]

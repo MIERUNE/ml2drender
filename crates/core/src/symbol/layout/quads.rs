@@ -60,6 +60,7 @@ pub fn evaluate_variable_offset(anchor: &str, offset: P) -> P {
 
 pub(super) enum CollisionShape<'a> {
     Text(&'a Shaping),
+    TextBounds([f64; 4]),
     Icon(&'a PositionedIcon),
 }
 
@@ -75,6 +76,7 @@ pub(super) fn collision_box(
 ) -> Option<CollisionBox> {
     let (mut b, collision_padding) = match shape {
         CollisionShape::Text(s) => ([s.left, s.top, s.right, s.bottom], None),
+        CollisionShape::TextBounds(bounds) => (bounds, None),
         CollisionShape::Icon(i) => {
             let b = if i.image.content.is_some()
                 && (i.image.text_fit_width.is_some() || i.image.text_fit_height.is_some())
@@ -136,6 +138,40 @@ fn rotate_quad(corners: &mut [P; 4], radians: f64) {
     for p in corners.iter_mut() {
         *p = [c * p[0] - s * p[1], s * p[0] + c * p[1]];
     }
+}
+
+/// Direct `glyph_quads` for a single horizontal LTR point line from a stack-allocated
+/// [`shaping::DirectLine`], bit-identical to `single_line` + `glyph_quads`.
+pub(super) fn direct_point_glyph_quads(
+    arena: &mut QuadArena,
+    line: &shaping::DirectLine<'_>,
+    spacing: f64,
+    text_offset: P,
+    text_rotate_deg: f64,
+) -> QuadSlice {
+    let rotate = text_rotate_deg * std::f64::consts::PI / 180.0;
+    let rect_buffer = BORDER as f64 + 1.0;
+    let gy = SHAPING_DEFAULT_OFFSET + line.shift_y;
+    let built_in_y = gy + text_offset[1];
+    arena.push_from(line.len, |quads, _| {
+        let mut x_raw = 0.0;
+        for &g in line.glyphs[..line.len].iter().flatten() {
+            let pixel_ratio = if g.double { 2.0 } else { 1.0 };
+            let gx = (x_raw - line.indent) + line.shift_x;
+            let half_advance = g.metrics.advance / 2.0;
+            let built_in_x = gx + half_advance + text_offset[0];
+            let rw = (g.bw + 2) as f64;
+            let rh = (g.bh + 2) as f64;
+            let x1 = (g.metrics.left - rect_buffer) - half_advance + built_in_x;
+            let y1 = (-g.metrics.top - rect_buffer) + built_in_y;
+            let x2 = x1 + rw / pixel_ratio;
+            let y2 = y1 + rh / pixel_ratio;
+            let mut corners = [[x1, y1], [x2, y1], [x1, y2], [x2, y2]];
+            rotate_quad(&mut corners, rotate);
+            quads.push(Quad::pack(corners, Tex::Glyph(std::rc::Rc::clone(g)), [0.0, 0.0], 0));
+            x_raw += g.metrics.advance + spacing;
+        }
+    })
 }
 
 /// `getGlyphQuads`: vertical glyphs are pre-rotated -90° (the label is turned at render).

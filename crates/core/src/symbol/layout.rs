@@ -40,8 +40,65 @@ pub use glyphs::{FeatureText, GlyphPlan};
 pub use quads::evaluate_variable_offset;
 pub(crate) use quads::is_outside;
 use quads::{
-    BASELINE_OFFSET, CollisionShape, collision_box, glyph_quads, icon_quads, polygon_label_points, shaped_label_length,
+    BASELINE_OFFSET, CollisionShape, collision_box, direct_point_glyph_quads, glyph_quads, icon_quads,
+    polygon_label_points, shaped_label_length,
 };
+
+/// Adaptive per-tile shaping cache: reuses shaped labels & quads when labels repeat,
+/// and switches to zero-allocation direct point-label layout on large unique-label tiles.
+struct ShapingCache<'a> {
+    map: Option<HashMap<&'a str, Option<Rc<HorizontalLabel>>>>,
+    hits: usize,
+    misses: usize,
+    allow_direct: bool,
+    direct_unique: bool,
+}
+
+impl<'a> ShapingCache<'a> {
+    fn new(enabled: bool, allow_direct: bool) -> Self {
+        Self { map: enabled.then(HashMap::default), hits: 0, misses: 0, allow_direct, direct_unique: false }
+    }
+
+    fn probing_unique(&self) -> bool {
+        self.allow_direct && (self.direct_unique || self.hits == 0)
+    }
+
+    fn lookup<'c>(
+        &'c mut self,
+        text: &'a str,
+        build: impl FnOnce() -> Option<Rc<HorizontalLabel>>,
+        keep_cached: bool,
+    ) -> (Option<Rc<HorizontalLabel>>, Option<&'c mut Rc<HorizontalLabel>>) {
+        if !self.allow_direct {
+            let Some(map) = self.map.as_mut() else {
+                return (build(), None);
+            };
+            let entry = map.entry(text).or_insert_with(build);
+            let shaped = entry.clone();
+            return (shaped, if keep_cached { entry.as_mut() } else { None });
+        }
+        let hit = match &self.map {
+            Some(map) => map.contains_key(text),
+            None => return (build(), None),
+        };
+        if hit {
+            self.hits += 1;
+            let entry = self.map.as_mut().unwrap().get_mut(text).unwrap();
+            let shaped = entry.clone();
+            return (shaped, if keep_cached { entry.as_mut() } else { None });
+        }
+        self.misses += 1;
+        let built = build();
+        if self.misses >= 128 && self.hits * 8 < self.misses {
+            self.map = None;
+            self.direct_unique = true;
+            return (built, None);
+        }
+        let entry = self.map.as_mut().unwrap().entry(text).or_insert(built);
+        let shaped = entry.clone();
+        (shaped, if keep_cached { entry.as_mut() } else { None })
+    }
+}
 
 // A layer's layout environment is fixed for a given overscaled zoom within one pass.
 // Resolve feature-independent inputs once, at the zoom used by each consumer.
@@ -351,7 +408,12 @@ impl<'a> BucketBuilder<'a> {
         // Empty or fully filtered tiles do not need the per-feature layout inputs.
         let inputs = layout.inputs.get_or_insert_with(|| LayoutInputs::new(builder.layer, builder.ctx, &tile));
         let can_cache_shaping = inputs.can_cache_shaping(builder.layer);
-        let mut shaping_cache = HashMap::default();
+        let allow_direct = can_cache_shaping
+            && res.placement == "point"
+            && !bucket.allow_vertical_placement
+            && features.len() >= 512
+            && !builder.layer.layout_properties().is_set(crate::expression::style::Layout::IconImage);
+        let mut shaping_cache = ShapingCache::new(can_cache_shaping, allow_direct);
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
         let mut sdf_icons: Option<bool> = None;
         // Most features place one instance with one text symbol. Reserve that much up front; the
@@ -363,11 +425,12 @@ impl<'a> BucketBuilder<'a> {
         for (fi, feature) in features.iter().enumerate() {
             builder.layout_feature(
                 &mut bucket,
+                tf,
                 feature,
                 fi,
                 res,
                 inputs,
-                can_cache_shaping.then_some(&mut shaping_cache),
+                &mut shaping_cache,
                 &mut compare_text,
                 &mut sdf_icons,
             );
@@ -414,8 +477,52 @@ impl Builder<'_> {
         } else {
             None
         };
+        let inline_points = point && features.len() >= 512;
+        let scale = EXTENT / tf.layer.extent as f64;
+        let int_scale = scale.trunc() == scale;
         features.retain_mut(|label| {
             let f = &mut label.f;
+            if inline_points
+                && f.ty == GeomType::Point
+                && let crate::mvt::Geometry::Point(p) = &tf.layer.features[f.index].geometry
+            {
+                if !self.tiled {
+                    let q = [p[0] as f64 * scale, p[1] as f64 * scale];
+                    let pt = if int_scale { q } else { q.map(f64::round) };
+                    if is_outside(pt) {
+                        return false;
+                    }
+                }
+                let text = &label.text;
+                let (icon, sort_key) = if let Some(scan) = &mut icon_scan {
+                    let row = f.properties(scan, None);
+                    #[cfg(test)]
+                    for (key, value) in [Layout::IconImage, Layout::SymbolSortKey].into_iter().zip(row) {
+                        assert_eq!(value.to_json(), self.ctx.layout(self.layer, key, Some(f), &tile).to_json());
+                    }
+                    (FeatureIcon::from_value(self.ctx, &row[0]), Some(num(&row[1])))
+                } else {
+                    let icon = icons.get(self.ctx, &tile, f);
+                    let sort_key = sort_prop.map(|p| num(&self.ctx.eval(p, Some(f), &tile, tile.overscaled_z as f64)));
+                    (icon, sort_key)
+                };
+                if text.is_none() && icon.is_none() {
+                    return false;
+                }
+                if !bucket.has_cursive_text
+                    && let Some(FeatureText { formatted: t, .. }) = text
+                {
+                    bucket.has_cursive_text =
+                        t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
+                }
+                self.layer.promote_bucket_id(&mut f.feature);
+                if self.layer.promote_id.is_some() {
+                    f.id = f.feature.id.clone().map(crate::mvt::FeatureId::from);
+                }
+                label.icon = icon;
+                label.sort_key = sort_key;
+                return true;
+            }
             label.geometry = tf.scaled_geometry(f.index);
             if point
                 && !self.tiled
@@ -467,20 +574,58 @@ impl Builder<'_> {
         features
     }
 
+    #[inline]
+    fn inline_point(tf: &TileFeatures, feature: &SymbolFeature, res: &Resolved) -> Option<P> {
+        if res.placement != "point" || feature.f.ty != GeomType::Point || !feature.geometry.is_empty() {
+            return None;
+        }
+        let crate::mvt::Geometry::Point(p) = &tf.layer.features[feature.f.index].geometry else {
+            return None;
+        };
+        let scale = EXTENT / tf.layer.extent as f64;
+        let q = [p[0] as f64 * scale, p[1] as f64 * scale];
+        Some(if scale.trunc() == scale { q } else { q.map(f64::round) })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn layout_feature<'a>(
         &self,
         bucket: &mut SymbolBucket,
+        tf: &TileFeatures,
         feature: &'a SymbolFeature,
         fi: usize,
         res: &Resolved,
         inputs: &'a LayoutInputs,
-        shaping_cache: Option<&mut HashMap<&'a str, Option<Rc<HorizontalLabel>>>>,
+        shaping_cache: &mut ShapingCache<'a>,
         compare_text: &mut HashMap<String, Vec<P>>,
         sdf_icons: &mut Option<bool>,
     ) {
         let tile = bucket.tile;
         let f = &feature.f;
+        let inline_pt = Self::inline_point(tf, feature, res);
+        // Zero-allocation fast path for unique single-line point labels once per-tile shaping
+        // cache observes a low hit rate: skips `Vec<PositionedGlyph>`, `Vec<PositionedLine>`,
+        // `Rc<Shaping>`, `Rc<HorizontalLabel>`, and hash-table churn.
+        #[cfg(not(feature = "scene-capture"))]
+        let cells_off = true;
+        #[cfg(feature = "scene-capture")]
+        let cells_off = self.ctx.cells.is_none();
+        if cells_off
+            && shaping_cache.direct_unique
+            && !bucket.allow_vertical_placement
+            && feature.icon.is_none()
+            && !self.layer.layout_properties().is_set(crate::expression::style::Layout::TextVariableAnchor)
+            && !self.layer.layout_properties().is_set(crate::expression::style::Layout::TextVariableAnchorOffset)
+            && let Some(pt) = inline_pt
+            && let Some(FeatureText { formatted: text, font_stack }) = &feature.text
+            && let [s] = text.sections.as_slice()
+            && s.image.is_none()
+            && s.scale.is_none()
+            && s.font_stack.is_none()
+            && self.try_layout_direct_point(bucket, feature, fi, pt, &s.text, font_stack, inputs)
+        {
+            return;
+        }
         // For line placement without icons or inline images, clipping outside the tile leaves no
         // anchors and has no bucket-wide side effects, so skip shaping entirely.
         let mut preclipped: Option<Vec<Vec<P>>> = None;
@@ -547,7 +692,7 @@ impl Builder<'_> {
         if horizontal.is_empty() && vertical.is_none() && shaped_icon.is_none() {
             #[cfg(feature = "scene-capture")]
             if self.retain_text && feature.text.is_some() {
-                capture_unshaped(bucket, feature, fi, res);
+                capture_unshaped(bucket, feature, fi, res, inline_pt);
             }
             return;
         }
@@ -640,7 +785,7 @@ impl Builder<'_> {
                 self.add_along_lines(bucket, feature, &lines, &spacing, compare_text, &ctx);
             }
             "line-center" => self.add_at_line_centers(bucket, feature, &spacing, &ctx),
-            _ => self.add_at_points(bucket, feature, &ctx),
+            _ => self.add_at_points(bucket, feature, inline_pt, &ctx),
         }
 
         // Only the cache still owns the label. Once a fixed rotation has produced
@@ -656,6 +801,125 @@ impl Builder<'_> {
         }
     }
 
+    /// Emit a single-line horizontal point label directly from a stack glyph run into
+    /// `bucket.quads`, returning `false` when general shaping is needed.
+    #[allow(clippy::too_many_arguments)]
+    fn try_layout_direct_point(
+        &self,
+        bucket: &mut SymbolBucket,
+        feature: &SymbolFeature,
+        fi: usize,
+        pt: P,
+        raw: &str,
+        font_stack: &str,
+        inputs: &LayoutInputs,
+    ) -> bool {
+        let tile = bucket.tile;
+        let f = &feature.f;
+        let anchor = Anchor { x: pt[0], y: pt[1], segment: None };
+        let get = |input| LayoutInput::get(input, self.ctx, &tile, f);
+        let line_height = num(&get(&inputs.text_line_height)) * ONE_EM;
+        let base_spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
+        let spacing = if base_spacing == 0.0 || unicode::allows_letter_spacing(raw) { base_spacing } else { 0.0 };
+        let anchor_val = get(&inputs.text_anchor);
+        let text_anchor = anchor_val.as_str().unwrap_or("center");
+        let radial = num(&get(&inputs.text_radial_offset));
+        let text_offset = if radial != 0.0 {
+            evaluate_variable_offset(text_anchor, [radial * ONE_EM, f64::INFINITY])
+        } else {
+            let o = num2(&get(&inputs.text_offset));
+            [o[0] * ONE_EM, o[1] * ONE_EM]
+        };
+        let justification = get(&inputs.text_justify);
+        let mut justify = justification.as_str().unwrap_or("center");
+        if justify == "auto" {
+            justify = shaping::anchor_justification(text_anchor);
+        }
+        let max_width = num(&get(&inputs.text_max_width)) * ONE_EM;
+        let Some(direct) = shaping::single_line_direct(
+            raw,
+            self.glyphs,
+            font_stack,
+            max_width,
+            line_height,
+            text_anchor,
+            justify,
+            spacing,
+            text_offset,
+        ) else {
+            return false;
+        };
+        if !self.keeps_anchor(&anchor) {
+            return true;
+        }
+        let layout_text_size = num(&get(&inputs.next_text));
+        let tpr = bucket.tile_pixel_ratio;
+        let text_box_scale = tpr * (layout_text_size / 24.0);
+        let text_padding = num(&get(&inputs.text_padding)) * tpr;
+        let text_rotate = num(&get(&inputs.text_rotate));
+        let text_size = self.packed_size(&bucket.text_size, inputs.text, f, &tile, tile.overscaled_z as f64);
+        let mut dummy_circle = None;
+        let text_box = collision_box(
+            &anchor,
+            CollisionShape::TextBounds(direct.bounds),
+            text_box_scale,
+            [text_padding; 4],
+            false,
+            text_rotate,
+            &mut dummy_circle,
+        );
+        let quads = direct_point_glyph_quads(&mut bucket.quads, &direct, spacing, text_offset, text_rotate);
+        let num_glyph_vertices = quads.len() * 4;
+        bucket.text.push(PlacedSymbol {
+            anchor: [anchor.x, anchor.y],
+            quads,
+            size: text_size,
+            line_offset: text_offset,
+            line_start: 0,
+            line_length: 0,
+            segment: None,
+            writing_mode: WritingMode::HorizontalOnly,
+            feature: fi,
+        });
+        let idx = bucket.text.len() - 1;
+        let slot = match justify {
+            "right" => 0,
+            "left" => 2,
+            _ => 1,
+        };
+        let mut text_idx = [None; 3];
+        text_idx[slot] = Some(idx);
+        if let Some(key) = feature.sort_key {
+            let i = bucket.instances.len();
+            match bucket.sort_key_ranges.last_mut() {
+                Some(r) if r.0 == key => r.2 = i + 1,
+                _ => bucket.sort_key_ranges.push((key, i, i + 1)),
+            }
+        }
+        bucket.instances.push(SymbolInstance {
+            anchor: [int16(anchor.x), int16(anchor.y)],
+            text: text_idx,
+            vertical_text: None,
+            icon: None,
+            vertical_icon: None,
+            text_box,
+            vertical_text_box: None,
+            icon_box: None,
+            vertical_icon_box: None,
+            feature: fi,
+            num_glyph_vertices,
+            num_vertical_glyph_vertices: 0,
+            num_icon_vertices: 0,
+            collision_circle_diameter: None,
+            text_box_scale: text_box_scale as f32 as f64,
+            reserved: direct.reserved,
+            anchor_offsets: Vec::new(),
+            #[cfg(feature = "scene-capture")]
+            cells: None,
+        });
+        true
+    }
+
     /// Shapes the text of a feature for each justification and writing mode it can be placed with.
     #[allow(clippy::too_many_arguments)]
     fn shape_label<'a, 'c>(
@@ -664,7 +928,7 @@ impl Builder<'_> {
         tile: &RenderTile,
         res: &Resolved,
         inputs: &LayoutInputs,
-        shaping_cache: Option<&'c mut HashMap<&'a str, Option<Rc<HorizontalLabel>>>>,
+        shaping_cache: &'c mut ShapingCache<'a>,
         variable: Option<&[(String, P)]>,
         allow_vertical: bool,
         [size, size_this_zoom]: [f64; 2],
@@ -717,7 +981,9 @@ impl Builder<'_> {
             )
         };
         let plain = match text.sections.as_slice() {
-            [s] if self.reuse_shaping && s.image.is_none() && s.scale.is_none() => Some(s),
+            [s] if self.reuse_shaping && !shaping_cache.probing_unique() && s.image.is_none() && s.scale.is_none() => {
+                Some(s)
+            }
             _ => None,
         };
         #[cfg(feature = "scene-capture")]
@@ -793,19 +1059,16 @@ impl Builder<'_> {
                 justify = shaping::anchor_justification(text_anchor);
             }
             let build = || shape(text_anchor, justify).map(HorizontalLabel::new);
-            let shaped = if let Some(cache) = shaping_cache
-                && !can_vertical
+            let shaped = if !can_vertical
                 && spacing == base_spacing
                 && let [s] = text.sections.as_slice()
                 && s.image.is_none()
                 && s.scale.is_none()
                 && s.font_stack.is_none()
             {
-                let entry = cache.entry(&s.text).or_insert_with(build);
-                let shaped = entry.clone();
-                if matches!(inputs.text_rotate, LayoutInput::Shared(_)) {
-                    label.cached = entry.as_mut();
-                }
+                let (shaped, cached_entry) =
+                    shaping_cache.lookup(&s.text, build, matches!(inputs.text_rotate, LayoutInput::Shared(_)));
+                label.cached = cached_entry;
                 shaped
             } else {
                 build()
@@ -894,13 +1157,17 @@ impl Builder<'_> {
     }
 
     /// Places a symbol inside each polygon, at the start of each line or at each point.
-    fn add_at_points(&self, bucket: &mut SymbolBucket, feature: &SymbolFeature, c: &AddSymbol) {
+    fn add_at_points(&self, bucket: &mut SymbolBucket, feature: &SymbolFeature, inline_pt: Option<P>, c: &AddSymbol) {
         let mut add = |[x, y]: P| {
             let anchor = Anchor { x, y, segment: None };
             if self.keeps_anchor(&anchor) {
                 self.add_symbol(bucket, feature, anchor, 0..0, c);
             }
         };
+        if let Some(pt) = inline_pt {
+            add(pt);
+            return;
+        }
         let geometry = &feature.geometry;
         match feature.f.ty {
             GeomType::Polygon => polygon_label_points(geometry).for_each(add),
@@ -1226,13 +1493,21 @@ fn overscaling(tile: &RenderTile) -> f64 {
 
 /// Keeps the position of text without any glyphs, so that a scene can still show it.
 #[cfg(feature = "scene-capture")]
-fn capture_unshaped(bucket: &mut SymbolBucket, feature: &SymbolFeature, fi: usize, res: &Resolved) {
+fn capture_unshaped(
+    bucket: &mut SymbolBucket,
+    feature: &SymbolFeature,
+    fi: usize,
+    res: &Resolved,
+    inline_pt: Option<P>,
+) {
     let mut capture = |pt: P| {
         if pt.iter().all(|v| (0.0..=EXTENT).contains(v)) {
             bucket.fallback_labels.push((pt, fi));
         }
     };
-    if feature.f.ty == GeomType::Polygon && res.placement == "point" {
+    if let Some(pt) = inline_pt {
+        capture(pt);
+    } else if feature.f.ty == GeomType::Polygon && res.placement == "point" {
         polygon_label_points(&feature.geometry).for_each(capture);
     } else {
         feature.geometry.iter().filter_map(|line| line.get(line.len() / 2)).for_each(|pt| capture(*pt));
@@ -1873,6 +2148,165 @@ mod tests {
             assert_eq!(qs.len(), count);
             for (i, q) in qs.iter().enumerate() {
                 assert_eq!(q.section, start + i as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_unique_point_layout_matches_general_shaping() {
+        use serde_json::json;
+
+        let mut glyphs = Glyphs::default();
+        for (i, ch) in ('0'..='9').chain('A'..='Z').chain([' ', '-']).enumerate() {
+            glyphs.insert(
+                "Test",
+                ch,
+                super::super::glyphs::Metrics {
+                    width: 8. + (i % 5) as f64,
+                    height: 14.,
+                    left: (i % 3) as f64 - 1.,
+                    top: 12.,
+                    advance: 9. + (i % 4) as f64,
+                },
+            );
+        }
+        let transform = Transform::new([0., 0.], 14., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let tile = RenderTile { overscaled_z: 14, wrap: 0, canonical: TileId { z: 14, x: 0, y: 0 } };
+        let mask = crate::render::raster::Mask::empty();
+
+        // 540 unique labels (> 512 threshold) so `ShapingCache` flips to `direct_unique` after 128 misses.
+        // Include one out-of-bounds point to exercise `tiled` vs non-`tiled`, and one multiline label to test fallback.
+        let make_features = |count: usize| -> Vec<crate::mvt::Feature> {
+            (0..count)
+                .map(|i| {
+                    let name = if i == 200 { format!("L{i}\nWRAP") } else { format!("LBL-{i:04}") };
+                    let pt = if i == 150 {
+                        [-64, 512]
+                    } else {
+                        [((i * 17) % 4000) as i32 + 16, ((i * 31) % 4000) as i32 + 16]
+                    };
+                    crate::mvt::Feature {
+                        id: None,
+                        ty: GeomType::Point,
+                        properties: Properties::Object(std::sync::Arc::new(
+                            [("name".into(), Value::String(name.into()))].into_iter().collect(),
+                        )),
+                        geometry: crate::mvt::Geometry::Point(pt),
+                    }
+                })
+                .collect()
+        };
+
+        let cases = [
+            (
+                json!({"text-anchor": "center", "text-justify": "center", "text-offset": [0.5, -0.25], "text-rotate": 0.0, "text-letter-spacing": 0.0}),
+                false,
+            ),
+            (
+                json!({"text-anchor": "top-left", "text-justify": "auto", "text-radial-offset": 0.75, "text-rotate": 23.5, "text-letter-spacing": 0.15}),
+                false,
+            ),
+            (
+                json!({"text-anchor": "bottom-right", "text-justify": "right", "text-offset": [-0.4, 0.8], "text-rotate": -45.0, "text-letter-spacing": 0.0}),
+                true,
+            ),
+        ];
+
+        let big_layer = crate::mvt::Layer { name: "pts".into(), extent: 4096, features: make_features(540) };
+        let big_tf = TileFeatures { tile, layer: &big_layer, mask: &mask, buckets: None };
+
+        for (extra, tiled) in cases {
+            let mut layout = serde_json::Map::new();
+            layout.insert("text-field".into(), json!(["get", "name"]));
+            layout.insert("text-font".into(), json!(["Test"]));
+            layout.insert("text-size".into(), json!(12));
+            for (k, v) in extra.as_object().unwrap() {
+                layout.insert(k.clone(), v.clone());
+            }
+            let style = crate::style::Style::parse(json!({
+                "version": 8,
+                "sources": {"s": {"type": "vector"}},
+                "layers": [{"id": "l", "type": "symbol", "source": "s", "source-layer": "pts", "layout": layout}]
+            }));
+            // Reset persistent shaped cache to verify unique-label probing does not pollute it.
+            let mut fresh_glyphs = Glyphs::default();
+            for (i, ch) in ('0'..='9').chain('A'..='Z').chain([' ', '-']).enumerate() {
+                fresh_glyphs.insert(
+                    "Test",
+                    ch,
+                    super::super::glyphs::Metrics {
+                        width: 8. + (i % 5) as f64,
+                        height: 14.,
+                        left: (i % 3) as f64 - 1.,
+                        top: 12.,
+                        advance: 9. + (i % 4) as f64,
+                    },
+                );
+            }
+            let direct_bucket = Builder {
+                layer: &style.layers[0],
+                ctx: &ctx,
+                glyphs: &fresh_glyphs,
+                tiled,
+                reuse_shaping: true,
+                #[cfg(feature = "scene-capture")]
+                retain_text: false,
+            }
+            .buckets()
+            .build(&big_tf, None);
+            assert_eq!(fresh_glyphs.shaped.stats().1, 0, "unique point layer must not pollute Glyph::shaped");
+
+            // Compare features after the 128-miss flip (including #150 out-of-bounds and #200 multiline fallback)
+            // against a small tile that stays on the general shaping path.
+            let slice_features: Vec<_> = big_layer.features[145..210].to_vec();
+            let small_layer = crate::mvt::Layer { name: "pts".into(), extent: 4096, features: slice_features };
+            let small_tf = TileFeatures { tile, layer: &small_layer, mask: &mask, buckets: None };
+            let general_bucket = Builder {
+                layer: &style.layers[0],
+                ctx: &ctx,
+                glyphs: &glyphs,
+                tiled,
+                reuse_shaping: false,
+                #[cfg(feature = "scene-capture")]
+                retain_text: false,
+            }
+            .buckets()
+            .build(&small_tf, None);
+
+            // Offset in `direct_bucket.instances` corresponding to feature index 145:
+            // features 0..145 are all in-bounds, so instance index starts at 145.
+            let direct_slice = &direct_bucket.instances[145..145 + general_bucket.instances.len()];
+            assert_eq!(direct_slice.len(), general_bucket.instances.len());
+            for (d_inst, g_inst) in direct_slice.iter().zip(&general_bucket.instances) {
+                assert_eq!(d_inst.anchor, g_inst.anchor);
+                assert_eq!(d_inst.num_glyph_vertices, g_inst.num_glyph_vertices);
+                assert_eq!(d_inst.text_box_scale, g_inst.text_box_scale);
+                assert_eq!(d_inst.reserved, g_inst.reserved);
+                let (Some(db), Some(gb)) = (&d_inst.text_box, &g_inst.text_box) else {
+                    panic!("expected text_box");
+                };
+                assert_eq!(db.anchor, gb.anchor);
+                assert!((db.x1 - gb.x1).abs() < 1e-12 && (db.y1 - gb.y1).abs() < 1e-12);
+                assert!((db.x2 - gb.x2).abs() < 1e-12 && (db.y2 - gb.y2).abs() < 1e-12);
+                for slot in 0..3 {
+                    assert_eq!(d_inst.text[slot].is_some(), g_inst.text[slot].is_some());
+                    if let (Some(di), Some(gi)) = (d_inst.text[slot], g_inst.text[slot]) {
+                        let (dp, gp) = (&direct_bucket.text[di], &general_bucket.text[gi]);
+                        assert_eq!(dp.anchor, gp.anchor);
+                        assert_eq!(dp.line_offset, gp.line_offset);
+                        assert_eq!(dp.size, gp.size);
+                        let dq = direct_bucket.quads.slice(dp.quads);
+                        let gq = general_bucket.quads.slice(gp.quads);
+                        assert_eq!(dq.len(), gq.len());
+                        for (a, b) in dq.iter().zip(gq) {
+                            assert_eq!(a.corners, b.corners);
+                            assert_eq!(a.glyph_offset_x, b.glyph_offset_x);
+                            assert_eq!(a.section, b.section);
+                        }
+                    }
+                }
             }
         }
     }
