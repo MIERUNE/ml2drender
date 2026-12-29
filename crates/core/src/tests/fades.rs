@@ -137,8 +137,7 @@ fn check_fade_state_changes(projection: &str) {
     assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
 }
 
-#[test]
-fn changing_icons_interpolate_over_the_current_background() {
+fn changing_icons() -> (Renderer, View) {
     let style = r#"{"version":8,"sprite":"/sheet",
             "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
             "layers":[{"id":"i","type":"symbol","source":"s","layout":{
@@ -149,6 +148,12 @@ fn changing_icons_interpolate_over_the_current_background() {
     let mut rgba = [255, 0, 0, 255].repeat(64);
     rgba.extend([0, 0, 255, 255].repeat(64));
     r.provide("/sheet.png", Some(&encode_png(&rgba, 8, 16).unwrap()));
+    (r, view)
+}
+
+#[test]
+fn changing_icons_interpolate_over_the_current_background() {
+    let (mut r, view) = changing_icons();
     let mut draw = |zoom, time| {
         r.set_view(View { zoom, ..view });
         let (frame, _) = r.render_frame(0, Some(time)).unwrap();
@@ -163,6 +168,93 @@ fn changing_icons_interpolate_over_the_current_background() {
     assert_eq!(draw(3., 2.), [255, 0, 0, 255]);
     draw(4., 3.);
     assert_eq!(draw(4., 4.), [0, 0, 255, 255]);
+}
+
+#[test]
+fn zoom_keeps_targets_then_shortens_the_outgoing_fade() {
+    let (mut r, view) = changing_icons();
+    let mut draw = |zoom, time| {
+        r.set_view(View { zoom, ..view });
+        let (frame, pending) = r.render_frame(0, Some(time)).unwrap();
+        (frame.as_chunks::<4>().0[64 * 128 + 64], pending)
+    };
+    let blue = [0, 0, 255, 255];
+    let red = [255, 0, 0, 255];
+    assert_eq!(draw(4.5, 0.), (blue, false));
+    assert_eq!(draw(4.25, 0.25), (blue, false));
+    // The target changes twice before a placement interval has elapsed.
+    assert_eq!(draw(3.9, 0.5), (blue, true));
+    assert_eq!(draw(4.1, 0.75).0, blue);
+    assert_eq!(draw(3.75, 1.), (blue, true));
+    // Zooming out 0.75 since the last commit advances the new fade by half.
+    let (mid, pending) = draw(3.5, 1.25);
+    assert!(pending && mid[3] == 255 && mid[0].abs_diff(128) <= 1 && mid[2].abs_diff(128) <= 1, "{mid:?}");
+    assert_eq!(draw(3.5, 1.75), (red, false));
+    // A stop must settle the deferred target even if the host skipped frames.
+    assert_eq!(draw(3.75, 2.), (red, false));
+    assert_eq!(draw(4.25, 2.25), (red, true));
+    assert_eq!(draw(4.25, 3.25), (blue, false));
+}
+
+#[test]
+fn zoom_uses_the_new_tile_anchor_for_an_unchanged_icon() {
+    // The same point rounds to different screen pixels on the two source grids.
+    let style = r#"{"version":8,"sprite":"/sheet",
+        "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0.4704,0]}}},
+        "layers":[{"id":"i","type":"symbol","source":"s","layout":{"icon-image":"dot"}}]}"#;
+    let view = View { width: 128, height: 128, tiled: false, zoom: 3., ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(style, view).unwrap();
+    r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+    r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+    r.render_frame(0, Some(0.)).unwrap();
+    r.set_view(View { zoom: 3.9, ..view });
+    r.render_frame(0, Some(0.25)).unwrap();
+    r.set_view(View { zoom: 4.1, ..view });
+    let (moving, _) = r.render_frame(0, Some(0.5)).unwrap();
+    let settled = r.render().unwrap();
+    assert!(settled.contains(&255));
+    assert!(moving == settled);
+}
+
+#[test]
+fn clearing_cached_pixels_does_not_restart_a_deferred_zoom_fade() {
+    let (mut cached, view) = changing_icons();
+    let (mut fresh, _) = changing_icons();
+    for (zoom, time) in [(4.5, 0.), (4.25, 0.), (3.5, 0.25), (3.5, 0.25), (3.5, 1.)] {
+        cached.set_view(View { zoom, ..view });
+        fresh.set_view(View { zoom, ..view });
+        fresh.invalidate_frame();
+        let (pixels, pending) = cached.render_frame(0, Some(time)).unwrap();
+        let (expected, more) = fresh.render_frame(0, Some(time)).unwrap();
+        assert_eq!(pending, more);
+        assert!(pixels == expected, "zoom {zoom} at {time}");
+    }
+}
+
+#[test]
+fn zoom_does_not_hold_partial_placements_or_layers_past_minzoom() {
+    let style = r#"{"version":8,"sprite":"/sheet",
+        "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+        "layers":[{"id":"i","type":"symbol","source":"s","minzoom":4,"layout":{"icon-image":"dot"}}]}"#;
+    let view = View { width: 128, height: 128, tiled: false, zoom: 4., ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(style, view).unwrap();
+    let draw = |r: &mut Renderer, zoom, time| {
+        r.set_view(View { zoom, ..view });
+        let (frame, pending) = r.render_frame(0, Some(time)).unwrap();
+        (frame.as_chunks::<4>().0[64 * 128 + 64][3], pending)
+    };
+    assert_eq!(draw(&mut r, 4., 0.), (0, false));
+    assert_eq!(draw(&mut r, 4.1, 0.25), (0, false));
+    r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+    r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+    assert_eq!(draw(&mut r, 4.2, 0.5), (0, true));
+    let (alpha, pending) = draw(&mut r, 4.3, 0.75);
+    assert!(pending && alpha.abs_diff(64) <= 1, "{alpha}");
+    assert_eq!(draw(&mut r, 4.3, 1.5), (255, false));
+    assert_eq!(draw(&mut r, 4.2, 1.75), (255, false));
+    let (alpha, pending) = draw(&mut r, 3.9, 2.);
+    assert!(pending && alpha.abs_diff(204) <= 1, "{alpha}");
+    assert_eq!(draw(&mut r, 3.9, 3.), (0, false));
 }
 
 #[test]
@@ -181,6 +273,7 @@ fn check_stationary_fades(globe: bool) {
         "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
         "layers":[
             {"id":"bg","type":"background","paint":{"background-color":["step",["zoom"],"blue",4,"red"]}},
+            {"id":"base","type":"circle","source":"s","paint":{"circle-radius":8}},
             {"id":"i","type":"symbol","source":"s","minzoom":4,"layout":{"icon-image":"dot"}},
             {"id":"overlay","type":"circle","source":"s","paint":{"circle-color":"green","circle-opacity":0.3}}
         ]
@@ -199,6 +292,8 @@ fn check_stationary_fades(globe: bool) {
         r
     };
     let (mut cached, mut reference) = (make(), make());
+    cached.enable_feature_queries();
+    reference.enable_feature_queries();
     for (step, zoom) in [3., 4., 4., 4., 3., 3., 3., 4., 4., 4., 4., 4., 4., 4.].into_iter().enumerate() {
         let camera = View { zoom, ..view };
         cached.set_view(camera);
@@ -210,14 +305,28 @@ fn check_stationary_fades(globe: bool) {
         let (expected, more) = reference.render_frame(0, time).unwrap();
         assert_eq!(pending, more);
         assert!(pixels == expected, "frame {step}");
+        let hits = cached.take_feature_index().unwrap();
+        let query = r#"{"bounds":[64,64,64,64]}"#;
+        let actual = hits.query_json(query).unwrap();
+        assert_eq!(actual, reference.take_feature_index().unwrap().query_json(query).unwrap(), "frame {step}");
+        assert!(actual.contains("base") && actual.contains("overlay"));
+        if step == 3 {
+            // Only the layer below the symbol comes from the saved index.
+            let base = cached.kept.fade().unwrap();
+            assert_eq!(base.queries.len(), 1);
+            assert!(std::sync::Arc::ptr_eq(
+                &base.queries[0],
+                hits.snapshot_layers(&cached.style.layers)[1].as_ref().unwrap()
+            ));
+        }
         let fades = cached.fades.as_ref().unwrap();
         if step == 3 {
             assert_eq!(cached.probe.path.get(), FramePath::Fade);
             assert_eq!(reference.probe.path.get(), FramePath::Clear);
         }
         if step == 2 || step == 5 {
-            let (_, background) = cached.kept.fade().unwrap();
-            assert_eq!(background.len() * 4, pixels.len());
+            let background = cached.kept.fade().unwrap();
+            assert_eq!(background.pixels.len() * 4, pixels.len());
             assert!(fades.placed.is_some());
         }
         if step == 5 {

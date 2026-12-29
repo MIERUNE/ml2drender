@@ -490,6 +490,8 @@ export interface Backend extends CameraMath {
   prepare?(): void;
   /** Apply a session's captured image set atomically and retain it for cache expiry. */
   setImages(images: ImageSet | undefined): void;
+  /** Stop discovering resources for the previous camera until the new revision draws. */
+  pauseDiscovery?(): void;
   /** Clear failure backoff for failed background downloads and return whether any can be retried. */
   retryFailed?(): boolean;
   /** Release the underlying core immediately (or once active renders settle). Idempotent. */

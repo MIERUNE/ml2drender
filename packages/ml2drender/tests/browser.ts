@@ -1,8 +1,11 @@
 // Framework-neutral browser host controller and 2D canvas presenter tests.
 // Run: node tests/browser.ts
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { mock } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import {
-  attachMapCanvas, createCanvasPresenter,
+  attachMapCanvas, createCanvasPresenter, createMapSession,
   type DisplayFrame, type DisplayPresenter, type DisplaySession, type MapCanvasOptions,
   type MapFrame, type MapSession, type PresentedMap, type RenderedImage, type View,
   type WorkerMapSession, type WorkerPresentedMap,
@@ -143,7 +146,7 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   assert.equal(canvas.listenerCount(), 0);
 }
 
-// 2. Coalesced rAF draw loop, mid-render invalidation preservation, fade stop, and error isolation.
+// 2. Session updates work with a paused frame clock. Only animations and explicit draws need it.
 {
   const canvas = mockCanvas();
   let clock = 1000;
@@ -196,24 +199,26 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     onError: err => errors.push(err),
   });
 
-  // Multiple notifications coalesce into one scheduled rAF.
+  // Mount and synchronous notifications coalesce before the first display refresh.
   for (const fn of subs) fn();
   for (const fn of subs) fn();
-  assert.equal(scheduled.size, 1);
-
-  runFrame();
+  assert.equal(scheduled.size, 0);
+  await Promise.resolve();
   assert.equal(renderCalls, 1);
 
   // An invalidation arriving mid-render must schedule a follow-up draw after completion.
   for (const fn of subs) fn();
+  for (const fn of subs) fn();
+  await Promise.resolve();
+  assert.equal(renderCalls, 1);
   nextResolve!(makeMapFrame(++seq, makeImage(32, 32), false));
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(presentedCount, 1);
-  assert.equal(scheduled.size, 1);
+  assert.equal(scheduled.size, 0);
 
   // Follow-up frame with needsRedraw: true schedules one more animation frame; then stops when false.
-  runFrame();
+  await Promise.resolve();
   assert.equal(renderCalls, 2);
   nextFading = true;
   nextResolve!(makeMapFrame(++seq, makeImage(32, 32), nextFading));
@@ -247,8 +252,8 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   await Promise.resolve();
   assert.equal(scheduled.size, 0);
   canvas.dispatch('contextrestored');
-  assert.equal(scheduled.size, 1);
-  runFrame();
+  assert.equal(scheduled.size, 0);
+  await Promise.resolve();
   const restored = makeImage(32, 32);
   attachUpdate(restored, [0, 0, 0, 0], token);
   nextResolve!({ revision: 1, sequence: ++seq, image: restored, needsRedraw: false });
@@ -260,6 +265,135 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   controller.dispose();
   assert.equal(subs.size, 0);
   assert.equal(canvas.listenerCount(), 0);
+}
+
+// A burst during a loading fade gets one draw, even if the animation clock is paused.
+{
+  mock.timers.enable({ apis: ['setTimeout'] });
+  let time = 100, calls = 0;
+  let invalidate!: () => void;
+  let tick!: FrameRequestCallback;
+  const session = {
+    presented: { getSnapshot: () => undefined },
+    subscribe(fn: () => void) { invalidate = fn; return () => {}; },
+    async render() {
+      calls++;
+      return { ...makeMapFrame(calls, makeImage(32, 32), true), isLoading: true };
+    },
+    presentFrame(_: DisplayFrame, draw: () => void) { draw(); return true; },
+  };
+  const host = attachMapCanvas(session, mockCanvas() as unknown as HTMLCanvasElement, {
+    now: () => time,
+    scheduleFrame(cb) { tick = cb; return 1; },
+    cancelFrame() {},
+  });
+  const advance = async (ms: number) => {
+    time += ms;
+    mock.timers.tick(ms);
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  try {
+    await advance(0);
+    await advance(3);
+    invalidate();
+    await advance(4);
+    invalidate();
+    assert.equal(calls, 1);
+    await advance(1);
+    assert.equal(calls, 2, 'later arrivals must not extend the deadline');
+    invalidate();
+    tick(time);
+    await advance(10);
+    assert.equal(calls, 3, 'a real animation tick cancels the pending timer');
+    invalidate();
+    host.dispose();
+    await advance(10);
+    assert.equal(calls, 3);
+  } finally {
+    host.dispose();
+    mock.timers.reset();
+  }
+}
+
+// Run the actual progressive loader with no animation ticks, including a second camera.
+{
+  const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+  const calls: string[] = [];
+  const style = {
+    version: 8 as const,
+    sources: { v: { type: 'vector' as const, url: 'meta' } },
+    layers: [{ id: 'dots', type: 'circle' as const, source: 'v', 'source-layer': 'points' }],
+  };
+  const session = createMapSession({ wasm, loadResource: async url => {
+    calls.push(url);
+    return url === 'meta' ? new TextEncoder().encode(JSON.stringify({ tiles: ['tile/{z}/{x}/{y}'] })) : null;
+  } });
+  const canvas = mockCanvas();
+  const controller = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    scheduleFrame: () => 1, cancelFrame() {},
+  });
+  try {
+    for (const lng of [22.5, 67.5]) {
+      const ready = Promise.withResolvers<void>();
+      const stop = session.presented.subscribe(map => {
+        if (map?.view.center[0] === lng && !map.isLoading) ready.resolve();
+      });
+      const timeout = setTimeout(() => ready.reject(Error('waiting for a display refresh')), 3000);
+      try {
+        const result = await session.submit({ style, view: { ...defaultView, zoom: 3, center: [lng, -20] } });
+        assert.notEqual(result.status, 'rejected');
+        await ready.promise;
+      } finally {
+        clearTimeout(timeout);
+        stop();
+      }
+    }
+    assert.deepEqual(calls, ['meta', 'tile/3/4/4', 'tile/3/5/4']);
+    assert.ok(canvas.puts.length >= 2);
+  } finally {
+    controller.dispose();
+    session.dispose();
+  }
+}
+
+// A complete-frame draw waiting on a stale tile must not block the next camera.
+{
+  const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+  const stalled = Promise.withResolvers<null>();
+  const calls: string[] = [];
+  let first: AbortSignal | undefined;
+  const session = createMapSession({ wasm, progressive: false, loadResource: async (url, signal) => {
+    calls.push(url);
+    if (calls.length !== 1) return null;
+    first = signal;
+    return stalled.promise;
+  } });
+  const style = {
+    version: 8 as const,
+    sources: { v: { type: 'vector' as const, tiles: ['tile/{z}/{x}/{y}'] } },
+    layers: [{ id: 'dots', type: 'circle' as const, source: 'v', 'source-layer': 'points' }],
+  };
+  const canvas = mockCanvas();
+  const controller = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    scheduleFrame: () => 1, cancelFrame() {},
+  });
+  const submit = (lng: number) => session.submit({ style, view: { ...defaultView, zoom: 3, center: [lng, -20] } });
+  try {
+    await submit(22.5);
+    await nextTurn();
+    assert.deepEqual(calls, ['tile/3/4/4']);
+    await submit(67.5);
+    await nextTurn();
+    assert.deepEqual(calls, ['tile/3/4/4', 'tile/3/5/4']);
+    assert.ok(first?.aborted);
+    assert.equal(canvas.puts.length, 1);
+    assert.equal(session.presented.getSnapshot()?.view.center[0], 67.5);
+  } finally {
+    stalled.resolve(null);
+    controller.dispose();
+    session.dispose();
+  }
 }
 
 // 3. ResizeObserver, pointer drag + inertia, pinch, wheel, double-click, keyboard, and reduced motion.
@@ -395,7 +529,9 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
     await Promise.resolve();
   }
   try {
-    await run();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(hints, [undefined]);
     const pointer = { pointerId: 1, button: 0, clientX: 55, clientY: 55 };
     canvas.dispatch('pointerdown', pointer);
     clock = 20;
@@ -436,7 +572,8 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
       assert.deepEqual(hints.at(-1), start);
       clock = 2500;
     }
-    await run();
+    if (end === 'inertia') await run();
+    else await Promise.resolve();
     assert.equal(hints.at(-1), undefined, end);
     if (end !== 'inertia') assert.equal(proposals, beforeRelease, 'settlement only needs a draw');
   } finally { host.dispose(); }
@@ -460,11 +597,14 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
     cancelFrame() { tick = undefined; },
   });
   try {
-    tick!(0);
+    // The initial draw runs in a microtask. Only the requested drag draw needs a frame.
     await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(hints, [undefined]);
     canvas.dispatch('pointerdown', { pointerId: 1, button: 0, clientX: 55, clientY: 55 });
     canvas.dispatch('pointermove', { pointerId: 1, button: 0, clientX: 65, clientY: 55 });
-    tick!(16);
+    assert.ok(tick);
+    tick(16);
     await Promise.resolve();
     assert.ok(view.center[0] < 0);
     assert.deepEqual(hints, [undefined, undefined]);

@@ -11,7 +11,13 @@ use super::{
     symbol,
 };
 
-type FadeBackground = (usize, Vec<[u8; 4]>);
+// Keep the hits and pixels below the first symbol together. Symbols and
+// overlays still get fresh query records above this prefix.
+pub(super) struct FadeBackground {
+    pub stop: usize,
+    pub pixels: Vec<[u8; 4]>,
+    pub queries: Vec<std::sync::Arc<crate::query::LayerIndex>>,
+}
 
 /// Only reusable pixels live here. Matching history, collision placement and
 /// the reservation for an empty output buffer have different lifetimes.
@@ -94,7 +100,7 @@ pub(super) enum Start<'a> {
     Prepare(usize, OutputReservation),
     Prepared(Box<PreparedBase>),
     Scroll(Box<PanBackground>, Scroll),
-    Fade(usize, &'a [[u8; 4]]),
+    Fade(&'a FadeBackground),
 }
 
 /// Take these before borrowing the camera for DrawView. The fade background
@@ -149,10 +155,10 @@ impl Candidates {
         }
         let start = if let Some(base) = prepared {
             Start::Prepared(base)
-        } else if let Some((stop, pixels)) = symbols.and(renderer.kept.fade.as_deref())
+        } else if let Some(base) = symbols.and(renderer.kept.fade.as_deref())
             && renderer.can_use_fade_pixels()
         {
-            Start::Fade(*stop, pixels)
+            Start::Fade(base)
         } else {
             Start::Clear
         };
@@ -171,10 +177,13 @@ impl Renderer {
 
     fn can_use_fade_pixels(&self) -> bool {
         #[cfg(feature = "scene-capture")]
-        if self.scene_capture {
-            return false;
+        {
+            !self.scene_capture
         }
-        !self.queries_enabled
+        #[cfg(not(feature = "scene-capture"))]
+        {
+            true
+        }
     }
 
     /// Only a direct globe has no intermediate picture to restore. A heatmap
@@ -405,7 +414,7 @@ mod tests {
                 _reservation: OutputReservation::acquire().unwrap(),
             });
             r.kept.pan = Some(Box::new(PanBackground { stop: 0, pixels: vec![[0; 4]], pending: None }));
-            r.kept.fade = Some(Box::new((0, vec![[0; 4]])));
+            r.kept.fade = Some(Box::new(FadeBackground { stop: 0, pixels: vec![[0; 4]], queries: Vec::new() }));
             r.kept.settle(frame());
             r.change_pixels(change);
             let KeptPixels { prepared, pan, fade, retained } = &r.kept;

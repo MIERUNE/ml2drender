@@ -2278,9 +2278,14 @@ impl Renderer {
                 prefix = Some(base);
                 next
             }
-            Start::Fade(stop, pixels) => {
-                background = Some(pixels);
-                stop
+            Start::Fade(base) => {
+                if let Some(idx) = index.as_deref_mut() {
+                    for layer in &base.queries {
+                        idx.push_layer(layer.clone());
+                    }
+                }
+                background = Some(base.pixels.as_slice());
+                base.stop
             }
             Start::Scroll(mut base, scroll) => {
                 debug_assert_eq!(base.pixels.len(), w * h);
@@ -2348,7 +2353,7 @@ impl Renderer {
             if (fades.stationary || (self.glyph_preview && fades.waiting_for_glyphs)) && fades.placed.is_none() {
                 fades.placed = Some(placed.clone());
             }
-            fades.update(*time, out_ctx.transform.zoom, &self.style, &mut placed);
+            fades.update(*time, out_ctx.transform, &self.style, &mut placed, self.preview);
             if self.can_save_fade_pixels(
                 fades,
                 start,
@@ -2462,7 +2467,11 @@ impl Renderer {
                 && let Some(slot) = save.take()
                 && i > top_opaque
             {
-                *slot = Some((i, out.as_ref().unwrap_or(&target).px.clone()));
+                *slot = Some(frame_cache::FadeBackground {
+                    stop: i,
+                    pixels: out.as_ref().unwrap_or(&target).px.clone(),
+                    queries: full.index.as_deref_mut().map(FeatureIndex::snapshot_prefix).unwrap_or_default(),
+                });
             }
             if !visible[i] {
                 continue;

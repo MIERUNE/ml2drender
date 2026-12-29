@@ -419,6 +419,12 @@ impl FeatureIndex {
         self.layers.push(layer);
     }
 
+    /// Share the layers painted so far in paint order, including the last one.
+    pub(crate) fn snapshot_prefix(&mut self) -> Vec<Arc<LayerIndex>> {
+        self.finish();
+        self.layers.clone()
+    }
+
     pub(crate) fn attach_sources(&mut self, sources: HashMap<String, SourceSnapshot>) {
         self.sources = sources;
     }

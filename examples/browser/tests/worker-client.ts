@@ -62,6 +62,7 @@ test('style replacement rejects both posted and waiting tiles', async () => {
 test('touch workers drain both Mercator requests before starting another pair', async () => {
   posted.length = 0;
   const pool = new TileWorker();
+  pool.prepare(false);
   const signal = new AbortController().signal;
   const jobs = [0, 1, 2, 3].map(x => pool.render({ z: 2, x, y: 0 }, undefined, signal));
   const finish = (id: number) => reply({ kind: 'image', generation: 0, id, bitmap: {} as ImageBitmap, renderMs: id });
@@ -78,6 +79,7 @@ test('touch workers drain both Mercator requests before starting another pair', 
 test('projected renders and exports run alone, including across failures', async () => {
   posted.length = 0;
   const pool = new TileWorker();
+  pool.prepare(false);
   const signal = new AbortController().signal;
   const tile = { z: 2, x: 0, y: 0 };
   const crs = { projjson: {} };
