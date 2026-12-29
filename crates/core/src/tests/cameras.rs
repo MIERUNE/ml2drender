@@ -193,8 +193,8 @@ fn reused_renderer_matches_fresh_renders() {
     }
     assert!(drawn > views.len() / 2);
     let src = &shared.sources["g"];
-    assert!(src.last_used.borrow().len() <= MAX_CACHED_TILES + 16);
-    assert!(src.buckets.borrow().len() <= MAX_CACHED_TILES + 16);
+    assert!(src.last_used().unwrap().borrow().len() <= MAX_CACHED_TILES + 16);
+    assert!(src.buckets().unwrap().borrow().len() <= MAX_CACHED_TILES + 16);
 }
 
 #[test]

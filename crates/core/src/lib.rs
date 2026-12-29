@@ -910,7 +910,8 @@ impl Renderer {
     fn drop_projected_geometry(&mut self, crs_key: u64, keep_shared: bool) {
         use render::BucketKey;
         for source in self.sources.values_mut() {
-            for buckets in source.buckets.get_mut().values() {
+            let Some(buckets_map) = source.buckets_mut() else { continue };
+            for buckets in buckets_map.values() {
                 buckets.borrow_mut().retain(|key, _| match key {
                     BucketKey::Geometry { crs, .. } | BucketKey::RoundedFill { crs, .. } => *crs != Some(crs_key),
                     BucketKey::Globe { .. } => keep_shared,
@@ -1649,12 +1650,13 @@ impl Renderer {
     /// precedence over a coarse ancestor. Slice vector parents to cover just
     /// the missing area: symbols and circles are not clipped by the tile mask.
     fn preview_tiles(&self, src: &Source, t: RenderTile, min_z: u8, draw: &mut BTreeSet<(RenderTile, TileId)>) {
+        let Some(tiles) = src.tiles() else { return };
         let id = t.canonical;
-        let cached = |id: &TileId| src.tiles.get(id).is_some_and(Option::is_some);
+        let cached = |id: &TileId| tiles.get(id).is_some_and(Option::is_some);
         let parent = (min_z..id.z).rev().map(|z| id.parent_at(z)).find(cached);
         let mut add = |tile: RenderTile, data| {
             if tile.canonical != data {
-                stamp(&mut src.slice_last_used.borrow_mut(), (data, tile.canonical), self.clock);
+                src.stamp_slice_used(data, tile.canonical, self.clock);
             }
             draw.insert((tile, data));
         };
@@ -1663,7 +1665,7 @@ impl Renderer {
         // to three levels). Never draw nested copies of unclipped features.
         if parent.is_none() && src.kind == SourceKind::Vector {
             let mut generations = [Vec::new(), Vec::new(), Vec::new()];
-            for (&child, data) in &src.tiles {
+            for (&child, data) in tiles {
                 let depth = child.z.saturating_sub(id.z);
                 if (1..=3).contains(&depth) && data.is_some() && child.parent_at(id.z) == id {
                     generations[usize::from(depth - 1)].push(child);
@@ -1711,16 +1713,22 @@ impl Renderer {
     fn resolve(&self, src: &Source) -> (Vec<(RenderTile, TileId)>, BTreeSet<TileId>) {
         let mut draw = BTreeSet::new();
         let mut fetch = BTreeSet::new();
-        let mut last_used = src.last_used.borrow_mut();
         let Data::Tiled(tj) = &src.data else {
             let covering = self.covering(src);
-            if matches!(src.data, Data::GeoJson { .. }) {
+            if matches!(src.data, Data::GeoJson { .. })
+                && let Some(last_used) = src.last_used()
+            {
+                let mut last_used = last_used.borrow_mut();
                 for t in &covering {
                     stamp(&mut last_used, t.canonical, self.clock);
                 }
             }
             return (covering.into_iter().map(|t| (t, t.canonical)).collect(), fetch);
         };
+        let Some(tiled) = src.tiled() else {
+            return (Vec::new(), fetch);
+        };
+        let mut last_used = tiled.last_used.borrow_mut();
         let sparse = src.kind == SourceKind::Vector && tj.sparse;
         for t in self.covering(src) {
             let requested = Self::data_tile(tj, t.canonical);
@@ -1730,7 +1738,7 @@ impl Renderer {
             let min_z = start_z.saturating_sub(10).max(tj.minzoom);
             let mut id = requested;
             loop {
-                match src.tiles.get(&id) {
+                match tiled.tiles.get(&id) {
                     None => {
                         fetch.insert(id);
                         if self.preview {
@@ -1744,7 +1752,7 @@ impl Renderer {
                         // entire parent would duplicate features in loaded siblings.
                         let canonical = if sparse || id == requested { t.canonical } else { id };
                         if canonical != id {
-                            stamp(&mut src.slice_last_used.borrow_mut(), (id, canonical), self.clock);
+                            src.stamp_slice_used(id, canonical, self.clock);
                         }
                         let overscaled_z = if canonical == t.canonical { t.overscaled_z } else { canonical.z };
                         draw.insert((RenderTile { overscaled_z, wrap: t.wrap, canonical }, id));
@@ -1890,33 +1898,20 @@ impl Renderer {
             .into_iter()
             .map(|(rt, data_id)| {
                 let layers = match &src.data {
-                    Data::GeoJson { index: g, .. } => Some(
-                        src.vector_layers
-                            .borrow_mut()
-                            .entry((rt.canonical, rt.canonical, false))
-                            .or_insert_with(|| {
-                                let (layer, rows) = g.tile_with_rows(rt.canonical.z, rt.canonical.x, rt.canonical.y);
-                                if let Some(rows) = rows {
-                                    src.geojson_tile_rows.borrow_mut().insert(rt.canonical, rows);
-                                } else {
-                                    src.geojson_tile_rows.borrow_mut().remove(&rt.canonical);
-                                }
-                                VectorLayers::Ready(Arc::new(vec![layer]))
-                            })
-                            .clone(),
-                    ),
-                    Data::Tiled(tj) => match src.tiles.get(&data_id).cloned().flatten() {
+                    Data::GeoJson { index: g, .. } => Some(src.cached_geojson_layers(g, rt.canonical)),
+                    Data::Tiled(tj) => match src.tile(&data_id).cloned().flatten() {
                         Some(TileData::Vector(ls)) if data_id == rt.canonical => Some(VectorLayers::Ready(ls)),
                         Some(TileData::Vector(ls)) => {
                             let slice = || {
                                 // Later views reuse this slice. Its canonical zoom is
                                 // a lower bound on covering zoom, even when overscaling is clamped.
                                 let offset = (512.0 / tj.tile_size).log2();
+                                let all_layers = src.all_layers();
+                                let requirements = src.requirements();
                                 let keep = |l: &&mvt::Layer| {
-                                    src.all_layers
-                                        || !src
-                                            .requirements
-                                            .get(&l.name)
+                                    all_layers
+                                        || !requirements
+                                            .and_then(|req| req.get(&l.name))
                                             .is_some_and(|req| req.max_zoom + offset < f64::from(rt.canonical.z))
                                 };
                                 let layers = ls
@@ -1934,14 +1929,18 @@ impl Renderer {
                                 }))
                             };
                             let key = (data_id, rt.canonical, points);
-                            Some(src.vector_layers.borrow_mut().entry(key).or_insert_with(slice).clone())
+                            src.vector_layers().map(|vl| vl.borrow_mut().entry(key).or_insert_with(slice).clone())
                         }
                         _ => None,
                     },
                     _ => None,
                 };
-                let buckets =
-                    Rc::clone(src.buckets.borrow_mut().entry((data_id, rt.canonical, rt.overscaled_z)).or_default());
+                let buckets = match src.buckets() {
+                    Some(buckets) => {
+                        Rc::clone(buckets.borrow_mut().entry((data_id, rt.canonical, rt.overscaled_z)).or_default())
+                    }
+                    None => Default::default(),
+                };
                 // Reuse finished buckets, but don't cache layouts built with
                 // incomplete glyph ranges, sprites or fallback geometries.
                 let buckets = if self.preview && !self.glyph_preview {
@@ -2603,34 +2602,19 @@ impl Renderer {
                             if !seen.insert(rt.canonical) {
                                 continue;
                             }
-                            let layers = src
-                                .vector_layers
-                                .borrow_mut()
-                                .entry((rt.canonical, rt.canonical, false))
-                                .or_insert_with(|| {
-                                    let (layer, rows) =
-                                        g.tile_with_rows(rt.canonical.z, rt.canonical.x, rt.canonical.y);
-                                    if let Some(rows) = rows {
-                                        src.geojson_tile_rows.borrow_mut().insert(rt.canonical, rows);
-                                    } else {
-                                        src.geojson_tile_rows.borrow_mut().remove(&rt.canonical);
-                                    }
-                                    VectorLayers::Ready(Arc::new(vec![layer]))
-                                })
-                                .clone();
-                            if let VectorLayers::Ready(layers) = layers {
+                            if let VectorLayers::Ready(layers) = src.cached_geojson_layers(g, rt.canonical) {
                                 tiles.push((rt.canonical, rt.overscaled_z, layers));
                             }
                         }
                     }
                 }
                 Data::Tiled(_) if src.kind == SourceKind::Vector => {
-                    if !empty_warp && !src.tiles.is_empty() {
+                    if !empty_warp && let Some(src_tiles) = src.tiles().filter(|t| !t.is_empty()) {
                         for (rt, data_id) in self.resolve(src).0 {
                             if !seen.insert(data_id) {
                                 continue;
                             }
-                            if let Some(Some(TileData::Vector(layers))) = src.tiles.get(&data_id) {
+                            if let Some(Some(TileData::Vector(layers))) = src_tiles.get(&data_id) {
                                 tiles.push((data_id, rt.overscaled_z, Arc::clone(layers)));
                             }
                         }

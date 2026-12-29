@@ -37,7 +37,7 @@ fn data_only_keeps_the_shared_style_and_unrelated_meshes() {
     let original = r.render().unwrap();
     let meshes = |id: &str, r: &Renderer| {
         let mut out = Vec::new();
-        for buckets in r.sources[id].buckets.borrow().values() {
+        for buckets in r.sources[id].buckets().unwrap().borrow().values() {
             out.extend(buckets.borrow().values().cloned());
         }
         out
@@ -49,8 +49,8 @@ fn data_only_keeps_the_shared_style_and_unrelated_meshes() {
     assert!(Rc::ptr_eq(&r.style, &compiled.style));
     assert!(Rc::ptr_eq(index(&r, "base"), index(&sibling, "base")));
     assert!(!Rc::ptr_eq(index(&r, "tool"), index(&sibling, "tool")));
-    assert!(r.sources["tool"].vector_layers.borrow().is_empty());
-    assert!(r.sources["tool"].buckets.borrow().is_empty());
+    assert!(r.sources["tool"].vector_layers().unwrap().borrow().is_empty());
+    assert!(r.sources["tool"].buckets().unwrap().borrow().is_empty());
     let now = r.render().unwrap();
     doc["sources"]["tool"]["data"] = empty;
     assert!(now != original);
@@ -169,7 +169,7 @@ fn inline_replacement_reuses_filter_clustering_and_generated_ids() {
 
 fn meshes(r: &Renderer, id: &str) -> Vec<Rc<dyn std::any::Any>> {
     let mut out = Vec::new();
-    for tile in r.sources[id].buckets.borrow().values() {
+    for tile in r.sources[id].buckets().unwrap().borrow().values() {
         out.extend(tile.borrow().values().cloned());
     }
     out
@@ -337,9 +337,9 @@ fn new_vector_layer_widens_decode_inputs_and_keeps_promoted_ids() {
     let town = json!({"id":"town","type":"circle","source":"v","source-layer":"towns"});
     r.apply_layer_edits([crate::LayerEdit::add_layer(town, None)]).unwrap();
     assert_eq!(r.style.layers[0].promote_id.as_deref(), Some("code"));
-    assert!(r.sources["v"].requirements["towns"].keys.contains("code"));
+    assert!(r.sources["v"].requirements().unwrap()["towns"].keys.contains("code"));
     r.enable_feature_queries();
-    assert!(matches!(r.sources["v"].requirements["towns"].keys, crate::PropertyKeys::All));
+    assert!(matches!(r.sources["v"].requirements().unwrap()["towns"].keys, crate::PropertyKeys::All));
 }
 
 #[test]
@@ -350,7 +350,7 @@ fn added_line_and_symbol_layers_keep_query_attributes_across_reordering() {
     for (id, ty) in [("roads", "line"), ("labels", "symbol")] {
         let layer = json!({"id":id,"type":ty,"source":"v","source-layer":id});
         r.apply_layer_edits([crate::LayerEdit::add_layer(layer, None)]).unwrap();
-        let inputs = &r.sources["v"].requirements[id];
+        let inputs = &r.sources["v"].requirements().unwrap()[id];
         assert!(inputs.queryable);
         assert!(matches!(inputs.keys, crate::PropertyKeys::All));
     }
@@ -374,7 +374,7 @@ fn staged_tile_sources_publish_with_their_consumers_and_retire_together() {
     let remove_layer = json!({"type":"remove-layer","id":"town"});
     r.apply_layer_edits_json(&patch(0, json!([town, add]))).unwrap();
     assert_eq!(r.style.layers[2].promote_id.as_deref(), Some("code"));
-    assert!(r.sources["v"].requirements["towns"].keys.contains("code"));
+    assert!(r.sources["v"].requirements().unwrap()["towns"].keys.contains("code"));
     assert!(r.needs().iter().any(|req| req.url == "test://metadata"));
     r.provide("test://metadata", Some(br#"{"tiles":["test://tiles/{z}/{x}/{y}"]}"#));
     assert!(r.needs().iter().any(|req| req.url.starts_with("test://tiles/")));
@@ -765,7 +765,8 @@ fn dem_tiles_cache_reuses_backfilled_tiles_across_pans_and_zooms() {
     let mut r = Renderer::new(&style, v0).unwrap();
     load(&mut r, &first);
     let _ = r.render().unwrap();
-    let before: Vec<_> = r.sources["d"].dem_tiles.borrow().iter().map(|(&k, (_, tile))| (k, Rc::clone(tile))).collect();
+    let before: Vec<_> =
+        r.sources["d"].dem_tiles().unwrap().borrow().iter().map(|(&k, (_, tile))| (k, Rc::clone(tile))).collect();
     assert!(!before.is_empty());
 
     // Pan and fractional zoom within the same integer DEM tile zoom reuses cached `Rc<DemTile>`.
@@ -775,7 +776,7 @@ fn dem_tiles_cache_reuses_backfilled_tiles_across_pans_and_zooms() {
     let mut fresh = Renderer::new(&style, v1).unwrap();
     load(&mut fresh, &first);
     assert_eq!(panned, fresh.render().unwrap());
-    let after = r.sources["d"].dem_tiles.borrow();
+    let after = r.sources["d"].dem_tiles().unwrap().borrow();
     for (k, tile) in &before {
         if let Some((_, current)) = after.get(k) {
             assert!(Rc::ptr_eq(tile, current), "expected cached DemTile reuse for {k:?}");
@@ -792,7 +793,7 @@ fn dem_tiles_cache_reuses_backfilled_tiles_across_pans_and_zooms() {
     let mut fresh2 = Renderer::new(&style, v1).unwrap();
     load(&mut fresh2, &second);
     assert_eq!(updated, fresh2.render().unwrap());
-    let after2 = r.sources["d"].dem_tiles.borrow();
+    let after2 = r.sources["d"].dem_tiles().unwrap().borrow();
     for (k, tile) in &before {
         if let Some((_, current)) = after2.get(k) {
             assert!(!Rc::ptr_eq(tile, current), "expected invalidated DemTile for {k:?}");

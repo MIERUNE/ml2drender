@@ -1164,7 +1164,7 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         }
         // Cold render allocates no geojson_tile_rows ordinal tables.
         let _ = r.render().unwrap();
-        assert!(r.sources["pts"].geojson_tile_rows.borrow().is_empty());
+        assert!(r.sources["pts"].geojson_tile_rows().unwrap().borrow().is_empty());
 
         // Step 1: initial edit triggers tile build with row ordinals + frame retention.
         let p1 = serde_json::json!({"type":"Feature","id":100,"properties":{"show":true,"tag":999},"geometry":{"type":"Point","coordinates":[0.0052,51.5028]}});
@@ -1172,7 +1172,7 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         r.update_geojson("pts", &[p1], &[]).unwrap();
         let _ = r.render().unwrap();
         let held_idx = r.take_feature_index();
-        assert!(!r.sources["pts"].geojson_tile_rows.borrow().is_empty());
+        assert!(!r.sources["pts"].geojson_tile_rows().unwrap().borrow().is_empty());
 
         // Step 2: first edit on polys/lines builds their row ordinals; second edit hits the delta path.
         let poly1 = serde_json::json!({"type":"Feature","id":101,"properties":{"show":true},"geometry":{"type":"Polygon","coordinates":[[[0.0050,51.5025],[0.0052,51.5025],[0.0052,51.5027],[0.0050,51.5027],[0.0050,51.5025]]]}});

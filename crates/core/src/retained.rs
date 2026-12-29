@@ -1190,7 +1190,7 @@ impl Renderer {
             }
             // Missing children can expose an entire fallback parent. Only
             // cross boundaries on the fixed grid with ordinary tile masks.
-            if new.pan.is_none() || src.tiles.values().any(Option::is_none) {
+            if new.pan.is_none() || src.tiles().is_some_and(|tiles| tiles.values().any(Option::is_none)) {
                 return None;
             }
             // Fills and lines are clipped to their unshifted tile masks,

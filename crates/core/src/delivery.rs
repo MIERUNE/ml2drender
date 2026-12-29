@@ -184,14 +184,15 @@ impl Renderer {
                 continue;
             }
             let Data::Tiled(tj) = &src.data else { continue };
-            if src.stale_tiles.is_empty() || tj.tiles.is_empty() {
+            let Some(tiled) = src.tiled() else { continue };
+            if tiled.stale_tiles.is_empty() || tj.tiles.is_empty() {
                 continue;
             }
             // Also include tiles known to be missing, up to the ancestor drawn instead.
             let mut used: BTreeSet<_> = self.resolve(src).0.into_iter().map(|(_, id)| id).collect();
             for t in self.covering(src) {
                 let mut id = Self::data_tile(tj, t.canonical);
-                while let Some(None) = src.tiles.get(&id) {
+                while let Some(None) = tiled.tiles.get(&id) {
                     used.insert(id);
                     if id.z <= tj.minzoom {
                         break;
@@ -200,7 +201,7 @@ impl Renderer {
                 }
             }
             for t in used {
-                if src.stale_tiles.contains(&t) && src.tiles.contains_key(&t) {
+                if tiled.stale_tiles.contains(&t) && tiled.tiles.contains_key(&t) {
                     out.insert(self.request_tile(id, tj, t));
                 }
             }
@@ -349,7 +350,7 @@ impl Renderer {
                 // Export can build a bucket without requesting glyphs, so a hit alone is insufficient.
                 let key = self.symbol_key(layer, rt);
                 // Vector export may reload tile data under the same tile ID.
-                let reuse = !src.all_layers;
+                let reuse = !src.all_layers();
                 #[cfg(test)]
                 let reuse = reuse && !self.probe.recheck_labels;
                 if reuse
@@ -523,11 +524,12 @@ impl Renderer {
                     for &(_, t, hidpi) in requested.iter().filter(|(s, _, _)| s == id) {
                         // Concurrent renders can switch density while the host fetches this URL.
                         let use_other = hidpi != (self.view.pixel_ratio > 1.0) && uses_ratio;
-                        if src.stale_tiles.remove(&t) {
+                        let Some(tiled) = src.tiled_mut() else { continue };
+                        if tiled.stale_tiles.remove(&t) {
                             // Drop what was built from the expired tile, in either density.
-                            if use_other { &mut src.tiles } else { &mut src.other_density }.remove(&t);
+                            if use_other { &mut tiled.tiles } else { &mut tiled.other_density }.remove(&t);
                             src.invalidate_tile_derived(t);
-                        } else if (if use_other { &src.other_density } else { &src.tiles }).contains_key(&t) {
+                        } else if (if use_other { &tiled.other_density } else { &tiled.tiles }).contains_key(&t) {
                             continue;
                         }
                         changed = true;
@@ -545,22 +547,27 @@ impl Renderer {
                                 .map(|p| image::Texture::from_decoded(p, true))
                                 .or_else(|| image::Texture::decode_tile(b))
                                 .map(|t| TileData::Raster(Rc::new(t))),
-                            (SourceKind::RasterDem, Some(b)) => pixels
-                                .filter(|_| is_simple_lossless_webp(b))
-                                .and_then(|p| render::dem::Dem::from_decoded(p, encoding.as_str(), src.dem_factors))
-                                .or_else(|| {
-                                    image::Image::decode(b)
-                                        .and_then(|i| render::dem::Dem::new(&i, encoding.as_str(), src.dem_factors))
-                                })
-                                .map(|d| TileData::Dem(Rc::new(d))),
+                            (SourceKind::RasterDem, Some(b)) => {
+                                let factors = src.dem_factors();
+                                pixels
+                                    .filter(|_| is_simple_lossless_webp(b))
+                                    .and_then(|p| render::dem::Dem::from_decoded(p, encoding.as_str(), factors))
+                                    .or_else(|| {
+                                        image::Image::decode(b)
+                                            .and_then(|i| render::dem::Dem::new(&i, encoding.as_str(), factors))
+                                    })
+                                    .map(|d| TileData::Dem(Rc::new(d)))
+                            }
                             (SourceKind::Vector, None) if sparse => None,
                             _ if raster => None,
                             _ => {
+                                let all_layers = src.all_layers();
+                                let requirements = src.requirements();
                                 let used = |name: &str| {
-                                    if src.all_layers {
+                                    if all_layers {
                                         Some(&PropertyKeys::All)
                                     } else {
-                                        src.requirements.get(name).map(|req| &req.keys)
+                                        requirements.and_then(|r| r.get(name)).map(|req| &req.keys)
                                     }
                                 };
                                 let layers = bytes.map(|b| mvt::decode_selected(b, used));
@@ -574,8 +581,10 @@ impl Renderer {
                             let kind = if src.kind == SourceKind::RasterDem { "raster-dem" } else { "raster" };
                             fail(kind, "it is not a valid or supported image");
                         }
-                        (if use_other { &mut src.other_density } else { &mut src.tiles }).insert(t, decoded);
-                        stamp(src.last_used.get_mut(), t, self.clock);
+                        if let Some(tiled) = src.tiled_mut() {
+                            (if use_other { &mut tiled.other_density } else { &mut tiled.tiles }).insert(t, decoded);
+                            stamp(tiled.last_used.get_mut(), t, self.clock);
+                        }
                     }
                 }
                 Data::Image { url: u, texture, .. } if u == url && (texture.is_none() || src.stale) => {

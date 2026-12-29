@@ -3,7 +3,7 @@
 use crate::hash::{self, HashMap};
 use crate::image;
 use crate::render::raster_layer::ParentFade;
-use crate::source::{Data, Source, TileData, stamp};
+use crate::source::{Data, Source, TileData};
 use crate::style;
 use crate::tile::{RenderTile, TileId};
 use std::rc::Rc;
@@ -63,7 +63,7 @@ impl RasterFades {
     ) {
         let held = |layer: usize, id: &TileId| {
             let source = style.layers.get(layer).and_then(|l| sources.get(l.source()?));
-            source.is_some_and(|s| matches!(s.tiles.get(id), Some(Some(TileData::Raster(_)))))
+            source.is_some_and(|s| matches!(s.tile(id), Some(Some(TileData::Raster(_)))))
         };
         self.rendered = std::mem::take(&mut self.rendered)
             .into_iter()
@@ -104,7 +104,7 @@ impl RasterFades {
         visible.reserve(resolved.len());
 
         for &(tile, data_id) in resolved.iter() {
-            if !matches!(src.tiles.get(&data_id), Some(Some(TileData::Raster(_)))) {
+            if !matches!(src.tile(&data_id), Some(Some(TileData::Raster(_)))) {
                 continue;
             }
             visible.insert((data_id, tile.wrap));
@@ -138,7 +138,7 @@ impl RasterFades {
                 if !history.visible.contains(&(p, tile.wrap)) {
                     return None;
                 }
-                match src.tiles.get(&p) {
+                match src.tile(&p) {
                     Some(Some(TileData::Raster(tex))) => Some((p, Rc::clone(tex))),
                     _ => None,
                 }
@@ -194,13 +194,13 @@ impl RasterFades {
                 || !visible.contains(&(d.parent, d.tile.wrap))
                 || visible.contains(&(child, d.tile.wrap))
                 || now_ms >= d.started_ms + duration_ms
-                || !matches!(src.tiles.get(&child), Some(Some(TileData::Raster(_))))
+                || !matches!(src.tile(&child), Some(Some(TileData::Raster(_))))
             {
                 return false;
             }
-            let Some(Some(TileData::Raster(tex))) = src.tiles.get(&d.parent) else { return false };
+            let Some(Some(TileData::Raster(tex))) = src.tile(&d.parent) else { return false };
             let weight = (1. - (now_ms - d.started_ms) / duration_ms).clamp(0., 1.);
-            stamp(&mut src.last_used.borrow_mut(), child, clock);
+            src.stamp_used(child, clock);
             resolved.push((d.tile, child));
             out.insert(child, ParentFade { parent_id: d.parent, tex: Rc::clone(tex), t: weight as f32 });
             self.pending = true;
@@ -219,13 +219,13 @@ impl RasterFades {
                     .get(layer)
                     .and_then(|l| l.source())
                     .and_then(|s| sources.get(s))
-                    .is_some_and(|src| src.tiles.contains_key(&id))
+                    .is_some_and(|src| src.tile(&id).is_some())
         });
         self.rendered.retain(|&layer, history| {
             let Some(src) = style.layers.get(layer).and_then(|l| l.source()).and_then(|s| sources.get(s)) else {
                 return false;
             };
-            history.visible.retain(|(id, _)| src.tiles.contains_key(id));
+            history.visible.retain(|(id, _)| src.tile(id).is_some());
             std::mem::take(&mut history.drawn) && !history.visible.is_empty()
         });
     }

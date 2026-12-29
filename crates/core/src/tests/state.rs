@@ -206,7 +206,7 @@ fn global_state_paint_only_keeps_buckets_and_glyph_plan() {
     };
     let bucket_for = |r: &Renderer, layer_idx: usize| -> Rc<dyn std::any::Any> {
         let layout = r.style.layers[layer_idx].layout_group_index();
-        let cache = r.sources["g"].buckets.borrow();
+        let cache = r.sources["g"].buckets().unwrap().borrow();
         let tile = cache.values().next().unwrap().borrow();
         tile.iter().find_map(|(k, v)| (k.layout_group() == layout).then(|| Rc::clone(v))).expect("bucket should exist")
     };
@@ -359,7 +359,7 @@ fn global_state_layout_and_filter_invalidate_only_affected_buckets() {
     };
     let bucket_for = |r: &Renderer, src: &str, layer_idx: usize| -> Rc<dyn std::any::Any> {
         let layout = r.style.layers[layer_idx].layout_group_index();
-        let cache = r.sources[src].buckets.borrow();
+        let cache = r.sources[src].buckets().unwrap().borrow();
         let tile = cache.values().next().unwrap().borrow();
         tile.iter().find_map(|(k, v)| (k.layout_group() == layout).then(|| Rc::clone(v))).expect("bucket should exist")
     };
@@ -514,7 +514,7 @@ fn global_state_visibility_updates_layers_and_symbol_glyph_plan() {
     };
     let bucket_for = |r: &Renderer, src: &str, layer_idx: usize| -> Rc<dyn std::any::Any> {
         let layout = r.style.layers[layer_idx].layout_group_index();
-        let cache = r.sources[src].buckets.borrow();
+        let cache = r.sources[src].buckets().unwrap().borrow();
         let tile = cache.values().next().unwrap().borrow();
         tile.iter().find_map(|(k, v)| (k.layout_group() == layout).then(|| Rc::clone(v))).expect("bucket should exist")
     };

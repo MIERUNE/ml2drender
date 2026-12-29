@@ -253,7 +253,8 @@ fn margin_builds_no_fill_or_line_buckets_for_tiles_with_no_pixel_inside() {
         let draw_keys =
             [0, 1].map(|i| render::BucketKey::Geometry { layout: r.style.layers[i].layout_group_index(), crs: None });
         let buckets: Vec<_> = r.sources["g"]
-            .buckets
+            .buckets()
+            .unwrap()
             .borrow()
             .iter()
             .map(|((_, canonical, _), b)| {
@@ -293,7 +294,7 @@ fn rounded_fills_share_layout_but_keep_distinct_geometry() {
     assert_eq!(pixel(256, 256), &[0, 0, 255, 255]);
     r.set_keep_buckets(false);
     assert!(r.render().unwrap() == pixels);
-    assert!(r.sources["g"].buckets.borrow().values().all(|b| b.borrow().is_empty()));
+    assert!(r.sources["g"].buckets().unwrap().borrow().values().all(|b| b.borrow().is_empty()));
 }
 
 #[test]
