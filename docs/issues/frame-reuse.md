@@ -29,7 +29,7 @@ An empty projection returns a transparent frame immediately. A static preparatio
 | --- | --- | --- |
 | 1 | `kept.retained` | An interactive edit was seen or `retain_for_view` is set, `can_retain_pixels` holds, no symbol fade is pending, no prepared base applies, and the size, query layers and edited symbol layers are compatible (`prepare_redraw`) |
 | 2 | `kept.prepared` | The ticket matches, neither clock runs and queries are off |
-| 3 | `kept.pan` | A shift is pending and a clock runs. Previews must wait only for glyphs. Creating a background requires no prior interactive edit and either a direct pixel pan or disabled queries. With queries, the renderer rebuilds hits across the entire viewport in layer order |
+| 3 | `kept.pan` | A shift is pending and a clock runs. Previews must wait only for glyphs. A direct pixel pan can create a background after an edit. Ordinary pans require disabled queries and no prior interactive edit. With queries, the renderer rebuilds hits across the entire viewport in layer order |
 | 4 | `kept.fade` | The symbol clock runs, and queries and scene capture are off |
 | 5 | None | Clear and draw every layer |
 
@@ -42,7 +42,7 @@ An empty projection returns a transparent frame immediately. A static preparatio
 | `kept.prepared` | `prepare_base` stops drawing at the first visible symbol layer. The output has at most 1,048,576 pixels |
 | `kept.pan` | `restore_pan` creates an empty entry on the first eligible pan. The next draw fills it, and later pans add a shift |
 | `kept.fade` | A stationary frame with a pending fade or a glyph-only preview still waiting for glyphs, up to 4,194,304 pixels. The draw starts at layer zero, has no heatmaps, queries or scene capture, and needs no intermediate projection buffer |
-| `kept.retained` | The end of a draw that passed the retention checks and left no fade pending |
+| `kept.retained` | The end of a draw that passed the retention checks, left no fade pending and neither seeded nor scrolled a pan background |
 
 ### When each one is dropped
 

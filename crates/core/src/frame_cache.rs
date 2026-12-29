@@ -134,6 +134,8 @@ impl Candidates {
 
         // The first eligible pan has no pixels yet. Record its background
         // at the symbol boundary even if a stationary fade supplied the pixels.
+        // Save only the background while panning. Once the gesture ends,
+        // an edited map can retain a settled frame for partial redraws again.
         let mut seed_pan = None;
         if let Some(mut base) = self.pan
             && animated
@@ -141,7 +143,7 @@ impl Candidates {
             && let Some(shift) = base.pending.take()
         {
             if !base.pixels.is_empty() {
-                return FramePlan::Draw { start: Start::Scroll(base, shift), keep_frame, seed_pan: None };
+                return FramePlan::Draw { start: Start::Scroll(base, shift), keep_frame: false, seed_pan: None };
             }
             seed_pan = Some(base);
         }
@@ -154,7 +156,7 @@ impl Candidates {
         } else {
             Start::Clear
         };
-        FramePlan::Draw { start, keep_frame, seed_pan }
+        FramePlan::Draw { start, keep_frame: keep_frame && seed_pan.is_none(), seed_pan }
     }
 }
 
@@ -210,6 +212,8 @@ impl Renderer {
             && let Some(shift) = self.scroll_blit_shift(&old_t)
             && let Some(stop) = self.scrollable_layers(view.zoom, self.pixel_pan.is_some())
         {
+            // With symbols, direct pixel pans can rebuild hits over the whole viewport.
+            // Ordinary camera changes still favor an edited map's settled frame.
             if stop == self.style.layers.len() {
                 self.retain_for_view = true;
                 if let Some(rf) = saved_rf
@@ -217,7 +221,7 @@ impl Renderer {
                 {
                     let _ = self.try_scroll_blit(rf, scroll);
                 }
-            } else if self.can_keep_background(self.pixel_pan.is_some())
+            } else if (self.pixel_pan.is_some() || (!self.seen_interactive_edit && !self.queries_enabled))
                 && (self.fades.is_some() || self.raster_fades.is_some())
                 && self.can_retain_pixels(
                     (view.width as f64 * view.pixel_ratio).round() as usize,
