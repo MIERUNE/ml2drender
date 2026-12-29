@@ -404,6 +404,7 @@ public actor MapRenderer {
     private let onResourceError: ResourceErrorHandler?
     private let ttl: TimeInterval
     private let tiles: TileRetention
+    private let lineBreaking: LineBreaking
     /// The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
     /// `overlapRenders` renders).
     private var current: Slot?
@@ -422,9 +423,11 @@ public actor MapRenderer {
     /// `onResourceError` is called on the renderer's actor for each downloaded resource that could not be read. The
     /// map is still drawn, as if the resource were empty or missing, unless it throws. It is not called for nil (HTTP
     /// 404) or for downloads that failed.
+    ///
+    /// `lineBreaking` is where labels may break into lines (see ``LineBreaking``).
     public init(
         style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300, cacheTiles: TileRetention = .lru,
-        sourceFilters: Data? = nil, onResourceError: ResourceErrorHandler? = nil
+        sourceFilters: Data? = nil, onResourceError: ResourceErrorHandler? = nil, lineBreaking: LineBreaking = .unicode
     ) throws {
         let json = try? JSONSerialization.jsonObject(with: style)
         guard let object = json as? [String: Any], object["layers"] is [Any] else {
@@ -448,6 +451,7 @@ public actor MapRenderer {
         self.onResourceError = onResourceError
         self.ttl = cacheTTL
         self.tiles = cacheTiles
+        self.lineBreaking = lineBreaking
     }
 
     /// Draw a tile and return the encoded file.
@@ -603,6 +607,7 @@ public actor MapRenderer {
             let core = try Core(style: String(decoding: coreStyle, as: UTF8.self))
             // A core that discards buckets after each render drops them as soon as they are drawn.
             if ttl == 0 || tiles != .lru { core.setKeepBuckets(false) }
+            if lineBreaking == .glJs { core.setGlJsLineBreaks(true) }
             slot = Slot(core: core, createdAt: now)
             current = slot
         }
@@ -632,6 +637,14 @@ public enum TileRetention: String, Sendable {
     case parent
     /// Drop all tiles.
     case none
+}
+
+/// Where labels may break into lines.
+public enum LineBreaking: String, Sendable {
+    /// The Unicode line breaking algorithm (UAX #14). A number also stays with the ideograph after it.
+    case unicode
+    /// Where MapLibre GL JS breaks them. A line can start with a small kana or a closing bracket.
+    case glJs
 }
 
 /// Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.

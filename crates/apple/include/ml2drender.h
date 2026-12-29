@@ -31,6 +31,8 @@ bool ml2d_renderer_set_projected_view(Ml2dRenderer *r, const uint8_t *projjson, 
 // The source ml2d_renderer_export_tile returns; empty for none. False on error.
 bool ml2d_renderer_set_export_source(Ml2dRenderer *r, const uint8_t *source, size_t len);
 void ml2d_renderer_set_keep_buckets(Ml2dRenderer *r, bool keep);
+// Break labels into lines like GL JS instead of by UAX #14.
+void ml2d_renderer_set_gl_js_line_breaks(Ml2dRenderer *r, bool enabled);
 // Drop tiles and layer buckets, keeping the style, sources, sprites and glyphs; with keep_parent, each source keeps
 // one vector tile sliced for the current view. Call only when no render is in progress.
 void ml2d_renderer_trim_tiles(Ml2dRenderer *r, bool keep_parent);

@@ -303,3 +303,40 @@ fn forced_edge_label_picks_writing_mode_in_order() {
     assert_eq!(render(&["horizontal", "vertical"]), horiz_only);
     assert_eq!(render(&["vertical", "horizontal"]), vert_only);
 }
+
+#[test]
+fn switching_line_breaking_matches_a_fresh_renderer() {
+    let style = serde_json::json!({
+        "version": 8, "glyphs": "/{fontstack}/{range}",
+        "sources": {"p": {"type": "geojson", "data": {"type": "Point", "coordinates": [0, 0]}}},
+        "layers": [{"id": "l", "type": "symbol", "source": "p", "layout": {
+            "text-field": "ロボット", "text-font": ["NotoCJK"], "text-max-width": 2
+        }}]
+    })
+    .to_string();
+    let path = "/../../fixtures/render/assets/glyphs/NotoCJK/12288-12543.pbf";
+    let Ok(pbf) = std::fs::read(format!("{}{path}", env!("CARGO_MANIFEST_DIR"))) else {
+        panic!("run scripts/fetch-fixtures.sh first");
+    };
+    let new = |mode| {
+        let mut r = Renderer::new(&style, View::tile(0, 0, 0, 128)).unwrap();
+        r.set_line_breaking(mode);
+        for need in r.needs() {
+            r.provide(&need.url, Some(&pbf));
+        }
+        r
+    };
+    let gl_js = new(LineBreaking::GlJs).render().unwrap();
+    let unicode = new(LineBreaking::Unicode).render().unwrap();
+    assert!(gl_js != unicode && gl_js.iter().any(|&v| v != 0));
+    let mut r = new(LineBreaking::GlJs);
+    for (mode, expected) in [
+        (LineBreaking::GlJs, &gl_js),
+        (LineBreaking::Unicode, &unicode),
+        (LineBreaking::Unicode, &unicode),
+        (LineBreaking::GlJs, &gl_js),
+    ] {
+        r.set_line_breaking(mode);
+        assert!(r.render().unwrap() == *expected, "{mode:?}");
+    }
+}

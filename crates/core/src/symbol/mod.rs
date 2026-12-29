@@ -10,6 +10,7 @@ pub mod glyph_cache;
 pub mod glyphs;
 mod ideographs;
 pub mod layout;
+mod line_breaks;
 #[cfg(feature = "font-faces")]
 pub(crate) mod opentype;
 pub mod placement;

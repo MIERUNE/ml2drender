@@ -180,6 +180,16 @@ pub unsafe extern "C" fn ml2d_renderer_set_keep_buckets(r: *mut Renderer, keep: 
     unsafe { &mut *r }.set_keep_buckets(keep);
 }
 
+/// Break labels into lines like GL JS instead of by UAX #14.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_set_gl_js_line_breaks(r: *mut Renderer, enabled: bool) {
+    let mode = if enabled { ml2drender::LineBreaking::GlJs } else { ml2drender::LineBreaking::Unicode };
+    unsafe { &mut *r }.set_line_breaking(mode);
+}
+
 /// See `Renderer::trim_tiles`.
 ///
 /// # Safety

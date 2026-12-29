@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   BaseMapRenderer, cacheClock, cacheTiles, cacheTtl, coreView, fetchResource,
-  type InitOptions as CommonInitOptions, renderedImage, sourceFiltersJson, styleJson, StyleSnapshot,
+  type InitOptions as CommonInitOptions, renderedImage, sourceFiltersJson, styleJson, StyleSnapshot, glJsLineBreaks,
   type View, warnFailure,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
@@ -242,6 +242,7 @@ async function createBackend(
   if (shared !== undefined && !(shared instanceof WasmCache)) throw new TypeError('Use createCache() for cache.shared');
   // Renderers that keep resources have a WASM instance of their own.
   if (shared && ttlMs) throw new RangeError('cache.shared requires cache.ttlMs: 0');
+  const glJsBreaks = glJsLineBreaks(options);
   const sourceFilters = sourceFiltersJson(options);
   const prepared = styleJson(style, sourceFilters);
   const snapshot = new StyleSnapshot(style);
@@ -261,6 +262,9 @@ async function createBackend(
   if (family && !wasm.renderer_set_local_ideographs) {
     throw new Error('This WASM build does not support localIdeographFontFamily');
   }
+  if (glJsBreaks && !wasm.renderer_set_gl_js_line_breaks) {
+    throw new Error("This WASM build does not support lineBreaking: 'gl-js'");
+  }
   if (isLocalStyle(input) && (!wasm.style_compile_with_local_glyphs || !wasm.renderer_set_compiled_style)) {
     throw new Error('Local glyphs require a WASM build with font-faces');
   }
@@ -274,6 +278,7 @@ async function createBackend(
     loadGlyphs: options.loadGlyphs,
     overlapGlyphs: options.overlapGlyphs ?? false,
     ideographs,
+    glJsBreaks,
     hostImages: decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'),
     ttlMs,
     tiles,

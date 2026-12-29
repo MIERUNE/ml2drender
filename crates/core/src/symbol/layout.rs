@@ -978,6 +978,7 @@ impl Builder<'_> {
                 allow_vertical,
                 size,
                 size_this_zoom,
+                self.ctx.line_breaking,
             )
         };
         let plain = match text.sections.as_slice() {
@@ -988,7 +989,8 @@ impl Builder<'_> {
         };
         #[cfg(feature = "scene-capture")]
         if let Some(c) = cells
-            && let Some((_, mut t)) = shaping::shape_cells(text, c, max_width, "center", "center", [0.0; 2])
+            && let Some((_, mut t)) =
+                shaping::shape_cells(text, c, max_width, "center", "center", [0.0; 2], self.ctx.line_breaking)
         {
             t.justify = match justify {
                 "auto" if variable.is_some() => None,
@@ -1000,7 +1002,8 @@ impl Builder<'_> {
         let shape_mode = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
             #[cfg(feature = "scene-capture")]
             if let Some(c) = cells {
-                return shaping::shape_cells(text, c, max_width, anchor, justify, offset).map(|(s, _)| Rc::new(s));
+                return shaping::shape_cells(text, c, max_width, anchor, justify, offset, self.ctx.line_breaking)
+                    .map(|(s, _)| Rc::new(s));
             }
             let shape = || shape_new(anchor, justify, mode, allow_vertical);
             let Some(section) = plain else { return shape().map(Rc::new) };
@@ -1012,6 +1015,7 @@ impl Builder<'_> {
                 numbers: [max_width, line_height, spacing, offset[0], offset[1]].map(f64::to_bits),
                 vertical: mode == WritingMode::Vertical,
                 allow_vertical,
+                line_breaking: self.ctx.line_breaking,
             };
             self.glyphs.shaped.get(key, &section.text, shape)
         };

@@ -193,6 +193,38 @@ final class RenderTests: XCTestCase {
         }
     }
 
+    func testLineBreaking() async throws {
+        func field(_ tag: UInt8, _ data: Data) -> Data {
+            let n = data.count
+            return Data(n < 128 ? [tag, UInt8(n)] : [tag, UInt8(n & 127 | 128), UInt8(n >> 7)]) + data
+        }
+        var stack = field(10, Data("T".utf8)) + field(18, Data("0".utf8))
+        for c in "12/".utf8 {
+            // A solid 12 px box.
+            let bitmap = field(18, Data(repeating: 255, count: 324))
+            stack += field(26, Data([8, c]) + bitmap + Data([24, 12, 32, 12, 40, 0, 48, 0, 56, 14]))
+        }
+        let glyphs = field(10, stack)
+        let style = json([
+            "version": 8, "glyphs": "{fontstack}/{range}",
+            "sources": ["p": ["type": "geojson", "data": ["type": "Point", "coordinates": [0, 0]]]],
+            "layers": [[
+                "id": "l", "type": "symbol", "source": "p",
+                "layout": ["text-field": "1111/2222", "text-font": ["T"], "text-max-width": 3],
+            ]],
+        ])
+        func rows(_ mode: LineBreaking) async throws -> Int {
+            let renderer = try MapRenderer(style: style, loadResource: { _ in glyphs }, lineBreaking: mode)
+            let image = try await renderer.renderView(View(center: LngLat(0, 0), zoom: 0, width: 160, height: 80))
+            let bytes = [UInt8](image.data)
+            return (0..<80).filter { y in bytes[(y * 640)..<((y + 1) * 640)].contains { $0 != 0 } }.count
+        }
+        // GL JS breaks after a slash. UAX #14 does not before a digit.
+        let (unicode, glJs) = (try await rows(.unicode), try await rows(.glJs))
+        XCTAssertGreaterThan(unicode, 0)
+        XCTAssertGreaterThan(glJs, unicode + 10)
+    }
+
     func testUnreadableResources() async throws {
         final class Failures: @unchecked Sendable {
             private let lock = NSLock()

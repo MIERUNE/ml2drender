@@ -38,6 +38,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
   renderer_set_sprite_cache(handle: number, cache: number): void;
   renderer_set_external_glyphs?(handle: number, enabled: number): void;
   renderer_set_local_ideographs?(handle: number, enabled: number): void;
+  renderer_set_gl_js_line_breaks?(handle: number, enabled: number): void;
   renderer_local_glyph_needs?(handle: number): number;
   renderer_provide_local_glyphs?(handle: number, fontPtr: number, fontLen: number, dataPtr: number, dataLen: number): number;
   renderer_needs(handle: number): number;

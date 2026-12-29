@@ -39,6 +39,7 @@ export interface BackendSettings {
   loadGlyphs?: GlyphLoader;
   overlapGlyphs: boolean;
   ideographs?: { font: IdeographFont; glyphs: Ideographs };
+  glJsBreaks: boolean;
   hostImages?: HostImages;
   ttlMs: number;
   tiles: TileRetention;
@@ -721,6 +722,7 @@ export class WasmBackend implements Backend {
     if (this.settings.ttlMs === 0 || this.settings.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
     if (this.settings.loadGlyphs) w.renderer_set_external_glyphs!(handle, 1);
     if (this.settings.ideographs) w.renderer_set_local_ideographs!(handle, 1);
+    if (this.settings.glJsBreaks) w.renderer_set_gl_js_line_breaks!(handle, 1);
     if (scope?.glyphs) w.renderer_set_glyph_cache(handle, scope.glyphs);
     if (scope?.sprites && this.settings.reuseSprites) w.renderer_set_sprite_cache(handle, scope.sprites);
     try {

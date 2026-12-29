@@ -363,6 +363,12 @@ export interface InitOptions {
    */
   sourceFilters?: Readonly<Record<string, FilterSpecification>>;
   /**
+   * Where labels may break into lines. `'unicode'` (default) follows the Unicode line breaking algorithm (UAX #14),
+   * and also keeps a number with the ideograph after it, as in 3丁目. `'gl-js'` matches MapLibre GL JS, which can
+   * start a line with a small kana or a closing bracket. Labels can break, and collide, differently between the two.
+   */
+  lineBreaking?: 'unicode' | 'gl-js';
+  /**
    * Receive each downloaded resource that could not be read. The map is still drawn, as if the resource were
    * empty or missing. Throw to fail the renders that wait for it instead. Not called for `null` (HTTP 404), nor
    * for a download that failed, which rejects the render or goes to `onError`.
@@ -558,6 +564,14 @@ export function cacheTiles(options: InitOptions): TileRetention {
     throw new TypeError("cache.tiles must be 'lru', 'parent' or 'none'");
   }
   return tiles;
+}
+
+/** Whether `options.lineBreaking` asks for GL JS's rules. */
+export function glJsLineBreaks({ lineBreaking = 'unicode' }: Pick<InitOptions, 'lineBreaking'>): boolean {
+  if (lineBreaking !== 'gl-js' && lineBreaking !== 'unicode') {
+    throw new TypeError("lineBreaking must be 'unicode' or 'gl-js'");
+  }
+  return lineBreaking === 'gl-js';
 }
 
 /** `options.cache.ttlMs`, checked, or its default. */
