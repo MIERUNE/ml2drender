@@ -90,6 +90,10 @@ export interface WorkerSessionOptions {
   /** Optional resource loader executed on the host thread and bridged to the worker when requested.
    * Omit to let the worker fetch resources directly with its own `fetch` or custom loader. */
   loadResource?: ResourceLoader;
+  /** Treat submitted snapshot branches (`style`, `overlays`, `images`, `slots`, `globalState`,
+   * `featureState`, `sourceVersions`) as immutable so unchanged top-level references are omitted
+   * from `postMessage` payloads and reused by reference inside the worker. */
+  immutable?: boolean;
   /** Receive progressive download errors forwarded from the worker. Defaults to `console.error`. */
   onError?: (error: unknown) => void;
   /** Receive resources that the worker could not read. Defaults to `console.warn`. The worker does not wait for
@@ -139,9 +143,17 @@ interface WireFrame {
   readonly update?: WireUpdate;
 }
 
+type DeltaField = 'style' | 'overlays' | 'images' | 'slots' | 'globalState' | 'featureState' | 'sourceVersions';
+
+const SIMPLE_DELTA_FIELDS: readonly ('images' | 'slots' | 'globalState' | 'featureState')[] = [
+  'images', 'slots', 'globalState', 'featureState',
+];
+
+type WireSnapshot = Partial<MapSnapshot> & { readonly view: MapSnapshot['view'] };
+
 type HostMessage =
   | { readonly type: 'init'; readonly hasHostLoader: boolean }
-  | { readonly type: 'submit'; readonly id: number; readonly snapshot: MapSnapshot }
+  | { readonly type: 'submit'; readonly id: number; readonly snapshot: WireSnapshot; readonly reuse?: readonly DeltaField[] }
   | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints }
   | { readonly type: 'present'; readonly sequence: number }
   | { readonly type: 'project'; readonly id: number; readonly sequence: number; readonly lngLat: readonly [number, number] }
@@ -246,9 +258,53 @@ function encodeVersions(
 // separately for the base (undefined) and each overlay scope.
 type SentVersions = Map<string | undefined, Map<string, string | number>>;
 
-function encodeSnapshot(snapshot: MapSnapshot, symbols: Map<symbol, string>, confirmed: SentVersions) {
+function encodeSnapshot(
+  snapshot: MapSnapshot,
+  symbols: Map<symbol, string>,
+  confirmed: SentVersions,
+  confirmedRefs: Partial<Record<DeltaField, unknown>> | undefined,
+  immutable: boolean,
+) {
   const sent: SentVersions = new Map();
   const shared: SentVersions = new Map();
+  const reuse: DeltaField[] = [];
+  const nextRefs: Partial<Record<DeltaField, unknown>> | undefined = immutable ? {
+    style: snapshot.style,
+    overlays: snapshot.overlays,
+    images: snapshot.images,
+    slots: snapshot.slots,
+    globalState: snapshot.globalState,
+    featureState: snapshot.featureState,
+    sourceVersions: snapshot.sourceVersions,
+  } : undefined;
+  let sharedRefs: Partial<Record<DeltaField, unknown>> | undefined;
+  let elideStyle = false;
+  let elideOverlays = false;
+  if (immutable && confirmedRefs) {
+    sharedRefs = {};
+    const sameSourceVersions = Object.hasOwn(confirmedRefs, 'sourceVersions')
+      && Object.is(confirmedRefs.sourceVersions, snapshot.sourceVersions);
+    if (sameSourceVersions) {
+      reuse.push('sourceVersions');
+      sharedRefs.sourceVersions = snapshot.sourceVersions;
+      if (Object.hasOwn(confirmedRefs, 'style') && Object.is(confirmedRefs.style, snapshot.style)) {
+        elideStyle = true;
+        reuse.push('style');
+        sharedRefs.style = snapshot.style;
+      }
+    }
+    if (Object.hasOwn(confirmedRefs, 'overlays') && Object.is(confirmedRefs.overlays, snapshot.overlays)) {
+      elideOverlays = true;
+      reuse.push('overlays');
+      sharedRefs.overlays = snapshot.overlays;
+    }
+    for (const field of SIMPLE_DELTA_FIELDS) {
+      if (Object.hasOwn(confirmedRefs, field) && Object.is(confirmedRefs[field], snapshot[field])) {
+        reuse.push(field);
+        sharedRefs[field] = snapshot[field];
+      }
+    }
+  }
   function encode<T extends MapSnapshot | MapOverlay>(fragment: T, scope?: string): T {
     const sourceVersions = encodeVersions(fragment.sourceVersions, symbols);
     if (!sourceVersions) return fragment;
@@ -273,10 +329,33 @@ function encodeSnapshot(snapshot: MapSnapshot, symbols: Map<symbol, string>, con
     if (versions.size) sent.set(scope, versions);
     return { ...fragment, sourceVersions, ...(compact && { style: { ...fragment.style, sources: compact } }) };
   }
-  const base = encode(snapshot);
-  const encoded = base.overlays?.some(o => o.sourceVersions)
-    ? { ...base, overlays: base.overlays.map(o => encode(o, o.scope)) } : base;
-  return { encoded, sent, shared };
+  let encoded: WireSnapshot;
+  if (elideStyle) {
+    const baseVersions = confirmed.get(undefined);
+    if (baseVersions) {
+      sent.set(undefined, new Map(baseVersions));
+      shared.set(undefined, new Map(baseVersions));
+    }
+    encoded = snapshot;
+  } else {
+    encoded = encode(snapshot);
+  }
+  if (elideOverlays) {
+    for (const [scope, versions] of confirmed) {
+      if (scope !== undefined) {
+        sent.set(scope, new Map(versions));
+        shared.set(scope, new Map(versions));
+      }
+    }
+  } else if (snapshot.overlays?.some(o => o.sourceVersions)) {
+    encoded = { ...encoded, overlays: snapshot.overlays.map(o => encode(o, o.scope)) };
+  }
+  if (reuse.length) {
+    const delta: Record<string, unknown> = { ...encoded };
+    for (const field of reuse) delete delta[field];
+    encoded = delta as WireSnapshot;
+  }
+  return { encoded, reuse: reuse.length ? reuse : undefined, sent, shared, nextRefs, sharedRefs };
 }
 
 function noWorkerEncode(): Promise<Uint8Array<ArrayBuffer>> {
@@ -292,7 +371,7 @@ export function createWorkerSession(
   endpoint: WorkerEndpoint,
   options: WorkerSessionOptions = {},
 ): WorkerMapSession {
-  const { loadResource, onError = (error: unknown) => console.error(error), onResourceError = warnFailure } = options;
+  const { loadResource, immutable = false, onError = (error: unknown) => console.error(error), onResourceError = warnFailure } = options;
   const listeners = new Set<() => void>();
   const observers = new Set<(map: WorkerPresentedMap | undefined) => void>();
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: unknown) => void }>();
@@ -307,6 +386,7 @@ export function createWorkerSession(
   let submissions = 0;
   let skipped = false;
   let confirmed: SentVersions = new Map();
+  let confirmedRefs: Partial<Record<DeltaField, unknown>> | undefined;
   let duringCommit: Array<Extract<HostMessage, { id: number }>> | undefined;
   let latestRevision = 0;
   let displayed: WorkerPresentedMap | undefined;
@@ -514,15 +594,17 @@ export function createWorkerSession(
 
   async function submit(next: MapSnapshot): Promise<SubmitOutcome> {
     if (disposed) return { status: 'disposed' };
-    const { encoded, sent, shared } = encodeSnapshot(next, symbols, confirmed);
-    // During a burst of pans, reuse only tokens shared by the last acknowledgement
-    // and every intervening submission. A removal or an unversioned source breaks it.
+    const { encoded, reuse, sent, shared, nextRefs, sharedRefs } = encodeSnapshot(next, symbols, confirmed, confirmedRefs, immutable);
+    // During a burst of pans, reuse only tokens and immutable references shared by the last
+    // acknowledgement and every intervening submission.
     confirmed = shared;
+    confirmedRefs = sharedRefs;
     submissions++;
     try {
-      const outcome = await rpc<SubmitOutcome>(id => send({ type: 'submit', id, snapshot: encoded }));
+      const outcome = await rpc<SubmitOutcome>(id => send(reuse ? { type: 'submit', id, snapshot: encoded, reuse } : { type: 'submit', id, snapshot: encoded }));
       if (submissions === 1 && (outcome.status === 'applied' || outcome.status === 'unchanged')) {
         confirmed = sent;
+        confirmedRefs = nextRefs;
       }
       return outcome;
     } finally {
@@ -620,6 +702,7 @@ export function createWorkerSession(
       listeners.clear();
       rejectAll(new Error('Worker session is disposed'));
       confirmed.clear();
+      confirmedRefs = undefined;
       symbols.clear();
       seqToToken.clear();
       try {
@@ -653,6 +736,7 @@ export function serveWorkerSession(
   let disposed = false;
   let session: MapSession | undefined;
   let unsubscribe: (() => void) | undefined;
+  let lastAccepted: MapSnapshot | undefined;
 
   function send(payload: WorkerMessage, transfers?: Transferable[]) {
     if (disposed) return;
@@ -705,6 +789,7 @@ export function serveWorkerSession(
     tokenToSeq.clear();
     session?.dispose();
     session = undefined;
+    lastAccepted = undefined;
   }
 
   function onMessage(event: MessageEvent) {
@@ -733,8 +818,21 @@ export function serveWorkerSession(
       }
       case 'submit': {
         const s = ensureSession(false);
-        void s.submit(msg.snapshot).then(
-          outcome => send({ type: 'submitResult', id: msg.id, outcome }),
+        let snapshot = msg.snapshot as MapSnapshot;
+        if (msg.reuse?.length && lastAccepted) {
+          const merged: Record<string, unknown> = { ...snapshot };
+          for (const field of msg.reuse) {
+            if (lastAccepted[field] !== undefined) merged[field] = lastAccepted[field];
+          }
+          snapshot = merged as unknown as MapSnapshot;
+        }
+        void s.submit(snapshot).then(
+          outcome => {
+            if (outcome.status === 'applied' || outcome.status === 'unchanged') {
+              lastAccepted = snapshot;
+            }
+            send({ type: 'submitResult', id: msg.id, outcome });
+          },
           error => send({ type: 'rpcError', id: msg.id, message: errorMessage(error) }),
         );
         return;

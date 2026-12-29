@@ -211,29 +211,45 @@ function defaultPixelRatio(): number {
   return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
 }
 
-/** The box the image is drawn in, which is also what `ResizeObserver` reports: no border or padding. */
-function contentBox(canvas: HTMLCanvasElement) {
-  const { left, top, width, height } = canvas.getBoundingClientRect();
-  if (typeof globalThis.getComputedStyle !== 'function') return { left, top, width, height };
+interface CanvasInsets {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+}
+
+const zeroInsets: CanvasInsets = { left: 0, top: 0, right: 0, bottom: 0 };
+
+function readCanvasInsets(canvas: HTMLCanvasElement): CanvasInsets {
+  if (typeof globalThis.getComputedStyle !== 'function') return zeroInsets;
   const style = getComputedStyle(canvas);
   const px = (value: string) => parseFloat(value) || 0;
-  const l = px(style.borderLeftWidth) + px(style.paddingLeft);
-  const t = px(style.borderTopWidth) + px(style.paddingTop);
   return {
-    left: left + l,
-    top: top + t,
-    width: width - l - px(style.borderRightWidth) - px(style.paddingRight),
-    height: height - t - px(style.borderBottomWidth) - px(style.paddingBottom),
+    left: px(style.borderLeftWidth) + px(style.paddingLeft),
+    top: px(style.borderTopWidth) + px(style.paddingTop),
+    right: px(style.borderRightWidth) + px(style.paddingRight),
+    bottom: px(style.borderBottomWidth) + px(style.paddingBottom),
   };
 }
 
-function canvasPoint(canvas: HTMLCanvasElement, clientX: number, clientY: number): [number, number] {
-  const box = contentBox(canvas);
+/** The box the image is drawn in, which is also what `ResizeObserver` reports: no border or padding. */
+function contentBox(canvas: HTMLCanvasElement, insets: CanvasInsets = readCanvasInsets(canvas)) {
+  const { left, top, width, height } = canvas.getBoundingClientRect();
+  return {
+    left: left + insets.left,
+    top: top + insets.top,
+    width: width - insets.left - insets.right,
+    height: height - insets.top - insets.bottom,
+  };
+}
+
+function canvasPoint(canvas: HTMLCanvasElement, clientX: number, clientY: number, insets?: CanvasInsets): [number, number] {
+  const box = contentBox(canvas, insets);
   return [clientX - box.left, clientY - box.top];
 }
 
-function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, contentRect?: { width: number; height: number }): ViewportSize | undefined {
-  const rect = contentRect ?? contentBox(canvas);
+function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, contentRect?: { width: number; height: number }, insets?: CanvasInsets): ViewportSize | undefined {
+  const rect = contentRect ?? contentBox(canvas, insets);
   const width = Math.round(rect.width);
   const height = Math.round(rect.height);
   if (!(width > 0 && height > 0)) return undefined;
@@ -309,6 +325,17 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   let activeAnimation: MercatorAnimation | undefined;
   let lastSize: ViewportSize | undefined;
   let panOrigin: ReadonlyView | undefined;
+  let cachedInsets: CanvasInsets | undefined;
+
+  function refreshInsets(): CanvasInsets {
+    cachedInsets = readCanvasInsets(canvas);
+    return cachedInsets;
+  }
+
+  function pointerPoint(clientX: number, clientY: number, refresh: boolean): [number, number] {
+    const insets = refresh || !cachedInsets ? refreshInsets() : cachedInsets;
+    return canvasPoint(canvas, clientX, clientY, insets);
+  }
 
   function settlePan() {
     if (!panOrigin) return;
@@ -397,8 +424,9 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   // Track viewport size changes without forcing a layout if onResize is not requested.
   let observer: ResizeObserver | undefined;
   function reportSize(contentRect?: { width: number; height: number }) {
+    cachedInsets = undefined;
     if (disposed || !onResize) return;
-    const size = measureCanvas(canvas, getRatio, contentRect);
+    const size = measureCanvas(canvas, getRatio, contentRect, contentRect ? undefined : refreshInsets());
     if (!size) return;
     if (lastSize && lastSize.width === size.width && lastSize.height === size.height && lastSize.pixelRatio === size.pixelRatio) {
       return;
@@ -488,7 +516,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     if (disposed || !interactive) return;
     if (event.pointerType === 'mouse' && event.button !== 0 && event.button !== 2) return;
     stopMotion();
-    const point = canvasPoint(canvas, event.clientX, event.clientY);
+    const point = pointerPoint(event.clientX, event.clientY, true);
     pointers.set(event.pointerId, point);
     try { canvas.setPointerCapture?.(event.pointerId); } catch { /* synthetic or detached target */ }
     if (pointers.size === 1) {
@@ -501,7 +529,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   function onPointerMove(event: PointerEvent) {
     if (disposed || !interactive || !pointers.has(event.pointerId)) return;
     followResize(); // From where the pointers were before this move.
-    const point = canvasPoint(canvas, event.clientX, event.clientY);
+    const point = pointerPoint(event.clientX, event.clientY, false);
     pointers.set(event.pointerId, point);
     if (pointers.size >= 2 && pinchStart) {
       const [[x0, y0], [x1, y1]] = [...pointers.values()];
@@ -585,7 +613,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     const delta = Math.max(-240, Math.min(240, event.deltaY * scale));
     const dz = -delta / (event.ctrlKey ? 100 : 300);
     if (!dz) return;
-    const point = canvasPoint(canvas, event.clientX, event.clientY);
+    const point = pointerPoint(event.clientX, event.clientY, true);
     propose(transformView(view, { from: point, zoom: view.zoom + dz }));
   }
 
@@ -595,7 +623,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     if (!view) return;
     event.preventDefault();
     stopMotion();
-    const point = canvasPoint(canvas, event.clientX, event.clientY);
+    const point = pointerPoint(event.clientX, event.clientY, true);
     const target = transformView(view, { from: point, zoom: view.zoom + (event.shiftKey ? -1 : 1) });
     if (isReducedMotion()) {
       propose(target);
