@@ -5,7 +5,10 @@ import {
 } from './api.ts';
 import { capture, captureStyle, planEdits } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
-import { disabled, FrameQuery, type FeatureQueryOptions, type FeatureQueryResult, type QueryGeometry } from './query.ts';
+import {
+  disabled, FrameQuery, type ClusterFeature, type ClusterLeavesOptions, type FeatureQueryOptions,
+  type FeatureQueryResult, type QueryGeometry, type SourceQueryOptions, type SourceQueryResult, type SourceTarget,
+} from './query.ts';
 import { type FailedOverlay, type MapOverlay, OverlayError, localName, composeState, composeStyle, recoverOverlays, validateBase, validateOverlays } from './overlays.ts';
 
 /** Caller-managed token identifying one version of a source declaration. */
@@ -115,6 +118,21 @@ export interface PresentedMap {
    * Line hits include dash gaps and use round ends and joins for every line style.
    * Throws if queryable was off, the frame was replaced, or the session was disposed. */
   queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): FeatureQueryResult;
+  /** Query features from loaded tiles of a vector or GeoJSON source for this displayed frame,
+   * independently of layer visibility, paint opacity, or symbol placement.
+   * Vector sources require `options.sourceLayer`. Throws if queryable was off, the frame was
+   * replaced, or the session was disposed. */
+  querySourceFeatures(source: SourceTarget, options?: SourceQueryOptions): SourceQueryResult;
+  /** Lowest zoom level at which a cluster in a clustered GeoJSON source splits into multiple children.
+   * Throws if queryable was off, the frame expired, the source is not clustered, or clusterId is invalid. */
+  getClusterExpansionZoom(source: SourceTarget, clusterId: number): number;
+  /** Immediate children (sub-clusters or leaf points) of a cluster in a clustered GeoJSON source.
+   * Throws if queryable was off, the frame expired, the source is not clustered, or clusterId is invalid. */
+  getClusterChildren(source: SourceTarget, clusterId: number): ClusterFeature[];
+  /** Original leaf points belonging to a cluster in a clustered GeoJSON source, with pagination
+   * (`limit` defaults to 10; pass `Infinity` for all remaining leaves).
+   * Throws if queryable was off, the frame expired, the source is not clustered, or clusterId is invalid. */
+  getClusterLeaves(source: SourceTarget, clusterId: number, options?: ClusterLeavesOptions): ClusterFeature[];
 }
 
 /** A Svelte readable store, also usable with React's useSyncExternalStore. */
@@ -153,6 +171,10 @@ export interface DisplaySession {
    * @experimental
    */
   presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
+  /** Clear failure backoff for failed progressive downloads and request a redraw if any can be
+   * retried. Coalesces repeated calls before the next render. Returns false when disposed or when
+   * no failed downloads are recorded. */
+  retryFailed(): boolean;
   /** Cancel pending work, detach subscribers and release the renderer. Safe to repeat. */
   dispose(): void;
 }
@@ -164,6 +186,19 @@ export interface MapSession extends DisplaySession {
   /** Draw synchronously. Return values, including promises, are ignored.
    * The camera and hits are published as soon as draw returns without throwing. */
   present(frame: MapFrame, draw: (image: RenderedImage) => void): boolean;
+}
+
+// One failing subscriber must not hide the change from the others.
+export function notifyAll<T extends unknown[]>(subscriptions: Set<(...args: T) => void>, ...args: T): void {
+  const errors: unknown[] = [];
+  for (const notify of [...subscriptions]) {
+    try {
+      if (subscriptions.has(notify)) notify(...args);
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw errors[0];
 }
 
 type Initialize = (style: StyleSpecification, invalidate: () => void) => Promise<Backend>;
@@ -383,6 +418,10 @@ function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQu
     project: ([lng, lat]) => camera.project(lng, lat),
     unproject: ([x, y]) => camera.unproject(x, y),
     queryRenderedFeatures: query?.query ?? disabled,
+    querySourceFeatures: query?.querySource ?? disabled,
+    getClusterExpansionZoom: query?.clusterExpansionZoom ?? disabled,
+    getClusterChildren: query?.clusterChildren ?? disabled,
+    getClusterLeaves: query?.clusterLeaves ?? disabled,
   });
 }
 
@@ -415,19 +454,6 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
   let superseded: AbortController[] = [];
   const listeners = new Set<() => void>();
   const observers = new Set<() => void>();
-
-  function notifyAll(subscriptions: Set<() => void>) {
-    // One failing subscriber must not hide the change from the others.
-    const errors: unknown[] = [];
-    for (const notify of [...subscriptions]) {
-      try {
-        if (subscriptions.has(notify)) notify();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length) throw errors[0];
-  }
 
   function settle(last: Pending | undefined, status: 'superseded' | 'disposed') {
     for (let entry = last; entry; entry = entry.fallback) entry.resolve({ status });
@@ -856,6 +882,11 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     presentFrame,
     present(frame, draw) {
       return presentFrame(frame, () => { draw(frame.image); });
+    },
+    retryFailed() {
+      if (disposed || !current?.backend.retryFailed?.()) return false;
+      notifyAll(listeners);
+      return true;
     },
     dispose() {
       if (disposed) return;

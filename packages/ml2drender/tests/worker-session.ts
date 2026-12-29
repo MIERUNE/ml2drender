@@ -301,4 +301,275 @@ for (const explicit of [true, false]) {
   }
 }
 
+// The worker may have applied a submission before its reply reaches the host.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true }));
+  const worker = createWorkerSession(port1);
+  const first = { style: dotStyle(0), view };
+  const next = { style: dotStyle(20), view };
+  try {
+    await worker.submit(first);
+    const frame = (await worker.render())!;
+    const pending = worker.submit(next);
+    assert.equal(worker.presentFrame(frame, () => assert.fail('unconfirmed revision')), false);
+    await pending;
+    assert.equal(worker.presented.getSnapshot(), undefined);
+    const current = (await worker.render())!;
+    let wakes = 0;
+    worker.subscribe(() => { wakes++; });
+    for (const candidate of [next, { ...next, view: { ...view, width: -1 } }]) {
+      const before = wakes;
+      const result = worker.submit(candidate);
+      assert.equal(worker.presentFrame(current, () => assert.fail('await the reply')), false);
+      assert.equal((await result).status, candidate === next ? 'unchanged' : 'rejected');
+      assert.equal(wakes, before + 1);
+    }
+    let submitted: ReturnType<typeof worker.submit> | undefined;
+    assert.ok(worker.presentFrame(current, () => { submitted = worker.submit(first); }));
+    await submitted;
+    const shown = worker.presented.getSnapshot()!;
+    assert.deepEqual(await shown.project([0, 0]), [64, 32]);
+    assert.equal((await shown.queryRenderedFeatures([84, 32])).features.length, 1);
+
+    const off = worker.presented.subscribe(map => {
+      if (map && map !== shown) throw new Error('observer failed');
+    });
+    let observed;
+    worker.presented.subscribe(map => { observed = map; });
+    const latest = (await worker.render())!;
+    assert.throws(() => worker.presentFrame(latest, () => {}), /observer failed/);
+    assert.equal(observed, worker.presented.getSnapshot());
+    off();
+
+    const retry = (await worker.render())!;
+    const beforeThrow = worker.presented.getSnapshot()!;
+    assert.throws(() => worker.presentFrame(retry, () => {
+      submitted = worker.submit(next);
+      throw new Error('draw failed');
+    }), /draw failed/);
+    assert.equal((await submitted!).status, 'applied');
+    assert.equal(worker.presented.getSnapshot(), beforeThrow);
+    assert.equal((await beforeThrow.queryRenderedFeatures([64, 32])).features.length, 1);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Measure source reads at the structured clone boundary, not just inside Wasm.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, overlayErrorPolicy: 'retain-last-valid' }));
+  const worker = createWorkerSession(port1);
+  let reads = 0;
+  function counted(x: number) {
+    const style = dotStyle(x);
+    const source = style.sources.point;
+    assert.ok(source.type === 'geojson');
+    const data = source.data;
+    Object.defineProperty(source, 'data', { enumerable: true, get() { reads++; return data; } });
+    return style;
+  }
+  const token = Symbol('v1');
+  const sourceVersions = { point: token };
+  const snapshot = (x: number) => ({ style: counted(x), view, sourceVersions });
+  const overlay = (scope: string, x: number) => ({ scope, style: counted(x), sourceVersions });
+  try {
+    await worker.submit(snapshot(0));
+    assert.equal(reads, 1);
+    const result = await worker.submit({ ...snapshot(0), overlays: [overlay('a', 10), overlay('b', 20)] });
+    assert.equal(result.status, 'applied');
+    assert.equal(reads, 3, 'only the new scopes cross the port');
+    const reordered = { ...snapshot(0), overlays: [overlay('b', 20), overlay('a', 10)] };
+    await worker.submit(reordered);
+    assert.equal(reads, 3, 'same tokens follow scopes');
+    const pans = [1, 2, 3].map(lng => worker.submit({ ...reordered, view: { ...view, center: [lng, 0] } }));
+    await Promise.all(pans);
+    assert.equal(reads, 3, 'rapid pans can share the last confirmed sources');
+    const rejected = await worker.submit({ ...snapshot(10), sourceVersions: { point: 2 }, view: { ...view, width: -1 } });
+    assert.equal(rejected.status, 'rejected');
+    await worker.submit({ ...snapshot(10), sourceVersions: { point: 2 } });
+    assert.equal(reads, 5, 'a rejected token cannot vouch for data');
+    await worker.submit({ style: counted(20), view });
+    await worker.submit({ ...snapshot(20), sourceVersions: { point: 2 } });
+    assert.equal(reads, 7, 'omitting a token breaks reuse');
+    const removed = worker.submit({ style: { version: 8, sources: {}, layers: [] }, view });
+    const restored = worker.submit({ ...snapshot(-20), sourceVersions: { point: 2 } });
+    await Promise.all([removed, restored]);
+    assert.equal(reads, 8, 'a pending removal breaks reuse');
+    const frame = (await worker.render())!;
+    const red = (x: number) => frame.image.data[(32 * 128 + x) * 4];
+    assert.equal(red(44), 0x70);
+    assert.equal(red(84), 0xea);
+
+    const invalid = overlay('pins', 10);
+    invalid.style.layers = [{ id: 'marker', type: 'circle', source: 'point', paint: { 'circle-radius': -1 } }];
+    const base = { style: { version: 8 as const, sources: {}, layers: [] }, view };
+    const failure = await worker.submit({ ...base, overlays: [invalid] });
+    assert.ok(failure.status === 'applied' && failure.diagnostics[0]?.recovery === 'omitted');
+    const repaired = await worker.submit({ ...base, overlays: [overlay('pins', 10)] });
+    assert.ok(repaired.status === 'applied' && !repaired.diagnostics.length);
+    assert.equal(reads, 9, 'a repaired overlay can reuse its own captured source');
+    const fixed = (await worker.render())!;
+    assert.equal(fixed.image.data[(32 * 128 + 74) * 4], 0x70);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// 5. Source queries, cluster inspection, stale-frame rejection, and retryFailed() over MessageChannel.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true, cache: { ttlMs: Infinity } }));
+  const worker = createWorkerSession(port1);
+  try {
+    const style: StyleSpecification = {
+      version: 8,
+      sources: {
+        clusters: {
+          type: 'geojson',
+          cluster: true,
+          clusterMaxZoom: 14,
+          clusterRadius: 50,
+          clusterProperties: { sum: ['+', ['get', 'w']] },
+          data: {
+            type: 'FeatureCollection',
+            features: [
+              { type: 'Feature', id: 1, properties: { w: 2 }, geometry: { type: 'Point', coordinates: [0, 0] } },
+              { type: 'Feature', id: 2, properties: { w: 3 }, geometry: { type: 'Point', coordinates: [0.01, 0] } },
+              { type: 'Feature', id: 3, properties: { w: 5 }, geometry: { type: 'Point', coordinates: [1, 0] } },
+            ],
+          },
+        },
+      },
+      layers: [{ id: 'c', type: 'circle', source: 'clusters', layout: { visibility: 'none' } }],
+    };
+    const overlay = {
+      scope: 'search',
+      style: {
+        sources: {
+          pts: {
+            type: 'geojson' as const,
+            data: {
+              type: 'FeatureCollection' as const,
+              features: [
+                { type: 'Feature' as const, id: 10, properties: { ok: false }, geometry: { type: 'Point' as const, coordinates: [0, 0] } },
+                { type: 'Feature' as const, id: 11, properties: { ok: true }, geometry: { type: 'Point' as const, coordinates: [2, 0] } },
+              ],
+            },
+          },
+        },
+        layers: [{ id: 'dots', type: 'circle' as const, source: 'pts', filter: ['==', ['get', 'ok'], true] as const }],
+      },
+    };
+    const wide = { center: [0, 0] as [number, number], zoom: 0, width: 128, height: 128 };
+    await worker.submit({ style, overlays: [overlay], view: wide });
+    const f1 = (await worker.render())!;
+    assert.equal(worker.presentFrame(f1, () => {}), true);
+    const map1 = worker.presented.getSnapshot()!;
+
+    const srcBase = await map1.querySourceFeatures('clusters');
+    assert.equal(srcBase.features.length, 1);
+    assert.equal(srcBase.features[0].properties.point_count, 3);
+    assert.equal(srcBase.features[0].properties.sum, 10);
+    const clusterId = Number(srcBase.features[0].properties.cluster_id);
+
+    const expZoom = await map1.getClusterExpansionZoom('clusters', clusterId);
+    assert.ok(Number.isInteger(expZoom) && expZoom > 0 && expZoom <= 15);
+    const children = await map1.getClusterChildren('clusters', clusterId);
+    assert.equal(children.length, 2);
+    const allLeaves = await map1.getClusterLeaves('clusters', clusterId, { limit: Infinity });
+    assert.equal(allLeaves.length, 3);
+    const page = await map1.getClusterLeaves('clusters', clusterId, { limit: 2, offset: 1 });
+    assert.deepEqual(page.map(f => f.id), allLeaves.slice(1, 3).map(f => f.id));
+
+    const ovHits = await map1.querySourceFeatures({ scope: 'search', id: 'pts' }, { filter: ['==', ['get', 'ok'], false] });
+    assert.deepEqual(ovHits.features.map(f => [f.scope, f.source, f.id]), [['search', 'pts', 10]]);
+
+    // Presenting a newer frame retires the old WorkerPresentedMap across all source/cluster RPCs.
+    await worker.submit({ style: { version: 8, sources: {}, layers: [] }, view: wide });
+    const f2 = (await worker.render())!;
+    assert.equal(worker.presentFrame(f2, () => {}), true);
+    await assert.rejects(() => map1.querySourceFeatures('clusters'), /no longer active/);
+    await assert.rejects(() => map1.getClusterExpansionZoom('clusters', clusterId), /no longer active/);
+    await assert.rejects(() => map1.getClusterChildren('clusters', clusterId), /no longer active/);
+    await assert.rejects(() => map1.getClusterLeaves('clusters', clusterId), /no longer active/);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+{
+  // Worker retryFailed() recovers a manual-retry progressive session without a camera gesture.
+  const seed = createMapSession({ wasm });
+  await seed.submit({
+    view: { center: [0, 0], zoom: 0, width: 64, height: 64 },
+    style: { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#00ff00' } }] },
+  });
+  const tilePng = await (await seed.render())!.image.toPng();
+  seed.dispose();
+
+  const { port1, port2 } = new MessageChannel();
+  let attempts = 0;
+  const errors: unknown[] = [];
+  const stop = serveWorkerSession(port2, ({ loadResource, onError }) =>
+    createMapSession({ wasm, progressive: true, retryPolicy: 'manual', loadResource, onError }),
+  );
+  const worker = createWorkerSession(port1, {
+    onError: e => errors.push(e),
+    loadResource: async () => {
+      attempts++;
+      if (attempts === 1) throw new Error('worker-503');
+      return tilePng;
+    },
+  });
+  let invalidations = 0;
+  worker.subscribe(() => { invalidations++; });
+  try {
+    const raster: StyleSpecification = {
+      version: 8,
+      sources: { r: { type: 'raster', tiles: ['w/{z}/{x}/{y}'], tileSize: 512 } },
+      layers: [{ id: 'r', type: 'raster', source: 'r', paint: { 'raster-fade-duration': 0 } }],
+    };
+    await worker.submit({ style: raster, view: { center: [0, 0], zoom: 0, width: 64, height: 64 } });
+    const f0 = (await worker.render())!;
+    assert.equal(f0.isLoading, true);
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    assert.equal(attempts, 1);
+    assert.equal(errors.length, 1);
+
+    // Manual policy does not retry on render alone.
+    await worker.render();
+    assert.equal(attempts, 1);
+
+    // retryFailed() clears failure state once, coalesces the second call, and notifies.
+    const before = invalidations;
+    assert.equal(await worker.retryFailed(), true);
+    assert.equal(await worker.retryFailed(), false);
+    assert.ok(invalidations >= before + 1);
+    await worker.render();
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    assert.equal(attempts, 2);
+    const fDone = (await worker.render())!;
+    assert.equal(fDone.isLoading, false);
+    assert.equal(await worker.retryFailed(), false);
+    worker.dispose();
+    assert.equal(await worker.retryFailed(), false);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
 console.log('ok: worker-session');

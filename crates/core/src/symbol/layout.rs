@@ -999,8 +999,7 @@ impl Builder<'_> {
         let layer = self.layer;
         let tile = tf.tile;
         let zoom = tile.overscaled_z as f64;
-        let overscaling = 2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32);
-        let tile_pixel_ratio = EXTENT / (512.0 * overscaling);
+        let tile_pixel_ratio = EXTENT / (512.0 * overscaling(&tile));
         let res = Resolved::new(layer, self.ctx, &tile);
         let can_overlap = overlap_mode(layer, self.ctx, &tile, "text") != "never"
             || overlap_mode(layer, self.ctx, &tile, "icon") != "never"
@@ -1077,7 +1076,6 @@ impl Builder<'_> {
                 can_cache_shaping.then_some(&mut shaping_cache),
                 &mut compare_text,
                 &mut sdf_icons,
-                overscaling,
             );
         }
         #[cfg(feature = "scene-capture")]
@@ -1185,7 +1183,6 @@ impl Builder<'_> {
         shaping_cache: Option<&mut HashMap<&'a str, Option<Rc<HorizontalLabel>>>>,
         compare_text: &mut HashMap<String, Vec<P>>,
         sdf_icons: &mut Option<bool>,
-        overscaling: f64,
     ) {
         let tile = bucket.tile;
         let f = &feature.f;
@@ -1206,8 +1203,6 @@ impl Builder<'_> {
         let layout_text_size_this_zoom = num(&get(&inputs.text_size));
         let layout_text_size = num(&get(&inputs.next_text));
         let layout_icon_size = num(&get(&inputs.next_icon));
-        let line_height = num(&get(&inputs.text_line_height)) * ONE_EM;
-        let along_line = res.text_along_line();
         #[cfg(feature = "scene-capture")]
         let cells = self.ctx.cells;
         #[cfg(feature = "scene-capture")]
@@ -1215,162 +1210,24 @@ impl Builder<'_> {
         #[cfg(feature = "scene-capture")]
         let (layout_text_size, layout_text_size_this_zoom) =
             cells.map_or((layout_text_size, layout_text_size_this_zoom), |c| (c.size[1], c.size[1]));
-        #[cfg(feature = "scene-capture")]
-        let mut cell_text = None;
-
-        // (justification, shaping) in insertion order.
-        let mut horizontal: Vec<(&'static str, Rc<HorizontalLabel>)> = Vec::new();
-        let mut fixed_label = None;
-        let mut vertical: Option<Rc<Shaping>> = None;
-        let keep_upright = inputs.keep_upright;
-        let mut text_offset = [0.0, 0.0];
         let variable = self.variable_anchor_offset(f, &tile);
-        if let Some(FeatureText { formatted: text, font_stack }) = &feature.text {
-            let base_spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
-            let spacing =
-                if base_spacing == 0.0 || text.sections.iter().all(|s| unicode::allows_letter_spacing(&s.text)) {
-                    base_spacing
-                } else {
-                    0.0
-                };
-            let anchor = get(&inputs.text_anchor);
-            let text_anchor = anchor.as_str().unwrap_or("center");
-            if variable.is_none() {
-                let radial = num(&get(&inputs.text_radial_offset));
-                text_offset = if radial != 0.0 {
-                    evaluate_variable_offset(text_anchor, [radial * ONE_EM, f64::INFINITY])
-                } else {
-                    let o = num2(&get(&inputs.text_offset));
-                    [o[0] * ONE_EM, o[1] * ONE_EM]
-                };
-            }
-            let justification = get(&inputs.text_justify);
-            let mut justify = if along_line { "center" } else { justification.as_str().unwrap_or("center") };
-            let max_width =
-                if res.placement == "point" { num(&get(&inputs.text_max_width)) * ONE_EM } else { f64::INFINITY };
-            let shape_new = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
-                shaping::shape_text(
-                    text,
-                    self.glyphs,
-                    self.ctx.images,
-                    font_stack,
-                    max_width,
-                    line_height,
-                    anchor,
-                    justify,
-                    spacing,
-                    text_offset,
-                    mode,
-                    allow_vertical,
-                    layout_text_size,
-                    layout_text_size_this_zoom,
-                )
-            };
-            let plain = match text.sections.as_slice() {
-                [s] if self.reuse_shaping && s.image.is_none() && s.scale.is_none() => Some(s),
-                _ => None,
-            };
+        let ShapedLabel {
+            horizontal,
+            vertical,
+            offset: text_offset,
+            cached,
             #[cfg(feature = "scene-capture")]
-            if let Some(c) = cells
-                && let Some((_, mut t)) = shaping::shape_cells(text, c, max_width, "center", "center", [0.0; 2])
-            {
-                t.justify = match justify {
-                    "auto" if variable.is_some() => None,
-                    "auto" => Some(shaping::justification(shaping::anchor_justification(text_anchor))),
-                    j => Some(shaping::justification(j)),
-                };
-                cell_text = Some(Arc::new(t));
-            }
-            let shape_mode = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
-                #[cfg(feature = "scene-capture")]
-                if let Some(c) = cells {
-                    return shaping::shape_cells(text, c, max_width, anchor, justify, text_offset)
-                        .map(|(s, _)| Rc::new(s));
-                }
-                let shape = || shape_new(anchor, justify, mode, allow_vertical);
-                let Some(section) = plain else { return shape().map(Rc::new) };
-                let font = section.font_stack.as_deref().unwrap_or(font_stack);
-                let key = shaping::ShapeKey {
-                    font,
-                    anchor,
-                    justify,
-                    numbers: [max_width, line_height, spacing, text_offset[0], text_offset[1]].map(f64::to_bits),
-                    vertical: mode == WritingMode::Vertical,
-                    allow_vertical,
-                };
-                self.glyphs.shaped.get(key, &section.text, shape)
-            };
-            let shape = |anchor: &str, justify: &str| shape_mode(anchor, justify, WritingMode::Horizontal, false);
-            let can_vertical = (bucket.allow_vertical_placement || (along_line && keep_upright))
-                && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
-            // Vertical point labels (`text-writing-mode`) use left justification.
-            let point_vertical = || {
-                (bucket.allow_vertical_placement && can_vertical)
-                    .then(|| shape_mode(text_anchor, "left", WritingMode::Vertical, true))
-                    .flatten()
-            };
-            let static_j = |j: &str| -> &'static str {
-                match j {
-                    "left" => "left",
-                    "right" => "right",
-                    _ => "center",
-                }
-            };
-            if let (false, Some(offsets)) = (along_line, &variable) {
-                let mut justifications: Vec<&'static str> = Vec::new();
-                if justify == "auto" {
-                    for (a, _) in offsets {
-                        let j = shaping::anchor_justification(a);
-                        if !justifications.contains(&j) {
-                            justifications.push(j);
-                        }
-                    }
-                } else {
-                    justifications.push(static_j(justify));
-                }
-                let mut single_line = false;
-                for j in justifications {
-                    if single_line {
-                        let first = Rc::clone(&horizontal[0].1);
-                        horizontal.push((j, first));
-                    } else if let Some(s) = shape("center", j) {
-                        single_line = s.lines.len() == 1;
-                        horizontal.push((j, HorizontalLabel::new(s)));
-                    }
-                }
-                vertical = point_vertical();
-            } else {
-                if justify == "auto" {
-                    justify = shaping::anchor_justification(text_anchor);
-                }
-                let build = || shape(text_anchor, justify).map(HorizontalLabel::new);
-                let shaped = if let Some(cache) = shaping_cache
-                    && !can_vertical
-                    && spacing == base_spacing
-                    && let [s] = text.sections.as_slice()
-                    && s.image.is_none()
-                    && s.scale.is_none()
-                    && s.font_stack.is_none()
-                {
-                    let entry = cache.entry(&s.text).or_insert_with(build);
-                    let shaped = entry.clone();
-                    if matches!(inputs.text_rotate, LayoutInput::Shared(_)) {
-                        fixed_label = entry.as_mut();
-                    }
-                    shaped
-                } else {
-                    build()
-                };
-                if let Some(s) = shaped {
-                    horizontal.push((static_j(justify), s));
-                }
-                vertical = point_vertical();
-                // Verticalized line label.
-                if can_vertical && along_line && keep_upright {
-                    vertical = shape_mode(text_anchor, justify, WritingMode::Vertical, false);
-                }
-            }
-        }
+                cells: cell_text,
+        } = self.shape_label(
+            feature,
+            &tile,
+            res,
+            inputs,
+            shaping_cache,
+            variable.as_deref(),
+            bucket.allow_vertical_placement,
+            [layout_text_size, layout_text_size_this_zoom],
+        );
 
         let mut shaped_icon = None;
         if let Some(img) = feature.icon.as_ref().and_then(|icon| icon.image.as_ref()) {
@@ -1395,22 +1252,7 @@ impl Builder<'_> {
         if horizontal.is_empty() && vertical.is_none() && shaped_icon.is_none() {
             #[cfg(feature = "scene-capture")]
             if self.retain_text && feature.text.is_some() {
-                let mut capture = |pt: P| {
-                    if (0.0..=EXTENT).contains(&pt[0]) && (0.0..=EXTENT).contains(&pt[1]) {
-                        bucket.fallback_labels.push((pt, fi));
-                    }
-                };
-                if f.ty == GeomType::Polygon && res.placement == "point" {
-                    for pt in polygon_label_points(&feature.geometry) {
-                        capture(pt);
-                    }
-                } else {
-                    for line in &feature.geometry {
-                        if let Some(&pt) = line.get(line.len() / 2) {
-                            capture(pt);
-                        }
-                    }
-                }
+                capture_unshaped(bucket, feature, fi, res);
             }
             return;
         }
@@ -1438,7 +1280,6 @@ impl Builder<'_> {
             v => [num(v) * tpr; 4],
         };
         let text_max_angle = num(&get(&inputs.text_max_angle)) / 180.0 * std::f64::consts::PI;
-        let text_repeat_distance = symbol_min_distance / 2.0;
         let fit = get(&inputs.icon_text_fit);
         let fit = fit.as_str().unwrap_or("none");
         let mut vertical_icon = None;
@@ -1477,7 +1318,7 @@ impl Builder<'_> {
             vertical_icon: vertical_icon.as_ref(),
             text_box_scale,
             text_padding,
-            text_along_line: along_line,
+            text_along_line: res.text_along_line(),
             text_offset,
             icon_box_scale,
             icon_padding,
@@ -1486,100 +1327,291 @@ impl Builder<'_> {
             layout_icon_size,
             inputs,
             has_icon_text_fit: fit != "none",
-            variable: &variable,
+            variable: variable.as_deref(),
             #[cfg(feature = "scene-capture")]
             cells: cell_text.as_ref(),
         };
-        let visible = |a: &Anchor| self.tiled || !is_outside([a.x, a.y]);
-        let add_point = |bucket: &mut SymbolBucket, [x, y]: P| {
-            let anchor = Anchor { x, y, segment: None };
-            if visible(&anchor) {
-                self.add_symbol(bucket, feature, anchor, 0..0, &ctx);
-            }
+        let spacing = AnchorSpacing {
+            min_distance: symbol_min_distance,
+            max_angle: text_max_angle,
+            window,
+            label_length,
+            box_scale: text_max_box_scale,
         };
-        let geometry = &feature.geometry;
-        let ty = f.ty;
         match res.placement.as_str() {
             "line" => {
-                let clipped = preclipped.unwrap_or_else(|| anchors::clip_line(geometry, 0.0, 0.0, EXTENT, EXTENT));
-                for line in clipped {
-                    let found = anchors::line_anchors(
-                        &line,
-                        symbol_min_distance,
-                        text_max_angle,
-                        window,
-                        label_length,
-                        text_max_box_scale,
-                        overscaling,
-                        EXTENT,
-                    );
-                    // Don't retain lines for which every candidate is rejected.
-                    let mut span = None;
-                    for anchor in found {
-                        let too_close = match default_shaping {
-                            Some(s) => {
-                                if let Some(others) = compare_text.get_mut(&s.text) {
-                                    let close = others
-                                        .iter()
-                                        .rev()
-                                        .any(|o| anchors::dist(*o, [anchor.x, anchor.y]) < text_repeat_distance);
-                                    if !close {
-                                        others.push([anchor.x, anchor.y]);
-                                    }
-                                    close
-                                } else {
-                                    compare_text.insert(s.text.clone(), vec![[anchor.x, anchor.y]]);
-                                    false
-                                }
-                            }
-                            None => false,
-                        };
-                        if !too_close && visible(&anchor) {
-                            let range = span.get_or_insert_with(|| bucket.push_line(&line));
-                            self.add_symbol(bucket, feature, anchor, range.clone(), &ctx);
-                        }
-                    }
-                }
+                let lines =
+                    preclipped.unwrap_or_else(|| anchors::clip_line(&feature.geometry, 0.0, 0.0, EXTENT, EXTENT));
+                self.add_along_lines(bucket, feature, &lines, &spacing, compare_text, &ctx);
             }
-            "line-center" => {
-                for line in geometry.iter().filter(|l| l.len() > 1) {
-                    if let Some(anchor) =
-                        anchors::center_anchor(line, text_max_angle, window, label_length * text_max_box_scale)
-                        && visible(&anchor)
-                    {
-                        let range = bucket.push_line(line);
-                        self.add_symbol(bucket, feature, anchor, range, &ctx);
-                    }
-                }
-            }
-            _ if ty == GeomType::Polygon => {
-                for poi in polygon_label_points(geometry) {
-                    add_point(bucket, poi);
-                }
-            }
-            _ if ty == GeomType::LineString => {
-                for line in geometry.iter().filter(|l| l.len() >= 2) {
-                    add_point(bucket, line[0]);
-                }
-            }
-            _ if ty == GeomType::Point => {
-                for p in geometry.iter().flatten() {
-                    add_point(bucket, *p);
-                }
-            }
-            _ => {}
+            "line-center" => self.add_at_line_centers(bucket, feature, &spacing, &ctx),
+            _ => self.add_at_points(bucket, feature, &ctx),
         }
 
         // Only the cache still owns the label. Once a fixed rotation has produced
         // quads, later placements need the bounds and line count but no glyph runs.
         drop(horizontal);
-        if let Some(label) = fixed_label.and_then(Rc::get_mut)
+        if let Some(label) = cached.and_then(Rc::get_mut)
             && label.quads.get().is_some_and(|(angle, _)| angle.is_finite())
             && let Some(shaping) = Rc::get_mut(&mut label.shaping)
         {
             for line in &mut shaping.lines {
                 line.glyphs = Vec::new();
             }
+        }
+    }
+
+    /// Shapes the text of a feature for each justification and writing mode it can be placed with.
+    #[allow(clippy::too_many_arguments)]
+    fn shape_label<'a, 'c>(
+        &self,
+        feature: &'a SymbolFeature,
+        tile: &RenderTile,
+        res: &Resolved,
+        inputs: &LayoutInputs,
+        shaping_cache: Option<&'c mut HashMap<&'a str, Option<Rc<HorizontalLabel>>>>,
+        variable: Option<&[(String, P)]>,
+        allow_vertical: bool,
+        [size, size_this_zoom]: [f64; 2],
+    ) -> ShapedLabel<'c> {
+        let mut label = ShapedLabel::default();
+        let Some(FeatureText { formatted: text, font_stack }) = &feature.text else { return label };
+        let get = |input| LayoutInput::get(input, self.ctx, tile, &feature.f);
+        let line_height = num(&get(&inputs.text_line_height)) * ONE_EM;
+        let along_line = res.text_along_line();
+        #[cfg(feature = "scene-capture")]
+        let cells = self.ctx.cells;
+        let base_spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
+        let spacing = if base_spacing == 0.0 || text.sections.iter().all(|s| unicode::allows_letter_spacing(&s.text)) {
+            base_spacing
+        } else {
+            0.0
+        };
+        let anchor = get(&inputs.text_anchor);
+        let text_anchor = anchor.as_str().unwrap_or("center");
+        if variable.is_none() {
+            let radial = num(&get(&inputs.text_radial_offset));
+            label.offset = if radial != 0.0 {
+                evaluate_variable_offset(text_anchor, [radial * ONE_EM, f64::INFINITY])
+            } else {
+                let o = num2(&get(&inputs.text_offset));
+                [o[0] * ONE_EM, o[1] * ONE_EM]
+            };
+        }
+        let justification = get(&inputs.text_justify);
+        let mut justify = if along_line { "center" } else { justification.as_str().unwrap_or("center") };
+        let max_width =
+            if res.placement == "point" { num(&get(&inputs.text_max_width)) * ONE_EM } else { f64::INFINITY };
+        let offset = label.offset;
+        let shape_new = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
+            shaping::shape_text(
+                text,
+                self.glyphs,
+                self.ctx.images,
+                font_stack,
+                max_width,
+                line_height,
+                anchor,
+                justify,
+                spacing,
+                offset,
+                mode,
+                allow_vertical,
+                size,
+                size_this_zoom,
+            )
+        };
+        let plain = match text.sections.as_slice() {
+            [s] if self.reuse_shaping && s.image.is_none() && s.scale.is_none() => Some(s),
+            _ => None,
+        };
+        #[cfg(feature = "scene-capture")]
+        if let Some(c) = cells
+            && let Some((_, mut t)) = shaping::shape_cells(text, c, max_width, "center", "center", [0.0; 2])
+        {
+            t.justify = match justify {
+                "auto" if variable.is_some() => None,
+                "auto" => Some(shaping::justification(shaping::anchor_justification(text_anchor))),
+                j => Some(shaping::justification(j)),
+            };
+            label.cells = Some(Arc::new(t));
+        }
+        let shape_mode = |anchor: &str, justify: &str, mode: WritingMode, allow_vertical: bool| {
+            #[cfg(feature = "scene-capture")]
+            if let Some(c) = cells {
+                return shaping::shape_cells(text, c, max_width, anchor, justify, offset).map(|(s, _)| Rc::new(s));
+            }
+            let shape = || shape_new(anchor, justify, mode, allow_vertical);
+            let Some(section) = plain else { return shape().map(Rc::new) };
+            let font = section.font_stack.as_deref().unwrap_or(font_stack);
+            let key = shaping::ShapeKey {
+                font,
+                anchor,
+                justify,
+                numbers: [max_width, line_height, spacing, offset[0], offset[1]].map(f64::to_bits),
+                vertical: mode == WritingMode::Vertical,
+                allow_vertical,
+            };
+            self.glyphs.shaped.get(key, &section.text, shape)
+        };
+        let shape = |anchor: &str, justify: &str| shape_mode(anchor, justify, WritingMode::Horizontal, false);
+        let can_vertical = (allow_vertical || (along_line && inputs.keep_upright))
+            && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
+        // Vertical point labels (`text-writing-mode`) use left justification.
+        let point_vertical = || {
+            (allow_vertical && can_vertical)
+                .then(|| shape_mode(text_anchor, "left", WritingMode::Vertical, true))
+                .flatten()
+        };
+        let static_j = |j: &str| -> &'static str {
+            match j {
+                "left" => "left",
+                "right" => "right",
+                _ => "center",
+            }
+        };
+        if let (false, Some(offsets)) = (along_line, variable) {
+            let mut justifications: Vec<&'static str> = Vec::new();
+            if justify == "auto" {
+                for (a, _) in offsets {
+                    let j = shaping::anchor_justification(a);
+                    if !justifications.contains(&j) {
+                        justifications.push(j);
+                    }
+                }
+            } else {
+                justifications.push(static_j(justify));
+            }
+            let mut single_line = false;
+            for j in justifications {
+                if single_line {
+                    let first = Rc::clone(&label.horizontal[0].1);
+                    label.horizontal.push((j, first));
+                } else if let Some(s) = shape("center", j) {
+                    single_line = s.lines.len() == 1;
+                    label.horizontal.push((j, HorizontalLabel::new(s)));
+                }
+            }
+            label.vertical = point_vertical();
+        } else {
+            if justify == "auto" {
+                justify = shaping::anchor_justification(text_anchor);
+            }
+            let build = || shape(text_anchor, justify).map(HorizontalLabel::new);
+            let shaped = if let Some(cache) = shaping_cache
+                && !can_vertical
+                && spacing == base_spacing
+                && let [s] = text.sections.as_slice()
+                && s.image.is_none()
+                && s.scale.is_none()
+                && s.font_stack.is_none()
+            {
+                let entry = cache.entry(&s.text).or_insert_with(build);
+                let shaped = entry.clone();
+                if matches!(inputs.text_rotate, LayoutInput::Shared(_)) {
+                    label.cached = entry.as_mut();
+                }
+                shaped
+            } else {
+                build()
+            };
+            if let Some(s) = shaped {
+                label.horizontal.push((static_j(justify), s));
+            }
+            label.vertical = point_vertical();
+            // Verticalized line label.
+            if can_vertical && along_line && inputs.keep_upright {
+                label.vertical = shape_mode(text_anchor, justify, WritingMode::Vertical, false);
+            }
+        }
+        label
+    }
+
+    /// Whether the anchor is inside the tile. A tile view also keeps those in the buffer.
+    fn keeps_anchor(&self, anchor: &Anchor) -> bool {
+        self.tiled || !is_outside([anchor.x, anchor.y])
+    }
+
+    /// Repeats a symbol along lines, away from others with the same text.
+    fn add_along_lines(
+        &self,
+        bucket: &mut SymbolBucket,
+        feature: &SymbolFeature,
+        lines: &[Vec<P>],
+        spacing: &AnchorSpacing,
+        compare_text: &mut HashMap<String, Vec<P>>,
+        c: &AddSymbol,
+    ) {
+        let overscaling = overscaling(&bucket.tile);
+        let text = c.horizontal.first().map(|(_, label)| &label.shaping.text);
+        for line in lines {
+            let found = anchors::line_anchors(
+                line,
+                spacing.min_distance,
+                spacing.max_angle,
+                spacing.window,
+                spacing.label_length,
+                spacing.box_scale,
+                overscaling,
+                EXTENT,
+            );
+            // Don't retain lines for which every candidate is rejected.
+            let mut span = None;
+            for anchor in found {
+                let at = [anchor.x, anchor.y];
+                let too_close = text.is_some_and(|text| match compare_text.get_mut(text) {
+                    Some(others) => {
+                        let close = others.iter().rev().any(|o| anchors::dist(*o, at) < spacing.min_distance / 2.0);
+                        if !close {
+                            others.push(at);
+                        }
+                        close
+                    }
+                    None => {
+                        compare_text.insert(text.clone(), vec![at]);
+                        false
+                    }
+                });
+                if !too_close && self.keeps_anchor(&anchor) {
+                    let range = span.get_or_insert_with(|| bucket.push_line(line));
+                    self.add_symbol(bucket, feature, anchor, range.clone(), c);
+                }
+            }
+        }
+    }
+
+    fn add_at_line_centers(
+        &self,
+        bucket: &mut SymbolBucket,
+        feature: &SymbolFeature,
+        spacing: &AnchorSpacing,
+        c: &AddSymbol,
+    ) {
+        for line in feature.geometry.iter().filter(|l| l.len() > 1) {
+            let length = spacing.label_length * spacing.box_scale;
+            if let Some(anchor) = anchors::center_anchor(line, spacing.max_angle, spacing.window, length)
+                && self.keeps_anchor(&anchor)
+            {
+                let range = bucket.push_line(line);
+                self.add_symbol(bucket, feature, anchor, range, c);
+            }
+        }
+    }
+
+    /// Places a symbol inside each polygon, at the start of each line or at each point.
+    fn add_at_points(&self, bucket: &mut SymbolBucket, feature: &SymbolFeature, c: &AddSymbol) {
+        let mut add = |[x, y]: P| {
+            let anchor = Anchor { x, y, segment: None };
+            if self.keeps_anchor(&anchor) {
+                self.add_symbol(bucket, feature, anchor, 0..0, c);
+            }
+        };
+        let geometry = &feature.geometry;
+        match feature.f.ty {
+            GeomType::Polygon => polygon_label_points(geometry).for_each(add),
+            GeomType::LineString => geometry.iter().filter(|l| l.len() >= 2).for_each(|line| add(line[0])),
+            GeomType::Point => geometry.iter().flatten().for_each(|p| add(*p)),
+            GeomType::Unknown => {}
         }
     }
 
@@ -1801,7 +1833,12 @@ impl Builder<'_> {
             collision_circle_diameter: circle_diameter,
             // `SymbolInstanceArray.textBoxScale` and `TextAnchorOffsetArray.textOffset` are Float32.
             text_box_scale: c.text_box_scale as f32 as f64,
-            anchor_offsets: c.variable.iter().flatten().map(|(a, o)| (a.clone(), o.map(|v| v as f32 as f64))).collect(),
+            anchor_offsets: c
+                .variable
+                .into_iter()
+                .flatten()
+                .map(|(a, o)| (a.clone(), o.map(|v| v as f32 as f64)))
+                .collect(),
             #[cfg(feature = "scene-capture")]
             cells: c.cells.cloned(),
         });
@@ -1840,6 +1877,29 @@ impl HorizontalLabel {
     }
 }
 
+/// The shaped text of one feature.
+#[derive(Default)]
+struct ShapedLabel<'c> {
+    /// (justification, shaping) in insertion order.
+    horizontal: Vec<(&'static str, Rc<HorizontalLabel>)>,
+    vertical: Option<Rc<Shaping>>,
+    /// `text-offset`, unless variable anchors have their own.
+    offset: P,
+    /// The bucket's cached copy, if every feature has the same rotation.
+    cached: Option<&'c mut Rc<HorizontalLabel>>,
+    #[cfg(feature = "scene-capture")]
+    cells: Option<Arc<crate::scene::CellText>>,
+}
+
+/// Where symbols fit along lines, in tile units.
+struct AnchorSpacing {
+    min_distance: f64,
+    max_angle: f64,
+    window: f64,
+    label_length: f64,
+    box_scale: f64,
+}
+
 struct AddSymbol<'a> {
     fi: usize,
     horizontal: &'a [(&'static str, Rc<HorizontalLabel>)],
@@ -1857,9 +1917,29 @@ struct AddSymbol<'a> {
     layout_icon_size: f64,
     inputs: &'a LayoutInputs<'a>,
     has_icon_text_fit: bool,
-    variable: &'a Option<Vec<(String, P)>>,
+    variable: Option<&'a [(String, P)]>,
     #[cfg(feature = "scene-capture")]
     cells: Option<&'a Arc<crate::scene::CellText>>,
+}
+
+/// Tiles drawn past their source's maximum zoom cover several screen tiles.
+fn overscaling(tile: &RenderTile) -> f64 {
+    2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32)
+}
+
+/// Keeps the position of text without any glyphs, so that a scene can still show it.
+#[cfg(feature = "scene-capture")]
+fn capture_unshaped(bucket: &mut SymbolBucket, feature: &SymbolFeature, fi: usize, res: &Resolved) {
+    let mut capture = |pt: P| {
+        if pt.iter().all(|v| (0.0..=EXTENT).contains(v)) {
+            bucket.fallback_labels.push((pt, fi));
+        }
+    };
+    if feature.f.ty == GeomType::Polygon && res.placement == "point" {
+        polygon_label_points(&feature.geometry).for_each(capture);
+    } else {
+        feature.geometry.iter().filter_map(|line| line.get(line.len() / 2)).for_each(|pt| capture(*pt));
+    }
 }
 
 fn polygon_label_points(geometry: &[Vec<P>]) -> impl Iterator<Item = P> {

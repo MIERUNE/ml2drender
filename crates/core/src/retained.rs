@@ -5,7 +5,7 @@
 //! Tile storage, cross-tile fade history and output buffer capacity have independent lifetimes.
 
 use super::{
-    Data, FeatureIndex, FeatureStateKey, FrameOutput, FrameTiles, FrameUpdate, HashMap, LayerType, MAX_DIRTY_STATES,
+    Data, FeatureIndex, FeatureStateKey, FrameOutput, FrameTiles, FrameUpdate, HashMap, LayerType, MAX_DIRTY_CHANGES,
     RasterFades, Rc, RenderTile, Renderer, ResolvedTiles, Source, SourceKind, TileId, Transform, expression, geojson,
     hash, mvt, query, render, style, symbol,
 };
@@ -214,7 +214,7 @@ const MAX_SCANNED_FEATURES: usize = 256;
 fn coalesce_within_budget(rects: &mut Vec<[usize; 4]>, w: usize, h: usize) -> bool {
     coalesce_dirty_rects(rects);
     let area: usize = rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
-    rects.len() <= 8 && area <= w * h / 2
+    rects.len() <= MAX_DIRTY_CHANGES && area <= w * h / 2
 }
 
 fn layer_reads_feature_state(layer: &style::Layer) -> bool {
@@ -450,9 +450,9 @@ impl Renderer {
         (self.seen_interactive_edit || self.retain_for_view) && self.can_retain_pixels(w, h)
     }
 
-    /// At most 16 MiB of RGBA.
+    /// At most 64 MiB of RGBA, enough for 2560 x 1440 CSS pixels at a pixel ratio of 2.
     pub(super) fn fits_retained(w: usize, h: usize) -> bool {
-        w.saturating_mul(h) <= 4 * 1024 * 1024
+        w.saturating_mul(h) <= 16 * 1024 * 1024
     }
 
     pub(super) fn can_retain_pixels(&self, w: usize, h: usize) -> bool {
@@ -704,7 +704,7 @@ impl Renderer {
         if changed.is_empty() {
             return true;
         }
-        if changed.len() > MAX_DIRTY_STATES {
+        if changed.len() > MAX_DIRTY_CHANGES {
             return false;
         }
         let Some(mut rf) = self.retained_frame.take() else {
@@ -1558,10 +1558,10 @@ impl Renderer {
             }
             next_index.finish();
             rf.query_layers = Some(next_query_layers);
-            self.feature_index = Some(next_index);
+            self.store_feature_index(Some(next_index));
         } else {
             rf.query_layers = None;
-            self.feature_index = None;
+            self.store_feature_index(None);
         }
         *pixels = target.px;
         let update = FrameUpdate { shift: std::mem::take(&mut rf.shift), rects };
@@ -1601,10 +1601,11 @@ mod tests {
         rects.push([7, 0, 8, 1]);
         assert!(!super::coalesce_within_budget(&mut rects, 10, 10));
 
-        let mut rects = (0..8).map(|x| [x * 2, 0, x * 2 + 1, 1]).collect();
-        assert!(super::coalesce_within_budget(&mut rects, 20, 20));
-        rects.push([16, 0, 17, 1]);
-        assert!(!super::coalesce_within_budget(&mut rects, 20, 20));
+        let n = super::MAX_DIRTY_CHANGES;
+        let mut rects = (0..n).map(|x| [x * 2, 0, x * 2 + 1, 1]).collect();
+        assert!(super::coalesce_within_budget(&mut rects, 2 * n + 1, 20));
+        rects.push([2 * n, 0, 2 * n + 1, 1]);
+        assert!(!super::coalesce_within_budget(&mut rects, 2 * n + 1, 20));
     }
 
     #[test]

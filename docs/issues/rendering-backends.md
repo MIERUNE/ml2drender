@@ -158,6 +158,44 @@ Start with solid fills in a flat view. Borrow projected rings, explicit outlines
 
 Keep a record of unsupported operations such as patterned fills, dashed strokes and sprite icons. Check that the caller can identify affected layers and choose a fallback. For CPU output, require unchanged render-test verdicts and image hashes and check the existing WASM benchmarks. Measure time and peak memory on the terminal path before extending the experiment to lines or symbols.
 
+## Candidate: a GPU backend on WebGPU
+
+Nothing here has been built or measured. The proposal is to target WebGPU first and reach Metal through it. A backend written directly against Metal would serve only Apple platforms.
+
+- **In browsers**, WebGPU already runs on Metal on Apple platforms.
+- **In native apps**, [`wgpu`](https://github.com/gfx-rs/wgpu) offers an API based on WebGPU on Metal, Vulkan and D3D12, and accepts the same WGSL shaders. The Swift package could draw to a `CAMetalLayer` through it.
+
+| Part | Role |
+| --- | --- |
+| Core | Prepare tiles, place labels and build meshes. Emit buffers and an ordered list of draw commands. No dependency on a GPU API. |
+| Shaders | One WGSL source shared by every host. |
+| Browser host | Execute the commands from TypeScript with `navigator.gpu`. |
+| Native host | Execute the same commands with `wgpu` in a separate crate. |
+
+Using `wgpu` in the browser too would leave one executor to maintain. It would also bring in wasm-bindgen, which the [Wasm crate](../../crates/wasm) avoids, and enlarge the module. The cost of the split is a command format that Rust and TypeScript must keep in step. Keep it private until both executors can replay the same scene, as with the [display list](#optional-display-list).
+
+The TypeScript executor is not expected to be slower. Wasm cannot call WebGPU directly, so `wgpu` also goes through JavaScript, once for each call. A command list crosses the boundary a few times per frame. `queue.writeBuffer` can read vertices from a view of Wasm memory, so the list adds no copy. Measure this before relying on it.
+
+A Metal executor can be added later for the same commands. Reasons to do so would be the size of `wgpu` in an app, a measured overhead, or close integration with existing Metal drawing.
+
+### Limits
+
+- The gain is in interactive maps. A still image must be read back from the GPU, so the CPU renderer may stay faster for small ones.
+- Tile preparation and label placement stay on the CPU and do not get faster.
+- GPU output differs between devices and from the CPU renderer. Judge it by the render-test tolerances. Hashes and snapshots stay specific to the CPU renderer.
+- The CPU renderer remains the default. Many serverless hosts have no GPU.
+
+### First prototype
+
+Draw solid fills and plain lines in a flat view with WebGPU in the browser. Use the [fill experiment](#follow-up-experiment-on-fills-without-a-framebuffer) to decide where core hands over geometry. Then run the same buffers, commands and WGSL on Metal through `wgpu`.
+
+1. Keep unchanged vertex buffers on the GPU. A pan or zoom that needs no new tiles or layout should upload only the camera and other small uniforms.
+2. Compare with the CPU renderer on the same recorded pan and zoom. Report main-thread time for the Wasm core, command execution and uploads separately, along with GPU time and peak memory.
+3. Compare the images with the render-test references for the supported layers.
+4. Record the size added to the Wasm module, the JavaScript bundle and a native app.
+
+Continue to circles and symbols only if the pan and zoom results justify a second backend. The questions in the next section need answers before this becomes a session API.
+
 ## Open questions for GPU / surface sessions
 
 Separating display presentation from CPU RGBA readback (`DisplaySession` / `DisplayFrame`) leaves three backend-specific questions open before implementing a GPU or surface backend:

@@ -181,6 +181,14 @@ pub struct Point {
 /// Compiled `clusterProperties`, as parsed by the style VM.
 pub type ClusterProperties = Arc<[crate::expression::source::ClusterProperty]>;
 
+/// A GeoJSON Point feature returned by cluster inspection (`getClusterChildren` / `getClusterLeaves`).
+#[derive(Debug, Clone)]
+pub struct ClusterFeature {
+    pub id: Option<Value>,
+    pub coordinates: [f64; 2],
+    pub properties: Arc<Object>,
+}
+
 #[derive(Clone)]
 pub struct Options {
     pub max_zoom: u8,
@@ -189,14 +197,17 @@ pub struct Options {
     pub radius: f64,
     pub extent: f64,
     pub generate_id: bool,
+    pub identity: bool,
+    pub promote_id: Option<String>,
     pub properties: ClusterProperties,
 }
 
-/// Per-item data: zoom it was processed at, id, point count, props index.
+/// Per-item data: zoom it was processed at, id, parent cluster id, point count, props index.
 #[derive(Clone, Copy)]
 struct Item {
     zoom: i64,
     id: i64,
+    parent_id: i64,
     num: i64,
     prop: i64,
 }
@@ -234,7 +245,7 @@ impl ClusterIndex {
             }
             coords.push(js_round(encode(p.xy[0])) as i32);
             coords.push(js_round(encode(p.xy[1])) as i32);
-            data.push(Item { zoom: max_zoom as i64 + 1, id: i as i64, num: 1, prop: -1 });
+            data.push(Item { zoom: max_zoom as i64 + 1, id: i as i64, parent_id: -1, num: 1, prop: -1 });
         }
         // Zoom levels share a tree when clustering changed nothing (`isSameAsTree`).
         let mut trees = vec![Tree { kd: KdBush::new(&coords, 64), coords, data }];
@@ -297,11 +308,13 @@ impl ClusterIndex {
                 let (mut wx, mut wy) = (x * origin as f64, y * origin as f64);
                 let mut prop_index = -1;
                 let id = ((index as i64) << 5) + (zoom + 1) + n_points;
+                tree.data[index].parent_id = id;
                 for &n in neighbors {
                     if tree.data[n].zoom <= zoom {
                         continue;
                     }
                     tree.data[n].zoom = zoom;
+                    tree.data[n].parent_id = id;
                     let n2 = tree.data[n].num as f64;
                     wx += tree.coords[n * 2] as f64 * n2;
                     wy += tree.coords[n * 2 + 1] as f64 * n2;
@@ -323,7 +336,13 @@ impl ClusterIndex {
                 }
                 next_coords.push(js_round(wx / num as f64) as i32);
                 next_coords.push(js_round(wy / num as f64) as i32);
-                next_data.push(Item { zoom: self.options.max_zoom as i64 + 1, id, num, prop: prop_index });
+                next_data.push(Item {
+                    zoom: self.options.max_zoom as i64 + 1,
+                    id,
+                    parent_id: -1,
+                    num,
+                    prop: prop_index,
+                });
             } else {
                 next_coords.extend_from_slice(&tree.coords[index * 2..index * 2 + 2]);
                 next_data.push(tree.data[index]);
@@ -365,28 +384,174 @@ impl ClusterIndex {
         layer
     }
 
+    fn cluster_properties(&self, d: &Item) -> Object {
+        let mut props = if d.prop < 0 { Object::default() } else { self.cluster_props[d.prop as usize].clone() };
+        let count = d.num as f64;
+        let abbrev = if count >= 10000.0 {
+            Value::String(format!("{}k", js_number_to_string(js_round(count / 1000.0))).into())
+        } else if count >= 1000.0 {
+            Value::String(format!("{}k", js_number_to_string(js_round(count / 100.0) / 10.0)).into())
+        } else {
+            Value::Number(count)
+        };
+        props.insert("cluster".into(), Value::Bool(true));
+        props.insert("cluster_id".into(), Value::Number(d.id as f64));
+        props.insert("point_count".into(), Value::Number(count));
+        props.insert("point_count_abbreviated".into(), abbrev);
+        props
+    }
+
+    fn unproject(&self, x: f64, y: f64) -> [f64; 2] {
+        if self.options.identity {
+            [180.0 * x - 90.0, 90.0 - 180.0 * y]
+        } else {
+            [360.0 * x - 180.0, crate::tile::mercator_lat(y)]
+        }
+    }
+
+    fn feature_for_item(&self, tree: &Tree, i: usize) -> ClusterFeature {
+        let d = &tree.data[i];
+        let (props, px, py, mut id) = if d.num > 1 {
+            (
+                Arc::new(self.cluster_properties(d)),
+                decode(tree.coords[i * 2] as f64),
+                decode(tree.coords[i * 2 + 1] as f64),
+                Some(Value::Number(d.id as f64)),
+            )
+        } else {
+            let p = &self.points[d.id as usize];
+            let id = if self.options.generate_id { Some(Value::Number(d.id as f64)) } else { p.id.clone() };
+            (p.props.clone(), p.xy[0], p.xy[1], id)
+        };
+        if let Some(key) = &self.options.promote_id
+            && let Some(value) = props.get(key.as_str())
+        {
+            id = Some(crate::geojson::promoted_id(value.clone()));
+        }
+        ClusterFeature { id, coordinates: self.unproject(px, py), properties: props }
+    }
+
+    fn origin(&self, cluster_id: i64) -> Result<(usize, usize), crate::Error> {
+        let no_cluster = || crate::Error::Style("No cluster with the specified id.".into());
+        let n_points = self.points.len() as i64;
+        let diff = cluster_id.checked_sub(n_points).filter(|&d| d >= 0).ok_or_else(no_cluster)?;
+        let origin_zoom = (diff & 31) as usize;
+        let origin_id = (diff >> 5) as usize;
+        if origin_zoom == 0 || origin_zoom > self.options.max_zoom as usize + 1 {
+            return Err(no_cluster());
+        }
+        let tree = &self.trees[self.zoom_tree[origin_zoom]];
+        if origin_id >= tree.data.len() {
+            return Err(no_cluster());
+        }
+        Ok((origin_zoom, origin_id))
+    }
+
+    fn child_indices(&self, cluster_id: i64) -> Result<(usize, Vec<usize>), crate::Error> {
+        let (origin_zoom, origin_id) = self.origin(cluster_id)?;
+        let tree = &self.trees[self.zoom_tree[origin_zoom]];
+        let r = self.options.radius / (self.options.extent * 2f64.powi(origin_zoom as i32 - 1)) * SCALE;
+        let (x, y) = (tree.coords[origin_id * 2] as f64, tree.coords[origin_id * 2 + 1] as f64);
+        let mut search = KdSearch::default();
+        let children: Vec<usize> = search
+            .within(&tree.kd, x, y, r)
+            .iter()
+            .copied()
+            .filter(|&i| tree.data[i].parent_id == cluster_id)
+            .collect();
+        if children.is_empty() {
+            return Err(crate::Error::Style("No cluster with the specified id.".into()));
+        }
+        Ok((origin_zoom, children))
+    }
+
+    /// `getChildren`: immediate children (sub-clusters or leaf points) of `cluster_id`.
+    pub fn children(&self, cluster_id: i64) -> Result<Vec<ClusterFeature>, crate::Error> {
+        let (origin_zoom, indices) = self.child_indices(cluster_id)?;
+        let tree = &self.trees[self.zoom_tree[origin_zoom]];
+        Ok(indices.into_iter().map(|i| self.feature_for_item(tree, i)).collect())
+    }
+
+    /// `getLeaves`: original leaf points belonging to `cluster_id`, with pagination.
+    pub fn leaves(
+        &self,
+        cluster_id: i64,
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Vec<ClusterFeature>, crate::Error> {
+        // Always validate `cluster_id`, even when `limit == Some(0)`.
+        let (origin_zoom, indices) = self.child_indices(cluster_id)?;
+        let limit = limit.unwrap_or(usize::MAX);
+        let mut leaves = Vec::new();
+        if limit == 0 {
+            return Ok(leaves);
+        }
+        let mut skipped = 0usize;
+        self.append_leaves(origin_zoom, &indices, &mut leaves, limit, offset, &mut skipped)?;
+        Ok(leaves)
+    }
+
+    fn append_leaves(
+        &self,
+        origin_zoom: usize,
+        indices: &[usize],
+        leaves: &mut Vec<ClusterFeature>,
+        limit: usize,
+        offset: usize,
+        skipped: &mut usize,
+    ) -> Result<(), crate::Error> {
+        let tree = &self.trees[self.zoom_tree[origin_zoom]];
+        for &i in indices {
+            let d = &tree.data[i];
+            if d.num > 1 {
+                let count = d.num as usize;
+                if *skipped + count <= offset {
+                    *skipped += count;
+                    continue;
+                }
+                let (child_zoom, child_indices) = self.child_indices(d.id)?;
+                self.append_leaves(child_zoom, &child_indices, leaves, limit, offset, skipped)?;
+            } else if *skipped < offset {
+                *skipped += 1;
+            } else {
+                leaves.push(self.feature_for_item(tree, i));
+            }
+            if leaves.len() == limit {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// `getClusterExpansionZoom`: lowest zoom at which `cluster_id` splits into multiple children.
+    pub fn expansion_zoom(&self, cluster_id: i64) -> Result<u8, crate::Error> {
+        let (origin_zoom, _) = self.origin(cluster_id)?;
+        let mut expansion_zoom = origin_zoom - 1;
+        let mut current = cluster_id;
+        while expansion_zoom <= self.options.max_zoom as usize {
+            let (oz, children) = self.child_indices(current)?;
+            expansion_zoom += 1;
+            if children.len() != 1 {
+                break;
+            }
+            let tree = &self.trees[self.zoom_tree[oz]];
+            let next = &tree.data[children[0]];
+            if next.num <= 1 {
+                break;
+            }
+            current = next.id;
+        }
+        Ok(expansion_zoom as u8)
+    }
+
     fn add(&self, layer: &mut Layer, tree: &Tree, ids: &[usize], x: f64, y: f64, z2: f64) {
         let extent = self.options.extent;
         for &i in ids {
             let d = &tree.data[i];
             let cluster = d.num > 1;
             let (props, px, py, id) = if cluster {
-                let mut props =
-                    if d.prop < 0 { Object::default() } else { self.cluster_props[d.prop as usize].clone() };
-                let count = d.num as f64;
-                let abbrev = if count >= 10000.0 {
-                    Value::String(format!("{}k", js_number_to_string(js_round(count / 1000.0))).into())
-                } else if count >= 1000.0 {
-                    Value::String(format!("{}k", js_number_to_string(js_round(count / 100.0) / 10.0)).into())
-                } else {
-                    Value::Number(count)
-                };
-                props.insert("cluster".into(), Value::Bool(true));
-                props.insert("cluster_id".into(), Value::Number(d.id as f64));
-                props.insert("point_count".into(), Value::Number(count));
-                props.insert("point_count_abbreviated".into(), abbrev);
                 (
-                    Arc::new(props),
+                    Arc::new(self.cluster_properties(d)),
                     decode(tree.coords[i * 2] as f64),
                     decode(tree.coords[i * 2 + 1] as f64),
                     Some(Value::Number(d.id as f64)),
@@ -430,6 +595,8 @@ mod tests {
             radius: 800.0,
             extent: 8192.0,
             generate_id: false,
+            identity: false,
+            promote_id: None,
             properties: Arc::from([]),
         };
         let idx = ClusterIndex::new(vec![pt(0.5, 0.5), pt(0.500001, 0.5), pt(0.9, 0.9)], opts);
@@ -439,5 +606,63 @@ mod tests {
         assert_eq!(c.properties.get("point_count").and_then(|v| v.as_f64()), Some(2.0));
         // Unclustered past maxZoom.
         assert_eq!(idx.tile(17, 65536, 65536).features.len(), 2);
+    }
+
+    #[test]
+    fn cluster_children_leaves_and_expansion_zoom() {
+        let pt = |id: i64, x: f64, y: f64, label: &str| {
+            let mut props = Object::default();
+            props.insert("label".into(), Value::String(label.into()));
+            Point { id: Some(Value::Number(id as f64)), xy: [x, y], props: Arc::new(props) }
+        };
+        // Two very close points (stay clustered past z=8) and a third point ~0.01 away (splits earlier).
+        let idx = ClusterIndex::new(
+            vec![pt(10, 0.5, 0.5, "a"), pt(20, 0.50001, 0.5, "b"), pt(30, 0.51, 0.5, "c"), pt(40, 0.9, 0.9, "far")],
+            Options {
+                max_zoom: 14,
+                min_points: 2,
+                radius: 800.0,
+                extent: 8192.0,
+                generate_id: false,
+                identity: false,
+                promote_id: None,
+                properties: Arc::from([]),
+            },
+        );
+        let z0 = idx.tile(0, 0, 0);
+        let top = z0.features.iter().find(|f| f.properties.contains_key("cluster")).unwrap();
+        let top_id = top.properties.get("cluster_id").and_then(|v| v.as_f64()).unwrap() as i64;
+        assert_eq!(top.properties.get("point_count").and_then(|v| v.as_f64()), Some(3.0));
+
+        // Top cluster splits into a sub-cluster ("a"+"b") and the leaf "c".
+        let children = idx.children(top_id).unwrap();
+        assert_eq!(children.len(), 2);
+        let sub = children.iter().find(|c| matches!(c.properties.get("cluster"), Some(Value::Bool(true)))).unwrap();
+        let sub_id = sub.properties.get("cluster_id").and_then(|v| v.as_f64()).unwrap() as i64;
+        assert_eq!(sub.properties.get("point_count").and_then(|v| v.as_f64()), Some(2.0));
+
+        let top_zoom = idx.expansion_zoom(top_id).unwrap();
+        let sub_zoom = idx.expansion_zoom(sub_id).unwrap();
+        assert!(top_zoom < sub_zoom && sub_zoom <= 15, "top_zoom={top_zoom}, sub_zoom={sub_zoom}");
+
+        // Leaves pagination across nested sub-cluster + leaf.
+        let all = idx.leaves(top_id, None, 0).unwrap();
+        assert_eq!(all.len(), 3);
+        let page1 = idx.leaves(top_id, Some(2), 0).unwrap();
+        let page2 = idx.leaves(top_id, Some(2), 2).unwrap();
+        fn labels(xs: &[ClusterFeature]) -> Vec<&str> {
+            xs.iter().map(|f| f.properties.get("label").and_then(|v| v.as_str()).unwrap()).collect()
+        }
+        assert_eq!(labels(&page1), &labels(&all)[..2]);
+        assert_eq!(labels(&page2), &labels(&all)[2..]);
+        assert!(idx.leaves(top_id, Some(0), 0).unwrap().is_empty());
+        assert!(idx.leaves(top_id, Some(10), 10).unwrap().is_empty());
+
+        // Invalid IDs fail cleanly across all three entry points.
+        for bad in [-1, 0, 3, 999_999] {
+            assert!(idx.children(bad).is_err());
+            assert!(idx.leaves(bad, Some(10), 0).is_err());
+            assert!(idx.expansion_zoom(bad).is_err());
+        }
     }
 }
