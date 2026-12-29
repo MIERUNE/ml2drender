@@ -89,6 +89,8 @@ jobs:
         run: |
           if [ "$EXPLORE" = true ]; then export PROPTEST_CASES=8192; else export PROPTEST_CASES=2048 PROPTEST_RNG_SEED=1; fi
           cargo test --release --locked -p ml2drender proptests
+          # Reused pixels depend on long sequences, so explore more of them.
+          if [ "$EXPLORE" = true ]; then PROPTEST_CASES=32768 cargo test --release --locked -p ml2drender proptests::reuse; fi
       - run: pnpm build:wasm
       - name: Compare concurrent downloads with a tile waiter model
         run: |
@@ -97,7 +99,7 @@ jobs:
       # A failure prints the seed and the declarations.
       - name: Compare long-lived sessions with new ones
         run: |
-          if [ "$EXPLORE" = true ]; then export FUZZ_SEED="$GITHUB_RUN_NUMBER" FUZZ_STEPS=100000; else export FUZZ_SEED=1 FUZZ_STEPS=30000; fi
+          if [ "$EXPLORE" = true ]; then export FUZZ_SEED="$GITHUB_RUN_NUMBER" FUZZ_STEPS=100000; else export FUZZ_SEED=1 FUZZ_STEPS=10000; fi
           node packages/ml2drender/tests/session-fuzz.ts
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

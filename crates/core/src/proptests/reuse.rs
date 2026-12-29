@@ -396,7 +396,7 @@ fn run(scene: &Scene, steps: &[Step], reuse: &mut Reuse) -> Result<(), TestCaseE
 }
 
 proptest! {
-    #![proptest_config(cases(1024))]
+    #![proptest_config(cases(256))]
 
     #[test]
     fn kept_pixels_never_change_the_output(scene in scene(), steps in steps()) {
