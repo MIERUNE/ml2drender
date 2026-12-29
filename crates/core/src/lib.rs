@@ -3422,7 +3422,7 @@ impl Renderer {
         }
         let dems = if retain_after { ctx.take_dem_tiles() } else { Default::default() };
         let query_layers =
-            retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(self.style.layers.len()))).flatten();
+            retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(&self.style.layers))).flatten();
         let mut output = out.unwrap_or(target);
         let margin = view.margin;
         output.finish_clip(clear.is_some());
