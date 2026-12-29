@@ -87,9 +87,10 @@ pub use symbol::{
 pub use view::MercatorCamera;
 pub mod reproject;
 
+use frame_cache::{Change, KeptPixels};
 use hash::HashMap;
 use render::raster_layer::ParentFade;
-use retained::{PanBackground, RetainedFrame, Scroll};
+use retained::RetainedFrame;
 use serde_json::Value as J;
 use source::{
     CompiledSource, Data, LayerRequirements, Source, SourceKind, TileData, TileJson, promoted_key, property_keys_cover,
@@ -455,14 +456,12 @@ pub struct Renderer {
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
     /// Advances with every view change, or set by `set_ticket`; orders tiles for eviction.
     clock: u64,
-    prepared_base: Option<Box<PreparedBase>>,
+    kept: KeptPixels,
     seen_interactive_edit: bool,
     // A small pan or a filter state change opts in only until the camera is rebuilt.
     retain_for_view: bool,
     /// The running transitions repaint too much of the frame to retain it between their steps.
     redraw_transitions: bool,
-    retained_frame: Option<Box<RetainedFrame>>,
-    pan_background: Option<Box<PanBackground>>,
     // Anchor and absolute offset for a demo pan.
     // Keep the logical camera for other projections and the end of a gesture.
     pixel_pan: Option<tile::PixelPan>,
@@ -906,12 +905,10 @@ impl Renderer {
             probe: Default::default(),
             requested: Default::default(),
             clock: 0,
-            prepared_base: None,
+            kept: KeptPixels::default(),
             seen_interactive_edit: false,
             retain_for_view: false,
             redraw_transitions: false,
-            retained_frame: None,
-            pan_background: None,
             pixel_pan: None,
             view,
             max_zoom: 22.0,
@@ -1310,42 +1307,12 @@ impl Renderer {
                 && view.margin == 0
         });
         self.pixel_pan = pixel_pan;
-        let old_transform = same_pan_params.then(|| self.transform.clone());
-        let background = self.pan_background.take();
-        let saved_rf = if same_pan_params { self.retained_frame.take() } else { None };
+        let pan = same_pan_params.then(|| self.take_pan_candidates());
         self.sync_pixel_ratio(view.pixel_ratio);
         self.clock += 1;
         self.apply_style_projection(view);
-        if let Some(old_t) = old_transform
-            && self.projected.is_none()
-            && let Some(shift) = self.scroll_blit_shift(&old_t)
-            && let Some(stop) = self.scrollable_layers(view.zoom, self.pixel_pan.is_some())
-        {
-            if stop == self.style.layers.len() {
-                self.retain_for_view = true;
-                if let Some(rf) = saved_rf
-                    && let Some(scroll) = self.pan_scroll(&old_t, shift)
-                {
-                    let _ = self.try_scroll_blit(rf, scroll);
-                }
-            } else if self.can_keep_background(self.pixel_pan.is_some())
-                && (self.fades.is_some() || self.raster_fades.is_some())
-                && self.can_retain_pixels(
-                    (view.width as f64 * view.pixel_ratio).round() as usize,
-                    (view.height as f64 * view.pixel_ratio).round() as usize,
-                )
-            {
-                let base = background
-                    .filter(|b| b.stop == stop && b.pending.is_none())
-                    .and_then(|mut b| {
-                        b.pending = Some(self.pan_scroll(&old_t, shift)?);
-                        Some(b)
-                    })
-                    .unwrap_or_else(|| {
-                        Box::new(PanBackground { stop, pixels: Vec::new(), pending: Some(Scroll::new(shift)) })
-                    });
-                self.pan_background = Some(base);
-            }
+        if let Some(pan) = pan {
+            self.restore_pan(pan, view);
         }
     }
 
@@ -2821,6 +2788,7 @@ impl Renderer {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
+        self.change_pixels(Change::EndFade);
         self.fades = None;
         self.raster_fades = None;
         self.step_paint_transitions(None);
@@ -2899,21 +2867,18 @@ impl Renderer {
                 && !self.style.layers.iter().any(|l| {
                     l.layer_type() == &LayerType::Raster && !l.is_hidden(&self.eval_context(self.transform.zoom))
                 });
-        if self.preview && !(glyph_wait && self.fades.as_ref().is_some_and(|f| f.waiting_for_glyphs)) {
-            // A new tile can introduce labels while all geometry is already
-            // available. Only the pixels below those labels remain valid.
-            let pan = self.pan_background.take();
-            self.invalidate_frame();
-            if glyph_wait && self.transform.pan.is_some() {
-                self.pan_background = pan.filter(|base| !base.pixels.is_empty());
-            }
+        if self.preview {
+            self.change_pixels(Change::Preview { glyph_wait });
         }
         self.step_paint_transitions(now_ms);
         let paint_pending = now_ms.is_some() && !self.paint_transitions.is_empty();
         // A retained draw can skip placement and raster tile selection entirely.
         // Run both on the first frame of a new clock to seed the next zoom's fade.
         if (symbol_time.is_some() && self.fades.is_none()) || (now_ms.is_some() && self.raster_fades.is_none()) {
-            self.retained_frame = None;
+            self.change_pixels(Change::FirstClock);
+        }
+        if symbol_time.is_none() {
+            self.change_pixels(Change::EndFade);
         }
         let mut fades = self.fades.take();
         let animation = symbol_time.map(|t| (fades.get_or_insert_with(Default::default).as_mut(), t));
@@ -2934,6 +2899,7 @@ impl Renderer {
                 f.stationary = true;
             } else {
                 f.invalidate_frame();
+                self.change_pixels(Change::EndFade);
             }
         }
         if defer_eviction {
@@ -2978,8 +2944,7 @@ impl Renderer {
             #[cfg(test)]
             self.probe.path.set(frame_bench::FramePath::Empty);
             let len = (w.size[0] - 2 * w.margin) * (w.size[1] - 2 * w.margin) * 4;
-            self.prepared_base = None;
-            self.pan_background = None;
+            self.change_pixels(Change::EmptyProjection);
             self.feature_index = index;
             #[cfg(feature = "scene-capture")]
             {
@@ -3103,6 +3068,7 @@ impl Renderer {
                 self.place_symbols(placement.as_ref().unwrap_or(out_ctx), &mut frame)
             })
         };
+        let mut fade_background = None;
         let mut save = None;
         if let Some((fades, time)) = &mut animation {
             // Keep the unfaded placement until a resource or the camera
@@ -3117,7 +3083,7 @@ impl Renderer {
                 draw_warp.is_none_or(|w| w.is_globe() && !mercator_drawn),
                 out.as_ref().unwrap_or(&target).px.len(),
             ) {
-                save = Some(&mut fades.background);
+                save = Some(&mut fade_background);
             }
             for &(index, group) in &self.style.symbols {
                 visible[index] |= placed.leaders[group].is_some();
@@ -3174,12 +3140,12 @@ impl Renderer {
                     continue;
                 }
                 if let Some((_, reservation)) = prepare {
-                    self.prepared_base = Some(Box::new(PreparedBase {
+                    self.kept.prepare(PreparedBase {
                         ticket: self.clock,
                         next_layer: i,
                         pixels: target.px,
                         _reservation: reservation,
-                    }));
+                    });
                     return Ok(FrameOutput::Owned(Vec::new()));
                 }
             }
@@ -3463,13 +3429,19 @@ impl Renderer {
         let rgba = if retain_after {
             debug_assert_eq!(margin, 0);
             let pixels = Rc::new(output.px);
-            self.retained_frame =
-                Some(RetainedFrame::settled(Rc::clone(&pixels), (w, h), placed, query_layers, layer_max_pad, dems));
+            self.kept.settle(RetainedFrame::settled(
+                Rc::clone(&pixels),
+                (w, h),
+                placed,
+                query_layers,
+                layer_max_pad,
+                dems,
+            ));
             FrameOutput::Retained(pixels, None)
         } else {
             FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
         };
-        self.pan_background = pan;
+        self.kept.save_backgrounds(pan, fade_background);
         self.last_frame_used_depth = used_depth;
         self.feature_index = index;
         #[cfg(feature = "scene-capture")]

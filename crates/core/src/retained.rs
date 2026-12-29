@@ -5,9 +5,9 @@
 //! Tile storage, cross-tile fade history and output buffer capacity have independent lifetimes.
 
 use super::{
-    Data, FeatureIndex, FeatureStateKey, FrameOutput, FrameTiles, FrameUpdate, HashMap, LayerType, MAX_DIRTY_STATES,
-    RasterFades, Rc, RenderTile, Renderer, ResolvedTiles, Source, SourceKind, TileId, Transform, expression, geojson,
-    hash, mvt, query, render, style, symbol,
+    Change, Data, FeatureIndex, FeatureStateKey, FrameOutput, FrameTiles, FrameUpdate, HashMap, LayerType,
+    MAX_DIRTY_STATES, RasterFades, Rc, RenderTile, Renderer, ResolvedTiles, Source, SourceKind, TileId, Transform,
+    expression, geojson, hash, mvt, query, render, style, symbol,
 };
 
 // Pixels below a trailing run of symbols. Never use these as a complete
@@ -283,7 +283,7 @@ impl Renderer {
     // If even one change cannot be bounded, abandon the entire partial update.
     pub(super) fn after_interactive_edit(&mut self, record: impl FnOnce(&mut Self) -> bool) {
         self.seen_interactive_edit = true;
-        if self.retained_frame.is_none() || !record(self) {
+        if self.kept.retained().is_none() || !record(self) {
             self.invalidate_frame();
         }
     }
@@ -316,9 +316,9 @@ impl Renderer {
         // The pixels below the symbols show the previous step too. A pan can keep them without a
         // retained frame.
         if !self.paint_transitions.animated_layers().is_empty() {
-            self.pan_background = None;
+            self.change_pixels(Change::TransitionStep);
         }
-        let animated = match &self.retained_frame {
+        let animated = match self.kept.retained() {
             Some(_) => self.paint_transitions.animated_layers().clone(),
             None => Default::default(),
         };
@@ -342,7 +342,7 @@ impl Renderer {
     /// Record where the fill, line and circle layers at `layers` paint, after a change that only
     /// [recolors](transition::recolors) them. Returns `false` if the frame must be redrawn.
     pub(super) fn record_recolor_dirty(&mut self, layers: &[usize]) -> bool {
-        let Some(mut rf) = self.retained_frame.take() else {
+        let Some(mut rf) = self.kept.take_retained() else {
             return false;
         };
         if !self.can_record_dirty_on(&rf) {
@@ -413,7 +413,6 @@ impl Renderer {
                 *slot = slot.max(max_pad);
             }
         }
-        self.pan_background = None;
         self.finish_dirty_rects(rf, rects)
     }
 
@@ -552,12 +551,8 @@ impl Renderer {
         if !coalesce_within_budget(&mut rects, rf.w, rf.h) {
             return false;
         }
-        self.prepared_base = None;
-        if let Some(fades) = &mut self.fades {
-            fades.background = None;
-        }
         rf.dirty = Some(rects);
-        self.retained_frame = Some(rf);
+        self.change_pixels(Change::Repaint(rf));
         true
     }
 
@@ -576,7 +571,7 @@ impl Renderer {
         dirty_bounds: &[[f64; 4]],
         patched_features: Option<Vec<(TileId, usize)>>,
     ) -> bool {
-        let Some(mut rf) = self.retained_frame.take() else {
+        let Some(mut rf) = self.kept.take_retained() else {
             return false;
         };
         if !self.can_record_dirty_on(&rf) {
@@ -680,7 +675,7 @@ impl Renderer {
     /// depending on `feature-state` (requiring a pre-mutation dirty-rect pass before applying the
     /// new state so both old and new painted extents are covered).
     fn has_feature_state_size_layer(&self, changed: &[FeatureStateKey]) -> bool {
-        if changed.is_empty() || self.retained_frame.is_none() {
+        if changed.is_empty() || self.kept.retained().is_none() {
             return false;
         }
         let vis_ctx = self.eval_context(self.transform.zoom);
@@ -707,7 +702,7 @@ impl Renderer {
         if changed.len() > MAX_DIRTY_STATES {
             return false;
         }
-        let Some(mut rf) = self.retained_frame.take() else {
+        let Some(mut rf) = self.kept.take_retained() else {
             return false;
         };
         if !self.can_record_dirty_on(&rf) {
@@ -1570,7 +1565,7 @@ impl Renderer {
         rf.dirty_query_layers.clear();
         // Partial redraws reuse settled placement, but repainting can resolve new raster tiles.
         if RetainedFrame::fades_settled(None, raster_animation.map(|(rf, _)| &*rf)) {
-            self.retained_frame = Some(rf);
+            self.kept.settle(rf);
         }
         self.last_frame_used_depth = false;
         rgba
@@ -1578,7 +1573,7 @@ impl Renderer {
 
     /// Settled straight-RGBA pixels currently retained by this renderer, if clean and matching its dimensions.
     pub fn retained_rgba(&self) -> Option<(&[u8], u32, u32)> {
-        let rf = self.retained_frame.as_ref()?;
+        let rf = self.kept.retained()?;
         if rf.dirty.is_some() || rf.shift != [0, 0] || !rf.dirty_symbol_layers.is_empty() {
             return None;
         }
@@ -1665,7 +1660,7 @@ mod tests {
         let mut r = Renderer::new(style, view).unwrap();
         r.enable_feature_queries();
         let small = draw(&mut r);
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
         let mut revision = r.sync_feature_states_json(0, large).unwrap();
         let big = draw(&mut r);
         assert_ne!(small.0, big.0);
@@ -1674,9 +1669,9 @@ mod tests {
         // Neither a stale patch nor a semantic no-op should dirty the settled frame.
         assert_eq!(r.sync_feature_states_json(revision + 1, "[]").unwrap(), 0);
         revision = r.sync_feature_states_json(revision, large).unwrap();
-        assert!(r.retained_frame.as_ref().unwrap().dirty.is_none());
+        assert!(r.kept.retained().unwrap().dirty.is_none());
         r.sync_feature_states_json(revision, r#"[{"source":"s","id":1,"state":null}]"#).unwrap();
-        assert!(r.retained_frame.as_ref().unwrap().dirty.is_some());
+        assert!(r.kept.retained().unwrap().dirty.is_some());
         assert_eq!(draw(&mut r), small);
 
         let mut state = expression::Object::new();
@@ -1684,21 +1679,21 @@ mod tests {
         r.set_feature_state("s", None, "1", &state);
         assert_eq!(draw(&mut r), big);
         r.remove_feature_state("s", None, Some("1"), Some("large"));
-        assert!(r.retained_frame.as_ref().unwrap().dirty.is_some());
+        assert!(r.kept.retained().unwrap().dirty.is_some());
         assert_eq!(draw(&mut r), small);
         r.set_feature_states_json(Some(large)).unwrap();
         assert_eq!(draw(&mut r), big);
         r.clear_feature_states();
-        assert!(r.retained_frame.as_ref().unwrap().dirty.is_some());
+        assert!(r.kept.retained().unwrap().dirty.is_some());
         assert_eq!(draw(&mut r), small);
 
         // An unbounded removal invalidates the whole frame, but retention stays enabled.
         r.set_feature_states_json(Some(large)).unwrap();
         r.remove_feature_state("s", None, None, None);
-        assert!(r.retained_frame.is_none());
+        assert!(r.kept.retained().is_none());
         assert!(r.retained_rgba().is_none());
         assert_eq!(draw(&mut r), small);
-        assert!(r.retained_frame.is_some());
+        assert!(r.kept.retained().is_some());
         assert_eq!(r.retained_rgba().map(|(b, w, h)| (b.to_vec(), w, h)), Some((small.0.clone(), 256, 256)));
         r.set_feature_states_json(Some(large)).unwrap();
         assert!(r.retained_rgba().is_none());
