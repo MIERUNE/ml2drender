@@ -104,11 +104,14 @@ test('aborting the only draw detaches pending tile and glyph requests', {timeout
 test('an early glyph error rejects before the late source arrives and can be retried', {timeout: 3000}, async () => {
   const late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
   let fail = true;
-  const r = await MapRenderer.init(style, { wasm, overlapGlyphs: true, loadResource: async url => {
+  let source: AbortSignal | undefined;
+  const r = await MapRenderer.init(style, { wasm, overlapGlyphs: true, loadResource: async (url, signal) => {
+    if (url === 'b') source = signal;
     if (url === glyph && fail) throw new Error('font unavailable');
     return url === 'b' ? late.promise : load(url);
   }});
   await assert.rejects(r.renderView(view), /font unavailable/);
+  assert.ok(source?.aborted, 'a glyph failure releases the pending source from the previous round');
   fail = false;
   late.resolve(b);
   assert.deepEqual((await r.renderView(view)).data, expected);
@@ -316,6 +319,26 @@ test('cancelling during a custom batch aborts both the glyphs and the slower sou
   controller.abort();
   await assert.rejects(drawing, {name: 'AbortError'});
   assert.ok(source?.aborted && glyphs.aborted);
+  r.dispose();
+});
+
+test('a source failure releases a pending custom glyph batch', {timeout: 3000}, async () => {
+  const started = Promise.withResolvers<AbortSignal>();
+  const image = Promise.withResolvers<null>();
+  const r = await MapRenderer.init(withImage, {
+    wasm, overlapGlyphs: true,
+    loadResource: async url => url === 'image' ? image.promise : load(url),
+    loadGlyphs: async (_, signal) => {
+      started.resolve(signal);
+      return new Promise<never>((_, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), {once: true}));
+    },
+  });
+  const drawing = r.renderView(view);
+  const glyphs = await started.promise;
+  image.reject(new Error('image unavailable'));
+  await assert.rejects(drawing, /image unavailable/);
+  assert.ok(glyphs.aborted);
   r.dispose();
 });
 
