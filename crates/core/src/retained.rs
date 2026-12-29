@@ -1146,10 +1146,10 @@ impl Renderer {
         (geometry || stop == self.style.layers.len()).then_some(stop)
     }
 
-    /// Whether pixels below the symbols may be kept apart from the frame. Edited and
-    /// queryable maps need the full frame and its query records. Never pay for both copies.
-    pub(super) fn can_keep_background(&self) -> bool {
-        !self.queries_enabled && !self.seen_interactive_edit
+    /// Edited maps retain the full frame. Direct pixel pans can rebuild
+    /// the picking index independently of the pixels below the symbols.
+    pub(super) fn can_keep_background(&self, direct: bool) -> bool {
+        !self.seen_interactive_edit && (direct || !self.queries_enabled)
     }
 
     pub(super) fn pan_scroll(&self, old: &Transform, (sx, sy): (isize, isize)) -> Option<Scroll> {
@@ -1411,6 +1411,22 @@ impl Renderer {
         }
     }
 
+    pub(super) fn index_vector_layer(
+        &self,
+        index: &mut FeatureIndex,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        src: &Source,
+        resolved: &ResolvedTiles,
+        (w, h): (usize, usize),
+    ) {
+        let clip = [0, 0, w, h];
+        index.begin_layer(layer, clip);
+        self.with_tiles(resolved, ctx, src, layer, (w, h, clip), |tiles| {
+            render::query_vector_layer(layer, ctx, tiles, clip, None, index);
+        });
+    }
+
     pub(super) fn render_dirty_regions(
         &mut self,
         mut rf: Box<RetainedFrame>,
@@ -1535,10 +1551,7 @@ impl Renderer {
                             });
                         }
                     } else {
-                        next_index.begin_layer(layer, viewport_clip);
-                        self.with_tiles(resolved, &ctx, src, layer, (w, h, viewport_clip), |tiles| {
-                            render::query_vector_layer(layer, &ctx, tiles, viewport_clip, None, &mut next_index);
-                        });
+                        self.index_vector_layer(&mut next_index, layer, &ctx, src, resolved, (w, h));
                     }
                 }
                 if let Some(built) = next_index.finish_layer() {
