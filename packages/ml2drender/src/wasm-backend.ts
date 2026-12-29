@@ -91,6 +91,35 @@ function deliver(w: WasmExports, waiters: Map<Core, number>, provide: (handle: n
   }
 }
 
+/** What a backend is created with. None of it changes afterwards. */
+export interface BackendSettings {
+  module: WebAssembly.Module | undefined;
+  instance: Promise<WasmExports>;
+  loadResource: NonNullable<InitOptions['loadResource']>;
+  loadGlyphs?: GlyphLoader;
+  overlapGlyphs: boolean;
+  ideographs?: { font: IdeographFont; glyphs: Ideographs };
+  hostImages?: HostImages;
+  ttlMs: number;
+  tiles: TileRetention;
+  clock: () => number;
+  shared?: WasmCache;
+  reuseStyle: boolean;
+  reuseSprites: boolean;
+  fadeDuration: number;
+  queryable: boolean;
+  reusePixelBuffer: boolean;
+  onInvalidate?: () => void;
+  onError?: (error: unknown) => void;
+  onResourceError?: InitOptions['onResourceError'];
+  retryPolicy: RetryPolicy;
+  /** Set for a session. A failed download then neither asks for a redraw nor fails one. */
+  onArrival?: () => void;
+}
+
+/** What only a session sets. */
+export type SessionSettings = Partial<Pick<BackendSettings, 'queryable' | 'onArrival' | 'reusePixelBuffer' | 'retryPolicy'>>;
+
 /** The core in WASM, with resources fetched once for overlapping renders. */
 export class WasmBackend implements Backend {
   /** Each draw waits on its own downloads, which overlapping draws share. */
@@ -109,90 +138,28 @@ export class WasmBackend implements Backend {
   private lastTicket = 0;
   isFading = false;
   isLoading = false;
-  private readonly onInvalidate?: () => void;
-  private readonly onError?: (error: unknown) => void;
-  private readonly onResourceError?: InitOptions['onResourceError'];
-  /** Set for a session. A failed download then neither asks for a redraw nor fails one. */
-  private readonly onArrival?: () => void;
-  private readonly clock: () => number;
-
-  private readonly module: WebAssembly.Module | undefined;
-  private readonly instance: Promise<WasmExports>;
+  private readonly settings: BackendSettings;
   private readonly wasm: WasmExports;
   /** JSON, its bytes, or an isolated snapshot including host glyphs. */
   private style: string | Uint8Array | LocalStyle;
-  private readonly reuseStyle: boolean;
-  private readonly overlapGlyphs: boolean;
   private glyphPattern?: RegExp;
   private images?: ImageSet;
   snapshot: StyleSnapshot;
-  private readonly loadResource: NonNullable<InitOptions['loadResource']>;
-  private readonly loadGlyphs?: GlyphLoader;
-  private readonly ideographs?: { font: IdeographFont; glyphs: Ideographs };
-  private readonly hostImages?: HostImages;
-  private readonly shared?: WasmCache;
-  private readonly reuseSprites: boolean;
   readonly sourceFilters?: string;
-  private readonly ttlMs: number;
-  private readonly tiles: TileRetention;
-  private readonly fadeDuration: number;
-  private readonly queryable: boolean;
-  private readonly reusePixelBuffer: boolean;
-  private readonly retryPolicy: RetryPolicy;
 
   constructor(
-    module: WebAssembly.Module | undefined,
-    instance: Promise<WasmExports>,
+    settings: BackendSettings,
     wasm: WasmExports,
     style: string | Uint8Array | LocalStyle,
     snapshot: StyleSnapshot,
-    reuseStyle: boolean,
-    loadResource: NonNullable<InitOptions['loadResource']>,
-    ttlMs: number,
-    tiles: TileRetention,
-    fadeDuration: number,
-    queryable: boolean,
-    clock: () => number,
-    hostImages?: HostImages,
-    onInvalidate?: () => void,
-    onError?: (error: unknown) => void,
-    onArrival?: () => void,
-    shared?: WasmCache,
-    loadGlyphs?: GlyphLoader,
-    reuseSprites = true,
-    overlapGlyphs = false,
-    ideographs?: { font: IdeographFont; glyphs: Ideographs },
     sourceFilters?: string,
-    reusePixelBuffer = false,
-    onResourceError?: InitOptions['onResourceError'],
-    retryPolicy: RetryPolicy = 'backoff',
   ) {
-    this.reusePixelBuffer = reusePixelBuffer;
-    this.retryPolicy = retryPolicy;
-    this.sourceFilters = sourceFilters;
-    this.shared = shared;
-    this.reuseSprites = reuseSprites;
-    this.loadGlyphs = loadGlyphs;
-    this.overlapGlyphs = overlapGlyphs;
-    this.ideographs = ideographs;
-    this.module = module;
-    this.instance = instance;
+    this.settings = settings;
     this.wasm = wasm;
     this.style = style;
     this.snapshot = snapshot;
-    if (!loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
-    this.reuseStyle = reuseStyle;
-    this.loadResource = loadResource;
-    this.hostImages = hostImages;
-    this.ttlMs = ttlMs;
-    this.tiles = tiles;
-    this.fadeDuration = fadeDuration;
-    this.queryable = queryable;
-    this.onInvalidate = onInvalidate;
-    this.onError = onError;
-    this.onResourceError = onResourceError;
-    this.onArrival = onArrival;
-    this.clock = clock;
+    this.sourceFilters = sourceFilters;
+    if (!settings.loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
   }
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions): Promise<RenderResult> {
@@ -220,14 +187,14 @@ export class WasmBackend implements Backend {
           const len = this.wasm.renderer_attributions(handle);
           attributions = len === 0 ? [] : JSON.parse(outputText(this.wasm));
         }
-        const result = (this.onInvalidate || this.fadeDuration || nowMs !== undefined) && !view.tiled
-          ? this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), this.fadeDuration)
-            ?? this.wasm.renderer_render_frame(handle, oldest, this.fadeDuration ? (nowMs ?? performance.now()) / this.fadeDuration : NaN)
+        const result = (this.settings.onInvalidate || this.settings.fadeDuration || nowMs !== undefined) && !view.tiled
+          ? this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), this.settings.fadeDuration)
+            ?? this.wasm.renderer_render_frame(handle, oldest, this.settings.fadeDuration ? (nowMs ?? performance.now()) / this.settings.fadeDuration : NaN)
           : this.wasm.renderer_render(handle, oldest);
         fading = result === 2;
         this.isFading = fading;
         if (result && frame && !('projjson' in view)) camera = screenCamera(this.wasm, handle, view);
-        if (result && this.queryable) index = takeFeatureIndex(this.wasm, handle);
+        if (result && this.settings.queryable) index = takeFeatureIndex(this.wasm, handle);
         return result;
       },
     );
@@ -342,7 +309,7 @@ export class WasmBackend implements Backend {
 
   initializeValidated(): boolean {
     const create = this.wasm.renderer_new_checked;
-    if (!create || this.core || !this.ttlMs || this.sourceFilters || !(this.style instanceof Uint8Array)) return false;
+    if (!create || this.core || !this.settings.ttlMs || this.sourceFilters || !(this.style instanceof Uint8Array)) return false;
     this.core = this.guardWasm(() => this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], new Map(), new Set(), create));
     return true;
   }
@@ -381,9 +348,9 @@ export class WasmBackend implements Backend {
         this.refreshNotifications(live);
       }
       this.releaseGlyphStyle();
-      this.style = this.reuseStyle && next instanceof Uint8Array ? json : next;
+      this.style = this.settings.reuseStyle && next instanceof Uint8Array ? json : next;
       this.snapshot = snapshot;
-      if (!this.loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
+      if (!this.settings.loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
     });
   }
 
@@ -401,7 +368,7 @@ export class WasmBackend implements Backend {
         let keep = false;
         try {
           check(w, withBytes(w, bytes, (ptr, len) => w.renderer_apply_layer_edits(handle, ptr, len)));
-          if (this.ttlMs > 0 && !this.core) {
+          if (this.settings.ttlMs > 0 && !this.core) {
             this.core = core;
             keep = true;
           } else {
@@ -427,7 +394,7 @@ export class WasmBackend implements Backend {
       const core = this.createCore([0, 0, 0, 0, 256, 256, 1, 0, 0], new Map(), new Set());
       let keep = false;
       try {
-        if (this.ttlMs > 0 && !this.core) {
+        if (this.settings.ttlMs > 0 && !this.core) {
           this.core = core;
           keep = true;
         } else {
@@ -475,7 +442,7 @@ export class WasmBackend implements Backend {
     const needed = new Set(this.wasm.renderer_needs(core.handle) ? outputText(this.wasm).split('\n') : []);
     if (this.wasm.renderer_stale(core.handle)) for (const url of outputText(this.wasm).split('\n')) needed.add(url);
     const neededFonts = new Set<string>();
-    if (this.loadGlyphs) {
+    if (this.settings.loadGlyphs) {
       const glyphCount = this.wasm.renderer_glyph_needs!(core.handle);
       if (glyphCount) for (const req of readGlyphNeeds(this.wasm, glyphCount)) neededFonts.add(req.font);
     }
@@ -568,7 +535,7 @@ export class WasmBackend implements Backend {
   private noteCrash(error: unknown): void {
     if (!(error instanceof WebAssembly.RuntimeError)) return;
     this.broken = error;
-    discardInstance(this.module, this.instance, this.wasm);
+    discardInstance(this.settings.module, this.settings.instance, this.wasm);
   }
 
   private assertUsable() {
@@ -653,7 +620,7 @@ export class WasmBackend implements Backend {
     let downloads: RenderDownloads | undefined;
     let prepared = false;
     try {
-      const notify = !view.tiled && !source.length ? this.onInvalidate : undefined;
+      const notify = !view.tiled && !source.length ? this.settings.onInvalidate : undefined;
       if (notify && core.backgroundErrors?.size) {
         // Report the first failure as before, after any style change has
         // filtered out failures for URLs that are no longer needed.
@@ -661,7 +628,7 @@ export class WasmBackend implements Backend {
         core.backgroundErrors.clear();
         throw error;
       }
-      const overlap = !notify && !source.length && this.overlapGlyphs && (this.loadGlyphs || this.glyphPattern);
+      const overlap = !notify && !source.length && this.settings.overlapGlyphs && (this.settings.loadGlyphs || this.glyphPattern);
       if ('projjson' in view && core.active > 1 && !core.sharingViews && w.renderer_reuse_projected_views) {
         w.renderer_reuse_projected_views(core.handle, 1);
         core.sharingViews = true;
@@ -678,7 +645,7 @@ export class WasmBackend implements Backend {
           core.hasExportSource = source.length > 0;
         }
         w.renderer_set_ticket(core.handle, ticket);
-        if (this.ideographs && !source.length) this.drawIdeographs(core, this.ideographs);
+        if (this.settings.ideographs && !source.length) this.drawIdeographs(core, this.settings.ideographs);
         const subscriptions = notify && core.subscriptions;
         const progressive = subscriptions?.size ? w.renderer_progressive_needs : undefined;
         const urlCount = (progressive ?? w.renderer_needs)(core.handle);
@@ -695,22 +662,22 @@ export class WasmBackend implements Backend {
         }
         // In a blocking draw, a batch before the last tile with labels would only add another.
         const wait = arrivals?.loadingGlyphs ||
-          (overlap && urls.length > 0 && this.loadGlyphs && w.renderer_labels_pending!(core.handle));
-        const glyphCount = this.loadGlyphs && !wait ? w.renderer_glyph_needs!(core.handle) : 0;
+          (overlap && urls.length > 0 && this.settings.loadGlyphs && w.renderer_labels_pending!(core.handle));
+        const glyphCount = this.settings.loadGlyphs && !wait ? w.renderer_glyph_needs!(core.handle) : 0;
         const glyphRequests = glyphCount ? readGlyphNeeds(w, glyphCount) : [];
         const total = urls.length + glyphRequests.length;
         if (!source.length) onLoading?.(!!notify && total > 0);
         if (total === 0 && !arrivals?.loadingGlyphs) break;
         if (notify) {
-          for (const url of urls) this.follow(core, url, ticket, notify, !!this.onArrival);
-          if (glyphRequests.length) this.followGlyphs(core, glyphRequests, ticket, notify, !!this.onArrival);
+          for (const url of urls) this.follow(core, url, ticket, notify, !!this.settings.onArrival);
+          if (glyphRequests.length) this.followGlyphs(core, glyphRequests, ticket, notify, !!this.settings.onArrival);
           break;
         }
         // A glyph request may join multiple batches. Early arrivals span rounds.
         if (signal || urls.length > 1 || glyphRequests.length) downloads ??= new RenderDownloads(signal);
         let loading: Promise<unknown>;
         if (overlap && (arrivals || (urls.length > 0 && total > 1))) {
-          arrivals ??= new Arrivals((this.ttlMs === 0 ? 1 : 32) * 1024 * 1024,
+          arrivals ??= new Arrivals((this.settings.ttlMs === 0 ? 1 : 32) * 1024 * 1024,
             url => this.snapshot.isTileDocument(url));
           loading = arrivals.wait(urls, this.glyphPattern,
             (url, cache) => this.fetch(core, url, ticket, downloads, cache),
@@ -726,7 +693,7 @@ export class WasmBackend implements Backend {
         // The URL check avoids timers for unrelated loads. The core verifies dependencies
         // again before painting, including URLs shared by a glyph range and a source.
         if (overlap && view.tiled && !prepared && core.active === 1 && w.renderer_prepare_base &&
-            (this.ttlMs === 0 ? core.uses === 1 : w.renderer_discard_base) &&
+            (this.settings.ttlMs === 0 ? core.uses === 1 : w.renderer_discard_base) &&
             (urls.length ? urls.every(url => this.glyphPattern?.test(url)) : glyphRequests.length || arrivals?.loadingGlyphs)) {
           const uses = core.uses;
           let timer: ReturnType<typeof setTimeout> | undefined;
@@ -745,7 +712,7 @@ export class WasmBackend implements Backend {
       throwIfAborted(signal);
       this.assertUsable();
       arrivals?.close();
-      const arrived = this.onArrival ?? this.onInvalidate;
+      const arrived = this.settings.onArrival ?? this.settings.onInvalidate;
       if (arrived && !view.tiled && !source.length && w.renderer_stale(core.handle)) {
         for (const url of outputText(w).split('\n')) this.follow(core, url, ticket, arrived, true);
       }
@@ -766,7 +733,7 @@ export class WasmBackend implements Backend {
       return withOutput(w, bytes => {
         const raw = update ? readUpdate(w.memory.buffer, update) : undefined;
         let out: Uint8Array<ArrayBuffer>;
-        if (this.reusePixelBuffer && !source.length) {
+        if (this.settings.reusePixelBuffer && !source.length) {
           const canPatch = raw !== undefined && raw.count >= 0 && raw.dx === 0 && raw.dy === 0
             && previous !== undefined && core.pixelBuffer?.byteLength === bytes.byteLength
             && core.pixelWidth === width;
@@ -853,7 +820,7 @@ export class WasmBackend implements Backend {
       if (this.disposed || core.retired) return;
       if (optional) this.postpone(core, key);
       if (!current()) return;
-      if (this.onError) this.onError(error);
+      if (this.settings.onError) this.settings.onError(error);
       else if (optional) console.error(error);
       else (core.backgroundErrors ??= new Map()).set(key, error);
     }).finally(() => {
@@ -890,16 +857,16 @@ export class WasmBackend implements Backend {
   }
 
   private postponed(core: Core, key: string): boolean {
-    return this.clock() < (core.retries?.get(key)?.at ?? -Infinity);
+    return this.settings.clock() < (core.retries?.get(key)?.at ?? -Infinity);
   }
 
   private postpone(core: Core, key: string): void {
-    const now = this.clock();
+    const now = this.settings.clock();
     const retries = core.retries ??= new Map();
     // Forget backoff entries that no render has asked for since; keep manual failures until retryFailed().
     for (const [old, { at }] of retries) if (Number.isFinite(at) && now - at > MAX_RETRY_MS) retries.delete(old);
     const failures = (retries.get(key)?.failures ?? 0) + 1;
-    const at = this.retryPolicy === 'manual'
+    const at = this.settings.retryPolicy === 'manual'
       ? Infinity
       : now + Math.min(MAX_RETRY_MS, 1000 * 2 ** (failures - 1));
     retries.set(key, { failures, at });
@@ -921,7 +888,7 @@ export class WasmBackend implements Backend {
         forget: () => core.pending.get(url) === created && core.pending.delete(url),
       };
       const cached = glyphs?.lookup(url);
-      const download = cached ? Promise.resolve(cached) : this.loadResource(url, controller.signal);
+      const download = cached ? Promise.resolve(cached) : this.settings.loadResource(url, controller.signal);
       created.request = download.then(async (loaded) => {
         const cancelled = () => controller.signal.aborted || brokenInstances.has(w) || this.disposed;
         // A custom loader may resolve even after its last waiter cancelled.
@@ -929,7 +896,7 @@ export class WasmBackend implements Backend {
         const bytes = resourceBytes(loaded, url);
         // A later tile may require more code points from the same range.
         if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
-        const format = bytes && this.hostImages?.format(bytes);
+        const format = bytes && this.settings.hostImages?.format(bytes);
         const losslessWebp = format === 'image/webp' && isSimpleLosslessWebp(bytes!);
         const urlBytes = encoder.encode(url);
         const wanted = format && withBytes(w, urlBytes, (ptr, len) =>
@@ -938,7 +905,7 @@ export class WasmBackend implements Backend {
             const kind = w.renderer_wants_pixels?.(target.handle, ptr, len) ?? 0;
             return (kind & 1) !== 0 || (losslessWebp && (kind & 2) !== 0);
           }));
-        const image = wanted ? await this.hostImages!.decode(bytes!, format!, controller.signal) : undefined;
+        const image = wanted ? await this.settings.hostImages!.decode(bytes!, format!, controller.signal) : undefined;
         if (cancelled()) return;
         withBytes(w, urlBytes, (urlPtr, urlLen) => {
           const providePart = w.renderer_provide_part;
@@ -976,7 +943,7 @@ export class WasmBackend implements Backend {
 
   /** Tell the host about unreadable resources, once for all cores that were given the same one. */
   private reportFailures(cores: Iterable<Core>): void {
-    const { onResourceError, wasm: w } = this;
+    const { wasm: w, settings: { onResourceError } } = this;
     if (!onResourceError || !w.renderer_take_failures) return;
     const failures = new Map<string, ResourceFailure>();
     for (const core of cores) {
@@ -1068,7 +1035,7 @@ export class WasmBackend implements Backend {
         forget: () => core.pendingGlyphs.delete(created),
         request: Promise.resolve(),
       };
-      created.request = this.loadGlyphs!(snapshot, controller.signal).then((responses) => {
+      created.request = this.settings.loadGlyphs!(snapshot, controller.signal).then((responses) => {
         if (controller.signal.aborted || brokenInstances.has(w) || this.disposed) return;
         if (!Array.isArray(responses) || responses.length !== remaining.length) {
           throw new TypeError(`loadGlyphs must return an array of length ${remaining.length}`);
@@ -1105,14 +1072,14 @@ export class WasmBackend implements Backend {
   ): Core {
     const style = this.style;
     const w = this.wasm;
-    const scope = this.shared?.acquire(w, this.clock());
+    const scope = this.settings.shared?.acquire(w, this.settings.clock());
     let handle: number;
     if (style instanceof Uint8Array) {
       handle = withBytes(w, style, (ptr, len) => create(ptr, len, ...args));
     } else {
       // A local font table belongs to just this renderer. Composed overlays
       // that could not be replayed as edits must also stay out of shared storage.
-      const reusable = this.reuseStyle && !this.snapshot.composed && !(scope && isLocalStyle(style));
+      const reusable = this.settings.reuseStyle && !this.snapshot.composed && !(scope && isLocalStyle(style));
       const cached = reusable ? cachedStyle(w, style, this.snapshot.baseLayerCount, scope?.styles) : undefined;
       const id = cached ?? compileHandle(this.wasm, style);
       // A normal failure returns zero. On a trap the whole instance is discarded
@@ -1121,17 +1088,17 @@ export class WasmBackend implements Backend {
       if (cached === undefined) this.wasm.style_free(id);
     }
     check(this.wasm, handle);
-    if (this.queryable) this.wasm.renderer_enable_feature_queries(handle);
-    if (this.ttlMs === 0 || this.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
-    if (this.loadGlyphs) w.renderer_set_external_glyphs!(handle, 1);
-    if (this.ideographs) w.renderer_set_local_ideographs!(handle, 1);
+    if (this.settings.queryable) this.wasm.renderer_enable_feature_queries(handle);
+    if (this.settings.ttlMs === 0 || this.settings.tiles !== 'lru') this.wasm.renderer_set_keep_buckets(handle, 0);
+    if (this.settings.loadGlyphs) w.renderer_set_external_glyphs!(handle, 1);
+    if (this.settings.ideographs) w.renderer_set_local_ideographs!(handle, 1);
     if (scope?.glyphs) w.renderer_set_glyph_cache(handle, scope.glyphs);
-    if (scope?.sprites && this.reuseSprites) w.renderer_set_sprite_cache(handle, scope.sprites);
+    if (scope?.sprites && this.settings.reuseSprites) w.renderer_set_sprite_cache(handle, scope.sprites);
     try {
       const editsJson = this.snapshot.replay;
       if (editsJson) check(w, withText(w, editsJson, (ptr, len) => w.renderer_apply_layer_edits(handle, ptr, len)));
       const core: Core = {
-        handle, createdAt: this.clock(), active: 0, hasExportSource: false, retired: false,
+        handle, createdAt: this.settings.clock(), active: 0, hasExportSource: false, retired: false,
         uses: 0, pending, pendingGlyphs, lastGlobalState: null,
       };
       if (this.images) this.writeImages(core, this.images);
@@ -1144,16 +1111,16 @@ export class WasmBackend implements Backend {
 
   /** Whether renders keep an expired core and update its resources in the background. */
   private get revalidates(): boolean {
-    return this.ttlMs > 0 && !!(this.onArrival ?? this.onInvalidate);
+    return this.settings.ttlMs > 0 && !!(this.settings.onArrival ?? this.settings.onInvalidate);
   }
 
   private expired(core: Core): boolean {
-    return this.clock() - core.createdAt >= this.ttlMs;
+    return this.settings.clock() - core.createdAt >= this.settings.ttlMs;
   }
 
   /** Whether the next render needs a new core. */
   private outdated(core: Core): boolean {
-    if (this.ttlMs === 0) return core.uses >= OVERLAP_RENDERS;
+    if (this.settings.ttlMs === 0) return core.uses >= OVERLAP_RENDERS;
     return !this.revalidates && this.expired(core);
   }
 
@@ -1184,10 +1151,10 @@ export class WasmBackend implements Backend {
    */
   private acquire(args: ViewArgs): Core {
     this.assertUsable();
-    this.shared?.assertOpen();
+    this.settings.shared?.assertOpen();
     if (this.core && this.revalidates && this.expired(this.core)) {
       this.wasm.renderer_expire(this.core.handle);
-      this.core.createdAt = this.clock();
+      this.core.createdAt = this.settings.clock();
     }
     if (this.core && this.outdated(this.core)) this.retire();
     let core = this.core;
@@ -1196,8 +1163,8 @@ export class WasmBackend implements Backend {
       // batches may still share downloads with an earlier, active batch.
       core = this.createCore(
         args,
-        this.ttlMs === 0 ? this.pending : new Map(),
-        this.ttlMs === 0 ? this.pendingGlyphs : new Set(),
+        this.settings.ttlMs === 0 ? this.pending : new Map(),
+        this.settings.ttlMs === 0 ? this.pendingGlyphs : new Set(),
       );
       this.core = core;
     }
@@ -1213,7 +1180,7 @@ export class WasmBackend implements Backend {
       this.wasm.renderer_reuse_projected_views!(core.handle, 0);
       core.sharingViews = false;
     }
-    if (this.ttlMs === 0 && !core.retired) {
+    if (this.settings.ttlMs === 0 && !core.retired) {
       core.retired = true;
       if (this.core === core) this.core = undefined;
     }
@@ -1221,8 +1188,8 @@ export class WasmBackend implements Backend {
       core.pixelBuffer = undefined;
       core.pixelWidth = undefined;
       this.wasm.renderer_free(core.handle);
-    } else if (this.tiles !== 'lru') {
-      this.wasm.renderer_trim_tiles(core.handle, this.tiles === 'parent' ? 1 : 0);
+    } else if (this.settings.tiles !== 'lru') {
+      this.wasm.renderer_trim_tiles(core.handle, this.settings.tiles === 'parent' ? 1 : 0);
     }
   }
 }
