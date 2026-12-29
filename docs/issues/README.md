@@ -7,7 +7,7 @@ title: Open design issues
 
 | Topic | Open question | Next check |
 | --- | --- | --- |
-| [Rendering backends](rendering-backends.md) | Which drawing operations can the CPU and terminal renderers share? | Try a Braille street map with labels before defining a recording format. |
+| [Rendering backends](rendering-backends.md) | Which drawing operations can the CPU, terminal and a possible WebGPU renderer share? | Try solid fills without a framebuffer, then draw the same geometry with WebGPU. |
 | [Interactive map roadmap](interactive-map-roadmap.md) | Which workflows can each binding support today? | Check implementation limits and evidence for the target workflow. |
 | [ADR 0004 adoption](reactivity.md) | Which guarantees need agreement before adoption? | Resolve the API boundary, validation, continuity and freshness questions. |
 | [Draft session contract](interactive-map-api.md) | Which guarantees can framework adapters rely on? | Compare submission, presentation and query behavior with [MapSession results](../measurements/map-session/README.md). |
