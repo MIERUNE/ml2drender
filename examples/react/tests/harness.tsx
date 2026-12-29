@@ -1,5 +1,6 @@
 // Page driven by map.test.ts. It counts sessions and submissions around the real renderer.
-import { createMapSession, type MapSnapshot, type StyleSpecification, type SubmitOutcome } from '@ml2drender/wasm';
+import { type MapSnapshot, type StyleSpecification, type SubmitOutcome } from '@ml2drender/wasm';
+import { createBrowserSession } from '@ml2drender/wasm/browser';
 import { Activity, memo, StrictMode, Suspense, use, useLayoutEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
@@ -54,7 +55,8 @@ let update: (state: HarnessState) => void;
 let camera: Camera;
 
 function createSession() {
-  const session = createMapSession({ immutable: true, overlayErrorPolicy: state.retain ? 'retain-last-valid' : 'reject',
+  const execution = new URLSearchParams(location.search).get('execution') as 'main' | 'worker';
+  const session = createBrowserSession({ execution, immutable: true, overlayErrorPolicy: state.retain ? 'retain-last-valid' : 'reject',
     onError() {},
     async loadResource() {
       stats.requests++;

@@ -1,8 +1,9 @@
 <script lang="ts">
   import {
-    attachMapCanvas, createMapSession, createOverlayCollector,
-    type MapSession, type SubmitOutcome, type View, type ViewportSize,
+    attachMapCanvas, createOverlayCollector,
+    type MapCanvasSession, type SubmitOutcome, type View, type ViewportSize,
   } from '@ml2drender/wasm';
+  import { createBrowserSession } from '@ml2drender/wasm/browser';
   import { flushSync, untrack } from 'svelte';
   import { createPresentedState, setMapContext, trackReactive, trackStyle, type MapProps } from './context.svelte.ts';
 
@@ -53,7 +54,7 @@
     const canvas = canvasEl;
     if (!canvas) return;
     return untrack(() => {
-      const session = (createSession ?? (() => createMapSession()))();
+      const session = (createSession ?? (() => createBrowserSession()))();
       let size: ViewportSize | undefined;
       const fullView = (): View | undefined => {
         if (!size) return undefined;
@@ -74,11 +75,11 @@
       };
 
       let retry: ReturnType<typeof setTimeout> | undefined;
-      const drawn: MapSession = {
+      const drawn: MapCanvasSession = {
         ...session,
-        async render(nowMs) {
+        async render(nowMs, hints) {
           clearTimeout(retry);
-          const frame = await session.render(nowMs);
+          const frame = await session.render(nowMs, hints);
           clearTimeout(retry);
           if (frame?.isLoading && submit === current) {
             retry = setTimeout(() => controller.scheduleDraw(), LOADING_REDRAW_MS);

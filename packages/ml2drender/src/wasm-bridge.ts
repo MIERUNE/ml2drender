@@ -336,7 +336,10 @@ export function screenCamera(w: WasmExports, handle: number, view: CoreView): Sc
     const pair = numericOutput(w, 2);
     return [pair[0], pair[1]];
   }
-  return { project: (lng, lat) => point(0, lng, lat), unproject: (x, y) => point(1, x, y) };
+  return {
+    state: { lng, lat, zoom, bearing, width, height, pixelRatio, weight },
+    project: (lng, lat) => point(0, lng, lat), unproject: (x, y) => point(1, x, y),
+  };
 }
 
 export function takeFeatureIndex(w: WasmExports, handle: number): FeatureIndex {

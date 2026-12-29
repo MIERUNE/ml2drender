@@ -32,7 +32,7 @@ const dotStyle = (x: number, color = '#70eece', id = 1): StyleSpecification => (
 const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0 };
 
 // 1. Byte-exact rendering, dirty-rect FrameUpdate preservation, Symbol sourceVersions,
-//    synchronous presentation, and async project/unproject/queryRenderedFeatures over MessageChannel.
+//    synchronous presentation and coordinates, and async queryRenderedFeatures over MessageChannel.
 {
   const { port1, port2 } = new MessageChannel();
   const direct = createMapSession({ wasm, queryable: true, cache: { ttlMs: Infinity } });
@@ -84,8 +84,9 @@ const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0
     const wMap0 = worker.presented.getSnapshot()!;
     assert.equal(wMap0.revision, wf0.revision);
     assert.equal(wMap0.sequence, wf0.sequence);
-    assert.deepEqual(await wMap0.project([0, 0]), dMap0.project([0, 0]));
-    assert.deepEqual(await wMap0.unproject([64, 32]), dMap0.unproject([64, 32]));
+    assert.deepEqual(wMap0.project([0, 0]), dMap0.project([0, 0]));
+    assert.deepEqual(wMap0.unproject([64, 32]), dMap0.unproject([64, 32]));
+    assert.deepEqual([wMap0.attributions, wMap0.isLoading], [dMap0.attributions, dMap0.isLoading]);
     const dHits0 = dMap0.queryRenderedFeatures([64, 32]);
     const wHits0 = await wMap0.queryRenderedFeatures([64, 32]);
     assert.equal(wHits0.features.length, 1);
@@ -119,9 +120,9 @@ const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0
     assert.equal(worker.present(wf2, presenter.draw), true);
     assert.ok(puts[2].dirty !== undefined, 'createCanvasPresenter should patch dirty rects across worker boundary');
 
-    // Old presented map rejects queries after replacement.
+    // An old presented map rejects queries after replacement. Its coordinates stay usable, as in a MapSession.
     await assert.rejects(() => wMap0.queryRenderedFeatures([64, 32]), /no longer active/);
-    await assert.rejects(() => wMap0.project([0, 0]), /no longer active/);
+    assert.deepEqual(wMap0.project([0, 0]), dMap0.project([0, 0]));
 
     // Stale frame cannot be presented; commit is not invoked.
     let staleCalled = false;
@@ -180,15 +181,46 @@ const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0
       assert.ok(worker.present(frame, () => {}));
       const map = worker.presented.getSnapshot()!;
       assert.deepEqual(map.view.center, moved.center);
-      const point = (await map.project(view.center))!;
+      const point = map.project(view.center)!;
       assert.ok(Math.abs(point[0] - (64 - Math.round(x))) < 1e-6);
       assert.equal((await map.queryRenderedFeatures(point)).features[0].id, 1);
       if (x > 2) assert.equal(getFrameUpdate(frame.image)?.dx, -2);
     }
     const final = (await worker.render(0))!;
     assert.ok(worker.present(final, () => {}));
-    const point = (await worker.presented.getSnapshot()!.project(view.center))!;
+    const point = worker.presented.getSnapshot()!.project(view.center)!;
     assert.ok(Math.abs(point[0] - (64 - 3.4)) < 1e-6);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// Reactive state arrives as nested proxies, which structured clone refuses. Functions still cannot be sent.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true }));
+  const worker = createWorkerSession(port1);
+  const reactive = <T extends object>(value: T): T => new Proxy(value, {
+    get(target, key) {
+      const field = Reflect.get(target, key);
+      return field && typeof field === 'object' ? reactive(field) : field;
+    },
+  });
+  try {
+    assert.equal((await worker.submit(reactive({ style: dotStyle(0), view }))).status, 'applied');
+    // Drawing makes the proxy capture later submissions instead of posting them.
+    const drawing = worker.render(0);
+    const moved = worker.submit(reactive({ style: dotStyle(0), view: { ...view, zoom: 1 } }));
+    const frame = (await drawing)!;
+    assert.equal((await moved).status, 'applied');
+    assert.ok(frame.image.data.length);
+    assert.ok(worker.present((await worker.render(0))!, () => {}));
+    const map = worker.presented.getSnapshot()!;
+    assert.equal((await map.queryRenderedFeatures(reactive([64, 32]))).features.length, 1);
+    await assert.rejects(worker.submit({ style: { ...dotStyle(0), metadata: { f() {} } }, view }), /could not be cloned/);
   } finally {
     worker.dispose();
     stop();
@@ -333,7 +365,7 @@ for (const explicit of [true, false]) {
     assert.ok(worker.presentFrame(current, () => { submitted = worker.submit(first); }));
     await submitted;
     const shown = worker.presented.getSnapshot()!;
-    assert.deepEqual(await shown.project([0, 0]), [64, 32]);
+    assert.deepEqual(shown.project([0, 0]), [64, 32]);
     assert.equal((await shown.queryRenderedFeatures([84, 32])).features.length, 1);
 
     const off = worker.presented.subscribe(map => {
@@ -400,7 +432,7 @@ for (const explicit of [true, false]) {
     const unfinished = worker.render().catch(() => {});
     const dropped = [9, 10].map(x => worker.submit(at(x)));
     worker.dispose();
-    await Promise.all(dropped.map(promise => assert.rejects(promise, /disposed/)));
+    assert.deepEqual(await Promise.all(dropped), [{ status: 'disposed' }, { status: 'disposed' }]);
     await unfinished;
   } finally {
     worker.dispose();

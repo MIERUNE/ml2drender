@@ -23,7 +23,7 @@ beforeEach(async () => {
   errors = [];
   page.on('pageerror', error => errors.push(String(error)));
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
-  await page.goto(new URL('tests/harness.html', server.resolvedUrls!.local[0]).href);
+  await page.goto(new URL(`tests/harness.html?execution=${process.env.EXECUTION ?? 'worker'}`, server.resolvedUrls!.local[0]).href);
   await color('#ffff00');
 });
 

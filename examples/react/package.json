@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/map.test.ts"
+    "test": "node --test tests/map.test.ts && EXECUTION=main node --test tests/map.test.ts"
   },
   "dependencies": {
     "@ml2drender/wasm": "workspace:*",

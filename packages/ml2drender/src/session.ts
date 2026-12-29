@@ -1,6 +1,6 @@
 import {
   type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ImageEncoder,
-  type ReadonlyView, type RenderedImage, type RenderResult, type ScreenCamera, type StyleSpecification, type View,
+  type ReadonlyView, type RenderedImage, type RenderResult, type CameraState, type ScreenCamera, type StyleSpecification, type View,
   StyleSnapshot, coreState, coreView, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, styleJson, validateState,
 } from './api.ts';
 import { capture, captureStyle, planEdits } from './snapshot.ts';
@@ -422,6 +422,13 @@ function softwareFrame(backend: ImageEncoder, input: CoreView, drawn: CoreView, 
     get image() { return pixels(); },
     async readImage() { return pixels(); },
   });
+}
+
+const cameras = new WeakMap<DisplayFrame, CameraState>();
+
+/** Lets the worker proxy answer `project` on the host without a round trip. */
+export function frameCamera(frame: DisplayFrame): CameraState | undefined {
+  return cameras.get(frame);
 }
 
 function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
@@ -862,6 +869,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         }
       }
       frames.set(frame, { camera: result.camera, query });
+      cameras.set(frame, result.camera.state);
       return frame;
     } catch (error) {
       if (active !== current || error === interruptedFrame) return undefined;
