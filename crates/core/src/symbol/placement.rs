@@ -1101,7 +1101,7 @@ impl<'a> BucketPlacer<'a> {
                 .vertical_text_box
                 .filter(|_| bucket.allow_vertical_placement && inst.num_vertical_glyph_vertices > 0);
             let modes: &[WritingMode] =
-                if vertical_box.is_some() { &bucket.writing_modes } else { &[WritingMode::Horizontal] };
+                if vertical_box.is_some() { bucket.writing_modes } else { &[WritingMode::Horizontal] };
             for &m in modes {
                 let r = match (m, vertical_box) {
                     (WritingMode::Vertical, Some(vb)) => {
@@ -1420,7 +1420,7 @@ mod tests {
             viewport_order: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
-            writing_modes: vec![],
+            writing_modes: &[],
             #[cfg(feature = "scene-capture")]
             fallback_labels: vec![],
         });
@@ -1544,7 +1544,7 @@ mod tests {
             viewport_order: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
-            writing_modes: Vec::new(),
+            writing_modes: &[],
             #[cfg(feature = "scene-capture")]
             fallback_labels: Vec::new(),
         };

@@ -166,6 +166,7 @@ impl Renderer {
                 #[cfg(feature = "scene-capture")]
                 retain_text: self.scene_capture,
             };
+            let mut layout = builder.buckets();
             let mut buckets = Vec::new();
             // A bearing filter changes bucket membership as the camera turns. Avoid
             // caching a stale selection or accumulating one bucket per angle.
@@ -191,13 +192,13 @@ impl Renderer {
                         // Prepared features have no scaled geometry. Avoid cloning
                         // retained spatial inputs or mutable export data.
                         if retain_labels && !dynamic && !src.all_layers() && !layer.needs_geometry() {
-                            let cached = map.entry((index, rt)).or_insert_with(|| builder.prepare_labels(&tf));
+                            let cached = map.entry((index, rt)).or_insert_with(|| layout.prepare_labels(&tf));
                             Some(cached.clone())
                         } else {
                             map.remove(&(index, rt))
                         }
                     });
-                    let mut bucket = builder.build(&tf, prepared);
+                    let mut bucket = layout.build(&tf, prepared);
                     bucket.glyph_layer = glyphs_resolved.then_some(index);
                     bucket
                 }));

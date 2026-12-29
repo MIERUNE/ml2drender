@@ -43,7 +43,7 @@ use quads::{
     BASELINE_OFFSET, CollisionShape, collision_box, glyph_quads, icon_quads, polygon_label_points, shaped_label_length,
 };
 
-// A tile's layout environment is fixed while its symbol bucket is built.
+// A layer's layout environment is fixed for a given overscaled zoom within one pass.
 // Resolve feature-independent inputs once, at the zoom used by each consumer.
 enum LayoutInput<'a> {
     Shared(Value),
@@ -220,22 +220,102 @@ impl Builder<'_> {
         Some(LabelText { feature, selected, text, missing_glyphs })
     }
 
-    pub fn prepare_labels(&self, tf: &TileFeatures) -> Vec<SymbolFeature> {
-        let style = LabelStyle::new(self.layer, self.ctx, &tf.tile);
-        prepare_labels(self.layer, self.ctx, tf, &style)
+    pub(crate) fn buckets(&self) -> BucketBuilder<'_> {
+        BucketBuilder { builder: self, layout: None }
+    }
+}
+
+/// One layer in one placement pass. Only missed buckets need layout. A fallback
+/// tile can change the overscaled zoom even while the camera stays put.
+pub(crate) struct BucketBuilder<'a> {
+    builder: &'a Builder<'a>,
+    layout: Option<ZoomLayout<'a>>,
+}
+
+struct ZoomLayout<'a> {
+    zoom: u8,
+    resolved: Resolved,
+    can_overlap: bool,
+    writing_modes: &'static [WritingMode],
+    text_size: SizeData,
+    icon_size: SizeData,
+    icons: IconInput<'a>,
+    labels: Option<LabelStyle>,
+    inputs: Option<LayoutInputs<'a>>,
+}
+
+// A point label has at most two distinct modes. Keep their first-occurrence
+// order without allocating and cloning a vector for each bucket.
+fn writing_modes(value: Value) -> &'static [WritingMode] {
+    use WritingMode::{Horizontal, Vertical};
+    let Value::Array(modes) = value else { return &[Horizontal] };
+    let mut modes = modes.iter().filter_map(Value::as_str).map(|m| if m == "vertical" { Vertical } else { Horizontal });
+    let first = modes.next().unwrap_or(Horizontal);
+    match (first, modes.any(|m| m != first)) {
+        (Vertical, true) => &[Vertical, Horizontal],
+        (Vertical, false) => &[Vertical],
+        (_, true) => &[Horizontal, Vertical],
+        (_, false) => &[Horizontal],
+    }
+}
+
+impl<'a> ZoomLayout<'a> {
+    fn new(builder: &Builder<'a>, tile: &RenderTile) -> Self {
+        use crate::expression::style::Layout;
+        let (layer, ctx) = (builder.layer, builder.ctx);
+        let zoom = tile.overscaled_z as f64;
+        let resolved = Resolved::new(layer, ctx, tile);
+        let can_overlap = overlap_mode(layer, ctx, tile, "text") != "never"
+            || overlap_mode(layer, ctx, tile, "icon") != "never"
+            || builder.lay(Layout::TextIgnorePlacement, None, tile).is_truthy()
+            || builder.lay(Layout::IconIgnorePlacement, None, tile).is_truthy();
+        let modes = if resolved.placement == "point" {
+            writing_modes(builder.lay(Layout::TextWritingMode, None, tile))
+        } else {
+            &[]
+        };
+        Self {
+            zoom: tile.overscaled_z,
+            resolved,
+            can_overlap,
+            writing_modes: modes,
+            text_size: SizeData::new(layer.layout(Layout::TextSize), zoom, ctx),
+            icon_size: SizeData::new(layer.layout(Layout::IconSize), zoom, ctx),
+            icons: IconInput::new(layer, ctx, tile),
+            labels: None,
+            inputs: None,
+        }
+    }
+}
+
+impl<'a> BucketBuilder<'a> {
+    fn at_zoom(&mut self, tile: &RenderTile) -> &mut ZoomLayout<'a> {
+        if self.layout.as_ref().is_some_and(|l| l.zoom != tile.overscaled_z) {
+            self.layout = None;
+        }
+        self.layout.get_or_insert_with(|| ZoomLayout::new(self.builder, tile))
     }
 
-    pub fn build(&self, tf: &TileFeatures, prepared: Option<Vec<SymbolFeature>>) -> SymbolBucket {
-        let layer = self.layer;
+    pub(crate) fn prepare_labels(&mut self, tf: &TileFeatures) -> Vec<SymbolFeature> {
+        if tf.layer.features.is_empty() {
+            return Vec::new();
+        }
+        let builder = self.builder;
+        let layout = self.at_zoom(&tf.tile);
+        let style = layout.labels.get_or_insert_with(|| LabelStyle::new(builder.layer, builder.ctx, &tf.tile));
+        prepare_labels(builder.layer, builder.ctx, tf, style)
+    }
+
+    pub(crate) fn build(&mut self, tf: &TileFeatures, prepared: Option<Vec<SymbolFeature>>) -> SymbolBucket {
+        let builder = self.builder;
         let tile = tf.tile;
-        let zoom = tile.overscaled_z as f64;
-        let tile_pixel_ratio = EXTENT / (512.0 * overscaling(&tile));
-        let res = Resolved::new(layer, self.ctx, &tile);
-        let can_overlap = overlap_mode(layer, self.ctx, &tile, "text") != "never"
-            || overlap_mode(layer, self.ctx, &tile, "icon") != "never"
-            || self.lay(crate::expression::style::Layout::TextIgnorePlacement, None, &tile).is_truthy()
-            || self.lay(crate::expression::style::Layout::IconIgnorePlacement, None, &tile).is_truthy();
+        let labels = prepared.unwrap_or_else(|| self.prepare_labels(tf));
+        let layout = self.at_zoom(&tile);
+        let res = &layout.resolved;
         let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
+        let vertical = layout.writing_modes.contains(&WritingMode::Vertical);
+        #[cfg(feature = "scene-capture")]
+        let vertical = vertical && builder.ctx.cells.is_none();
         let mut bucket = SymbolBucket {
             glyph_layer: None,
             tile,
@@ -245,48 +325,32 @@ impl Builder<'_> {
             icon: Vec::new(),
             quads: QuadArena::default(),
             line_vertices: Vec::new(),
-            text_size: SizeData::new(layer.layout(crate::expression::style::Layout::TextSize), zoom, self.ctx),
-            icon_size: SizeData::new(layer.layout(crate::expression::style::Layout::IconSize), zoom, self.ctx),
+            text_size: layout.text_size.clone(),
+            icon_size: layout.icon_size.clone(),
             sdf_icons: false,
             icons_need_linear: false,
             has_cursive_text: false,
             icons_in_text: false,
             sort_key_ranges: Vec::new(),
-            tile_pixel_ratio,
-            can_overlap,
+            tile_pixel_ratio: EXTENT / (512.0 * overscaling(&tile)),
+            can_overlap: layout.can_overlap,
             viewport_order: Default::default(),
-            sort_features_by_y: by_y && can_overlap,
-            allow_vertical_placement: false,
-            writing_modes: Vec::new(),
+            sort_features_by_y: by_y && layout.can_overlap,
+            allow_vertical_placement: vertical,
+            writing_modes: layout.writing_modes,
             #[cfg(feature = "scene-capture")]
             fallback_labels: Vec::new(),
         };
-        if res.placement == "point" {
-            let mut modes = Vec::new();
-            if let Value::Array(a) = self.lay(crate::expression::style::Layout::TextWritingMode, None, &tile) {
-                for m in a.iter().filter_map(|v| v.as_str()) {
-                    let m = if m == "vertical" { WritingMode::Vertical } else { WritingMode::Horizontal };
-                    if !modes.contains(&m) {
-                        modes.push(m);
-                    }
-                }
-            }
-            if modes.is_empty() {
-                modes.push(WritingMode::Horizontal);
-            }
-            bucket.allow_vertical_placement = modes.contains(&WritingMode::Vertical);
-            #[cfg(feature = "scene-capture")]
-            {
-                bucket.allow_vertical_placement &= self.ctx.cells.is_none();
-            }
-            bucket.writing_modes = modes;
+        if labels.is_empty() {
+            return bucket;
         }
-        let features = self.populate(&mut bucket, tf, &res, prepared);
+        let features = builder.populate(&mut bucket, tf, res, &layout.icons, labels);
         if features.is_empty() {
             return bucket;
         }
-        let inputs = LayoutInputs::new(layer, self.ctx, &tile);
-        let can_cache_shaping = inputs.can_cache_shaping(layer);
+        // Empty or fully filtered tiles do not need the per-feature layout inputs.
+        let inputs = layout.inputs.get_or_insert_with(|| LayoutInputs::new(builder.layer, builder.ctx, &tile));
+        let can_cache_shaping = inputs.can_cache_shaping(builder.layer);
         let mut shaping_cache = HashMap::default();
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
         let mut sdf_icons: Option<bool> = None;
@@ -297,23 +361,23 @@ impl Builder<'_> {
             bucket.text.reserve(features.len());
         }
         for (fi, feature) in features.iter().enumerate() {
-            self.layout_feature(
+            builder.layout_feature(
                 &mut bucket,
                 feature,
                 fi,
-                &res,
-                &inputs,
+                res,
+                inputs,
                 can_cache_shaping.then_some(&mut shaping_cache),
                 &mut compare_text,
                 &mut sdf_icons,
             );
         }
         #[cfg(feature = "scene-capture")]
-        let keep_text = self.tiled || self.retain_text;
+        let keep_text = builder.tiled || builder.retain_text;
         #[cfg(not(feature = "scene-capture"))]
-        let keep_text = self.tiled;
+        let keep_text = builder.tiled;
         #[cfg(feature = "label-reports")]
-        let keep_text = keep_text || self.ctx.keep_label_text;
+        let keep_text = keep_text || builder.ctx.keep_label_text;
         bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, keep_text)).collect();
         bucket.instances.shrink_to_fit();
         bucket.text.shrink_to_fit();
@@ -322,23 +386,24 @@ impl Builder<'_> {
         bucket.sdf_icons = sdf_icons.unwrap_or(false);
         bucket
     }
+}
 
+impl Builder<'_> {
     fn populate(
         &self,
         bucket: &mut SymbolBucket,
         tf: &TileFeatures,
         res: &Resolved,
-        prepared: Option<Vec<SymbolFeature>>,
+        icons: &IconInput,
+        mut features: Vec<SymbolFeature>,
     ) -> Vec<SymbolFeature> {
         let tile = tf.tile;
-        let icons = IconInput::new(self.layer, self.ctx, &tile);
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then(|| self.layer.layout(crate::expression::style::Layout::SymbolSortKey));
-        let mut features = prepared.unwrap_or_else(|| self.prepare_labels(tf));
         use crate::expression::style::Layout;
         let names = self.ctx.images.names();
         let lookup = |name: &str| names.contains(name);
-        let mut icon_scan = if !features.is_empty() && matches!(icons, IconInput::Dynamic(_)) && res.sort_by_key {
+        let mut icon_scan = if matches!(icons, IconInput::Dynamic(_)) && res.sort_by_key {
             let plan = self
                 .layer
                 .icon_sort_plan
@@ -1362,13 +1427,14 @@ mod tests {
             #[cfg(feature = "scene-capture")]
             retain_text: false,
         };
-        let labels = builder.prepare_labels(&tf);
+        let mut layout = builder.buckets();
+        let labels = layout.prepare_labels(&tf);
         for (label, (stack, text)) in labels.iter().zip([("Two", "east"), ("One", "WEST")]) {
             let label = label.text.as_ref().unwrap();
             assert_eq!(label.font_stack.as_ref(), stack);
             assert_eq!(label.formatted.sections[0].text, text);
         }
-        let bucket = builder.build(&tf, Some(labels));
+        let bucket = layout.build(&tf, Some(labels));
         assert_eq!(bucket.features.len(), 2);
         for (feature, (rank, name)) in bucket.features.iter().zip([(1., "pin-West"), (2., "pin-East")]) {
             assert_eq!(feature.sort_key, Some(rank));
@@ -1426,6 +1492,7 @@ mod tests {
             #[cfg(feature = "scene-capture")]
             retain_text: false,
         }
+        .buckets()
         .build(&tf, None)
     }
 
@@ -1468,6 +1535,7 @@ mod tests {
                 #[cfg(feature = "scene-capture")]
                 retain_text: false,
             }
+            .buckets()
             .build(&tf, None);
             let boxes: Vec<_> = bucket.instances.iter().map(|s| format!("{:?}", s.text_box)).collect();
             (boxes, bucket.text.len())
@@ -1560,6 +1628,7 @@ mod tests {
                 #[cfg(feature = "scene-capture")]
                 retain_text: false,
             }
+            .buckets()
             .build(&tf, None);
             assert_eq!(bucket.features.len(), 1);
             let stored = &bucket.features[0];
@@ -1574,12 +1643,24 @@ mod tests {
     }
 
     #[test]
-    fn glyph_scan_reuses_fonts_only_at_the_same_layout_zoom() {
+    fn writing_modes_keep_the_first_occurrence_of_each_direction() {
+        use WritingMode::{Horizontal, Vertical};
+        let modes = |names: &[&str]| writing_modes(Value::from_json(&serde_json::json!(names)));
+        assert_eq!(modes(&[]), &[Horizontal]);
+        assert_eq!(modes(&["vertical", "vertical"]), &[Vertical]);
+        assert_eq!(modes(&["vertical", "horizontal", "vertical"]), &[Vertical, Horizontal]);
+        assert_eq!(modes(&["horizontal", "horizontal", "vertical"]), &[Horizontal, Vertical]);
+    }
+
+    #[test]
+    fn glyph_scan_and_buckets_follow_the_layout_zoom() {
         let style = crate::style::Style::parse(serde_json::json!({
             "version": 8, "sources": {"s": {"type": "vector"}},
             "layers": [{"id":"l", "type":"symbol", "source":"s", "source-layer":"p", "layout":{
                 "text-field":["get", "name"],
                 "text-font":["step", ["zoom"], ["literal", ["Low"]], 10, ["literal", ["High"]]],
+                "text-size":["step", ["zoom"], 12, 11, 20],
+                "icon-image":["step", ["zoom"], "small", 10, "large"],
                 "text-writing-mode":["step", ["zoom"], ["literal", ["horizontal"]], 10, ["literal", ["vertical"]]]
             }}]
         }));
@@ -1588,10 +1669,24 @@ mod tests {
         let ctx = Ctx::new(&transform, &images);
         let mask = crate::render::raster::Mask::empty();
         let mut scan = GlyphScan::new(&style.layers[0], &ctx);
+        let glyphs = Glyphs::default();
+        let builder = Builder {
+            layer: &style.layers[0],
+            ctx: &ctx,
+            glyphs: &glyphs,
+            tiled: true,
+            reuse_shaping: true,
+            #[cfg(feature = "scene-capture")]
+            retain_text: false,
+        };
+        let mut layout = builder.buckets();
         let mut deps = Default::default();
         let mut fonts = Vec::new();
+        let mut preview_fonts = Vec::new();
         for (x, (overscaled_z, name)) in [(9, "A"), (9, "B"), (10, "東("), (9, "京(")].into_iter().enumerate() {
-            let tile = RenderTile { overscaled_z, wrap: 0, canonical: TileId { z: 9, x: x as u32, y: 0 } };
+            // Same layout zoom, different overscaling. Then change layout zoom and come back.
+            let z = if x == 1 { 8 } else { 9 };
+            let tile = RenderTile { overscaled_z, wrap: 0, canonical: TileId { z, x: x as u32, y: 0 } };
             let mut props = crate::expression::value::Object::default();
             props.insert("name".into(), Value::String(name.into()));
             let points = crate::mvt::Layer {
@@ -1607,7 +1702,19 @@ mod tests {
             let tf = TileFeatures { tile, layer: &points, mask: &mask, buckets: None };
             let labels = scan.collect(&tf, &mut deps).unwrap();
             fonts.push(labels[0].text.as_ref().unwrap().font_stack.clone());
+            let preview = layout.prepare_labels(&tf);
+            preview_fonts.push(preview[0].text.as_ref().unwrap().font_stack.clone());
+            let bucket = layout.build(&tf, Some(labels));
+            let high = overscaled_z == 10;
+            let icon = FeatureIcon::resolve(&ctx, if high { "large" } else { "small" }).unwrap();
+            assert_eq!(bucket.features[0].text.as_ref(), name);
+            assert_eq!(bucket.features[0].icon_hash, Some(icon.hash));
+            assert_eq!(bucket.allow_vertical_placement, high);
+            assert_eq!(bucket.tile_pixel_ratio, if z == overscaled_z { 16. } else { 8. });
+            assert_eq!(bucket.text_size.for_zoom(12.).1, if high { 20. } else { 12. });
         }
+        assert_eq!(preview_fonts, fonts);
+        assert!(Rc::ptr_eq(&preview_fonts[0], &preview_fonts[1]));
         assert!(Rc::ptr_eq(&fonts[0], &fonts[1]));
         let chars = |text: &str| text.chars().map(u32::from).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(deps["Low"], chars("AB京("));

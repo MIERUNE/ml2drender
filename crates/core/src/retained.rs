@@ -957,6 +957,7 @@ impl Renderer {
                 #[cfg(feature = "scene-capture")]
                 retain_text: false,
             };
+            let mut layout = builder.buckets();
             let dynamic =
                 layer.filter().is_some_and(|f| f.dependencies().contains(expression::analysis::Dependencies::BEARING));
             let mut buckets = Vec::new();
@@ -970,7 +971,7 @@ impl Renderer {
                     layer: l,
                     buckets: (!dynamic).then_some(tile_buckets),
                 };
-                buckets.push(tf.bucket_keyed(key, || builder.build(&tf, None)));
+                buckets.push(tf.bucket_keyed(key, || layout.build(&tf, None)));
             }
             new_total += buckets.iter().map(|b| b.instances.len()).sum::<usize>();
             if new_total > MAX_DIRTY_SYMBOL_INSTANCES {

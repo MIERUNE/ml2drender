@@ -395,7 +395,7 @@ pub struct SymbolBucket {
     /// `text-writing-mode` (point placement) includes vertical.
     pub allow_vertical_placement: bool,
     /// `text-writing-mode` in order (point placement).
-    pub writing_modes: Vec<WritingMode>,
+    pub writing_modes: &'static [WritingMode],
     /// Tile-space anchor points of labels that had no PBF/local glyphs (e.g. emoji in terminal styles).
     #[cfg(feature = "scene-capture")]
     pub fallback_labels: Vec<(P, usize)>,
