@@ -265,17 +265,29 @@ impl Fades {
                     row.iter().enumerate().all(|(index, p)| {
                         (!p.text && !p.icon)
                             || prior.next().is_some_and(|label| {
-                                Rc::ptr_eq(bucket, &label.bucket)
-                                    && index == label.index
-                                    && label.target == [p.text, p.icon]
+                                label.target == [p.text, p.icon]
                                     && label.target == [label.placement.text, label.placement.icon]
+                                    && ((Rc::ptr_eq(bucket, &label.bucket) && index == label.index)
+                                        || (hold
+                                            && bucket.tile.canonical.z != label.bucket.tile.canonical.z
+                                            && key(bucket, index, scale) == key(&label.bucket, label.index, scale)))
                             })
                     })
                 })
                 && prior.len() == 0;
             if unchanged {
-                let visible = rows.iter_mut().flatten().filter(|p| p.text || p.icon);
-                for (label, p) in history.iter_mut().zip(visible) {
+                // Hold fade targets, not the quantized anchors of a coarser tile.
+                let visible = buckets.iter().zip(rows.iter_mut()).flat_map(|(bucket, row)| {
+                    row.iter_mut()
+                        .enumerate()
+                        .filter(|(_, p)| p.text || p.icon)
+                        .map(move |(index, p)| (bucket, index, p))
+                });
+                for (label, (bucket, index, p)) in history.iter_mut().zip(visible) {
+                    if !Rc::ptr_eq(bucket, &label.bucket) {
+                        label.bucket = Rc::clone(bucket);
+                        label.index = index;
+                    }
                     label.advance(elapsed);
                     p.fade = label.placement.fade;
                     self.pending |= p.fade != Some(label.target.map(|v| u8::from(v) as f32));

@@ -197,6 +197,26 @@ fn zoom_keeps_targets_then_shortens_the_outgoing_fade() {
 }
 
 #[test]
+fn zoom_uses_the_new_tile_anchor_for_an_unchanged_icon() {
+    // The same point rounds to different screen pixels on the two source grids.
+    let style = r#"{"version":8,"sprite":"/sheet",
+        "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0.4704,0]}}},
+        "layers":[{"id":"i","type":"symbol","source":"s","layout":{"icon-image":"dot"}}]}"#;
+    let view = View { width: 128, height: 128, tiled: false, zoom: 3., ..View::tile(0, 0, 0, 512) };
+    let mut r = Renderer::new(style, view).unwrap();
+    r.provide("/sheet.json", Some(br#"{"dot":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#));
+    r.provide("/sheet.png", Some(&encode_png(&[255; 256], 8, 8).unwrap()));
+    r.render_frame(0, Some(0.)).unwrap();
+    r.set_view(View { zoom: 3.9, ..view });
+    r.render_frame(0, Some(0.25)).unwrap();
+    r.set_view(View { zoom: 4.1, ..view });
+    let (moving, _) = r.render_frame(0, Some(0.5)).unwrap();
+    let settled = r.render().unwrap();
+    assert!(settled.contains(&255));
+    assert!(moving == settled);
+}
+
+#[test]
 fn clearing_cached_pixels_does_not_restart_a_deferred_zoom_fade() {
     let (mut cached, view) = changing_icons();
     let (mut fresh, _) = changing_icons();

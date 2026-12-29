@@ -33,6 +33,14 @@ Each cell gives the mean and worst percentage of pixels where any RGB channel di
 
 After another 18 frames at zoom 15.25, both Wasm builds produced identical RGBA pixels in each run. The comparison measures agreement with GL JS under a controlled clock. It does not measure initial load time or display latency.
 
+### Japanese point labels across tile zooms
+
+With the same 60-step trajectory, a second local check replaced the map with nine GeoJSON points on a white background. The labels used 20 px black text, local sans-serif ideographs, Japanese language and `text-allow-overlap`. This isolates anchor rounding from collisions. The centers formed a 3 × 3 grid spaced by 0.0023° longitude and 0.0015° latitude, centered 0.0002° east and 0.0003° north of the replay center.
+
+From south to north, each row listed west to east was 東京, 新宿駅, 渋谷 / 上野公園, 横浜, さいたま / 品川, 千葉県, 川崎.
+
+Holding the old tile coordinates during a fade briefly displaced labels at integer zooms. When the ordered labels and their visibility match, the renderer now keeps their opacity and uses the new tile coordinates. Using the RGB threshold above, the mean / worst percentages during zoom changed from 0.016% / 0.187% to 0.004% / 0.067% at DPR 1 and from 0.034% / 0.353% to 0.035% / 0.304% at DPR 2. No pixel exceeded the threshold during the DPR 1 pan. Both Wasm builds in the table above produced identical frames for this point fixture after the fix.
+
 ## Timing
 
 With the render fixtures available as for `pnpm bench`, run `pnpm bench:continuous`. Each style has one warm-up and five measured runs with a fresh renderer per run. Each run primes the initial view before sampling 60 frames per phase at 512², DPR 1. Local resources are cached and missing Open Sans Regular and Italic stacks use Noto Sans Regular. Each JSON line contains nearest-rank wall time percentiles for renderView and the style-wide peak WASM linear memory in bytes. Worker messaging, network and screen presentation are outside the measurement.
