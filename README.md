@@ -337,6 +337,16 @@ When submitting from a reactive effect, read the token from reactive state and u
 it together with the data. A skipped source may no longer register its nested properties
 as dependencies of the effect.
 
+With the experimental `createWorkerSession` proxy, the first submission sends the source
+to the worker. Once the worker confirms it, pans and other updates with the same token
+skip copying that source across the message port. This also works during a burst of
+updates if every intervening submission keeps the source and token in the same scope.
+
+While a worker submission is pending, `presentFrame` and `present` return `false` without
+drawing. The previous display remains queryable. If a frame was skipped, the proxy
+notifies `subscribe` listeners once the submissions settle, even if the last declaration
+was rejected or unchanged. Hosts with their own draw loop can render again on that signal.
+
 #### Keep valid overlays while editing a style
 
 By default, a bad overlay rejects the entire submission. For an editor where a broken
@@ -355,7 +365,10 @@ if ('diagnostics' in result) {
 The session validates changed overlays separately and applies the resulting map in one
 revision. A scoped style or state validation error reports `code: 'invalid'` and either
 `recovery: 'retained'` (reuse that scope's last applied style, anchor and state) or
-`'omitted'` (no applied version). Overlay order follows the new declaration. An unchanged
+`'omitted'` (no compatible applied version). When a borrowed base source changes, the
+previous overlay must still be valid with the new source. For example, a circle layer
+cannot survive a switch from GeoJSON to raster under the same source ID.
+Overlay order follows the new declaration. An unchanged
 effective map returns `unchanged` with the current diagnostics. A corrected scope takes
 effect on the next valid submission. Removing a scope forgets its previous content.
 

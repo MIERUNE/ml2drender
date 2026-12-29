@@ -4,7 +4,7 @@ import {
   fitMercatorBounds, MapRenderer, transformMercatorView,
   type ClusterFeature, type MapCanvasController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult,
   type FeatureState, type InitOptions, type LayerEdit, type MapImage, type OverlayCollector, type OverlayRegistration,
-  type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View,
+  type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View, type WorkerMapSession,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
@@ -21,7 +21,9 @@ async function display(session: DisplaySession = createMapSession({ wasm })) {
 }
 
 function pick(): FeatureQueryResult | undefined {
-  const session = createMapSession({ queryable: true, wasm, overlayErrorPolicy: 'retain-last-valid' });
+  const session = createMapSession({ queryable: true, wasm, overlayErrorPolicy: 'retain-last-valid', retryPolicy: 'manual' });
+  const retried: boolean = session.retryFailed();
+  void retried;
   const displayed = session.presented.getSnapshot();
   const initial = fitMercatorBounds([170, -10, -170, 10], { width: 640, height: 480, padding: { left: 48 } });
   const moved: View = transformMercatorView(displayed?.view ?? initial, { from: [5, 8], to: [15, 9] });
@@ -227,7 +229,7 @@ function collectedOverlays() {
 }
 void collectedOverlays;
 
-function browserHost(canvas: HTMLCanvasElement) {
+function browserHost(canvas: HTMLCanvasElement, worker?: WorkerMapSession) {
   const session = createMapSession({ wasm });
   const presenter: CanvasPresenter = createCanvasPresenter(canvas);
   const controller: MapCanvasController = attachMapCanvas(session, canvas, {
@@ -235,6 +237,15 @@ function browserHost(canvas: HTMLCanvasElement) {
     onViewChange(next) { void next.zoom; },
     onResize(size) { void size.pixelRatio; },
   });
+  if (worker) {
+    const wm = worker.presented.getSnapshot();
+    const s: Promise<SourceQueryResult> | undefined = wm?.querySourceFeatures('pts');
+    const z: Promise<number> | undefined = wm?.getClusterExpansionZoom('clusters', 1);
+    const c: Promise<ClusterFeature[]> | undefined = wm?.getClusterChildren('clusters', 1);
+    const l: Promise<ClusterFeature[]> | undefined = wm?.getClusterLeaves('clusters', 1, { limit: Infinity });
+    const r: Promise<boolean> = worker.retryFailed();
+    void [s, z, c, l, r];
+  }
   controller.scheduleDraw();
   controller.dispose();
   presenter.dispose();
