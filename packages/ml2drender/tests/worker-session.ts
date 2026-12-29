@@ -423,4 +423,153 @@ for (const explicit of [true, false]) {
   }
 }
 
+// 5. Source queries, cluster inspection, stale-frame rejection, and retryFailed() over MessageChannel.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, queryable: true, cache: { ttlMs: Infinity } }));
+  const worker = createWorkerSession(port1);
+  try {
+    const style: StyleSpecification = {
+      version: 8,
+      sources: {
+        clusters: {
+          type: 'geojson',
+          cluster: true,
+          clusterMaxZoom: 14,
+          clusterRadius: 50,
+          clusterProperties: { sum: ['+', ['get', 'w']] },
+          data: {
+            type: 'FeatureCollection',
+            features: [
+              { type: 'Feature', id: 1, properties: { w: 2 }, geometry: { type: 'Point', coordinates: [0, 0] } },
+              { type: 'Feature', id: 2, properties: { w: 3 }, geometry: { type: 'Point', coordinates: [0.01, 0] } },
+              { type: 'Feature', id: 3, properties: { w: 5 }, geometry: { type: 'Point', coordinates: [1, 0] } },
+            ],
+          },
+        },
+      },
+      layers: [{ id: 'c', type: 'circle', source: 'clusters', layout: { visibility: 'none' } }],
+    };
+    const overlay = {
+      scope: 'search',
+      style: {
+        sources: {
+          pts: {
+            type: 'geojson' as const,
+            data: {
+              type: 'FeatureCollection' as const,
+              features: [
+                { type: 'Feature' as const, id: 10, properties: { ok: false }, geometry: { type: 'Point' as const, coordinates: [0, 0] } },
+                { type: 'Feature' as const, id: 11, properties: { ok: true }, geometry: { type: 'Point' as const, coordinates: [2, 0] } },
+              ],
+            },
+          },
+        },
+        layers: [{ id: 'dots', type: 'circle' as const, source: 'pts', filter: ['==', ['get', 'ok'], true] as const }],
+      },
+    };
+    const wide = { center: [0, 0] as [number, number], zoom: 0, width: 128, height: 128 };
+    await worker.submit({ style, overlays: [overlay], view: wide });
+    const f1 = (await worker.render())!;
+    assert.equal(worker.presentFrame(f1, () => {}), true);
+    const map1 = worker.presented.getSnapshot()!;
+
+    const srcBase = await map1.querySourceFeatures('clusters');
+    assert.equal(srcBase.features.length, 1);
+    assert.equal(srcBase.features[0].properties.point_count, 3);
+    assert.equal(srcBase.features[0].properties.sum, 10);
+    const clusterId = Number(srcBase.features[0].properties.cluster_id);
+
+    const expZoom = await map1.getClusterExpansionZoom('clusters', clusterId);
+    assert.ok(Number.isInteger(expZoom) && expZoom > 0 && expZoom <= 15);
+    const children = await map1.getClusterChildren('clusters', clusterId);
+    assert.equal(children.length, 2);
+    const allLeaves = await map1.getClusterLeaves('clusters', clusterId, { limit: Infinity });
+    assert.equal(allLeaves.length, 3);
+    const page = await map1.getClusterLeaves('clusters', clusterId, { limit: 2, offset: 1 });
+    assert.deepEqual(page.map(f => f.id), allLeaves.slice(1, 3).map(f => f.id));
+
+    const ovHits = await map1.querySourceFeatures({ scope: 'search', id: 'pts' }, { filter: ['==', ['get', 'ok'], false] });
+    assert.deepEqual(ovHits.features.map(f => [f.scope, f.source, f.id]), [['search', 'pts', 10]]);
+
+    // Presenting a newer frame retires the old WorkerPresentedMap across all source/cluster RPCs.
+    await worker.submit({ style: { version: 8, sources: {}, layers: [] }, view: wide });
+    const f2 = (await worker.render())!;
+    assert.equal(worker.presentFrame(f2, () => {}), true);
+    await assert.rejects(() => map1.querySourceFeatures('clusters'), /no longer active/);
+    await assert.rejects(() => map1.getClusterExpansionZoom('clusters', clusterId), /no longer active/);
+    await assert.rejects(() => map1.getClusterChildren('clusters', clusterId), /no longer active/);
+    await assert.rejects(() => map1.getClusterLeaves('clusters', clusterId), /no longer active/);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+{
+  // Worker retryFailed() recovers a manual-retry progressive session without a camera gesture.
+  const seed = createMapSession({ wasm });
+  await seed.submit({
+    view: { center: [0, 0], zoom: 0, width: 64, height: 64 },
+    style: { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#00ff00' } }] },
+  });
+  const tilePng = await (await seed.render())!.image.toPng();
+  seed.dispose();
+
+  const { port1, port2 } = new MessageChannel();
+  let attempts = 0;
+  const errors: unknown[] = [];
+  const stop = serveWorkerSession(port2, ({ loadResource, onError }) =>
+    createMapSession({ wasm, progressive: true, retryPolicy: 'manual', loadResource, onError }),
+  );
+  const worker = createWorkerSession(port1, {
+    onError: e => errors.push(e),
+    loadResource: async () => {
+      attempts++;
+      if (attempts === 1) throw new Error('worker-503');
+      return tilePng;
+    },
+  });
+  let invalidations = 0;
+  worker.subscribe(() => { invalidations++; });
+  try {
+    const raster: StyleSpecification = {
+      version: 8,
+      sources: { r: { type: 'raster', tiles: ['w/{z}/{x}/{y}'], tileSize: 512 } },
+      layers: [{ id: 'r', type: 'raster', source: 'r', paint: { 'raster-fade-duration': 0 } }],
+    };
+    await worker.submit({ style: raster, view: { center: [0, 0], zoom: 0, width: 64, height: 64 } });
+    const f0 = (await worker.render())!;
+    assert.equal(f0.isLoading, true);
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    assert.equal(attempts, 1);
+    assert.equal(errors.length, 1);
+
+    // Manual policy does not retry on render alone.
+    await worker.render();
+    assert.equal(attempts, 1);
+
+    // retryFailed() clears failure state once, coalesces the second call, and notifies.
+    const before = invalidations;
+    assert.equal(await worker.retryFailed(), true);
+    assert.equal(await worker.retryFailed(), false);
+    assert.ok(invalidations >= before + 1);
+    await worker.render();
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    assert.equal(attempts, 2);
+    const fDone = (await worker.render())!;
+    assert.equal(fDone.isLoading, false);
+    assert.equal(await worker.retryFailed(), false);
+    worker.dispose();
+    assert.equal(await worker.retryFailed(), false);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
 console.log('ok: worker-session');

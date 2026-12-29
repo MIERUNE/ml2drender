@@ -4,7 +4,7 @@ import {
   fitMercatorBounds, MapRenderer, transformMercatorView,
   type ClusterFeature, type MapCanvasController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult,
   type FeatureState, type InitOptions, type LayerEdit, type MapImage, type OverlayCollector, type OverlayRegistration,
-  type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View,
+  type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View, type WorkerMapSession,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
@@ -229,7 +229,7 @@ function collectedOverlays() {
 }
 void collectedOverlays;
 
-function browserHost(canvas: HTMLCanvasElement) {
+function browserHost(canvas: HTMLCanvasElement, worker?: WorkerMapSession) {
   const session = createMapSession({ wasm });
   const presenter: CanvasPresenter = createCanvasPresenter(canvas);
   const controller: MapCanvasController = attachMapCanvas(session, canvas, {
@@ -237,6 +237,15 @@ function browserHost(canvas: HTMLCanvasElement) {
     onViewChange(next) { void next.zoom; },
     onResize(size) { void size.pixelRatio; },
   });
+  if (worker) {
+    const wm = worker.presented.getSnapshot();
+    const s: Promise<SourceQueryResult> | undefined = wm?.querySourceFeatures('pts');
+    const z: Promise<number> | undefined = wm?.getClusterExpansionZoom('clusters', 1);
+    const c: Promise<ClusterFeature[]> | undefined = wm?.getClusterChildren('clusters', 1);
+    const l: Promise<ClusterFeature[]> | undefined = wm?.getClusterLeaves('clusters', 1, { limit: Infinity });
+    const r: Promise<boolean> = worker.retryFailed();
+    void [s, z, c, l, r];
+  }
   controller.scheduleDraw();
   controller.dispose();
   presenter.dispose();

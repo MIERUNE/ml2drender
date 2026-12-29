@@ -32,7 +32,7 @@ Resolve each question by checking the promised behavior or narrowing the ADR exp
 
 ## Checks before acceptance
 
-- **Symbol fade continuity across `setStyle` (`#345` remainder)**: `set_compiled_style` preserves paint transitions and raster fades when layer and source identity survive, but still drops active `symbol::fade::Fades`. Next check: preserve symbol fades across `setStyle` without leaking stale placement boxes into `FeatureIndex`, and replay interrupted symbol fades against a warm session.
+- **Symbol fade continuity across `setStyle` (`#345` remainder — implemented in `#547`)**: `set_compiled_style` now preserves compatible `symbol::fade::Fades` via `Fades::remap` when sprite, glyph, projection, source and symbol layout compatibility hold, retiring fades on incompatible changes and always calling `invalidate_frame()` so stale placement boxes never leak into `FeatureIndex` (`set_style_preserves_compatible_symbol_fades_without_stale_queries`).
 - **Session validation (#347).** Keep root extensions such as `id` admissible. Check the [scope-specific policy](renderer-cooperation-and-roadmap.md#decide-which-findings-block-publication) for nested fields and unsupported source types in both bindings.
 
 The session changes in #345, #347 and #348 addressed partial delivery, strict validation and in-place refresh. Test cache expiry with a controlled cache clock while holding animation time fixed. Advancing animation time alone must leave cache freshness schedules unchanged.
