@@ -152,7 +152,7 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `shared.preloadGlyphs(glyphs, { font, codepoints }, pbf)` | | Add characters to a cache from `createCache()` before text needs them. Choose the set yourself, such as those that earlier draws of the area used. Those absent from the PBF count as missing from the font. |
 | `cache.reuseSprites` | `true` | Wasm only, with `cache.shared`. Set `false` when the loader serves request-specific images under a fixed sprite URL. |
 | `overlapGlyphs` | `false` | Wasm only. In blocking draws, start glyph requests while slower sources are loading. With `onInvalidate`, start dependent tile and glyph requests between draws. The browser demo enables this. Progressive `MapSession` views do this automatically. |
-| `localIdeographFontFamily` | `false` | Wasm only. Pass a CSS font family such as `'sans-serif'` to draw Chinese, Japanese and Korean characters with the device's fonts, as GL JS does by default. The browser demo enables this. It avoids most glyph requests on such maps, but the picture depends on the device. Hosts without `OffscreenCanvas` keep downloading. |
+| `localIdeographFontFamily` | `false` (sessions: `'sans-serif'`) | Wasm only. A CSS font family to draw Chinese, Japanese and Korean characters with the device's fonts, as GL JS does by default. Sessions with `loadGlyphs` default to `false`. Pass `false` to always use the style's glyphs. It avoids most glyph requests on such maps, but the picture depends on the device. Hosts without `OffscreenCanvas` keep downloading. |
 | `localIdeographLang` | page or browser language | Language tag for regional shapes of those characters, such as `'ja'`. |
 | `loadGlyphs` | none | Wasm only. `(requests, signal)` receives the missing characters of a draw as `{ font, codepoints }[]` and returns one glyph PBF (or `null`) for each, in the same order. Without it, glyphs come from `loadResource` in ranges of 256 characters. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. At zero TTL, only explicitly shared glyphs and sprite sheets can survive the last render among downloaded resources. |
@@ -318,9 +318,9 @@ which can still have the size from before a resize. Leave out `onViewChange` for
 Set `pixelPan: true` in `attachMapCanvas` to reuse pixels during north-up Mercator drags and inertia.
 The application still receives the exact requested view. While moving, the displayed center can differ
 by up to half an output pixel per axis. Use the presented map for picking and projection. The controller
-redraws at the exact center when motion ends. If every symbol layer is above the vector layers,
+redraws at the exact center when motion ends. If every symbol layer shown at the zoom is above the vector layers,
 the renderer can reuse one extra RGBA image (up to 64 MiB) and rebuild the picking index for
-the displayed view. Styles with geometry above symbols keep the exact center throughout the drag.
+the displayed view. Styles with geometry above visible symbols keep the exact center throughout the drag.
 So do images larger than 16,777,216 output pixels, such as 3840 × 2160 CSS pixels at a pixel ratio of 2.
 See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
 
@@ -346,6 +346,14 @@ With the experimental `createWorkerSession` proxy, the first submission sends th
 to the worker. Once the worker confirms it, pans and other updates with the same token
 skip copying that source across the message port. This also works during a burst of
 updates if every intervening submission keeps the source and token in the same scope.
+
+For immutable snapshots, pass `{ immutable: true }` to `createWorkerSession` to skip
+transferring unchanged top-level branches. The proxy also matches each overlay's
+`featureState` array by reference within its `scope`, even if components rebuild or
+reorder the overlays. Keep the array when only the view changes. Replace it and any
+changed entries when the selection changes. Set `immutable: true` on the worker's
+`createMapSession` as well to skip scanning reused arrays. Leave both options off
+if you edit data in place.
 
 While a worker submission is pending, `presentFrame` and `present` return `false` without
 drawing. The previous display remains queryable. If a frame was skipped, the proxy

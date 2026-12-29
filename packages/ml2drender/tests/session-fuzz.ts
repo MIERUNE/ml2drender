@@ -1,9 +1,13 @@
-// Differential fuzzing: a long-lived session must match a new session given the same declaration.
+// Differential fuzzing: a long-lived session, and one behind a message port, must match a new session given the same
+// declaration. The long-lived ones also get source versions, bursts of submissions and a display to patch.
 // Run: FUZZ_SEED=1 FUZZ_STEPS=2000 node tests/session-fuzz.ts (after `pnpm build:wasm`).
 import { deepEqual, equal, ok } from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { setImmediate } from 'node:timers/promises';
+import {
+  createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession, type MapSession, type RenderedImage, type SubmitOutcome,
+} from '../src/index.ts';
 import { randomInt } from './fuzz-random.ts';
-import { createMapSession } from '../src/index.ts';
 
 const seed = Number(process.env.FUZZ_SEED ?? 1);
 const steps = Number(process.env.FUZZ_STEPS ?? 2000);
@@ -17,7 +21,19 @@ const some = <T>(values: readonly T[], n: number): T[] => values.filter(() => !c
 const wasm = await WebAssembly.compile(await readFile(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 // Every reading moves the clock past the TTL now and then, so sources are refreshed in place.
 let now = 0;
-const open = () => createMapSession({ wasm, loadResource: async () => null, cache: { ttlMs: 10, clock: () => (now += 7) }, progressive: false });
+const open = (options: { queryable: boolean; reusePixelBuffer?: boolean }) => createMapSession({
+  wasm, loadResource: async () => null, cache: { ttlMs: 10, clock: () => (now += 7) }, progressive: false, ...options,
+});
+
+/** A session behind a message port, as in a worker. */
+function openWorker(queryable: boolean) {
+  const { port1, port2 } = new MessageChannel();
+  // A reused buffer must stay with the worker, so frames are copied then.
+  const reusePixelBuffer = chance(2);
+  const stop = serveWorkerSession(port2, () => open({ queryable, reusePixelBuffer }), { transfer: !reusePixelBuffer });
+  const session = createWorkerSession(port1, { onError: error => { throw error; } });
+  return { session, close() { session.dispose(); stop(); port1.close(); port2.close(); } };
+}
 
 type Json = any;
 const baseLayers = ['l1', 'l2', '@l3', 'l4'];
@@ -110,24 +126,127 @@ function change(previous: Json): Json {
   return next;
 }
 
+const tokens = new Map<string, string | number | symbol>();
+let nextToken = 0;
+/** Equal tokens promise equal content. A new token for unchanged content, or none at all, is fine too. */
+function versions(sources: Json): Json {
+  const entries = Object.entries(sources).filter(() => !chance(5)).map(([id, value]) => {
+    const key = JSON.stringify([id, value]);
+    let token = tokens.get(key);
+    if (token === undefined || chance(8)) {
+      const n = ++nextToken;
+      tokens.set(key, token = pick([n, `${n}`, Symbol(n)]));
+    }
+    return [id, token];
+  });
+  return entries.length ? { sourceVersions: Object.fromEntries(entries) } : {};
+}
+const versioned = (next: Json): Json => ({
+  ...next,
+  ...versions(next.style.sources),
+  ...(next.overlays && { overlays: next.overlays.map((o: Json) => ({ ...o, ...versions(o.style.sources) })) }),
+});
+
+/** What a canvas shows if it copies only the reported changes whenever it can. */
+class Display {
+  pixels = new Uint8ClampedArray();
+  width = 0;
+  token?: symbol;
+  patches = 0;
+
+  draw = (image: RenderedImage): void => {
+    const { data, width } = image;
+    const update = getFrameUpdate(image);
+    if (update?.previous && update.previous === this.token && this.width === width && this.pixels.length === data.length) {
+      this.patches++;
+      const old = this.pixels;
+      if (update.dx || update.dy) {
+        this.pixels = new Uint8ClampedArray(data.length);
+        for (let p = 0; p < data.length / 4; p++) {
+          const x = p % width - update.dx, y = Math.floor(p / width) - update.dy;
+          if (x >= 0 && x < width && y >= 0 && y < image.height) this.pixels.set(old.subarray((y * width + x) * 4, (y * width + x) * 4 + 4), p * 4);
+        }
+      }
+      for (let i = 0; i < update.rects.length; i += 4) {
+        const [x0, y0, x1, y1] = update.rects.subarray(i, i + 4);
+        for (let y = y0!; y < y1!; y++) this.pixels.set(data.subarray((y * width + x0!) * 4, (y * width + x1!) * 4), (y * width + x0!) * 4);
+      }
+    } else {
+      this.pixels = data.slice();
+    }
+    this.width = width;
+    this.token = update?.token;
+  };
+}
+
+/** Wait for `gaps[i]` turns of the event loop before submission `i`, so some outcomes arrive in between. */
+async function submitAll(session: Pick<MapSession, 'submit'>, declarations: Json[], gaps: number[]): Promise<SubmitOutcome[]> {
+  const outcomes: Promise<SubmitOutcome>[] = [];
+  for (const [i, declaration] of declarations.entries()) {
+    for (let n = i && gaps[i]!; n > 0; n--) await setImmediate();
+    outcomes.push(session.submit(declaration));
+  }
+  return Promise.all(outcomes);
+}
+
 const accepted = (status: string) => status === 'applied' || status === 'unchanged';
-let drawn = 0;
+let drawn = 0, bursts = 0, patches = 0;
 for (let step = 0; step < steps;) {
-  const live = open();
+  const queryable = chance(2);
+  const live = open({ queryable });
+  const { session: worker, close } = openWorker(queryable);
+  const displays = [new Display(), new Display()];
   let current: Json;
   let next = declaration();
   for (let i = 0; i < 12 && step < steps; i++, step++) {
-    const fresh = open();
+    const fresh = open({ queryable });
+    // The last submission of a burst decides, unless it is rejected.
+    const burst = [next];
+    while (chance(5)) burst.push(change(burst.at(-1)));
     try {
-      const [actual, expected] = [await live.submit(next), await fresh.submit(next)];
-      equal(accepted(actual.status), accepted(expected.status), `status: ${actual.status}, new session: ${expected.status}`);
-      if (accepted(actual.status)) {
-        deepEqual((await live.render()).image.data, (await fresh.render()).image.data, 'pixels differ from a new session');
+      const sent = burst.map(versioned);
+      const gaps = burst.map(() => int(3));
+      const [lives, workers, expected] = await Promise.all([
+        submitAll(live, sent, gaps), submitAll(worker, sent, gaps), fresh.submit(burst.at(-1)),
+      ]);
+      for (const [name, outcomes] of [['live', lives], ['worker', workers]] as const) {
+        const { status } = outcomes.at(-1)!;
+        equal(accepted(status), accepted(expected.status), `${name} status: ${status}, new session: ${expected.status}`);
+      }
+      // How many declarations of a burst are applied depends on timing, and so do later revision numbers.
+      const outcome = ({ revision, ...rest }: Json) => rest;
+      if (burst.length === 1) deepEqual(workers.map(outcome), lives.map(outcome), 'outcomes differ behind a port');
+      else bursts++;
+      if (accepted(expected.status)) {
+        current = burst.at(-1);
+        const frames = await Promise.all([live.render(), worker.render(), fresh.render()]);
+        const image = frames[2]!.image;
+        for (const [n, name] of ['live', 'worker'].entries()) {
+          deepEqual(frames[n]!.image.data, image.data, `${name} pixels differ from a new session`);
+        }
         drawn++;
-        current = next;
+        // A host can skip a frame. The next one must not patch over the gap.
+        if (!chance(5)) {
+          ok(fresh.present(frames[2]!, () => {}) && live.present(frames[0]!, displays[0]!.draw) && worker.present(frames[1]!, displays[1]!.draw));
+          for (const display of displays) deepEqual(display.pixels, image.data, 'a patched display differs from the frame');
+          const [a, b, c] = [live, worker, fresh].map(s => s.presented.getSnapshot()!) as [Json, Json, Json];
+          const point = [int(48), int(32)];
+          const position = c.unproject(point);
+          deepEqual([a.unproject(point), await b.unproject(point)], [position, position], 'positions differ');
+          if (queryable) {
+            const hits = c.queryRenderedFeatures().features;
+            deepEqual(a.queryRenderedFeatures().features, hits, 'live hits differ from a new session');
+            deepEqual((await b.queryRenderedFeatures()).features, hits, 'worker hits differ from a new session');
+          }
+        }
+      } else if (burst.length > 1) {
+        // An earlier submission of the burst may have been applied instead.
+        const last = lives.findLastIndex(o => accepted(o.status));
+        equal(workers.findLastIndex(o => accepted(o.status)), last, 'sessions fell back to different submissions');
+        if (last >= 0) current = burst[last];
       }
     } catch (error) {
-      console.error(`FUZZ_SEED=${seed}, step ${step}\ncurrent: ${JSON.stringify(current)}\nnext: ${JSON.stringify(next)}`);
+      console.error(`FUZZ_SEED=${seed}, step ${step}\ncurrent: ${JSON.stringify(current)}\nnext: ${burst.map(d => JSON.stringify(d)).join('\nthen: ')}`);
       throw error;
     } finally {
       fresh.dispose();
@@ -135,8 +254,11 @@ for (let step = 0; step < steps;) {
     // A rejected declaration leaves the session as it was, so continue from the last accepted one.
     next = current ? change(current) : declaration();
   }
+  for (const display of displays) patches += display.patches;
   live.dispose();
+  close();
 }
 // A generator that is always rejected would pass without checking anything.
 ok(drawn > steps / 10, `only ${drawn} of ${steps} declarations were drawn`);
-console.log(`ok: ${steps} declarations (${drawn} drawn), seed ${seed}`);
+ok(steps < 1000 || (bursts && patches), 'no burst or patched display');
+console.log(`ok: ${steps} declarations (${drawn} drawn, ${bursts} bursts, ${patches} patched displays), seed ${seed}`);

@@ -12,21 +12,34 @@ const GAUSS_COEF: f32 = 0.398_942_3;
 const ZERO: f32 = 1.0 / 255.0 / 16.0;
 
 /// Round to the nearest half float (ties to even), as an RGBA16F attachment stores it.
+#[inline(always)]
 fn f16(x: f32) -> f32 {
-    let a = x.abs();
-    if !a.is_finite() || a >= 65520.0 {
-        return if x.is_nan() { x } else { f32::INFINITY.copysign(x) };
+    let bits = x.to_bits();
+    let sign = bits & 0x8000_0000;
+    let abs = bits & 0x7fff_ffff;
+    // 65520.0 (0x477f_f000) is the exact midpoint above max finite f16 (65504.0), rounding to inf.
+    if abs >= 0x477f_f000 {
+        return if abs > 0x7f80_0000 { x } else { f32::from_bits(sign | 0x7f80_0000) };
     }
-    let step = if a < 2f32.powi(-14) { 2f32.powi(-24) } else { 2f32.powi(a.log2().floor() as i32 - 10) };
-    (x / step).round_ties_even() * step
+    // Normal f16 range (`>= 2^-14`): round the bottom 13 mantissa bits with ties-to-even.
+    if abs >= 0x3880_0000 {
+        let rounded = abs + 0x0000_0fff + ((abs >> 13) & 1);
+        return f32::from_bits(sign | (rounded & !0x0000_1fff));
+    }
+    // Subnormal f16 range (`< 2^-14`, step `2^-24`): adding 0.5 aligns 1 ULP to `2^-24`
+    // so IEEE-754 hardware rounding performs exact ties-to-even quantization.
+    let a = f32::from_bits(abs);
+    let r = (a + 0.5_f32) - 0.5_f32;
+    f32::from_bits(sign | r.to_bits())
 }
 
 /// The `heatmap-color` ramp: 256 texels over `heatmap-density` 0..1 (`renderColorRamp`),
 /// pre-normalized to `[0.0, 1.0]` per channel.
 fn color_ramp(layer: &Layer, ctx: &Ctx) -> [[f32; 4]; 256] {
     let prop = layer.paint(Paint::HeatmapColor);
+    let base = ctx.eval_context(ctx.transform.zoom);
     std::array::from_fn(|i| {
-        let g = ctx.eval_context(ctx.transform.zoom).with_heatmap_density(i as f64 / 255.0);
+        let g = base.clone().with_heatmap_density(i as f64 / 255.0);
         match prop.evaluate_color(&g) {
             Some(c) => ramp_texel(&c).map(|v| v as f32 / 255.0),
             None => [0.0; 4],
@@ -88,10 +101,10 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
             }
             let radius = tile_radius.unwrap_or_else(|| radius(Some(f)));
             for p in tf.points_in_tile(f.index) {
-                if density.is_empty() {
-                    density.resize(w4 * h4, 0.0);
-                }
                 if let Some(warp) = globe_warp {
+                    if density.is_empty() {
+                        density.resize(w4 * h4, 0.0);
+                    }
                     // GL JS `heatmap.vertex.glsl` (`GLOBE`) + `CircleBucket` (`granularity = 3`: `[0, 2, 5, 7]/7*2-1`),
                     // clipped in clip space against the globe horizon plane (`clip_d >= 0`).
                     let wp = to_world(p);
@@ -190,6 +203,16 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
                     };
                     [d[0] * sx, d[1] * sy]
                 });
+                let min_x = pos[0][0].min(pos[1][0]).min(pos[2][0]).min(pos[3][0]);
+                let max_x = pos[0][0].max(pos[1][0]).max(pos[2][0]).max(pos[3][0]);
+                let min_y = pos[0][1].min(pos[1][1]).min(pos[2][1]).min(pos[3][1]);
+                let max_y = pos[0][1].max(pos[1][1]).max(pos[2][1]).max(pos[3][1]);
+                if max_x < 0.0 || min_x >= w4 as f64 || max_y < 0.0 || min_y >= h4 as f64 {
+                    continue;
+                }
+                if density.is_empty() {
+                    density.resize(w4 * h4, 0.0);
+                }
                 let vary = corners.map(|e| [e[0] * s, e[1] * s]);
                 for tri in [[0, 3, 1], [0, 2, 3]] {
                     raster::for_each_pixel(w4, h4, tri.map(|i| pos[i]), |x, y, b| {
@@ -386,9 +409,35 @@ mod tests {
 
     #[test]
     fn half_float_rounding() {
+        fn reference(x: f32) -> f32 {
+            let a = x.abs();
+            if !a.is_finite() || a >= 65520.0 {
+                return if x.is_nan() { x } else { f32::INFINITY.copysign(x) };
+            }
+            let step = if a < 2f32.powi(-14) { 2f32.powi(-24) } else { 2f32.powi(a.log2().floor() as i32 - 10) };
+            (x / step).round_ties_even() * step
+        }
         assert_eq!(f16(1.0), 1.0);
         assert_eq!(f16(1.0 + 1.0 / 4096.0), 1.0);
         assert_eq!(f16(1.0 + 3.0 / 2048.0), 1.0 + 2.0 / 1024.0);
         assert_eq!(f16(1e-9), 0.0);
+        assert!(f16(f32::NAN).is_nan());
+        for v in [0.0f32, -0.0, f32::INFINITY, f32::NEG_INFINITY, 65504.0, 65520.0, 65536.0] {
+            assert_eq!(f16(v).to_bits(), reference(v).to_bits(), "{v}");
+        }
+        for exp in -25i32..16 {
+            let base = 2.0f32.powi(exp);
+            for m in [0u32, 1, 2, 3, 511, 512, 1022, 1023] {
+                let b = (base * (1.0 + m as f32 / 1024.0)).to_bits();
+                for delta in [-0x2000i32, -0x1001, -0x1000, -0x0fff, -1, 0, 1, 0x0fff, 0x1000, 0x1001, 0x2000] {
+                    let Some(nb) = b.checked_add_signed(delta) else { continue };
+                    if nb <= 0x7fff_ffff {
+                        let v = f32::from_bits(nb);
+                        assert_eq!(f16(v).to_bits(), reference(v).to_bits(), "v={v} ({nb:#x})");
+                        assert_eq!(f16(-v).to_bits(), reference(-v).to_bits(), "v=-{v} ({nb:#x})");
+                    }
+                }
+            }
+        }
     }
 }

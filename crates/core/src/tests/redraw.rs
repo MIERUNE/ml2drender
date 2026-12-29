@@ -2165,6 +2165,52 @@ fn queryable_pixel_pan_rebuilds_hits_across_tile_boundaries() {
     assert!(reused >= 6);
 }
 
+/// Liberty and Bright draw road arrows below bridges and buildings, but only from z16.
+#[test]
+fn pixel_pan_ignores_hidden_symbols_once_they_faded_out() {
+    let style = serde_json::json!({
+        "version": 8,
+        "sources": {"points": {"type": "geojson", "data": {"type": "Point", "coordinates": [0, 0]}}},
+        "layers": [
+            {"id": "bg", "type": "background", "paint": {"background-color": "white"}},
+            {"id": "arrow", "type": "symbol", "source": "points", "minzoom": 8.5,
+                "layout": {"icon-image": "pin", "icon-allow-overlap": true}},
+            {"id": "dot", "type": "circle", "source": "points", "paint": {"circle-radius": 3, "circle-color": "blue"}},
+            {"id": "top", "type": "symbol", "source": "points",
+                "layout": {"icon-image": "pin", "icon-offset": [0, 16], "icon-allow-overlap": true}}
+        ]
+    })
+    .to_string();
+    let make = || {
+        let mut r = Renderer::new(&style, View { zoom: 9.0, ..symbol_pan_view(0., 0.) }).unwrap();
+        r.add_image("pin", &encode_png(&[255, 0, 0, 255].repeat(64), 8, 8).unwrap(), 1.0, false).unwrap();
+        r
+    };
+    let (mut r, mut reference) = (make(), make());
+    let origin = symbol_pan_view(0., 0.);
+    let mut reused = Vec::new();
+    for i in 0..12 {
+        let time = Some(i as f64 * 40.);
+        for r in [&mut r, &mut reference] {
+            if i == 0 {
+                r.set_view(View { zoom: 9.0, ..origin });
+            } else {
+                r.set_pixel_pan(symbol_pan_view(i as f64, 0.), origin.center, [2 * i, 0]);
+            }
+        }
+        // Keep the reference's fade history, but force a full redraw.
+        reference.kept = Default::default();
+        reused.push(r.kept.pan().is_some_and(|b| !b.pixels.is_empty()));
+        let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
+        let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
+        assert_eq!(pending, fading);
+        assert!(pixels == expected, "pan step {i}");
+    }
+    // The arrow fades out for 180 ms below the dot, then only the top icon remains.
+    assert!(!reused[..6].contains(&true), "{reused:?}");
+    assert!(reused[8..].iter().all(|&r| r), "{reused:?}");
+}
+
 #[test]
 fn progressive_pan_reuses_pixels_with_empty_fade_histories() {
     let view = |x: f64| View {

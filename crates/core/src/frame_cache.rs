@@ -177,10 +177,13 @@ impl Renderer {
 
     fn can_use_fade_pixels(&self) -> bool {
         #[cfg(feature = "scene-capture")]
-        if self.scene_capture {
-            return false;
+        {
+            !self.scene_capture
         }
-        true
+        #[cfg(not(feature = "scene-capture"))]
+        {
+            true
+        }
     }
 
     /// Only a direct globe has no intermediate picture to restore. A heatmap

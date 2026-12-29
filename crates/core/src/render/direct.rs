@@ -126,7 +126,6 @@ impl<V: Copy> TileCursor<V> {
         Self { last: None }
     }
 
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     #[inline(always)]
     pub(super) fn last(&self) -> Option<(u8, u32, u32, V)> {
         self.last.map(|(id, value)| (id.z, id.x, id.y, value))

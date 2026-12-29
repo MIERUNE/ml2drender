@@ -149,6 +149,11 @@ impl Fades {
         self.pending || self.waiting_for_glyphs || !self.groups.is_empty()
     }
 
+    /// Whether the last frame drew labels of a layout group, including outgoing ones.
+    pub(crate) fn has_labels(&self, group: usize) -> bool {
+        self.groups.get(&group).is_some_and(|labels| !labels.is_empty())
+    }
+
     pub fn invalidate_frame(&mut self) {
         self.stationary = false;
         self.waiting_for_glyphs = false;
@@ -239,7 +244,7 @@ impl Fades {
         // A layer crossing minzoom/maxzoom still needs its old buckets to fade out.
         let visible_groups = layers.len();
         for &(index, group) in &style.symbols {
-            if leaders[group].is_none() && self.groups.get(&group).is_some_and(|labels| !labels.is_empty()) {
+            if leaders[group].is_none() && self.has_labels(group) {
                 leaders[group] = Some(layers.len());
                 layers.push((index, Vec::new()));
                 placements.push(Vec::new());
