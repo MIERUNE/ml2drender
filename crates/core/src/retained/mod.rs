@@ -16,6 +16,7 @@ use crate::{
 // Pixels below a trailing run of symbols. Never use these as a complete
 // RetainedFrame: the symbols still need global placement and fresh drawing.
 pub(crate) struct PanBackground {
+    pub(crate) pan_hits: Option<Box<query::deferred::PanHits>>,
     pub(crate) stop: usize,
     pub(crate) pixels: Vec<[u8; 4]>,
     // A second view change before drawing must discard the pending shift.
@@ -109,6 +110,7 @@ pub(crate) enum DirtyFeatures {
 // Settled straight RGBA, ready to copy or scroll without another alpha conversion.
 // Never allocated on renderers that do not perform interactive edits or do not retain buckets.
 pub(crate) struct RetainedFrame {
+    pub(crate) pan_hits: Option<Box<query::deferred::PanHits>>,
     pixels: Rc<Vec<[u8; 4]>>,
     w: usize,
     h: usize,
@@ -174,6 +176,7 @@ impl RetainedFrame {
         dems: render::DemTiles,
     ) -> Box<Self> {
         Box::new(Self {
+            pan_hits: None,
             pixels,
             w,
             h,

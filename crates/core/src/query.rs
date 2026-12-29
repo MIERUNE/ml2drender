@@ -372,6 +372,9 @@ pub struct FeatureIndex {
     pub(crate) defer: bool,
     skipped: Vec<usize>,
     deferred: Option<Arc<deferred::Deferred>>,
+    // Device-pixel origin of the viewport in the deferred vector layers.
+    // Symbols are always placed in the current viewport.
+    vector_origin: [u32; 2],
 }
 
 fn cells(bounds: Bounds) -> [u32; 4] {
@@ -390,6 +393,11 @@ impl FeatureIndex {
     #[cfg(test)]
     pub(crate) fn set_test_viewport(&mut self, css: [f64; 2]) {
         self.css = css;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_layer(&self, id: &str) -> Option<&Arc<LayerIndex>> {
+        self.layers.iter().find(|l| l.info.id == id)
     }
 
     pub(crate) fn set_clip(&mut self, clip: [usize; 4]) {
@@ -572,10 +580,17 @@ impl FeatureIndex {
             if layer.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
                 continue;
             }
+            let origin = self.vector_origin;
+            let (clip, bounds) = if origin == [0, 0] || layer.info.kind == "symbol" {
+                (self.clip, bounds)
+            } else {
+                let shift = |rect: Bounds| std::array::from_fn(|i| rect[i] + f64::from(origin[i % 2]));
+                (shift(self.clip), shift(bounds))
+            };
             seen.clear();
             let mut emit = |src: &LayerIndex, id: usize| -> Result<(), Error> {
                 let record = &src.records[id];
-                if !src.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(src, self.clip, bounds)) {
+                if !src.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(src, clip, bounds)) {
                     return Ok(());
                 }
                 let tile = RenderTile { wrap: 0, ..record.tile };

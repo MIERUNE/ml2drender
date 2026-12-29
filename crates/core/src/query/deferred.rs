@@ -14,7 +14,31 @@ use std::sync::{Arc, OnceLock};
 pub(super) struct Deferred {
     /// Stable slots of all style layers, in draw order.
     order: Vec<usize>,
-    built: OnceLock<Vec<Arc<LayerIndex>>>,
+    built: OnceLock<Built>,
+}
+
+struct Built {
+    origin: [u32; 2],
+    layers: Vec<Arc<LayerIndex>>,
+}
+
+/// Lives with the scrolling pixels, including across drags on the same grid.
+/// Replaced tiles invalidate it. No extra tiles are fetched for the border.
+pub(crate) struct PanHits {
+    last_query: [i32; 2],
+    saved: Option<PaddedLayers>,
+}
+
+impl PanHits {
+    pub(crate) fn is_padded(&self) -> bool {
+        self.saved.is_some()
+    }
+}
+
+struct PaddedLayers {
+    offset: [i32; 2],
+    layers: Vec<(usize, Arc<LayerIndex>)>,
+    tiles: Vec<(String, Vec<crate::RenderTile>)>,
 }
 
 /// What a frame was drawn from, apart from the state that [`Renderer::settle_hits`] protects.
@@ -27,6 +51,7 @@ pub(crate) struct Inputs {
     tiles: Vec<(String, ResolvedTiles)>,
     /// Whether the retained frame lacks the same layers.
     retained: bool,
+    scrolling: bool,
 }
 
 impl FeatureIndex {
@@ -47,6 +72,8 @@ impl FeatureIndex {
     /// Insert the layers built since the draw.
     pub fn complete(&mut self) {
         let Some(built) = self.deferred.as_ref().and_then(|d| d.built.get()) else { return };
+        self.vector_origin = built.origin;
+        let built = &built.layers;
         let order = self.deferred.as_ref().map_or(&[][..], |d| &d.order);
         let mut layers = Vec::with_capacity(self.layers.len() + built.len());
         for slot in order {
@@ -81,6 +108,7 @@ impl Renderer {
         index: &mut FeatureIndex,
         (transform, size, retained): (&Transform, (usize, usize), bool),
         frame: FrameTiles,
+        scrolling: bool,
     ) -> Option<Inputs> {
         index.defer = false;
         if index.skipped.is_empty() {
@@ -91,7 +119,15 @@ impl Renderer {
         let hits = Arc::new(Deferred { order, built: OnceLock::new() });
         index.deferred = Some(Arc::clone(&hits));
         let layers = std::mem::take(&mut index.skipped);
-        Some(Inputs { hits, layers, transform: transform.clone(), size, tiles: frame.into_tiles(), retained })
+        Some(Inputs {
+            hits,
+            layers,
+            transform: transform.clone(),
+            size,
+            tiles: frame.into_tiles(),
+            scrolling,
+            retained,
+        })
     }
 
     /// Replace the inputs of the last frame, except while its index is still in use.
@@ -99,6 +135,7 @@ impl Renderer {
     pub(crate) fn keep_hit_inputs(&mut self, inputs: Option<Inputs>) {
         self.hit_inputs.retain_mut(|old| {
             old.retained = false;
+            old.scrolling = false;
             Arc::strong_count(&old.hits) > 1
         });
         self.hit_inputs.extend(inputs);
@@ -118,27 +155,98 @@ impl Renderer {
 
     #[inline(never)]
     pub(crate) fn settle_hits_with(&mut self, mut frame: Option<&mut RetainedFrame>) {
+        let mut background = self.kept.take_pan();
         for inputs in std::mem::take(&mut self.hit_inputs) {
-            let frame = frame.as_deref_mut().filter(|_| inputs.retained);
+            let mut frame = frame.as_deref_mut().filter(|_| inputs.retained);
             if frame.is_none() && Arc::strong_count(&inputs.hits) == 1 {
                 continue;
             }
-            let ctx = self.ctx_for(&inputs.transform);
-            let mut index = FeatureIndex::default();
-            let mut built = Vec::new();
-            for &i in &inputs.layers {
-                let layer = &self.style.layers[i];
-                if let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
-                    && let Some((_, tiles)) = inputs.tiles.iter().find(|(n, _)| n == name)
-                {
-                    self.index_vector_layer(&mut index, layer, &ctx, src, tiles, inputs.size);
-                    built.extend(index.finish_layer().map(|l| (i, l)));
-                }
+            if inputs.scrolling
+                && let Some(cache) = frame
+                    .as_deref_mut()
+                    .map(|f| &mut f.pan_hits)
+                    .or_else(|| background.as_mut().filter(|b| b.pending.is_none()).map(|b| &mut b.pan_hits))
+                && let Some(built) = self.pan_layer_hits(&inputs, cache)
+            {
+                let _ = inputs.hits.built.set(built);
+                continue;
             }
+            let built = self.build_hits(&inputs, &inputs.transform, inputs.size);
             if let Some(frame) = frame {
                 frame.set_hits(&built);
             }
-            let _ = inputs.hits.built.set(built.into_iter().map(|(_, l)| l).collect());
+            let _ =
+                inputs.hits.built.set(Built { origin: [0, 0], layers: built.into_iter().map(|(_, l)| l).collect() });
         }
+        if let Some(background) = background {
+            self.kept.keep_pan(background);
+        }
+    }
+
+    fn build_hits(
+        &self,
+        inputs: &Inputs,
+        transform: &Transform,
+        size: (usize, usize),
+    ) -> Vec<(usize, Arc<LayerIndex>)> {
+        let ctx = self.ctx_for(transform);
+        let mut index = FeatureIndex::default();
+        let mut built = Vec::new();
+        for &i in &inputs.layers {
+            let layer = &self.style.layers[i];
+            if let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
+                && let Some((_, tiles)) = inputs.tiles.iter().find(|(n, _)| n == name)
+            {
+                self.index_vector_layer(&mut index, layer, &ctx, src, tiles, size);
+                built.extend(index.finish_layer().map(|l| (i, l)));
+            }
+        }
+        built
+    }
+
+    fn pan_layer_hits(&self, inputs: &Inputs, cache: &mut Option<Box<PanHits>>) -> Option<Built> {
+        let pan = inputs.transform.pan?;
+        let (w, h) = inputs.size;
+        let border = (w.min(h) / 6).min(64);
+        let m = border as i32;
+        if border == 0 || pan.offset.iter().any(|v| v.checked_sub(m).is_none()) {
+            return None;
+        }
+        // A one-off click, or queries spaced farther apart than the border,
+        // should only pay for the visible area.
+        let Some(history) = cache else {
+            *cache = Some(Box::new(PanHits { last_query: pan.offset, saved: None }));
+            return None;
+        };
+        let previous = std::mem::replace(&mut history.last_query, pan.offset);
+        let fits = history.saved.as_ref().is_some_and(|old| {
+            old.offset.iter().zip(pan.offset).all(|(a, b)| a.abs_diff(b) <= m as u32)
+                && old.layers.iter().map(|(i, _)| i).eq(&inputs.layers)
+                && old.tiles.len() == inputs.tiles.len()
+                && old.tiles.iter().all(|(name, ids)| inputs.tiles.iter().any(|(n, t)| n == name && t.tiles == *ids))
+        });
+        if !fits {
+            history.saved = None;
+            if previous.iter().zip(pan.offset).any(|(a, b)| a.abs_diff(b) > m as u32) {
+                return None;
+            }
+            // Shift both directions of the transform. Raw feature culling uses
+            // the inverse (center), while indexing uses the forward pan offset.
+            let mut t = inputs.transform.clone();
+            let mut padded = pan;
+            padded.offset = pan.offset.map(|v| v - m);
+            t.center = padded.center(t.pixel_ratio);
+            t.pan = Some(padded);
+            history.saved = Some(PaddedLayers {
+                offset: pan.offset,
+                layers: self.build_hits(inputs, &t, (w + 2 * border, h + 2 * border)),
+                tiles: inputs.tiles.iter().map(|(n, t)| (n.clone(), t.tiles.clone())).collect(),
+            });
+        }
+        let old = history.saved.as_ref()?;
+        Some(Built {
+            origin: std::array::from_fn(|i| (m + (pan.offset[i] - old.offset[i])) as u32),
+            layers: old.layers.iter().map(|(_, l)| l.clone()).collect(),
+        })
     }
 }

@@ -86,6 +86,15 @@ impl Renderer {
         // A shifted frame replaces the hits of every layer.
         if !self.camera_moved {
             self.settle_hits_with(Some(&mut rf));
+            // Edit deltas use viewport coordinates. Rebuild the vector hits once
+            // when leaving a padded pan, without touching old snapshots.
+            if rf.pan_hits.take().is_some_and(|p| p.is_padded()) {
+                for (i, layer) in self.style.layers.iter().enumerate() {
+                    if query::supports_layer(layer.layer_type()) {
+                        rf.dirty_query_layers.insert(i, DirtyFeatures::All);
+                    }
+                }
+            }
         }
         let ctx = self.ctx();
         let clear = self.frame_clear(visible, &ctx, [w, h]);
@@ -206,7 +215,7 @@ impl Renderer {
             }
             next_index.finish();
             rf.query_layers = Some(next_query_layers);
-            let inputs = self.defer_hits(&mut next_index, (ctx.transform, (w, h), true), frame);
+            let inputs = self.defer_hits(&mut next_index, (ctx.transform, (w, h), true), frame, rf.shift != [0, 0]);
             self.keep_hit_inputs(inputs);
             self.store_feature_index(Some(next_index));
         } else {

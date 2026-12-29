@@ -2079,6 +2079,7 @@ impl Renderer {
         let mut prepare = None;
         let mut prefix = None;
         let mut background = None;
+        let scrolling = matches!(start, Start::Scroll(..));
         let start = match start {
             Start::Clear => 0,
             Start::Prepare(stop, reservation) => {
@@ -2348,8 +2349,9 @@ impl Renderer {
         let dems = if retain_after { ctx.take_dem_tiles() } else { Default::default() };
         let query_layers =
             retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(&self.style.layers))).flatten();
-        let hit_inputs =
-            index.as_deref_mut().and_then(|idx| self.defer_hits(idx, (ctx.transform, (w, h), retain_after), frame));
+        let hit_inputs = index
+            .as_deref_mut()
+            .and_then(|idx| self.defer_hits(idx, (ctx.transform, (w, h), retain_after), frame, scrolling));
         let mut output = out.unwrap_or(target);
         let margin = view.margin;
         output.finish_clip(clear.is_some());
