@@ -282,6 +282,33 @@ impl Target {
             Some(run) => (run, None),
             None => (xs, mask),
         };
+        if xs.is_empty() || count == 0 {
+            return;
+        }
+        if mask.is_none() {
+            let start = y * self.w + xs.start;
+            let end = y * self.w + xs.end;
+            if let Some(px) = opaque_pixel(color) {
+                self.replace_run(start..end, px);
+                return;
+            }
+            cfg_select! {
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    target_arch = "x86_64",
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                ) => {
+                    if xs.len() >= 4 {
+                        let pixels = &mut self.px[start..end];
+                        let occ = self.cull.then(|| (&self.occ[start..end], self.layer));
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                            super::simd::blend_run(simd, pixels, occ, color, count));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         for _ in 0..count {
             for x in xs.clone() {
                 let i = y * self.w + x;
@@ -297,7 +324,22 @@ impl Target {
     pub fn replace_run(&mut self, range: std::ops::Range<usize>, px: [u8; 4]) {
         let pixels = &mut self.px[range.clone()];
         if self.cull {
-            for (dst, &depth) in pixels.iter_mut().zip(&self.occ[range]) {
+            let depth = &self.occ[range];
+            cfg_select! {
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    target_arch = "x86_64",
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+                ) => {
+                    if pixels.len() >= 16 {
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                            super::simd::replace_run(simd, pixels, depth, self.layer, px));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            for (dst, &depth) in pixels.iter_mut().zip(depth) {
                 if depth <= self.layer {
                     *dst = px;
                 }

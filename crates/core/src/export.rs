@@ -210,7 +210,7 @@ impl Renderer {
     /// included); elevation 0 off the map.
     fn export_dem(&self, src: &Source, warp: &reproject::Warp) -> Vec<u8> {
         let resolved = self.resolve(src).0;
-        let dems = self.backfilled_dems(src, &resolved);
+        let dems = self.backfilled_dems(src, &resolved, false);
         // Highest zoom first, for the fallback parents of missing tiles.
         let mut order: Vec<usize> = (0..resolved.len()).filter(|&i| dems[i].is_some()).collect();
         sort_usize_by(&mut order, |a, b| resolved[b].0.canonical.z.cmp(&resolved[a].0.canonical.z));
@@ -229,7 +229,7 @@ impl Renderer {
                 });
                 if let Some((k, x, y)) = found {
                     last = k;
-                    let dem = dems[order[k]].as_ref().unwrap();
+                    let dem = &dems[order[k]].as_ref().unwrap().dem;
                     let d = dem.dim() as f64;
                     elevation = dem.elevation_at(x * d, y * d);
                 }
