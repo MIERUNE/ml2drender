@@ -20,14 +20,14 @@ fn cached_tiles_reserve_one_output_across_requests() {
         assert!(r.needs().is_empty());
     };
     supply(&mut r);
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
     drop(r.render().unwrap());
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
 
     r.set_view(tile(1));
-    assert!(r.output_space.as_ref().unwrap().get().is_none());
+    assert!(r.output_space.cell().unwrap().get().is_none());
     assert!(r.needs().is_empty());
-    let space = r.output_space.as_ref().unwrap().get().unwrap();
+    let space = r.output_space.cell().unwrap().get().unwrap();
     assert_eq!(space.pixels.capacity(), 256 * 256);
     assert_eq!(space.depth.capacity(), 256 * 256);
     let ptr = space.pixels.as_ptr().cast::<u8>();
@@ -38,21 +38,21 @@ fn cached_tiles_reserve_one_output_across_requests() {
     assert_eq!(pixels.as_ptr(), ptr);
     assert_eq!(pixels.len(), 256 * 256 * 4);
     assert!(pixels.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 255, 255]));
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
 
     r.set_view(tile(3));
     assert!(r.needs().is_empty());
     r.set_view(View { tiled: false, ..tile(3) });
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
     r.set_view(tile(4));
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
     r.set_view(tile(5));
     let needs = r.needs();
     assert!(!needs.is_empty());
-    assert!(r.output_space.as_ref().unwrap().get().is_none());
+    assert!(r.output_space.cell().unwrap().get().is_none());
     supply(&mut r);
     r.set_view(View { pixel_ratio: 1.0, ..tile(5) });
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
     assert_eq!(r.render().unwrap().len(), 128 * 128 * 4);
 }
 
@@ -71,39 +71,39 @@ fn trimmed_frames_use_the_space_reserved_before_tile_decode() {
         }
     };
     supply(&mut r);
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
     let reference = r.render().unwrap();
     assert_eq!(&reference[..4], &[57, 92, 171, 255]);
 
     r.set_keep_buckets(false);
     for _ in 0..8 {
         r.trim_tiles(false);
-        assert!(r.output_space.as_ref().unwrap().get().is_none());
+        assert!(r.output_space.cell().unwrap().get().is_none());
         supply(&mut r);
-        let space = &r.output_space.as_ref().unwrap().get().unwrap().pixels;
+        let space = &r.output_space.cell().unwrap().get().unwrap().pixels;
         assert!(space.is_empty());
         assert_eq!(space.capacity(), reference.len() / 4);
         let ptr = space.as_ptr().cast::<u8>();
         let pixels = r.render().unwrap();
         assert_eq!(pixels.as_ptr(), ptr);
         assert!(pixels == reference);
-        assert!(r.output_space.is_none());
+        assert!(r.output_space.cell().is_none());
     }
 
     // The view can change after a response and before drawing.
     r.trim_tiles(false);
     supply(&mut r);
     r.set_view(View { pixel_ratio: 1.0, ..view });
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
     let resized = r.render().unwrap();
     assert_eq!(resized.len(), 128 * 128 * 4);
     assert!(resized.as_chunks::<4>().0.iter().all(|p| p == &reference[..4]));
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
 
     r.trim_tiles(false);
     r.set_export_source(Some("s")).unwrap();
     assert!(!r.needs().is_empty());
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn only_a_lone_renderer_reserves_its_output() {
         r.set_keep_buckets(false);
         r
     };
-    let reserved = |r: &Renderer| r.output_space.as_ref().is_some_and(|v| v.get().is_some());
+    let reserved = |r: &Renderer| r.output_space.cell().is_some_and(|v| v.get().is_some());
     let mut first = tile();
     assert!(first.needs().is_empty());
     assert!(reserved(&first));
@@ -122,7 +122,7 @@ fn only_a_lone_renderer_reserves_its_output() {
     let third = tile();
     assert!(second.needs().is_empty());
     assert!(reserved(&first) && !reserved(&second));
-    let ptr = first.output_space.as_ref().unwrap().get().unwrap().pixels.as_ptr();
+    let ptr = first.output_space.cell().unwrap().get().unwrap().pixels.as_ptr();
     let reference = first.render().unwrap();
     assert_eq!(reference.as_ptr(), ptr.cast::<u8>());
     drop(first);
@@ -153,7 +153,7 @@ fn trimmed_projected_view_reserves_the_output_without_its_margin() {
     let reference = r.render().unwrap();
     r.trim_tiles(false);
     assert!(r.needs().is_empty());
-    let pixels = &r.output_space.as_ref().unwrap().get().unwrap().pixels;
+    let pixels = &r.output_space.cell().unwrap().get().unwrap().pixels;
     assert_eq!(pixels.capacity(), 192 * 128);
     let ptr = pixels.as_ptr();
     let result = r.render().unwrap();
@@ -176,7 +176,7 @@ fn reserved_depth_is_only_used_when_the_current_frame_needs_it() {
         r.trim_tiles(false);
         r.set_view(View { zoom, ..view });
         assert!(r.needs().is_empty());
-        let buffers = r.output_space.as_ref().unwrap().get().unwrap();
+        let buffers = r.output_space.cell().unwrap().get().unwrap();
         assert!(buffers.depth.is_empty());
         assert_eq!(buffers.depth.capacity(), 64 * 64);
         let pixels = r.render().unwrap();
@@ -186,7 +186,7 @@ fn reserved_depth_is_only_used_when_the_current_frame_needs_it() {
             assert!(pixels.as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]));
         }
     }
-    assert!(!r.last_frame_used_depth);
+    assert!(!r.output_space.last_frame_used_depth());
 }
 
 #[test]
@@ -195,11 +195,11 @@ fn output_reservation_is_bounded_and_released_on_cancellation() {
     let mut r = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, view).unwrap();
     r.trim_tiles(false);
     assert!(r.needs().is_empty());
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
     r.set_keep_buckets(false);
     r.trim_tiles(true);
     assert!(r.needs().is_empty());
-    let reserved = r.output_space.as_ref().unwrap().get().unwrap();
+    let reserved = r.output_space.cell().unwrap().get().unwrap();
     assert_eq!(reserved.pixels.capacity(), 256 * 256);
     assert_eq!(reserved.depth.capacity(), 0);
     let ptr = reserved.pixels.as_ptr();
@@ -209,14 +209,14 @@ fn output_reservation_is_bounded_and_released_on_cancellation() {
     r.trim_tiles(true);
     assert!(r.needs().is_empty());
     r.trim_tiles(false);
-    assert!(r.output_space.as_ref().unwrap().get().is_none());
+    assert!(r.output_space.cell().unwrap().get().is_none());
     r.set_view(View { width: 2049, height: 2048, ..view });
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
     r.trim_tiles(false);
     assert!(r.needs().is_empty());
-    assert_eq!(r.output_space.as_ref().unwrap().get().unwrap().pixels.capacity(), 0);
+    assert_eq!(r.output_space.cell().unwrap().get().unwrap().pixels.capacity(), 0);
     r.set_keep_buckets(true);
-    assert!(r.output_space.is_none());
+    assert!(r.output_space.cell().is_none());
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn output_reservation_follows_the_static_base_until_resume_or_cancellation() {
     };
     let mut first = make();
     assert!(first.needs().is_empty());
-    let ptr = first.output_space.as_ref().unwrap().get().unwrap().pixels.as_ptr();
+    let ptr = first.output_space.cell().unwrap().get().unwrap().pixels.as_ptr();
     let mut second = make();
     assert!(!second.prepare_base(), "the first renderer has already reserved output");
     assert!(first.prepare_base());

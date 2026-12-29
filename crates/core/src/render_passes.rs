@@ -53,7 +53,7 @@ impl Renderer {
 
     /// The sky and glow around a globe, including while a removed one fades out.
     pub(crate) fn draw_atmosphere(&self, target: &mut render::raster::Target, warp: &reproject::Warp, zoom: f64) {
-        let Some(ActiveProjection::Globe { view, .. }) = &self.projected else { return };
+        let Some(ActiveProjection::Globe { view, .. }) = self.projection.active() else { return };
         let current = self.style.atmosphere.as_ref();
         let Some(atmosphere) = current.or(self.paint_transitions.departing_atmosphere()) else { return };
         let mut env = expression::Environment::at_zoom(zoom);
@@ -137,8 +137,8 @@ impl Renderer {
         // The first preview consumes the pending labels without copying. Only
         // a second preview at this camera justifies keeping them across PBF deliveries.
         let mut retain_labels = false;
-        let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| {
-            if self.glyph_preview && self.keep_buckets && self.export.is_none() && !self.glyphs.has_faces() {
+        let mut labels = self.glyphs.plan_mut().as_mut().map(|plan| {
+            if self.glyph_preview && self.keep_buckets && self.export.is_none() && !self.glyphs.store.has_faces() {
                 retain_labels = std::mem::replace(&mut plan.previewed, true);
             }
             std::mem::take(&mut plan.labels)
@@ -159,9 +159,9 @@ impl Renderer {
             let builder = symbol::layout::Builder {
                 layer,
                 ctx,
-                glyphs: &self.glyphs,
+                glyphs: &self.glyphs.store,
                 tiled,
-                reuse_shaping: glyphs_resolved && !self.glyphs.has_faces(),
+                reuse_shaping: glyphs_resolved && !self.glyphs.store.has_faces(),
                 #[cfg(feature = "scene-capture")]
                 retain_text: self.scene_capture,
             };
@@ -206,7 +206,7 @@ impl Renderer {
         }
         if retain_labels
             && let Some(labels) = labels
-            && let Some(plan) = self.glyph_plan.borrow_mut().as_mut()
+            && let Some(plan) = self.glyphs.plan_mut().as_mut()
         {
             plan.labels = labels;
         }

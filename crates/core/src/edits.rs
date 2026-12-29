@@ -129,7 +129,7 @@ impl Renderer {
         }
         if affects_symbols {
             self.reset_symbol_layout();
-            self.glyph_urls.get_mut().clear();
+            self.glyphs.clear_urls();
             return;
         }
         let dirty: Option<Vec<_>> = dirty.into_iter().collect();
@@ -435,7 +435,7 @@ impl Renderer {
             }
             self.reset_symbol_layout();
             if membership {
-                self.glyph_urls.get_mut().clear();
+                self.glyphs.clear_urls();
             }
         } else if recolored.is_none() {
             self.invalidate_frame();
@@ -539,8 +539,7 @@ impl Renderer {
         });
         source.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
         if self.has_labels_from(|source| source == id) {
-            self.glyph_urls.get_mut().clear();
-            *self.glyph_plan.get_mut() = None;
+            self.glyphs.clear_requests();
         }
         self.after_interactive_edit(|r| {
             if all_dirty || patched.is_empty() {
@@ -723,12 +722,7 @@ impl Renderer {
         }
         // All checks are complete. Dispose the old generation even on a same-ID replacement.
         if !sources.is_empty() {
-            for id in &retired {
-                self.feature_states.remove(*id);
-            }
-            if !retired.is_empty() {
-                self.advance_feature_state();
-            }
+            self.feature_state.remove_sources(retired.iter().copied());
             // The editor validated the final graph. Bind promoted IDs and decoder
             // inputs to the new generation, including layers added in this batch.
             let style = Rc::make_mut(&mut self.style);
@@ -762,7 +756,7 @@ impl Renderer {
                 }
             }
             self.reset_symbol_layout();
-            self.glyph_urls.get_mut().clear();
+            self.glyphs.clear_urls();
         }
         for (id, update) in feature_updates {
             self.commit_geojson(id, update);
@@ -812,12 +806,12 @@ mod tests {
         let unchanged = r.sources["s"].vector_layers.borrow()[&(id(6), id(6), false)].clone();
         let mesh = r.sources["s"].buckets.borrow().iter().find(|((_, t, _), _)| *t == id(6)).unwrap().1.clone();
         r.set_feature_states_json(Some(r#"[{"source":"s","id":1,"state":{"visible":true}}]"#)).unwrap();
-        let rev = r.feature_state_revision;
+        let rev = r.feature_state.revision();
         let replacement = point(1, -22.5, "blue");
         r.update_geojson("s", std::slice::from_ref(&replacement), &[]).unwrap();
         doc["sources"]["s"]["data"]["features"][0] = replacement;
-        assert_eq!(rev, r.feature_state_revision);
-        assert!(r.feature_states.contains_key("s"));
+        assert_eq!(rev, r.feature_state.revision());
+        assert!(r.feature_state.states().contains_key("s"));
         assert!(Rc::ptr_eq(&r.style, &compiled.style));
         let src = &r.sources["s"];
         for x in [1, 3] {

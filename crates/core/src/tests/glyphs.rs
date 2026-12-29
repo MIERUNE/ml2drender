@@ -104,14 +104,13 @@ fn check_glyph_previews(projection: &str) {
     let draw = |r: &mut Renderer, t| r.render_frame(0, Some(t)).unwrap().0;
     let empty = draw(&mut r, 0.);
     assert!(snapshot(&r).is_none());
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
     r.provide("/Test Font/256-511", None);
     assert!(draw(&mut r, 0.1) == empty);
     let saved = snapshot(&r).unwrap();
     assert!(r.fades.as_ref().unwrap().placed.is_some());
-    let label_ptr = |r: &Renderer| {
-        r.glyph_plan.borrow().as_ref().unwrap().labels.values().find(|v| !v.is_empty()).unwrap().as_ptr()
-    };
+    let label_ptr =
+        |r: &Renderer| r.glyphs.plan().as_ref().unwrap().labels.values().find(|v| !v.is_empty()).unwrap().as_ptr();
     let labels = label_ptr(&r);
 
     // The complete label must appear even though the background stays unchanged.
@@ -147,7 +146,7 @@ fn check_glyph_previews(projection: &str) {
     draw(&mut r, 3.);
     draw(&mut r, 5.);
     assert!(snapshot(&r).is_none());
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
 }
 
 /// Labels waiting for glyphs keep their place, so nothing shows there only to vanish later.
@@ -293,13 +292,13 @@ fn glyph_preview_does_not_force_label_discovery_on_subsequent_pans() {
     for lon in [46., 45.] {
         r.set_view(View { center: [lon, 40.], ..view });
         assert!(r.needs().is_empty());
-        assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+        assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
         let (pixels, _) = r.render_frame(0, None).unwrap();
         assert_eq!(pixels == complete, lon == 45.);
     }
     r.trim_tiles(false);
     assert!(r.needs().is_empty());
-    assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
+    assert_eq!(r.glyphs.plan().as_ref().unwrap().labels.len(), 1);
 }
 
 #[test]
@@ -322,7 +321,7 @@ fn labels_follow_the_view_until_their_bucket_is_built() {
     assert_eq!(requests, r.needs());
     assert_eq!(requests, [Resource { url: "/Test Font/0-255".into() }]);
     {
-        let plan = r.glyph_plan.borrow();
+        let plan = r.glyphs.plan();
         let plan = plan.as_ref().unwrap();
         assert_eq!(plan.labels.len(), 1);
         let labels = plan.labels.values().next().unwrap();
@@ -334,20 +333,20 @@ fn labels_follow_the_view_until_their_bucket_is_built() {
     r.set_view(View { center: [-45., 40.], ..view });
     r.provide(&requests[0].url, None);
     assert!(r.needs().is_empty());
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
     r.set_view(view);
     assert!(r.needs().is_empty());
-    assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
+    assert_eq!(r.glyphs.plan().as_ref().unwrap().labels.len(), 1);
     let pixels = r.render().unwrap();
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
     r.set_view(View { center: [-45., 40.], ..view });
     r.set_view(view);
     assert!(r.needs().is_empty());
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
     assert_eq!(r.render().unwrap(), pixels);
     r.trim_tiles(false);
     assert!(r.needs().is_empty());
-    assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
+    assert_eq!(r.glyphs.plan().as_ref().unwrap().labels.len(), 1);
 }
 
 #[test]
@@ -398,14 +397,14 @@ fn glyph_ranges_are_requested_again_for_code_points_not_kept() {
     assert_eq!(urls(&renderer), ["/glyphs/Test Font/0-255"]);
     renderer.provide("/glyphs/Test Font/0-255", Some(&range));
     assert!(renderer.needs().is_empty());
-    assert!(renderer.glyphs.get("Test Font", 'A').is_some());
-    assert!(renderer.glyphs.get("Test Font", 'B').is_none());
+    assert!(renderer.glyphs.store.get("Test Font", 'A').is_some());
+    assert!(renderer.glyphs.store.get("Test Font", 'B').is_none());
     renderer.render().unwrap();
     renderer.set_view(View::tile(2, 1, 1, 512));
     assert_eq!(urls(&renderer), ["/glyphs/Test Font/0-255"]);
     renderer.provide("/glyphs/Test Font/0-255", Some(&range));
     assert!(renderer.needs().is_empty());
-    assert!(renderer.glyphs.get("Test Font", 'B').is_some());
+    assert!(renderer.glyphs.store.get("Test Font", 'B').is_some());
 }
 
 #[test]
@@ -544,7 +543,7 @@ fn static_base_survives_multiple_range_responses() {
     assert!(switched.prepare_base());
     let pixels = switched.kept.prepared().unwrap().pixels.as_ptr();
     switched.set_external_glyphs(true);
-    assert!(switched.glyph_urls.borrow().is_empty());
+    assert!(switched.glyphs.urls_empty());
     assert!(switched.needs().is_empty());
     assert_eq!(switched.glyph_needs().len(), 1);
     switched.provide_glyphs("Test", &['A' as u32, '字' as u32], Some(&font));
@@ -824,7 +823,7 @@ fn shared_symbol_layout_group_deduplicates_glyph_plan_across_pans() {
     // Both layers share one layout zoom group, so only the group leader populates `plan.labels`.
     assert_eq!(r.needs().into_iter().map(|n| n.url).collect::<Vec<_>>(), ["/Test/0-255.pbf"]);
     let planned_layers: std::collections::BTreeSet<usize> =
-        r.glyph_plan.borrow().as_ref().unwrap().labels.keys().map(|&(idx, _)| idx).collect();
+        r.glyphs.plan().as_ref().unwrap().labels.keys().map(|&(idx, _)| idx).collect();
     assert_eq!(planned_layers.len(), 1);
 
     r.provide("/Test/0-255.pbf", Some(&font));
@@ -834,7 +833,7 @@ fn shared_symbol_layout_group_deduplicates_glyph_plan_across_pans() {
     // either layer in the shared group.
     r.set_view(v1);
     assert!(r.needs().is_empty());
-    assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    assert!(r.glyphs.plan().as_ref().unwrap().labels.is_empty());
     let panned = r.render().unwrap();
 
     let mut fresh = Renderer::new(&style, v1).unwrap();

@@ -288,7 +288,7 @@ impl Renderer {
     // Only a real edit opts a renderer into retaining future settled frames.
     // If even one change cannot be bounded, abandon the entire partial update.
     pub(super) fn after_interactive_edit(&mut self, record: impl FnOnce(&mut Self) -> bool) {
-        self.seen_interactive_edit = true;
+        self.retained_policy.mark_interactive_edit();
         if self.kept.retained().is_none() || !record(self) {
             self.invalidate_frame();
         }
@@ -308,12 +308,13 @@ impl Renderer {
             // On failure this drops the retained frame, and the second pass falls back.
             let _ = self.record_feature_state_dirty(changed);
         }
-        edit(&mut self.feature_states);
+        self.feature_state.edit(edit);
         self.after_interactive_edit(|r| changed.is_some_and(|keys| r.record_feature_state_dirty(keys)));
     }
 
     pub(super) fn can_retain_transitions(&self) -> bool {
-        self.paint_transitions.is_empty() || (!self.redraw_transitions && self.paint_transitions.keeps_extent())
+        self.paint_transitions.is_empty()
+            || (self.retained_policy.allows_transition_reuse() && self.paint_transitions.keeps_extent())
     }
 
     /// Move the paint transitions to `now_ms`, or end them. A retained frame shows their previous
@@ -336,12 +337,12 @@ impl Renderer {
             let layers: Vec<usize> =
                 (0..self.style.layers.len()).filter(|&i| animated.contains(&self.style.layers[i].index)).collect();
             if !self.record_recolor_dirty(&layers) {
-                self.redraw_transitions = true;
+                self.retained_policy.set_redraw_transitions(true);
                 self.invalidate_frame();
             }
         }
         if self.paint_transitions.is_empty() {
-            self.redraw_transitions = false;
+            self.retained_policy.set_redraw_transitions(false);
         }
     }
 
@@ -452,7 +453,7 @@ impl Renderer {
     }
 
     pub(super) fn dirty_region_eligible(&self, w: usize, h: usize) -> bool {
-        (self.seen_interactive_edit || self.retain_for_view) && self.can_retain_pixels(w, h)
+        self.retained_policy.should_retain() && self.can_retain_pixels(w, h)
     }
 
     /// At most 64 MiB of RGBA, enough for 2560 x 1440 CSS pixels at a pixel ratio of 2.
@@ -950,7 +951,7 @@ impl Renderer {
             let builder = symbol::layout::Builder {
                 layer,
                 ctx: &ctx,
-                glyphs: &self.glyphs,
+                glyphs: &self.glyphs.store,
                 tiled,
                 reuse_shaping: false,
                 #[cfg(feature = "scene-capture")]
@@ -1520,7 +1521,7 @@ impl Renderer {
         if RetainedFrame::fades_settled(None, raster_animation.map(|(rf, _)| &*rf)) {
             self.kept.settle(rf);
         }
-        self.last_frame_used_depth = false;
+        self.output_space.record_depth(false);
         rgba
     }
 

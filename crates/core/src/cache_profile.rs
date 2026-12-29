@@ -67,7 +67,7 @@ fn cache_replay_matches_fresh_and_preserves_paint_only_layout() {
             globe_points += work.projected_points;
         }
         let (now, bucket_bytes) = snapshots(&r);
-        let (glyphs, bitmap_bytes) = r.glyphs.bitmap_stats();
+        let (glyphs, bitmap_bytes) = r.glyphs.store.bitmap_stats();
         let rebuilt = now.difference(&previous).filter(|key| seen.contains(*key)).count();
         seen.extend(now.iter().copied());
         evictions += work.bucket_evictions;

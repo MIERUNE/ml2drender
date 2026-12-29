@@ -150,10 +150,10 @@ impl Renderer {
         if let Some(id) = source {
             let src = self.sources.get_mut(id).filter(|s| s.kind.is_exportable());
             let src = src.ok_or_else(|| Error::Unsupported(format!("no source {id:?} to export")))?;
-            self.output_space = None;
+            self.output_space.disarm();
             if src.enable_all_layers() {
                 // Decoded with the style's layers only.
-                *self.glyph_plan.get_mut() = None;
+                self.glyphs.invalidate_plan();
             }
         }
         self.export = source.map(String::from);
@@ -173,7 +173,7 @@ impl Renderer {
     /// the current view).
     pub fn export_tile(&mut self, oldest: u64) -> Result<Vec<u8>, Error> {
         let Some(id) = self.export.clone() else { return Err(Error::Unsupported("no export source set".into())) };
-        let Some(ActiveProjection::Projected(_, warp)) = &self.projected else {
+        let Some(ActiveProjection::Projected(_, warp)) = self.projection.active() else {
             return Err(Error::Unsupported("export needs a projected view".into()));
         };
         let warp = Rc::clone(warp);

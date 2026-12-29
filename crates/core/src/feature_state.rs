@@ -11,6 +11,70 @@ pub(crate) type FeatureStateKey = (String, Option<String>, String);
 /// Each rectangle repeats per-layer work, so many small ones cost more than one full pass.
 pub(crate) const MAX_DIRTY_CHANGES: usize = 24;
 
+/// Runtime `["feature-state", ...]` values together with the deduplication cache for
+/// `set_feature_states_json` and the local revision counter.
+///
+/// Keeping all three fields private guarantees that every mutation invalidates the cached
+/// JSON snapshot and advances the revision within the signed Wasm `i32` boundary.
+pub(crate) struct FeatureStateStore {
+    states: render::FeatureStates,
+    /// The `set_feature_states_json` input that produced `states`. Hosts resend the same
+    /// selection on every render; equal input skips parsing it.
+    json: Option<Box<str>>,
+    /// Local to this renderer. Zero requests a full replacement from the host.
+    revision: u32,
+}
+
+impl FeatureStateStore {
+    pub(crate) fn new() -> Self {
+        Self { states: HashMap::default(), json: None, revision: 1 }
+    }
+
+    pub(crate) fn states(&self) -> &render::FeatureStates {
+        &self.states
+    }
+
+    pub(crate) fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    pub(crate) fn matches_json(&self, json: &str) -> bool {
+        self.json.as_deref() == Some(json)
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.json = None;
+        // Keep the revision positive across the signed Wasm i32 boundary.
+        self.revision = self.revision % i32::MAX as u32 + 1;
+    }
+
+    pub(crate) fn commit_json(&mut self, json: &str) {
+        self.advance();
+        self.json = Some(json.into());
+    }
+
+    pub(crate) fn edit(&mut self, f: impl FnOnce(&mut render::FeatureStates)) {
+        self.json = None;
+        f(&mut self.states);
+    }
+
+    pub(crate) fn retain_sources(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.states.retain(|id, _| keep(id.as_str()));
+        self.advance();
+    }
+
+    pub(crate) fn remove_sources<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        let mut any = false;
+        for id in ids {
+            any = true;
+            self.states.remove(id);
+        }
+        if any {
+            self.advance();
+        }
+    }
+}
+
 fn layer_feature_states_eq(
     a: &HashMap<String, std::sync::Arc<expression::Object>>,
     b: &HashMap<String, std::sync::Arc<expression::Object>>,
@@ -192,7 +256,8 @@ impl Renderer {
             return;
         }
         let already_same = self
-            .feature_states
+            .feature_state
+            .states()
             .get(source)
             .and_then(|s| s.map_for(source_layer))
             .and_then(|m| m.get(id))
@@ -200,7 +265,7 @@ impl Renderer {
         if already_same {
             return;
         }
-        self.advance_feature_state();
+        self.feature_state.advance();
         let changed = [(source.to_owned(), source_layer.map(str::to_owned), id.to_owned())];
         self.edit_feature_states(Some(&changed), |states| {
             let entry = states
@@ -225,8 +290,8 @@ impl Renderer {
         id: Option<&str>,
         key: Option<&str>,
     ) {
-        self.advance_feature_state();
-        let Some(src) = self.feature_states.get(source) else { return };
+        self.feature_state.advance();
+        let Some(src) = self.feature_state.states().get(source) else { return };
         match (source_layer, id) {
             (None, None) => self.edit_feature_states(None, |states| {
                 states.remove(source);
@@ -256,13 +321,13 @@ impl Renderer {
 
     /// Clear all `feature-state` overrides.
     pub fn clear_feature_states(&mut self) {
-        self.advance_feature_state();
-        if !self.feature_states.is_empty() {
+        self.feature_state.advance();
+        if !self.feature_state.states().is_empty() {
             let diff = self
                 .kept
                 .retained()
                 .is_some()
-                .then(|| diff_feature_states(&self.feature_states, &HashMap::default(), MAX_DIRTY_CHANGES))
+                .then(|| diff_feature_states(self.feature_state.states(), &HashMap::default(), MAX_DIRTY_CHANGES))
                 .flatten();
             self.edit_feature_states(diff.as_deref(), |states| states.clear());
         }
@@ -276,7 +341,7 @@ impl Renderer {
             self.clear_feature_states();
             return Ok(());
         };
-        if self.feature_states_json.as_deref() == Some(json) {
+        if self.feature_state.matches_json(json) {
             return Ok(());
         }
         let entries = parse_feature_states(json)?;
@@ -297,22 +362,15 @@ impl Renderer {
                 .or_insert(state);
         }
         if self.kept.retained().is_some() {
-            let diff = diff_feature_states(&self.feature_states, &next, MAX_DIRTY_CHANGES);
+            let diff = diff_feature_states(self.feature_state.states(), &next, MAX_DIRTY_CHANGES);
             if diff.as_ref().is_none_or(|changed| !changed.is_empty()) {
                 self.edit_feature_states(diff.as_deref(), |states| *states = next);
             }
-        } else if !feature_states_eq(&self.feature_states, &next) {
+        } else if !feature_states_eq(self.feature_state.states(), &next) {
             self.edit_feature_states(None, |states| *states = next);
         }
-        self.advance_feature_state();
-        self.feature_states_json = Some(json.into());
+        self.feature_state.commit_json(json);
         Ok(())
-    }
-
-    pub(crate) fn advance_feature_state(&mut self) {
-        self.feature_states_json = None;
-        // Keep the revision positive across the signed Wasm i32 boundary.
-        self.feature_state_revision = self.feature_state_revision % i32::MAX as u32 + 1;
     }
 
     /// Synchronize feature state on one renderer. Base zero replaces the complete selection
@@ -322,19 +380,24 @@ impl Renderer {
     pub fn sync_feature_states_json(&mut self, base: u32, json: &str) -> Result<u32, Error> {
         if base == 0 {
             self.set_feature_states_json(Some(json))?;
-        } else if base != self.feature_state_revision {
+        } else if base != self.feature_state.revision() {
             return Ok(0);
         } else {
             // Parse the whole patch before touching any live entries.
             let entries = parse_feature_states(json)?;
             let changes = entries.iter().map(FeatureStateEntry::parse).collect::<Result<Vec<_>, _>>()?;
             if entries.is_empty() {
-                return Ok(self.feature_state_revision);
+                return Ok(self.feature_state.revision());
             }
             let changed: Vec<FeatureStateKey> = changes
                 .iter()
                 .filter(|FeatureStateEntry { source, layer, id, state }| {
-                    let prev = self.feature_states.get(*source).and_then(|s| s.map_for(*layer)).and_then(|m| m.get(id));
+                    let prev = self
+                        .feature_state
+                        .states()
+                        .get(*source)
+                        .and_then(|s| s.map_for(*layer))
+                        .and_then(|m| m.get(id));
                     match (prev, state) {
                         (Some(prev), Some(state)) => !prev.cache_eq(state),
                         (prev, state) => prev.is_some() != state.is_some(),
@@ -343,7 +406,7 @@ impl Renderer {
                 .map(|c| (c.source.to_owned(), c.layer.map(str::to_owned), c.id.clone()))
                 .take(MAX_DIRTY_CHANGES + 1)
                 .collect();
-            self.advance_feature_state();
+            self.feature_state.advance();
             if !changed.is_empty() {
                 let few = (changed.len() <= MAX_DIRTY_CHANGES).then_some(&changed[..]);
                 self.edit_feature_states(few, |states| {
@@ -357,6 +420,6 @@ impl Renderer {
                 });
             }
         }
-        Ok(self.feature_state_revision)
+        Ok(self.feature_state.revision())
     }
 }

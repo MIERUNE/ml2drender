@@ -11,9 +11,85 @@ use crate::hash::HashMap;
 use crate::source::{Data, SourceKind, TileData, TileJson, stamp};
 use crate::tile::TileId;
 use crate::{
-    FrameNeeds, FrameSpace, FrameTiles, GlyphCache, LocalGlyph, OutputReservation, Partial, Renderer, Resource,
-    SpriteCache, image, mvt, render, symbol, tile,
+    FrameNeeds, FrameTiles, GlyphCache, LocalGlyph, Partial, Renderer, Resource, SpriteCache, image, mvt, render,
+    style, symbol, tile,
 };
+
+/// Decoded glyph store paired with the pending URL map and label plan derived from the current
+/// style and tiles. Grouping these ensures style or SDF-mode changes cannot leave stale requests
+/// or label plans behind.
+pub(crate) struct GlyphDelivery {
+    pub(crate) store: symbol::glyphs::Glyphs,
+    /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
+    /// `provide()` need not re-evaluate text.
+    urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
+    /// Prepared labels and code points by font stack. They depend on source data and camera, not
+    /// on downloaded glyphs.
+    plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
+}
+
+impl GlyphDelivery {
+    pub(crate) fn from_style(style: &style::Style) -> Self {
+        Self { store: symbol::glyphs::Glyphs::from_style(style), urls: Default::default(), plan: Default::default() }
+    }
+
+    pub(crate) fn update_style(&mut self, style: &style::Style) {
+        self.store.update_style(style);
+        self.clear_requests();
+    }
+
+    pub(crate) fn set_linear_sdf(&mut self, linear: bool) -> bool {
+        if self.store.set_linear_sdf(linear) {
+            self.invalidate_plan();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn invalidate_plan(&mut self) {
+        *self.plan.get_mut() = None;
+    }
+
+    pub(crate) fn clear_urls(&mut self) {
+        self.urls.get_mut().clear();
+    }
+
+    pub(crate) fn clear_requests(&mut self) {
+        self.clear_urls();
+        self.invalidate_plan();
+    }
+
+    pub(crate) fn take_url(&mut self, url: &str) -> Option<symbol::glyphs::RangeNeed> {
+        self.urls.get_mut().remove(url)
+    }
+
+    pub(crate) fn record_urls(&self, glyphs: Vec<(String, symbol::glyphs::RangeNeed)>) {
+        let mut urls = self.urls.borrow_mut();
+        for (url, (key, cps)) in glyphs {
+            urls.entry(url).or_insert_with(|| (key, BTreeSet::new())).1.extend(cps);
+        }
+    }
+
+    pub(crate) fn plan(&self) -> std::cell::Ref<'_, Option<symbol::layout::GlyphPlan>> {
+        self.plan.borrow()
+    }
+
+    pub(crate) fn plan_mut(&self) -> std::cell::RefMut<'_, Option<symbol::layout::GlyphPlan>> {
+        self.plan.borrow_mut()
+    }
+
+    pub(crate) fn reserve_planned(&mut self) {
+        if let Some(plan) = self.plan.get_mut().as_ref() {
+            self.store.reserve(&plan.dependencies);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn urls_empty(&self) -> bool {
+        self.urls.borrow().is_empty()
+    }
+}
 
 pub(crate) fn is_simple_lossless_webp(bytes: &[u8]) -> bool {
     bytes.len() >= 16 && &bytes[..4] == b"RIFF" && &bytes[8..16] == b"WEBPVP8L"
@@ -21,7 +97,7 @@ pub(crate) fn is_simple_lossless_webp(bytes: &[u8]) -> bool {
 
 impl Renderer {
     pub fn set_glyph_cache(&mut self, cache: &GlyphCache) {
-        self.glyphs.set_cache(cache.clone());
+        self.glyphs.store.set_cache(cache.clone());
     }
 
     /// Take sprite sheets from `cache`, and add those decoded here to it. Call this before the first
@@ -33,8 +109,8 @@ impl Renderer {
     /// Supply glyph PBFs by font stack and code points (`glyph_needs` / `provide_glyphs`) instead
     /// of range URLs through `needs` / `provide`.
     pub fn set_external_glyphs(&mut self, enabled: bool) {
-        if self.glyphs.external() != enabled {
-            self.glyphs.set_external(enabled);
+        if self.glyphs.store.external() != enabled {
+            self.glyphs.store.set_external(enabled);
             self.glyph_source_changed();
         }
     }
@@ -42,8 +118,8 @@ impl Renderer {
     /// Let the host draw ideographs, kana and Hangul with the device's fonts, as GL JS does by default
     /// (`local_glyph_needs` / `provide_local_glyphs`), instead of listing them for download.
     pub fn set_local_ideographs(&mut self, enabled: bool) {
-        if self.glyphs.local_ideographs() != enabled {
-            self.glyphs.set_local_ideographs(enabled);
+        if self.glyphs.store.local_ideographs() != enabled {
+            self.glyphs.store.set_local_ideographs(enabled);
             self.glyph_source_changed();
         }
     }
@@ -51,21 +127,21 @@ impl Renderer {
     /// Missing ideographs by font stack that the host should draw. Empty unless
     /// `set_local_ideographs(true)`. May grow as tiles arrive, like `needs`.
     pub fn local_glyph_needs(&self) -> Vec<(String, Vec<u32>)> {
-        if !self.glyphs.local_ideographs()
-            || !self.glyphs.enabled()
+        if !self.glyphs.store.local_ideographs()
+            || !self.glyphs.store.enabled()
             || self.export.is_some()
             || self.active_warp().is_some_and(|w| w.is_empty())
         {
             return vec![];
         }
         self.ensure_glyph_plan();
-        self.glyphs.local_requests(&self.glyph_plan.borrow().as_ref().unwrap().dependencies)
+        self.glyphs.store.local_requests(&self.glyphs.plan().as_ref().unwrap().dependencies)
     }
 
     /// Hand over ideographs of `font` drawn by the host.
     pub fn provide_local_glyphs(&mut self, font: &str, glyphs: &[LocalGlyph]) {
         self.glyphs_arrived();
-        self.glyphs.provide_local(font, glyphs);
+        self.glyphs.store.provide_local(font, glyphs);
     }
 
     /// Resources still required before `render` can run. May grow after `provide`
@@ -117,7 +193,7 @@ impl Renderer {
     /// Missing glyph code points grouped by font stack when external glyph loading is enabled
     /// (`set_external_glyphs(true)`).
     pub fn glyph_needs(&self) -> Vec<(String, Vec<u32>)> {
-        if !self.glyphs.external()
+        if !self.glyphs.store.external()
             || !self.uses_glyphs()
             || self.export.is_some()
             || self.active_warp().is_some_and(|w| w.is_empty())
@@ -126,7 +202,7 @@ impl Renderer {
         }
         self.ensure_glyph_plan();
         let mut ignored = BTreeSet::new();
-        self.glyphs.requests_by_font(&self.glyph_plan.borrow().as_ref().unwrap().dependencies, &mut ignored)
+        self.glyphs.store.requests_by_font(&self.glyphs.plan().as_ref().unwrap().dependencies, &mut ignored)
     }
 
     /// Whether sources of visible symbol layers are still loading, so that more characters may follow.
@@ -150,7 +226,7 @@ impl Renderer {
     /// multiple 256-codepoint ranges). `None` means the fetch failed.
     pub fn provide_glyphs(&mut self, font: &str, codepoints: &[u32], bytes: Option<&[u8]>) {
         self.glyphs_arrived();
-        self.glyphs.provide_codepoints(font, codepoints, bytes);
+        self.glyphs.store.provide_codepoints(font, codepoints, bytes);
     }
 
     /// Mark every downloaded tile, image and source document as out of date. Renders keep using
@@ -224,8 +300,6 @@ impl Renderer {
     // space released by the previous RGBA image. Claim it first, without
     // clearing it until we know the background.
     fn reserve_output(&self) {
-        const MAX_BYTES: usize = 16 * 1024 * 1024; // At most 16 MiB while waiting for resources.
-        let Some(space) = &self.output_space else { return };
         if self.export.is_some() {
             return;
         }
@@ -233,27 +307,12 @@ impl Renderer {
         if LIVE_RENDERERS.get() > 1 {
             return;
         }
-        space.get_or_init(|| {
-            let pixels = |css: u32| (css as f64 * self.view.pixel_ratio).round() as usize;
-            let len = match self.active_warp() {
-                Some(warp) => (warp.size[0] - 2 * warp.margin).saturating_mul(warp.size[1] - 2 * warp.margin),
-                None => pixels(self.view.width).saturating_mul(pixels(self.view.height)),
-            };
-            let mut buffers = FrameSpace::default();
-            // Allocate largest first. A smaller depth allocation can split
-            // the one free block large enough for the color buffer.
-            let Some(reservation) = OutputReservation::acquire() else { return buffers };
-            if len == 0 || len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
-                return buffers;
-            }
-            buffers.reservation = Some(reservation);
-            // The previous frame is only a hint. The opaque pass decides
-            // whether to use this capacity and initializes it then.
-            if self.last_frame_used_depth && len <= MAX_BYTES / 5 {
-                let _ = buffers.depth.try_reserve_exact(len);
-            }
-            buffers
-        });
+        let pixels = |css: u32| (css as f64 * self.view.pixel_ratio).round() as usize;
+        let len = match self.active_warp() {
+            Some(warp) => (warp.size[0] - 2 * warp.margin).saturating_mul(warp.size[1] - 2 * warp.margin),
+            None => pixels(self.view.width).saturating_mul(pixels(self.view.height)),
+        };
+        self.output_space.reserve(len);
     }
 
     // The flag means only glyph ranges are outstanding. Check before
@@ -292,7 +351,7 @@ impl Renderer {
         if self.keep_buckets && only_fonts {
             self.reserve_output();
         }
-        if self.export.is_none() && self.glyphs.external() {
+        if self.export.is_none() && self.glyphs.store.external() {
             let mut glyphs = self.collect_glyph_needs_by_font(&mut out);
             glyphs.extend(self.local_glyph_needs());
             let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty());
@@ -302,10 +361,7 @@ impl Renderer {
         let local = self.local_glyph_needs();
         let glyph_only = only_fonts && (!out.is_empty() || !glyphs.is_empty() || !local.is_empty());
         out.extend(glyphs.iter().map(|(url, _)| url.clone()));
-        let mut glyph_urls = self.glyph_urls.borrow_mut();
-        for (url, (key, cps)) in glyphs {
-            glyph_urls.entry(url).or_insert_with(|| (key, BTreeSet::new())).1.extend(cps);
-        }
+        self.glyphs.record_urls(glyphs);
         FrameNeeds { resources: out.into_iter().map(|url| Resource { url }).collect(), glyphs: local, glyph_only }
     }
 
@@ -314,13 +370,13 @@ impl Renderer {
         if self.active_cells().is_some() {
             return false;
         }
-        self.glyphs.enabled()
+        self.glyphs.store.enabled()
     }
 
     /// Glyph ranges still to fetch for the text of the loaded tiles. Text is only known once
     /// its tiles are decoded, so this grows as tiles arrive.
     pub(crate) fn ensure_glyph_plan(&self) {
-        if self.glyph_plan.borrow().is_some() {
+        if self.glyphs.plan().is_some() {
             return;
         }
         let ctx = self.ctx();
@@ -369,7 +425,7 @@ impl Renderer {
                 }
             }
         }
-        *self.glyph_plan.borrow_mut() = Some(plan);
+        *self.glyphs.plan_mut() = Some(plan);
     }
 
     fn collect_glyph_needs(&self, urls: &mut BTreeSet<String>) -> Vec<(String, symbol::glyphs::RangeNeed)> {
@@ -377,7 +433,7 @@ impl Renderer {
             return vec![];
         }
         self.ensure_glyph_plan();
-        self.glyphs.requests(&self.glyph_plan.borrow().as_ref().unwrap().dependencies, urls)
+        self.glyphs.store.requests(&self.glyphs.plan().as_ref().unwrap().dependencies, urls)
     }
 
     fn collect_glyph_needs_by_font(&self, urls: &mut BTreeSet<String>) -> Vec<(String, Vec<u32>)> {
@@ -385,7 +441,7 @@ impl Renderer {
             return vec![];
         }
         self.ensure_glyph_plan();
-        self.glyphs.requests_by_font(&self.glyph_plan.borrow().as_ref().unwrap().dependencies, urls)
+        self.glyphs.store.requests_by_font(&self.glyphs.plan().as_ref().unwrap().dependencies, urls)
     }
 
     /// Hand over the fetched bytes of `url` in order, in parts that add up to
@@ -401,7 +457,7 @@ impl Renderer {
         let partial = self.parts.entry(url.to_owned()).or_insert_with(|| Partial {
             received: 0,
             #[cfg(feature = "font-faces")]
-            bytes: (!self.glyphs.pending_font(url)).then(|| Vec::with_capacity(total.min(1 << 26))),
+            bytes: (!self.glyphs.store.pending_font(url)).then(|| Vec::with_capacity(total.min(1 << 26))),
             #[cfg(not(feature = "font-faces"))]
             bytes: Some(Vec::with_capacity(total.min(1 << 26))),
         });
@@ -416,7 +472,7 @@ impl Renderer {
             Some(bytes) => bytes.extend_from_slice(part),
             #[cfg(feature = "font-faces")]
             None => {
-                self.glyphs.provide_font_part(url, part, last);
+                self.glyphs.store.provide_font_part(url, part, last);
                 if last {
                     self.parts.remove(url);
                     self.invalidate_frame();
@@ -470,7 +526,7 @@ impl Renderer {
         self.parts.remove(url);
         // A range can change metrics and collision outcomes. Drop the
         // placement before decoding, but keep an eligible preview background.
-        let glyph_key = self.glyph_urls.get_mut().remove(url);
+        let glyph_key = self.glyphs.take_url(url);
         if glyph_key.is_some() {
             self.glyphs_arrived();
         } else {
@@ -489,9 +545,9 @@ impl Renderer {
         }
         // Glyph ranges are recognized from the last `needs()` (evaluating text is costly).
         #[cfg(feature = "font-faces")]
-        self.glyphs.provide_font(url, bytes);
+        self.glyphs.store.provide_font(url, bytes);
         if let Some((key, wanted)) = glyph_key {
-            self.glyphs.provide(key, &wanted, bytes);
+            self.glyphs.store.provide(key, &wanted, bytes);
             if bytes.is_some_and(|b| !symbol::glyphs::is_complete(b)) {
                 fail("glyphs", "it is not a valid or complete glyph file");
             }
@@ -596,7 +652,7 @@ impl Renderer {
         // the background must be dropped even if it was a glyph URL.
         if changed {
             self.invalidate_frame();
-            *self.glyph_plan.get_mut() = None;
+            self.glyphs.invalidate_plan();
         }
     }
 }

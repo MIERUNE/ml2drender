@@ -369,7 +369,7 @@ mod tests {
             let style = CompiledStyle::compile_with_local_glyphs(&spec.to_string(), &atlas).unwrap();
             let view = View { zoom: 0., tiled: false, ..View::tile(0, 0, 0, 128) };
             let mut r = Renderer::from_style(&style, view);
-            assert_eq!(r.projected.is_some(), globe);
+            assert_eq!(r.projection.is_active(), globe);
             assert!(r.needs().is_empty());
             // Distance from fully transparent or opaque, summed over the image.
             let partial =

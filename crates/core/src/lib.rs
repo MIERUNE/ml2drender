@@ -299,6 +299,193 @@ impl ActiveProjection {
     }
 }
 
+/// Geometry evictions triggered when switching active projections.
+struct ProjectionTransition {
+    touched_projection: bool,
+    drop_globe: Option<(u64, bool)>,
+    drop_crs: [Option<u64>; 2],
+}
+
+/// Active non-Mercator projection together with the recent CRS history (for bounded tile geometry
+/// retention) and optional sibling camera cache (for interleaved projected renders).
+#[derive(Default)]
+struct ProjectionState {
+    active: Option<ActiveProjection>,
+    /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
+    /// another. Only those and the current one keep their geometry on the tiles.
+    recent_crs: Vec<(u64, bool)>,
+    suspended: Option<Vec<(reproject::ProjectedView, Rc<reproject::Warp>, View)>>,
+}
+
+impl ProjectionState {
+    fn active(&self) -> Option<&ActiveProjection> {
+        self.active.as_ref()
+    }
+
+    fn warp(&self) -> Option<&Rc<reproject::Warp>> {
+        self.active.as_ref().map(ActiveProjection::warp)
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn tiled(&self, default: bool) -> bool {
+        self.active.as_ref().map_or(default, ActiveProjection::tiled)
+    }
+
+    fn set_reuse_views(&mut self, enabled: bool) {
+        if enabled {
+            self.suspended.get_or_insert_with(Vec::new);
+        } else {
+            self.suspended = None;
+        }
+    }
+
+    fn take_suspended(
+        &mut self,
+        view: &reproject::ProjectedView,
+    ) -> Option<(reproject::ProjectedView, Rc<reproject::Warp>, View)> {
+        let views = self.suspended.as_mut()?;
+        let index = views.iter().position(|(v, _, _)| v == view)?;
+        Some(views.remove(index))
+    }
+
+    fn suspend_current(&mut self, next_view: &reproject::ProjectedView, current_view: View) {
+        let Some(views) = &mut self.suspended else { return };
+        let same_crs = match &self.active {
+            Some(ActiveProjection::Projected(v, warp)) if v.projjson == next_view.projjson => Some((v, warp)),
+            _ => None,
+        };
+        let Some((v, warp)) = same_crs else {
+            views.clear();
+            return;
+        };
+        // Only keep siblings of this CRS. Together the three inactive
+        // cameras retain less than 1 MiB of nodes and PROJJSON.
+        if next_view.projjson.len() <= 32 * 1024 && warp.can_suspend() {
+            if views.len() == 3 {
+                views.remove(0);
+            }
+            views.push((v.clone(), Rc::clone(warp), current_view));
+        }
+    }
+
+    fn replace(&mut self, next: Option<ActiveProjection>) -> ProjectionTransition {
+        let touched_projection = next.is_some() || self.active.is_some();
+        let shares = matches!(&next, Some(ActiveProjection::Globe { warp, .. }) if warp.globeness() == 1.0);
+        let next_crs = match &next {
+            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
+            _ => None,
+        };
+        let previous = std::mem::replace(&mut self.active, next);
+        let mut drop_globe = None;
+        // A globe CRS includes the camera center and radius. During fractional
+        // zooms the same tiles can stay visible indefinitely, so tile eviction
+        // alone cannot bound the number of projected meshes on each tile.
+        if let Some(ActiveProjection::Globe { warp, .. }) = &previous
+            && self.warp().is_none_or(|w| w.crs_key != warp.crs_key)
+        {
+            drop_globe = Some((warp.crs_key, shares));
+        }
+        // Nor while the parameters of a PROJJSON CRS change. Keep only what a host taking turns
+        // between a few comes back to: the steps of a drag are not drawn again.
+        let previous_crs = match &previous {
+            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
+            _ => None,
+        };
+        let mut drop_crs = [None, None];
+        if previous_crs != next_crs {
+            if let Some(crs) = previous_crs
+                && self.recent_crs.contains(&(crs, false))
+            {
+                drop_crs[0] = Some(crs);
+            }
+            if let Some(crs) = next_crs {
+                let count = self.recent_crs.len();
+                self.recent_crs.retain(|&(k, _)| k != crs);
+                self.recent_crs.push((crs, self.recent_crs.len() < count));
+                if self.recent_crs.len() > MAX_RECENT_CRS {
+                    let (oldest, _) = self.recent_crs.remove(0);
+                    drop_crs[1] = Some(oldest);
+                }
+            }
+        }
+        ProjectionTransition { touched_projection, drop_globe, drop_crs }
+    }
+
+    #[cfg(test)]
+    fn suspended(&self) -> Option<&[(reproject::ProjectedView, Rc<reproject::Warp>, View)]> {
+        self.suspended.as_deref()
+    }
+}
+
+/// Lazy single-frame output reservation paired with the depth-buffer hint from the last frame.
+#[derive(Default)]
+struct OutputSpace {
+    // Armed by a low-memory trim or a move along a tile grid. Filled by
+    // needs() and consumed by one draw.
+    space: Option<std::cell::OnceCell<FrameSpace>>,
+    last_frame_used_depth: bool,
+}
+
+impl OutputSpace {
+    fn disarm(&mut self) {
+        self.space = None;
+    }
+
+    fn arm(&mut self) {
+        self.space.get_or_insert_default();
+    }
+
+    fn reset(&mut self, arm: bool) {
+        self.space = arm.then(std::cell::OnceCell::new);
+    }
+
+    fn take(&mut self) -> Option<FrameSpace> {
+        self.space.take().and_then(std::cell::OnceCell::into_inner)
+    }
+
+    fn take_reservation(&mut self) -> Option<OutputReservation> {
+        self.space.as_mut().and_then(std::cell::OnceCell::get_mut).and_then(|space| space.reservation.take())
+    }
+
+    fn record_depth(&mut self, used: bool) {
+        self.last_frame_used_depth = used;
+    }
+
+    fn reserve(&self, len: usize) {
+        const MAX_BYTES: usize = 16 * 1024 * 1024; // At most 16 MiB while waiting for resources.
+        let Some(space) = &self.space else { return };
+        space.get_or_init(|| {
+            let mut buffers = FrameSpace::default();
+            // Allocate largest first. A smaller depth allocation can split
+            // the one free block large enough for the color buffer.
+            let Some(reservation) = OutputReservation::acquire() else { return buffers };
+            if len == 0 || len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
+                return buffers;
+            }
+            buffers.reservation = Some(reservation);
+            // The previous frame is only a hint. The opaque pass decides
+            // whether to use this capacity and initializes it then.
+            if self.last_frame_used_depth && len <= MAX_BYTES / 5 {
+                let _ = buffers.depth.try_reserve_exact(len);
+            }
+            buffers
+        });
+    }
+
+    #[cfg(test)]
+    fn cell(&self) -> Option<&std::cell::OnceCell<FrameSpace>> {
+        self.space.as_ref()
+    }
+
+    #[cfg(test)]
+    fn last_frame_used_depth(&self) -> bool {
+        self.last_frame_used_depth
+    }
+}
+
 // Counts the renderers that share a Wasm heap. An output reserved while others
 // load or draw adds to their peak, so only a lone renderer reserves one.
 // Native hosts can move a renderer between threads, which this cannot follow.
@@ -445,18 +632,12 @@ pub struct Renderer {
     sprites: sprite::Sprites,
     image_revision: u32,
 
-    glyphs: symbol::glyphs::Glyphs,
-    /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
-    /// `provide()` need not re-evaluate text.
-    glyph_urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
+    glyphs: delivery::GlyphDelivery,
     /// Resources arriving through `provide_part`.
     parts: HashMap<String, Partial>,
     failures: failures::Failures,
     /// `render::bucket_inputs` of the style.
     bucket_inputs: HashMap<usize, render::BucketInputs>,
-    /// Prepared labels and code points by font stack. They depend on source data and camera, not
-    /// on downloaded glyphs.
-    glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
     /// The collision grid of the last placement, cleared and reused by the next.
     collision: std::cell::RefCell<Option<symbol::placement::CollisionIndex>>,
     /// Tile URLs returned by `needs()` and not yet provided, with their source, tile and density.
@@ -465,11 +646,7 @@ pub struct Renderer {
     /// Advances with every view change, or set by `set_ticket`; orders tiles for eviction.
     clock: u64,
     kept: KeptPixels,
-    seen_interactive_edit: bool,
-    // A small pan or a filter state change opts in only until the camera is rebuilt.
-    retain_for_view: bool,
-    /// The running transitions repaint too much of the frame to retain it between their steps.
-    redraw_transitions: bool,
+    retained_policy: frame_cache::RetainedPolicy,
     // Anchor and absolute offset for a demo pan.
     // Keep the logical camera for other projections and the end of a gesture.
     pixel_pan: Option<tile::PixelPan>,
@@ -481,33 +658,19 @@ pub struct Renderer {
     /// Draw collision boxes and circles over symbol layers (`showCollisionBoxes`).
     collision_debug: bool,
     text_quality: render::TextQuality,
-    /// Set by `set_projected_view` or by a style declaring `projection: { type: "globe" | ... }`:
-    /// `view` is then the Mercator render of its rasters and DEMs, warped into it.
-    projected: Option<ActiveProjection>,
-    /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
-    /// another. Only those and the current one keep their geometry on the tiles.
-    recent_crs: Vec<(u64, bool)>,
-    suspended: Option<Vec<(reproject::ProjectedView, Rc<reproject::Warp>, View)>>,
+    /// Active non-Mercator projection, recent CRS history, and optional suspended sibling views.
+    projection: ProjectionState,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
     keep_buckets: bool,
-    // Armed by a low-memory trim or a move along a tile grid. Filled by
-    // needs() and consumed by one draw.
-    output_space: Option<std::cell::OnceCell<FrameSpace>>,
+    output_space: OutputSpace,
     #[cfg(any(target_arch = "wasm32", test))]
     _live: LiveRenderer,
-    last_frame_used_depth: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
     export: Option<String>,
     /// Runtime overrides for `["global-state", ...]` expressions (`None` uses the style defaults).
     global_state: Option<expression::GlobalState>,
-    /// Runtime `["feature-state", ...]` values, by source, optional source layer and stringified ID.
-    feature_states: render::FeatureStates,
-    /// The `set_feature_states_json` input that produced `feature_states`. Hosts resend the
-    /// same selection on every render; equal input skips parsing it. Every other change to
-    /// `feature_states` clears it.
-    feature_states_json: Option<Box<str>>,
-    // Local to this renderer. Zero requests a full replacement from the host.
-    feature_state_revision: u32,
+    /// Runtime `["feature-state", ...]` values, JSON deduplication cache, and local revision.
+    feature_state: feature_state::FeatureStateStore,
 }
 
 /// `getCoordinatesCenterTileID`: the tile an image source is drawn in, and its corners in
@@ -710,7 +873,7 @@ impl Renderer {
 
     fn build(style: Rc<style::Style>, definitions: HashMap<String, CompiledSource>, view: View) -> Self {
         let sprites = sprite::Sprites::new(&style.sprites, view.pixel_ratio);
-        let glyphs = symbol::glyphs::Glyphs::from_style(&style);
+        let glyphs = delivery::GlyphDelivery::from_style(&style);
         let sources = definitions.into_iter().map(|(id, def)| (id, Source::from_compiled(def))).collect();
         let bucket_inputs = render::bucket_inputs(&style.layers);
         let mut r = Self {
@@ -720,7 +883,6 @@ impl Renderer {
             sprites,
             image_revision: 1,
             glyphs,
-            glyph_urls: Default::default(),
             parts: Default::default(),
             failures: Default::default(),
             bucket_inputs,
@@ -742,35 +904,27 @@ impl Renderer {
             style_revision: 0,
             preview: false,
             glyph_preview: false,
-            glyph_plan: Default::default(),
             collision: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
             requested: Default::default(),
             clock: 0,
             kept: KeptPixels::default(),
-            seen_interactive_edit: false,
-            retain_for_view: false,
-            redraw_transitions: false,
+            retained_policy: frame_cache::RetainedPolicy::default(),
             pixel_pan: None,
             view,
             max_zoom: 22.0,
             cross_source_collisions: true,
             collision_debug: false,
             text_quality: render::TextQuality::GlJs,
-            projected: None,
-            recent_crs: Vec::new(),
-            suspended: None,
+            projection: ProjectionState::default(),
             keep_buckets: true,
-            output_space: None,
+            output_space: OutputSpace::default(),
             #[cfg(any(target_arch = "wasm32", test))]
             _live: LiveRenderer::new(),
-            last_frame_used_depth: false,
             export: None,
             global_state: None,
-            feature_states: HashMap::default(),
-            feature_states_json: None,
-            feature_state_revision: 1,
+            feature_state: feature_state::FeatureStateStore::new(),
         };
         r.apply_style_projection(view);
         r
@@ -823,8 +977,7 @@ impl Renderer {
             })
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
-        self.feature_states.retain(|id, _| retained_sources.contains(id.as_str()));
-        self.advance_feature_state();
+        self.feature_state.retain_sources(|id| retained_sources.contains(id));
         if let Some(id) = self.export.as_deref() {
             match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
                 Some(src) => {
@@ -833,8 +986,6 @@ impl Renderer {
                 None => self.export = None,
             }
         }
-        self.glyph_urls.get_mut().clear();
-        *self.glyph_plan.get_mut() = None;
         self.requested.get_mut().clear();
         let mut symbol_fades = self.fades.take();
         let mut raster_fades = self.raster_fades.take();
@@ -895,7 +1046,7 @@ impl Renderer {
         self.style = compiled.style.clone();
         self.style_revision = 0;
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
-        match &self.projected {
+        match self.projection.active() {
             Some(ActiveProjection::Projected(..)) => self.rebuild_transform(),
             Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
             None => self.apply_style_projection(self.view),
@@ -903,7 +1054,7 @@ impl Renderer {
     }
 
     fn active_warp(&self) -> Option<&Rc<reproject::Warp>> {
-        self.projected.as_ref().map(ActiveProjection::warp)
+        self.projection.warp()
     }
 
     /// Drop the fills and lines projected to a CRS, and those globes share unless `keep_shared`.
@@ -921,50 +1072,21 @@ impl Renderer {
     }
 
     fn replace_projection(&mut self, next: Option<ActiveProjection>) {
-        if next.is_some() || self.projected.is_some() {
-            self.output_space = None;
+        let transition = self.projection.replace(next);
+        if transition.touched_projection {
+            self.output_space.disarm();
         }
-        let shares = matches!(&next, Some(ActiveProjection::Globe { warp, .. }) if warp.globeness() == 1.0);
-        let next_crs = match &next {
-            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
-            _ => None,
-        };
-        let previous = std::mem::replace(&mut self.projected, next);
-        // A globe CRS includes the camera center and radius. During fractional
-        // zooms the same tiles can stay visible indefinitely, so tile eviction
-        // alone cannot bound the number of projected meshes on each tile.
-        if let Some(ActiveProjection::Globe { warp, .. }) = &previous
-            && self.active_warp().is_none_or(|w| w.crs_key != warp.crs_key)
-        {
-            self.drop_projected_geometry(warp.crs_key, shares);
+        if let Some((crs_key, keep_shared)) = transition.drop_globe {
+            self.drop_projected_geometry(crs_key, keep_shared);
         }
-        // Nor while the parameters of a PROJJSON CRS change. Keep only what a host taking turns
-        // between a few comes back to: the steps of a drag are not drawn again.
-        let previous_crs = match &previous {
-            Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
-            _ => None,
-        };
-        if previous_crs != next_crs {
-            if let Some(crs) = previous_crs
-                && self.recent_crs.contains(&(crs, false))
-            {
-                self.drop_projected_geometry(crs, true);
-            }
-            if let Some(crs) = next_crs {
-                let count = self.recent_crs.len();
-                self.recent_crs.retain(|&(k, _)| k != crs);
-                self.recent_crs.push((crs, self.recent_crs.len() < count));
-                if self.recent_crs.len() > MAX_RECENT_CRS {
-                    let (oldest, _) = self.recent_crs.remove(0);
-                    self.drop_projected_geometry(oldest, true);
-                }
-            }
+        for crs_key in transition.drop_crs.into_iter().flatten() {
+            self.drop_projected_geometry(crs_key, true);
         }
         self.rebuild_transform();
     }
 
     fn refresh_style_projection(&mut self) {
-        match &self.projected {
+        match self.projection.active() {
             Some(ActiveProjection::Projected(..)) => {}
             Some(ActiveProjection::Globe { view, .. }) => self.apply_style_projection(*view),
             None => self.apply_style_projection(self.view),
@@ -986,9 +1108,9 @@ impl Renderer {
     }
 
     fn rebuild_transform(&mut self) {
-        self.retain_for_view = false;
+        self.retained_policy.on_camera_rebuild();
         self.invalidate_frame();
-        *self.glyph_plan.get_mut() = None;
+        self.glyphs.invalidate_plan();
         let v = self.view;
         let zoom = v.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
         let (w, h) = (v.width as f64, v.height as f64);
@@ -1043,7 +1165,7 @@ impl Renderer {
         self.text_cells = cells;
         self.captured_scene = None;
         self.invalidate_frame();
-        *self.glyph_plan.get_mut() = None;
+        self.glyphs.invalidate_plan();
         for src in self.sources.values_mut() {
             src.clear_symbol_buckets();
         }
@@ -1063,8 +1185,8 @@ impl Renderer {
     /// MapLibre's `maxZoom` map option: clamps the camera zoom and bounds tile slicing.
     pub fn set_max_zoom(&mut self, max_zoom: f64) {
         self.max_zoom = max_zoom;
-        if let Some(ActiveProjection::Globe { view, .. }) = self.projected {
-            self.apply_style_projection(view);
+        if let Some(ActiveProjection::Globe { view, .. }) = self.projection.active() {
+            self.apply_style_projection(*view);
             return;
         }
         self.rebuild_transform();
@@ -1108,7 +1230,7 @@ impl Renderer {
 
     fn set_view_inner(&mut self, view: View, pixel_pan: Option<tile::PixelPan>) {
         let tiled = self.tiled();
-        let prev_view = match &self.projected {
+        let prev_view = match self.projection.active() {
             Some(ActiveProjection::Globe { view: v, .. }) => Some(*v),
             None => Some(self.view),
             Some(ActiveProjection::Projected(..)) => None,
@@ -1116,26 +1238,26 @@ impl Renderer {
         if prev_view == Some(view) && self.pixel_pan == pixel_pan {
             if view.tiled != tiled {
                 // Tiles keep more points (see `tile_layers`), whose text may need more glyphs.
-                *self.glyph_plan.get_mut() = None;
+                self.glyphs.invalidate_plan();
             }
             return;
         }
         if view.width != self.view.width || view.height != self.view.height || view.pixel_ratio != self.view.pixel_ratio
         {
-            self.output_space = None;
+            self.output_space.disarm();
         } else if self.keep_buckets {
             // A tile grid repeats the output size. Arm a lazy reservation for
             // the next draw. Keep any capacity already reserved for another
             // request on this grid.
-            if tiled && view.tiled && self.projected.is_none() {
-                self.output_space.get_or_insert_default();
+            if tiled && view.tiled && !self.projection.is_active() {
+                self.output_space.arm();
             } else {
-                self.output_space = None;
+                self.output_space.disarm();
             }
         }
         let same_pan_params = prev_view.is_some_and(|pv| {
             self.keep_buckets
-                && self.projected.is_none()
+                && !self.projection.is_active()
                 && !tiled
                 && !view.tiled
                 && pv.zoom == view.zoom
@@ -1198,7 +1320,7 @@ impl Renderer {
                     // The first override can be a one-shot render. On a later filter
                     // change keep the new settled pixels for repeat draws of this view.
                     if filter_changed && self.global_state.is_some() {
-                        self.retain_for_view = true;
+                        self.retained_policy.opt_in_view();
                     }
                     (filter_changed || intersects(&keys.layout), intersects(&keys.visibility), intersects(&keys.paint))
                 }
@@ -1254,7 +1376,7 @@ impl Renderer {
             self.refresh_style_projection();
         }
         if clear_glyph_plan {
-            *self.glyph_plan.get_mut() = None;
+            self.glyphs.invalidate_plan();
         }
         for (source, layouts) in invalidated_layouts {
             if let Some(src) = self.sources.get_mut(&source) {
@@ -1298,9 +1420,9 @@ impl Renderer {
         self.invalidate_frame();
         self.keep_buckets = keep;
         if keep {
-            self.output_space = None;
-        } else if self.view.tiled && self.projected.is_none() {
-            self.output_space.get_or_insert_default();
+            self.output_space.disarm();
+        } else if self.view.tiled && !self.projection.is_active() {
+            self.output_space.arm();
         }
     }
 
@@ -1312,11 +1434,7 @@ impl Renderer {
     /// Disable when the last request finishes to release all inactive cameras.
     #[doc(hidden)]
     pub fn reuse_projected_views(&mut self, enabled: bool) {
-        if enabled {
-            self.suspended.get_or_insert_with(Vec::new);
-        } else {
-            self.suspended = None;
-        }
+        self.projection.set_reuse_views(enabled);
     }
 
     /// Renders `view`, a box in a projected CRS, instead of a Mercator camera. Layers drawn from
@@ -1324,39 +1442,22 @@ impl Renderer {
     /// rendered directly into the projected output; image sources are rendered in Mercator and
     /// warped. Call `needs()` again afterwards.
     pub fn set_projected_view(&mut self, view: &reproject::ProjectedView) -> Result<(), Error> {
-        if matches!(&self.projected, Some(ActiveProjection::Projected(v, _)) if v == view) {
+        if matches!(self.projection.active(), Some(ActiveProjection::Projected(v, _)) if v == view) {
             return Ok(());
         }
         let tiled = self.tiled();
-        let previous = match &self.projected {
-            Some(ActiveProjection::Projected(v, warp)) if v.projjson == view.projjson => Some(warp.as_ref()),
-            _ => None,
-        };
-        let cached = self.suspended.as_mut().and_then(|views| {
-            let index = views.iter().position(|(v, _, _)| v == view)?;
-            Some(views.remove(index))
-        });
+        let cached = self.projection.take_suspended(view);
         let (next, mercator) = if let Some((v, warp, camera)) = cached {
             (ActiveProjection::Projected(v, warp), Some(camera))
         } else {
+            let previous = match self.projection.active() {
+                Some(ActiveProjection::Projected(v, warp)) if v.projjson == view.projjson => Some(warp.as_ref()),
+                _ => None,
+            };
             let (warp, camera) = reproject::Warp::for_camera(view, previous)?;
             (ActiveProjection::Projected(view.clone(), Rc::new(warp)), camera)
         };
-        // Only keep siblings of this CRS. Together the three inactive
-        // cameras retain less than 1 MiB of nodes and PROJJSON.
-        if let Some(views) = &mut self.suspended {
-            if previous.is_none() {
-                views.clear();
-            } else if view.projjson.len() <= 32 * 1024
-                && previous.is_some_and(|w| w.can_suspend())
-                && let Some(ActiveProjection::Projected(v, warp)) = &self.projected
-            {
-                if views.len() == 3 {
-                    views.remove(0);
-                }
-                views.push((v.clone(), Rc::clone(warp), self.view));
-            }
-        }
+        self.projection.suspend_current(view, self.view);
         // An empty warp keeps the previous Mercator view. Its cached sprite
         // and {ratio} tiles must stay at that view's density as well.
         if let Some(mercator) = mercator {
@@ -1367,14 +1468,14 @@ impl Renderer {
         self.pixel_pan = None;
         self.replace_projection(Some(next));
         if view.tiled != tiled {
-            *self.glyph_plan.get_mut() = None;
+            self.glyphs.invalidate_plan();
         }
         Ok(())
     }
 
     /// Whether the view is a tile of a grid (`View::tiled`, `ProjectedView::tiled`).
     fn tiled(&self) -> bool {
-        self.projected.as_ref().map_or(self.view.tiled, ActiveProjection::tiled)
+        self.projection.tiled(self.view.tiled)
     }
 
     /// Release tile data after the last outstanding render or export finishes.
@@ -1383,11 +1484,10 @@ impl Renderer {
     /// This discards outstanding tile requests, so do not call it between fetch rounds.
     pub fn trim_tiles(&mut self, keep_parent: bool) {
         self.invalidate_frame();
-        self.output_space = (!self.keep_buckets).then(std::cell::OnceCell::new);
+        self.output_space.reset(!self.keep_buckets);
         self.raster_fades = None;
         self.requested.get_mut().clear();
-        self.glyph_urls.get_mut().clear();
-        *self.glyph_plan.get_mut() = None;
+        self.glyphs.clear_requests();
         self.sprites.trim();
         for src in self.sources.values_mut() {
             src.trim_for_memory(keep_parent, self.clock);
@@ -1427,7 +1527,6 @@ impl Renderer {
         self.text_quality = quality;
         // Glyphs drawn from declared fonts change, and symbol buckets hold them.
         if self.glyphs.set_linear_sdf(quality.linear_sdf()) {
-            *self.glyph_plan.get_mut() = None;
             for source in self.sources.values_mut() {
                 source.clear_symbol_buckets();
             }
@@ -1572,7 +1671,7 @@ impl Renderer {
         // DEMs: they read their neighbors' edges.
         let t = &self.transform;
         let margin = (self.view.margin as f64 * t.pixel_ratio).round();
-        let mut tiles = if src.kind == SourceKind::Raster && self.projected.is_none() && margin > 0.0 {
+        let mut tiles = if src.kind == SourceKind::Raster && !self.projection.is_active() && margin > 0.0 {
             // Within a millionth of a pixel of the centers, in case one is on a tile's edge.
             let e = margin + 0.5 - 1e-6;
             // The target's size (`render`), whole pixels.
@@ -1801,7 +1900,7 @@ impl Renderer {
             ctx.script_check = self.style.script_check();
             ctx
         };
-        ctx.with_state(self.global_state.as_ref(), Some(&self.feature_states))
+        ctx.with_state(self.global_state.as_ref(), Some(self.feature_state.states()))
             .with_bucket_inputs(&self.bucket_inputs, self.queries_enabled)
             .with_paint_transitions((!self.paint_transitions.is_empty()).then_some(&self.paint_transitions))
     }
@@ -2127,7 +2226,7 @@ impl Renderer {
         let glyph_wait =
             glyph_only
                 && self.keep_buckets
-                && !self.glyphs.has_faces()
+                && !self.glyphs.store.has_faces()
                 && !self.style.layers.iter().any(|l| {
                     l.layer_type() == &LayerType::Raster && !l.is_hidden(&self.eval_context(self.transform.zoom))
                 });
@@ -2152,14 +2251,14 @@ impl Renderer {
         let defer_eviction =
             self.preview || (now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| !rf.rendered.is_empty()));
         let raster_animation = now_ms.map(|t| (raster_fades.get_or_insert_with(Default::default).as_mut(), t));
-        let reserve = self.preview && self.uses_glyphs() && !self.glyphs.has_faces();
+        let reserve = self.preview && self.uses_glyphs() && !self.glyphs.store.has_faces();
         if reserve {
             self.ensure_glyph_plan();
-            self.glyphs.reserve(&self.glyph_plan.borrow().as_ref().unwrap().dependencies);
+            self.glyphs.reserve_planned();
         }
         let result = self.render_inner((!defer_eviction).then_some(oldest), animation, raster_animation, None);
         if reserve {
-            self.glyphs.release();
+            self.glyphs.store.release();
         }
         let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
@@ -2200,12 +2299,12 @@ impl Renderer {
     ) -> Result<FrameOutput, Error> {
         use frame_cache::{FramePlan, Start};
         if prepare.is_none() {
-            self.glyphs.settle();
+            self.glyphs.store.settle();
         }
         if let Some((rf, _)) = &mut raster_animation {
             rf.pending = false;
         }
-        let space = self.output_space.take().and_then(std::cell::OnceCell::into_inner);
+        let space = self.output_space.take();
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
         #[cfg(feature = "scene-capture")]
         let mut scene: Option<Scene> = None;
@@ -2571,7 +2670,7 @@ impl Renderer {
             FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
         };
         self.kept.save_backgrounds(pan, fade_background);
-        self.last_frame_used_depth = used_depth;
+        self.output_space.record_depth(used_depth);
         self.store_feature_index(index);
         #[cfg(feature = "scene-capture")]
         {
