@@ -133,6 +133,27 @@ impl Dash {
         raster::smoothstep(0.5 - gamma, 0.5 + gamma, sdf)
     }
 
+    #[inline]
+    pub(super) fn is_flat(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Flat-cap (`n == 0`) coverage with hoisted smoothstep edge `e0 = 0.5 - gamma`
+    /// and reciprocal `inv_span = 1.0 / (2.0 * gamma)`.
+    #[inline]
+    pub(super) fn coverage_flat(&self, phase: f32, e0: f32, inv_span: f32) -> f32 {
+        let w = LINE_ATLAS_WIDTH as f32;
+        let tx = phase * w - 0.5;
+        let x0 = tx.floor();
+        let fx = tx - x0;
+        let a = ((x0 as i64) & (LINE_ATLAS_WIDTH as i64 - 1)) as usize;
+        let b = (a + 1) & (LINE_ATLAS_WIDTH - 1);
+        let row = &self.rows[0];
+        let sdf = (row[a] as f32 * (1.0 - fx) + row[b] as f32 * fx) / 255.0;
+        let t = ((sdf - e0) * inv_span).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
     /// Bilinear `REPEAT` sample at texture x `u` (0..1 per period) and row offset `r` in
     /// 0..=2n, returning 0..1.
     #[inline]

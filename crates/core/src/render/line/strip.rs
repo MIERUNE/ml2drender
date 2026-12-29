@@ -6,7 +6,8 @@ use super::style::{LinePaint, LineStyle};
 use super::tessellate::{EXTRUDE_SCALE, LineSlice, P, Vertex, offset_distances_into};
 use super::tile::LineTile;
 use super::warped::edge_anchored_into;
-use crate::render::raster::{self, Mask, Target};
+use crate::render::line_segment::Blender;
+use crate::render::raster::{self, Mask, Rgba, Target};
 use crate::render::{
     BENT_MIN, BucketFeature, EXTENT, RotationGrid, SMOOTH_BUFFER, bent, dem, outside_clip_padded, pattern,
 };
@@ -118,6 +119,163 @@ struct Texture<'a> {
 fn near_tile([x, y]: P) -> bool {
     let near = -SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER;
     near.contains(&x) && near.contains(&y)
+}
+
+/// Fast path for dashed triangle strips without patterns, gradients or antimeridian cuts:
+/// pairs consecutive straight triangles into `QuadSetup<2>` (`[up, tex_x]`), skips `sqrt`,
+/// skips `Dash::coverage` outside the stroke and skips blending inside dash gaps.
+struct DashStrip<'a> {
+    mask: Option<&'a Mask>,
+    dash: &'a Dash,
+    gamma: f32,
+    e0: f32,
+    inv_span: f32,
+    outset: f32,
+    inset_m_blur: f32,
+    inv_blur: f32,
+    opaque: Option<[u8; 4]>,
+    blender: Blender,
+    pending: Option<([usize; 3], [P; 3], [[f32; 2]; 3])>,
+}
+
+impl<'a> DashStrip<'a> {
+    fn new(mask: Option<&'a Mask>, dash: &'a Dash, gamma: f32, c: Rgba, stroke: &Stroke) -> Option<Self> {
+        let [outset, inset, blur] = [stroke.outset, stroke.inset, stroke.blur].map(|v| v as f32);
+        if !c.iter().all(|v| (0.0..=1.0).contains(v)) || !blur.is_normal() || blur <= 0.0 {
+            return None;
+        }
+        let span = (0.5 + gamma) - (0.5 - gamma);
+        if !span.is_normal() || span <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            mask,
+            dash,
+            gamma,
+            e0: 0.5 - gamma,
+            inv_span: 1.0 / span,
+            outset,
+            inset_m_blur: inset - blur,
+            inv_blur: 1.0 / blur,
+            opaque: raster::opaque_pixel(c),
+            blender: Blender::new(c),
+            pending: None,
+        })
+    }
+
+    fn draw_triangle(&self, target: &mut Target, tri: [P; 3], vary: [[f32; 2]; 3]) {
+        let Some((setup, gx, gy)) = raster::triangle_setup(target.clip, tri, vary) else { return };
+        let p0 = tri[0];
+        let v0 = vary[0];
+        setup.runs(|y, x0, x1| {
+            let dy = y as f64 + 0.5 - p0[1];
+            let plane =
+                raster::RowPlane { row: [v0[0] as f64 + gy[0] * dy, v0[1] as f64 + gy[1] * dy], gx, p0x: p0[0] };
+            self.span(target, y, x0..x1, plane);
+        });
+    }
+
+    fn draw_quad(&self, target: &mut Target, quad: [P; 4], a: ([P; 3], [[f32; 2]; 3]), b: ([P; 3], [[f32; 2]; 3])) {
+        if let Some(setup) = raster::QuadSetup::new(target.clip, quad, a, b) {
+            setup.setup.runs(|y, x0, x1| {
+                let (cut, l, r) = setup.row(y, x0, x1);
+                if x0 < cut {
+                    self.span(target, y, x0..cut, l);
+                }
+                if cut < x1 {
+                    self.span(target, y, cut..x1, r);
+                }
+            });
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, target: &mut Target, t: [usize; 3], tri: [P; 3], vary: [[f32; 2]; 3], screen: &[P]) {
+        // Pairing triangles into a `QuadSetup<2>` only pays off once strokes are wide enough that
+        // saved edge-cut work exceeds quad/diagonal setup cost (e.g., narrow globe dashed lines).
+        if self.outset < 3.0 {
+            self.draw_triangle(target, tri, vary);
+            return;
+        }
+        if let Some((before, first_tri, first_v)) = self.pending
+            && let Some(quad) = raster::convex_quad(before, t, screen)
+        {
+            self.pending = None;
+            self.draw_quad(target, quad, (first_tri, first_v), (tri, vary));
+            return;
+        }
+        self.flush(target);
+        self.pending = Some((t, tri, vary));
+    }
+
+    #[inline]
+    fn flush(&mut self, target: &mut Target) {
+        if let Some((_, tri, vary)) = self.pending.take() {
+            self.draw_triangle(target, tri, vary);
+        }
+    }
+
+    #[inline]
+    fn span(&self, target: &mut Target, y: usize, xs: std::ops::Range<usize>, plane: raster::RowPlane<2>) {
+        let (xs, mask) = match self.mask.and_then(|m| m.clip_run(y, xs.start, xs.end)) {
+            Some(r) => (r, None),
+            None => (xs, self.mask),
+        };
+        if xs.is_empty() {
+            return;
+        }
+        let row_base = y * target.w;
+        let cull = target.cull;
+        let layer = target.layer;
+        let outset = self.outset;
+        let inset_m_blur = self.inset_m_blur;
+        let inv_blur = self.inv_blur;
+        let dash = self.dash;
+        let flat = dash.is_flat();
+        let gamma = self.gamma;
+        let e0 = self.e0;
+        let inv_span = self.inv_span;
+        let opaque = self.opaque;
+        let blender = &self.blender;
+        let (row0, row1) = (plane.row[0], plane.row[1]);
+        let (gx0, gx1) = (plane.gx[0], plane.gx[1]);
+        let p0x = plane.p0x;
+        let const_cov = (flat && gx1 == 0.0).then(|| dash.coverage_flat(row1 as f32, e0, inv_span));
+        if const_cov == Some(0.0) {
+            return;
+        }
+        for x in xs {
+            let i = row_base + x;
+            if (cull && target.occ[i] > layer) || mask.is_some_and(|m| !m.get(x, y)) {
+                continue;
+            }
+            let dx = x as f64 + 0.5 - p0x;
+            let up = (row0 + gx0 * dx) as f32;
+            let d = up.abs() * outset;
+            let edge_alpha = ((d - inset_m_blur).min(outset - d) * inv_blur).clamp(0.0, 1.0);
+            if edge_alpha <= 0.0 {
+                continue;
+            }
+            let cov = match const_cov {
+                Some(c) => c,
+                None => {
+                    let tex_x = (row1 + gx1 * dx) as f32;
+                    if flat { dash.coverage_flat(tex_x, e0, inv_span) } else { dash.coverage(tex_x, up, gamma) }
+                }
+            };
+            if cov <= 0.0 {
+                continue;
+            }
+            let alpha = edge_alpha * cov;
+            if alpha >= 1.0
+                && let Some(solid) = opaque
+            {
+                target.px[i] = solid;
+            } else {
+                target.px[i] = blender.blend(target.px[i], alpha);
+            }
+        }
+    }
 }
 
 /// Draws the triangle strips of a tile.
@@ -413,6 +571,14 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         } else {
             None
         };
+        let mut dashed = if let Some((d, gamma)) = dash
+            && pattern.is_none()
+            && gradient.is_none()
+        {
+            DashStrip::new(self.solid_mask, d, gamma, c, stroke)
+        } else {
+            None
+        };
         for t in b.triangles() {
             if !broken.is_empty() {
                 let k = t.map(|i| point_of[i] as usize);
@@ -451,6 +617,14 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
                 }
                 solid.flush(target);
             }
+            if let Some(dashed) = &mut dashed {
+                if cut.is_none() && sides.iter().all(|v| v[0] == 0.0) {
+                    let vary = [0, 1, 2].map(|k| [sides[k][1], texture_x(t[k])]);
+                    dashed.push(target, t, tri, vary, screen);
+                    continue;
+                }
+                dashed.flush(target);
+            }
             let vary = [0, 1, 2].map(|k| {
                 let [round, up] = sides[k];
                 [round, up, texture_x(t[k]), b.vertices[t[k]].uv_x, tx[k]]
@@ -465,8 +639,14 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
                 }
                 let d = (v[0] * v[0] + v[1] * v[1]).sqrt() * outset;
                 let mut alpha = ((d - (inset - blur)).min(outset - d) / blur).clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    return None;
+                }
                 if let Some((dash, gamma)) = dash {
                     alpha *= dash.coverage(v[2], v[1], gamma);
+                    if alpha <= 0.0 {
+                        return None;
+                    }
                 }
                 if let Some(img) = pattern {
                     let color = pattern::sample_line(img, v[2] - v[2].floor(), 0.5 * v[1] + 0.5);
@@ -480,6 +660,67 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         }
         if let Some(solid) = &mut solid {
             solid.flush(target);
+        }
+        if let Some(dashed) = &mut dashed {
+            dashed.flush(target);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::line::atlas::make_dash;
+
+    #[test]
+    fn dash_strip_matches_triangle_rasterizer() {
+        let quads: &[([P; 4], [[f32; 2]; 4])] = &[
+            // Horizontal
+            ([[4.0, 8.0], [58.0, 8.0], [58.0, 29.0], [4.0, 29.0]], [[-1.0, 0.0], [-1.0, 3.0], [1.0, 3.0], [1.0, 0.0]]),
+            // Vertical (constant tex_x per row)
+            (
+                [[10.0, 4.0], [31.0, 4.0], [31.0, 58.0], [10.0, 58.0]],
+                [[-1.0, 0.0], [1.0, 0.0], [1.0, 3.0], [-1.0, 3.0]],
+            ),
+            // Diagonal
+            (
+                [[10.0, 4.0], [52.0, 26.0], [40.0, 48.0], [-2.0, 26.0]],
+                [[-1.0, 0.0], [-1.0, 2.5], [1.0, 2.5], [1.0, 0.0]],
+            ),
+        ];
+        for round in [false, true] {
+            let dash = make_dash(&[2.0, 2.0], round);
+            for (outset, blur) in [(10.5f64, 1.0f64), (2.0f64, 1.0f64)] {
+                let stroke = Stroke { offset: 0.0, outset, inset: 0.0, blur };
+                let gamma = (1.0 / dash.length / (outset * 2.0)) as f32;
+                for c in [[0.2, 0.4, 0.6, 1.0], [0.2, 0.4, 0.6, 0.5]] {
+                    for &(q, v) in quads {
+                        let mut actual = Target::cleared(64, 64, [240, 235, 225, 255]);
+                        let mut expected = Target::cleared(64, 64, [240, 235, 225, 255]);
+                        let mut strip = DashStrip::new(None, &dash, gamma, c, &stroke).unwrap();
+                        strip.push(&mut actual, [0, 1, 2], [q[0], q[1], q[2]], [v[0], v[1], v[2]], &q);
+                        strip.push(&mut actual, [0, 2, 3], [q[0], q[2], q[3]], [v[0], v[2], v[3]], &q);
+                        strip.flush(&mut actual);
+                        let (out_f, blur_f) = (outset as f32, blur as f32);
+                        let mut shade = |vv: &[f32; 2]| {
+                            let d = vv[0].abs() * out_f;
+                            let alpha = ((d + blur_f).min(out_f - d) / blur_f).clamp(0.0, 1.0)
+                                * dash.coverage(vv[1], vv[0], gamma);
+                            (alpha > 0.0).then(|| c.map(|k| k * alpha))
+                        };
+                        raster::triangle(&mut expected, None, [q[0], q[1], q[2]], [v[0], v[1], v[2]], &mut shade);
+                        raster::triangle(&mut expected, None, [q[0], q[2], q[3]], [v[0], v[2], v[3]], &mut shade);
+                        for (a, e) in actual.px.iter().zip(&expected.px) {
+                            for k in 0..4 {
+                                assert!(
+                                    a[k].abs_diff(e[k]) <= 1,
+                                    "round={round} outset={outset} c={c:?}: actual={a:?} expected={e:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
