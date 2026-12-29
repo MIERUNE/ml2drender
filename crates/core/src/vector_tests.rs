@@ -315,6 +315,30 @@ fn line_queries_follow_animated_width_and_offset() {
 }
 
 #[test]
+fn line_queries_keep_translated_strokes_at_the_viewport_edge() {
+    let style = json!({
+        "version":8, "sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+        "layers":[{"id":"road","type":"line","source":"s","source-layer":"p",
+            "paint":{"line-width":4,"line-gap-width":8,"line-translate":[8,0]}}]
+    });
+    // The centerline starts 13 CSS pixels left of the viewport. Translation
+    // moves it to -5, so the outer edge of the buffered line is at x = 3.
+    let data = tile(mvt::GeomType::LineString, vec![[1432, 1792], [1432, 2304]], &[]);
+    for pixel_ratio in [1., 1.5, 2.] {
+        let view = View { width: 128, height: 128, pixel_ratio, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.enable_feature_queries();
+        for need in r.needs() {
+            r.provide(&need.url, Some(&data));
+        }
+        r.render().unwrap();
+        let index = r.take_feature_index().unwrap();
+        assert_ne!(index.query_json(r#"{"bounds":[2,64,2,64]}"#).unwrap(), "[]");
+        assert_eq!(index.query_json(r#"{"bounds":[4,64,4,64]}"#).unwrap(), "[]");
+    }
+}
+
+#[test]
 fn line_queries_clip_buffered_geometry_to_the_owning_tile() {
     check_query_tile_ownership("line", json!({"line-width":16}), |x| {
         (mvt::GeomType::LineString, vec![[x - 256, 2048], [x + 256, 2048]])

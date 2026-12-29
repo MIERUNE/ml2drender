@@ -444,6 +444,7 @@ impl LineBucket {
         tf: &TileFeatures,
         tr: P,
         shared: Option<LinePaint>,
+        clip_inv: Option<&super::TileClipInv>,
         subset: Subset,
     ) {
         index.begin_tile(tf.mask);
@@ -460,12 +461,21 @@ impl LineBucket {
         let const_width = shared.map(|p| p.width).or_else(|| const_dim(Paint::LineWidth));
         let const_gap = shared.map(|p| p.gap).or_else(|| const_dim(Paint::LineGapWidth));
         let const_offset = shared.map(|p| p.offset).or_else(|| const_dim(Paint::LineOffset));
+        let radius = |width: f64, gap: f64| {
+            let half = if gap > 0. { gap / 2. + width } else { width / 2. };
+            if width > 0. { half * transform.pixel_ratio } else { 0. }
+        };
+        // The hit test buffers the centerline, independently of the painted join.
+        // Offset bends can extend beyond that buffer, so keep them on the full path.
+        let query_clip = match (clip_inv, const_width, const_gap, const_offset) {
+            (Some(inv), Some(w), Some(g), Some(0.0)) => inv.padded(radius(w, g) + 1.0),
+            _ => None,
+        };
         let dimensions = |f: &BucketFeature| {
             let width = const_width.unwrap_or_else(|| num(&ctx.paint(layer, Paint::LineWidth, Some(f), &tf.tile)));
             let gap = const_gap.unwrap_or_else(|| num(&ctx.paint(layer, Paint::LineGapWidth, Some(f), &tf.tile)));
             let offset = const_offset.unwrap_or_else(|| num(&ctx.paint(layer, Paint::LineOffset, Some(f), &tf.tile)));
-            let half = if gap > 0. { gap / 2. + width } else { width / 2. };
-            (if width > 0. { half * transform.pixel_ratio } else { 0. }, offset)
+            (radius(width, gap), offset)
         };
         let project = |(p, delta): (P, P)| {
             let w = to_world(p);
@@ -495,6 +505,11 @@ impl LineBucket {
         };
         let mut unpacked = Vec::new();
         let mut add_feature = |fl: FeatureLines| {
+            if let Some(clip) = query_clip
+                && !bounds_i16_overlap(fl.bounds, clip)
+            {
+                return;
+            }
             let f = &self.features[fl.feature_index()];
             let (radius, offset) = dimensions(f);
             match &*geom {
@@ -648,6 +663,13 @@ fn shared_line_dims(layer: &Layer, ctx: &Ctx) -> Option<LinePaint> {
     })
 }
 
+fn line_clip_inv(ctx: &Ctx, to_world: &impl Fn(P) -> P, tr: P, clip: [usize; 4]) -> Option<super::TileClipInv> {
+    if ctx.transform.warp().is_some() {
+        return None;
+    }
+    super::TileClipInv::new(&|p| ctx.transform.world_to_screen(add(to_world(p), tr)), clip)
+}
+
 pub(super) fn query_line(
     layer: &Layer,
     ctx: &Ctx,
@@ -685,7 +707,8 @@ pub(super) fn query_line(
             }
         };
         let tr = ctx.translate(layer, "line", &tf.tile);
-        bucket.capture(index, layer, ctx, tf, tr, shared_dims, subset);
+        let clip_inv = line_clip_inv(ctx, &ctx.tile_to_world(&tf.tile), tr, tile_clip);
+        bucket.capture(index, layer, ctx, tf, tr, shared_dims, clip_inv.as_ref(), subset);
     }
 }
 
@@ -884,8 +907,10 @@ pub fn draw_line(
                 bucket
             }
         };
+        let to_world = ctx.tile_to_world(&tf.tile);
+        let clip_inv = line_clip_inv(ctx, &to_world, tr, tile_clip);
         if let Some(index) = &mut queries {
-            bucket.capture(index, layer, ctx, tf, tr, shared.or(shared_dims), None);
+            bucket.capture(index, layer, ctx, tf, tr, shared.or(shared_dims), clip_inv.as_ref(), None);
         }
         if matches!(const_pattern, Some(None)) {
             continue;
@@ -904,18 +929,6 @@ pub fn draw_line(
         if transparent {
             continue;
         }
-        let to_world = ctx.tile_to_world(&tf.tile);
-        let clip_inv = is_mercator
-            .then(|| {
-                super::TileClipInv::new(
-                    &|p| {
-                        let w = to_world(p);
-                        ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
-                    },
-                    tile_clip,
-                )
-            })
-            .flatten();
         let tile_affine = can_thin_layer.then(|| {
             let w0 = to_world([0.0, 0.0]);
             let w1 = to_world([EXTENT, 0.0]);
