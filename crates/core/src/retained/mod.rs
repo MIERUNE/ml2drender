@@ -20,6 +20,8 @@ pub(crate) struct PanBackground {
     pub(crate) pixels: Vec<[u8; 4]>,
     // A second view change before drawing must discard the pending shift.
     pub(crate) pending: Option<Scroll>,
+    // Vector tiles delivered since the pixels were drawn, by source.
+    pub(crate) arrived: Vec<(String, TileId)>,
 }
 
 // Physical pixels to repaint at each edge, including paint from tiles that
@@ -180,7 +182,7 @@ impl RetainedFrame {
 /// Merge strictly overlapping physical-pixel rectangles `[x0, y0, x1, y1]`, as well as
 /// edge-adjacent rectangles that share an exact X or Y span (never merging disjoint L-shaped
 /// strips into their full bounding box).
-fn coalesce_dirty_rects(rects: &mut Vec<[usize; 4]>) {
+pub(crate) fn coalesce_dirty_rects(rects: &mut Vec<[usize; 4]>) {
     let mut changed = true;
     while changed {
         changed = false;
