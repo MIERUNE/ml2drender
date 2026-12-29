@@ -62,8 +62,9 @@ use fill::{
 };
 pub use line::draw_line;
 pub(crate) use paint_extent::{
-    PaintPadHint, circle_paint_pad_px, constant_layer_paint_extent, feature_layer_paint_pad_px, layer_paint_translate,
-    layer_queries_depend_on_feature_state, layer_size_depends_on_feature_state, line_paint_pad_px,
+    LayerPaintSpec, PaintPadHint, circle_paint_pad_px, constant_layer_paint_extent, feature_layer_paint_pad_px,
+    layer_paint_translate, layer_queries_depend_on_feature_state, layer_size_depends_on_feature_state,
+    line_paint_pad_px,
 };
 use raster::{Mask, Rgba, Target};
 use std::cell::RefCell;

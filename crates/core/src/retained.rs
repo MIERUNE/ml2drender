@@ -1439,12 +1439,8 @@ impl Renderer {
                     continue;
                 };
                 let resolved = frame.get(self, name, src);
-                let const_sort_key = match layer.layer_type() {
-                    LayerType::Circle => layer.layout(expression::style::Layout::CircleSortKey).is_feature_constant(),
-                    LayerType::Fill => layer.layout(expression::style::Layout::FillSortKey).is_feature_constant(),
-                    LayerType::Line => layer.layout(expression::style::Layout::LineSortKey).is_feature_constant(),
-                    _ => false,
-                };
+                let const_sort_key = render::LayerPaintSpec::for_type(layer.layer_type())
+                    .is_some_and(|spec| layer.layout(spec.sort_key).is_feature_constant());
                 let mut used_delta = false;
                 if let (Some(prev), DirtyFeatures::Patched(patched)) = (prev_layer, dirty)
                     && const_sort_key

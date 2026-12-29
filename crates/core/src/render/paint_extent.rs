@@ -1,10 +1,134 @@
-//! Conservative per-layer paint-extent bounds and feature-state dependency queries
-//! used for dirty-region clipping and partial redraws.
+//! Conservative per-layer paint-extent bounds, static capability descriptors, and
+//! feature-state dependency queries used for dirty-region clipping and partial redraws.
 
 use super::{BucketFeature, BucketInputs, Ctx, EXTENT, HostShape, geometry_type, num};
+use crate::LayerType;
 use crate::expression as ex;
+use crate::expression::analysis::Dependencies as D;
+use crate::expression::style::{Layout, Paint};
 use crate::style::Layer;
 use crate::tile::RenderTile;
+
+/// Vector layer family supported by conservative dirty-region paint bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaintExtentKind {
+    Circle,
+    Fill,
+    Line,
+}
+
+/// Static capability descriptor for a dirty-region-eligible vector layer type.
+///
+/// Centralizes per-layer sizing properties, feature-state query dependencies, translate
+/// prefixes, and sort keys in `const` tables so constant-extent bounds, per-feature padding,
+/// feature-state invalidation, and delta-query checks cannot drift apart.
+#[derive(Clone, Copy)]
+pub(crate) struct LayerPaintSpec {
+    pub(crate) kind: PaintExtentKind,
+    pub(crate) translate_prefix: &'static str,
+    pub(crate) sort_key: Layout,
+    pub(crate) size_paint_props: &'static [Paint],
+    pub(crate) size_layout_props: &'static [Layout],
+    pub(crate) query_extra_paint_props: &'static [Paint],
+}
+
+const CIRCLE_SPEC: LayerPaintSpec = LayerPaintSpec {
+    kind: PaintExtentKind::Circle,
+    translate_prefix: "circle",
+    sort_key: Layout::CircleSortKey,
+    size_paint_props: &[Paint::CircleRadius, Paint::CircleStrokeWidth],
+    size_layout_props: &[],
+    query_extra_paint_props: &[],
+};
+
+const FILL_SPEC: LayerPaintSpec = LayerPaintSpec {
+    kind: PaintExtentKind::Fill,
+    translate_prefix: "fill",
+    sort_key: Layout::FillSortKey,
+    size_paint_props: &[],
+    size_layout_props: &[],
+    query_extra_paint_props: &[Paint::FillPattern],
+};
+
+const LINE_SPEC: LayerPaintSpec = LayerPaintSpec {
+    kind: PaintExtentKind::Line,
+    translate_prefix: "line",
+    sort_key: Layout::LineSortKey,
+    size_paint_props: &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur],
+    size_layout_props: &[Layout::LineJoin, Layout::LineMiterLimit, Layout::LineRoundLimit],
+    query_extra_paint_props: &[],
+};
+
+impl LayerPaintSpec {
+    /// Static descriptor for `ty`, regardless of per-layer property exclusions.
+    #[inline]
+    pub(crate) const fn for_type(ty: &LayerType) -> Option<&'static Self> {
+        match ty {
+            LayerType::Circle => Some(&CIRCLE_SPEC),
+            LayerType::Fill => Some(&FILL_SPEC),
+            LayerType::Line => Some(&LINE_SPEC),
+            _ => None,
+        }
+    }
+
+    /// Descriptor for `layer` when its painted extent is eligible for conservative dirty-region
+    /// bounds (excludes fills with `fill-rounded-corner-distance`).
+    #[inline]
+    pub(crate) fn for_dirty_extent(layer: &Layer) -> Option<&'static Self> {
+        let spec = Self::for_type(layer.layer_type())?;
+        if spec.kind == PaintExtentKind::Fill && layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
+            return None;
+        }
+        Some(spec)
+    }
+
+    #[inline]
+    pub(crate) const fn has_sizing_properties(&self) -> bool {
+        !self.size_paint_props.is_empty() || !self.size_layout_props.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_constant_size(&self, layer: &Layer) -> bool {
+        self.size_paint_props.iter().all(|&p| layer.paint(p).is_feature_constant())
+            && self.size_layout_props.iter().all(|&l| layer.layout(l).is_feature_constant())
+    }
+
+    #[inline]
+    pub(crate) fn size_depends_on_feature_state(&self, layer: &Layer) -> bool {
+        self.size_paint_props.iter().any(|&p| layer.paint(p).dependencies().contains(D::FEATURE_STATE))
+    }
+
+    #[inline]
+    pub(crate) fn queries_depend_on_feature_state(&self, layer: &Layer) -> bool {
+        self.size_depends_on_feature_state(layer)
+            || self.query_extra_paint_props.iter().any(|&p| layer.paint(p).dependencies().contains(D::FEATURE_STATE))
+    }
+
+    #[inline]
+    fn evaluate_pad_px(
+        &self,
+        dpr: f64,
+        mut paint: impl FnMut(Paint) -> ex::Value,
+        mut layout: impl FnMut(Layout) -> ex::Value,
+    ) -> Option<f64> {
+        match self.kind {
+            PaintExtentKind::Circle => {
+                circle_paint_pad_px(num(&paint(Paint::CircleRadius)), num(&paint(Paint::CircleStrokeWidth)), dpr)
+            }
+            PaintExtentKind::Fill => Some(FILL_PAINT_PAD_PX),
+            PaintExtentKind::Line => {
+                let width = num(&paint(Paint::LineWidth));
+                let gap = num(&paint(Paint::LineGapWidth));
+                let offset = num(&paint(Paint::LineOffset));
+                let blur = num(&paint(Paint::LineBlur));
+                let join = layout(Layout::LineJoin);
+                let miter = num(&layout(Layout::LineMiterLimit));
+                let round = num(&layout(Layout::LineRoundLimit));
+                line_paint_pad_px(width, gap, offset, blur, join.as_str(), miter, round, dpr)
+            }
+        }
+    }
+}
 
 /// Conservative physical-pixel padding beyond raw feature geometry for a circle layer's
 /// painted output (radius + stroke width + subpixel/AA margin).
@@ -66,101 +190,37 @@ pub(crate) fn constant_layer_paint_extent(
     tile: &RenderTile,
     transitioning: bool,
 ) -> Option<(f64, [f64; 2])> {
-    use crate::LayerType;
-    use crate::expression::style::{Layout, Paint};
-    let dpr = ctx.transform.pixel_ratio;
+    let spec = LayerPaintSpec::for_dirty_extent(layer)?;
+    if (transitioning && spec.has_sizing_properties()) || !spec.has_constant_size(layer) {
+        return None;
+    }
     let zoom = ctx.transform.zoom;
-    let (pad_px, tr) = match layer.layer_type() {
-        LayerType::Circle => {
-            if transitioning
-                || !layer.paint(Paint::CircleRadius).is_feature_constant()
-                || !layer.paint(Paint::CircleStrokeWidth).is_feature_constant()
-            {
-                return None;
-            }
-            let r = num(&ctx.eval(layer.paint(Paint::CircleRadius), None, tile, zoom));
-            let sw = num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, tile, zoom));
-            (circle_paint_pad_px(r, sw, dpr)?, ctx.translate(layer, "circle", tile))
-        }
-        LayerType::Fill => {
-            if layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
-                return None;
-            }
-            (FILL_PAINT_PAD_PX, ctx.translate(layer, "fill", tile))
-        }
-        LayerType::Line => {
-            if transitioning
-                || !layer.paint(Paint::LineWidth).is_feature_constant()
-                || !layer.paint(Paint::LineGapWidth).is_feature_constant()
-                || !layer.paint(Paint::LineOffset).is_feature_constant()
-                || !layer.paint(Paint::LineBlur).is_feature_constant()
-                || !layer.layout(Layout::LineJoin).is_feature_constant()
-                || !layer.layout(Layout::LineMiterLimit).is_feature_constant()
-                || !layer.layout(Layout::LineRoundLimit).is_feature_constant()
-            {
-                return None;
-            }
-            let width = num(&ctx.eval(layer.paint(Paint::LineWidth), None, tile, zoom));
-            let gap = num(&ctx.eval(layer.paint(Paint::LineGapWidth), None, tile, zoom));
-            let offset = num(&ctx.eval(layer.paint(Paint::LineOffset), None, tile, zoom));
-            let blur = num(&ctx.eval(layer.paint(Paint::LineBlur), None, tile, zoom));
-            let join = ctx.eval(layer.layout(Layout::LineJoin), None, tile, zoom);
-            let miter = num(&ctx.eval(layer.layout(Layout::LineMiterLimit), None, tile, zoom));
-            let round = num(&ctx.eval(layer.layout(Layout::LineRoundLimit), None, tile, zoom));
-            let pad = line_paint_pad_px(width, gap, offset, blur, join.as_str(), miter, round, dpr)?;
-            (pad, ctx.translate(layer, "line", tile))
-        }
-        _ => return None,
-    };
+    let pad_px = spec.evaluate_pad_px(
+        ctx.transform.pixel_ratio,
+        |p| ctx.eval(layer.paint(p), None, tile, zoom),
+        |l| ctx.eval(layer.layout(l), None, tile, zoom),
+    )?;
+    let tr = ctx.translate(layer, spec.translate_prefix, tile);
     (pad_px.is_finite() && tr[0].is_finite() && tr[1].is_finite()).then_some((pad_px, tr))
 }
 
 /// Whether any geometry-sizing paint property of `layer` depends on `feature-state`
 /// (requiring both pre- and post-mutation dirty bounds and a per-layer `LayerIndex` refresh).
 pub(crate) fn layer_size_depends_on_feature_state(layer: &Layer) -> bool {
-    use crate::LayerType;
-    use crate::expression::{analysis::Dependencies as D, style::Paint};
-    match layer.layer_type() {
-        LayerType::Circle => {
-            layer.paint(Paint::CircleRadius).dependencies().contains(D::FEATURE_STATE)
-                || layer.paint(Paint::CircleStrokeWidth).dependencies().contains(D::FEATURE_STATE)
-        }
-        LayerType::Line => {
-            layer.paint(Paint::LineWidth).dependencies().contains(D::FEATURE_STATE)
-                || layer.paint(Paint::LineGapWidth).dependencies().contains(D::FEATURE_STATE)
-                || layer.paint(Paint::LineOffset).dependencies().contains(D::FEATURE_STATE)
-                || layer.paint(Paint::LineBlur).dependencies().contains(D::FEATURE_STATE)
-        }
-        _ => false,
-    }
+    LayerPaintSpec::for_type(layer.layer_type()).is_some_and(|spec| spec.size_depends_on_feature_state(layer))
 }
 
 /// Whether `feature-state` can change what queries find in `layer`: the size of its shapes, or
 /// whether a fill's pattern resolves (`query_fill` leaves out polygons without their image).
 pub(crate) fn layer_queries_depend_on_feature_state(layer: &Layer) -> bool {
-    use crate::expression::{analysis::Dependencies as D, style::Paint};
-    layer_size_depends_on_feature_state(layer)
-        || (layer.layer_type() == &crate::LayerType::Fill
-            && layer.paint(Paint::FillPattern).dependencies().contains(D::FEATURE_STATE))
+    LayerPaintSpec::for_type(layer.layer_type()).is_some_and(|spec| spec.queries_depend_on_feature_state(layer))
 }
 
 /// World-space translation `[tx, ty]` for a dirty-region-eligible layer type (`Circle`, `Fill`, `Line`).
 /// Returns `None` for unsupported layer types (e.g. `Symbol`, `Heatmap`) or non-finite values.
 pub(crate) fn layer_paint_translate(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Option<[f64; 2]> {
-    use crate::LayerType;
-    use crate::expression::style::Paint;
-    let kind = match layer.layer_type() {
-        LayerType::Circle => "circle",
-        LayerType::Fill => {
-            if layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
-                return None;
-            }
-            "fill"
-        }
-        LayerType::Line => "line",
-        _ => return None,
-    };
-    let tr = ctx.translate(layer, kind, tile);
+    let spec = LayerPaintSpec::for_dirty_extent(layer)?;
+    let tr = ctx.translate(layer, spec.translate_prefix, tile);
     (tr[0].is_finite() && tr[1].is_finite()).then_some(tr)
 }
 
@@ -179,11 +239,10 @@ pub(crate) fn feature_layer_paint_pad_px(
     f: &crate::mvt::Feature,
     transitioning: bool,
 ) -> Result<Option<f64>, ()> {
-    use crate::LayerType;
-    use crate::expression::style::{Layout, Paint};
     if transitioning || extent == 0 {
         return Err(());
     }
+    let spec = LayerPaintSpec::for_dirty_extent(layer).ok_or(())?;
     let scale = EXTENT / extent as f64;
     let canonical = Ctx::canonical(tile);
     let mut id = f.id.clone();
@@ -205,31 +264,13 @@ pub(crate) fn feature_layer_paint_pad_px(
         id = feature.id.clone().map(crate::mvt::FeatureId::from);
     }
     let bf = BucketFeature { feature, id, ty: f.ty, sort_key: 0.0, index: feat_index, spatial };
-    let dpr = ctx.transform.pixel_ratio;
-    let pad = match layer.layer_type() {
-        LayerType::Circle => {
-            let r = num(&ctx.paint(layer, Paint::CircleRadius, Some(&bf), tile));
-            let sw = num(&ctx.paint(layer, Paint::CircleStrokeWidth, Some(&bf), tile));
-            circle_paint_pad_px(r, sw, dpr).ok_or(())?
-        }
-        LayerType::Fill => {
-            if layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
-                return Err(());
-            }
-            FILL_PAINT_PAD_PX
-        }
-        LayerType::Line => {
-            let width = num(&ctx.paint(layer, Paint::LineWidth, Some(&bf), tile));
-            let gap = num(&ctx.paint(layer, Paint::LineGapWidth, Some(&bf), tile));
-            let offset = num(&ctx.paint(layer, Paint::LineOffset, Some(&bf), tile));
-            let blur = num(&ctx.paint(layer, Paint::LineBlur, Some(&bf), tile));
-            let join = ctx.layout(layer, Layout::LineJoin, Some(&bf), tile);
-            let miter = num(&ctx.layout(layer, Layout::LineMiterLimit, Some(&bf), tile));
-            let round = num(&ctx.layout(layer, Layout::LineRoundLimit, Some(&bf), tile));
-            line_paint_pad_px(width, gap, offset, blur, join.as_str(), miter, round, dpr).ok_or(())?
-        }
-        _ => return Err(()),
-    };
+    let pad = spec
+        .evaluate_pad_px(
+            ctx.transform.pixel_ratio,
+            |p| ctx.paint(layer, p, Some(&bf), tile),
+            |l| ctx.layout(layer, l, Some(&bf), tile),
+        )
+        .ok_or(())?;
     Ok(Some(pad))
 }
 
@@ -243,4 +284,45 @@ pub(crate) fn feature_layer_paint_pad_px(
 pub(crate) enum PaintPadHint<'a> {
     Observe(&'a mut f64),
     Clip(f64),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::Style;
+
+    #[test]
+    fn layer_paint_specs_match_dirty_extent_and_query_capabilities() {
+        let style = Style::parse(serde_json::json!({
+            "version": 8,
+            "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection", "features": []}}},
+            "layers": [
+                {"id": "c", "type": "circle", "source": "s", "paint": {"circle-radius": ["feature-state", "r"]}},
+                {"id": "f", "type": "fill", "source": "s", "paint": {"fill-pattern": ["feature-state", "pat"]}},
+                {"id": "fr", "type": "fill", "source": "s", "paint": {"fill-rounded-corner-distance": 4}},
+                {"id": "l", "type": "line", "source": "s", "paint": {"line-width": 2}},
+                {"id": "sym", "type": "symbol", "source": "s"}
+            ]
+        }));
+
+        let [circle, fill, rounded_fill, line, symbol] = &style.layers[..] else { unreachable!() };
+        assert_eq!(LayerPaintSpec::for_dirty_extent(circle).unwrap().translate_prefix, "circle");
+        assert!(layer_size_depends_on_feature_state(circle));
+        assert!(layer_queries_depend_on_feature_state(circle));
+
+        assert_eq!(LayerPaintSpec::for_dirty_extent(fill).unwrap().translate_prefix, "fill");
+        assert!(!layer_size_depends_on_feature_state(fill));
+        assert!(layer_queries_depend_on_feature_state(fill));
+
+        assert!(LayerPaintSpec::for_type(rounded_fill.layer_type()).is_some());
+        assert!(LayerPaintSpec::for_dirty_extent(rounded_fill).is_none());
+
+        let line_spec = LayerPaintSpec::for_dirty_extent(line).unwrap();
+        assert_eq!(line_spec.translate_prefix, "line");
+        assert!(line_spec.has_constant_size(line));
+        assert!(!layer_size_depends_on_feature_state(line));
+
+        assert!(LayerPaintSpec::for_type(symbol.layer_type()).is_none());
+        assert!(LayerPaintSpec::for_dirty_extent(symbol).is_none());
+    }
 }
