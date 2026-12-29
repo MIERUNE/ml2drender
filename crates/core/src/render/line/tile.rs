@@ -1,0 +1,373 @@
+//! One tile of a line layer: which ways of drawing it suits, thin strokes, and what lies off the clip.
+
+use super::atlas::DashEntry;
+use super::style::{LinePaint, LineStyle, MIN_OPACITY};
+use super::tessellate::{MAX_OFFSET_MITER_LENGTH, P};
+use super::warped::WarpedTile;
+use super::{FeatureLines, LineBucket, LineGeom, TessellatedLines, VertexScratch, bounds_i16_overlap};
+use crate::expression::{
+    Value,
+    style::{Layout, Paint},
+};
+use crate::render::line_segment::{self, DashPaint, PathPainter, ThinLayout, TileAffine};
+use crate::render::raster::{Mask, Target};
+use crate::render::{
+    BucketFeature, EXTENT, PaintPadHint, PaintScan, TileClipInv, TileFeatures, TileScreenQuad, color,
+    line_paint_pad_px, num,
+};
+
+/// Buffers reused across the features of one layer.
+#[derive(Default)]
+pub(super) struct LineScratch {
+    pub(super) segments: line_segment::Scratch,
+    pub(super) vertices: VertexScratch,
+    warped: Vec<(P, P)>,
+    unpacked: Vec<P>,
+}
+
+pub(super) struct LineTile<'a> {
+    pub(super) tf: &'a TileFeatures<'a>,
+    pub(super) clip: [usize; 4],
+    /// `None` if `clip` already leaves out what other tiles cover.
+    mask: Option<&'a Mask>,
+    /// `line-translate`.
+    pub(super) tr: P,
+    pub(super) smooth: bool,
+    pub(super) quad: Option<TileScreenQuad>,
+    pub(super) warped: Option<WarpedTile<'a>>,
+    /// Flat Mercator only.
+    clip_inv: Option<TileClipInv>,
+    /// Thin strokes are drawn with `affine` in flat Mercator and with `warped` if `thin_warp`.
+    pub(super) affine: Option<TileAffine>,
+    thin_warp: bool,
+    /// The paint, dash and layout of every feature, if they all have the same.
+    pub(super) shared: Option<LinePaint>,
+    pub(super) dash: Option<Option<usize>>,
+    pub(super) thin_layout: Option<ThinLayout>,
+    /// Draws every feature of the tile.
+    pub(super) painter: Option<PathPainter>,
+}
+
+impl<'a> LineTile<'a> {
+    pub(super) fn new(
+        style: &LineStyle<'a>,
+        tf: &'a TileFeatures<'a>,
+        (clip, mask): ([usize; 4], Option<&'a Mask>),
+        shared: Option<LinePaint>,
+        dashes: &mut Vec<DashEntry>,
+    ) -> Self {
+        let LineStyle { layer, ctx, .. } = *style;
+        let tile = &tf.tile;
+        let projected = ctx.transform.warp().filter(|w| !w.is_globe());
+        let smooth = projected.is_some_and(|w| w.bounded_aspect()) && ctx.smooth_tile(tile);
+        let tr = ctx.translate(layer, "line", tile);
+        // Resolve the index once for a feature-independent dash (including solid lines).
+        let dash = style.shared_dash(dashes, tile);
+        let thin_warp = style.can_thin && projected.is_some() && tr == [0.0, 0.0];
+        let thin_layout =
+            ((style.can_thin_flat || thin_warp) && style.shared_layout).then(|| style.thin_layout(None, tile));
+        let painter = shared
+            .zip(thin_layout)
+            .filter(|_| dash == Some(None))
+            .and_then(|(values, layout)| style.thin_painter(values, layout, true, tile, clip));
+        let to_world = ctx.tile_to_world(tile);
+        let to_screen = |p| {
+            let w = to_world(p);
+            ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
+        };
+        Self {
+            tf,
+            clip,
+            mask,
+            tr,
+            smooth,
+            quad: if smooth { ctx.tile_screen_quad(tile) } else { None },
+            warped: projected.map(|warp| WarpedTile::new(warp, tile)),
+            clip_inv: if ctx.transform.warp().is_none() { TileClipInv::new(&to_screen, clip) } else { None },
+            affine: style.can_thin_flat.then(|| {
+                let [s0, s1] = [[0.0, 0.0], [EXTENT, 0.0]].map(to_screen);
+                TileAffine::new(s0, [(s1[0] - s0[0]) / EXTENT, (s1[1] - s0[1]) / EXTENT])
+            }),
+            thin_warp,
+            shared,
+            dash,
+            thin_layout,
+            painter,
+        }
+    }
+
+    /// Whether a new bucket is likely to be drawn without tessellating it.
+    pub(super) fn prefers_raw(&self) -> bool {
+        self.dash == Some(None)
+            && self.thin_layout.is_some_and(|l| l.is_eligible())
+            && (self.shared.is_none() || self.painter.is_some())
+    }
+
+    /// Draw all features with the painter they share.
+    pub(super) fn draw_shared(
+        &self,
+        painter: &PathPainter,
+        target: &mut Target,
+        dpr: f64,
+        bucket: &LineBucket,
+        scratch: &mut LineScratch,
+    ) {
+        let area = self.shared.and_then(|v| {
+            let pad = v.width * 0.5 + v.blur + v.offset.abs() * MAX_OFFSET_MITER_LENGTH;
+            self.clip_inv.as_ref()?.padded(pad * dpr + 2.5)
+        });
+        if area.is_some_and(|area| bucket.outside(area)) {
+            return;
+        }
+        let geom = &*bucket.geom.borrow();
+        let mut from = 0;
+        // Raw means untessellated. BucketPaths::load has already refined curved edges.
+        if self.thin_warp
+            && let (Some(quad), LineGeom::Raw(raw)) = (self.quad, geom)
+        {
+            let fits = |&&fl: &&FeatureLines| {
+                let paths = raw.paths(fl, &mut scratch.unpacked);
+                painter.draw_quad_raw_feature(target, self.mask, quad, paths, fl.is_polygon(), &mut scratch.segments)
+            };
+            from = raw.lines.iter().take_while(fits).count();
+        }
+        for (i, fl) in geom.lines().iter().enumerate().skip(from) {
+            if area.is_none_or(|area| bounds_i16_overlap(fl.bounds, area)) {
+                self.draw_thin(painter, target, geom, i, scratch);
+            }
+        }
+    }
+
+    /// Draw features from a bucket that is not tessellated while they are all thin. Returns the first
+    /// that is not.
+    pub(super) fn draw_raw(
+        &self,
+        target: &mut Target,
+        bucket: &LineBucket,
+        paints: &mut FeaturePaints,
+        dashes: &mut Vec<DashEntry>,
+        scratch: &mut LineScratch,
+    ) -> Option<usize> {
+        let geom = &*bucket.geom.borrow();
+        let (Some(layout), LineGeom::Raw(raw)) = (self.thin_layout, geom) else { return Some(0) };
+        for (i, &fl) in raw.lines.iter().enumerate() {
+            let f = &bucket.features[fl.feature_index()];
+            let Some(values) = paints.visible(fl, f) else { continue };
+            let style = paints.style;
+            let dash = self.dash.unwrap_or_else(|| style.dash(dashes, Some(f), &self.tf.tile));
+            let painter = match dash {
+                None => style.thin_painter(values, layout, true, &self.tf.tile, self.clip),
+                Some(_) => None,
+            };
+            let Some(painter) = painter else { return Some(i) };
+            self.draw_thin(&painter, target, geom, i, scratch);
+        }
+        None
+    }
+
+    /// Draw a thin solid feature.
+    pub(super) fn draw_thin(
+        &self,
+        painter: &PathPainter,
+        target: &mut Target,
+        geom: &LineGeom,
+        i: usize,
+        scratch: &mut LineScratch,
+    ) {
+        let LineScratch { segments, warped, unpacked, .. } = scratch;
+        match (self.affine, geom) {
+            (Some(affine), LineGeom::Raw(raw)) => {
+                let fl = raw.lines[i];
+                for path in raw.paths(fl, unpacked) {
+                    painter.draw_raw_path(target, self.mask, affine, path, fl.is_polygon(), segments);
+                }
+            }
+            (Some(affine), LineGeom::Tessellated(tess)) => {
+                self.draw_thin_strip(painter, target, affine, tess, tess.lines[i], None, segments);
+            }
+            (None, _) => {
+                if let Some(tile) = &self.warped {
+                    tile.draw_feature(painter, target, self.mask, geom, i, warped, segments);
+                }
+            }
+        }
+    }
+
+    /// Draw a thin feature in flat Mercator from its tessellation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_thin_strip(
+        &self,
+        painter: &PathPainter,
+        target: &mut Target,
+        affine: TileAffine,
+        tess: &TessellatedLines,
+        fl: FeatureLines,
+        dash: Option<DashPaint>,
+        segments: &mut line_segment::Scratch,
+    ) {
+        for path in tess.slice(fl).paths() {
+            segments.clear_pts();
+            let mut previous = None;
+            for v in path {
+                // Dashes need the strip distances, including coincident restarts.
+                if dash.is_none() && !v.source_point {
+                    continue;
+                }
+                let key = (v.pos, dash.map(|_| v.linesofar));
+                if previous == Some(key) {
+                    continue;
+                }
+                previous = Some(key);
+                let sp = affine.apply(v.pos);
+                if sp[0].is_finite() && sp[1].is_finite() {
+                    if let Some(distance) = key.1 {
+                        segments.push_dash(sp, distance);
+                    } else {
+                        segments.push_pt(sp);
+                    }
+                }
+            }
+            painter.draw_path(target, self.mask, fl.is_polygon(), segments, dash);
+        }
+    }
+}
+
+/// Where strokes in flat Mercator can reach the clip.
+pub(super) struct StrokeClip<'a> {
+    dpr: f64,
+    inv: Option<&'a TileClipInv>,
+    /// `line-join` and its miter and round limits, if every feature has the same.
+    layout: Option<(Value, f64, f64)>,
+    /// The longest miter of `layout`.
+    miter: Option<f64>,
+    /// Lines outside this area cannot reach the clip, in tile units.
+    area: Option<[f32; 4]>,
+    /// Whether `area` is for the paint that every feature has, and not a hint.
+    constant: bool,
+}
+
+impl<'a> StrokeClip<'a> {
+    pub(super) fn new(style: &LineStyle, tile: &'a LineTile, hint: Option<&PaintPadHint>) -> Self {
+        let LineStyle { layer, ctx, dpr, transitioning, .. } = *style;
+        let inv = tile.clip_inv.as_ref();
+        let keys = [Layout::LineJoin, Layout::LineMiterLimit, Layout::LineRoundLimit];
+        let layout = (inv.is_some() && keys.iter().all(|&k| layer.layout(k).is_feature_constant())).then(|| {
+            let [join, miter, round] = keys.map(|k| ctx.layout(layer, k, None, &tile.tf.tile));
+            (join, num(&miter), num(&round))
+        });
+        let miter =
+            layout.as_ref().map(
+                |(join, limit, _)| {
+                    if join.as_str() == Some("miter") { limit.max(2.0) } else { limit.clamp(2.0, 4.0) }
+                },
+            );
+        let keys = [Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur];
+        let constant = miter
+            .filter(|_| !transitioning && keys.iter().all(|&k| layer.paint(k).is_feature_constant()))
+            .and_then(|miter| {
+                let [w, g, o, b] = match tile.shared {
+                    Some(p) => [p.width, p.gap, p.offset, p.blur],
+                    None => keys.map(|k| num(&ctx.paint(layer, k, None, &tile.tf.tile))),
+                };
+                if ![w, g, o, b, miter].iter().all(|v| v.is_finite()) || w < 0.0 || g < 0.0 || b < 0.0 {
+                    return None;
+                }
+                inv?.padded((w + g + b + o.abs()) * miter * dpr + 2.5)
+            });
+        // A redraw of part of a retained frame knows how far its strokes reach.
+        let area = constant.or_else(|| match hint {
+            Some(PaintPadHint::Clip(pad)) if !transitioning && pad.is_finite() => inv?.padded(*pad),
+            _ => None,
+        });
+        Self { dpr, inv, layout, miter, area, constant: constant.is_some() }
+    }
+
+    pub(super) fn skips_bucket(&self, bucket: &LineBucket) -> bool {
+        self.area.is_some_and(|area| bucket.outside(area))
+    }
+
+    /// How far a stroke reaches in device pixels.
+    fn pad(&self, v: LinePaint, miter: f64) -> f64 {
+        (v.width.max(0.0) + v.gap.max(0.0) + v.blur.max(0.0) + v.offset.abs()) * miter * self.dpr + 2.5
+    }
+
+    fn skips(&self, fl: FeatureLines, values: LinePaint) -> bool {
+        if self.constant {
+            return false;
+        }
+        let (Some(inv), Some(miter)) = (self.inv, self.miter) else { return false };
+        inv.padded(self.pad(values, miter)).is_some_and(|area| !bounds_i16_overlap(fl.bounds, area))
+    }
+
+    /// `pad` for a later `PaintPadHint::Clip`, infinite if unknown.
+    fn observed_pad(&self, v: LinePaint) -> f64 {
+        let (Some((join, miter, round)), Some(longest)) = (&self.layout, self.miter) else { return f64::INFINITY };
+        let pad = self.pad(v, longest);
+        match line_paint_pad_px(v.width, v.gap, v.offset, v.blur, join.as_str(), *miter, *round, self.dpr) {
+            Some(exact) if pad.is_finite() => exact.max(pad),
+            _ => f64::INFINITY,
+        }
+    }
+}
+
+/// The paint of each feature in a tile.
+pub(super) struct FeaturePaints<'t, 'a> {
+    style: &'t LineStyle<'a>,
+    tile: &'t LineTile<'a>,
+    clip: &'t StrokeClip<'t>,
+    /// `None` if the paint is shared or in transition.
+    scan: Option<&'t mut PaintScan<'a>>,
+    /// The largest `StrokeClip::observed_pad` of the layer so far.
+    max_pad: Option<&'t mut f64>,
+}
+
+impl<'t, 'a> FeaturePaints<'t, 'a> {
+    pub(super) fn new(
+        style: &'t LineStyle<'a>,
+        tile: &'t LineTile<'a>,
+        clip: &'t StrokeClip<'t>,
+        scan: Option<&'t mut PaintScan<'a>>,
+        hint: Option<&'t mut PaintPadHint>,
+    ) -> Self {
+        let mut max_pad = match hint {
+            Some(PaintPadHint::Observe(max)) if !clip.constant => Some(&mut **max),
+            _ => None,
+        };
+        if let Some(max) = &mut max_pad
+            && (style.transitioning || clip.layout.is_none())
+        {
+            **max = f64::INFINITY;
+        }
+        Self { style, tile, clip, scan, max_pad }
+    }
+
+    /// The paint of a feature, or `None` if it leaves no pixels in the clip.
+    pub(super) fn visible(&mut self, fl: FeatureLines, f: &BucketFeature) -> Option<LinePaint> {
+        if self.clip.area.is_some_and(|area| !bounds_i16_overlap(fl.bounds, area)) {
+            return None;
+        }
+        let values = self.evaluate(f)?;
+        if let Some(max) = &mut self.max_pad {
+            **max = max.max(self.clip.observed_pad(values));
+        }
+        (values.width != 0.0 && !self.clip.skips(fl, values)).then_some(values)
+    }
+
+    fn evaluate(&mut self, f: &BucketFeature) -> Option<LinePaint> {
+        if self.tile.shared.is_some() {
+            return self.tile.shared;
+        }
+        let Some(scan) = &mut self.scan else { return self.style.paint(Some(f), &self.tile.tf.tile) };
+        let row = scan.evaluate(f);
+        let opacity = num(&row[0]);
+        let values = if opacity < MIN_OPACITY {
+            None
+        } else {
+            let [width, gap, offset, blur] = [1, 2, 3, 4].map(|i| num(&row[i]));
+            Some(LinePaint { opacity, width, gap, offset, blur, c: color(&row[5], opacity) })
+        };
+        #[cfg(test)]
+        assert_eq!(values, self.style.paint(Some(f), &self.tile.tf.tile), "{}", self.style.layer.id());
+        values
+    }
+}
