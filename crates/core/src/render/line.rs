@@ -1181,6 +1181,16 @@ fn draw_feature(
             super::bent(|q| ctx.transform.world_to_screen(to_world(q)), w[0].0, w[1].0, w[0].1, w[1].1, super::BENT_MIN)
         }));
     }
+    let solid_opaque = raster::opaque_pixel(c);
+    let straight_core = (dash.is_none()
+        && pattern.is_none()
+        && gradient.is_none()
+        && inset_f == 0.0
+        && blur2.is_normal()
+        && blur2 > 0.0
+        && outset_f > blur2)
+        .then(|| ((outset_f - blur2) / outset_f) as f64 - 1e-5)
+        .filter(|&lim| lim >= 0.25);
     // Solid lines use a SIMD kernel, for single triangles and for pairs making up a quad.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let solid = (dash.is_none() && pattern.is_none() && gradient.is_none())
@@ -1193,6 +1203,11 @@ fn draw_feature(
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let draw_quad = |target: &mut raster::Target, l4: &super::x4::Line, q, a, b| {
+        if let Some(core_limit) = straight_core
+            && draw_straight_solid_quad(target, line_mask, q, a, b, c, solid_opaque, outset_f, blur2, core_limit)
+        {
+            return;
+        }
         super::x4::quad(target, line_mask, q, a, b, &mut { scalar }, &mut |v, k| l4.shade(v, k));
     };
     #[cfg(any(
@@ -1216,6 +1231,11 @@ fn draw_feature(
         target_arch = "x86_64"
     ))]
     let draw_quad = |target: &mut raster::Target, lp: &super::kernel::LineParams, q, a, b| {
+        if let Some(core_limit) = straight_core
+            && draw_straight_solid_quad(target, Some(tf.mask), q, a, b, c, solid_opaque, outset_f, blur2, core_limit)
+        {
+            return;
+        }
         super::kernel::quad_line(target, Some(tf.mask), q, a, b, lp);
     };
     // A solid triangle waiting for the next one, to be drawn together as a quad if they make one.
@@ -1326,9 +1346,188 @@ fn draw_feature(
     flush(target, &mut pending);
 }
 
+/// Fast path for straight solid-color line quads (`round == 0`, `inset == 0`): analytically splits
+/// each scanline into narrow `sqrt`-free AA fringes and an `alpha == 1` interior core filled via
+/// `replace_run` / `blend_run`.
+#[cfg(any(
+    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[allow(clippy::too_many_arguments)]
+fn draw_straight_solid_quad(
+    target: &mut raster::Target,
+    mask: Option<&raster::Mask>,
+    q: [[f64; 2]; 4],
+    a: ([[f64; 2]; 3], [[f32; 2]; 3]),
+    b: ([[f64; 2]; 3], [[f32; 2]; 3]),
+    c: raster::Rgba,
+    opaque_px: Option<[u8; 4]>,
+    outset_f: f32,
+    blur2: f32,
+    core_limit: f64,
+) -> bool {
+    if !a.1.iter().all(|v| v[0] == 0.0) || !b.1.iter().all(|v| v[0] == 0.0) {
+        return false;
+    }
+    let Some(quad) = raster::QuadSetup::new(target.clip, q, a, b) else {
+        return true;
+    };
+    quad.setup.runs(|y, x0, x1| {
+        let (cut, l, r) = quad.row(y, x0, x1);
+        if x0 < cut {
+            shade_straight_line_span(
+                target,
+                mask,
+                y,
+                x0..cut,
+                l.row[1],
+                l.gx[1],
+                l.p0x,
+                c,
+                opaque_px,
+                outset_f,
+                blur2,
+                core_limit,
+            );
+        }
+        if cut < x1 {
+            shade_straight_line_span(
+                target,
+                mask,
+                y,
+                cut..x1,
+                r.row[1],
+                r.gx[1],
+                r.p0x,
+                c,
+                opaque_px,
+                outset_f,
+                blur2,
+                core_limit,
+            );
+        }
+    });
+    true
+}
+
+#[cfg(any(
+    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn shade_straight_line_span(
+    target: &mut raster::Target,
+    mask: Option<&raster::Mask>,
+    y: usize,
+    xs: std::ops::Range<usize>,
+    row_up: f64,
+    gx_up: f64,
+    p0x: f64,
+    c: raster::Rgba,
+    opaque_px: Option<[u8; 4]>,
+    outset_f: f32,
+    blur2: f32,
+    core_limit: f64,
+) {
+    let (xs, mask) = match mask.and_then(|m| m.clip_run(y, xs.start, xs.end)) {
+        Some(r) => (r, None),
+        None => (xs, mask),
+    };
+    if xs.is_empty() {
+        return;
+    }
+    let row_base = y * target.w;
+    let inv_blur = 1.0 / blur2;
+    let shade_fringe = |target: &mut raster::Target, range: std::ops::Range<usize>| {
+        for x in range {
+            let i = row_base + x;
+            if !target.visible(i) || mask.is_some_and(|m| !m.get(x, y)) {
+                continue;
+            }
+            let up = (row_up + gx_up * (x as f64 + 0.5 - p0x)) as f32;
+            let d = up.abs() * outset_f;
+            let alpha = ((outset_f - d) * inv_blur).clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                target.blend(i, c.map(|k| k * alpha));
+            }
+        }
+    };
+    if mask.is_some() {
+        shade_fringe(target, xs);
+        return;
+    }
+    if gx_up.abs() <= 1e-12 {
+        if row_up.abs() <= core_limit {
+            if let Some(px) = opaque_px {
+                target.replace_run(row_base + xs.start..row_base + xs.end, px);
+            } else {
+                target.blend_run(None, y, xs, c, 1);
+            }
+        } else {
+            let d = (row_up as f32).abs() * outset_f;
+            let alpha = ((outset_f - d) * inv_blur).clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                target.blend_run(None, y, xs, c.map(|k| k * alpha), 1);
+            }
+        }
+        return;
+    }
+    let t_a = (-core_limit - row_up) / gx_up + p0x - 0.5;
+    let t_b = (core_limit - row_up) / gx_up + p0x - 0.5;
+    let (lo_f, hi_f) = if t_a <= t_b { (t_a, t_b) } else { (t_b, t_a) };
+    let core_x0 = (lo_f.ceil() as i64).clamp(xs.start as i64, xs.end as i64) as usize;
+    let core_x1 = (hi_f.floor() as i64 + 1).clamp(core_x0 as i64, xs.end as i64) as usize;
+    shade_fringe(target, xs.start..core_x0);
+    if core_x0 < core_x1 {
+        if let Some(px) = opaque_px {
+            target.replace_run(row_base + core_x0..row_base + core_x1, px);
+        } else {
+            target.blend_run(None, y, core_x0..core_x1, c, 1);
+        }
+    }
+    shade_fringe(target, core_x1..xs.end);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn straight_solid_quad_matches_triangle_rasterizer() {
+        let outset = 12.5f32;
+        let blur2 = 1.5f32;
+        let core_limit = ((outset - blur2) / outset) as f64 - 1e-5;
+        let quads: &[([[f64; 2]; 4], [[f32; 2]; 4])] = &[
+            // Horizontal thick line
+            ([[4.0, 8.0], [58.0, 8.0], [58.0, 33.0], [4.0, 33.0]], [[0.0, -1.0], [0.0, -1.0], [0.0, 1.0], [0.0, 1.0]]),
+            // Diagonal thick line
+            (
+                [[10.0, 4.0], [52.0, 26.0], [40.0, 48.0], [-2.0, 26.0]],
+                [[0.0, -1.0], [0.0, -1.0], [0.0, 1.0], [0.0, 1.0]],
+            ),
+        ];
+        for c in [[0.8, 0.2, 0.1, 1.0], [0.4, 0.1, 0.3, 0.5]] {
+            let opaque_px = raster::opaque_pixel(c);
+            for &(q, v) in quads {
+                let a = ([q[0], q[1], q[2]], [v[0], v[1], v[2]]);
+                let b = ([q[0], q[2], q[3]], [v[0], v[2], v[3]]);
+                let mut actual = raster::Target::cleared(64, 64, [20, 30, 40, 255]);
+                let mut expected = raster::Target::cleared(64, 64, [20, 30, 40, 255]);
+                assert!(draw_straight_solid_quad(&mut actual, None, q, a, b, c, opaque_px, outset, blur2, core_limit));
+                let mut shade = |vv: &[f32; 2]| {
+                    let d = (vv[0] * vv[0] + vv[1] * vv[1]).sqrt() * outset;
+                    let alpha = ((d + blur2).min(outset - d) / blur2).clamp(0.0, 1.0);
+                    Some(c.map(|k| k * alpha))
+                };
+                raster::triangle(&mut expected, None, a.0, a.1, &mut shade);
+                raster::triangle(&mut expected, None, b.0, b.1, &mut shade);
+                assert_eq!(actual.px, expected.px);
+            }
+        }
+    }
 
     #[test]
     fn long_dash_restarts_at_a_straight_vertex() {
