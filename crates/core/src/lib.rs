@@ -1671,7 +1671,7 @@ impl Renderer {
         // Snapped lines cost more to draw. Keep the exact view if no pixels could be reused.
         let reusable = || {
             let stop = self.scrollable_layers(view.zoom, true)?;
-            (stop == self.style.layers.len() || self.can_keep_background()).then_some(pan)
+            (stop == self.style.layers.len() || self.can_keep_background(true)).then_some(pan)
         };
         let fits = Self::fits_retained((w * ratio).round() as usize, (h * ratio).round() as usize);
         self.set_view_inner(view, if valid && fits { reusable() } else { None });
@@ -1736,7 +1736,7 @@ impl Renderer {
                 {
                     let _ = self.try_scroll_blit(rf, scroll);
                 }
-            } else if self.can_keep_background()
+            } else if self.can_keep_background(self.pixel_pan.is_some())
                 && (self.fades.is_some() || self.raster_fades.is_some())
                 && self.can_retain_pixels(
                     (view.width as f64 * view.pixel_ratio).round() as usize,
@@ -3870,7 +3870,6 @@ impl Renderer {
                 && prepare.is_none()
                 && prefix.is_none()
                 && (animation.is_some() || raster_animation.is_some())
-                && !self.queries_enabled
         });
         let space = self.output_space.take().and_then(std::cell::OnceCell::into_inner);
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
@@ -3940,6 +3939,18 @@ impl Renderer {
                 None,
             );
             base.pixels = surface.px;
+            // The overlap contains pixels, not hits. Index the whole viewport
+            // in style order before the symbol pass appends its own records.
+            if let Some(index) = index.as_deref_mut() {
+                for (layer, &show) in self.style.layers.iter().zip(&visible[..base.stop]) {
+                    if show
+                        && query::supports_layer(layer.layer_type())
+                        && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
+                    {
+                        self.index_vector_layer(index, layer, &ctx, src, frame.get(self, name, src), (w, h));
+                    }
+                }
+            }
         }
         // Both kinds of background contain premultiplied pixels just before
         // the first symbol. Placement and fades still run across the full view.
