@@ -46,6 +46,26 @@ pub(super) fn simple_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) 
     if !(4..=(1 << 31)).contains(&m) || !ring.iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < LIMIT) {
         return false;
     }
+    if let &[a, b, c, d] = ring {
+        // Four strict turns of one sign imply a simple convex quad. A
+        // self-intersection would require two turns of each sign.
+        let turns = [side(a, b, c), side(b, c, d), side(c, d, a), side(d, a, b)];
+        let positive = if turns.iter().all(|&v| v > 0.) {
+            true
+        } else if turns.iter().all(|&v| v < 0.) {
+            false
+        } else if let Some(positive) = short_ring_winding(ring) {
+            positive
+        } else {
+            return false;
+        };
+        out.extend_from_slice(if positive {
+            &[[0, 1], [1, 2], [2, 3], [3, 0]]
+        } else {
+            &[[1, 0], [2, 1], [3, 2], [0, 3]]
+        });
+        return true;
+    }
     let Some(positive) = convex_winding(ring).or_else(|| short_ring_winding(ring)) else {
         return false;
     };
@@ -54,6 +74,11 @@ pub(super) fn simple_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) 
         out.push(if positive { [a, b] } else { [b, a] });
     }
     true
+}
+
+#[inline]
+fn side(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 }
 
 /// Strict convexity plus one turn around the ring rules out stars that wind twice.
@@ -67,7 +92,7 @@ fn convex_winding(points: &[[f64; 2]]) -> Option<bool> {
         let a = points[i];
         let b = points[(i + 1) % m];
         let c = points[(i + 2) % m];
-        let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+        let cross = side(a, b, c);
         if cross == 0.0 {
             return None;
         }
@@ -115,7 +140,6 @@ fn short_ring_winding(ring: &[[f64; 2]]) -> Option<bool> {
     }
     // With small integer coordinates the cross products are exact. A strict
     // separating line excludes both crossings and non-adjacent touches.
-    let side = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
     for i in 0..n {
         let (a, b) = (ring[i], ring[(i + 1) % n]);
         let mut c_side = side(a, b, ring[(i + 2) % n]);
