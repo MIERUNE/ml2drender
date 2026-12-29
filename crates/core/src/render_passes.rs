@@ -1,0 +1,553 @@
+//! Frame-level render passes on [`Renderer`]: symbol placement, opaque occlusion,
+//! bucket lifetime release, atmosphere, and raster/DEM layer drawing.
+
+use std::rc::Rc;
+
+use crate::expression::style::LayerType;
+use crate::hash::HashMap;
+use crate::raster_fades::RasterFades;
+use crate::render::raster_layer::ParentFade;
+use crate::source::{Data, Source, TileData};
+use crate::tile::{RenderTile, TileId};
+use crate::{
+    ActiveProjection, FeatureIndex, FrameTiles, Renderer, ResolvedTiles, expression, image_tile, image_warp, mvt,
+    render, reproject, source, style, symbol, tile,
+};
+
+impl Renderer {
+    /// Draws a tiled raster or an image straight into the projected picture. Returns whether the
+    /// source is one of these, even if nothing was visible.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_projected_raster(
+        &self,
+        target: &mut render::raster::Target,
+        warp: &reproject::Warp,
+        src: &Source,
+        layer_index: usize,
+        params: &render::raster_layer::RasterParams,
+        blend: render::raster::LayerBlend,
+        raster_animation: Option<(&mut RasterFades, f64)>,
+    ) -> bool {
+        use render::raster_layer::{draw_direct_image, draw_direct_tiled};
+        match &src.data {
+            Data::Tiled(_) => {
+                let (resolved, fades) = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
+                let tiles: Vec<_> = resolved
+                    .iter()
+                    .filter_map(|(_, id)| match src.tiles.get(id) {
+                        Some(Some(TileData::Raster(tex))) => Some((*id, tex.as_ref())),
+                        _ => None,
+                    })
+                    .collect();
+                target.draw_blended(blend, |dst| draw_direct_tiled(dst, warp, &tiles, params, &fades));
+            }
+            Data::Image { coordinates, texture: Some(Some(tex)), .. } => {
+                let corners = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
+                let warp_params = image_warp(&corners);
+                target.draw_blended(blend, |dst| draw_direct_image(dst, warp, corners, warp_params, tex, params));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The sky and glow around a globe, including while a removed one fades out.
+    pub(crate) fn draw_atmosphere(&self, target: &mut render::raster::Target, warp: &reproject::Warp, zoom: f64) {
+        let Some(ActiveProjection::Globe { view, .. }) = &self.projected else { return };
+        let current = self.style.atmosphere.as_ref();
+        let Some(atmosphere) = current.or(self.paint_transitions.departing_atmosphere()) else { return };
+        let mut env = expression::Environment::at_zoom(zoom);
+        if let Some(state) = &self.global_state {
+            env = env.with_global_state(state.clone());
+        }
+        atmosphere.draw(target, view, warp, &env, &self.paint_transitions, current.is_none(), self.keep_buckets);
+    }
+
+    /// Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets, and
+    /// whether any of these layers rounds its corners.
+    pub(crate) fn last_bucket_use(&self, visible: &[bool]) -> HashMap<(&str, usize), (usize, bool)> {
+        let mut last: HashMap<(&str, usize), (usize, bool)> = HashMap::default();
+        if self.keep_buckets {
+            return last;
+        }
+        for (i, layer) in self.style.layers.iter().enumerate() {
+            if visible[i]
+                && matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
+                && self.layer_opacity(layer) != Some(0.0)
+                && let Some(src) = layer.source()
+            {
+                let entry = last.entry((src, layer.bucket_id)).or_default();
+                entry.0 = i;
+                entry.1 |= *layer.layer_type() == LayerType::Fill
+                    && layer.paint_properties().is_set(expression::style::Paint::FillRoundedCornerDistance);
+            }
+        }
+        last
+    }
+
+    /// Frees the buckets of a layout group once its last layer is drawn.
+    pub(crate) fn release_buckets(src: &Source, layer: &style::Layer, ctx: &render::Ctx, rounded: bool) {
+        use render::BucketKey;
+        let key = BucketKey::geometry(layer, ctx);
+        for buckets in src.buckets.borrow().values() {
+            buckets.borrow_mut().retain(|k, _| match k {
+                BucketKey::Globe { layout, .. } => *layout != layer.bucket_id,
+                BucketKey::RoundedFill { layout, .. } if rounded => *layout != layer.bucket_id,
+                _ => *k != key,
+            });
+        }
+    }
+
+    /// Adds the placed icons and labels of a layer to the query index.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn index_symbols(
+        &self,
+        index: &mut FeatureIndex,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        src: &Source,
+        resolved: &ResolvedTiles,
+        placed: &symbol::fade::Placed,
+        (size, clip): ((usize, usize), [usize; 4]),
+    ) {
+        let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { return };
+        let Some(boxes) = placed.queries.as_ref().and_then(|rows| rows.get(group)) else { return };
+        let buckets = &placed.layers[group].1;
+        index.begin_layer(layer, clip);
+        index.symbols(ctx, size, buckets, boxes, &|bi| {
+            let (tile, layers, _) = resolved.layers.get(bi)?;
+            debug_assert_eq!(*tile, buckets[bi].tile);
+            self.source_layer(src, layer, layers.as_ref())
+        });
+    }
+
+    /// Lays out (or reuses) the symbol buckets of all symbol layers and places them, from the top
+    /// layer down. Layers with identical layout share their leader's buckets.
+    pub(crate) fn place_symbols<'a>(&'a self, ctx: &render::Ctx, frame: &mut FrameTiles<'a>) -> symbol::fade::Placed {
+        let t = ctx.transform;
+        let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
+        // Symbols are laid out and placed for all layers before drawing (placement runs from
+        // the top layer down).
+        let no_mask = render::raster::Mask::empty();
+        // Layers with identical layout share one bucket (`groupByLayout`): it is laid out and
+        // placed once, for the first layer, and drawn by each with its own paint.
+        let mut symbol_layers = Vec::new();
+        // The VM indexes resolved layout groups in the full compiled layer list.
+        let mut leaders = vec![None; self.style.layers.len()];
+        // The first preview consumes the pending labels without copying. Only
+        // a second preview at this camera justifies keeping them across PBF deliveries.
+        let mut retain_labels = false;
+        let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| {
+            if self.glyph_preview && self.keep_buckets && self.export.is_none() && !self.glyphs.has_faces() {
+                retain_labels = std::mem::replace(&mut plan.previewed, true);
+            }
+            std::mem::take(&mut plan.labels)
+        });
+        let glyphs_resolved = labels.is_some() && !self.preview && self.export.is_none();
+        let eval_ctx = self.eval_context(t.zoom);
+        for &(index, group) in &self.style.symbols {
+            let layer = &self.style.layers[index];
+            if layer.is_hidden(&eval_ctx) {
+                continue;
+            }
+            let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
+            if leaders[group].is_some() {
+                continue;
+            }
+            leaders[group] = Some(symbol_layers.len());
+            let tiled = self.tiled();
+            let builder = symbol::layout::Builder {
+                layer,
+                ctx,
+                glyphs: &self.glyphs,
+                tiled,
+                reuse_shaping: glyphs_resolved && !self.glyphs.has_faces(),
+                #[cfg(feature = "scene-capture")]
+                retain_text: self.scene_capture,
+            };
+            let mut buckets = Vec::new();
+            // A bearing filter changes bucket membership as the camera turns. Avoid
+            // caching a stale selection or accumulating one bucket per angle.
+            let dynamic =
+                layer.filter().is_some_and(|f| f.dependencies().contains(expression::analysis::Dependencies::BEARING));
+            for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
+                let rt = *rt;
+                let l = self.source_layer(src, layer, tl.as_ref()).unwrap_or(&empty);
+                let key = self.symbol_key(layer, rt);
+                // Use completed symbols but never insert incomplete layouts
+                // into the cache shared by glyph-only previews.
+                let readable = !dynamic && (!self.glyph_preview || tile_buckets.borrow().contains_key(&key));
+                let tf = render::TileFeatures {
+                    tile: rt,
+                    mask: &no_mask,
+                    layer: l,
+                    buckets: readable.then_some(tile_buckets),
+                };
+                // The layout is camera-independent except for the world copy (in its tile) and the
+                // pixel ratio (icon scaling and the sprite); placement is redone each render.
+                buckets.push(tf.bucket_keyed(key, || {
+                    let prepared = labels.as_mut().and_then(|map| {
+                        // Prepared features have no scaled geometry. Avoid cloning
+                        // retained spatial inputs or mutable export data.
+                        if retain_labels && !dynamic && !src.all_layers && !layer.needs_geometry() {
+                            let cached = map.entry((index, rt)).or_insert_with(|| builder.prepare_labels(&tf));
+                            Some(cached.clone())
+                        } else {
+                            map.remove(&(index, rt))
+                        }
+                    });
+                    let mut bucket = builder.build(&tf, prepared);
+                    bucket.glyph_layer = glyphs_resolved.then_some(index);
+                    bucket
+                }));
+            }
+
+            symbol_layers.push((index, buckets));
+        }
+        if retain_labels
+            && let Some(labels) = labels
+            && let Some(plan) = self.glyph_plan.borrow_mut().as_mut()
+        {
+            plan.labels = labels;
+        }
+        let placement_input = self.placement_input(&symbol_layers);
+        let mut queries: Vec<_> = if self.queries_enabled {
+            symbol_layers.iter().map(|(_, b)| vec![Vec::new(); b.len()]).collect()
+        } else {
+            Vec::new()
+        };
+        let (placements, debug) = symbol::placement::place(
+            ctx,
+            &placement_input,
+            self.tiled(),
+            &mut self.collision.borrow_mut(),
+            &mut queries,
+        );
+        #[cfg(feature = "label-reports")]
+        self.report_labels(ctx, frame, &symbol_layers, &leaders, &placements);
+        // The draw pass only reads the placements. In low-memory mode let
+        // it reuse the grid's allocations before building the other layers.
+        if !self.keep_buckets {
+            *self.collision.borrow_mut() = None;
+        }
+        let queries = (!queries.is_empty()).then(|| Rc::new(queries));
+        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries }
+    }
+
+    pub(crate) fn placement_input<'a>(
+        &'a self,
+        layers: &'a [(usize, Vec<Rc<symbol::layout::SymbolBucket>>)],
+    ) -> Vec<symbol::placement::LayerBuckets<'a>> {
+        let mut groups: Vec<&str> = Vec::new();
+        layers
+            .iter()
+            .map(|(index, buckets)| {
+                let layer = &self.style.layers[*index];
+                let mut group = 0;
+                if !self.cross_source_collisions {
+                    let src = layer.source().unwrap_or("");
+                    group = groups.iter().position(|g| *g == src).unwrap_or_else(|| {
+                        groups.push(src);
+                        groups.len() - 1
+                    }) as u32
+                        + 1;
+                }
+                symbol::placement::LayerBuckets { layer, buckets, group, debug: self.collision_debug }
+            })
+            .collect()
+    }
+
+    /// The opaque pass of a Mercator render, top-down (see `render::Pass`): records the pixels
+    /// hidden under opaque backgrounds and fill interiors. Returns which layers drew in it.
+    pub(crate) fn opaque_pass<'a>(
+        &'a self,
+        target: &mut render::raster::Target,
+        ctx: &render::Ctx,
+        visible: &[bool],
+        frame: &mut FrameTiles<'a>,
+        background_cleared: bool,
+    ) -> Vec<bool> {
+        let mut opaque_drawn = vec![false; self.style.layers.len()];
+        // The bottom layer cannot occlude anything, so it needs no depth writes.
+        if background_cleared {
+            opaque_drawn[0] = true;
+        }
+        // Heatmaps stay on top of the opaque pixels of the layers above them, which the occlusion
+        // buffer can't express, so they draw all layers in style order. Only a background or fill
+        // above another visible layer can hide anything.
+        let lowest = visible.iter().position(|v| *v);
+        // The pass ends below the first layer that blends in the shader (hidden or not): its
+        // backdrop must not hold the layers above it.
+        let layers = &self.style.layers[..visible.len()];
+        let cutoff = layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(layers.len());
+        // A terrain snapshot is another backdrop. Keep later fills out of it.
+        #[cfg(feature = "scene-capture")]
+        let cutoff = if self.scene_capture {
+            self.style.layers[..cutoff]
+                .iter()
+                .zip(visible)
+                .position(|(l, v)| *v && l.layer_type() == &LayerType::Hillshade)
+                .unwrap_or(cutoff)
+        } else {
+            cutoff
+        };
+        let occlusion =
+            !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap)
+                && self.style.layers[..cutoff].iter().zip(visible).enumerate().any(|(i, (l, v))| {
+                    *v && Some(i) > lowest && matches!(l.layer_type(), LayerType::Background | LayerType::Fill)
+                });
+        if occlusion {
+            target.occ.resize(target.w * target.h, 0);
+            // The first opaque layer can overwrite whole runs, including
+            // pixels previously covered at the same depth.
+            target.cull = false;
+            // Assign depths 255..1 from the top. Draw any lower layers in
+            // painter's order at depth zero, still testing against the top 255.
+            let mut depth = u8::MAX;
+            for (i, layer) in self.style.layers[..cutoff].iter().enumerate().rev() {
+                if depth == 0 {
+                    break;
+                }
+                if !visible[i] || opaque_drawn[i] {
+                    continue;
+                }
+                target.layer = depth;
+                opaque_drawn[i] = match layer.layer_type() {
+                    LayerType::Background => render::draw_background(target, layer, ctx, render::Pass::Opaque),
+                    LayerType::Fill
+                        if self.layer_opacity(layer).is_none_or(|o| o >= 1.0)
+                            && self.layer_blend(layer) == render::raster::LayerBlend::Normal =>
+                    {
+                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                            continue;
+                        };
+                        let resolved = frame.get(self, name, src);
+                        self.with_tiles(resolved, ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
+                            render::draw_fill(
+                                target,
+                                layer,
+                                ctx,
+                                tiles,
+                                render::Pass::Opaque,
+                                None,
+                                #[cfg(feature = "scene-capture")]
+                                None,
+                            )
+                        })
+                    }
+                    _ => false,
+                };
+                target.cull |= opaque_drawn[i];
+                depth -= u8::from(opaque_drawn[i]);
+            }
+            if !target.cull {
+                target.occ = Vec::new();
+            }
+        }
+        opaque_drawn
+    }
+
+    /// Whether the current view has decoded pixels for a raster or image source.
+    #[cfg(feature = "scene-capture")]
+    pub(crate) fn has_raster(&self, src: &Source) -> bool {
+        match &src.data {
+            Data::Image { texture, .. } => matches!(texture, Some(Some(_))),
+            _ => self.resolve(src).0.iter().any(|(_, id)| matches!(src.tiles.get(id), Some(Some(TileData::Raster(_))))),
+        }
+    }
+
+    /// Both raster paths need the same visible and departing tiles for the current frame.
+    fn resolve_raster(
+        &self,
+        src: &Source,
+        layer_index: usize,
+        duration_ms: f64,
+        raster_animation: Option<(&mut RasterFades, f64)>,
+    ) -> (Vec<(RenderTile, TileId)>, HashMap<TileId, ParentFade>) {
+        let mut resolved = self.resolve(src).0;
+        let fades = match raster_animation {
+            Some((rf, now_ms)) => rf.resolve_fades(layer_index, &mut resolved, src, duration_ms, now_ms, self.clock),
+            None => HashMap::default(),
+        };
+        (resolved, fades)
+    }
+
+    /// Whether a quad was submitted, so an empty picture needs no warp.
+    pub(crate) fn draw_raster(
+        &self,
+        target: &mut render::raster::Target,
+        params: &render::raster_layer::RasterParams,
+        ctx: &render::Ctx,
+        src: &Source,
+        layer_index: usize,
+        raster_animation: Option<(&mut RasterFades, f64)>,
+    ) -> bool {
+        use render::raster_layer::{Quad, draw_quad};
+        let (w, h) = (target.w, target.h);
+        if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
+            let Some((id, corners)) = image_tile(coordinates, ctx.transform.identity) else { return false };
+            let warp = image_warp(&corners);
+            let parallelogram = warp == [0.0, 0.0, 1.0] && {
+                let [tl, tr, br, bl] = corners;
+                tl[0] + br[0] == tr[0] + bl[0] && tl[1] + br[1] == tr[1] + bl[1]
+            };
+            // World copies of the image tile that may be visible.
+            let corners_world = [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]]
+                .map(|p| ctx.transform.screen_to_world(p));
+            let ws = ctx.transform.world_size;
+            let (x0, x1) =
+                corners_world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+            for wrap in (x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1 {
+                let tile = RenderTile { overscaled_z: id.z, wrap, canonical: id };
+                let q = Quad { tile, corners, warp, subdivided: warp[2] > 0.0 && !parallelogram };
+                draw_quad(target, ctx, &q, tex, params, None, None);
+            }
+            return true;
+        }
+        let (resolved, fades) = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
+        let masks = ctx.raster_masks(&resolved, w, h);
+        let mut drawn = false;
+        for (i, (rt, data_id)) in resolved.iter().enumerate() {
+            if let Some(Some(TileData::Raster(tex))) = src.tiles.get(data_id) {
+                drawn = true;
+                let fade = fades.get(data_id);
+                draw_quad(target, ctx, &Quad::tile(*rt), tex, params, masks.as_ref().map(|m| &m[i]), fade);
+            }
+        }
+        drawn
+    }
+
+    /// Fill each resolved DEM tile's 2px border from its neighbors (MapLibre's `backfillDEM`),
+    /// reusing cached `DemTile`s (and their lazily prepared hillshade slopes) across pans and
+    /// zooms when the tile and its 8 neighbors are unchanged.
+    pub(crate) fn backfilled_dems(
+        &self,
+        src: &Source,
+        resolved: &[(RenderTile, TileId)],
+        direct: bool,
+    ) -> Vec<Option<Rc<render::dem::DemTile>>> {
+        let raw: Vec<Option<&Rc<render::dem::Dem>>> = resolved
+            .iter()
+            .map(|(_, id)| match src.tiles.get(id) {
+                Some(Some(TileData::Dem(d))) => Some(d),
+                _ => None,
+            })
+            .collect();
+        let identity = !direct && self.transform.identity;
+        resolved
+            .iter()
+            .enumerate()
+            .map(|(i, (t, data_id))| {
+                let center = raw[i]?;
+                let n = 1i64 << t.canonical.z;
+                let world_x = |t: &RenderTile| t.wrap as i64 * n + t.canonical.x as i64;
+                let mut neighbors: [Option<(usize, TileId, isize, isize)>; 8] = [None; 8];
+                for (j, (u, u_data_id)) in resolved.iter().enumerate() {
+                    let (dx, dy) = (world_x(u) - world_x(t), u.canonical.y as i64 - t.canonical.y as i64);
+                    let neighbor = u.overscaled_z == t.overscaled_z
+                        && u.canonical.z == t.canonical.z
+                        && dx.abs() <= 1
+                        && dy.abs() <= 1
+                        && (dx, dy) != (0, 0);
+                    if neighbor && raw[j].is_some() {
+                        let slot = ((dy + 1) * 3 + (dx + 1)) as usize;
+                        let slot = if slot > 4 { slot - 1 } else { slot };
+                        neighbors[slot] = Some((j, *u_data_id, dx as isize, dy as isize));
+                    }
+                }
+                let cache_key = (t.canonical, t.wrap);
+                let dem_key: source::DemTileKey =
+                    (*data_id, neighbors.map(|entry| entry.map(|(_, id, _, _)| id)), identity, direct);
+                if self.keep_buckets
+                    && let Some((cached_key, cached)) = src.dem_tiles.borrow().get(&cache_key)
+                    && *cached_key == dem_key
+                {
+                    return Some(Rc::clone(cached));
+                }
+                let mut dem = (**center).clone();
+                for (j, _, dx, dy) in neighbors.into_iter().flatten() {
+                    if let Some(b) = raw[j] {
+                        dem.backfill(b, dx, dy);
+                    }
+                }
+                let tile = Rc::new(render::dem::DemTile::new(dem));
+                if self.keep_buckets {
+                    src.dem_tiles.borrow_mut().insert(cache_key, (dem_key, Rc::clone(&tile)));
+                }
+                Some(tile)
+            })
+            .collect()
+    }
+
+    pub(crate) fn draw_direct_dem_layer(
+        &self,
+        target: &mut render::raster::Target,
+        warp: &reproject::Warp,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        src: &Source,
+    ) -> bool {
+        let hillshade = if layer.layer_type() == &LayerType::Hillshade {
+            let Some(params) = render::dem::HillshadeParams::new_projected(layer, ctx, !warp.is_globe()) else {
+                return false;
+            };
+            Some(params)
+        } else {
+            None
+        };
+        let resolved = self.resolve(src).0;
+        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, true));
+        let tiles: Vec<_> = resolved
+            .iter()
+            .zip(dems.iter())
+            .filter_map(|((_, data_id), dem)| dem.as_ref().map(|d| (*data_id, d.as_ref())))
+            .collect();
+        if tiles.is_empty() {
+            return false;
+        }
+        if let Some(params) = &hillshade {
+            render::dem::draw_direct_hillshade(target, warp, &tiles, params)
+        } else if layer.layer_type() == &LayerType::ColorRelief {
+            let ramp = render::dem::ColorRamp::new(layer, ctx, &tiles[0].1.dem);
+            render::dem::draw_direct_color_relief(target, warp, &tiles, &ramp)
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn draw_dem_layer(
+        &self,
+        target: &mut render::raster::Target,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        src: &Source,
+        w: usize,
+        h: usize,
+    ) -> bool {
+        let hillshade = if layer.layer_type() == &LayerType::Hillshade {
+            let Some(params) = render::dem::HillshadeParams::new(layer, ctx) else { return false };
+            Some(params)
+        } else {
+            None
+        };
+        let resolved = self.resolve(src).0;
+        // The resolved tiles of a source are fixed for one render, so the source id keys them.
+        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, false));
+        // All tiles from a source share their DEM encoding.
+        let mut ramp = None;
+        let masks = ctx.raster_masks(&resolved, w, h);
+        let mut drawn = false;
+        for (i, (t, _)) in resolved.iter().enumerate() {
+            let Some(dem) = &dems[i] else { continue };
+            drawn = true;
+            let mask = masks.as_ref().map(|m| &m[i]);
+            if let Some(params) = &hillshade {
+                render::dem::draw_hillshade_tile(target, ctx, t, dem, params, mask);
+            } else if layer.layer_type() == &LayerType::ColorRelief {
+                let ramp = ramp.get_or_insert_with(|| render::dem::ColorRamp::new(layer, ctx, &dem.dem));
+                render::dem::draw_color_relief_tile(target, ctx, t, &dem.dem, ramp, mask);
+            }
+        }
+        drawn
+    }
+}
