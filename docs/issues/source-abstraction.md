@@ -10,18 +10,43 @@ Can the core accept untiled vector sources, other tile grids and raster windows 
 
 ## Where the code stands
 
-Retrieval is already separate from drawing. The host fetches and the core decodes. MVT and GeoJSON share the same drawing code, but only because GeoJSON is cut into internal tiles first. `TileFeatures` in `crates/core/src/render/mod.rs` requires a `RenderTile`, a `Mask` and an `mvt::Layer`. There is no direct input for untiled batches, other tile grids or raster windows.
+Retrieval is already separate from drawing. The host fetches and the core decodes. MVT and GeoJSON share the same drawing code, but only because GeoJSON is cut into internal tiles first. `TileFeatures` in `crates/core/src/render/bucket.rs` requires a `RenderTile`, a `Mask` and an `mvt::Layer`. There is no direct input for untiled batches, other tile grids or raster windows.
 
 The drawing code itself depends less on the quadtree than its input type suggests. Triangulation, line tessellation, symbol layout and rasterization work on local coordinates and screen triangles. A tile from another grid needs the same local transform and clip mask. The quadtree assumption lives mostly in coverage planning (`TileId { z, x, y }`) and in the way `TileFeatures` ties its parts together.
 
 [Spatial invalidation](spatial-invalidation.md#replacing-a-small-geojson-source) already separates the unit of data replacement from the region repainted. A host can replace a marker source in full while the renderer redraws only the old and new footprints. A future batch interface should preserve that option without requiring stable IDs for every input.
+
+Two parts of the current code matter for hierarchical sources. A [`Resource`](../../crates/core/src/lib.rs) is identified only by its URL, and `provide` matches responses by URL, so two byte ranges of one file cannot be told apart. `Renderer::resolve` already draws the nearest loaded ancestor when a raster or sparse vector tile is confirmed missing, and previews can use resident ancestors while tiles load.
 
 ## Constraints on a batch
 
 1. **Dispatch once per batch.** A frame visits few batches per layer. Choose the format and coordinate space outside the feature loop, with no dynamic call per feature.
 2. **Leave `mvt::Layer` alone.** Do not copy decoded tiles into a general feature type. Keep compact integer geometry and shared attribute tables for MVT, and give external sources their own contiguous layout. Both can expose the same light row accessor to [style evaluation](../decisions/0003-style-evaluation-boundary.md).
 3. **Make masks and buckets optional.** Tiled sources need clip masks so that translucent fills and strokes do not blend twice at borders, and they cache buckets by tile. An untiled chunk has no mask and caches by revision.
-4. **Keep quadtree planning in the XYZ source.** Other sources map bounds and resolution to retrieval keys the core does not interpret.
+4. **Keep XYZ addressing in the XYZ source.** Each source can select data at the detail needed for a view. Its retrieval keys remain opaque to the drawing code.
+
+## Hierarchical sources
+
+Use these cases to test the proposed boundary before fixing a batch API. A hierarchy node, a fetch and a drawable batch can have different identities and lifetimes. Keep the source's addressing rules separate from any Morton or Hilbert ordering used to speed up local searches. A source with an existing index should be usable without building a second tree.
+
+| Source | Test case | Failure to catch |
+| --- | --- | --- |
+| [3D Tiles 1.1](https://docs.ogc.org/cs/22-025r4/22-025r4.pdf#page=37) | Refine a parent with two visible children. Delay one child, fail one, and leave one without content. Test inherited `REPLACE` and `ADD`, a child that overrides its parent's mode, and a tile with multiple contents. | Replacement opens a hole, draws overlapping copies or waits forever for an empty or failed child. Additive refinement drops the parent. The first response marks the entire tile ready. |
+| [COPC](https://copc.io/) | Follow an octree entry with `pointCount = -1` to another hierarchy page. Visit a node with zero points and a populated child. Fetch two different byte ranges from one file. | The reader decodes a page as points, skips descendants or caches different chunks under one URL. |
+| [Entwine Point Tile](https://entwine.io/en/latest/entwine-point-tile.html) | Deliver an additive point hierarchy as separate resources. Use its own fixture. EPT omits nodes with zero points and treats a missing child key as the end of a branch, so it cannot express the empty COPC node above. | Traversal assumes one file or loses points from coarser levels. |
+
+First check whether the boundary can express the existing ancestor fallback without changing its output. Then replay small synthetic hierarchies without a 3D renderer. Track what the view needs, what has arrived and what the frame actually shows. Check the displayed batch IDs and their picking results after each arrival, including a late response after a camera change.
+
+- **Replacement.** Keep the parent until every visible child is resolved. An empty leaf is resolved and leaves nothing to draw. An empty child with children of its own depends on them. Decide what a failed child does, since waiting for it would keep the parent forever. Pan a child into view after its siblings have replaced the parent.
+- **Addition.** Retain ancestor contributions as children arrive.
+- **Determinism.** Choose the displayed set from the view and the data available, not from arrival order or earlier cameras. A point budget needs a fixed order for the nodes it drops. Otherwise an incremental frame cannot match a fresh renderer given the same data.
+- **Single image.** Nothing intermediate is shown, so a replaced parent's content need not be fetched. Its hierarchy entry may still be needed to find the children. Additive ancestors are part of the final image and must be fetched.
+
+Let the source interpret its detail metric. For example, a 3D Tiles source can project geometric error into pixels, while a COPC source can estimate projected point spacing and apply a point budget. The host schedules I/O and can merge adjacent ranges independently of the selected nodes.
+
+Drawing can use the same hierarchy for a different question. The source decides what to fetch and at what detail. Drawing decides which of the resident data to visit and in what order. Pass the bounds of each batch, and any parent links the source already has, so that culling can reuse them. Drawing may subdivide a coarse batch further but should not have to. [Rendering backends](rendering-backends.md#spatial-indexes-for-drawing) covers that side.
+
+These experiments leave [3D rendering](rendering-backends.md) and the existing 2D fast path unchanged.
 
 ## Traps to test
 

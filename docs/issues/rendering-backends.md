@@ -134,6 +134,17 @@ To check a first version, open an area with buildings across a tile edge in Blen
 - **Lazy CPU depth buffer for extrusions, terrain and future 3D meshes**: `fill-extrusion` practically requires a depth buffer for concave/courtyard self-occlusion, overlapping `fill-extrusion-base` geometry and single-pass translucent `fill-extrusion-opacity`. Allocate depth storage lazily only when a scene includes extrusions, terrain or 3D meshes (512² is 1 MiB at `f32` or 512 KiB at `u16`), and measure the Wasm high-water mark after switching back to 2D. Once perspective projection and lazy depth storage exist, the same pure-Rust CPU triangle rasterizer can also draw draped terrain and low-to-medium poly 3D meshes (e.g. future MapLibre `model` / glTF landmark layers) for GPU-less static snapshots and headless tests, while dense 3D Tiles and 60 fps interactive PBR belong on a GPU backend.
 - **Ambient occlusion**: analytic height/ground attenuation (such as `fill-extrusion-vertical-gradient` and ground-contact darkening) is nearly free for interactive frames. For concave corners, narrow streets and general 3D meshes, an optional screen-space ambient occlusion (SSAO) pass over the same depth buffer—computed at half resolution with a depth-aware separable bilateral blur using `fearless_simd`—is feasible on CPU for static exports or high-quality modes when the extra frame cost is acceptable.
 
+## Spatial indexes for drawing
+
+A hierarchy can help drawing as well as retrieval. The two uses share bounds but not purpose or lifetime. [Hierarchical sources](source-abstraction.md#hierarchical-sources) covers what to fetch. Drawing would use an index to skip batches outside the view, find what a dirty region touches, choose groups of triangles or points for the GPU, and test rays for picking and label occlusion.
+
+- **Reuse source bounds.** Bounds from a COPC node or a 3D Tiles tile can cull a batch directly. Build a finer index only when a batch is too coarse, and only once something needs it. Drawing without an index must give the same result.
+- **Keep the draw order.** An index selects candidates. In 2D they must return to style and feature order before painting, so a Morton or Hilbert order cannot become the paint order. Opaque 3D geometry with a depth buffer can be reordered more freely. Translucent geometry generally needs back-to-front order.
+- **Share the displayed set.** Decide once which parents and children a frame shows. Drawing and picking must use the same set, or a hidden parent could receive a click.
+- **Separate lifetimes.** An index over batch-local coordinates can survive camera changes. One over screen positions, as for label collisions, usually cannot.
+
+In the 2D [point experiments](../measurements/spatial-candidates.md), a linear coordinate scan gave most of the saving on a narrow strip, and an index did not help when nearly every point was visible. Expect more from pitched views, very large batches and GPU draw groups. For each prototype, compare against that linear scan and report build time and memory.
+
 ## First layout experiment
 
 The terminal now passes [`TextCells`](../../crates/core/src/scene.rs), which holds the cell size and a function that returns the column count of each grapheme. Core treats graphemes as glyphs without bitmaps, so the existing line breaking and line layout apply. Placement snaps each candidate box to whole cells before testing it. Collision, picking and drawing then share that box.
