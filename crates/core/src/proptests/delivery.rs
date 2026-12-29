@@ -22,7 +22,7 @@ fn message(out: &mut Vec<u8>, number: u8, bytes: &[u8]) {
 }
 
 /// A glyph range with solid 6 x 8 boxes for A to Z.
-fn glyphs() -> Vec<u8> {
+pub(super) fn glyphs() -> Vec<u8> {
     let mut stack = Vec::new();
     message(&mut stack, 1, b"f");
     message(&mut stack, 2, b"0-255");
