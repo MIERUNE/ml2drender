@@ -267,16 +267,26 @@ pub(super) fn unpremultiply<S: Simd>(simd: S, pixels: &mut [[u8; 4]]) {
             continue;
         }
         // Pack alpha bytes in the order 0,4,8,12,1,5,... using only shifts
-        // and masks. For a fully translucent block use a linear loop.
+        // and masks.
         let alpha = (a >> 24)
             | ((b >> 16) & u32x4::splat(simd, 0xff00))
             | ((c >> 8) & u32x4::splat(simd, 0xff_0000))
             | (d & u32x4::splat(simd, 0xff00_0000));
         let mut mask = alpha.bitcast::<u8x16<S>>().simd_gt(u8x16::splat(simd, 1)).to_bitmask() as u32;
-        if mask == 0xffff {
-            for pixel in block {
-                super::raster::unpremultiply_pixel(pixel);
+        if mask.count_ones() >= 8 {
+            // Solid translucent fills often cover the entire block. Compare
+            // the same incremented words used above, including RGB.
+            if mask == 0xffff {
+                let first = u32x4::splat(simd, u32::from_le_bytes(block[0])) + increment;
+                if ((a ^ first) | (b ^ first) | (c ^ first) | (d ^ first)).simd_eq(zero).all_true() {
+                    let mut pixel = block[0];
+                    super::raster::unpremultiply_pixel(&mut pixel);
+                    block.fill(pixel);
+                    continue;
+                }
             }
+            // For dense coverage a linear pass costs less than enumerating bits.
+            super::raster::unpremultiply(block);
             continue;
         }
         while mask != 0 {

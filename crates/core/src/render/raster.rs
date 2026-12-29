@@ -645,6 +645,20 @@ mod tests {
     }
 
     #[test]
+    fn unpremultiply_uniform_blocks_preserve_single_channel_differences() {
+        for a in 1..255 {
+            let mut pixels = [[11, 23, 31, a]; 16 * 5];
+            for channel in 0..4 {
+                pixels[16 * (channel + 1) + 15 - channel][channel] ^= 1;
+            }
+            let mut expected = pixels;
+            unpremultiply(&mut expected);
+            unpremultiply_slice(&mut pixels);
+            assert_eq!(pixels, expected, "alpha {a}");
+        }
+    }
+
+    #[test]
     fn unpremultiply_matches_scalar_for_every_partial_alpha_mask() {
         for mask in 0..=u16::MAX {
             let mut pixels = std::array::from_fn::<_, 16, _>(|i| {
