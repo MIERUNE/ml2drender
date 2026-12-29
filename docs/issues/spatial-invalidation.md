@@ -55,6 +55,8 @@ The renderer redraws everything when it cannot bound the change or when a partia
 
 The first interactive edit also draws the whole frame unless an eligible pan has already retained it. Single images and tile servers keep no extra pixels. They do carry the code. The Wasm size deltas reported in #390, #391 and #392 add up to 54,721 bytes before compression.
 
+[Frame reuse](frame-reuse.md) lists every kind of kept pixels and proposes one place to decide between them.
+
 ## Rules that must hold
 
 **Painted extent is not query extent.** Queries test a line's buffered centerline. Its miter tips, square caps, blur and antialiasing reach further. Dirty rectangles once came from query records and left stale pixels when a corner lay just outside the view. Compute them from the painted extent and widen them when uncertain.
