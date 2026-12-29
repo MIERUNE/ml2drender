@@ -48,7 +48,10 @@ export {
   type WorkerEndpoint, type WorkerMapSession, type WorkerPresentedMap, type WorkerPresentedMapStore,
   type WorkerServerContext, type WorkerServerOptions, type WorkerSessionFactory, type WorkerSessionOptions,
 } from './worker-session.ts';
-export type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint, RenderedFeature } from './query.ts';
+export type {
+  ClusterFeature, ClusterLeavesOptions, FeatureGeometry, FeatureQueryOptions, FeatureQueryResult,
+  QueryGeometry, QueryPoint, RenderedFeature, SourceFeature, SourceQueryOptions, SourceQueryResult, SourceTarget,
+} from './query.ts';
 
 export type {
   Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,

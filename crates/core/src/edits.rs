@@ -525,9 +525,8 @@ impl Renderer {
             }
             if !all_dirty
                 && let Some(ordinals) = tile_rows.get(&t)
-                && let super::VectorLayers::Ready(rc) = layers
-                && let Some(vec) = Rc::get_mut(rc)
-                && let Some(layer) = vec.first_mut()
+                && let super::VectorLayers::Ready(arc) = layers
+                && let Some(layer) = std::sync::Arc::make_mut(arc).first_mut()
                 && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
             {
                 return true;

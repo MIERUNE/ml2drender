@@ -99,6 +99,7 @@ use source::{
 use source::{MAX_CACHED_TILES, geojson_index};
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
 use tile::{RenderTile, TileId, Transform};
 
 #[derive(Debug)]
@@ -761,14 +762,14 @@ type TileLayers = (RenderTile, Option<VectorLayers>, Rc<render::TileBuckets>);
 
 #[derive(Clone)]
 pub(crate) enum VectorLayers {
-    Ready(Rc<Vec<mvt::Layer>>),
+    Ready(Arc<Vec<mvt::Layer>>),
     Overzoom(Rc<Overzoom>),
 }
 
 // Keep the parent's order, including duplicate names. Only slice a layer after
 // the caller has applied its tile mask. Export iterates every retained layer.
 pub(crate) struct Overzoom {
-    parent: Rc<Vec<mvt::Layer>>,
+    parent: Arc<Vec<mvt::Layer>>,
     data: TileId,
     tile: TileId,
     points: bool,
@@ -806,7 +807,7 @@ impl VectorLayers {
 impl VectorLayers {
     fn shares_storage(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Ready(a), Self::Ready(b)) => Rc::ptr_eq(a, b),
+            (Self::Ready(a), Self::Ready(b)) => Arc::ptr_eq(a, b),
             (Self::Overzoom(a), Self::Overzoom(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
@@ -2458,7 +2459,7 @@ impl Renderer {
                                 } else {
                                     src.geojson_tile_rows.borrow_mut().remove(&rt.canonical);
                                 }
-                                VectorLayers::Ready(Rc::new(vec![layer]))
+                                VectorLayers::Ready(Arc::new(vec![layer]))
                             })
                             .clone(),
                     ),
@@ -2704,7 +2705,7 @@ impl Renderer {
                                 if let Some(None) = layers {
                                     fail("vector", "it is not a valid vector tile");
                                 }
-                                Some(TileData::Vector(Rc::new(layers.flatten().unwrap_or_default())))
+                                Some(TileData::Vector(Arc::new(layers.flatten().unwrap_or_default())))
                             }
                         };
                         if raster && decoded.is_none() {
@@ -2989,7 +2990,7 @@ impl Renderer {
                 *fades = Default::default();
             }
             let len = (w.size[0] - 2 * w.margin) * (w.size[1] - 2 * w.margin) * 4;
-            self.feature_index = index;
+            self.store_feature_index(index);
             #[cfg(feature = "scene-capture")]
             {
                 self.captured_scene = None;
@@ -3470,12 +3471,76 @@ impl Renderer {
         };
         self.pan_background = pan;
         self.last_frame_used_depth = used_depth;
-        self.feature_index = index;
+        self.store_feature_index(index);
         #[cfg(feature = "scene-capture")]
         {
             self.captured_scene = scene;
         }
         Ok(rgba)
+    }
+
+    pub(crate) fn store_feature_index(&mut self, index: Option<Box<FeatureIndex>>) {
+        let Some(mut idx) = index else {
+            self.feature_index = None;
+            return;
+        };
+        let empty_warp = self.active_warp().is_some_and(|w| w.is_empty());
+        let mut snapshots = HashMap::default();
+        for (id, src) in &self.sources {
+            if !matches!(src.kind, SourceKind::Vector | SourceKind::GeoJson) {
+                continue;
+            }
+            let promote_id = self.style.promote_ids.get(id).cloned();
+            let mut seen = hash::HashSet::default();
+            let mut tiles = Vec::new();
+            let mut cluster = None;
+            match &src.data {
+                Data::GeoJson { index: g, .. } => {
+                    cluster = g.cluster();
+                    if !empty_warp {
+                        for (rt, _) in self.resolve(src).0 {
+                            if !seen.insert(rt.canonical) {
+                                continue;
+                            }
+                            let layers = src
+                                .vector_layers
+                                .borrow_mut()
+                                .entry((rt.canonical, rt.canonical, false))
+                                .or_insert_with(|| {
+                                    let (layer, rows) =
+                                        g.tile_with_rows(rt.canonical.z, rt.canonical.x, rt.canonical.y);
+                                    if let Some(rows) = rows {
+                                        src.geojson_tile_rows.borrow_mut().insert(rt.canonical, rows);
+                                    } else {
+                                        src.geojson_tile_rows.borrow_mut().remove(&rt.canonical);
+                                    }
+                                    VectorLayers::Ready(Arc::new(vec![layer]))
+                                })
+                                .clone();
+                            if let VectorLayers::Ready(layers) = layers {
+                                tiles.push((rt.canonical, rt.overscaled_z, layers));
+                            }
+                        }
+                    }
+                }
+                Data::Tiled(_) if src.kind == SourceKind::Vector => {
+                    if !empty_warp && !src.tiles.is_empty() {
+                        for (rt, data_id) in self.resolve(src).0 {
+                            if !seen.insert(data_id) {
+                                continue;
+                            }
+                            if let Some(Some(TileData::Vector(layers))) = src.tiles.get(&data_id) {
+                                tiles.push((data_id, rt.overscaled_z, Arc::clone(layers)));
+                            }
+                        }
+                    }
+                }
+                _ => continue,
+            }
+            snapshots.insert(id.clone(), query::SourceSnapshot { kind: src.kind, promote_id, tiles, cluster });
+        }
+        idx.attach_sources(snapshots);
+        self.feature_index = Some(idx);
     }
 
     /// Draws a tiled raster or an image straight into the projected picture. Returns whether the
