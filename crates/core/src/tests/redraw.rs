@@ -2079,6 +2079,57 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
 }
 
 #[test]
+fn pixel_pans_across_feature_edits_match_full_redraws() {
+    for queryable in [false, true] {
+        let mut r = symbol_pan_renderer();
+        let mut reference = symbol_pan_renderer();
+        if queryable {
+            r.enable_feature_queries();
+            reference.enable_feature_queries();
+        }
+        let origin = symbol_pan_view(0., 0.).center;
+        // The first edit cancels a pending shift and switches future pans
+        // to the interactive edit policy, even after hover is cleared.
+        for (step, x) in [0, 4, 8, 12, 16, 20, 16, 12, 8, 4, 0, 0, 0].into_iter().enumerate() {
+            for renderer in [&mut r, &mut reference] {
+                renderer.set_pixel_pan(symbol_pan_view(x as f64, 0.), origin, [x, 0]);
+                match step {
+                    3 => renderer
+                        .set_feature_states_json(Some(r#"[{"source":"points","id":1,"state":{"hover":true}}]"#))
+                        .unwrap(),
+                    7 => renderer.set_feature_states_json(None).unwrap(),
+                    _ => (),
+                }
+            }
+            reference.invalidate_frame();
+            let time = Some(step as f64 * 16.);
+            let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
+            let (full, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
+            assert!(pixels == full, "step {step}, queryable {queryable}");
+            assert_eq!(pending, fading);
+            assert_eq!(reference.probe.path.get(), FramePath::Clear);
+            if step == 2 {
+                assert_eq!(r.probe.path.get(), FramePath::Pan);
+            }
+            if step >= 3 {
+                assert_ne!(r.probe.path.get(), FramePath::Pan);
+            }
+            if step == 3 || step == 7 {
+                assert_eq!(r.probe.path.get(), FramePath::Clear);
+            }
+            if queryable {
+                let req = r#"{"bounds":[0,0,128,96]}"#;
+                assert_eq!(
+                    r.take_feature_index().unwrap().query_json(req).unwrap(),
+                    reference.take_feature_index().unwrap().query_json(req).unwrap(),
+                    "step {step}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn queryable_pixel_pan_rebuilds_hits_across_tile_boundaries() {
     let view = symbol_pan_view;
     let make = symbol_pan_renderer;

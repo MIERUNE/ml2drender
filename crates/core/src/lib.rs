@@ -2960,26 +2960,13 @@ impl Renderer {
         mut raster_animation: Option<(&mut RasterFades, f64)>,
         prepare: Option<(usize, OutputReservation)>,
     ) -> Result<FrameOutput, Error> {
-        let prefix = self.prepared_base.take().filter(|base| {
-            base.ticket == self.clock
-                && prepare.is_none()
-                && animation.is_none()
-                && raster_animation.is_none()
-                && !self.queries_enabled
-        });
+        use frame_cache::{FramePlan, Start};
         if prepare.is_none() {
             self.glyphs.settle();
         }
         if let Some((rf, _)) = &mut raster_animation {
             rf.pending = false;
         }
-        let mut pan = self.pan_background.take().filter(|base| {
-            base.pending.is_some()
-                && (!self.preview || self.glyph_preview)
-                && prepare.is_none()
-                && prefix.is_none()
-                && (animation.is_some() || raster_animation.is_some())
-        });
         let space = self.output_space.take().and_then(std::cell::OnceCell::into_inner);
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
         #[cfg(feature = "scene-capture")]
@@ -2991,6 +2978,8 @@ impl Renderer {
             #[cfg(test)]
             self.probe.path.set(frame_bench::FramePath::Empty);
             let len = (w.size[0] - 2 * w.margin) * (w.size[1] - 2 * w.margin) * 4;
+            self.prepared_base = None;
+            self.pan_background = None;
             self.feature_index = index;
             #[cfg(feature = "scene-capture")]
             {
@@ -3003,98 +2992,99 @@ impl Renderer {
         }
         let visible_ctx = self.eval_context(self.transform.zoom);
         let mut visible: Vec<bool> = self.style.layers.iter().map(|l| !l.is_hidden(&visible_ctx)).collect();
-        let retained = self.retained_frame.take();
+        let candidates = self.take_frame_candidates();
         let view = draw_view::DrawView::new(self, &visible);
         let [w, h] = view.size;
-        let settled_animations = !animation.as_ref().is_some_and(|(f, _)| f.pending) && self.can_retain_transitions();
-        // Check the view and visible layers once. Placement and drawing can still
-        // start fades, so only a settled result may become the next retained frame.
-        let can_retain = prepare.is_none() && settled_animations && self.dirty_region_eligible(w, h);
-        if let Some(mut rf) = retained
-            && can_retain
-            && prefix.is_none()
-            && self.prepare_redraw(&mut rf, w, h, index.is_some(), animation.is_some())
-        {
-            #[cfg(test)]
-            self.probe.path.set(frame_bench::FramePath::Repaint);
-            return Ok(self.render_dirty_regions(rf, &visible, raster_animation, index));
-        }
+        let (start, keep_frame, mut pan) = match candidates.plan(
+            self,
+            view.size,
+            prepare,
+            animation.as_ref().map(|(f, _)| &**f),
+            raster_animation.is_some(),
+        ) {
+            FramePlan::Repaint(rf) => {
+                #[cfg(test)]
+                self.probe.path.set(frame_bench::FramePath::Repaint);
+                return Ok(self.render_dirty_regions(rf, &visible, raster_animation, index));
+            }
+            FramePlan::Draw { start, keep_frame, seed_pan } => (start, keep_frame, seed_pan),
+        };
         let t = view.camera.as_ref();
         let draw_warp = view.warp.as_deref();
         let mercator_drawn = draw_warp.is_none()
             || self.style.layers.iter().zip(&visible).any(|(layer, visible)| *visible && !self.draws_directly(layer));
-        #[cfg(feature = "scene-capture")]
-        let capturing_scene = self.scene_capture;
-        #[cfg(not(feature = "scene-capture"))]
-        let capturing_scene = false;
         let ctx = self.ctx_for(t);
         let out_transform = view.warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
         let out_ctx = out_transform.as_ref().map(|ot| self.ctx_for(ot));
         let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
         let clear = self.frame_clear(&visible, out_ctx, view.output_size());
         let mut frame = FrameTiles::default();
-        if let Some(base) = &mut pan
-            && let Some(scroll) = base.pending.take()
-            && !base.pixels.is_empty()
-        {
-            debug_assert_eq!(base.pixels.len(), w * h);
-            let dirty = scroll.apply(&mut base.pixels, w, h);
-            let mut surface = render::raster::Target::from_pixels(w, h, std::mem::take(&mut base.pixels));
-            self.paint_regions(
-                &mut surface,
-                &ctx,
-                &mut frame,
-                &symbol::fade::Placed::default(),
-                &[],
-                &dirty,
-                &visible[..base.stop],
-                clear,
-                None,
-            );
-            base.pixels = surface.px;
-            // The overlap contains pixels, not hits. Index the whole viewport
-            // in style order before the symbol pass appends its own records.
-            if let Some(index) = index.as_deref_mut() {
-                for (layer, &show) in self.style.layers.iter().zip(&visible[..base.stop]) {
-                    if show
-                        && query::supports_layer(layer.layer_type())
-                        && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
-                    {
-                        self.index_vector_layer(index, layer, &ctx, src, frame.get(self, name, src), (w, h));
+        #[cfg(test)]
+        self.probe.path.set(match start {
+            Start::Clear => frame_bench::FramePath::Clear,
+            Start::Prepare(..) => frame_bench::FramePath::Prepare,
+            Start::Prepared(_) => frame_bench::FramePath::Prepared,
+            Start::Scroll(..) => frame_bench::FramePath::Pan,
+            Start::Fade(..) => frame_bench::FramePath::Fade,
+        });
+        let mut prepare = None;
+        let mut prefix = None;
+        let mut background = None;
+        let start = match start {
+            Start::Clear => 0,
+            Start::Prepare(stop, reservation) => {
+                prepare = Some((stop, reservation));
+                0
+            }
+            Start::Prepared(base) => {
+                let next = base.next_layer;
+                prefix = Some(base);
+                next
+            }
+            Start::Fade(stop, pixels) => {
+                background = Some(pixels);
+                stop
+            }
+            Start::Scroll(mut base, scroll) => {
+                debug_assert_eq!(base.pixels.len(), w * h);
+                let dirty = scroll.apply(&mut base.pixels, w, h);
+                let mut surface = render::raster::Target::from_pixels(w, h, std::mem::take(&mut base.pixels));
+                self.paint_regions(
+                    &mut surface,
+                    &ctx,
+                    &mut frame,
+                    &symbol::fade::Placed::default(),
+                    &[],
+                    &dirty,
+                    &visible[..base.stop],
+                    clear,
+                    None,
+                );
+                base.pixels = surface.px;
+                // The overlap contains pixels, not hits. Index the whole viewport
+                // in style order before the symbol pass appends its own records.
+                if let Some(index) = index.as_deref_mut() {
+                    for (layer, &show) in self.style.layers.iter().zip(&visible[..base.stop]) {
+                        if show
+                            && query::supports_layer(layer.layer_type())
+                            && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
+                        {
+                            self.index_vector_layer(index, layer, &ctx, src, frame.get(self, name, src), (w, h));
+                        }
                     }
                 }
+                let stop = base.stop;
+                background = Some(pan.insert(base).pixels.as_slice());
+                stop
             }
-        }
-        // Both kinds of background contain premultiplied pixels just before
-        // the first symbol. Placement and fades still run across the full view.
-        let background = pan.as_ref().filter(|b| !b.pixels.is_empty()).map(|b| (b.stop, &b.pixels)).or_else(|| {
-            animation
-                .as_ref()
-                .filter(|_| index.is_none() && !capturing_scene)
-                .and_then(|(f, _)| f.background.as_ref())
-                .map(|(i, px)| (*i, px))
-        });
-        #[cfg(test)]
-        self.probe.path.set(if prepare.is_some() {
-            frame_bench::FramePath::Prepare
-        } else if prefix.is_some() {
-            frame_bench::FramePath::Prepared
-        } else if pan.as_ref().is_some_and(|p| !p.pixels.is_empty()) {
-            frame_bench::FramePath::Pan
-        } else if background.is_some() {
-            frame_bench::FramePath::Fade
-        } else {
-            frame_bench::FramePath::Clear
-        });
-        let start = prefix.as_ref().map_or_else(|| background.map_or(0, |(i, _)| i), |base| base.next_layer);
-        let (mut target, mut out) =
-            view.targets(mercator_drawn, prefix, background.map(|(_, px)| px.as_slice()), space, clear);
+        };
+        let (mut target, mut out) = view.targets(mercator_drawn, prefix, background, space, clear);
         #[cfg(feature = "scene-capture")]
         if self.scene_capture {
             let (sw, sh) = out.as_ref().map_or((target.w, target.h), |o| (o.w, o.h));
             scene = Some(Scene::new(sw, sh));
         }
-        let full_target = can_retain && target.px.len() == w * h;
+        let full_target = keep_frame && target.px.len() == w * h;
         let mut layer_max_pad = if full_target {
             let mut v = vec![0.0; self.style.layers.len()];
             for slot in v.iter_mut().take(start) {
@@ -3121,17 +3111,12 @@ impl Renderer {
                 fades.placed = Some(placed.clone());
             }
             fades.update(*time, out_ctx.transform.zoom, &self.style, &mut placed);
-            // A direct Globe has no intermediate picture to restore. Other
-            // warps and heatmaps can require extra compositing state.
-            // Limit the saved premultiplied output to 16 MiB.
-            if ((fades.stationary && fades.pending) || (self.glyph_preview && fades.waiting_for_glyphs))
-                && start == 0
-                && index.is_none()
-                && !capturing_scene
-                && draw_warp.is_none_or(|w| w.is_globe() && !mercator_drawn)
-                && out.as_ref().unwrap_or(&target).px.len() <= 4 * 1024 * 1024
-                && !self.style.layers.iter().any(|l| l.layer_type() == &LayerType::Heatmap)
-            {
+            if self.can_save_fade_pixels(
+                fades,
+                start,
+                draw_warp.is_none_or(|w| w.is_globe() && !mercator_drawn),
+                out.as_ref().unwrap_or(&target).px.len(),
+            ) {
                 save = Some(&mut fades.background);
             }
             for &(index, group) in &self.style.symbols {

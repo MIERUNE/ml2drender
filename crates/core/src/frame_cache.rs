@@ -5,7 +5,118 @@
 //! A settled interactive frame also contains labels, so neither exception applies.
 //! Tile eviction and raster crossfade history have independent lifetimes.
 
-use super::{LayerType, OutputReservation, Renderer};
+use super::{LayerType, OutputReservation, PanBackground, PreparedBase, Renderer, RetainedFrame, Scroll, symbol};
+
+/// A full frame includes labels and has straight alpha. A prefix or background
+/// has premultiplied alpha and needs a full placement pass above it.
+pub(super) enum FramePlan<'a> {
+    Repaint(Box<RetainedFrame>),
+    Draw { start: Start<'a>, keep_frame: bool, seed_pan: Option<Box<PanBackground>> },
+}
+
+pub(super) enum Start<'a> {
+    Clear,
+    Prepare(usize, OutputReservation),
+    Prepared(Box<PreparedBase>),
+    Scroll(Box<PanBackground>, Scroll),
+    Fade(usize, &'a [[u8; 4]]),
+}
+
+/// Take these before borrowing the camera for DrawView. The fade background
+/// is borrowed from the animation clock and can survive many draws.
+pub(super) struct Candidates {
+    prepared: Option<Box<PreparedBase>>,
+    pan: Option<Box<PanBackground>>,
+    retained: Option<Box<RetainedFrame>>,
+}
+
+impl Candidates {
+    pub(super) fn plan<'a>(
+        self,
+        renderer: &Renderer,
+        [w, h]: [usize; 2],
+        prepare: Option<(usize, OutputReservation)>,
+        symbols: Option<&'a symbol::fade::Fades>,
+        raster_clock: bool,
+    ) -> FramePlan<'a> {
+        if let Some((stop, reservation)) = prepare {
+            return FramePlan::Draw { start: Start::Prepare(stop, reservation), keep_frame: false, seed_pan: None };
+        }
+
+        let animated = symbols.is_some() || raster_clock;
+        let prepared =
+            self.prepared.filter(|base| base.ticket == renderer.clock && !animated && !renderer.queries_enabled);
+        // This is permission to save. Placement and drawing can still start
+        // a fade, so check both clocks again before committing the frame.
+        let keep_frame = !symbols.is_some_and(|f| f.pending) && renderer.dirty_region_eligible(w, h);
+        if let Some(mut frame) = self.retained
+            && keep_frame
+            && prepared.is_none()
+            && renderer.prepare_redraw(&mut frame, w, h, renderer.queries_enabled, symbols.is_some())
+        {
+            return FramePlan::Repaint(frame);
+        }
+
+        // The first eligible pan has no pixels yet. Record its background
+        // at the symbol boundary even if a stationary fade supplied the pixels.
+        let mut seed_pan = None;
+        if let Some(mut base) = self.pan
+            && animated
+            && (!renderer.preview || renderer.glyph_preview)
+            && let Some(shift) = base.pending.take()
+        {
+            if !base.pixels.is_empty() {
+                return FramePlan::Draw { start: Start::Scroll(base, shift), keep_frame, seed_pan: None };
+            }
+            seed_pan = Some(base);
+        }
+        let start = if let Some(base) = prepared {
+            Start::Prepared(base)
+        } else if let Some((stop, pixels)) = symbols.and_then(|f| f.background.as_ref())
+            && renderer.can_use_fade_pixels()
+        {
+            Start::Fade(*stop, pixels)
+        } else {
+            Start::Clear
+        };
+        FramePlan::Draw { start, keep_frame, seed_pan }
+    }
+}
+
+impl Renderer {
+    pub(super) fn take_frame_candidates(&mut self) -> Candidates {
+        Candidates {
+            prepared: self.prepared_base.take(),
+            pan: self.pan_background.take(),
+            retained: self.retained_frame.take(),
+        }
+    }
+
+    fn can_use_fade_pixels(&self) -> bool {
+        #[cfg(feature = "scene-capture")]
+        if self.scene_capture {
+            return false;
+        }
+        !self.queries_enabled
+    }
+
+    /// Only a direct globe has no intermediate picture to restore. A heatmap
+    /// carries extra compositing state, and the stationary copy is capped at 16 MiB.
+    pub(super) fn can_save_fade_pixels(
+        &self,
+        fades: &symbol::fade::Fades,
+        start: usize,
+        direct: bool,
+        pixels: usize,
+    ) -> bool {
+        ((fades.stationary && fades.pending) || (self.glyph_preview && fades.waiting_for_glyphs))
+            && start == 0
+            && self.can_use_fade_pixels()
+            && direct
+            && pixels <= 4 * 1024 * 1024
+            && !self.style.layers.iter().any(|l| l.layer_type() == &LayerType::Heatmap)
+    }
+}
 
 impl Renderer {
     // Keep fade history for cross-tile matching, but never reuse pixels
