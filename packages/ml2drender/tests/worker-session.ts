@@ -685,8 +685,8 @@ for (const immutable of [false, true]) {
       return tilePng;
     },
   });
-  let invalidations = 0;
-  worker.subscribe(() => { invalidations++; });
+  const invalidations: (number | undefined)[] = [];
+  worker.subscribe(revision => { invalidations.push(revision); });
   try {
     const raster: StyleSpecification = {
       version: 8,
@@ -696,6 +696,7 @@ for (const immutable of [false, true]) {
     await worker.submit({ style: raster, view: { center: [0, 0], zoom: 0, width: 64, height: 64 } });
     const f0 = (await worker.render())!;
     assert.equal(f0.isLoading, true);
+    assert.equal(invalidations[0], f0.revision);
     for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
     assert.equal(attempts, 1);
     assert.equal(errors.length, 1);
@@ -705,15 +706,16 @@ for (const immutable of [false, true]) {
     assert.equal(attempts, 1);
 
     // retryFailed() clears failure state once, coalesces the second call, and notifies.
-    const before = invalidations;
+    const before = invalidations.length;
     assert.equal(await worker.retryFailed(), true);
     assert.equal(await worker.retryFailed(), false);
-    assert.ok(invalidations >= before + 1);
+    assert.ok(invalidations.length >= before + 1);
     await worker.render();
     for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
     assert.equal(attempts, 2);
     const fDone = (await worker.render())!;
     assert.equal(fDone.isLoading, false);
+    assert.ok(invalidations.slice(1).every(revision => revision === undefined));
     assert.equal(await worker.retryFailed(), false);
     worker.dispose();
     assert.equal(await worker.retryFailed(), false);

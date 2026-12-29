@@ -74,6 +74,42 @@ The fixture is Berlin Bright at zoom 15.25 on a 512 × 512 CSS pixel canvas. Eac
 - A separate replay compares every canvas pixel to the submitted RGBA during loading and 12 samples per motion. Blank maps after first paint, missing labels, stale pixels and failed loads fail the check. During stationary loading, count each unique symbol key shown, withdrawn, or seen again after withdrawal. A permanent withdrawal can reflect collision resolution as more tiles arrive. A return flags potential flicker. Queries cannot detect changes of opacity or anchor within one key.
 - Peak memory is the Wasm linear memory capacity of the timing session. At DPR 2 a subsequent 1440 × 800 view at zoom 16 pans with pixel snapping and crosses the former 16 MiB frame retention limit. The second measurement includes that pan. Both measurements exclude the JS heap, canvas and browser processes.
 
+### Worker pan response
+
+The same command also runs a dedicated module Worker with a fresh session at each DPR.
+It uses the same local resource delays through the host loader, including the trip
+across the message port. After the starting map settles, the host submits 96 eastward
+camera updates of two CSS pixels each on an 8 ms timer. It records actual input times
+and continues submitting while the worker draws. The drag uses pixel snapping and the
+final view uses the exact camera.
+
+Pan response runs from each submission to the first canvas commit showing that position
+or a later one. The percentiles include every input, even when several share a frame.
+`displayed` counts distinct positions shown. `superseded` counts submissions explicitly
+superseded by the proxy or session. A position can also be accepted without being shown.
+The clock stops at the canvas upload and excludes compositor latency.
+
+The starting viewport ends 65 CSS pixels west of the tile boundary. `eastRequestMs`
+measures the time from input 33 to the first eastern tile request at the host.
+`requests` includes initial loading and the pan. The replay checks camera order, waits
+for the final frame to settle and compares its pixels to the canvas outside the timing run.
+
+In local Chrome, the previous canvas controller at `beb70ee8` batched camera changes
+with resource arrivals. Giving published revisions priority removed that wait. These
+are medians of five runs per controller after a warm-up pair, alternating the order
+with the same Wasm build. All runs issued 12 requests.
+
+| DPR | Controller | Pan p50 / p95 / p99 (ms) | Positions shown | East tile request (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Previous | 2.2 / 9.3 / 11.1 | 96 | 0.5 |
+| 1 | Prioritize revisions | 2.2 / 6.9 / 10.5 | 96 | 0.4 |
+| 2 | Previous | 3.7 / 14.6 / 16.5 | 92 | 0.6 |
+| 2 | Prioritize revisions | 3.6 / 14.5 / 17.7 | 93 | 0.6 |
+
+The largest improvement was at DPR 1. At DPR 2 the p95 changed little and the
+slowest input per run (p99 of 96) took longer. An active synchronous Wasm draw
+still has to finish before the worker can process another camera.
+
 ### Background reuse during loading
 
 With feature queries enabled, a stationary draw can share the pixels and immutable query layers below the first symbol while glyphs arrive and labels fade. The 16 MiB pixel limit still applies. Symbols and later overlays get fresh query records.

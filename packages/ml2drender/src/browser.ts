@@ -15,7 +15,8 @@ export type MapCanvasProjection = 'mercator' | GlobeProjection;
  */
 export interface MapCanvasSession {
   readonly presented: { getSnapshot(): { readonly view: Required<ReadonlyView> } | undefined };
-  subscribe(invalidate: () => void): () => void;
+  /** Pass the new revision when publishing a camera or style to bypass resource batching. */
+  subscribe(invalidate: (revision?: number) => void): () => void;
   render(nowMs?: number, hints?: RenderHints): Promise<DisplayFrame | undefined>;
   presentFrame(frame: DisplayFrame, commit: () => void | undefined): boolean;
 }
@@ -322,6 +323,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   let disposed = false;
   let dirty = false;
   let invalidated = false;
+  let published = false;
   let loading = false;
   let batchUntil = 0;
   let batch: ReturnType<typeof setTimeout> | undefined;
@@ -378,8 +380,19 @@ export function attachMapCanvas<P extends DisplayPresenter>(
 
   // A draw also starts downloads. Don't wait for a display refresh to discover
   // the next tile or glyph range. Batch synchronous changes and serialize draws.
-  function invalidate() {
-    if (disposed || invalidated) return;
+  function invalidate(revision?: number) {
+    if (disposed) return;
+    if (revision !== undefined) {
+      // The new view may need different tiles. Don't let a timer for arrivals
+      // in the previous view postpone discovering them.
+      published = true;
+      if (batch !== undefined) {
+        clearTimeout(batch);
+        batch = undefined;
+        queueMicrotask(flush);
+      }
+    }
+    if (invalidated) return;
     invalidated = true;
     if (!busy) queueFlush();
   }
@@ -387,7 +400,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   function queueFlush() {
     // Fetch completions arrive in separate tasks. Give a burst of arrivals a
     // chance to share one draw, without moving the deadline on each arrival.
-    if (!loading) {
+    if (!loading || published) {
       queueMicrotask(flush);
       return;
     }
@@ -407,6 +420,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     clearTimeout(batch);
     batch = undefined;
     invalidated = false;
+    published = false;
     dirty = false;
     busy = true;
     let needsRedraw = false;

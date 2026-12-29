@@ -271,11 +271,11 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
 {
   mock.timers.enable({ apis: ['setTimeout'] });
   let time = 100, calls = 0;
-  let invalidate!: () => void;
+  let invalidate!: (revision?: number) => void;
   let tick!: FrameRequestCallback;
   const session = {
     presented: { getSnapshot: () => undefined },
-    subscribe(fn: () => void) { invalidate = fn; return () => {}; },
+    subscribe(fn: (revision?: number) => void) { invalidate = fn; return () => {}; },
     async render() {
       calls++;
       return { ...makeMapFrame(calls, makeImage(32, 32), true), isLoading: true };
@@ -306,10 +306,21 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     tick(time);
     await advance(10);
     assert.equal(calls, 3, 'a real animation tick cancels the pending timer');
+    invalidate(4);
+    await advance(0);
+    assert.equal(calls, 4);
+    invalidate();
+    await advance(2);
+    assert.equal(calls, 4, 'resource arrivals still batch');
+    invalidate(5);
+    await advance(0);
+    assert.equal(calls, 5, 'a new camera takes priority over the resource timer');
+    await advance(10);
+    assert.equal(calls, 5, 'the old resource timer must not draw again');
     invalidate();
     host.dispose();
     await advance(10);
-    assert.equal(calls, 3);
+    assert.equal(calls, 5);
   } finally {
     host.dispose();
     mock.timers.reset();

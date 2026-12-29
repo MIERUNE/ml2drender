@@ -73,7 +73,8 @@ export interface WorkerMapSession {
    * During a draw, consecutive camera-only submissions may share a single update.
    * Earlier views then resolve as `superseded` once the worker accepts the latest view. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
-  subscribe(invalidate: () => void): () => void;
+  /** Receives the published revision for new declarations and no revision for other redraws. */
+  subscribe(invalidate: (revision?: number) => void): () => void;
   render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined>;
   /** While a submission is unresolved, returns false without drawing and schedules
    * another invalidation once the worker has confirmed the active revision. */
@@ -251,7 +252,7 @@ type HostMessage =
   | { readonly type: 'dispose' };
 
 type WorkerMessage =
-  | { readonly type: 'invalidate' }
+  | { readonly type: 'invalidate'; readonly revision?: number }
   | { readonly type: 'error'; readonly message: string }
   | { readonly type: 'resourceError'; readonly failure: ResourceFailure }
   | { readonly type: 'submitResult'; readonly id: number; readonly outcome: SubmitOutcome }
@@ -441,7 +442,7 @@ export function createWorkerSession(
   options: WorkerSessionOptions = {},
 ): WorkerMapSession {
   const { loadResource, immutable = false, onError = (error: unknown) => console.error(error), onResourceError = warnFailure } = options;
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(revision?: number) => void>();
   const observers = new Set<(map: WorkerPresentedMap | undefined) => void>();
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: unknown) => void }>();
   const loaders = new Map<number, AbortController>();
@@ -615,7 +616,7 @@ export function createWorkerSession(
     if (!msg) return;
     switch (msg.type) {
       case 'invalidate':
-        notifyAll(listeners);
+        notifyAll(listeners, msg.revision);
         return;
       case 'error':
         onError(new Error(msg.message));
@@ -802,7 +803,7 @@ export function createWorkerSession(
     }),
     submit,
     subscribe(invalidate) {
-      const fn = () => invalidate();
+      const fn = (revision?: number) => invalidate(revision);
       if (!disposed) listeners.add(fn);
       return () => { listeners.delete(fn); };
     },
@@ -904,7 +905,7 @@ export function serveWorkerSession(
           onResourceError: failure => send({ type: 'resourceError', failure }),
         })
       : sessionOrFactory;
-    unsubscribe = session.subscribe(() => send({ type: 'invalidate' }));
+    unsubscribe = session.subscribe(revision => send({ type: 'invalidate', revision }));
     return session;
   }
 

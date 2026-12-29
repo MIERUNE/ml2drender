@@ -158,9 +158,10 @@ export interface DisplaySession {
   /** Capture inputs including image bytes now. A different valid submission supersedes any unpublished one.
    * After a rejection the latest valid submission still applies. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
-  /** Notify the host on publication and progressive resource arrival. Glyphs that arrive close together
-   * share a notification. Returns an unsubscribe function. */
-  subscribe(invalidate: () => void): () => void;
+  /** Notify the host with the new revision on publication, or without a revision for
+   * resource updates and retries. Nearby glyph arrivals share a notification.
+   * Returns an unsubscribe function. */
+  subscribe(invalidate: (revision?: number) => void): () => void;
   /** Draw the applied revision. Supply nondecreasing milliseconds for reproducible Wasm fades.
    * During a north-up Mercator drag, pass the same panOrigin on each draw to allow snapping
    * to whole output pixels. Omit it for a final draw at the exact requested center. */
@@ -456,7 +457,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
   // Draws of older revisions on the current backend. Cancel them only after a
   // newer draw has joined their downloads.
   let superseded: AbortController[] = [];
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(revision?: number) => void>();
   const observers = new Set<() => void>();
 
   function settle(last: Pending | undefined, status: 'superseded' | 'disposed') {
@@ -782,7 +783,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       previous.controller?.abort();
       previous.backend.dispose();
     }
-    notifyAll(listeners);
+    notifyAll(listeners, current?.revision);
   }
 
   function abortSuperseded() {
@@ -896,7 +897,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       },
     }),
     subscribe(notify) {
-      const subscription = () => notify();
+      const subscription = (revision?: number) => notify(revision);
       if (!disposed) listeners.add(subscription);
       return () => { listeners.delete(subscription); };
     },

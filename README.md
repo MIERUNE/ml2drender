@@ -290,6 +290,10 @@ await update({ style, view, globalState: { selectedId } });
 
 `attachMapCanvas` from `@ml2drender/wasm` replaces the drawing loop above. It also adds pan, zoom and rotation
 by pointer, touch, wheel and keyboard. Your application still owns the view and submits every change.
+The canvas batches nearby resource arrivals during loading. A new camera or style bypasses
+that delay so the next draw can start its downloads promptly. If you implement your own
+loop, `session.subscribe` passes the revision number on publication and `undefined`
+for resource updates and retries.
 Give the canvas a size in CSS.
 
 ```ts
