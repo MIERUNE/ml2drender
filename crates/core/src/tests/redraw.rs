@@ -1871,7 +1871,7 @@ fn pixel_pan_draws_the_exact_view_if_no_pixels_can_be_reused() {
     };
     let initial = View {
         center: [0., 0.],
-        zoom: 8.,
+        zoom: 9.,
         bearing: 0.,
         width: 128,
         height: 96,
@@ -1881,16 +1881,10 @@ fn pixel_pan_draws_the_exact_view_if_no_pixels_can_be_reused() {
     };
     let lng = |x: f64| x * 360. / (512. * 512. * initial.pixel_ratio);
     let moved = View { center: [lng(5.3), 0.], ..initial };
-    // Geometry above a symbol or a large viewport prevents scrolling in either query mode.
-    for (order, queries, width, snaps) in [
-        ([0, 1], false, 128, true),
-        ([1, 0], false, 128, false),
-        ([0, 1], true, 128, true),
-        ([1, 0], true, 128, false),
-        ([0, 1], false, 20_000, false),
-        ([0, 1], true, 20_000, false),
-    ] {
-        let [initial, moved] = [initial, moved].map(|v| View { width, zoom: 9., ..v });
+    // Geometry above a symbol prevents scrolling in either query mode.
+    for (order, queries, snaps) in
+        [([0, 1], false, true), ([1, 0], false, false), ([0, 1], true, true), ([1, 0], true, false)]
+    {
         let make = || {
             let mut r = Renderer::new(&layers(order), initial).unwrap();
             if queries {
@@ -1901,7 +1895,7 @@ fn pixel_pan_draws_the_exact_view_if_no_pixels_can_be_reused() {
         let mut r = make();
         r.render_frame_ms(0, Some(0.), 180.).unwrap();
         r.set_pixel_pan(moved, initial.center, [5, 0]);
-        assert_eq!(r.pixel_pan.is_some(), snaps, "{order:?} {queries} {width}");
+        assert_eq!(r.pixel_pan.is_some(), snaps, "{order:?} {queries}");
         let clock = r.clock;
         r.set_pixel_pan(moved, initial.center, [5, 0]);
         assert_eq!(r.clock, clock, "the same sample changes nothing");
@@ -1911,6 +1905,13 @@ fn pixel_pan_draws_the_exact_view_if_no_pixels_can_be_reused() {
             assert_eq!(r.transform.center, exact.transform.center);
             assert!(r.render().unwrap() == exact.render().unwrap());
         }
+    }
+    // The size limit counts output pixels: 2560 x 1440 CSS pixels fit at a ratio of 2.
+    for (width, height, snaps) in [(2560, 1440, true), (3840, 2160, false)] {
+        let [initial, moved] = [initial, moved].map(|v| View { width, height, pixel_ratio: 2., ..v });
+        let mut r = Renderer::new(&layers([0, 1]), initial).unwrap();
+        r.set_pixel_pan(View { center: [lng(5. * 1.5 / 2.), 0.], ..moved }, initial.center, [5, 0]);
+        assert_eq!(r.pixel_pan.is_some(), snaps, "{width} x {height}");
     }
 }
 
