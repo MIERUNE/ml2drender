@@ -11,6 +11,7 @@ title: Open design issues
 | [Interactive map roadmap](interactive-map-roadmap.md) | Which workflows can each binding support today? | Check implementation limits and evidence for the target workflow. |
 | [ADR 0004 adoption](reactivity.md) | Which guarantees need agreement before adoption? | Resolve the API boundary, validation, continuity and freshness questions. |
 | [Draft session contract](interactive-map-api.md) | Which guarantees can framework adapters rely on? | Compare submission, presentation and query behavior with [MapSession results](../measurements/map-session/README.md). |
+| [Map experience metrics](map-experience-metrics.md) | How should we measure what a person sees while a map loads and moves? | Measure MapLibre GL JS under the [baseline conditions](../measurements/map-experience.md) before setting thresholds. |
 | [Background reuse during hover](hover-background-reuse.md) | Can a stationary map reuse pixels and preserve picking? | Compare upper and lower highlights with picking enabled and disabled. |
 | [Spatial invalidation](spatial-invalidation.md) | How can an edit or pan cost only what it changes? | Move one point of a [large collection](../measurements/edit-in-place.md) without revisiting the rest. |
 | [Frame reuse](frame-reuse.md) | Can one decision per frame replace the separate conditions for reusing pixels? | Record which pixels each kind of change keeps in a test, then extract the decision without changing output. |
