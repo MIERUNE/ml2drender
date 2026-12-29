@@ -1,6 +1,6 @@
 // Compare two WASM builds on upstream render-test styles, including wasm32 SIMD paths
 // not exercised by native render-tests. Every style is also drawn turned, on a globe and in
-// projected views, and generated styles are redrawn while the state of their features changes.
+// projected views, styles with labels also as map tiles, and generated styles are redrawn while the state of their features changes.
 // Usage: node scripts/compare-wasm.ts before.wasm after.wasm [--allow-diff] [--filter <regex>] [--fixtures <dir>] [--jobs <n>]
 import {readFileSync, readdirSync, realpathSync} from 'node:fs';
 import {availableParallelism} from 'node:os';
@@ -12,7 +12,7 @@ import {redrawCases, redrawStates, redrawViews} from './redraw-cases.ts';
 import {renderFixture, worldTile} from './render-fixtures.ts';
 import {rgbaDiff} from './rgba-diff.ts';
 
-const kinds = ['standard', 'hillshade', 'raster', 'rotated', 'globe', 'projected', 'redraw'] as const;
+const kinds = ['standard', 'hillshade', 'raster', 'rotated', 'globe', 'projected', 'tiles', 'redraw'] as const;
 type Kind = typeof kinds[number];
 type Counts = Record<Kind, number>;
 type Setup = {modules: WebAssembly.Module[]; fixtures: string; allowDiff: boolean};
@@ -204,6 +204,19 @@ async function compare({modules, fixtures, allowDiff}: Setup, id: string): Promi
 }
 
 type WithRenderers = (style: object, use: (renderers: MapRenderer[]) => Promise<void>) => Promise<void>;
+// The four tiles around a view's center. Labels are placed differently in a tile than in a view.
+type Tile = Parameters<MapRenderer['renderTile']>[0];
+const tileSizes: Partial<Tile>[] = [{tileSize: 256}, {tileSize: 512, pixelRatio: 2, margin: 30}];
+function tilesAround([lng, lat]: [number, number], zoom: number, options: Partial<Tile>): Tile[] {
+  const z = Math.max(1, Math.round(zoom + Math.log2(512 / options.tileSize!)));
+  const n = 2 ** z;
+  const phi = lat * Math.PI / 180;
+  const corner = (v: number) => Math.min(n - 1, Math.max(1, Math.round(v * n)));
+  const x = corner(lng / 360 + 0.5);
+  const y = corner(0.5 - Math.asinh(Math.tan(phi)) / (2 * Math.PI));
+  return [[0, 0], [1, 0], [0, 1], [1, 1]].map(([dx, dy]) => ({z, x: x - dx, y: y - dy, ...options}));
+}
+
 type Run = (kind: Kind, name: string, cameras: Camera[], frames: Frame[], optional?: boolean) => Promise<void>;
 
 async function compareFixture(fixture: ReturnType<typeof renderFixture>, withRenderers: WithRenderers, run: Run) {
@@ -218,6 +231,12 @@ async function compareFixture(fixture: ReturnType<typeof renderFixture>, withRen
     for (const [label, changes] of projections) {
       const flat = {center, zoom, width, height, ...changes} as View;
       await run('projected', label, projected(renderers, label), [{view: flat, options}], true);
+    }
+    if (!style.layers.some((l: Layer) => l.type === 'symbol')) return;
+    const tiles = renderers.map((r): Camera => ({renderView: (tile, o) => r.renderTile(tile as unknown as Tile, o)}));
+    for (const size of tileSizes) {
+      const around = tilesAround(center, zoom, size).map((tile) => ({view: tile as unknown as View, options}));
+      await run('tiles', `tiles of ${size.tileSize} px`, tiles, around, true);
     }
   });
   await withRenderers({...style, projection: {type: 'globe'}}, async (renderers) => {

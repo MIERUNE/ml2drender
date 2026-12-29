@@ -92,6 +92,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Memory retained by symbol and fill buckets](retained-buckets.md)
 - [Keeping tiles across zoom changes](retained-tiles.md)
 - [Reserving output for a grid of cached tiles](tile-output.md)
+- [Drawing several XYZ tiles as one image](metatiles.md)
 
 ## Lines, fills, points and rasters
 
