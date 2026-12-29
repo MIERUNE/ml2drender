@@ -29,6 +29,8 @@ use feature_state::{FeatureStateKey, MAX_DIRTY_CHANGES};
 #[cfg(test)]
 mod frame_bench;
 mod frame_cache;
+mod layer_draw;
+use layer_draw::LayerPass;
 pub(crate) mod geojson;
 mod hash;
 mod image;
@@ -3090,9 +3092,6 @@ impl Renderer {
                 visible[index] |= placed.leaders[group].is_some();
             }
         }
-        // Heatmaps drawn so far: MapLibre draws them without depth test, so they stay on top of
-        // the opaque-pass pixels (opaque backgrounds and fill interiors) of layers above them.
-        let mut heatmaps: Vec<Vec<render::raster::Rgba>> = Vec::new();
         // Opaque pass, top-down (see `render::Pass`). Not for a projected view: the warp blends
         // neighboring pixels, and splitting fills into two passes would project outline rings twice.
         // Never bake later opaque layers into the snapshot. After resuming, draw
@@ -3114,8 +3113,19 @@ impl Renderer {
         let top_opaque = opaque_drawn.iter().rposition(|&drawn| drawn).unwrap_or(0);
         // Composite any intermediate Mercator pixels before the next direct layer
         // and once more at the end. Direct rasters and DEMs already draw into `out`.
-        let mut warped_pending = false;
-        let last_bucket_use = self.last_bucket_use(&visible);
+        let mut full = layer_draw::FullDraw {
+            opaque: &opaque_drawn,
+            placement_margin,
+            warp: draw_warp,
+            warped_pending: false,
+            // Heatmaps have no depth test. Reapply them over opaque-pass pixels.
+            heatmaps: Vec::new(),
+            last_bucket_use: self.last_bucket_use(&visible),
+            index: index.as_deref_mut(),
+            padding: &mut layer_max_pad,
+            #[cfg(feature = "scene-capture")]
+            scene: scene.as_mut(),
+        };
         // Anti-alias non-globe projection domain boundaries once immediately after the last visible
         // surface layer (non-`Circle` / non-`Symbol`), so interleaved surface layers above earlier
         // markers are still covered while top markers/labels stay crisp and unclipped.
@@ -3161,12 +3171,12 @@ impl Renderer {
                 && !boundary_aa_done
                 && let (Some(wp), Some(o)) = (draw_warp, &mut out)
             {
-                if warped_pending {
+                if full.warped_pending {
                     wp.composite(&mut target, t, o);
-                    warped_pending = false;
+                    full.warped_pending = false;
                 }
-                if !heatmaps.is_empty() {
-                    render::heatmap::reapply(o, &heatmaps);
+                if !full.heatmaps.is_empty() {
+                    render::heatmap::reapply(o, &full.heatmaps);
                 }
                 wp.apply_boundary_aa(o);
                 boundary_aa_done = true;
@@ -3191,23 +3201,23 @@ impl Renderer {
             let direct = draw_warp.is_some() && self.draws_directly(layer);
             // A skipped raster must not split a pending Mercator picture or allocate a blend target.
             let raster = if layer.layer_type() == &LayerType::Raster {
-                let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
-                let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx) else { continue };
+                let Some((src, params)) = self.raster_input(layer, &ctx) else { continue };
                 Some((src, params, self.layer_blend(layer)))
             } else {
                 None
             };
             #[cfg(feature = "scene-capture")]
-            if let (Some(scene), Some((src, ..))) = (scene.as_mut(), &raster)
+            if let (Some(scene), Some((src, ..))) = (full.scene.as_deref_mut(), &raster)
                 && self.has_raster(src)
             {
                 scene.require_raster(i);
             }
             let blended_raster = draw_warp.is_some()
                 && raster.as_ref().is_some_and(|(_, _, blend)| *blend != render::raster::LayerBlend::Normal);
-            if let (Some(wp), Some(o), true) = (draw_warp, &mut out, (direct || blended_raster) && warped_pending) {
+            if let (Some(wp), Some(o), true) = (draw_warp, &mut out, (direct || blended_raster) && full.warped_pending)
+            {
                 wp.composite(&mut target, t, o);
-                warped_pending = false;
+                full.warped_pending = false;
             }
             if let (Some(wp), Some(o), Some((src, params, blend))) = (draw_warp, &mut out, &raster) {
                 let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
@@ -3234,186 +3244,35 @@ impl Renderer {
             let (lw, lh) = (main.w, main.h);
             main.layer = u8::MAX - opaque_above as u8;
             main.cull = i < top_opaque && !main.occ.is_empty();
-            if !heatmaps.is_empty() {
-                render::heatmap::reapply(main, &heatmaps);
+            if !full.heatmaps.is_empty() {
+                render::heatmap::reapply(main, &full.heatmaps);
                 main.opaque = render::raster::BitSet::zeroed(lw * lh);
             }
-            if layer.layer_type() == &LayerType::Background {
-                #[cfg(feature = "scene-capture")]
-                if let Some(scene) = scene.as_mut() {
-                    let tile = render::dummy_tile();
-                    let opacity = render::num(&lctx.paint(
-                        layer,
-                        crate::expression::style::Paint::BackgroundOpacity,
-                        None,
-                        &tile,
-                    ));
-                    if opacity > 0.0
-                        && !layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern)
-                    {
-                        let c = render::color(
-                            &lctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile),
-                            opacity,
-                        );
-                        scene.push_background(scene::rgba8(c));
-                    }
-                }
-                let _drawn = opaque_drawn[i] || render::draw_background(main, layer, lctx, render::Pass::All);
-                #[cfg(feature = "scene-capture")]
-                if _drawn
-                    && layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern)
-                    && let Some(scene) = scene.as_mut()
-                {
-                    scene.require_raster(i);
-                }
-                continue;
-            }
-            if layer.layer_type() == &LayerType::Symbol {
-                if let Some(i) = placed.leaders[layer.layout_zoom_group_index()] {
-                    symbol::draw::draw_symbol_layer(
-                        main,
-                        layer,
-                        lctx,
-                        placement_margin,
-                        &placed.layers[i].1,
-                        &placed.placements[i],
-                        #[cfg(feature = "scene-capture")]
-                        scene.as_mut(),
-                    );
-                    if let Some(debug) = placed.debug.get(i) {
-                        symbol::draw::draw_collision_debug(main, lctx, debug);
-                    }
-                    if let Some(index) = index.as_deref_mut()
-                        && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
-                    {
-                        let resolved = frame.get(self, name, src);
-                        self.index_symbols(index, layer, lctx, src, resolved, &placed, ((lw, lh), main.clip));
-                    }
-                }
-                continue;
-            }
-            if layer.layer_type() == &LayerType::Hillshade || layer.layer_type() == &LayerType::ColorRelief {
-                if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
-                    let drawn = if let Some(wp) = draw_warp {
-                        self.draw_direct_dem_layer(main, wp, layer, lctx, src)
-                    } else {
-                        self.draw_dem_layer(main, layer, lctx, src, lw, lh)
-                    };
-                    #[cfg(not(feature = "scene-capture"))]
-                    let _ = drawn;
-                    #[cfg(feature = "scene-capture")]
-                    if let Some(scene) = scene.as_mut() {
-                        let hillshade = layer.layer_type() == &LayerType::Hillshade;
-                        if hillshade
-                            && (main.w, main.h) == (scene.width, scene.height)
-                            && scene.items.iter().all(|item| {
-                                matches!(
-                                    item,
-                                    SceneItem::Background { .. }
-                                        | SceneItem::Fill { .. }
-                                        | SceneItem::FillTriangles { .. }
-                                )
-                            })
-                        {
-                            // Keep a single shaded base below vector strokes and labels.
-                            let pixels = main.px.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-                            scene.items.push(SceneItem::Terrain { pixels });
-                        } else if drawn
-                            && (hillshade
-                                || render::num(&lctx.paint(
-                                    layer,
-                                    crate::expression::style::Paint::ColorReliefOpacity,
-                                    None,
-                                    &render::dummy_tile(),
-                                )) > 0.0)
-                        {
-                            scene.require_raster(i);
-                        }
-                    }
-                }
-                continue;
-            }
-            if let Some((src, params, blend)) = raster {
-                let ra = raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms));
-                let drawn = main.draw_blended(blend, |dst| self.draw_raster(dst, &params, lctx, src, i, ra));
-                warped_pending |= draw_warp.is_some() && drawn;
-                continue;
-            }
-            if !matches!(layer.layer_type(), LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Heatmap)
-            {
-                continue;
-            }
-            let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
-            // `*-layer-opacity` and `*-layer-blend`: the layer is drawn offscreen, then composited.
-            let layer_opacity = self.layer_opacity(layer).unwrap_or(1.0);
-            let blend = self.layer_blend(layer);
-            if layer_opacity == 0.0 {
-                continue;
-            }
-            let clip = main.clip;
-            let mut offscreen =
-                (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal).then(|| main.offscreen());
-            // A per-feature alpha cannot represent group opacity on overlapping geometry.
-            #[cfg(feature = "scene-capture")]
-            let vector_scene = scene.as_mut().filter(|_| offscreen.is_none());
-            let dest = offscreen.as_mut().unwrap_or(&mut *main);
-            let resolved = frame.get(self, name, src);
-            self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
-                LayerType::Heatmap => {
-                    let colors = render::heatmap::draw_heatmap(dest, layer, lctx, tiles);
-                    render::heatmap::blend(dest, &colors, None);
-                    #[cfg(feature = "scene-capture")]
-                    if let Some(scene) = vector_scene
-                        && colors.iter().any(|c| c[3] > 0.0)
-                    {
-                        scene.require_raster(i);
-                    }
-                    if !colors.is_empty() {
-                        heatmaps.push(colors);
-                    }
-                }
-                _ => self.draw_vector_layer(
-                    dest,
-                    layer,
-                    lctx,
-                    src,
-                    tiles,
-                    if opaque_drawn[i] { render::Pass::Translucent } else { render::Pass::All },
-                    index.as_deref_mut(),
-                    layer_max_pad.get_mut(i).map(render::PaintPadHint::Observe),
-                    #[cfg(feature = "scene-capture")]
-                    vector_scene,
-                ),
-            });
-            if let Some(&(last, rounded)) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.bucket_id))
-                && last == i
-            {
-                Self::release_buckets(src, layer, lctx, rounded);
-            }
-            if let Some(off) = &offscreen {
-                #[cfg(feature = "scene-capture")]
-                if let Some(scene) = scene.as_mut()
-                    && off.px.iter().any(|p| p[3] > 0)
-                {
-                    scene.require_raster(i);
-                }
-                main.composite(off, layer_opacity as f32, blend);
-            }
+            self.draw_layer(
+                main,
+                lctx,
+                &mut frame,
+                &placed,
+                i,
+                layer,
+                raster_animation.as_mut().map(|(rf, ms)| (&mut **rf, *ms)),
+                LayerPass::Full { draw: &mut full, raster: raster.as_ref() },
+            );
         }
         target.occ = Vec::new();
         target.cull = false;
         match (draw_warp, &mut out) {
             (Some(wp), Some(o)) => {
-                if warped_pending {
+                if full.warped_pending {
                     wp.composite(&mut target, t, o);
                 }
-                render::heatmap::reapply(o, &heatmaps);
+                render::heatmap::reapply(o, &full.heatmaps);
                 if boundary_aa_before.is_some() && !boundary_aa_done {
                     wp.apply_boundary_aa(o);
                 }
                 self.draw_atmosphere(o, wp, t.zoom);
             }
-            _ => render::heatmap::reapply(&mut target, &heatmaps),
+            _ => render::heatmap::reapply(&mut target, &full.heatmaps),
         }
         let retain_after = full_target
             && RetainedFrame::fades_settled(animation.map(|(f, _)| &*f), raster_animation.map(|(rf, _)| &*rf));
@@ -3620,69 +3479,6 @@ impl Renderer {
             debug_assert_eq!(*tile, buckets[bi].tile);
             self.source_layer(src, layer, layers.as_ref())
         });
-    }
-
-    /// Draws a fill, line or circle layer. `pass` applies to fills, `pad` to lines and circles.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_vector_layer(
-        &self,
-        target: &mut render::raster::Target,
-        layer: &style::Layer,
-        ctx: &render::Ctx,
-        src: &Source,
-        tiles: &[render::TileFeatures],
-        pass: render::Pass,
-        index: Option<&mut FeatureIndex>,
-        pad: Option<render::PaintPadHint<'_>>,
-        #[cfg(feature = "scene-capture")] scene: Option<&mut Scene>,
-    ) {
-        match layer.layer_type() {
-            LayerType::Fill => {
-                render::draw_fill(
-                    target,
-                    layer,
-                    ctx,
-                    tiles,
-                    pass,
-                    index,
-                    #[cfg(feature = "scene-capture")]
-                    scene,
-                );
-            }
-            LayerType::Line => {
-                let source_maxzoom = match &src.data {
-                    Data::Tiled(tj) => tj.maxzoom,
-                    Data::GeoJson { index, .. } => index.maxzoom(),
-                    _ => 22,
-                };
-                let paint = layer.paint_properties();
-                render::draw_line(
-                    target,
-                    layer,
-                    ctx,
-                    tiles,
-                    source_maxzoom,
-                    self.max_zoom,
-                    paint.is_set(expression::style::Paint::LineGradient),
-                    paint.is_set(expression::style::Paint::LinePattern),
-                    index,
-                    pad,
-                    #[cfg(feature = "scene-capture")]
-                    scene,
-                );
-            }
-            LayerType::Circle => render::draw_circle(
-                target,
-                layer,
-                ctx,
-                tiles,
-                index,
-                pad,
-                #[cfg(feature = "scene-capture")]
-                scene,
-            ),
-            _ => {}
-        }
     }
 
     /// Lays out (or reuses) the symbol buckets of all symbol layers and places them, from the top
