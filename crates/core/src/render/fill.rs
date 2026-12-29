@@ -596,7 +596,7 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
     let scroll = ctx.transform.pan.map_or([0; 2], |pan| pan.offset);
     for PreparedOutlines { tile, outlines, projected } in prepared {
         let (mask, projection) = (tile.tf.mask, &tile.projection);
-        let clip_rect = tile.rect.unwrap_or(target.clip);
+        let clip_rect = tile.rect.unwrap_or(tile.clip);
         let outline_mask = tile.rect.is_none().then_some(mask);
         let mut cache = projected.as_slice();
         let to_screen = |p: [f64; 2]| tile.to_screen(p);
@@ -619,7 +619,7 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
                 FillPaint::Pattern { .. } => None,
             };
             for i in range {
-                let Some(shape) = tile.shape(i, target.clip) else { continue };
+                let Some(shape) = tile.shape(i, clip_rect) else { continue };
                 let (points, rings, edge) = (shape.ring_points(), shape.ring_lens, shape.edge);
                 let is_smooth_poly = shape.smooth;
                 let certified = shape.polygon.rings && tile.crs_warp.is_some();
@@ -631,7 +631,7 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
                     tile.project(&shape, points.len(), screen_buf);
                     screen_buf.as_slice()
                 };
-                if (!ctx.transform.is_projected() || is_smooth_poly || certified) && outside_clip(screen, target.clip) {
+                if (!ctx.transform.is_projected() || is_smooth_poly || certified) && outside_clip(screen, clip_rect) {
                     continue;
                 }
                 update_vary(&mut scratch.vary, tile.pattern.as_ref(), pattern_size, points, screen);
@@ -777,13 +777,16 @@ pub fn draw_fill(
     let mut screen = Vec::new();
     let mut scratch = FillScratch::default();
     for tf in tiles {
+        let rect = tf.mask.rectangle_clip(target.clip);
+        let clip = if capturing { target.clip } else { rect.unwrap_or_else(|| tf.mask.bounding_clip(target.clip)) };
+        if !capturing && (clip[0] >= clip[2] || clip[1] >= clip[3]) {
+            continue;
+        }
         let bucket = fill_bucket_for_tile(layer, ctx, tf, lp.rounding);
         let Some(&(first, _)) = bucket.groups.first() else { continue };
         if let Some(index) = &mut index {
             index.begin_tile(tf.mask);
         }
-        let rect = tf.mask.rectangle_clip(target.clip);
-        let clip = if capturing { target.clip } else { rect.unwrap_or(target.clip) };
         let tr = ctx.translate(layer, "fill", &tf.tile);
         let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
         let tile = fill_tile(ctx, tf, bucket, tr, clip, rect, pattern);
@@ -826,6 +829,7 @@ pub fn draw_fill(
                 target,
                 covered: &mut covered,
                 mask: tf.mask,
+                clip: rect.unwrap_or(clip),
                 rect,
                 fill,
                 opaque: match fill.paint {

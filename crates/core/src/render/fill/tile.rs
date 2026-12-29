@@ -172,10 +172,13 @@ pub(super) struct FillTile<'a, F> {
     pub(super) to_world: F,
     /// `FillBucket::crs_warp`.
     pub(super) crs_warp: Option<&'a Warp>,
+    /// The bounding clip of this tile (exact rectangle or conservative mask bounding box).
+    pub(super) clip: [usize; 4],
     /// The clip, if it leaves out what other tiles cover.
     pub(super) rect: Option<[usize; 4]>,
-    /// Polygons outside this area are off the screen, in tile units (flat Mercator only).
-    area: Option<[f32; 4]>,
+    /// Polygons outside this area are off the screen, in tile units (`smooth_only` when derived
+    /// from a projected `TileScreenQuad`, where only smooth-buffer polygons may be culled).
+    area: Option<([f32; 4], bool)>,
     pub(super) pattern: Option<pattern::TilePattern>,
 }
 
@@ -217,14 +220,20 @@ pub(super) fn fill_tile<'a>(
         let w = world(p);
         [w[0] + tr[0], w[1] + tr[1]]
     };
-    let area = if ctx.transform.is_projected() {
-        None
-    } else {
-        TileClipInv::new(&|p| ctx.transform.world_to_screen(to_world(p)), clip).and_then(|inv| inv.padded(2.0))
-    };
     let crs_warp = bucket.crs_warp(ctx, &tf.tile, tr);
     let projection = FillProjection::new(ctx, &tf.tile, tr);
-    FillTile { tf, bucket, projection, to_world, crs_warp, rect, area, pattern }
+    let area = if !ctx.transform.is_projected() {
+        TileClipInv::new(&|p| ctx.transform.world_to_screen(to_world(p)), clip)
+            .and_then(|inv| inv.padded(2.0))
+            .map(|a| (a, false))
+    } else if projection.smoothness == TileSmooth::Flat
+        && let Some(q) = projection.quad
+    {
+        TileClipInv::from_quad(q, clip, projection.flat_pad).and_then(|inv| inv.padded(2.0)).map(|a| (a, true))
+    } else {
+        None
+    };
+    FillTile { tf, bucket, projection, to_world, crs_warp, clip, rect, area, pattern }
 }
 
 impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
@@ -238,7 +247,7 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
     /// Bound both the scratch list and the outline paints held until layer end.
     pub(super) fn clipped_groups<'a>(&self, first: usize, out: &'a mut Vec<FillGroup>) -> Option<&'a [FillGroup]> {
         const MAX_RUNS: usize = 64;
-        let area = self.area?;
+        let (area, smooth_only) = self.area?;
         let polygons = &self.bucket.polygons;
         let clip_area = (area[2] - area[0]) * (area[3] - area[1]);
         if polygons.len() < 256 || clip_area > (EXTENT as f32).powi(2) / 16. {
@@ -246,7 +255,7 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
         }
         out.clear();
         for (i, polygon) in polygons.iter().enumerate() {
-            if !bounds_overlap(polygon.bounds, area) {
+            if !bounds_overlap(polygon.bounds, area) && (!smooth_only || self.projection.is_smooth(polygon)) {
                 continue;
             }
             if let Some((_, range)) = out.last_mut()
@@ -267,7 +276,11 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
 
     /// Whether `area` rules out all of the polygons.
     pub(super) fn all_outside(&self, polygons: std::ops::Range<usize>) -> bool {
-        self.area.is_some_and(|area| !self.bucket.polygons[polygons].iter().any(|p| bounds_overlap(p.bounds, area)))
+        self.area.is_some_and(|(area, smooth_only)| {
+            !self.bucket.polygons[polygons]
+                .iter()
+                .any(|p| bounds_overlap(p.bounds, area) || (smooth_only && !self.projection.is_smooth(p)))
+        })
     }
 
     /// A polygon of the bucket, unless its bounds are off the screen.
@@ -277,8 +290,8 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
         let polygon = &bucket.polygons[i];
         let smooth = self.projection.is_smooth(polygon);
         let off_screen = match self.area {
-            Some(area) => !bounds_overlap(polygon.bounds, area),
-            None => self.projection.off_screen(polygon, smooth, &|p| self.to_screen(p), clip),
+            Some((area, smooth_only)) if !smooth_only || smooth => !bounds_overlap(polygon.bounds, area),
+            _ => self.projection.off_screen(polygon, smooth, &|p| self.to_screen(p), clip),
         };
         (!off_screen).then(|| FillShape {
             polygon,

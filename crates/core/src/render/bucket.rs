@@ -51,25 +51,24 @@ pub(super) struct Rounding {
     pub(super) output: Vec<[f64; 2]>,
 }
 
-impl BucketPaths {
-    pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, f: &BucketFeature) {
-        self.load_with_rounding(ctx, tf, f.index, None, Granularity::Line);
-    }
+/// Per-tile projection state reused across every feature loaded into a line or fill bucket.
+pub(super) struct TilePathLoader<P> {
+    scale: f64,
+    projection: Option<(P, f64, Split)>,
+    keep_crs: bool,
+    safe_disk: (f64, f64),
+    flat_max2: f64,
+    flat_ok: bool,
+    ortho: Option<OrthoChords>,
+}
 
-    pub(super) fn load_with_rounding(
-        &mut self,
-        ctx: &Ctx,
+impl BucketPaths {
+    pub(super) fn loader<'a>(
+        ctx: &'a Ctx<'a>,
         tf: &TileFeatures,
-        index: usize,
-        mut rounding: Option<&mut Rounding>,
         granularity: Granularity,
-    ) {
-        self.points.clear();
-        self.crs.clear();
-        self.offsets.clear();
-        self.offsets.push(0);
+    ) -> TilePathLoader<impl Fn([f64; 2]) -> [f64; 2] + use<'a>> {
         let scale = EXTENT / tf.layer.extent as f64;
-        let geometry = &tf.layer.features[index].geometry;
         let projection = ctx.tile_to_crs(&tf.tile, granularity);
         let keep_crs = ctx.transform.warp().is_some_and(|w| ctx.tile_cubic(w, &tf.tile).is_none());
         let safe_disk = projection.as_ref().map_or((0.0, 0.0), |(_, tol, split)| {
@@ -96,17 +95,6 @@ impl BucketPaths {
                 false
             }
         });
-        if rounding.is_none()
-            && projection.is_none()
-            && let mvt::Geometry::Packed(packed) = geometry
-            && packed.cached().is_none()
-        {
-            // The decoder rolls both buffers back on malformed geometry.
-            let _ = packed
-                .raw()
-                .append_paths_with_transform(&mut self.points, &mut self.offsets, |p| scale_point(&p, scale));
-            return;
-        }
         let ortho = projection.as_ref().and_then(|(_, tol, _)| {
             let warp = ctx.transform.warp()?;
             let (radius, center) = warp.orthographic_sphere()?;
@@ -116,11 +104,64 @@ impl BucketPaths {
             }
             OrthoChords::new(&tf.tile, radius, center, *tol)
         });
+        TilePathLoader { scale, projection, keep_crs, safe_disk, flat_max2: flat_max * flat_max, flat_ok, ortho }
+    }
+
+    #[cfg(test)]
+    pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, f: &BucketFeature) {
+        let loader = Self::loader(ctx, tf, Granularity::Line);
+        self.load_with_loader(tf, f.index, None, &loader);
+    }
+
+    pub(super) fn load_with_loader<P: Fn([f64; 2]) -> [f64; 2]>(
+        &mut self,
+        tf: &TileFeatures,
+        index: usize,
+        mut rounding: Option<&mut Rounding>,
+        loader: &TilePathLoader<P>,
+    ) {
+        self.points.clear();
+        self.crs.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+        let scale = loader.scale;
+        let geometry = &tf.layer.features[index].geometry;
         let near = |p: [f64; 2]| {
             (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[0])
                 && (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[1])
         };
-        let flat_max2 = flat_max * flat_max;
+        if rounding.is_none()
+            && (loader.projection.is_none() || (loader.flat_ok && !loader.keep_crs))
+            && let mvt::Geometry::Packed(packed) = geometry
+            && packed.cached().is_none()
+        {
+            // The decoder rolls both buffers back on malformed geometry.
+            let _ = packed
+                .raw()
+                .append_paths_with_transform(&mut self.points, &mut self.offsets, |p| scale_point(&p, scale));
+            if loader.projection.is_none() {
+                return;
+            }
+            let flat_max2 = loader.flat_max2;
+            let all_flat = self.offsets.windows(2).all(|pair| {
+                let path = &self.points[pair[0] as usize..pair[1] as usize];
+                let mut prev: Option<[f64; 2]> = None;
+                for &p in path {
+                    if !near(p) || prev.is_some_and(|q| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) > flat_max2) {
+                        return false;
+                    }
+                    prev = Some(p);
+                }
+                true
+            });
+            if all_flat {
+                return;
+            }
+            self.points.clear();
+            self.offsets.clear();
+            self.offsets.push(0);
+        }
+        let flat_max2 = loader.flat_max2;
         for line in geometry.iter() {
             let scaled = line.iter().map(|p| scale_point(p, scale));
             // Round the original edges before projection adds subdivision vertices.
@@ -128,8 +169,14 @@ impl BucketPaths {
                 r.input.clear();
                 r.input.extend(scaled);
                 rounded::ring(&r.input, r.distance, &mut r.output);
-                self.append(r.output.iter().copied(), projection.as_ref(), keep_crs, safe_disk, ortho.as_ref());
-            } else if flat_ok {
+                self.append(
+                    r.output.iter().copied(),
+                    loader.projection.as_ref(),
+                    loader.keep_crs,
+                    loader.safe_disk,
+                    loader.ortho.as_ref(),
+                );
+            } else if loader.flat_ok {
                 let start = self.points.len();
                 let mut ok = true;
                 let mut prev: Option<[f64; 2]> = None;
@@ -146,16 +193,22 @@ impl BucketPaths {
                     self.crs.truncate(start);
                     self.append(
                         line.iter().map(|p| scale_point(p, scale)),
-                        projection.as_ref(),
-                        keep_crs,
-                        safe_disk,
-                        ortho.as_ref(),
+                        loader.projection.as_ref(),
+                        loader.keep_crs,
+                        loader.safe_disk,
+                        loader.ortho.as_ref(),
                     );
                 }
             } else {
-                self.append(scaled, projection.as_ref(), keep_crs, safe_disk, ortho.as_ref());
+                self.append(
+                    scaled,
+                    loader.projection.as_ref(),
+                    loader.keep_crs,
+                    loader.safe_disk,
+                    loader.ortho.as_ref(),
+                );
             }
-            if keep_crs {
+            if loader.keep_crs {
                 self.crs.resize(self.points.len(), UNPROJECTED);
             }
             self.offsets.push(u32::try_from(self.points.len()).expect("too many bucket vertices"));

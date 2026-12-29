@@ -175,14 +175,16 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         let projected = warped.is_some();
         let all_near = projected && self.tile.smooth && b.vertices.iter().all(|v| near_tile(v.pos));
         match (warped, self.globe) {
-            (Some((rotations, crs)), _) => self.project_warped(&stroke, b, rotations, crs, scratch),
+            (Some((rotations, crs)), _) => {
+                self.project_warped(&stroke, b, rotations, crs, texture.scale_x != 0.0, scratch)
+            }
             (None, Some(warp)) => self.project_globe(&stroke, b, warp, scratch),
             (None, None) => self.project_flat(&stroke, b, scratch),
         }
         // In Mercator the extruded, translated vertices bound the whole strip.
         // Keep the existing smooth-tile restriction for projected views.
         if (!ctx.transform.is_projected() || all_near)
-            && outside_clip_padded(&scratch.screen, target.clip, 1.0 + stroke.blur as f32 as f64)
+            && outside_clip_padded(&scratch.screen, self.tile.clip, 1.0 + stroke.blur as f32 as f64)
         {
             return;
         }
@@ -312,6 +314,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         b: LineSlice<'_>,
         rotations: &RotationGrid,
         crs: Option<impl Iterator<Item = P>>,
+        need_along: bool,
         scratch: &mut VertexScratch,
     ) {
         let VertexScratch { screen, extruded_x, points, starts, point_of, turns, .. } = scratch;
@@ -357,11 +360,15 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
                     Some(&(p, ..)) if p == v.pos => {}
                     last => {
                         let c = project(v.pos);
-                        let d = last.map_or(0.0, |&(_, prev, d)| {
-                            // Steps to or from a point off the map (not drawn) add nothing.
-                            let step = ((c[0] - prev[0]).powi(2) + (c[1] - prev[1]).powi(2)).sqrt();
-                            d + if step.is_finite() { step } else { 0.0 }
-                        });
+                        let d = if need_along {
+                            last.map_or(0.0, |&(_, prev, d)| {
+                                // Steps to or from a point off the map (not drawn) add nothing.
+                                let step = ((c[0] - prev[0]).powi(2) + (c[1] - prev[1]).powi(2)).sqrt();
+                                d + if step.is_finite() { step } else { 0.0 }
+                            })
+                        } else {
+                            0.0
+                        };
                         points.push((v.pos, c, d));
                     }
                 }
