@@ -1,6 +1,12 @@
 //! Drawing symbol layers (`draw_symbol.ts` + the `symbol_sdf` / `symbol_icon` /
 //! `symbol_text_and_icon` shaders): glyph and icon quads rasterized with the GL rules.
 
+mod debug;
+mod sdf;
+
+pub use debug::draw_collision_debug;
+use sdf::{SdfParams, affine_glyph_quad, draw_sdf_glyph_direct, draw_textured_quad};
+
 use super::crossfade::SymbolFades;
 use super::layout::{IconPatch, PlacedSymbol, Resolved, SymbolBucket, int16};
 use super::placement::InstancePlacement;
@@ -8,7 +14,7 @@ use super::projection::LineProjector;
 use super::shaping::{self, ONE_EM, Tex, WritingMode};
 use crate::expression::Value;
 use crate::image::Filter;
-use crate::render::raster::{self, Rgba, Target};
+use crate::render::raster::{Rgba, Target};
 use crate::render::{Ctx, EXTENT, color, num};
 use crate::style::Layer;
 use crate::tile::{RenderTile, Transform};
@@ -542,6 +548,124 @@ fn collect_pass_items(
     (items, sort_by_key)
 }
 
+#[cfg(feature = "scene-capture")]
+#[allow(clippy::too_many_arguments)]
+fn capture_scene_labels(
+    target: &Target,
+    layer: &Layer,
+    ctx: &Ctx,
+    res: &Resolved,
+    buckets: &[Rc<SymbolBucket>],
+    order: &[usize],
+    items: &[Item],
+    scene: &mut crate::Scene,
+) {
+    let t = ctx.transform;
+    let has_variable = !res.text_along_line()
+        && ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
+    let label_layout = |bucket: &SymbolBucket, fi: usize| {
+        use crate::expression::style::Layout;
+        // Placement already shifted variable anchors and positioned line glyphs.
+        if has_variable || res.text_along_line() {
+            return crate::scene::LabelLayout::default();
+        }
+        let get = |key: Layout| ctx.layout(layer, key, Some(&bucket.features[fi].f), &bucket.tile);
+        let anchor = get(Layout::TextAnchor);
+        let (h, v) = shaping::anchor_alignment(anchor.as_str().unwrap_or("center"));
+        crate::scene::LabelLayout { align: [h, v], offset_em: crate::render::num2(&get(Layout::TextOffset)) }
+    };
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
+    let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
+    let mut pass = PassPaint::new(layer, true, ctx, &buckets[0], &env);
+    let ss = screen_scale(t, target.w, target.h);
+    for item in items {
+        if item.outgoing || item.opacity <= 0.01 {
+            continue;
+        }
+        let bucket = &buckets[item.bucket];
+        let sym = &bucket.text[item.symbol];
+        let text = &bucket.features[sym.feature].text;
+        if text.is_empty() {
+            continue;
+        }
+        let anchor = match &item.positions {
+            Positions::Uniform(pt, _) => [pt[0] * ss[0], pt[1] * ss[1]],
+            Positions::Tile(pt, _) => {
+                let w = ctx.tile_to_world(&bucket.tile)(*pt);
+                t.world_to_screen(w)
+            }
+            Positions::PerQuad(pts) => {
+                let Some(&(pt, _)) = pts.get(pts.len() / 2) else { continue };
+                [pt[0] * ss[0], pt[1] * ss[1]]
+            }
+        };
+        let paint = paint_for(&mut pass, ctx, bucket, sym, 0, true);
+        let alpha = (paint.opacity * item.opacity).clamp(0.0, 1.0);
+        if alpha <= 0.01 {
+            continue;
+        }
+        let fill = [paint.fill[0] * alpha, paint.fill[1] * alpha, paint.fill[2] * alpha, paint.fill[3] * alpha];
+        let halo = (paint.halo_width > 0.0 && paint.halo[3] > 0.0).then(|| {
+            crate::scene::rgba8([
+                paint.halo[0] * alpha,
+                paint.halo[1] * alpha,
+                paint.halo[2] * alpha,
+                paint.halo[3] * alpha,
+            ])
+        });
+        scene.push_label(
+            layer.index,
+            text.to_string(),
+            anchor,
+            label_layout(bucket, sym.feature),
+            crate::scene::rgba8(fill),
+            halo,
+            item.sort_key,
+        );
+    }
+    // Emit labels that had no PBF/local glyphs (e.g. emoji expressions in terminal styles).
+    for &bi in order {
+        let bucket = &buckets[bi];
+        if bucket.fallback_labels.is_empty() {
+            continue;
+        }
+        let to_world = ctx.tile_to_world(&bucket.tile);
+        let tr = ctx.translate(layer, "text", &bucket.tile);
+        for &(tile_pt, fi) in &bucket.fallback_labels {
+            let feature = &bucket.features[fi];
+            if feature.text.is_empty() {
+                continue;
+            }
+            let w = to_world(tile_pt);
+            let Some(anchor) = t.on_map([w[0] + tr[0], w[1] + tr[1]]) else { continue };
+            let color_v = ctx.paint(layer, crate::expression::style::Paint::TextColor, Some(&feature.f), &bucket.tile);
+            let opacity =
+                num(&ctx.paint(layer, crate::expression::style::Paint::TextOpacity, Some(&feature.f), &bucket.tile));
+            if opacity <= 0.01 {
+                continue;
+            }
+            let fill = color(&color_v, opacity);
+            let halo_w =
+                num(&ctx.paint(layer, crate::expression::style::Paint::TextHaloWidth, Some(&feature.f), &bucket.tile));
+            let halo = (halo_w > 0.0).then(|| {
+                let hc =
+                    ctx.paint(layer, crate::expression::style::Paint::TextHaloColor, Some(&feature.f), &bucket.tile);
+                crate::scene::rgba8(color(&hc, opacity))
+            });
+            scene.push_label(
+                layer.index,
+                feature.text.to_string(),
+                anchor,
+                label_layout(bucket, fi),
+                crate::scene::rgba8(fill),
+                halo,
+                feature.sort_key.unwrap_or(0.0),
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_pass(
     target: &mut Target,
@@ -559,9 +683,6 @@ fn draw_pass(
     let rotation_alignment = if is_text { &res.text_rotation_alignment } else { &res.icon_rotation_alignment };
     let rotate_with_map = rotation_alignment == "map";
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
-    #[cfg(feature = "scene-capture")]
-    let has_variable = !res.text_along_line()
-        && ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
     let lay_now = |n: crate::expression::style::Layout| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
     let (items, sort_by_key) =
@@ -569,120 +690,7 @@ fn draw_pass(
 
     #[cfg(feature = "scene-capture")]
     if is_text && let Some(scene) = scene {
-        let label_layout = |bucket: &SymbolBucket, fi: usize| {
-            use crate::expression::style::Layout;
-            // Placement already shifted variable anchors and positioned line glyphs.
-            if has_variable || res.text_along_line() {
-                return crate::scene::LabelLayout::default();
-            }
-            let get = |key: Layout| ctx.layout(layer, key, Some(&bucket.features[fi].f), &bucket.tile);
-            let anchor = get(Layout::TextAnchor);
-            let (h, v) = shaping::anchor_alignment(anchor.as_str().unwrap_or("center"));
-            crate::scene::LabelLayout { align: [h, v], offset_em: crate::render::num2(&get(Layout::TextOffset)) }
-        };
-        let names = ctx.images.names();
-        let lookup = |name: &str| names.contains(name);
-        let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
-        let mut pass = PassPaint::new(layer, true, ctx, &buckets[0], &env);
-        let ss = screen_scale(t, target.w, target.h);
-        for item in &items {
-            if item.outgoing || item.opacity <= 0.01 {
-                continue;
-            }
-            let bucket = &buckets[item.bucket];
-            let sym = &bucket.text[item.symbol];
-            let text = &bucket.features[sym.feature].text;
-            if text.is_empty() {
-                continue;
-            }
-            let anchor = match &item.positions {
-                Positions::Uniform(pt, _) => [pt[0] * ss[0], pt[1] * ss[1]],
-                Positions::Tile(pt, _) => {
-                    let w = ctx.tile_to_world(&bucket.tile)(*pt);
-                    t.world_to_screen(w)
-                }
-                Positions::PerQuad(pts) => {
-                    let Some(&(pt, _)) = pts.get(pts.len() / 2) else { continue };
-                    [pt[0] * ss[0], pt[1] * ss[1]]
-                }
-            };
-            let paint = paint_for(&mut pass, ctx, bucket, sym, 0, true);
-            let alpha = (paint.opacity * item.opacity).clamp(0.0, 1.0);
-            if alpha <= 0.01 {
-                continue;
-            }
-            let fill = [paint.fill[0] * alpha, paint.fill[1] * alpha, paint.fill[2] * alpha, paint.fill[3] * alpha];
-            let halo = (paint.halo_width > 0.0 && paint.halo[3] > 0.0).then(|| {
-                crate::scene::rgba8([
-                    paint.halo[0] * alpha,
-                    paint.halo[1] * alpha,
-                    paint.halo[2] * alpha,
-                    paint.halo[3] * alpha,
-                ])
-            });
-            scene.push_label(
-                layer.index,
-                text.to_string(),
-                anchor,
-                label_layout(bucket, sym.feature),
-                crate::scene::rgba8(fill),
-                halo,
-                item.sort_key,
-            );
-        }
-        // Emit labels that had no PBF/local glyphs (e.g. emoji expressions in terminal styles).
-        for &bi in order {
-            let bucket = &buckets[bi];
-            if bucket.fallback_labels.is_empty() {
-                continue;
-            }
-            let to_world = ctx.tile_to_world(&bucket.tile);
-            let tr = ctx.translate(layer, "text", &bucket.tile);
-            for &(tile_pt, fi) in &bucket.fallback_labels {
-                let feature = &bucket.features[fi];
-                if feature.text.is_empty() {
-                    continue;
-                }
-                let w = to_world(tile_pt);
-                let Some(anchor) = t.on_map([w[0] + tr[0], w[1] + tr[1]]) else { continue };
-                let color_v =
-                    ctx.paint(layer, crate::expression::style::Paint::TextColor, Some(&feature.f), &bucket.tile);
-                let opacity = num(&ctx.paint(
-                    layer,
-                    crate::expression::style::Paint::TextOpacity,
-                    Some(&feature.f),
-                    &bucket.tile,
-                ));
-                if opacity <= 0.01 {
-                    continue;
-                }
-                let fill = color(&color_v, opacity);
-                let halo_w = num(&ctx.paint(
-                    layer,
-                    crate::expression::style::Paint::TextHaloWidth,
-                    Some(&feature.f),
-                    &bucket.tile,
-                ));
-                let halo = (halo_w > 0.0).then(|| {
-                    let hc = ctx.paint(
-                        layer,
-                        crate::expression::style::Paint::TextHaloColor,
-                        Some(&feature.f),
-                        &bucket.tile,
-                    );
-                    crate::scene::rgba8(color(&hc, opacity))
-                });
-                scene.push_label(
-                    layer.index,
-                    feature.text.to_string(),
-                    anchor,
-                    label_layout(bucket, fi),
-                    crate::scene::rgba8(fill),
-                    halo,
-                    feature.sort_key.unwrap_or(0.0),
-                );
-            }
-        }
+        capture_scene_labels(target, layer, ctx, res, buckets, order, &items, scene);
         // The consumer draws the captured text. Glyphs in the frame would show through around it.
         return;
     }
@@ -913,631 +921,6 @@ impl Paint {
     }
 }
 
-/// Bilinear SDF sample. The quad includes one transparent texel around the glyph.
-/// A second transparent texel in storage lets us read both neighbors at either edge.
-fn sample_glyph(g: &super::glyphs::Glyph, tx: f32, ty: f32) -> f32 {
-    if g.bitmap.is_empty() {
-        return 0.0;
-    }
-    let (x, y) = (tx - 0.5, ty - 0.5);
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = (x - x0, y - y0);
-    let stride = g.bw + 4;
-    let i = ((y0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize * stride
-        + ((x0 as i32).clamp(-1, g.bw as i32 + 1) + 1) as usize;
-    let texel = |j: usize| g.bitmap[j] as f32 / 255.0;
-    let (a, b, c, d) = (texel(i), texel(i + 1), texel(i + stride), texel(i + stride + 1));
-    (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline]
-fn sample_glyph4(g: &super::glyphs::Glyph, v: &[core::arch::wasm32::v128; 2]) -> core::arch::wasm32::v128 {
-    use core::arch::wasm32::*;
-    if g.bitmap.is_empty() {
-        return f32x4_splat(0.);
-    }
-    let coord = |t, size: usize| {
-        let x = f32x4_sub(t, f32x4_splat(0.5));
-        let x0 = f32x4_floor(x);
-        let i = f32x4_add(x0, f32x4_splat(1.));
-        (u32x4_min(u32x4_trunc_sat_f32x4(i), u32x4_splat(size as u32 + 2)), f32x4_sub(x, x0))
-    };
-    let (x, fx) = coord(v[0], g.bw);
-    let (y, fy) = coord(v[1], g.bh);
-    let stride = g.bw + 4;
-    let indices = i32x4_add(x, i32x4_mul(y, i32x4_splat(stride as i32)));
-    let read = |i: u32| {
-        let i = i as usize;
-        let top = &g.bitmap[i..i + 2];
-        let bottom = &g.bitmap[i + stride..i + stride + 2];
-        u32::from_le_bytes([top[0], top[1], bottom[0], bottom[1]])
-    };
-    // Pack each 2x2 footprint into one lane, then interpolate the four lanes together.
-    let pixels = u32x4(
-        read(u32x4_extract_lane::<0>(indices)),
-        read(u32x4_extract_lane::<1>(indices)),
-        read(u32x4_extract_lane::<2>(indices)),
-        read(u32x4_extract_lane::<3>(indices)),
-    );
-    // Masking to a byte makes signed conversion exact.
-    let byte = |n| f32x4_div(f32x4_convert_i32x4(v128_and(u32x4_shr(pixels, n), u32x4_splat(255))), f32x4_splat(255.));
-    let lerp = |a, b, t| f32x4_add(f32x4_mul(a, f32x4_sub(f32x4_splat(1.), t)), f32x4_mul(b, t));
-    lerp(lerp(byte(0), byte(8), fx), lerp(byte(16), byte(24), fx), fy)
-}
-
-/// Sample a quad's texture at texel coordinates of the padded rect: (sdf alpha, rgba).
-fn sample(tex: &Tex, tx: f32, ty: f32, filter: Filter) -> Rgba {
-    match tex {
-        Tex::Glyph(g) => [0.0, 0.0, 0.0, sample_glyph(g, tx, ty)],
-        Tex::Image(img) if img.sdf => {
-            let (w, h) = img.icon().size();
-            img.icon().sample(tx / w as f32, ty / h as f32, Filter::Linear, Filter::Linear, 0.0)
-        }
-        Tex::Image(img) => {
-            let (w, h) = img.icon().size();
-            img.icon().sample(tx / w as f32, ty / h as f32, filter, filter, 0.0)
-        }
-    }
-}
-
-const SDF_PLAIN: u8 = 1;
-const SDF_HALO: u8 = 2;
-const SDF_BOTH: u8 = 3;
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-struct SdfSimd {
-    cutoff255: core::arch::wasm32::v128,
-    text_e0: core::arch::wasm32::v128,
-    text_inv_d: core::arch::wasm32::v128,
-    text_hi255: core::arch::wasm32::v128,
-    sh_e0: core::arch::wasm32::v128,
-    se_e0: core::arch::wasm32::v128,
-    halo_inv_d: core::arch::wasm32::v128,
-    two: core::arch::wasm32::v128,
-    three: core::arch::wasm32::v128,
-    fill: [core::arch::wasm32::v128; 4],
-    halo: [core::arch::wasm32::v128; 4],
-}
-
-/// Precomputed per-section SDF shader parameters in the 0..255 texel domain.
-struct SdfParams {
-    total_opacity: f32,
-    gamma: f32,
-    gamma_halo: f32,
-    edge: f32,
-    cutoff: f32,
-    fast: bool,
-    cutoff255: f32,
-    text_e0_255: f32,
-    text_inv_d_255: f32,
-    sh_e0_255: f32,
-    se_e0_255: f32,
-    halo_inv_d_255: f32,
-    fill: Rgba,
-    halo: Rgba,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    opaque_fill: Option<[u8; 4]>,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    simd: Option<SdfSimd>,
-}
-
-impl SdfParams {
-    fn new(paint: &Paint, item_opacity: f32, gamma_base: f32, fs: f32, m: &Mode) -> Self {
-        let total_opacity = paint.opacity * item_opacity;
-        let gamma = gamma_base / fs;
-        let gamma_halo = (paint.halo_blur * 1.19 / 8.0 + gamma_base) / fs;
-        let inner = 0.75 + gamma_halo;
-        let edge = (6.0 - paint.halo_width / fs) / 8.0;
-        let fast = gamma > 0.0
-            && gamma.is_finite()
-            && (!m.halo || (gamma_halo > 0.0 && gamma_halo.is_finite() && edge.is_finite()));
-        let cutoff = if !fast {
-            f32::NEG_INFINITY
-        } else if m.halo {
-            (edge - gamma_halo).min(0.75 - gamma)
-        } else {
-            0.75 - gamma
-        };
-        let fill = paint.fill.map(|c| c * total_opacity);
-        let halo = paint.halo.map(|c| c * total_opacity);
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        let opaque_fill = m.plain.then(|| raster::opaque_pixel(fill)).flatten();
-        let cutoff255 = cutoff * 255.0;
-        let text_e0_255 = (0.75 - gamma) * 255.0;
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        let text_hi255 = (0.75 + gamma) * 255.0;
-        let text_inv_d_255 = if fast { 1.0 / (2.0 * gamma * 255.0) } else { 0.0 };
-        let sh_e0_255 = (inner - gamma_halo) * 255.0;
-        let se_e0_255 = (edge - gamma_halo) * 255.0;
-        let halo_inv_d_255 = if fast && m.halo { 1.0 / (2.0 * gamma_halo * 255.0) } else { 0.0 };
-        let fast = fast && text_inv_d_255.is_finite() && (!m.halo || halo_inv_d_255.is_finite());
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        let simd = fast.then(|| {
-            use core::arch::wasm32::*;
-            let f = |x: f32| f32x4_splat(std::hint::black_box(x));
-            SdfSimd {
-                cutoff255: f(cutoff255),
-                text_e0: f(text_e0_255),
-                text_inv_d: f(text_inv_d_255),
-                text_hi255: f(text_hi255),
-                sh_e0: f(sh_e0_255),
-                se_e0: f(se_e0_255),
-                halo_inv_d: f(halo_inv_d_255),
-                two: f(2.0),
-                three: f(3.0),
-                fill: fill.map(f),
-                halo: halo.map(f),
-            }
-        });
-        Self {
-            total_opacity,
-            gamma,
-            gamma_halo,
-            edge,
-            cutoff,
-            fast,
-            cutoff255,
-            text_e0_255,
-            text_inv_d_255,
-            sh_e0_255,
-            se_e0_255,
-            halo_inv_d_255,
-            fill,
-            halo,
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            opaque_fill,
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            simd,
-        }
-    }
-
-    #[inline(always)]
-    fn shade_scalar<const MODE: u8>(&self, dist255: f32) -> Option<Rgba> {
-        if dist255 < self.cutoff255 {
-            return None;
-        }
-        let ss = |e0: f32, inv_d: f32| {
-            let t = ((dist255 - e0) * inv_d).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        match MODE {
-            SDF_PLAIN => {
-                let alpha = ss(self.text_e0_255, self.text_inv_d_255);
-                Some(self.fill.map(|c| c * alpha))
-            }
-            SDF_HALO => {
-                let a = ss(self.se_e0_255, self.halo_inv_d_255).min(1.0 - ss(self.sh_e0_255, self.halo_inv_d_255));
-                Some(self.halo.map(|c| c * a))
-            }
-            _ => {
-                let alpha = ss(self.text_e0_255, self.text_inv_d_255);
-                let a_halo = ss(self.se_e0_255, self.halo_inv_d_255).min(1.0 - ss(self.sh_e0_255, self.halo_inv_d_255));
-                let hw = (1.0 - self.fill[3] * alpha) * a_halo;
-                Some(std::array::from_fn(|k| self.fill[k] * alpha + self.halo[k] * hw))
-            }
-        }
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn eval_ss4(
-    dist255: core::arch::wasm32::v128,
-    e0: core::arch::wasm32::v128,
-    inv_d: core::arch::wasm32::v128,
-    two: core::arch::wasm32::v128,
-    three: core::arch::wasm32::v128,
-    k: &crate::render::x4::K,
-) -> core::arch::wasm32::v128 {
-    use core::arch::wasm32::*;
-    let t = crate::render::x4::clamp01(f32x4_mul(f32x4_sub(dist255, e0), inv_d), k);
-    f32x4_mul(f32x4_mul(t, t), f32x4_sub(three, f32x4_mul(two, t)))
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn shade_and_blend_sdf4<const MODE: u8>(
-    target: &mut Target,
-    i: usize,
-    dist255: core::arch::wasm32::v128,
-    keep: core::arch::wasm32::v128,
-    params: &SdfParams,
-    s: &SdfSimd,
-    k: &crate::render::x4::K,
-) {
-    use core::arch::wasm32::*;
-    let active = v128_not(f32x4_lt(dist255, s.cutoff255));
-    let draw = v128_and(keep, active);
-    if !v128_any_true(draw) {
-        return;
-    }
-    if MODE != SDF_HALO
-        && let Some(px) = params.opaque_fill
-        && u32x4_all_true(v128_and(keep, f32x4_ge(dist255, s.text_hi255)))
-    {
-        target.px[i..i + 4].fill(px);
-        return;
-    }
-    let c = match MODE {
-        SDF_PLAIN => {
-            let alpha = eval_ss4(dist255, s.text_e0, s.text_inv_d, s.two, s.three, k);
-            s.fill.map(|c| f32x4_mul(c, alpha))
-        }
-        SDF_HALO => {
-            let se = eval_ss4(dist255, s.se_e0, s.halo_inv_d, s.two, s.three, k);
-            let sh = eval_ss4(dist255, s.sh_e0, s.halo_inv_d, s.two, s.three, k);
-            let a = crate::render::x4::min(se, f32x4_sub(k.one, sh));
-            s.halo.map(|c| f32x4_mul(c, a))
-        }
-        _ => {
-            let alpha = eval_ss4(dist255, s.text_e0, s.text_inv_d, s.two, s.three, k);
-            let se = eval_ss4(dist255, s.se_e0, s.halo_inv_d, s.two, s.three, k);
-            let sh = eval_ss4(dist255, s.sh_e0, s.halo_inv_d, s.two, s.three, k);
-            let a_halo = crate::render::x4::min(se, f32x4_sub(k.one, sh));
-            let text_a = f32x4_mul(s.fill[3], alpha);
-            let hw = f32x4_mul(f32x4_sub(k.one, text_a), a_halo);
-            std::array::from_fn(|j| f32x4_add(f32x4_mul(s.fill[j], alpha), f32x4_mul(s.halo[j], hw)))
-        }
-    };
-    crate::render::x4::blend(target, i, c, draw);
-}
-
-#[inline(always)]
-fn sample_glyph_255_row(row0: &[u8], row1: &[u8], bw: usize, tx_m05: f32, fy: f32) -> f32 {
-    let x0 = tx_m05.floor();
-    let fx = tx_m05 - x0;
-    let ix = ((x0 as i32).clamp(-1, bw as i32 + 1) + 1) as usize;
-    let (a, b) = (row0[ix] as f32, row0[ix + 1] as f32);
-    let (c, d) = (row1[ix] as f32, row1[ix + 1] as f32);
-    let top = a + (b - a) * fx;
-    let bot = c + (d - c) * fx;
-    top + (bot - top) * fy
-}
-
-#[inline(always)]
-fn sample_glyph_255(g: &super::glyphs::Glyph, tx_m05: f32, ty_m05: f32) -> f32 {
-    let (x0, y0) = (tx_m05.floor(), ty_m05.floor());
-    let (fx, fy) = (tx_m05 - x0, ty_m05 - y0);
-    let stride = g.bw + 4;
-    let i = ((y0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize * stride
-        + ((x0 as i32).clamp(-1, g.bw as i32 + 1) + 1) as usize;
-    let (a, b) = (g.bitmap[i] as f32, g.bitmap[i + 1] as f32);
-    let (c, d) = (g.bitmap[i + stride] as f32, g.bitmap[i + stride + 1] as f32);
-    let top = a + (b - a) * fx;
-    let bot = c + (d - c) * fx;
-    top + (bot - top) * fy
-}
-
-// Produce the same four rounded coordinates as four iterations of the scalar loop.
-// Adding four times the step in one operation can change an 8-bit SDF edge.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn sdf_advance4(cursor: &mut f32, step: f32) -> core::arch::wasm32::v128 {
-    let a = *cursor;
-    let b = a + step;
-    let c = b + step;
-    let d = c + step;
-    *cursor = d + step;
-    core::arch::wasm32::f32x4(a, b, c, d)
-}
-
-/// Direct axis-aligned SDF glyph quad rasterizer: no triangle split, constant `ty` per row,
-/// linear `tx` stepping, zero divisions in sampling or smoothstep.
-fn draw_sdf_glyph_aa<const MODE: u8>(
-    target: &mut Target,
-    g: &super::glyphs::Glyph,
-    pts: &[P; 4],
-    [rx, ry, rw, rh]: [f32; 4],
-    params: &SdfParams,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] k: &crate::render::x4::K,
-) {
-    let [left, top] = pts[0];
-    let [right, bottom] = pts[3];
-    let clip = target.clip;
-    let x0 = (left - 0.5).ceil().max(clip[0] as f64).min(clip[2] as f64) as usize;
-    let x1 = (right - 0.5).ceil().max(clip[0] as f64).min(clip[2] as f64) as usize;
-    let y0 = ((top - 0.5).floor() + 1.0).max(clip[1] as f64).min(clip[3] as f64) as usize;
-    let y1 = ((bottom - 0.5).floor() + 1.0).max(clip[1] as f64).min(clip[3] as f64) as usize;
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let du = rw as f64 / (right - left);
-    let dv = rh as f64 / (bottom - top);
-    let stride = g.bw + 4;
-    let w = target.w;
-    let u_start = rx as f64 + (x0 as f64 + 0.5 - left) * du - 0.5;
-    let cutoff_positive = params.cutoff255 > 0.0;
-
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::*;
-        let s = params.simd.as_ref().unwrap();
-        let max_x = u32x4_splat(g.bw as u32 + 2);
-        let du_f = du as f32;
-        let step = f32x4_splat(du_f);
-        let mut start = u_start as f32;
-        let first = sdf_advance4(&mut start, du_f);
-        let all_ones = u32x4_splat(u32::MAX);
-        let layer_v = u32x4_splat(target.layer as u32);
-        for y in y0..y1 {
-            let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32 - 0.5;
-            let ty0 = ty.floor();
-            let fy_s = ty - ty0;
-            let fy = f32x4_splat(fy_s);
-            let yi = ((ty0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize;
-            let row0 = &g.bitmap[yi * stride..(yi + 1) * stride];
-            let row1 = &g.bitmap[(yi + 1) * stride..(yi + 2) * stride];
-            let row_base = y * w;
-            let mut u = first;
-            let mut x = x0;
-            while x < x1 && row_base + x + 4 <= target.px.len() {
-                let i = row_base + x;
-                let n = (x1 - x).min(4) as u32;
-                let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
-                if target.cull {
-                    let occ = crate::render::x4::occlusion4(target, i);
-                    keep = v128_and(keep, u32x4_le(occ, layer_v));
-                }
-                if v128_any_true(keep) {
-                    let x0_f = f32x4_floor(u);
-                    let fx = f32x4_sub(u, x0_f);
-                    let xi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(x0_f, k.one)), max_x);
-                    let read = |ix: u32| {
-                        let ix = ix as usize;
-                        u32::from_le_bytes([row0[ix], row0[ix + 1], row1[ix], row1[ix + 1]])
-                    };
-                    let pixels = u32x4(
-                        read(u32x4_extract_lane::<0>(xi)),
-                        read(u32x4_extract_lane::<1>(xi)),
-                        read(u32x4_extract_lane::<2>(xi)),
-                        read(u32x4_extract_lane::<3>(xi)),
-                    );
-                    if !cutoff_positive || v128_any_true(pixels) {
-                        let b0 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[0]));
-                        let b1 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[1]));
-                        let b2 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[2]));
-                        let b3 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[3]));
-                        let top_v = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
-                        let bot_v = f32x4_add(b2, f32x4_mul(f32x4_sub(b3, b2), fx));
-                        let dist255 = f32x4_add(top_v, f32x4_mul(f32x4_sub(bot_v, top_v), fy));
-                        shade_and_blend_sdf4::<MODE>(target, i, dist255, keep, params, s, k);
-                    }
-                }
-                // Advance each lane like the scalar loop. Four rounded additions
-                // preserve the sample positions without repacking lanes per block.
-                u = f32x4_add(f32x4_add(f32x4_add(f32x4_add(u, step), step), step), step);
-                x += 4;
-            }
-            let mut tx = f32x4_extract_lane::<0>(u);
-            for x in x..x1 {
-                let position = tx;
-                tx += du_f;
-                let i = row_base + x;
-                if !target.visible(i) {
-                    continue;
-                }
-                let dist255 = sample_glyph_255_row(row0, row1, g.bw, position, fy_s);
-                if let Some(c) = params.shade_scalar::<MODE>(dist255) {
-                    target.blend(i, c);
-                }
-            }
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let _ = (u_start, cutoff_positive);
-        for y in y0..y1 {
-            let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32 - 0.5;
-            let ty0 = ty.floor();
-            let fy = ty - ty0;
-            let yi = ((ty0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize;
-            let row0 = &g.bitmap[yi * stride..(yi + 1) * stride];
-            let row1 = &g.bitmap[(yi + 1) * stride..(yi + 2) * stride];
-            let row_base = y * w;
-            let mut tx = u_start as f32;
-            let du_f = du as f32;
-            for x in x0..x1 {
-                let i = row_base + x;
-                if target.visible(i) {
-                    let dist255 = sample_glyph_255_row(row0, row1, g.bw, tx, fy);
-                    if let Some(c) = params.shade_scalar::<MODE>(dist255) {
-                        target.blend(i, c);
-                    }
-                }
-                tx += du_f;
-            }
-        }
-    }
-}
-
-// Independent 1/32 rounding of rotated glyph corners can break the affine UV map.
-// Allow floating-point noise from the final screen transform only.
-fn affine_glyph_quad([a, b, c, d]: &[P; 4]) -> bool {
-    (0..2).all(|i| {
-        let scale = a[i].abs() + b[i].abs() + c[i].abs() + d[i].abs();
-        ((a[i] + d[i]) - (b[i] + c[i])).abs() <= 8.0 * f64::EPSILON * scale.max(1.0)
-    })
-}
-
-/// Direct rotated parallelogram SDF glyph quad rasterizer: single contiguous scanline span per
-/// row (no diagonal triangle split) and affine `f32x4` UV stepping.
-fn draw_sdf_glyph_rot<const MODE: u8>(
-    target: &mut Target,
-    g: &super::glyphs::Glyph,
-    pts: &[P; 4],
-    [rx, ry, rw, rh]: [f32; 4],
-    params: &SdfParams,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] k: &crate::render::x4::K,
-) {
-    let [p0, p1, p2, p3] = *pts;
-    let e1 = [p1[0] - p0[0], p1[1] - p0[1]];
-    let e2 = [p2[0] - p0[0], p2[1] - p0[1]];
-    let det = e1[0] * e2[1] - e1[1] * e2[0];
-    if det == 0.0 || !det.is_finite() {
-        return;
-    }
-    let lo = |a: f64, b: f64| if b < a { b } else { a };
-    let hi = |a: f64, b: f64| if b > a { b } else { a };
-    let min_x = lo(lo(p0[0], p1[0]), lo(p2[0], p3[0]));
-    let max_x = hi(hi(p0[0], p1[0]), hi(p2[0], p3[0]));
-    let min_y = lo(lo(p0[1], p1[1]), lo(p2[1], p3[1]));
-    let max_y = hi(hi(p0[1], p1[1]), hi(p2[1], p3[1]));
-    let clip = target.clip;
-    let bx0 = hi((min_x - 0.5).ceil(), clip[0] as f64) as i64;
-    let bx1 = ((max_x - 0.5).floor() as i64).min(clip[2] as i64 - 1);
-    let by0 = hi((min_y - 0.5).ceil(), clip[1] as f64) as i64;
-    let by1 = ((max_y - 0.5).floor() as i64).min(clip[3] as i64 - 1);
-    if bx0 > bx1 || by0 > by1 {
-        return;
-    }
-    let perim = if det > 0.0 { [p0, p1, p3, p2] } else { [p0, p2, p3, p1] };
-    let edge = |i: usize| {
-        let a = perim[i];
-        let b = perim[(i + 1) % 4];
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let include = dy < 0.0 || (dy == 0.0 && dx < 0.0);
-        let flip = (b[0], b[1]) < (a[0], a[1]);
-        let (base, ddx, ddy) = if flip { (b, -dx, -dy) } else { (a, dx, dy) };
-        (base, ddx, ddy, if flip { -1.0 } else { 1.0 }, include)
-    };
-    let edges = [edge(0), edge(1), edge(2), edge(3)];
-    let gx_u = (rw as f64 * e2[1]) / det;
-    let gy_u = (-rw as f64 * e2[0]) / det;
-    let gx_v = (-rh as f64 * e1[1]) / det;
-    let gy_v = (rh as f64 * e1[0]) / det;
-    let stride = g.bw + 4;
-    let w = target.w;
-    let cutoff_positive = params.cutoff255 > 0.0;
-
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let (max_x_v, max_y_v, stride_v, all_ones, layer_v) = {
-        use core::arch::wasm32::*;
-        (
-            u32x4_splat(g.bw as u32 + 2),
-            u32x4_splat(g.bh as u32 + 2),
-            i32x4_splat(stride as i32),
-            u32x4_splat(u32::MAX),
-            u32x4_splat(target.layer as u32),
-        )
-    };
-
-    'rows: for y in by0..=by1 {
-        let cy = y as f64 + 0.5;
-        let (mut row_x0, mut row_x1) = (bx0, bx1 + 1);
-        for &(a, dx, dy, sign, include) in &edges {
-            let y_term = dx * (cy - a[1]);
-            if dy == 0.0 {
-                let e = sign * y_term;
-                if e < 0.0 || (e == 0.0 && !include) {
-                    continue 'rows;
-                }
-                continue;
-            }
-            let cut = raster::edge_cut(row_x0, row_x1, a[0], dy, y_term);
-            if include {
-                row_x0 = cut;
-            } else {
-                row_x1 = cut;
-            }
-            if row_x0 >= row_x1 {
-                continue 'rows;
-            }
-        }
-        let (y, x0, x1) = (y as usize, row_x0 as usize, row_x1 as usize);
-        let dx0 = x0 as f64 + 0.5 - p0[0];
-        let dy0 = cy - p0[1];
-        let u0 = rx as f64 + gx_u * dx0 + gy_u * dy0 - 0.5;
-        let v0 = ry as f64 + gx_v * dx0 + gy_v * dy0 - 0.5;
-        let row_base = y * w;
-
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            use core::arch::wasm32::*;
-            let s = params.simd.as_ref().unwrap();
-            let (mut tx, mut ty) = (u0 as f32, v0 as f32);
-            let (du_f, dv_f) = (gx_u as f32, gx_v as f32);
-            let mut x = x0;
-            while x < x1 && row_base + x + 4 <= target.px.len() {
-                let u = sdf_advance4(&mut tx, du_f);
-                let v = sdf_advance4(&mut ty, dv_f);
-                let i = row_base + x;
-                let n = (x1 - x).min(4) as u32;
-                let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
-                if target.cull {
-                    let occ = crate::render::x4::occlusion4(target, i);
-                    keep = v128_and(keep, u32x4_le(occ, layer_v));
-                }
-                if v128_any_true(keep) {
-                    let x0_f = f32x4_floor(u);
-                    let y0_f = f32x4_floor(v);
-                    let fx = f32x4_sub(u, x0_f);
-                    let fy = f32x4_sub(v, y0_f);
-                    let xi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(x0_f, k.one)), max_x_v);
-                    let yi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(y0_f, k.one)), max_y_v);
-                    let indices = i32x4_add(xi, i32x4_mul(yi, stride_v));
-                    let read = |idx: u32| {
-                        let idx = idx as usize;
-                        u32::from_le_bytes([
-                            g.bitmap[idx],
-                            g.bitmap[idx + 1],
-                            g.bitmap[idx + stride],
-                            g.bitmap[idx + stride + 1],
-                        ])
-                    };
-                    let pixels = u32x4(
-                        read(u32x4_extract_lane::<0>(indices)),
-                        read(u32x4_extract_lane::<1>(indices)),
-                        read(u32x4_extract_lane::<2>(indices)),
-                        read(u32x4_extract_lane::<3>(indices)),
-                    );
-                    if !cutoff_positive || v128_any_true(pixels) {
-                        let b0 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[0]));
-                        let b1 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[1]));
-                        let b2 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[2]));
-                        let b3 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[3]));
-                        let top_v = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
-                        let bot_v = f32x4_add(b2, f32x4_mul(f32x4_sub(b3, b2), fx));
-                        let dist255 = f32x4_add(top_v, f32x4_mul(f32x4_sub(bot_v, top_v), fy));
-                        shade_and_blend_sdf4::<MODE>(target, i, dist255, keep, params, s, k);
-                    }
-                }
-                x += 4;
-            }
-            for x in x..x1 {
-                let (u, v) = (tx, ty);
-                tx += du_f;
-                ty += dv_f;
-                let i = row_base + x;
-                if !target.visible(i) {
-                    continue;
-                }
-                let dist255 = sample_glyph_255(g, u, v);
-                if let Some(c) = params.shade_scalar::<MODE>(dist255) {
-                    target.blend(i, c);
-                }
-            }
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        {
-            let _ = (stride, cutoff_positive);
-            let (mut tx, mut ty) = (u0 as f32, v0 as f32);
-            let (du_f, dv_f) = (gx_u as f32, gx_v as f32);
-            for x in x0..x1 {
-                let i = row_base + x;
-                if target.visible(i) {
-                    let dist255 = sample_glyph_255(g, tx, ty);
-                    if let Some(c) = params.shade_scalar::<MODE>(dist255) {
-                        target.blend(i, c);
-                    }
-                }
-                tx += du_f;
-                ty += dv_f;
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
@@ -1685,69 +1068,16 @@ fn draw_symbol(
                     continue;
                 }
             } else {
-                let axis_aligned = pts[0][1] == pts[1][1]
-                    && pts[2][1] == pts[3][1]
-                    && pts[0][0] == pts[2][0]
-                    && pts[1][0] == pts[3][0]
-                    && pts[1][0] > pts[0][0]
-                    && pts[2][1] > pts[0][1];
-                match (axis_aligned, m.plain, m.halo) {
-                    (true, true, false) => draw_sdf_glyph_aa::<SDF_PLAIN>(
-                        target,
-                        g,
-                        &pts,
-                        rect,
-                        params,
-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                        k,
-                    ),
-                    (true, false, true) => draw_sdf_glyph_aa::<SDF_HALO>(
-                        target,
-                        g,
-                        &pts,
-                        rect,
-                        params,
-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                        k,
-                    ),
-                    (true, true, true) => draw_sdf_glyph_aa::<SDF_BOTH>(
-                        target,
-                        g,
-                        &pts,
-                        rect,
-                        params,
-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                        k,
-                    ),
-                    (false, true, false) => draw_sdf_glyph_rot::<SDF_PLAIN>(
-                        target,
-                        g,
-                        &pts,
-                        rect,
-                        params,
-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                        k,
-                    ),
-                    (false, false, true) => draw_sdf_glyph_rot::<SDF_HALO>(
-                        target,
-                        g,
-                        &pts,
-                        rect,
-                        params,
-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                        k,
-                    ),
-                    (false, true, true) => draw_sdf_glyph_rot::<SDF_BOTH>(
-                        target,
-                        g,
-                        &pts,
-                        rect,
-                        params,
-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                        k,
-                    ),
-                    _ => {}
-                }
+                draw_sdf_glyph_direct(
+                    target,
+                    g,
+                    &pts,
+                    rect,
+                    params,
+                    m,
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    k,
+                );
                 continue;
             }
         }
@@ -1768,442 +1098,9 @@ fn draw_symbol(
     }
 }
 
-/// Two varyings for affine quads, three for map-aligned quads on the globe.
-/// Keep the perspective divide out of the affine pixel loop.
-#[allow(clippy::too_many_arguments)]
-fn draw_textured_quad<const N: usize>(
-    target: &mut Target,
-    fades: Option<(&mut SymbolFades, &Item)>,
-    m: &Mode,
-    tex: &Tex,
-    paint: &Paint,
-    params: &SdfParams,
-    pts: [P; 4],
-    uv: [[f32; N]; 4],
-) {
-    let sdf = match tex {
-        Tex::Glyph(_) => true,
-        Tex::Image(image) => image.sdf,
-    };
-    let (gamma, gamma_halo, edge, cutoff) = (params.gamma, params.gamma_halo, params.edge, params.cutoff);
-    // In shared blocks compose the halo and fill at their original paint
-    // opacity. The placement fade applies to the resulting image once.
-    let total_opacity =
-        if fades.as_ref().is_some_and(|(f, _)| f.layered()) { paint.opacity } else { params.total_opacity };
-    let (a, b) = ([0, 2, 1], [1, 2, 3]);
-    let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    // Select the plain glyph shader once per quad so the scalar inner loop
-    // can skip texture dispatch and halo checks. Fades use their own blend.
-    if N == 3
-        && m.plain
-        && !m.halo
-        && params.fast
-        && fades.is_none()
-        && let Tex::Glyph(g) = tex
-    {
-        let fill = params.fill;
-        let mut shade = |v: &[f32; N]| {
-            let depth = v[2].recip();
-            let radius = gamma * depth;
-            let dist = sample_glyph(g, v[0] * depth, v[1] * depth);
-            if dist < 0.75 - radius {
-                return None;
-            }
-            let alpha = raster::smoothstep(0.75 - radius, 0.75 + radius, dist);
-            Some(fill.map(|c| c * alpha))
-        };
-        for t in [a, b] {
-            let (p, v) = tri(t);
-            raster::triangle(target, None, p, v, &mut shade);
-        }
-        return;
-    }
-    let mut shade = |v: &[f32; N]| -> Option<Rgba> {
-        let depth = v.get(2).map_or(1.0, |w| w.recip());
-        let s = sample(tex, v[0] * depth, v[1] * depth, m.filter);
-        if !sdf {
-            return Some(s.map(|c| c * total_opacity));
-        }
-        let dist = s[3];
-        let gamma = gamma * depth;
-        let gamma_halo = gamma_halo * depth;
-        // The far edge can contribute even below the cached, unit-depth cutoff.
-        let cutoff = if N == 2 || !params.fast {
-            cutoff
-        } else if m.halo {
-            (edge - gamma_halo).min(0.75 - gamma)
-        } else {
-            0.75 - gamma
-        };
-        if dist < cutoff {
-            return None;
-        }
-        let mut text = [0.0f32; 4];
-        let mut halo = [0.0f32; 4];
-        if m.plain {
-            let alpha = raster::smoothstep(0.75 - gamma, 0.75 + gamma, dist);
-            text = paint.fill.map(|c| c * total_opacity * alpha);
-        }
-        if m.halo {
-            let inner = 0.75 + gamma_halo;
-            let alpha_halo = raster::smoothstep(inner - gamma_halo, inner + gamma_halo, dist);
-            let a = raster::smoothstep(edge - gamma_halo, edge + gamma_halo, dist).min(1.0 - alpha_halo);
-            halo = paint.halo.map(|c| c * total_opacity * a);
-        }
-        let out: Rgba = if m.plain && m.halo {
-            std::array::from_fn(|k| text[k] + (1.0 - text[3]) * halo[k])
-        } else if m.halo {
-            halo
-        } else {
-            text
-        };
-        Some(out)
-    };
-    if let Some((fades, item)) = fades {
-        let mut blend = |t: &mut Target, i, c| fades.blend(t, i, c, item.opacity, item.outgoing);
-        for t in [a, b] {
-            let (p, v) = tri(t);
-            raster::triangle_with_blend(target, None, p, v, &mut shade, &mut blend);
-        }
-        return;
-    }
-    // Sample the texture and shade four adjacent pixels at a time.
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use crate::render::x4;
-        use core::arch::wasm32::*;
-        let f = |x: f32| f32x4_splat(std::hint::black_box(x));
-        let to = total_opacity;
-        let (fill, halo, one, tov) = (paint.fill.map(|c| f(c * to)), paint.halo.map(|c| f(c * to)), f(1.0), f(to));
-        let (base, edge, gamma, gamma_halo) = (f(0.75), f(edge), f(gamma), f(gamma_halo));
-        let steps = |depth| {
-            let radius = f32x4_mul(gamma, depth);
-            let halo_radius = f32x4_mul(gamma_halo, depth);
-            let text = m.plain.then(|| x4::Smoothstep::varying(base, radius));
-            let halo = m.halo.then(|| {
-                (
-                    x4::Smoothstep::varying(f32x4_add(base, halo_radius), halo_radius),
-                    x4::Smoothstep::varying(edge, halo_radius),
-                )
-            });
-            let cutoff = if N == 2 || !params.fast {
-                f32x4_splat(cutoff)
-            } else if m.halo {
-                x4::min(f32x4_sub(edge, halo_radius), f32x4_sub(base, radius))
-            } else {
-                f32x4_sub(base, radius)
-            };
-            (text, halo, cutoff)
-        };
-        let affine = steps(one);
-        let mut shade4 = |v: &[v128; N], k: &x4::K| {
-            let depth = v.get(2).map_or(one, |w| f32x4_div(one, *w));
-            let v = [f32x4_mul(v[0], depth), f32x4_mul(v[1], depth)];
-            let draw = u32x4_splat(u32::MAX);
-            let dist = match tex {
-                Tex::Image(img) => {
-                    let filter = if sdf { Filter::Linear } else { m.filter };
-                    let level = img.icon().level(filter, filter, 0.0);
-                    let c = x4::sample_icon(
-                        level,
-                        f32x4_div(v[0], f32x4_splat(level.0.w as f32)),
-                        f32x4_div(v[1], f32x4_splat(level.0.h as f32)),
-                        k,
-                    );
-                    if !sdf {
-                        return x4::Shaded { draw, c: c.map(|x| f32x4_mul(x, tov)), uniform: None };
-                    }
-                    c[3]
-                }
-                Tex::Glyph(g) => sample_glyph4(g, &v),
-            };
-            if N == 3 && sdf && m.plain && !m.halo && params.fast {
-                let radius = f32x4_mul(gamma, depth);
-                if u32x4_all_true(f32x4_lt(dist, f32x4_sub(base, radius))) {
-                    return x4::Shaded { draw: u32x4_splat(0), c: [f32x4_splat(0.0); 4], uniform: None };
-                }
-                let alpha = x4::Smoothstep::varying(base, radius).eval(dist, k);
-                return x4::Shaded { draw, c: fill.map(|x| f32x4_mul(x, alpha)), uniform: None };
-            }
-            let (text_ss, halo_ss, cutoff) = if N == 2 { &affine } else { &steps(depth) };
-            if u32x4_all_true(f32x4_lt(dist, *cutoff)) {
-                return x4::Shaded { draw: u32x4_splat(0), c: [f32x4_splat(0.0); 4], uniform: None };
-            }
-            let text = match text_ss {
-                Some(ss) => {
-                    let alpha = ss.eval(dist, k);
-                    fill.map(|c| f32x4_mul(c, alpha))
-                }
-                None => [f32x4_splat(0.0); 4],
-            };
-            let halo = match halo_ss {
-                Some((sh, se)) => {
-                    let a = x4::min(se.eval(dist, k), f32x4_sub(one, sh.eval(dist, k)));
-                    halo.map(|c| f32x4_mul(c, a))
-                }
-                None => [f32x4_splat(0.0); 4],
-            };
-            let c = if m.plain && m.halo {
-                std::array::from_fn(|c| f32x4_add(text[c], f32x4_mul(f32x4_sub(one, text[3]), halo[c])))
-            } else if m.halo {
-                halo
-            } else {
-                text
-            };
-            x4::Shaded { draw, c, uniform: None }
-        };
-        if let Some(q) = raster::convex_quad(a, b, &pts) {
-            x4::quad(target, None, q, tri(a), tri(b), &mut shade, &mut shade4);
-        } else {
-            for t in [a, b] {
-                let (p, v) = tri(t);
-                x4::triangle(target, None, p, v, &mut shade, &mut shade4);
-            }
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    for t in [a, b] {
-        let (p, v) = tri(t);
-        raster::triangle(target, None, p, v, &mut shade);
-    }
-}
-
-#[cfg(test)]
-fn js_round32(v: f64) -> f64 {
-    crate::expression::js::round(v)
-}
-
-/// GL JS's collision debug overlay (`drawCollisionDebug`) for one symbol layer: text boxes, then
-/// line label circles, then icon boxes. Boxes are 1 px `gl.LINES`; circles are smoothstep rings.
-pub fn draw_collision_debug(target: &mut Target, ctx: &Ctx, debug: &[Vec<Option<super::placement::CollisionDebug>>]) {
-    let t = ctx.transform;
-    let scale = [target.w as f64 / t.width, target.h as f64 / t.height];
-    let all = || debug.iter().flatten().flatten();
-    // `collision_box.fragment.glsl`: red, or half-transparent blue when placed, at half alpha.
-    let box_color = |placed: bool, unused: bool| -> Rgba {
-        let c = if placed { [0.0, 0.0, 0.5, 0.25] } else { [0.5, 0.0, 0.0, 0.5] };
-        if unused { c.map(|v| v * 0.1) } else { c }
-    };
-    for d in all() {
-        if let Some((b, unused)) = d.text {
-            debug_box(target, b, scale, box_color(d.text_placed, unused));
-        }
-    }
-    for d in all() {
-        for c in &d.circles {
-            debug_circle(target, *c, scale, d.collided);
-        }
-    }
-    for d in all() {
-        if let Some((b, unused)) = d.icon {
-            debug_box(target, b, scale, box_color(d.icon_placed, unused));
-        }
-    }
-}
-
-/// The outline of `b` as four `gl.LINES` with the diamond-exit rule: vertices sit at `b + 0.5`
-/// CSS px, and every pixel of the closed loop is drawn once.
-fn debug_box(target: &mut Target, b: [f64; 4], scale: [f64; 2], c: Rgba) {
-    if !b.iter().all(|v| v.is_finite()) {
-        return;
-    }
-    // A vertex on a pixel border belongs to the pixel before it (the diamond's left/bottom corner).
-    // `a_box_real` is an Int16 attribute: the box is truncated to whole CSS px.
-    let px = |v: f64, s: f64| (((v.trunc() + 0.5) * s).ceil() as i64).saturating_sub(1);
-    let (x0, y0, x1, y1) = (px(b[0], scale[0]), px(b[1], scale[1]), px(b[2], scale[0]), px(b[3], scale[1]));
-    let (w, h) = (target.w as i64, target.h as i64);
-    if x0 > x1 || y0 > y1 || x1 < 0 || y1 < 0 || x0 >= w || y0 >= h || (x0 == x1 && y0 == y1) {
-        return;
-    }
-    let mut plot = |x: i64, y: i64| target.blend((y * w + x) as usize, c);
-    if x0 == x1 {
-        for y in y0.max(0)..=y1.min(h - 1) {
-            plot(x0, y);
-        }
-        return;
-    }
-    if y0 == y1 {
-        for x in x0.max(0)..=x1.min(w - 1) {
-            plot(x, y0);
-        }
-        return;
-    }
-    if (0..h).contains(&y0) {
-        for x in x0.max(0)..x1.min(w) {
-            plot(x, y0);
-        }
-    }
-    if (0..w).contains(&x1) {
-        for y in y0.max(0)..y1.min(h) {
-            plot(x1, y);
-        }
-    }
-    if (0..h).contains(&y1) {
-        for x in x0.saturating_add(1).max(0)..=x1.min(w - 1) {
-            plot(x, y1);
-        }
-    }
-    if (0..w).contains(&x0) {
-        for y in y0.saturating_add(1).max(0)..=y1.min(h - 1) {
-            plot(x0, y);
-        }
-    }
-}
-
-/// `collision_circle.*.glsl`: a ring of 0.9 CSS px smoothstep falloff on a quad 1.2 radii wide.
-fn debug_circle(target: &mut Target, c: [f64; 3], scale: [f64; 2], collided: bool) {
-    let [cx, cy, r] = c;
-    if !(r > 0.0) || !cx.is_finite() || !cy.is_finite() {
-        return;
-    }
-    let ext = r * 1.2;
-    let (w, h) = (target.w as i64, target.h as i64);
-    let xs = (((cx - ext) * scale[0]).floor() as i64).max(0)..(((cx + ext) * scale[0]).ceil() as i64).min(w);
-    let ys = (((cy - ext) * scale[1]).floor() as i64).max(0)..(((cy + ext) * scale[1]).ceil() as i64).min(h);
-    let base: [f32; 4] = if collided { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 0.5] };
-    for y in ys {
-        let dy = (y as f64 + 0.5) / scale[1] - cy;
-        if dy.abs() >= ext {
-            continue;
-        }
-        for x in xs.clone() {
-            let dx = (x as f64 + 0.5) / scale[0] - cx;
-            if dx.abs() >= ext {
-                continue;
-            }
-            let edge = ((dx * dx + dy * dy).sqrt() - r).abs() as f32;
-            let s = ((0.9 - edge) / 0.9).clamp(0.0, 1.0);
-            let opacity = s * s * (3.0 - 2.0 * s);
-            if opacity <= 0.0 {
-                continue;
-            }
-            target.blend((y * w + x) as usize, base.map(|v| v * 0.5 * opacity));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn collision_debug_box_truncates_and_draws_each_outline_pixel_once() {
-        let mut t = Target::new(8, 8);
-        // Int16 truncation: 1.9 -> 1 and 5.99 -> 5, so the loop spans pixels 1..=5 and 2..=4.
-        debug_box(&mut t, [1.9, 2.2, 5.99, 4.7], [1.0, 1.0], [0.0, 0.0, 0.5, 0.25]);
-        let once = raster::blend_pixel([0; 4], [0.0, 0.0, 0.5, 0.25]);
-        for y in 0..8 {
-            for x in 0..8 {
-                let edge = (1..=5).contains(&x) && (2..=4).contains(&y) && (x == 1 || x == 5 || y == 2 || y == 4);
-                assert_eq!(t.px[y * 8 + x], if edge { once } else { [0; 4] }, "({x}, {y})");
-            }
-        }
-    }
-
-    #[test]
-    fn collision_debug_box_clamps_huge_boxes_and_avoids_degenerate_double_blend() {
-        let c = [0.0, 0.0, 0.5, 0.25];
-        let once = raster::blend_pixel([0; 4], c);
-
-        // Huge finite coordinates must clamp to viewport bounds without overflowing or spinning.
-        let mut t = Target::new(8, 8);
-        debug_box(&mut t, [-1e30, -1e30, 1e30, 1e30], [1.0, 1.0], c);
-        assert!(t.px.iter().all(|&p| p == [0; 4]));
-
-        debug_box(&mut t, [-1e30, 2.0, 1e30, 5.0], [1.0, 1.0], c);
-        for y in 0..8 {
-            for x in 0..8 {
-                assert_eq!(t.px[y * 8 + x], if y == 2 || y == 5 { once } else { [0; 4] }, "({x}, {y})");
-            }
-        }
-
-        // Degenerate 1-px vertical and horizontal boxes must draw each pixel once.
-        let mut v = Target::new(8, 8);
-        debug_box(&mut v, [3.0, 1.0, 3.0, 6.0], [1.0, 1.0], c);
-        for y in 0..8 {
-            for x in 0..8 {
-                assert_eq!(v.px[y * 8 + x], if x == 3 && (1..=6).contains(&y) { once } else { [0; 4] }, "v({x}, {y})");
-            }
-        }
-
-        let mut h = Target::new(8, 8);
-        debug_box(&mut h, [1.0, 4.0, 6.0, 4.0], [1.0, 1.0], c);
-        for y in 0..8 {
-            for x in 0..8 {
-                assert_eq!(h.px[y * 8 + x], if y == 4 && (1..=6).contains(&x) { once } else { [0; 4] }, "h({x}, {y})");
-            }
-        }
-    }
-
-    #[test]
-    fn collision_debug_circle_is_a_ring() {
-        let mut t = Target::new(32, 32);
-        debug_circle(&mut t, [16.0, 16.0, 10.0], [1.0, 1.0], true);
-        let at = |x: usize, y: usize| t.px[y * 32 + x];
-        assert_eq!(at(16, 16), [0; 4]);
-        assert!(at(26, 16)[0] > 0 && at(26, 16)[2] == 0);
-        assert_eq!(at(31, 16), [0; 4]);
-    }
-
-    #[test]
-    fn globe_glyph_uses_pixel_depth_for_texels_and_smoothing() {
-        let m = Mode { plain: true, halo: false, is_text: true, filter: Filter::Linear };
-        let paint = Paint { fill: [1.; 4], halo: [0.; 4], opacity: 1., halo_width: 0., halo_blur: 0. };
-        let params = SdfParams::new(&paint, 1., 0.105, 1., &m);
-        let pts = [[0., 0.], [8., 0.], [0., 1.], [8., 1.]];
-        // The right edge is twice as far away. Interpolate between the centers
-        // of two texels, once on a ramp and once below the near edge's cutoff.
-        let left = [1.5, 1.5, 1.];
-        let right = [2.5 * 0.5, 1.5 * 0.5, 0.5];
-        for [a, b] in [[173, 218], [157, 157]] {
-            let mut bitmap = vec![0; 6 * 5];
-            bitmap[14..16].copy_from_slice(&[a, b]);
-            let tex = Tex::Glyph(Rc::new(super::super::glyphs::Glyph {
-                bitmap,
-                bw: 2,
-                bh: 1,
-                metrics: Default::default(),
-                double: false,
-            }));
-            let mut t = Target::new(8, 1);
-            draw_textured_quad(&mut t, None, &m, &tex, &paint, &params, pts, [left, right, left, right]);
-
-            // A transparent halo takes the general SDF path but must not
-            // change the fill, including the partially covered far edge.
-            let halo = Mode { halo: true, ..m };
-            let halo_params = SdfParams::new(&paint, 1., 0.105, 1., &halo);
-            let mut reference = Target::new(8, 1);
-            draw_textured_quad(
-                &mut reference,
-                None,
-                &halo,
-                &tex,
-                &paint,
-                &halo_params,
-                pts,
-                [left, right, left, right],
-            );
-            assert_eq!(t.px, reference.px);
-            for x in 0..8 {
-                let u = (x as f32 + 0.5) / 8.;
-                let w = 1. / (1. - 0.5 * u);
-                let texel = (a as f32 + (b as f32 - a as f32) * (0.5 * u * w)) / 255.;
-                let alpha = raster::smoothstep(0.75 - 0.105 * w, 0.75 + 0.105 * w, texel);
-                assert_eq!(t.px[x], raster::blend_pixel([0; 4], [alpha; 4]), "x={x}, texels={a},{b}");
-            }
-        }
-    }
-
-    #[test]
-    fn quantized_rotation_can_require_two_uv_maps() {
-        let (s, c) = 17_f64.to_radians().sin_cos();
-        let pts = [[-10., -16.], [6., -16.], [-10., 14.], [6., 14.]].map(|[x, y]| [x * c - y * s, x * s + y * c]);
-        assert!(affine_glyph_quad(&pts));
-        let rounded = pts.map(|p| p.map(|v| js_round32(v * 32.) / 32.));
-        assert!(!affine_glyph_quad(&rounded));
-        assert!(!affine_glyph_quad(&rounded.map(|[x, y]| [y, x])));
-    }
 
     #[test]
     fn only_overlapping_text_splits_the_halo_pass() {
