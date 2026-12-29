@@ -16,11 +16,13 @@ use interior::{BucketCaches, FillPainter, draw_polygon};
 use paint::{FillLayerPaint, FillPaint};
 use tile::{EdgeCache, FillTile, fill_tile};
 
+type FillGroup = (usize, std::ops::Range<usize>);
+
 /// A fill layer's polygons in one tile, triangulated (lazily on Mercator).
 pub(super) struct FillBucket {
     bounds: [f64; 4],
     features: Vec<BucketFeature>,
-    groups: Vec<(usize, std::ops::Range<usize>)>,
+    groups: Vec<FillGroup>,
     pub(super) polygons: Vec<FillPolygon>,
     pub(super) points: Vec<[f64; 2]>,
     /// The points in the CRS of the bucket's key, from `FillPolygon::crs` for each polygon that is
@@ -717,6 +719,7 @@ pub fn draw_fill(
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut fill_scan = None;
+    let mut clipped = Vec::new();
     let mut screen = Vec::new();
     let mut scratch = FillScratch::default();
     for tf in tiles {
@@ -746,7 +749,14 @@ pub fn draw_fill(
         }
         let shared = [(first, 0..tile.bucket.polygons.len())];
         let one_group = lp.shared_paint && !capturing;
-        for (i, polygons) in if one_group { &shared[..] } else { &tile.bucket.groups } {
+        let groups = if !one_group {
+            &tile.bucket.groups[..]
+        } else if lp.antialias && pass == Pass::All {
+            tile.clipped_groups(first, &mut clipped).unwrap_or(&shared)
+        } else {
+            &shared
+        };
+        for (i, polygons) in groups {
             if !one_group && tile.all_outside(polygons.clone()) {
                 continue;
             }
