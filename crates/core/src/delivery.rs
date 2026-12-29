@@ -537,6 +537,9 @@ impl Renderer {
         } else {
             self.invalidate_frame();
         }
+        if self.sprites.uses(url) {
+            self.settle_hits();
+        }
         let mut changed = self.sprites.provide(url, bytes);
         if changed {
             pan = None;

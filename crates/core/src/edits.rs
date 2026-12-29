@@ -474,6 +474,7 @@ impl Renderer {
                 .map(|_| ())
                 .ok_or_else(|| Error::Style("invalid layer declarations".into()));
         }
+        self.settle_hits();
         // A failed or empty batch must leave the shared style attached.
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
@@ -622,6 +623,8 @@ impl Renderer {
     }
 
     fn commit_geojson(&mut self, id: &str, update: super::geojson::Update) {
+        // The hits would stay correct, but this releases the tiles, which are then patched without a copy.
+        self.settle_hits();
         let source = self.sources.get_mut(id).unwrap();
         let (dirty, patched, all_dirty) = source.apply_geojson_update(update, super::MAX_DIRTY_CHANGES);
         if self.has_labels_from(|source| source == id) {

@@ -96,6 +96,10 @@ impl<'a> FrameTiles<'a> {
         self.0.entry(name).or_insert_with(resolve)
     }
 
+    pub(crate) fn into_tiles(self) -> Vec<(String, ResolvedTiles)> {
+        self.0.into_iter().map(|(name, tiles)| (name.to_owned(), tiles)).collect()
+    }
+
     pub(crate) fn get_cached(&self, name: &str) -> Option<&ResolvedTiles> {
         self.0.get(name)
     }

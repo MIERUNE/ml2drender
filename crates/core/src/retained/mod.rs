@@ -141,6 +141,15 @@ pub(crate) struct RetainedFrame {
 }
 
 impl RetainedFrame {
+    /// Add hits built after the draw, by draw position.
+    pub(crate) fn set_hits(&mut self, built: &[(usize, std::sync::Arc<query::LayerIndex>)]) {
+        if let Some(layers) = &mut self.query_layers {
+            for (i, layer) in built {
+                layers[*i] = Some(std::sync::Arc::clone(layer));
+            }
+        }
+    }
+
     /// A static draw can follow any animated draw without advancing either clock.
     /// Never let it reuse an intermediate symbol or raster opacity.
     pub(crate) fn fades_settled(symbols: Option<&symbol::fade::Fades>, rasters: Option<&RasterFades>) -> bool {
@@ -278,6 +287,7 @@ impl Renderer {
         changed: Option<&[FeatureStateKey]>,
         edit: impl FnOnce(&mut render::FeatureStates),
     ) {
+        self.settle_hits();
         if let Some(changed) = changed
             && self.has_feature_state_size_layer(changed)
         {
