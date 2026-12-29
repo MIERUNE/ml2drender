@@ -228,6 +228,20 @@ public struct Attribution: Sendable, Hashable, Decodable {
     public let html: String
 }
 
+/// A resource that arrived but could not be read, such as an HTML page served instead of a tile.
+public struct ResourceFailure: Sendable, Hashable, Decodable {
+    /// What the resource was to be read as.
+    public enum Kind: String, Sendable, Decodable {
+        case vector, raster, tilejson, geojson, image, sprite, glyphs
+        case rasterDEM = "raster-dem"
+    }
+
+    public let url: String
+    public let kind: Kind
+    /// What was wrong, with the URL.
+    public let message: String
+}
+
 /// A rendered image: `width` x `height` pixels (CSS pixels times `pixelRatio`) of non-premultiplied RGBA8 `data`,
 /// row by row. The encoders run off the caller's actor.
 public struct RenderedImage: Sendable, Hashable {
@@ -362,10 +376,14 @@ public actor MapRenderer {
     /// with the renders that need it.
     public typealias Loader = @Sendable (String) async throws -> Data?
 
+    /// Receives a resource that could not be read. An error it throws fails the renders that wait for the resource.
+    public typealias ResourceErrorHandler = @Sendable (ResourceFailure) throws -> Void
+
     /// The style given to the renderer, for ``ProjectedRenderer/toStyle(tiles:)``.
     public nonisolated let style: Data
     private let coreStyle: Data
     private let load: Loader
+    private let onResourceError: ResourceErrorHandler?
     private let ttl: TimeInterval
     private let tiles: TileRetention
     /// The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
@@ -382,9 +400,13 @@ public actor MapRenderer {
     /// `feature-state` are not available. Clusters are filtered like other features, once made. IDs the style does not
     /// have are ignored. ``ProjectedRenderer/getTile(_:)`` and ``ProjectedRenderer/toStyle(tiles:)`` leave the data
     /// and the style as they are.
+    ///
+    /// `onResourceError` is called on the renderer's actor for each downloaded resource that could not be read. The
+    /// map is still drawn, as if the resource were empty or missing, unless it throws. It is not called for nil (HTTP
+    /// 404) or for downloads that failed.
     public init(
         style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300, cacheTiles: TileRetention = .lru,
-        sourceFilters: Data? = nil
+        sourceFilters: Data? = nil, onResourceError: ResourceErrorHandler? = nil
     ) throws {
         let json = try? JSONSerialization.jsonObject(with: style)
         guard let object = json as? [String: Any], object["layers"] is [Any] else {
@@ -405,6 +427,7 @@ public actor MapRenderer {
         }
         self.style = style
         self.load = loadResource ?? defaultLoad
+        self.onResourceError = onResourceError
         self.ttl = cacheTTL
         self.tiles = cacheTiles
     }
@@ -523,6 +546,9 @@ public actor MapRenderer {
             let data = try await load(shared.url)
             slot.core.setTicket(shared.ticket)
             slot.core.provide(shared.url, data)
+            if let onResourceError {
+                for failure in try slot.core.takeFailures() { try onResourceError(failure) }
+            }
             for watcher in shared.watchers { watcher.yield() }
         } catch {
             for watcher in shared.watchers { watcher.finish(throwing: error) }

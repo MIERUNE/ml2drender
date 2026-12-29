@@ -1,5 +1,7 @@
 //! Ownership boundary for native bindings that hand a standalone core to another thread.
-use crate::{Attribution, Error, FeatureIndex, Renderer, Resource, ScreenCamera, View, reproject::ProjectedView};
+use crate::{
+    Attribution, Error, FeatureIndex, Renderer, Resource, ResourceFailure, ScreenCamera, View, reproject::ProjectedView,
+};
 
 /// A renderer built from JSON without externally shared style or cache handles.
 /// Access is exclusive, including for operations using interior mutability.
@@ -49,6 +51,7 @@ impl IsolatedRenderer {
         trim_tiles(keep_parent: bool);
         needs() -> Vec<Resource>;
         provide(url: &str, data: Option<&[u8]>);
+        take_failures() -> Vec<ResourceFailure>;
         take_failures_json() -> Option<String>;
         render_retaining(oldest: u64) -> Result<Vec<u8>, Error>;
         export_tile(oldest: u64) -> Result<Vec<u8>, Error>;
