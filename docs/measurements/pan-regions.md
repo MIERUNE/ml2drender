@@ -292,3 +292,42 @@ for mode in check time time time; do
   node docs/measurements/map-session/pan-picking.mjs "$BASE_WASM" "$CANDIDATE_WASM" "$REPLAY_ASSETS" "$mode"
 done
 ```
+
+## Shared layer drawing
+
+This comparison uses `621e960` and `4d52820` on macOS arm64 with Node 26.13.0. Both builds include the 64 MiB retention limit. The candidate shares per-layer drawing between full frames and repaints. It also aligns picking snapshots with the current style order after structural edits.
+
+A targeted regression test moves a circle layer below a translucent background, recolors it, removes another layer and recolors it again. The test compares each partial redraw and its ordered viewport hits against a forced full draw. Before the fix the move alone left the pixels unchanged relative to a full draw but lost two polygon hits (71 hits instead of 73) and changed the order. The test now checks both edits.
+
+The standard replay above matched across 3,048 static fixtures, 800 Berlin frames with 3,200 ordered picks, and 256 GeoJSON updates including shifts, dirty rectangles and links between frames. All 32 Berlin configurations matched in Wasm memory capacity, with a maximum of 16.6875 MiB. The Wasm module changed from 5,046,924 to 5,040,513 bytes, or 1,866,930 to 1,864,759 with gzip at level 9.
+
+The Berlin benchmark runs the same trajectory with a pixel pan origin (`time`) and without it (`time-full`). Without snapping, each fractional move requires a full draw. Compare builds within each mode because snapping changes the displayed camera. Each process times 378 moves per build and setting with the same warm-up and alternating pass order as above. For each process, compute the percentage change in the median time relative to the baseline. The table reports the median of those changes across six processes, with the module order reversed for the last three. The range shows the smallest and largest wall-time changes. Positive changes indicate slower draws.
+
+| Mode | DPR | Picking | Wall change | Wall range | Thread CPU change |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Pixel pan | 1 | On | −0.15% | −0.59% to +0.50% | +0.01% |
+| Pixel pan | 1 | Off | +0.27% | −0.21% to +0.81% | +0.51% |
+| Pixel pan | 2 | On | +0.50% | −0.06% to +0.68% | +0.34% |
+| Pixel pan | 2 | Off | +0.42% | 0.00% to +1.08% | +0.22% |
+| Full | 1 | On | −0.38% | −1.02% to +4.36% | −0.41% |
+| Full | 1 | Off | −0.40% | −1.08% to +4.72% | −0.31% |
+| Full | 2 | On | −0.79% | −1.35% to +2.49% | −0.91% |
+| Full | 2 | Off | −0.82% | −1.55% to +1.20% | −0.77% |
+
+The first three full-draw runs had median slowdowns of 0.83% to 1.44% by setting. All three runs with reversed module order were faster in each setting. This sensitivity makes the apparent full-draw speedup inconclusive. Pixel pans at 2× showed a small cost with and without picking.
+
+Use the build and correctness commands in [Frame reuse and invalidation](#frame-reuse-and-invalidation) with these revisions, then run both timing modes.
+
+```sh
+cargo test --locked -p ml2drender --lib repaint_after_reordering_matches_full_draw_and_picking
+for run in 1 2 3 4 5 6; do
+  if [ "$run" -le 3 ]; then
+    set -- "$BASE_WASM" "$CANDIDATE_WASM"
+  else
+    set -- "$CANDIDATE_WASM" "$BASE_WASM"
+  fi
+  for mode in time time-full; do
+    node docs/measurements/map-session/pan-picking.mjs "$1" "$2" "$REPLAY_ASSETS" "$mode"
+  done
+done
+```
