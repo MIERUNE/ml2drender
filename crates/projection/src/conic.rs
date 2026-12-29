@@ -1,4 +1,4 @@
-use super::{Ellipsoid, Error, LatitudeCache, Meridian, cached_row, hypot, hypot_fast, row_latitude, unsupported};
+use super::{Ellipsoid, Error, Meridian, RowCells, cached_row_in, hypot, hypot_fast, row_latitude, unsupported};
 use crate::trig::FastSinCos;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
@@ -31,8 +31,8 @@ impl Lcc {
         self.af * self.el.t(phi).powf(self.n)
     }
     #[inline]
-    pub(super) fn world_row(&self, sc: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
-        let (rho, _) = cached_row(y, cache, || (self.rho(row_latitude(y)), 0.0));
+    pub(super) fn world_row_in(&self, sc: (f64, f64), y: f64, cells: &RowCells) -> [f64; 2] {
+        let (rho, _) = cached_row_in(y, cells, || (self.rho(row_latitude(y)), 0.0));
         self.forward_row(sc, rho)
     }
     #[inline]
@@ -94,8 +94,8 @@ impl Aea {
         self.a_over_n * (self.c - self.n * self.el.q(phi)).sqrt()
     }
     #[inline]
-    pub(super) fn world_row(&self, sc: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
-        let (rho, _) = cached_row(y, cache, || (self.rho(row_latitude(y)), 0.0));
+    pub(super) fn world_row_in(&self, sc: (f64, f64), y: f64, cells: &RowCells) -> [f64; 2] {
+        let (rho, _) = cached_row_in(y, cells, || (self.rho(row_latitude(y)), 0.0));
         self.forward_row(sc, rho)
     }
     #[inline]
@@ -160,21 +160,28 @@ impl Krovak {
                 / ((1.0 + es) / (1.0 - es)).powf(self.e * self.b / 2.0))
             .atan()
                 - FRAC_PI_4);
-        let v = -self.b * lam;
-        let t = (self.cos_a * u.sin() + self.sin_a * u.cos() * v.cos()).asin();
-        let d = (u.cos() * v.sin() / t.cos()).asin();
-        let theta = self.n * d;
+        let (su, cu) = u.fast_sin_cos();
+        let (sv, cv) = (-self.b * lam).fast_sin_cos();
+        let st = (self.cos_a * su + self.sin_a * cu * cv).clamp(-1.0, 1.0);
+        let t = st.asin();
+        let ct = (1.0 - st * st).sqrt();
+        let d = (cu * sv / ct).asin();
+        let (sth, cth) = (self.n * d).fast_sin_cos();
         let r = self.r0 * self.tan_p / (t / 2.0 + FRAC_PI_4).tan().powf(self.n);
         // Southing and westing, turned to easting and northing.
-        [-r * theta.sin(), -r * theta.cos()]
+        [-r * sth, -r * cth]
     }
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let (xp, yp) = (-y, -x);
         let r = hypot(xp, yp);
         let d = yp.atan2(xp) / self.n;
         let t = 2.0 * (((self.r0 / r).powf(1.0 / self.n) * self.tan_p.powf(1.0 / self.n)).atan() - FRAC_PI_4);
-        let u = (self.cos_a * t.sin() - self.sin_a * t.cos() * d.cos()).asin();
-        let v = (t.cos() * d.sin() / u.cos()).asin();
+        let (st, ct) = t.fast_sin_cos();
+        let (sd, cd) = d.fast_sin_cos();
+        let su = (self.cos_a * st - self.sin_a * ct * cd).clamp(-1.0, 1.0);
+        let u = su.asin();
+        let cu = (1.0 - su * su).sqrt();
+        let v = (ct * sd / cu).asin();
         let k = self.t0.powf(-1.0 / self.b) * (u / 2.0 + FRAC_PI_4).tan().powf(1.0 / self.b);
         let mut phi = u;
         for _ in 0..30 {
@@ -194,7 +201,7 @@ impl Krovak {
 #[derive(Debug)]
 pub(super) struct Eqdc {
     m: Meridian,
-    n: f64,
+    pub(super) n: f64,
     /// a·G of Snyder, and ρ₀.
     ag: f64,
     rho0: f64,
@@ -213,10 +220,21 @@ impl Eqdc {
         let ag = el.a * m1 / n + m.arc(phi1);
         Eqdc { m, n, ag, rho0: ag - m.arc(phi0) }
     }
+    #[inline]
+    fn rho(&self, phi: f64) -> f64 {
+        self.ag - self.m.arc(phi)
+    }
+    #[inline]
+    pub(super) fn world_row_in(&self, sc: (f64, f64), y: f64, cells: &RowCells) -> [f64; 2] {
+        let (rho, _) = cached_row_in(y, cells, || (self.rho(row_latitude(y)), 0.0));
+        self.forward_row(sc, rho)
+    }
+    #[inline]
+    fn forward_row(&self, (st, ct): (f64, f64), rho: f64) -> [f64; 2] {
+        [rho * st, self.rho0 - rho * ct]
+    }
     pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
-        let rho = self.ag - self.m.arc(phi);
-        let theta = self.n * lam;
-        [rho * theta.sin(), self.rho0 - rho * theta.cos()]
+        self.forward_row((self.n * lam).fast_sin_cos(), self.rho(phi))
     }
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let dy = self.rho0 - y;
@@ -248,11 +266,11 @@ impl Poly {
         if phi.abs() <= 1e-10 {
             return [self.el.a * lam, -self.m0];
         }
-        let s = phi.sin();
+        let (s, c) = phi.fast_sin_cos();
         // ν·cot φ: the radius of the parallel's cone, over a.
-        let ms = self.el.m(phi) / s;
-        let e = lam * s;
-        [self.el.a * ms * e.sin(), self.m.arc(phi) - self.m0 + self.el.a * ms * (1.0 - e.cos())]
+        let ms = c / ((1.0 - self.el.e2 * s * s).sqrt() * s);
+        let (se, ce) = (lam * s).fast_sin_cos();
+        [self.el.a * ms * se, self.m.arc(phi) - self.m0 + self.el.a * ms * (1.0 - ce)]
     }
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         // Snyder 18-17 (in units of a), Newton's method on φ.
