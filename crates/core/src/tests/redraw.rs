@@ -1775,24 +1775,37 @@ fn fractional_dpr_pan_reuses_roads_and_patterned_fills_below_symbols() {
         r.add_image("stripes", &png, 1., false).unwrap();
         r
     };
-    let mut r = make();
-    let mut reference = make();
-    let size = r.transform.world_size * initial.pixel_ratio;
-    for (i, [dx, dy]) in [[0, 0], [5, 1], [19, 7], [-12, -8], [0, 0]].into_iter().enumerate() {
-        let v = View { center: [dx as f64 * 360. / size, tile::mercator_lat(0.5 + dy as f64 / size)], ..initial };
-        r.set_pixel_pan(v, initial.center, [dx, dy]);
-        reference.set_pixel_pan(v, initial.center, [dx, dy]);
-        reference.pan_background = None;
-        assert_eq!(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()), i >= 2);
-        let time = Some(i as f64 * 16.);
-        let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
-        let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
-        assert_eq!(pending, fading);
-        assert!(pixels == expected, "pan step {i}");
-        if i >= 2 {
-            let bg = &r.pan_background.as_ref().unwrap().pixels;
-            assert!(bg.contains(&[0, 0, 255, 255]));
-            assert!(bg.iter().any(|p| p[0] != p[1]));
+    for queryable in [false, true] {
+        let mut r = make();
+        let mut reference = make();
+        if queryable {
+            r.enable_feature_queries();
+            reference.enable_feature_queries();
+        }
+        let size = r.transform.world_size * initial.pixel_ratio;
+        for (i, [dx, dy]) in [[0, 0], [5, 1], [19, 7], [-12, -8], [0, 0]].into_iter().enumerate() {
+            let v = View { center: [dx as f64 * 360. / size, tile::mercator_lat(0.5 + dy as f64 / size)], ..initial };
+            r.set_pixel_pan(v, initial.center, [dx, dy]);
+            reference.set_pixel_pan(v, initial.center, [dx, dy]);
+            reference.pan_background = None;
+            assert_eq!(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()), i >= 2);
+            let time = Some(i as f64 * 16.);
+            let (pixels, pending) = r.render_frame_ms(0, time, 180.).unwrap();
+            let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
+            assert_eq!(pending, fading);
+            assert!(pixels == expected, "pan step {i}");
+            if queryable {
+                let hits = r.take_feature_index().unwrap();
+                let full = reference.take_feature_index().unwrap();
+                for req in [r#"{"bounds":[0,0,128,96]}"#, r#"{"bounds":[64,48,64,48]}"#, r#"{"bounds":[0,0,12,96]}"#] {
+                    assert_eq!(hits.query_json(req).unwrap(), full.query_json(req).unwrap(), "step {i}, {req}");
+                }
+            }
+            if i >= 2 {
+                let bg = &r.pan_background.as_ref().unwrap().pixels;
+                assert!(bg.contains(&[0, 0, 255, 255]));
+                assert!(bg.iter().any(|p| p[0] != p[1]));
+            }
         }
     }
 }
@@ -1877,12 +1890,14 @@ fn pixel_pan_draws_the_exact_view_if_no_pixels_can_be_reused() {
     };
     let lng = |x: f64| x * 360. / (512. * 512. * initial.pixel_ratio);
     let moved = View { center: [lng(5.3), 0.], ..initial };
-    // A line above a symbol, query records with any symbol, or a large image needs a full redraw.
+    // Geometry above a symbol or a large viewport prevents scrolling in either query mode.
     for (order, queries, width, snaps) in [
         ([0, 1], false, 128, true),
         ([1, 0], false, 128, false),
-        ([0, 1], true, 128, false),
+        ([0, 1], true, 128, true),
+        ([1, 0], true, 128, false),
         ([0, 1], false, 20_000, false),
+        ([0, 1], true, 20_000, false),
     ] {
         let [initial, moved] = [initial, moved].map(|v| View { width, zoom: 9., ..v });
         let make = || {
@@ -1958,9 +1973,8 @@ fn pixel_pan_keeps_the_background_when_a_new_tile_only_needs_glyphs() {
     }
 }
 
-#[test]
-fn progressive_pan_keeps_only_pixels_below_symbols() {
-    let view = |x: f64, y: f64| View {
+fn symbol_pan_view(x: f64, y: f64) -> View {
+    View {
         center: [x * 360.0 / 262144.0, tile::mercator_lat(0.5 + y / 262144.0)],
         zoom: 8.0,
         bearing: 0.0,
@@ -1969,7 +1983,10 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
         pixel_ratio: 2.0,
         margin: 0,
         tiled: false,
-    };
+    }
+}
+
+fn symbol_pan_renderer() -> Renderer {
     let style = serde_json::json!({
         "version": 8,
         "sources": {"points": {"type": "geojson", "data": {
@@ -1987,12 +2004,16 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
         ]
     })
     .to_string();
-    let make = || {
-        let mut r = Renderer::new(&style, view(0.0, 0.0)).unwrap();
-        let png = encode_png(&[255, 0, 0, 255].repeat(64), 8, 8).unwrap();
-        r.add_image("pin", &png, 1.0, false).unwrap();
-        r
-    };
+    let mut r = Renderer::new(&style, symbol_pan_view(0.0, 0.0)).unwrap();
+    let png = encode_png(&[255, 0, 0, 255].repeat(64), 8, 8).unwrap();
+    r.add_image("pin", &png, 1.0, false).unwrap();
+    r
+}
+
+#[test]
+fn progressive_pan_keeps_only_pixels_below_symbols() {
+    let view = symbol_pan_view;
+    let make = symbol_pan_renderer;
     let mut r = make();
     let mut reference = make();
     let mut reused = 0;
@@ -2053,6 +2074,48 @@ fn progressive_pan_keeps_only_pixels_below_symbols() {
     r.render_frame_ms(0, Some(0.), 180.).unwrap();
     r.set_view(view(2., 0.));
     assert!(r.pan_background.is_none());
+}
+
+#[test]
+fn queryable_pixel_pan_rebuilds_hits_across_tile_boundaries() {
+    let view = symbol_pan_view;
+    let make = symbol_pan_renderer;
+    // Direct pans also index the overlap. An older displayed frame keeps
+    // its own hits while the new view crosses a tile boundary and returns.
+    let mut reference = make();
+    reference.enable_feature_queries();
+    let mut r = make();
+    r.enable_feature_queries();
+    let origin = view(0., 0.).center;
+    let mut first = None;
+    let mut reused = 0;
+    let at_center = r#"{"bounds":[64,48,64,48]}"#;
+    for (i, x) in [0, 4, 12, 48, 90, 124, 132, 138, 124, 72, 19, 0].into_iter().enumerate() {
+        let v = view(x as f64, 0.);
+        for renderer in [&mut r, &mut reference] {
+            renderer.set_pixel_pan(v, origin, [x, 0]);
+        }
+        reference.pan_background = None;
+        reused += usize::from(r.pan_background.as_ref().is_some_and(|b| !b.pixels.is_empty()));
+        let time = Some(i as f64 * 16.);
+        let (actual, pending) = r.render_frame_ms(0, time, 180.).unwrap();
+        let (expected, fading) = reference.render_frame_ms(0, time, 180.).unwrap();
+        assert!(actual == expected, "pixels at {x}");
+        assert_eq!(pending, fading);
+        assert!(r.retained_frame.is_none());
+        let hits = r.take_feature_index().unwrap();
+        let full = reference.take_feature_index().unwrap();
+        for req in [at_center, r#"{"bounds":[0,0,128,96]}"#, r#"{"bounds":[0,0,8,96]}"#] {
+            assert_eq!(hits.query_json(req).unwrap(), full.query_json(req).unwrap(), "step {i}, {req}");
+        }
+        if i == 0 {
+            let saved = hits.query_json(at_center).unwrap();
+            first = Some((hits, saved));
+        } else if let Some((previous, saved)) = &first {
+            assert_eq!(&previous.query_json(at_center).unwrap(), saved);
+        }
+    }
+    assert!(reused >= 6);
 }
 
 #[test]
