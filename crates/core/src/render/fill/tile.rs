@@ -1,0 +1,342 @@
+//! One tile of a fill layer: where its polygons go on the screen, and which are off it.
+
+use super::{FillBucket, FillPolygon, clip_globe_rings, extend_from_crs, extend_screen};
+use crate::render::{
+    BEND_PX, Ctx, EXTENT, GeomType, Granularity, HashMap, PROJECTED_SEGMENT, Rc, RenderTile, SMOOTH_BUFFER, Split,
+    TileClipInv, TileFeatures, TileScreenQuad, TileSmooth, Transform, bounds_overlap, classify_ring_indices, mvt,
+    pattern,
+};
+use crate::reproject::Warp;
+
+/// Cap cached `edge_triangles` vertices + indices per fill bucket (~0.5 MiB worst case).
+const EDGE_CACHE_MAX_ELEMENTS: usize = 65_536;
+
+pub(super) type EdgeCacheKey = (usize, i32, [u64; 2]);
+pub(super) type EdgeMesh = (Vec<[f64; 2]>, Vec<usize>);
+
+/// Single-camera cache of `edge_triangles` meshes on a `FillBucket`.
+/// Shifted when the camera only moves (`Warp::moved_from`), and cleared on any other change of
+/// `Warp::screen_key`, so that pan/zoom never grows memory.
+#[derive(Default)]
+pub(super) struct EdgeCache {
+    screen_key: u64,
+    elements: usize,
+    pub(super) entries: HashMap<EdgeCacheKey, EdgeMesh>,
+    /// Of the camera of `screen_key`.
+    frame: Option<crate::reproject::ScreenFrame>,
+}
+
+impl EdgeCache {
+    /// Follow a camera that moved by `d` pixels. `fill-translate` can change in tile units meanwhile.
+    fn shift(&mut self, d: [f64; 2], tr_key: [u64; 2]) {
+        self.entries.retain(|k, _| k.2 == tr_key);
+        self.elements = 0;
+        for (points, triangles) in self.entries.values_mut() {
+            self.elements += points.len() + triangles.len();
+            for p in points {
+                *p = [p[0] + d[0], p[1] + d[1]];
+            }
+        }
+    }
+
+    pub(super) fn sync_camera(&mut self, warp: &crate::reproject::Warp, tr_key: [u64; 2]) {
+        let sk = warp.screen_key();
+        if self.screen_key == sk {
+            return;
+        }
+        self.frame = match self.frame.as_ref().and_then(|f| warp.moved_from(f)) {
+            Some((d, frame)) => {
+                self.shift(d, tr_key);
+                Some(frame)
+            }
+            None => {
+                self.entries.clear();
+                self.elements = 0;
+                warp.screen_frame()
+            }
+        };
+        self.screen_key = sk;
+    }
+
+    /// The mesh of `key`, built if it is new. One that does not fit the cache is left in `spare`.
+    pub(super) fn mesh<'b>(
+        &'b mut self,
+        key: EdgeCacheKey,
+        spare: &'b mut Option<EdgeMesh>,
+        build: impl FnOnce() -> EdgeMesh,
+    ) -> &'b EdgeMesh {
+        if !self.entries.contains_key(&key) {
+            let mesh = build();
+            let cost = mesh.0.len() + mesh.1.len();
+            if self.elements + cost > EDGE_CACHE_MAX_ELEMENTS {
+                return spare.insert(mesh);
+            }
+            self.elements += cost;
+            self.entries.insert(key, mesh);
+        }
+        &self.entries[&key]
+    }
+}
+
+/// The interior and outline must cull the same polygons in the same order when
+/// the outline borrows projected ring vertices from the interior pass.
+pub(super) struct FillProjection<'a> {
+    transform: &'a Transform,
+    smoothness: TileSmooth,
+    quad: Option<TileScreenQuad>,
+    flat_pad: f64,
+    /// `Warp::world_range`.
+    pub(super) clip_z0: Option<[f64; 2]>,
+    /// `padded_world_range`.
+    pub(super) clip_tris: Option<[f64; 2]>,
+    pub(super) pure_globe_untranslated: bool,
+    /// `fill-translate` in tile units.
+    shift: [f64; 2],
+}
+
+impl<'a> FillProjection<'a> {
+    fn new(ctx: &Ctx<'a>, tile: &RenderTile, tr: [f64; 2]) -> Self {
+        let transform = ctx.transform;
+        let warp = transform.warp();
+        let untranslated = tr == [0.0, 0.0];
+        let globe = warp.filter(|w| w.is_globe());
+        let clip_z0 = warp.and_then(|w| w.world_range(tile));
+        let shift = tr.map(|v| v * EXTENT / ctx.tile_px(tile));
+        let (smoothness, quad) =
+            if (untranslated || globe.is_none()) && clip_z0.is_none() && warp.is_some_and(|w| w.bounded_aspect()) {
+                let (smoothness, quad) = ctx.tile_smooth_entry(tile);
+                (smoothness, if untranslated { quad } else { quad.map(|q| q.shifted(shift)) })
+            } else {
+                (TileSmooth::Rough, None)
+            };
+        let flat_pad = if smoothness == TileSmooth::Flat {
+            let overzoom = 2f64.powf((transform.zoom - tile.overscaled_z as f64).max(0.0));
+            1.0 + overzoom * transform.pixel_ratio * BEND_PX
+        } else {
+            1.0
+        };
+        Self {
+            transform,
+            smoothness,
+            quad,
+            flat_pad,
+            clip_z0,
+            clip_tris: padded_world_range(ctx, tile),
+            shift,
+            pure_globe_untranslated: untranslated && globe.is_some_and(|w| w.globeness() >= 0.9999),
+        }
+    }
+
+    /// The tile's approximation is valid only within its sampled buffer.
+    fn is_smooth(&self, polygon: &FillPolygon) -> bool {
+        let near = |k: usize| {
+            f64::from(polygon.bounds[k]) + self.shift[k] >= -SMOOTH_BUFFER
+                && f64::from(polygon.bounds[k + 2]) + self.shift[k] <= EXTENT + SMOOTH_BUFFER
+        };
+        self.smoothness != TileSmooth::Rough && !polygon.edge && near(0) && near(1)
+    }
+
+    /// Whether the polygon is cut and triangulated on screen. Its bucket checked `rings` without
+    /// `fill-translate`, and they can hold what the tile's buffer repeats of the world.
+    fn on_edge(&self, polygon: &FillPolygon) -> bool {
+        let repeats = |[lo, hi]: [f64; 2]| f64::from(polygon.bounds[0]) < lo || f64::from(polygon.bounds[2]) > hi;
+        polygon.edge || polygon.rings && (self.shift != [0.0; 2] || self.clip_tris.is_some_and(repeats))
+    }
+
+    fn off_screen(
+        &self,
+        polygon: &FillPolygon,
+        smooth: bool,
+        to_screen: &impl Fn([f64; 2]) -> [f64; 2],
+        clip: [usize; 4],
+    ) -> bool {
+        if !self.transform.is_projected() {
+            return polygon.off_screen(to_screen, clip, self.transform.bearing_rad == 0.);
+        }
+        if !smooth || self.smoothness != TileSmooth::Flat {
+            return false;
+        }
+        match &self.quad {
+            Some(q) => polygon.off_screen_padded(&|p| q.eval(p), clip, self.flat_pad),
+            None => polygon.off_screen_padded(to_screen, clip, self.flat_pad),
+        }
+    }
+}
+
+/// What the interiors and the outlines of a tile share.
+pub(super) struct FillTile<'a, F> {
+    pub(super) tf: &'a TileFeatures<'a>,
+    pub(super) bucket: Rc<FillBucket>,
+    pub(super) projection: FillProjection<'a>,
+    /// Including `fill-translate`.
+    pub(super) to_world: F,
+    /// `FillBucket::crs_warp`.
+    pub(super) crs_warp: Option<&'a Warp>,
+    /// The clip, if it leaves out what other tiles cover.
+    pub(super) rect: Option<[usize; 4]>,
+    /// Polygons outside this area are off the screen, in tile units (flat Mercator only).
+    area: Option<[f32; 4]>,
+    pub(super) pattern: Option<pattern::TilePattern>,
+}
+
+/// A polygon of a tile.
+#[derive(Clone, Copy)]
+pub(super) struct FillShape<'b> {
+    pub(super) polygon: &'b FillPolygon,
+    pub(super) points: &'b [[f64; 2]],
+    pub(super) ring_lens: &'b [usize],
+    /// `FillProjection::is_smooth` and `on_edge`.
+    pub(super) smooth: bool,
+    pub(super) edge: bool,
+}
+
+impl<'b> FillShape<'b> {
+    /// The points of the rings. Subdivision appends those that only interior triangles use.
+    pub(super) fn ring_points(&self) -> &'b [[f64; 2]] {
+        &self.points[..self.ring_lens.iter().sum()]
+    }
+
+    /// Whether the projected rings bound the polygon.
+    pub(super) fn rings(&self) -> bool {
+        self.polygon.rings && !self.edge
+    }
+}
+
+/// `clip` restricts the polygons, and `rect` the pixels.
+pub(super) fn fill_tile<'a>(
+    ctx: &'a Ctx<'a>,
+    tf: &'a TileFeatures<'a>,
+    bucket: Rc<FillBucket>,
+    tr: [f64; 2],
+    clip: [usize; 4],
+    rect: Option<[usize; 4]>,
+    pattern: Option<pattern::TilePattern>,
+) -> FillTile<'a, impl Fn([f64; 2]) -> [f64; 2]> {
+    let world = ctx.tile_to_world(&tf.tile);
+    let to_world = move |p| {
+        let w = world(p);
+        [w[0] + tr[0], w[1] + tr[1]]
+    };
+    let area = if ctx.transform.is_projected() {
+        None
+    } else {
+        TileClipInv::new(&|p| ctx.transform.world_to_screen(to_world(p)), clip).and_then(|inv| inv.padded(2.0))
+    };
+    let crs_warp = bucket.crs_warp(ctx, &tf.tile, tr);
+    let projection = FillProjection::new(ctx, &tf.tile, tr);
+    FillTile { tf, bucket, projection, to_world, crs_warp, rect, area, pattern }
+}
+
+impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
+    #[inline]
+    pub(super) fn to_screen(&self, p: [f64; 2]) -> [f64; 2] {
+        self.projection.transform.world_to_screen((self.to_world)(p))
+    }
+
+    /// Whether `area` rules out all of the polygons.
+    pub(super) fn all_outside(&self, polygons: std::ops::Range<usize>) -> bool {
+        self.area.is_some_and(|area| !self.bucket.polygons[polygons].iter().any(|p| bounds_overlap(p.bounds, area)))
+    }
+
+    /// A polygon of the bucket, unless its bounds are off the screen.
+    #[inline]
+    pub(super) fn shape(&self, i: usize, clip: [usize; 4]) -> Option<FillShape<'_>> {
+        let bucket = &*self.bucket;
+        let polygon = &bucket.polygons[i];
+        let smooth = self.projection.is_smooth(polygon);
+        let off_screen = match self.area {
+            Some(area) => !bounds_overlap(polygon.bounds, area),
+            None => self.projection.off_screen(polygon, smooth, &|p| self.to_screen(p), clip),
+        };
+        (!off_screen).then(|| FillShape {
+            polygon,
+            points: &bucket.points[polygon.points.clone()],
+            ring_lens: &bucket.ring_lens[polygon.ring_lens.clone()],
+            smooth,
+            edge: self.projection.on_edge(polygon),
+        })
+    }
+
+    /// The screen positions of the first `n` points of a polygon.
+    #[inline]
+    pub(super) fn project(&self, shape: &FillShape, n: usize, screen: &mut Vec<[f64; 2]>) {
+        let points = &shape.points[..n];
+        screen.clear();
+        if let Some(q) = &self.projection.quad
+            && shape.smooth
+        {
+            screen.extend(points.iter().map(|&p| q.eval(p)));
+        } else if let Some(warp) = self.crs_warp.filter(|_| !shape.edge) {
+            extend_from_crs(screen, warp, self.bucket.polygon_crs(shape.polygon, n));
+        } else {
+            extend_screen(screen, self.projection.transform, points, &self.to_world, |p| self.to_screen(p));
+        }
+    }
+}
+
+/// `Warp::world_range` for fills, whose two ends overlap by half a pixel in a projected view: their
+/// curved edges are divided at different points, which would leave gaps between them.
+fn padded_world_range(ctx: &Ctx, tile: &RenderTile) -> Option<[f64; 2]> {
+    let warp = ctx.transform.warp()?;
+    let pad = if warp.is_globe() { 0.0 } else { 0.5 * EXTENT / ctx.tile_px(tile) };
+    warp.world_range(tile).map(|[lo, hi]| [lo - pad, hi + pad])
+}
+
+/// An `edge` polygon's rings projected along the edge of the map, in output device pixels, and their
+/// triangles.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn edge_triangles(
+    ctx: &Ctx,
+    to_world: impl Fn([f64; 2]) -> [f64; 2],
+    tf: &TileFeatures,
+    warp: &crate::reproject::Warp,
+    points: &[[f64; 2]],
+    ring_lens: &[usize],
+    earcut: &mut earcut::Earcut<f64>,
+    holes: &mut Vec<usize>,
+    indices: &mut Vec<usize>,
+) -> (Vec<[f64; 2]>, Vec<usize>) {
+    let ws = ctx.transform.world_size;
+    let mut start = 0;
+    let mut rings: Vec<Vec<[f64; 2]>> = ring_lens
+        .iter()
+        .map(|&len| {
+            let ring = &points[start..start + len];
+            start += len;
+            ring.iter().map(|&p| to_world(p).map(|v| v / ws)).collect()
+        })
+        .collect();
+    if let Some([lo, hi]) = padded_world_range(ctx, &tf.tile).map(|r| r.map(|x| x / EXTENT + tf.tile.wrap as f64))
+        && rings.iter().flatten().any(|p| p[0] < lo || p[0] > hi)
+    {
+        rings = if warp.is_globe() {
+            clip_globe_rings(&rings, lo, hi)
+        } else {
+            mvt::clip_axis(&rings, GeomType::Polygon, lo, hi, 0)
+        };
+    }
+    // As densified in the bucket: the union in `project_screen` merges collinear points again,
+    // and an edge with both ends off the map would lose what is on it in between.
+    let tile = EXTENT * (1u64 << tf.tile.canonical.z) as f64;
+    let split = if warp.is_globe() {
+        Split::Grid { cell: Granularity::Fill.cell(tf.tile.canonical.z) / tile, unit: 1.0 / tile }
+    } else {
+        Split::Even(PROJECTED_SEGMENT / tile)
+    };
+    let rings = warp.project_screen(GeomType::Polygon, rings, split);
+    let (mut points, mut triangles) = (Vec::new(), Vec::new());
+    for polygon in classify_ring_indices(&rings, usize::MAX) {
+        let base = points.len();
+        holes.clear();
+        for (i, j) in polygon.into_iter().enumerate() {
+            if i > 0 {
+                holes.push(points.len() - base);
+            }
+            points.extend_from_slice(&rings[j]);
+        }
+        indices.clear();
+        earcut.earcut_slice(&points[base..], holes, indices);
+        triangles.extend(indices.iter().map(|&i| base + i));
+    }
+    (points, triangles)
+}
