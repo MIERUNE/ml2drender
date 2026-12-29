@@ -50,7 +50,10 @@ impl Renderer {
         for src in self.sources.values_mut() {
             // Existing constant-paint fill and line buckets can lack individual feature IDs.
             src.clear_buckets();
-            if !src.all_layers && retain_properties(&mut src.requirements) {
+            if !src.all_layers()
+                && let Some(req) = src.requirements_mut()
+                && retain_properties(req)
+            {
                 src.clear_tiles();
                 self.glyphs.invalidate_plan();
             }

@@ -49,11 +49,11 @@ fn glyph_preview_reuses_geometry_but_does_not_cache_partial_labels() {
     // While a sprite is missing, even non-symbol layers may depend on
     // incomplete image lookups. Keep their preview buckets temporary.
     r.render_frame(0, None).unwrap();
-    assert!(r.sources["g"].buckets.borrow().values().all(|b| b.borrow().is_empty()));
+    assert!(r.sources["g"].buckets().unwrap().borrow().values().all(|b| b.borrow().is_empty()));
     r.provide("/sheet.json", Some(b"{}"));
     r.provide("/sheet.png", Some(&encode_png(&[255; 4], 1, 1).unwrap()));
     let geometry = |r: &Renderer| {
-        let cache = r.sources["g"].buckets.borrow();
+        let cache = r.sources["g"].buckets().unwrap().borrow();
         let buckets = cache.values().next().unwrap().borrow();
         assert_eq!(buckets.len(), 1);
         let (key, bucket) = buckets.iter().next().unwrap();
@@ -70,7 +70,7 @@ fn glyph_preview_reuses_geometry_but_does_not_cache_partial_labels() {
     r.provide("/Test Font/0-255", None);
     assert!(r.needs().is_empty());
     r.render_frame(0, None).unwrap();
-    let cache = r.sources["g"].buckets.borrow();
+    let cache = r.sources["g"].buckets().unwrap().borrow();
     let buckets = cache.values().next().unwrap().borrow();
     assert!(buckets.values().any(|b| Rc::ptr_eq(&before, b)));
     assert!(buckets.keys().any(|k| matches!(k, render::BucketKey::Symbol { .. })));

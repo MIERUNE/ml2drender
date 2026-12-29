@@ -24,9 +24,10 @@ impl Source {
     // when the edit needs them. The host can satisfy needs() from its tile cache.
     fn include_layer_inputs(&mut self, layer: &style::Layer, queries: bool) -> bool {
         let Some(name) = layer.source_layer() else { return false };
-        if self.kind != SourceKind::Vector || self.all_layers {
+        if self.all_layers() {
             return false;
         }
+        let Some(requirements) = self.requirements_mut() else { return false };
         let queryable = crate::query::supports_layer(layer.layer_type());
         let mut extra = if queries && queryable { PropertyKeys::All } else { PropertyKeys::for_layers([&layer.spec]) };
         if let Some(filter) = &layer.source_filter {
@@ -35,18 +36,17 @@ impl Source {
         if let (PropertyKeys::Known(keys), Some(id)) = (&mut extra, &layer.promote_id) {
             keys.extend([id.clone(), "cluster".into(), "cluster_id".into()]);
         }
-        let old = self.requirements.get(name);
+        let old = requirements.get(name);
         let more_keys = old.is_none_or(|req| !crate::property_keys_cover(&req.keys, &extra));
         let more_zoom = old.is_none_or(|req| req.max_zoom < layer.max_zoom());
         if !more_keys && !more_zoom && (!queryable || old.is_some_and(|r| r.queryable)) {
             return false;
         }
-        let req =
-            Rc::make_mut(&mut self.requirements).entry(name.to_owned()).or_insert_with(|| crate::LayerRequirements {
-                keys: PropertyKeys::Known(Default::default()),
-                max_zoom: f64::NEG_INFINITY,
-                queryable,
-            });
+        let req = Rc::make_mut(requirements).entry(name.to_owned()).or_insert_with(|| crate::LayerRequirements {
+            keys: PropertyKeys::Known(Default::default()),
+            max_zoom: f64::NEG_INFINITY,
+            queryable,
+        });
         req.queryable |= queryable;
         if more_keys {
             match (&mut req.keys, extra) {
@@ -512,32 +512,7 @@ impl Renderer {
 
     fn commit_geojson(&mut self, id: &str, update: super::geojson::Update) {
         let source = self.sources.get_mut(id).unwrap();
-        let Data::GeoJson { index, .. } = &mut source.data else { unreachable!() };
-        let index = Rc::make_mut(index);
-        let dirty = index.commit_update(update);
-        let mut patched: Vec<(crate::TileId, usize)> = Vec::new();
-        let mut all_dirty = dirty.had_removals()
-            || dirty.changed_rows().is_empty()
-            || dirty.changed_rows().len() > super::MAX_DIRTY_CHANGES;
-        let vector_layers = source.vector_layers.get_mut();
-        let tile_rows = source.geojson_tile_rows.get_mut();
-        vector_layers.retain(|&(_, t, _), layers| {
-            if !dirty.touches(t) {
-                return true;
-            }
-            if !all_dirty
-                && let Some(ordinals) = tile_rows.get(&t)
-                && let super::VectorLayers::Ready(arc) = layers
-                && let Some(layer) = std::sync::Arc::make_mut(arc).first_mut()
-                && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
-            {
-                return true;
-            }
-            tile_rows.remove(&t);
-            all_dirty = true;
-            false
-        });
-        source.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
+        let (dirty, patched, all_dirty) = source.apply_geojson_update(update, super::MAX_DIRTY_CHANGES);
         if self.has_labels_from(|source| source == id) {
             self.glyphs.clear_requests();
         }
@@ -803,8 +778,9 @@ mod tests {
             r.set_view(view(x));
             r.render().unwrap();
         }
-        let unchanged = r.sources["s"].vector_layers.borrow()[&(id(6), id(6), false)].clone();
-        let mesh = r.sources["s"].buckets.borrow().iter().find(|((_, t, _), _)| *t == id(6)).unwrap().1.clone();
+        let unchanged = r.sources["s"].vector_layers().unwrap().borrow()[&(id(6), id(6), false)].clone();
+        let mesh =
+            r.sources["s"].buckets().unwrap().borrow().iter().find(|((_, t, _), _)| *t == id(6)).unwrap().1.clone();
         r.set_feature_states_json(Some(r#"[{"source":"s","id":1,"state":{"visible":true}}]"#)).unwrap();
         let rev = r.feature_state.revision();
         let replacement = point(1, -22.5, "blue");
@@ -815,10 +791,10 @@ mod tests {
         assert!(Rc::ptr_eq(&r.style, &compiled.style));
         let src = &r.sources["s"];
         for x in [1, 3] {
-            assert!(!src.vector_layers.borrow().contains_key(&(id(x), id(x), false)));
+            assert!(!src.vector_layers().unwrap().borrow().contains_key(&(id(x), id(x), false)));
         }
-        assert!(unchanged.shares_storage(&src.vector_layers.borrow()[&(id(6), id(6), false)]));
-        assert!(src.buckets.borrow().values().any(|v| Rc::ptr_eq(&mesh, v)));
+        assert!(unchanged.shares_storage(&src.vector_layers().unwrap().borrow()[&(id(6), id(6), false)]));
+        assert!(src.buckets().unwrap().borrow().values().any(|v| Rc::ptr_eq(&mesh, v)));
         for x in [1, 3, 6] {
             r.set_view(view(x));
             let image = r.render().unwrap();
@@ -983,7 +959,18 @@ mod tests {
         let mut r = Renderer::from_style(&compiled, view);
         let red = r.render().unwrap();
         let bucket = |r: &Renderer| {
-            r.sources["s"].buckets.borrow().values().next().unwrap().borrow().values().next().unwrap().clone()
+            r.sources["s"]
+                .buckets()
+                .unwrap()
+                .borrow()
+                .values()
+                .next()
+                .unwrap()
+                .borrow()
+                .values()
+                .next()
+                .unwrap()
+                .clone()
         };
         let mesh = bucket(&r);
         r.set_global_state_json(Some(r#"{"ink":"lime"}"#)).unwrap();
@@ -1047,7 +1034,7 @@ mod tests {
         let original = r.render().unwrap();
         let meshes = |r: &Renderer| {
             let mut out = Vec::new();
-            for tile in r.sources["s"].buckets.borrow().values() {
+            for tile in r.sources["s"].buckets().unwrap().borrow().values() {
                 for bucket in tile.borrow().values() {
                     out.push(bucket.clone());
                 }
@@ -1128,7 +1115,7 @@ mod tests {
         let group = |r: &Renderer, i: usize| r.style.layers[i].layout_group_index();
         assert_eq!(group(&r, 0), group(&r, 1));
         let line = |r: &Renderer| {
-            let cache = r.sources["s"].buckets.borrow();
+            let cache = r.sources["s"].buckets().unwrap().borrow();
             cache
                 .values()
                 .find_map(|b| {
@@ -1167,7 +1154,13 @@ mod tests {
         let mut r = Renderer::new(&doc.to_string(), view).unwrap();
         let original = r.render().unwrap();
         let fill = |r: &Renderer| {
-            r.sources["s"].buckets.borrow().values().find_map(|tile| tile.borrow().values().next().cloned()).unwrap()
+            r.sources["s"]
+                .buckets()
+                .unwrap()
+                .borrow()
+                .values()
+                .find_map(|tile| tile.borrow().values().next().cloned())
+                .unwrap()
         };
         let batch = |r: &Renderer, i: usize| r.style.layers[i].filter_batch.as_ref().unwrap().clone();
         let (mesh, fills, lines) = (fill(&r), batch(&r, 1), batch(&r, 2));
@@ -1214,7 +1207,7 @@ mod tests {
         let original = r.render().unwrap();
         let mesh = |r: &Renderer, i: usize| {
             let group = r.style.layers[i].layout_group_index();
-            let cache = r.sources["s"].buckets.borrow();
+            let cache = r.sources["s"].buckets().unwrap().borrow();
             cache
                 .values()
                 .find_map(|b| b.borrow().iter().find_map(|(k, v)| (k.layout_group() == group).then(|| Rc::clone(v))))

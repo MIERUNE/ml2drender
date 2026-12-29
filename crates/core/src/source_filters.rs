@@ -288,11 +288,11 @@ mod tests {
         }
         let mut r = Renderer::new(&style.to_string(), VIEW).unwrap();
         assert!(matches!(r.sources["s"].data, Data::Tiled(_)));
-        let keys = &r.sources["s"].requirements["places"].keys;
+        let keys = &r.sources["s"].requirements().unwrap()["places"].keys;
         assert!(["class", "start", "end"].iter().all(|key| keys.contains(key)));
         let layer = json!({"id":"water","type":"fill","source":"s","source-layer":"water"});
         r.apply_layer_edits([LayerEdit::add_layer(layer, None)]).unwrap();
-        let keys = &r.sources["s"].requirements["water"].keys;
+        let keys = &r.sources["s"].requirements().unwrap()["water"].keys;
         assert!(keys.contains("start") && keys.contains("end"));
     }
 

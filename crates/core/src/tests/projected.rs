@@ -70,7 +70,7 @@ fn projected_symbol_cache_tracks_output_density_when_the_picture_is_downscaled()
     let img = r.render_frame(0, None).unwrap().0;
     assert!(img.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
     let mut found = false;
-    for buckets in r.sources["g"].buckets.borrow().values() {
+    for buckets in r.sources["g"].buckets().unwrap().borrow().values() {
         for key in buckets.borrow().keys() {
             if let render::BucketKey::Symbol { pixel_ratio, .. } = key {
                 found = true;
@@ -271,7 +271,8 @@ fn projected_geometry_is_released_after_the_last_shared_layer() {
     let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
     r.set_projected_view(&view).unwrap();
     assert!(r.needs().is_empty());
-    let count = |r: &Renderer| r.sources["g"].buckets.borrow().values().map(|b| b.borrow().len()).sum::<usize>();
+    let count =
+        |r: &Renderer| r.sources["g"].buckets().unwrap().borrow().values().map(|b| b.borrow().len()).sum::<usize>();
     let expected = r.render().unwrap();
     assert!(count(&r) >= 2);
     r.set_keep_buckets(false);
@@ -373,7 +374,8 @@ fn changing_projections_keep_only_geometry_drawn_again() {
             .sources
             .values()
             .flat_map(|s| {
-                s.buckets
+                s.buckets()
+                    .unwrap()
                     .borrow()
                     .values()
                     .flat_map(|b| b.borrow().keys().copied().collect::<Vec<_>>())

@@ -158,7 +158,7 @@ fn globe_zoom_releases_previous_camera_geometry() {
         assert!(fresh.needs().is_empty());
         assert!(pixels == fresh.render().unwrap());
         let mut count = [0; 3];
-        for buckets in r.sources["g"].buckets.borrow().values() {
+        for buckets in r.sources["g"].buckets().unwrap().borrow().values() {
             for (key, bucket) in buckets.borrow().iter() {
                 count[match key {
                     BucketKey::Geometry { .. } | BucketKey::Globe { .. } => 0,
@@ -212,7 +212,7 @@ fn globe_cameras_share_buckets_inside_the_horizon() {
         ..View::tile(0, 0, 0, 512)
     };
     let shared = |r: &Renderer| {
-        let cache = r.sources["g"].buckets.borrow();
+        let cache = r.sources["g"].buckets().unwrap().borrow();
         cache.values().any(|b| b.borrow().keys().any(|k| matches!(k, BucketKey::Globe { .. })))
     };
     let mut r = Renderer::new(&style, view(4., 10., 20., 0.)).unwrap();

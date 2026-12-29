@@ -25,7 +25,7 @@ pub(crate) fn is_type(name: &str) -> bool {
 }
 
 mod updates;
-pub(super) use updates::Update;
+pub(super) use updates::{Dirty, Update};
 
 pub const EXTENT: f64 = 8192.0;
 pub const CLIP_START: &str = "geojsonvt_clip_start";

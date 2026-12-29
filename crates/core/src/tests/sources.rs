@@ -194,9 +194,12 @@ fn overzoom_keeps_shared_layers_and_exports() {
         });
         let mut r = Renderer::new(&style.to_string(), View::tile(2, 1, 1, tile_size)).unwrap();
         let src = r.sources.get_mut("s").unwrap();
-        src.all_layers = export;
+        src.set_all_layers(export);
         let data = ["land", "roads"].map(|name| mvt::Layer { name: name.into(), extent: 4096, features: vec![] });
-        src.tiles.insert(TileId { z: 1, x: 0, y: 0 }, Some(TileData::Vector(std::sync::Arc::new(data.into()))));
+        src.tiled_mut()
+            .unwrap()
+            .tiles
+            .insert(TileId { z: 1, x: 0, y: 0 }, Some(TileData::Vector(std::sync::Arc::new(data.into()))));
         let slice = r
             .tile_layers(&r.sources["s"])
             .into_iter()
@@ -242,6 +245,8 @@ fn overzoom_slices_are_shared_but_sources_and_children_are_distinct() {
         renderer
             .sources
             .get_mut(id)
+            .unwrap()
+            .tiled_mut()
             .unwrap()
             .tiles
             .insert(parent, Some(TileData::Vector(std::sync::Arc::new(vec![layer]))));
@@ -307,32 +312,32 @@ fn overzoom_evicts_children_without_refetching_their_parent() {
     }
     // Keep slices needed by overlapping renders until the oldest ticket advances.
     let src = &renderer.sources["s"];
-    assert!(src.slice_last_used.borrow().len() > MAX_CACHED_TILES);
+    assert!(src.slice_last_used().unwrap().borrow().len() > MAX_CACHED_TILES);
     renderer.render().unwrap();
     let src = &renderer.sources["s"];
-    assert_eq!(src.tiles.len(), 1);
-    assert!(src.vector_layers.borrow().len() <= MAX_CACHED_TILES);
-    assert!(src.buckets.borrow().len() <= MAX_CACHED_TILES);
-    assert!(!src.slice_last_used.borrow().keys().any(|(_, tile)| *tile == TileId { z: 2, x: 0, y: 0 }));
+    assert_eq!(src.tiles().unwrap().len(), 1);
+    assert!(src.vector_layers().unwrap().borrow().len() <= MAX_CACHED_TILES);
+    assert!(src.buckets().unwrap().borrow().len() <= MAX_CACHED_TILES);
+    assert!(!src.slice_last_used().unwrap().borrow().keys().any(|(_, tile)| *tile == TileId { z: 2, x: 0, y: 0 }));
     renderer.set_view(view(0));
     assert!(renderer.needs().is_empty());
     assert_eq!(renderer.render().unwrap(), first);
 
     // A single new slice must also evict the oldest unpinned child.
     let src = &renderer.sources["s"];
-    assert_eq!(src.slice_last_used.borrow().len(), MAX_CACHED_TILES);
-    assert!(src.vector_layers.borrow().len() <= MAX_CACHED_TILES);
-    assert!(src.buckets.borrow().len() <= MAX_CACHED_TILES);
+    assert_eq!(src.slice_last_used().unwrap().borrow().len(), MAX_CACHED_TILES);
+    assert!(src.vector_layers().unwrap().borrow().len() <= MAX_CACHED_TILES);
+    assert!(src.buckets().unwrap().borrow().len() <= MAX_CACHED_TILES);
 
     renderer.trim_tiles(true);
     let src = &renderer.sources["s"];
-    assert_eq!(src.tiles.len(), 1);
-    assert!(src.vector_layers.borrow().is_empty());
-    assert!(src.buckets.borrow().is_empty());
-    assert!(src.slice_last_used.borrow().is_empty());
+    assert_eq!(src.tiles().unwrap().len(), 1);
+    assert!(src.vector_layers().unwrap().borrow().is_empty());
+    assert!(src.buckets().unwrap().borrow().is_empty());
+    assert!(src.slice_last_used().unwrap().borrow().is_empty());
     assert_eq!(renderer.render().unwrap(), first);
     renderer.trim_tiles(false);
-    assert!(renderer.sources["s"].tiles.is_empty());
+    assert!(renderer.sources["s"].tiles().unwrap().is_empty());
     assert!(!renderer.needs().is_empty());
 }
 
@@ -610,8 +615,8 @@ fn compiled_style_keeps_requests_and_export_selection_independent() {
     assert_eq!(a.needs()[0].url, "/v");
     a.provide("/v", None);
     a.set_export_source(Some("v")).unwrap();
-    assert!(a.sources["v"].all_layers);
-    assert!(!b.sources["v"].all_layers);
+    assert!(a.sources["v"].all_layers());
+    assert!(!b.sources["v"].all_layers());
     assert_eq!(b.needs()[0].url, "/v");
     b.provide("/v", Some(br#"{"tiles":["/tiles/{z}/{x}/{y}"]}"#));
     assert_eq!(b.needs()[0].url, "/tiles/0/0/0");

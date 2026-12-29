@@ -34,7 +34,7 @@ impl Renderer {
                 let (resolved, fades) = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
                 let tiles: Vec<_> = resolved
                     .iter()
-                    .filter_map(|(_, id)| match src.tiles.get(id) {
+                    .filter_map(|(_, id)| match src.tile(id) {
                         Some(Some(TileData::Raster(tex))) => Some((*id, tex.as_ref())),
                         _ => None,
                     })
@@ -88,8 +88,9 @@ impl Renderer {
     /// Frees the buckets of a layout group once its last layer is drawn.
     pub(crate) fn release_buckets(src: &Source, layer: &style::Layer, ctx: &render::Ctx, rounded: bool) {
         use render::BucketKey;
+        let Some(buckets_map) = src.buckets() else { return };
         let key = BucketKey::geometry(layer, ctx);
-        for buckets in src.buckets.borrow().values() {
+        for buckets in buckets_map.borrow().values() {
             buckets.borrow_mut().retain(|k, _| match k {
                 BucketKey::Globe { layout, .. } => *layout != layer.bucket_id,
                 BucketKey::RoundedFill { layout, .. } if rounded => *layout != layer.bucket_id,
@@ -189,7 +190,7 @@ impl Renderer {
                     let prepared = labels.as_mut().and_then(|map| {
                         // Prepared features have no scaled geometry. Avoid cloning
                         // retained spatial inputs or mutable export data.
-                        if retain_labels && !dynamic && !src.all_layers && !layer.needs_geometry() {
+                        if retain_labels && !dynamic && !src.all_layers() && !layer.needs_geometry() {
                             let cached = map.entry((index, rt)).or_insert_with(|| builder.prepare_labels(&tf));
                             Some(cached.clone())
                         } else {
@@ -352,7 +353,7 @@ impl Renderer {
     pub(crate) fn has_raster(&self, src: &Source) -> bool {
         match &src.data {
             Data::Image { texture, .. } => matches!(texture, Some(Some(_))),
-            _ => self.resolve(src).0.iter().any(|(_, id)| matches!(src.tiles.get(id), Some(Some(TileData::Raster(_))))),
+            _ => self.resolve(src).0.iter().any(|(_, id)| matches!(src.tile(id), Some(Some(TileData::Raster(_))))),
         }
     }
 
@@ -408,7 +409,7 @@ impl Renderer {
         let masks = ctx.raster_masks(&resolved, w, h);
         let mut drawn = false;
         for (i, (rt, data_id)) in resolved.iter().enumerate() {
-            if let Some(Some(TileData::Raster(tex))) = src.tiles.get(data_id) {
+            if let Some(Some(TileData::Raster(tex))) = src.tile(data_id) {
                 drawn = true;
                 let fade = fades.get(data_id);
                 draw_quad(target, ctx, &Quad::tile(*rt), tex, params, masks.as_ref().map(|m| &m[i]), fade);
@@ -428,7 +429,7 @@ impl Renderer {
     ) -> Vec<Option<Rc<render::dem::DemTile>>> {
         let raw: Vec<Option<&Rc<render::dem::Dem>>> = resolved
             .iter()
-            .map(|(_, id)| match src.tiles.get(id) {
+            .map(|(_, id)| match src.tile(id) {
                 Some(Some(TileData::Dem(d))) => Some(d),
                 _ => None,
             })
@@ -459,7 +460,8 @@ impl Renderer {
                 let dem_key: source::DemTileKey =
                     (*data_id, neighbors.map(|entry| entry.map(|(_, id, _, _)| id)), identity, direct);
                 if self.keep_buckets
-                    && let Some((cached_key, cached)) = src.dem_tiles.borrow().get(&cache_key)
+                    && let Some(dem_tiles) = src.dem_tiles()
+                    && let Some((cached_key, cached)) = dem_tiles.borrow().get(&cache_key)
                     && *cached_key == dem_key
                 {
                     return Some(Rc::clone(cached));
@@ -471,8 +473,10 @@ impl Renderer {
                     }
                 }
                 let tile = Rc::new(render::dem::DemTile::new(dem));
-                if self.keep_buckets {
-                    src.dem_tiles.borrow_mut().insert(cache_key, (dem_key, Rc::clone(&tile)));
+                if self.keep_buckets
+                    && let Some(dem_tiles) = src.dem_tiles()
+                {
+                    dem_tiles.borrow_mut().insert(cache_key, (dem_key, Rc::clone(&tile)));
                 }
                 Some(tile)
             })

@@ -36,7 +36,7 @@ fn snapshots(r: &Renderer) -> (HashSet<((crate::tile::TileId, crate::tile::TileI
     let mut resident = HashSet::default();
     let mut size = 0;
     // The fixture has one source. Include both data and canonical tiles.
-    for (&tile, buckets) in r.sources["g"].buckets.borrow().iter() {
+    for (&tile, buckets) in r.sources["g"].buckets().unwrap().borrow().iter() {
         for (&key, bucket) in buckets.borrow().iter() {
             resident.insert((tile, key));
             size += render::cache_bytes(bucket.as_ref());
