@@ -1539,17 +1539,15 @@ impl Renderer {
                 }
                 if !used_delta {
                     if layer.layer_type() == &LayerType::Symbol {
-                        if let Some(si) = rf.placed.leaders[layer.layout_zoom_group_index()]
-                            && let Some(boxes) = rf.placed.queries.as_ref().and_then(|rows| rows.get(si))
-                        {
-                            let buckets = &rf.placed.layers[si].1;
-                            next_index.begin_layer(layer, viewport_clip);
-                            next_index.symbols(&ctx, (w, h), buckets, boxes, &|bi| {
-                                let (tile, layers, _) = resolved.layers.get(bi)?;
-                                debug_assert_eq!(*tile, buckets[bi].tile);
-                                self.source_layer(src, layer, layers.as_ref())
-                            });
-                        }
+                        self.index_symbols(
+                            &mut next_index,
+                            layer,
+                            &ctx,
+                            src,
+                            resolved,
+                            &rf.placed,
+                            ((w, h), viewport_clip),
+                        );
                     } else {
                         self.index_vector_layer(&mut next_index, layer, &ctx, src, resolved, (w, h));
                     }
