@@ -310,7 +310,7 @@ const map = attachMapCanvas(session, canvas, {
 Return the view you submitted last from `getView`. Without it, gestures start from the last displayed frame,
 which can still have the size from before a resize. Leave out `onViewChange` for a map without navigation.
 
-Set `pixelPan: true` in `attachMapCanvas` to reuse pixels during north-up Mercator drags and inertia.
+`attachMapCanvas` reuses pixels during north-up Mercator drags and inertia. Set `pixelPan: false` to turn this off.
 The application still receives the exact requested view. While moving, the displayed center can differ
 by up to half an output pixel per axis. Use the presented map for picking and projection. The controller
 redraws at the exact center when motion ends. If every symbol layer shown at the zoom is above the vector layers,
