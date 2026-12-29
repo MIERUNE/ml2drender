@@ -111,12 +111,62 @@ export function captureStyle(
   return owned;
 }
 
+/** Capture an immutable array whose length changed. Rows that survive in order are matched by
+ * reference, so adding or removing a few rows does not need a table of all IDs. */
+function captureResized(
+  value: readonly unknown[],
+  prevRaw: readonly unknown[],
+  previous: readonly unknown[],
+  immutable: WeakMap<object, unknown>,
+  identity?: 'id' | 'scope',
+): unknown[] {
+  const idOf = (item: unknown) => identity && item && typeof item === 'object' ? (item as Fields)[identity] : undefined;
+  const out: unknown[] = new Array(value.length);
+  const skipped: unknown[] = [];
+  let byId: Map<unknown, unknown> | undefined;
+  let next = 0;
+  let search = true;
+  for (let i = 0; i < value.length; i++) {
+    const raw = value[i] ?? null;
+    if (next < prevRaw.length && raw === (prevRaw[next] ?? null)) {
+      out[i] = previous[next++];
+      continue;
+    }
+    const id = idOf(raw);
+    if (next < previous.length && id !== undefined && id === idOf(previous[next])) {
+      out[i] = capture(raw, previous[next++], immutable);
+      continue;
+    }
+    // Look past removed rows. After one miss, leave the rest to the ID table.
+    if (search && next < prevRaw.length) {
+      const found = prevRaw.indexOf(raw, next);
+      if (found >= 0) {
+        while (next < found) skipped.push(previous[next++]);
+        out[i] = previous[next++];
+        continue;
+      }
+      search = false;
+    }
+    if (id !== undefined && !byId) {
+      byId = new Map(skipped.map(item => [idOf(item), item]));
+      for (let j = next; j < previous.length; j++) byId.set(idOf(previous[j]), previous[j]);
+    }
+    out[i] = capture(raw, id === undefined ? previous[i] : byId!.get(id), immutable);
+  }
+  return out;
+}
+
 function captureObject(value: object, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
   if (Array.isArray(value)) {
     const previous = Array.isArray(base) ? base : undefined;
     const sameLen = previous !== undefined && previous.length === value.length;
     const rawPrev = immutable && previous ? immutableArraySource.get(previous) : undefined;
     const prevRaw = rawPrev && immutable!.get(rawPrev) === previous ? rawPrev : undefined;
+    if (prevRaw && !sameLen && prevRaw.length === previous!.length) {
+      const out = captureResized(value, prevRaw, previous!, immutable!, identity);
+      if (out.length >= 64) immutableArraySource.set(out, value);
+      return out;
+    }
     const prevRawLen = prevRaw?.length ?? 0;
     let byId: Map<string | number, unknown> | undefined;
     let copy: unknown[] | undefined = sameLen ? undefined : new Array(value.length);
@@ -240,69 +290,46 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
       return Number.isSafeInteger(n) && String(n) === id ? n : id;
     }
   }
-  // Replacements in the same slots only require unique IDs, even on the
-  // first edit. Check density before allocating anything proportional to size.
-  if (a.length === b.length) {
-    const upsert: object[] = [];
-    let inPlace = true;
-    for (let i = 0; i < b.length; i++) {
-      if (a[i] === b[i]) continue;
-      const k = key(b[i]);
-      if (k === undefined || k !== key(a[i])) {
-        inPlace = false;
-        break;
-      }
-      upsert.push(b[i]);
-      if (upsert.length > limit) return;
+  // Walk both arrays together. Surviving rows must keep their order and new rows must follow
+  // them, since anything else would change painting and query order. So a row of `a` that does
+  // not line up was removed, and what is left of `b` at the end of `a` was appended.
+  const upsert: object[] = [];
+  const remove: string[] = [];
+  let i = 0;
+  for (let pos = 0; pos < a.length; pos++) {
+    if (i < b.length && a[pos] === b[i]) {
+      i++;
+      continue;
     }
-    if (inPlace) {
-      if (validFeatureIds.get(a) !== promoteKey) {
-        const seen = new Set<string | number>();
-        for (const feature of a) {
-          const id = key(feature);
-          if (id === undefined || seen.has(id)) return;
-          seen.add(id);
-        }
-        validFeatureIds.set(a, promoteKey);
-      }
-      validFeatureIds.set(b, promoteKey);
-      return { upsert, remove: [] };
-    }
+    const id = key(a[pos]);
+    if (id === undefined) return;
+    if (i < b.length && key(b[i]) === id) {
+      // A removal can shift features keyed by a promoted property.
+      if (pos === i || capture(b[i], a[pos]) !== a[pos]) upsert.push(b[i]);
+      i++;
+    } else remove.push(String(id));
+    if (upsert.length + remove.length > limit) return;
   }
-  const positions = new Map<string | number, number>();
-  for (let i = 0; i < a.length; i++) {
-    const id = key(a[i]);
-    if (id === undefined || positions.has(id)) return;
-    positions.set(id, i);
+  const added = new Set<string | number>();
+  for (; i < b.length; i++) {
+    const id = key(b[i]);
+    if (id === undefined || added.has(id)) return;
+    added.add(id);
+    upsert.push(b[i]);
+    if (upsert.length + remove.length > limit) return;
+  }
+  // The core needs unique IDs. An added ID that `a` already has is a reordered row.
+  const seen = validFeatureIds.get(a) === promoteKey ? undefined : new Set<string | number>();
+  if (seen || added.size) {
+    for (const feature of a) {
+      const id = key(feature);
+      if (id === undefined || added.has(id) || seen?.has(id)) return;
+      seen?.add(id);
+    }
   }
   validFeatureIds.set(a, promoteKey);
-  // Replacements stay in place and new rows append. An insertion among
-  // surviving rows or a reorder would change painting and query order.
-  let last = -1;
-  const upsert: object[] = [];
-  for (let i = 0; i < b.length; i++) {
-    const feature = b[i];
-    const id = key(feature);
-    if (id === undefined) return;
-    const pos = positions.get(id);
-    if (pos === undefined) {
-      last = a.length;
-      upsert.push(feature);
-    } else {
-      if (pos <= last) return;
-      last = pos;
-      // A removal can shift features keyed by a promoted property.
-      if (feature !== a[pos] && (pos === i || capture(feature, a[pos]) !== a[pos])) upsert.push(feature);
-    }
-    if (upsert.length > limit) return;
-    positions.set(id, -1); // A second occurrence fails the order check.
-  }
-  const remove: string[] = [];
-  for (const [id, pos] of positions) if (pos >= 0) remove.push(String(id));
-  if (upsert.length + remove.length <= limit) {
-    validFeatureIds.set(b, promoteKey);
-    return { upsert, remove };
-  }
+  validFeatureIds.set(b, promoteKey);
+  return { upsert, remove };
 }
 
 function planSources(before: StyleSpecification['sources'], after: StyleSpecification['sources']): SourceChange[] | null {

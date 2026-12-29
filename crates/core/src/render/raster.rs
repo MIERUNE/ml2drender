@@ -49,6 +49,29 @@ pub struct Target {
 /// Premultiplied color in 0..1.
 pub type Rgba = [f32; 4];
 
+/// Short, unmasked spans are frequent in polygon interiors. Cover them with
+/// two fixed-size stores from the ends. Only a replacement can safely write
+/// overlapping pixels twice. Leave long spans to the regular fill loop.
+#[inline]
+fn fill_solid(pixels: &mut [[u8; 4]], px: [u8; 4]) {
+    #[inline]
+    fn ends<const N: usize>(pixels: &mut [[u8; 4]], px: [u8; 4]) {
+        let last = pixels.len() - N;
+        pixels[..N].copy_from_slice(&[px; N]);
+        pixels[last..].copy_from_slice(&[px; N]);
+    }
+
+    match pixels.len() {
+        0 => {}
+        1 => pixels[0] = px,
+        2..=3 => ends::<2>(pixels, px),
+        4..=7 => ends::<4>(pixels, px),
+        8..=15 => ends::<8>(pixels, px),
+        16..=31 => ends::<16>(pixels, px),
+        _ => pixels.fill(px),
+    }
+}
+
 impl Target {
     pub fn new(w: usize, h: usize) -> Target {
         Self::cleared(w, h, [0; 4])
@@ -257,7 +280,7 @@ impl Target {
                 }
             }
         } else {
-            pixels.fill(px);
+            fill_solid(pixels, px);
         }
     }
 
@@ -266,7 +289,7 @@ impl Target {
         let layer = self.layer;
         let pixels = &mut self.px[range.clone()];
         if !self.cull {
-            pixels.fill(px);
+            fill_solid(pixels, px);
             if !self.occ.is_empty() {
                 self.occ[range.clone()].fill(layer);
             }
@@ -367,6 +390,41 @@ mod tests {
     }
 
     #[test]
+    fn translated_grid_scan_matches_triangle_coverage_near_centers() {
+        let (w, h) = (32, 24);
+        let outline = [[0, 1], [1, 2], [2, 3], [3, 0]];
+        let mut scan = Scan::default();
+        let unit = 1.0 / (1u64 << 32) as f64;
+        for dx in [-unit, 0.0, unit] {
+            for dy in [-8.0 * unit, 0.0, 8.0 * unit] {
+                // A horizontal edge and a diagonal through pixel centers. Snapping
+                // the common offset to zero would change which pixels are covered.
+                let points = [[2.5, 2.5], [28.5625, 2.5], [20.5, 20.5], [-1.5, 15.25]].map(|[x, y]| [x + dx, y + dy]);
+                let [a, b, c, d] = points;
+                let left = reference_pixels(w, h, [a, b, c]);
+                let right = reference_pixels(w, h, [a, c, d]);
+                let expected: Vec<_> =
+                    left.iter().zip(right).map(|(l, r)| l.is_some() as usize + r.is_some() as usize).collect();
+                let mut actual = vec![0; w * h];
+                assert!(scan.runs([0, 0, w, h], &points, &outline, |y, x0, x1, count| {
+                    actual[y * w + x0..y * w + x1].fill(count);
+                }));
+                assert_eq!(actual, expected, "{dx}, {dy}");
+            }
+        }
+    }
+
+    #[test]
+    fn near_center_scan_falls_back_before_drawing_when_products_are_uncertain() {
+        let unit = 1.0 / (1u64 << 32) as f64;
+        let mut scan = Scan::default();
+        for [x, y] in [[4.53125, 5.5], [4.5, 5.5 + unit / 2.0], [512.5, 513.5], [f64::NAN, 3.5]] {
+            let points = [[0.5, 0.5 + unit], [4.5, 0.5 + unit], [x, y + unit]];
+            assert!(!scan.runs([0, 0, 8, 8], &points, &[[0, 1], [1, 2], [2, 0]], |_, _, _, _| panic!()));
+        }
+    }
+
+    #[test]
     fn gl_line_respects_target_clip() {
         let clip = [4, 5, 12, 11];
         let segments = [
@@ -390,6 +448,31 @@ mod tests {
                     let inside = x >= clip[0] && x < clip[2] && y >= clip[1] && y < clip[3];
                     let expected = if inside { full.px[y * 16 + x] } else { [0, 0, 0, 0] };
                     assert_eq!(clipped.px[y * 16 + x], expected, "segment {a:?}->{b:?} at ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solid_outline_coverage_matches_gl_lines_near_clip_edges() {
+        let clip = [2, 2, 10, 10];
+        let color = [1.0, 0.0, 1.0, 1.0];
+        let outline = super::super::line_segment::Blender::new(color);
+        for x_major in [true, false] {
+            let xy = |i, j| if x_major { [i, j] } else { [j, i] };
+            for minor in [0.0, 2.0, 2.0f64.next_up(), 2.125, 2.5, 3.0, 9.5, 9.75, 10.0, 10.0f64.next_up(), 11.0] {
+                for scroll in [[0, 0], [8, 8], [-8, -8], [37, -19]] {
+                    let a = xy(-2.0, minor);
+                    let b = xy(14.0, minor);
+                    let mut t = Target::new(12, 12);
+                    let mut reference = Target::new(12, 12);
+                    reference.clip = clip;
+                    line_solid(&mut t, clip, None, &|_| true, a, b, scroll, &outline);
+                    line(&mut reference, &|_, _| true, a, b, scroll, &mut |dist, _| {
+                        let alpha = 1.0 - smoothstep(0.0, 1.0, dist as f32);
+                        Some(color.map(|c| c * alpha))
+                    });
+                    assert_eq!(t.px, reference.px, "segment {a:?} to {b:?}, scroll {scroll:?}");
                 }
             }
         }
@@ -725,6 +808,21 @@ mod tests {
             }
         }
         assert!(opaque_pixel([1.0, 1.0, 1.0, 0.99]).is_none());
+    }
+
+    #[test]
+    fn solid_spans_keep_neighbors_and_match_slice_fill() {
+        for offset in 0..4 {
+            for len in 0..=65 {
+                let mut actual = [[4, 5, 6, 255]; 70];
+                let mut expected = actual;
+                let range = offset..offset + len;
+                let px = [13, 59, 157, 255];
+                expected[range.clone()].fill(px);
+                fill_solid(&mut actual[range], px);
+                assert_eq!(actual, expected, "{offset} + {len}");
+            }
+        }
     }
 
     #[test]

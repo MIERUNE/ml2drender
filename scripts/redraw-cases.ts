@@ -29,6 +29,11 @@ const cases: Record<string, [type: string, paint: object, layout?: object]> = {
   'fill-hidden': ['fill', {'fill-color': 'red', 'fill-opacity': on(0.7, 0)}],
   'circle': ['circle', {'circle-color': color, 'circle-radius': on(12, 5), 'circle-stroke-width': ['get', 'kind'],
     'circle-opacity': 0.8}],
+  // Circles in a grid, so an area redrawn for one of them also needs the edges of its neighbors.
+  'circle-grid': ['circle', {'circle-color': color, 'circle-radius': 12, 'circle-opacity': 0.4}],
+  'circle-grid-neighbors': ['circle', {'circle-color': color, 'circle-opacity': 0.4,
+    'circle-radius': ['case', ['get', 'still'], ['*', ['get', 'n'], 4], 2]}],
+  'circle-grid-grown': ['circle', {'circle-color': 'navy', 'circle-radius': on(24, 2), 'circle-opacity': 0.4}],
 };
 
 // Always the same features.
@@ -37,9 +42,10 @@ const random = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
 const between = (lo: number, hi: number) => lo + (hi - lo) * random();
 const COUNT = 160;
 
-/** A few features turned on, moved to others, and turned off again. */
-export const redrawStates = [0, 1, 2, 3].map(step =>
-  [13, 29, 37, 47, 71].map((id) => step * id % COUNT).map(id => ({source: 's', id, state: {on: step < 3}})));
+const group = (i: number) => [13, 29, 37, 47, 71].map((id) => i * id % COUNT);
+/** In each step a few more features turn on, those of the step before stay on, and older ones turn off. */
+export const redrawStates = [[], [1], [1, 2], [2, 3], []].map((on) =>
+  [1, 2, 3].flatMap((i) => group(i).map((id) => ({source: 's', id, state: {on: on.includes(i)}}))));
 const changing = new Set(redrawStates.flat().map((s) => s.id));
 
 function star(x: number, y: number, radius: number, corners: number, dent: number) {
@@ -51,7 +57,8 @@ function star(x: number, y: number, radius: number, corners: number, dent: numbe
   return [...ring, ring[0]];
 }
 
-function geometry(i: number, type: string) {
+function geometry(i: number, type: string, grid: boolean) {
+  if (grid) return {type: 'Point', coordinates: [(i % 16 - 7.5) * 3, (Math.floor(i / 16) - 4.5) * 3]};
   const world = i % 20 === 0;
   let [x, y] = world ? [between(-170, 170), between(-75, 75)] : [between(-20, 20), between(-15, 15)];
   if (type === 'circle') return {type: 'Point', coordinates: [x, y]};
@@ -72,8 +79,11 @@ export const redrawCases = Object.entries(cases).map(([name, [type, paint, layou
   id: 'redraw/' + name,
   style: {
     version: 8,
-    sources: {s: {type: 'geojson', data: {type: 'FeatureCollection', features: Array.from({length: COUNT}, (_, id) =>
-      ({type: 'Feature', id, properties: {kind: id % 3, n: id % 7, still: !changing.has(id)}, geometry: geometry(id, type)}))}}},
+    sources: {s: {type: 'geojson', data: {type: 'FeatureCollection', features: Array.from({length: COUNT}, (_, id) => ({
+      type: 'Feature', id,
+      properties: {kind: id % 3, n: id % 7, still: !changing.has(id)},
+      geometry: geometry(id, type, name.startsWith('circle-grid')),
+    }))}}},
     layers: [
       {id: 'background', type: 'background', paint: {'background-color': '#eee'}},
       {id: 'features', type, source: 's', paint, layout},

@@ -130,6 +130,8 @@ jobs:
       - run: node --test examples/browser/tests/*.ts
       - name: Test on Node.js
         run: pnpm --filter @ml2drender/wasm test
+      - name: Test interruptible worker refreshes
+        run: pnpm build:wasm:interruptible && node packages/ml2drender/tests/interruptible.ts
       - name: Test the Cloudflare Worker offline in workerd
         run: pnpm test:workers
       - name: Test that @ml2drender/node gives what @ml2drender/wasm gives

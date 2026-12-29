@@ -14,6 +14,7 @@ use std::{
     rc::Rc,
 };
 
+#[derive(Clone)]
 struct Label {
     bucket: Rc<SymbolBucket>,
     index: usize,
@@ -72,6 +73,7 @@ fn key(bucket: &SymbolBucket, index: usize, scale: f64) -> (i64, i64, u64) {
 // Time is measured in fade durations. GL JS Placement::stillRecent keeps
 // the last placement for one duration while zoom changes. Use the same
 // cadence for fade targets, while still computing current collision boxes.
+#[derive(Clone)]
 struct ZoomPlacement {
     time: f64,
     zoom: f64,
@@ -145,6 +147,18 @@ fn compatible_symbol_layout(
 }
 
 impl Fades {
+    /// Cancellation invalidates stationary placement along with the pixels.
+    /// Only the cross-frame history needs to survive a partial draw.
+    pub(crate) fn history(&self) -> Self {
+        Self {
+            last: self.last,
+            zoom_commit: self.zoom_commit.clone(),
+            groups: self.groups.clone(),
+            pending: self.pending,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn has_history(&self) -> bool {
         self.pending || self.waiting_for_glyphs || !self.groups.is_empty()
     }

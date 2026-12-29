@@ -25,8 +25,13 @@ pub struct Shaded {
 pub struct K {
     pub(crate) zero: v128,
     pub(crate) one: v128,
-    inv255: v128,
+    pub(crate) inv255: v128,
+    f255: v128,
     half: v128,
+    neg_one: v128,
+    dx_lo: v128,
+    dx_hi: v128,
+    pub(crate) all_ones: v128,
     pub(crate) lanes: v128,
     pub(crate) channel: [v128; 4],
     one_i: v128,
@@ -46,8 +51,24 @@ impl K {
             u8x16(k, 255, 255, 255, k + 4, 255, 255, 255, k + 8, 255, 255, 255, k + 12, 255, 255, 255)
         });
         let lanes = u32x4(0, 1, 2, std::hint::black_box(3));
-        let one_i = i32x4_splat(1);
-        K { zero: f(0.0), one: f(1.0), inv255: f(1.0 / 255.0), half: f32x4_splat(0.5), lanes, channel, one_i }
+        let one_i = i32x4_splat(std::hint::black_box(1));
+        let all_ones = u32x4_splat(std::hint::black_box(u32::MAX));
+        let dx_lo = f64x2(0.5, std::hint::black_box(1.5));
+        let dx_hi = f64x2(2.5, std::hint::black_box(3.5));
+        K {
+            zero: f(0.0),
+            one: f(1.0),
+            inv255: f(1.0 / 255.0),
+            f255: f(255.0),
+            half: f(0.5),
+            neg_one: f(-1.0),
+            dx_lo,
+            dx_hi,
+            all_ones,
+            lanes,
+            channel,
+            one_i,
+        }
     }
 }
 
@@ -90,6 +111,31 @@ pub fn quad<const N: usize>(
     });
 }
 
+struct RowPlaneVec<const N: usize> {
+    p0x: v128,
+    row: [v128; N],
+    gx: [v128; N],
+}
+
+impl<const N: usize> RowPlaneVec<N> {
+    #[inline(always)]
+    fn new(p: &raster::RowPlane<N>) -> Self {
+        Self { p0x: f64x2_splat(p.p0x), row: p.row.map(|v| f64x2_splat(v)), gx: p.gx.map(|v| f64x2_splat(v)) }
+    }
+
+    #[inline(always)]
+    fn eval(&self, x: usize, k: &K) -> [v128; N] {
+        let left = f64x2_splat(x as f64);
+        let dx_lo = f64x2_sub(f64x2_add(left, k.dx_lo), self.p0x);
+        let dx_hi = f64x2_sub(f64x2_add(left, k.dx_hi), self.p0x);
+        std::array::from_fn(|i| {
+            let lo = f32x4_demote_f64x2_zero(f64x2_add(self.row[i], f64x2_mul(self.gx[i], dx_lo)));
+            let hi = f32x4_demote_f64x2_zero(f64x2_add(self.row[i], f64x2_mul(self.gx[i], dx_hi)));
+            u32x4_shuffle::<0, 1, 4, 5>(lo, hi)
+        })
+    }
+}
+
 /// Pixels `x0..x1` of row `y`, with the varyings of `l` before `cut` and of `r` from it on.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -113,43 +159,37 @@ fn row<const N: usize>(
         Some(r) => (r.start, r.end, None),
         None => (x0, x1, mask),
     };
-    let vary4 = |p: &raster::RowPlane<N>, x: usize| -> [v128; N] {
-        // dx = x + 0.5 - p0x for each pixel, then v = (row + gx dx) as f32.
-        let left = f64x2_splat(x as f64);
-        let p0x64 = f64x2_splat(p.p0x);
-        let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, 1.5)), p0x64);
-        let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, 3.5)), p0x64);
-        std::array::from_fn(|k| {
-            let (r, g) = (f64x2_splat(p.row[k]), f64x2_splat(p.gx[k]));
-            let lo = f32x4_demote_f64x2_zero(f64x2_add(r, f64x2_mul(g, dx_lo)));
-            let hi = f32x4_demote_f64x2_zero(f64x2_add(r, f64x2_mul(g, dx_hi)));
-            u32x4_shuffle::<0, 1, 4, 5>(lo, hi)
-        })
-    };
+    let rv = RowPlaneVec::new(&r);
+    let lv = (x0 < cut).then(|| RowPlaneVec::new(&l));
+    let layer_v = u32x4_splat(t.layer as u32);
+    let row_base = y * w;
     let mut x = x0;
     // Groups of four from x0; the last one's lanes past x1 are masked (but read and written
     // back as they were), unless they would run past the image.
-    while x < x1 && y * w + x + 4 <= t.px.len() {
-        let i = y * w + x;
+    while x < x1 && row_base + x + 4 <= t.px.len() {
+        let i = row_base + x;
         let n = (x1 - x).min(4) as u32;
-        let mut keep = u32x4_lt(k.lanes, u32x4_splat(n));
+        let mut keep = if n == 4 { k.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
         if t.cull {
             let occ = occlusion4(t, i);
-            keep = v128_and(keep, u32x4_le(occ, u32x4_splat(t.layer as u32)));
+            keep = v128_and(keep, u32x4_le(occ, layer_v));
         }
         if let Some(m) = mask {
             let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
             keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
         }
         if v128_any_true(keep) {
-            let vary = if x >= cut {
-                vary4(&r, x)
-            } else if x + 4 <= cut {
-                vary4(&l, x)
-            } else {
-                let left = u32x4_lt(k.lanes, u32x4_splat((cut - x) as u32));
-                let (a, b) = (vary4(&l, x), vary4(&r, x));
-                std::array::from_fn(|k| v128_bitselect(a[k], b[k], left))
+            let vary = match &lv {
+                Some(lv) if x < cut => {
+                    if x + 4 <= cut {
+                        lv.eval(x, k)
+                    } else {
+                        let left = u32x4_lt(k.lanes, u32x4_splat((cut - x) as u32));
+                        let (a, b) = (lv.eval(x, k), rv.eval(x, k));
+                        std::array::from_fn(|j| v128_bitselect(a[j], b[j], left))
+                    }
+                }
+                _ => rv.eval(x, k),
             };
             let s = shade4(&vary, k);
             let draw = v128_and(s.draw, keep);
@@ -162,14 +202,14 @@ fn row<const N: usize>(
         x += 4;
     }
     for x in x..x1 {
-        if mask.is_some_and(|m| !m.get(x, y)) || !t.visible(y * w + x) {
+        if mask.is_some_and(|m| !m.get(x, y)) || !t.visible(row_base + x) {
             continue;
         }
         let p = if x < cut { &l } else { &r };
         let dx = x as f64 + 0.5 - p.p0x;
         let vary: [f32; N] = std::array::from_fn(|k| (p.row[k] + p.gx[k] * dx) as f32);
         if let Some(c) = shade(&vary) {
-            t.blend(y * w + x, c);
+            t.blend(row_base + x, c);
         }
     }
 }
@@ -388,37 +428,53 @@ pub fn sample_pixels(src: (&[[u8; 4]], usize, usize, crate::image::Filter), u: v
     std::array::from_fn(|c| f32x4_mul(raw[c], k.inv255))
 }
 
-/// Match Texture::sample_level by normalizing each icon texel before interpolation.
+/// Sample an opaque raster level (RGB only, skipping alpha unpack & interpolation), normalized to `[0, 1]`.
 #[inline]
-pub fn sample_icon((l, filter): (&crate::image::Level, crate::image::Filter), u: v128, v: v128, k: &K) -> [v128; 4] {
-    sample_channels::<4, true>((&l.px, l.w, l.h, filter), u, v, k)
+pub fn sample_rgb((l, filter): (&crate::image::Level, crate::image::Filter), u: v128, v: v128, k: &K) -> [v128; 3] {
+    let raw = sample_pixels_raw::<3>((&l.px, l.w, l.h, filter), u, v, k);
+    std::array::from_fn(|c| f32x4_mul(raw[c], k.inv255))
+}
+
+/// Match `Texture::sample_level` by normalizing each icon texel before interpolation, skipping
+/// all float work when every sampled texel across the 4-pixel footprint is transparent (`0`).
+#[inline]
+pub fn sample_icon(
+    (l, filter): (&crate::image::Level, crate::image::Filter),
+    u: v128,
+    v: v128,
+    k: &K,
+) -> Option<[v128; 4]> {
+    let tx = f32x4_mul(u, f32x4_splat(l.w as f32));
+    let ty = f32x4_mul(v, f32x4_splat(l.h as f32));
+    sample_texels_channels::<4, true, true>((&l.px, l.w, l.h, filter), tx, ty, k)
 }
 
 /// Sample the first `C` channels of an RGBA8 buffer in `0..=255.0` float scale.
 #[inline]
 pub fn sample_pixels_raw<const C: usize>(
-    src: (&[[u8; 4]], usize, usize, crate::image::Filter),
-    u: v128,
-    v: v128,
-    k: &K,
-) -> [v128; C] {
-    sample_channels::<C, false>(src, u, v, k)
-}
-
-#[inline]
-fn sample_channels<const C: usize, const NORMALIZE: bool>(
     (px, w, h, filter): (&[[u8; 4]], usize, usize, crate::image::Filter),
     u: v128,
     v: v128,
     k: &K,
 ) -> [v128; C] {
+    let tx = f32x4_mul(u, f32x4_splat(w as f32));
+    let ty = f32x4_mul(v, f32x4_splat(h as f32));
+    sample_texels_channels::<C, false, false>((px, w, h, filter), tx, ty, k).unwrap()
+}
+
+#[inline]
+fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO: bool>(
+    (px, w, h, filter): (&[[u8; 4]], usize, usize, crate::image::Filter),
+    tx: v128,
+    ty: v128,
+    k: &K,
+) -> Option<[v128; C]> {
     let unpack = |pixel| {
         let raw = k.channels_raw::<C>(pixel);
-        if NORMALIZE { raw.map(|c| f32x4_div(c, f32x4_splat(255.0))) } else { raw }
+        if NORMALIZE { raw.map(|c| f32x4_div(c, k.f255)) } else { raw }
     };
     let (wf, hf) = (f32x4_splat(w as f32), f32x4_splat(h as f32));
-    let (tx, ty) = (f32x4_mul(u, wf), f32x4_mul(v, hf));
-    let int = |t: v128, size: v128| i32x4_trunc_sat_f32x4(f32x4_pmin(f32x4_pmax(t, f32x4_splat(-1.0)), size));
+    let int = |t: v128, size: v128| i32x4_trunc_sat_f32x4(f32x4_pmin(f32x4_pmax(t, k.neg_one), size));
     let (wmax, hmax) = (i32x4_splat(w as i32 - 1), i32x4_splat(h as i32 - 1));
     let wi = i32x4_splat(w as i32);
     let cl = |i: v128, max: v128| i32x4_max(i32x4_min(i, max), k.zero);
@@ -435,7 +491,11 @@ fn sample_channels<const C: usize, const NORMALIZE: bool>(
         crate::image::Filter::Nearest => {
             let cxi = cl(int(f32x4_floor(tx), wf), wmax);
             let ryi = i32x4_mul(cl(int(f32x4_floor(ty), hf), hmax), wi);
-            unpack(gather_idx(i32x4_add(ryi, cxi)))
+            let g = gather_idx(i32x4_add(ryi, cxi));
+            if SKIP_ZERO && !v128_any_true(g) {
+                return None;
+            }
+            Some(unpack(g))
         }
         crate::image::Filter::Linear => {
             let (x, y) = (f32x4_sub(tx, k.half), f32x4_sub(ty, k.half));
@@ -484,13 +544,16 @@ fn sample_channels<const C: usize, const NORMALIZE: bool>(
                     gather_idx(i32x4_add(ryj, cxj)),
                 )
             };
+            if SKIP_ZERO && !v128_any_true(v128_or(v128_or(g00, g10), v128_or(g01, g11))) {
+                return None;
+            }
             let (t00, t10, t01, t11) = (unpack(g00), unpack(g10), unpack(g01), unpack(g11));
             let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
-            std::array::from_fn(|c| {
+            Some(std::array::from_fn(|c| {
                 let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
                 let bottom = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
                 f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
-            })
+            }))
         }
     }
 }

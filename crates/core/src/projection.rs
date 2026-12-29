@@ -297,7 +297,7 @@ impl Projection {
         }
         let (sinphi, cosphi) = cache.mercator_sin_cos(y);
         let lam = g.lam(lng);
-        let (sinlam, coslam) = lam.sin_cos();
+        let (sinlam, coslam) = lam.fast_sin_cos();
         let z = sinphi * g.sinph0 + cosphi * g.cosph0 * coslam;
         let one_minus_z = if z > 0.9999 {
             let s_dphi = (0.5 * (sinphi.asin() - g.phi_0)).sin();

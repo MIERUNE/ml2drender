@@ -398,10 +398,150 @@ for (const explicit of [true, false]) {
 
     // Disposal settles held submissions too.
     const unfinished = worker.render().catch(() => {});
-    const dropped = worker.submit(at(9));
+    const dropped = [9, 10].map(x => worker.submit(at(x)));
     worker.dispose();
-    await assert.rejects(dropped, /disposed/);
+    await Promise.all(dropped.map(promise => assert.rejects(promise, /disposed/)));
     await unfinished;
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// A burst during a draw has one publication per camera run. Capture even mutable
+// declarations at submit time, and never let a bad view discard a valid one.
+for (const immutable of [false, true]) {
+  const { port1, port2 } = new MessageChannel();
+  const session = createMapSession({ wasm, immutable });
+  let calls = 0;
+  const stop = serveWorkerSession(port2, { ...session, submit(snapshot) {
+    calls++;
+    return session.submit(snapshot);
+  } });
+  const worker = createWorkerSession(port1, { immutable });
+  const style = { ...dotStyle(0), transition: { duration: 0 } };
+  const at = (x: number) => ({ style, view: { ...view, center: [x * degree, 0] as [number, number] } });
+  try {
+    await worker.submit(at(0));
+    const drawing = worker.render();
+    const moves = Array.from({ length: 16 }, (_, i) => worker.submit(at(i + 1)));
+    const frame = (await drawing)!;
+    assert.ok(worker.present(frame, () => {}));
+    const results = await Promise.all(moves);
+    assert.equal(calls, 2);
+    assert.ok(results.slice(0, -1).every(result => result.status === 'superseded'));
+    assert.equal(results.at(-1)?.status, 'applied');
+    const next = worker.render();
+    const good = worker.submit(at(17));
+    const bad = worker.submit({ style, view: { ...view, width: 0 } });
+    const shown = (await next)!;
+    assert.equal(shown.view.center[0], 16 * degree);
+    assert.ok(worker.present(shown, () => {}));
+    assert.equal((await good).status, 'applied');
+    assert.equal((await bad).status, 'rejected');
+    const last = worker.render();
+    const first = worker.submit(at(18));
+    const changed = immutable ? { ...dotStyle(0, '#0000ff'), transition: { duration: 0 } } : style;
+    if (!immutable) changed.layers[1] = dotStyle(0, '#0000ff').layers[1];
+    const second = worker.submit({ ...at(19), style: changed });
+    const final = worker.submit({ ...at(20), style: changed });
+    if (!immutable) changed.layers.length = 0;
+    const valid = (await last)!;
+    assert.equal(valid.view.center[0], 17 * degree);
+    assert.ok(worker.present(valid, () => {}));
+    assert.deepEqual((await Promise.all([first, second, final])).map(r => r.status),
+      ['applied', 'superseded', 'applied']);
+    const blue = (await worker.render())!;
+    assert.equal(blue.view.center[0], 20 * degree);
+    const offset = (32 * 128 + 44) * 4;
+    assert.deepEqual([...blue.image.data.slice(offset, offset + 4)], [0, 0, 255, 255]);
+
+    // The worker still validates a shared declaration. Earlier callers must
+    // see its rejection too. A capture error leaves the last good move intact.
+    const invalid = dotStyle(0);
+    invalid.layers.push(invalid.layers[0]);
+    const rejected = [21, 22].map(x => worker.submit({ ...at(x), style: invalid }));
+    const moved = worker.submit({ ...at(23), style: changed });
+    const nonfinite = worker.submit({ ...at(24), style: { ...changed, zoom: NaN } });
+    assert.ok(worker.present(blue, () => {}));
+    assert.deepEqual((await Promise.all([...rejected, moved, nonfinite])).map(r => r.status),
+      ['rejected', 'rejected', 'applied', 'rejected']);
+    assert.equal((await worker.render())!.view.center[0], 23 * degree);
+
+    const token = Symbol();
+    const versioned = (x: number, point = token) =>
+      worker.submit({ ...at(x), style: changed, sourceVersions: { point } });
+    await versioned(24);
+    const drawingAgain = worker.render();
+    const versions = [versioned(25), versioned(26), versioned(27, Symbol())];
+    assert.ok(worker.present((await drawingAgain)!, () => {}));
+    assert.deepEqual((await Promise.all(versions)).map(r => r.status), ['superseded', 'applied', 'applied']);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
+// A redraw of an already displayed position may give way to a new camera.
+// Check message order without relying on the worker's download timeout.
+// The standalone Wasm build must work even when interruption is requested.
+for (const interruptible of [false, true]) {
+  const { port1, port2 } = new MessageChannel();
+  const session = createMapSession({ wasm, queryable: true });
+  const events: string[] = [];
+  const stop = serveWorkerSession(port2, {
+    ...session,
+    submit(snapshot) { events.push('submit'); return session.submit(snapshot); },
+  });
+  const worker = createWorkerSession(port1, { interruptible });
+  const style = dotStyle(0);
+  const marker = () => new Promise<void>(resolve => {
+    const receive = (event: MessageEvent) => {
+      if (event.data !== 'marker') return;
+      port2.removeEventListener('message', receive);
+      events.push('marker');
+      resolve();
+    };
+    port2.addEventListener('message', receive);
+    port1.postMessage('marker');
+  });
+  try {
+    await worker.submit({ style, view });
+    assert.ok(worker.present((await worker.render())!, () => {}));
+    const shown = worker.presented.getSnapshot()!;
+    events.length = 0;
+    const wakes: (number | undefined)[] = [];
+    worker.subscribe(revision => { wakes.push(revision); });
+    const refresh = worker.render();
+    const next = worker.submit({ style, view: { ...view, center: [20 * degree, 0] } });
+    const stale = await refresh;
+    if (stale) assert.equal(worker.present(stale, () => assert.fail('obsolete refresh')), false);
+    await marker();
+    assert.deepEqual(events.slice(0, 2), ['submit', 'marker']);
+    assert.equal((await next).status, 'applied');
+    assert.deepEqual(wakes, [shown.revision + 1], 'publication already scheduled the replacement');
+    assert.equal(worker.presented.getSnapshot(), shown);
+    assert.equal((await shown.queryRenderedFeatures([64, 32])).features.length, 1);
+    const fresh = (await worker.render())!;
+    assert.ok(worker.present(fresh, () => {}));
+    assert.equal(fresh.view.center[0], 20 * degree);
+
+    // Even repeated invalid submissions must allow the retry to be shown.
+    const bad = { style, view: { ...view, width: 0 } };
+    wakes.length = 0;
+    const redraw = worker.render();
+    const rejected = worker.submit(bad);
+    assert.equal(worker.present((await redraw)!, () => assert.fail('unconfirmed input')), false);
+    assert.equal((await rejected).status, 'rejected');
+    assert.deepEqual(wakes, [undefined], 'retry when no new revision was published');
+    const retry = worker.render();
+    const again = worker.submit(bad);
+    assert.ok(worker.present((await retry)!, () => {}));
+    assert.equal((await again).status, 'rejected');
   } finally {
     worker.dispose();
     stop();
@@ -609,8 +749,8 @@ for (const explicit of [true, false]) {
       return tilePng;
     },
   });
-  let invalidations = 0;
-  worker.subscribe(() => { invalidations++; });
+  const invalidations: (number | undefined)[] = [];
+  worker.subscribe(revision => { invalidations.push(revision); });
   try {
     const raster: StyleSpecification = {
       version: 8,
@@ -620,6 +760,7 @@ for (const explicit of [true, false]) {
     await worker.submit({ style: raster, view: { center: [0, 0], zoom: 0, width: 64, height: 64 } });
     const f0 = (await worker.render())!;
     assert.equal(f0.isLoading, true);
+    assert.equal(invalidations[0], f0.revision);
     for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
     assert.equal(attempts, 1);
     assert.equal(errors.length, 1);
@@ -629,15 +770,16 @@ for (const explicit of [true, false]) {
     assert.equal(attempts, 1);
 
     // retryFailed() clears failure state once, coalesces the second call, and notifies.
-    const before = invalidations;
+    const before = invalidations.length;
     assert.equal(await worker.retryFailed(), true);
     assert.equal(await worker.retryFailed(), false);
-    assert.ok(invalidations >= before + 1);
+    assert.ok(invalidations.length >= before + 1);
     await worker.render();
     for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
     assert.equal(attempts, 2);
     const fDone = (await worker.render())!;
     assert.equal(fDone.isLoading, false);
+    assert.ok(invalidations.slice(1).every(revision => revision === undefined));
     assert.equal(await worker.retryFailed(), false);
     worker.dispose();
     assert.equal(await worker.retryFailed(), false);
