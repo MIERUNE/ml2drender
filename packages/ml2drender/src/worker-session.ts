@@ -1,14 +1,15 @@
 import {
-  resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
+  coreView, resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
 } from './api.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
+import { capture } from './snapshot.ts';
 import type { MapOverlay } from './overlays.ts';
 import type {
   ClusterFeature, ClusterLeavesOptions, FeatureQueryOptions, FeatureQueryResult, QueryGeometry,
   SourceQueryOptions, SourceQueryResult, SourceTarget,
 } from './query.ts';
 import {
-  notifyAll, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints,
+  notifyAll, rejected, sameValue, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints,
   type RevisionToken, type SubmitOutcome,
 } from './session.ts';
 
@@ -68,7 +69,9 @@ export interface WorkerPresentedMapStore {
  */
 export interface WorkerMapSession {
   readonly presented: WorkerPresentedMapStore;
-  /** Matching sourceVersions skip transfer of sources confirmed by the worker. */
+  /** Matching sourceVersions skip transfer of sources confirmed by the worker.
+   * During a draw, consecutive camera-only submissions may share a single update.
+   * Earlier views then resolve as `superseded` once the worker accepts the latest view. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
   subscribe(invalidate: () => void): () => void;
   render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined>;
@@ -156,10 +159,53 @@ const SIMPLE_DELTA_FIELDS: readonly ('images' | 'slots' | 'globalState' | 'featu
 
 type WireSnapshot = Partial<MapSnapshot> & { readonly view: MapSnapshot['view'] };
 
+interface Submission {
+  readonly snapshot: WireSnapshot;
+  readonly reuse?: readonly DeltaField[];
+  readonly reuseOverlayStates?: ReadonlySet<string>;
+}
+
+// Only combine ordinary cameras. Let the session report malformed inputs and
+// pitch diagnostics in order, so a bad view can never replace a valid one.
+function ordinaryCamera(view: MapSnapshot['view']): boolean {
+  try {
+    if (!Array.isArray(view.center) || view.center.length !== 2 || 'pitch' in view) return false;
+    coreView(view, false);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A mutable style still needs a synchronous read on each submit. Compare it to
+// our own copy and allocate only changed branches. Versioned sources may have
+// non-JSON placeholders that only the worker can resolve.
+function captureSubmission(message: Submission, previous?: Submission): Submission | SubmitOutcome {
+  if (!previous?.snapshot.style || message.snapshot.sourceVersions || previous.snapshot.sourceVersions) {
+    return structuredClone(message);
+  }
+  const { style, ...rest } = message.snapshot;
+  let owned: WireSnapshot['style'];
+  try {
+    owned = capture(style, previous.snapshot.style) as WireSnapshot['style'];
+  } catch (error) {
+    return rejected('snapshot', error);
+  }
+  const copy = structuredClone({ ...message, snapshot: rest });
+  return { ...copy, snapshot: { ...copy.snapshot, style: owned } };
+}
+
+function sameDeclaration(a: Submission, b: Submission): boolean {
+  // Images have non-JSON buffers and scoped deltas depend on the preceding acknowledgement.
+  if (a.snapshot.images || b.snapshot.images || a.reuseOverlayStates || b.reuseOverlayStates) return false;
+  const { view: av, ...left } = a.snapshot;
+  const { view: bv, ...right } = b.snapshot;
+  return ordinaryCamera(av) && ordinaryCamera(bv) && sameValue(a.reuse, b.reuse) && sameValue(left, right);
+}
+
 type HostMessage =
   | { readonly type: 'init'; readonly hasHostLoader: boolean }
-  | { readonly type: 'submit'; readonly id: number; readonly snapshot: WireSnapshot;
-      readonly reuse?: readonly DeltaField[]; readonly reuseOverlayStates?: ReadonlySet<string> }
+  | ({ readonly type: 'submit'; readonly id: number } & Submission)
   | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints }
   | { readonly type: 'present'; readonly sequence: number }
   | { readonly type: 'project'; readonly id: number; readonly sequence: number; readonly lngLat: readonly [number, number] }
@@ -414,7 +460,8 @@ export function createWorkerSession(
   // A submission that reached the worker during a draw would make the frame stale before it can be shown,
   // so a drag faster than the draws would show nothing. Hold submissions until the frame was presented.
   const drawing = new Set<number>();
-  let held: Array<Extract<HostMessage, { type: 'submit' }>> = [];
+  const held: { id: number; latest: Submission; result: Promise<SubmitOutcome> }[] = [];
+  let heldCount = 0; // Count callers, including those sharing a worker request.
   let latestRevision = 0;
   let displayed: WorkerPresentedMap | undefined;
 
@@ -425,16 +472,32 @@ export function createWorkerSession(
     else endpoint.postMessage(wrap(payload));
   }
 
-  function sendSubmit(message: Extract<HostMessage, { type: 'submit' }>) {
-    // Capture now, before user code can mutate the snapshot.
-    if (drawing.size) held.push(structuredClone(message));
-    else send(message);
+  function holdSubmission(message: Submission) {
+    const last = held.at(-1);
+    if (last && sameDeclaration(last.latest, message)) {
+      last.latest = message;
+      heldCount++;
+      return last;
+    }
+    const id = ++nextId;
+    const result = new Promise<SubmitOutcome>((resolve, reject) => pending.set(id, { resolve, reject }));
+    const group = { id, latest: message, result };
+    held.push(group);
+    heldCount++;
+    return group;
   }
 
   function releaseHeld() {
-    const messages = held;
-    held = [];
-    for (const message of messages) send(message);
+    if (!heldCount) return;
+    heldCount = 0;
+    for (const { id, latest } of held.splice(0)) {
+      try {
+        send({ type: 'submit', id, ...latest });
+      } catch (error) {
+        pending.get(id)?.reject(error);
+        pending.delete(id);
+      }
+    }
   }
 
   /** Stop holding submissions for one draw, or for all of them. */
@@ -655,10 +718,16 @@ export function createWorkerSession(
     confirmedRefs = sharedRefs;
     submissions++;
     try {
-      const outcome = await rpc<SubmitOutcome>(id => sendSubmit({
-        type: 'submit', id, snapshot: encoded, ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }),
-      }));
-      if (submissions === 1 && (outcome.status === 'applied' || outcome.status === 'unchanged')) {
+      const message = { snapshot: encoded, ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }) };
+      // Capture now, before user code can mutate the snapshot. A shared declaration
+      // can still fail validation, in which case every caller receives the rejection.
+      const captured = drawing.size ? captureSubmission(message, held.at(-1)?.latest) : message;
+      if ('status' in captured) return captured;
+      const group = drawing.size ? holdSubmission(captured) : undefined;
+      const outcome = await (group?.result ?? rpc<SubmitOutcome>(id => send({ type: 'submit', id, ...captured })));
+      if (outcome.status !== 'applied' && outcome.status !== 'unchanged') return outcome;
+      if (group && group.latest !== captured) return { status: 'superseded' };
+      if (submissions === 1) {
         confirmed = sent;
         confirmedRefs = nextRefs;
       }
@@ -690,7 +759,7 @@ export function createWorkerSession(
     const meta = frames.get(frame);
     if (!meta || disposed || presenting || meta.revision !== latestRevision) return false;
     if (displayed && meta.sequence <= displayed.sequence) return false;
-    if (submissions > held.length) {
+    if (submissions > heldCount) {
       skipped = true;
       return false;
     }
@@ -763,7 +832,8 @@ export function createWorkerSession(
       endpoint.removeEventListener('messageerror', onEndpointError);
       listeners.clear();
       rejectAll(new Error('Worker session is disposed'));
-      held = [];
+      held.length = 0;
+      heldCount = 0;
       confirmed.clear();
       confirmedRefs = undefined;
       symbols.clear();

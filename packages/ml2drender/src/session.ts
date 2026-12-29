@@ -251,8 +251,9 @@ function changesDownloads(before: StyleSpecification, after: StyleSpecification)
     .some(id => a[id] !== b[id] && (loads(a[id]) || loads(b[id])));
 }
 
-function sameValue(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
+export function sameValue(a: unknown, b: unknown): boolean {
+  // Encoded worker declarations use NaN for an already acknowledged source.
+  if (a === b || (Number.isNaN(a) && Number.isNaN(b))) return true;
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
   if (Array.isArray(a)) {
     if (!Array.isArray(b) || a.length !== b.length) return false;
@@ -360,7 +361,7 @@ interface Applied extends Composition {
   loading: boolean;
 }
 
-function rejected(path: string, error: unknown): SubmitOutcome {
+export function rejected(path: string, error: unknown): SubmitOutcome {
   if (error instanceof OverlayError) path = error.path;
   return {
     status: 'rejected',

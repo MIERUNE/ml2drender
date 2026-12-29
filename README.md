@@ -355,7 +355,12 @@ changed entries when the selection changes. Set `immutable: true` on the worker'
 `createMapSession` as well to skip scanning reused arrays. Leave both options off
 if you edit data in place.
 
-While a worker submission is pending, `presentFrame` and `present` return `false` without
+During a worker draw, the proxy can hold submissions long enough to show the frame
+in progress. Consecutive camera updates with the same declaration can share a single
+worker request. Once the worker accepts the latest view, the earlier calls in that
+group resolve as `superseded`. An invalid view leaves the last valid view in effect.
+
+While a submission sent to the worker is pending, `presentFrame` and `present` return `false` without
 drawing. The previous display remains queryable. If a frame was skipped, the proxy
 notifies `subscribe` listeners once the submissions settle, even if the last declaration
 was rejected or unchanged. Hosts with their own draw loop can render again on that signal.
