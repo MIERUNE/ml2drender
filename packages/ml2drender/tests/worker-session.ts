@@ -572,4 +572,69 @@ for (const explicit of [true, false]) {
   }
 }
 
+// 6. Immutable worker sessions omit unchanged top-level snapshot branches from postMessage
+//    and reuse worker-side references across pans, bursts, rejections, and updates.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, createMapSession({ wasm, immutable: true, cache: { ttlMs: Infinity } }));
+  const worker = createWorkerSession(port1, { immutable: true });
+  let styleReads = 0;
+  let overlayReads = 0;
+  function countedStyle(x: number, color = '#70eece') {
+    const s: StyleSpecification = { ...dotStyle(x, color), transition: { duration: 0 } };
+    const layers = s.layers;
+    Object.defineProperty(s, 'layers', { enumerable: true, get() { styleReads++; return layers; } });
+    return s;
+  }
+  function countedOverlay(scope: string, x: number) {
+    const s = dotStyle(x, '#2244ff');
+    const layers = s.layers.slice(1);
+    Object.defineProperty(s, 'layers', { enumerable: true, get() { overlayReads++; return layers; } });
+    return { scope, style: s };
+  }
+  try {
+    const s1 = countedStyle(0);
+    const overlays1 = [countedOverlay('pins', 20)];
+    const globalState = { mode: 'day' };
+    assert.equal((await worker.submit({ style: s1, overlays: overlays1, globalState, view })).status, 'applied');
+    assert.equal(styleReads, 1);
+    assert.equal(overlayReads, 1);
+
+    // Repeated pans and overlapping pan bursts reuse style & overlays without cloning them across the port.
+    assert.equal((await worker.submit({ style: s1, overlays: overlays1, globalState, view: { ...view, center: [degree, 0] } })).status, 'applied');
+    await Promise.all([2, 3, 4].map(dx =>
+      worker.submit({ style: s1, overlays: overlays1, globalState, view: { ...view, center: [dx * degree, 0] } }),
+    ));
+    assert.equal(styleReads, 1, 'immutable style must not be re-cloned on pans');
+    assert.equal(overlayReads, 1, 'immutable overlays must not be re-cloned on pans');
+
+    // A rejected submission leaves the confirmed references intact.
+    assert.equal((await worker.submit({ style: s1, overlays: overlays1, globalState, view: { ...view, width: -1 } })).status, 'rejected');
+    assert.equal((await worker.submit({ style: s1, overlays: overlays1, globalState, view })).status, 'applied');
+    assert.equal(styleReads, 1);
+    assert.equal(overlayReads, 1);
+
+    // Replacing style transmits the new style while still reusing unchanged overlays.
+    const s2 = countedStyle(-10, '#ff3366');
+    assert.equal((await worker.submit({ style: s2, overlays: overlays1, globalState, view })).status, 'applied');
+    assert.equal(styleReads, 2);
+    assert.equal(overlayReads, 1, 'changing style keeps unchanged overlays elided');
+
+    const frame = (await worker.render(1000))!;
+    const px = (x: number) => [...frame.image.data.subarray((32 * 128 + x) * 4, (32 * 128 + x) * 4 + 4)];
+    assert.deepEqual(px(64 + 20), [0x22, 0x44, 0xff, 0xff]);
+    assert.deepEqual(px(64 - 10), [0xff, 0x33, 0x66, 0xff]);
+    assert.equal((await worker.submit({ style: s2, globalState, view })).status, 'applied');
+    assert.equal(styleReads, 2, 'removing overlays keeps unchanged style elided');
+    const baseOnly = (await worker.render(2000))!;
+    assert.deepEqual([...baseOnly.image.data.subarray((32 * 128 + 64 + 20) * 4, (32 * 128 + 64 + 20) * 4 + 4)], [0xea, 0x74, 0x37, 0xff]);
+    assert.deepEqual([...baseOnly.image.data.subarray((32 * 128 + 54) * 4, (32 * 128 + 54) * 4 + 4)], [0xff, 0x33, 0x66, 0xff]);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
 console.log('ok: worker-session');

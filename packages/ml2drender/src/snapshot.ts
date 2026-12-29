@@ -86,18 +86,29 @@ export function captureStyle(
   if (!reuseSource || !value || typeof value !== 'object' || Array.isArray(value)) {
     return capture(value, base, immutable);
   }
-  if (value === base) return base;
-  return captureRecord(value as Fields, base, immutable, (key, field, prev) => {
+  if (value === base || (base !== undefined && immutable?.get(value) === base)) return base;
+  let reusedAny = false;
+  const owned = captureRecord(value as Fields, base, immutable, (key, field, prev) => {
     if (key === 'sources' && field && typeof field === 'object' && !Array.isArray(field)) {
-      if (field === prev) return prev;
-      return captureRecord(field as Fields, prev, immutable, (id, src, prevSrc) => {
+      if (field === prev || (prev !== undefined && immutable?.get(field) === prev)) return prev;
+      let reusedSource = false;
+      const sources = captureRecord(field as Fields, prev, immutable, (id, src, prevSrc) => {
         const reused = reuseSource(id);
-        return reused !== undefined ? reused : captureField(src, prevSrc, immutable);
+        if (reused !== undefined) {
+          reusedSource = true;
+          return reused;
+        }
+        return captureField(src, prevSrc, immutable);
       });
+      if (reusedSource) reusedAny = true;
+      else immutable?.set(field, sources);
+      return sources;
     }
     const identity = key === 'layers' ? 'id' : undefined;
     return captureField(field, prev, immutable, identity);
   });
+  if (!reusedAny) immutable?.set(value, owned);
+  return owned;
 }
 
 function captureObject(value: object, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
