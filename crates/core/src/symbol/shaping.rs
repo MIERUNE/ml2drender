@@ -593,6 +593,90 @@ fn justify_line(positioned: &mut PositionedLine, base: Option<usize>, justify: f
     }
 }
 
+/// Stack-allocated glyph run for a single unstyled horizontal LTR line.
+/// Avoids `Vec<PositionedGlyph>`, `Vec<PositionedLine>`, and `Rc<Shaping>` when
+/// emitting point-label quads directly into `QuadArena`.
+pub(super) struct DirectLine<'a> {
+    pub(super) glyphs: [Option<&'a Rc<Glyph>>; 32],
+    pub(super) len: usize,
+    pub(super) indent: f64,
+    pub(super) shift_x: f64,
+    pub(super) shift_y: f64,
+    pub(super) bounds: [f64; 4],
+    pub(super) reserved: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn single_line_direct<'a>(
+    raw: &str,
+    glyphs: &'a Glyphs,
+    font_stack: &str,
+    max_width: f64,
+    line_height: f64,
+    text_anchor: &str,
+    text_justify: &str,
+    spacing: f64,
+    translate: [f64; 2],
+) -> Option<DirectLine<'a>> {
+    const LIMIT: usize = 32;
+    if spacing < 0.0 || raw.is_empty() {
+        return None;
+    }
+    #[cfg(feature = "font-faces")]
+    if let Some(faces) = glyphs.faces.as_deref()
+        && ((faces.has_declarations() && raw.chars().any(unspaced))
+            || faces.declares(font_stack, raw)
+            || faces.may_use_local(font_stack, raw, glyphs.stack(font_stack)))
+    {
+        return None;
+    }
+    let font = glyphs.stack(font_stack)?;
+    if raw.len() > LIMIT * 4 || raw.starts_with(unicode::is_whitespace) || raw.ends_with(unicode::is_whitespace) {
+        return None;
+    }
+    let mut run = [None; LIMIT];
+    let mut len = 0;
+    let mut width = 0.0;
+    let mut last_x = 0.0;
+    let mut last_adv = 0.0;
+    let mut reserved = false;
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n')
+            || (!c.is_ascii() && (bidi::is_rtl(c) || arabic::is_bare_mark(c) || arabic::unshaped(c).is_some()))
+        {
+            return None;
+        }
+        let Some(g) = font.get(c) else { continue };
+        last_x = width;
+        last_adv = g.metrics.advance;
+        width += last_adv + spacing;
+        if width > max_width {
+            return None;
+        }
+        *run.get_mut(len)? = Some(g);
+        reserved |= g.reserved;
+        len += 1;
+    }
+    if !(width > 0.0 && width <= max_width) {
+        return None;
+    }
+    let line_width = (width - spacing).max(0.0);
+    let justify = justification(text_justify);
+    let indent = if justify != 0.0 { (last_x + last_adv) * justify } else { 0.0 };
+    let (h_align, v_align) = anchor_alignment(text_anchor);
+    let shift_x = (justify - h_align) * line_width;
+    let shift_y = if line_height.max(0.0) != line_height {
+        -line_height * v_align - SHAPING_DEFAULT_OFFSET
+    } else {
+        -v_align * line_height + 0.5 * line_height
+    };
+    let top = translate[1] + -v_align * line_height;
+    let bottom = top + line_height;
+    let left = translate[0] + -h_align * line_width;
+    let right = left + line_width;
+    Some(DirectLine { glyphs: run, len, indent, shift_x, shift_y, bounds: [left, top, right, bottom], reserved })
+}
+
 // Keep only references while measuring. If the text wraps, no positioned
 // glyphs have been allocated or cloned. Longer runs use general shaping.
 fn single_line(text: &str, font: &FontStack, spacing: f64, max_width: f64) -> Option<(PositionedLine, f64)> {
