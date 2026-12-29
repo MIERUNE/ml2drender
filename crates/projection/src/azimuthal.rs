@@ -1,4 +1,4 @@
-use super::{Ellipsoid, LatitudeCache, cached_row, hypot, hypot_fast, row_latitude};
+use super::{Ellipsoid, RowCells, cached_row_in, hypot, hypot_fast, mercator_sin_cos_val, row_latitude};
 use crate::trig::FastSinCos;
 use geographiclib_rs::{DirectGeodesic, Geodesic, InverseGeodesic};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
@@ -29,8 +29,8 @@ impl Stere {
         self.k * self.el.t(self.s * phi)
     }
     #[inline]
-    pub(super) fn world_row(&self, sc: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
-        let (rho, _) = cached_row(y, cache, || (self.rho(row_latitude(y)), 0.0));
+    pub(super) fn world_row_in(&self, sc: (f64, f64), y: f64, cells: &RowCells) -> [f64; 2] {
+        let (rho, _) = cached_row_in(y, cells, || (self.rho(row_latitude(y)), 0.0));
         self.forward_row(sc, rho)
     }
     #[inline]
@@ -78,12 +78,19 @@ impl Laea {
     pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
         let q = self.el.q(phi);
         if self.pole != 0.0 {
-            let rho = self.el.a * (self.qp - self.pole * q).max(0.0).sqrt();
-            let (sl, cl) = lam.fast_sin_cos();
-            return [rho * sl, -self.pole * rho * cl];
+            let rho = self.polar_rho_from_q(q);
+            return self.forward_polar_row(lam.fast_sin_cos(), rho);
         }
         let (sb, cb) = self.authalic_sin_cos(q);
         self.forward_row(lam.fast_sin_cos(), sb, cb)
+    }
+    #[inline]
+    fn polar_rho_from_q(&self, q: f64) -> f64 {
+        self.el.a * (self.qp - self.pole * q).max(0.0).sqrt()
+    }
+    #[inline]
+    fn forward_polar_row(&self, (sl, cl): (f64, f64), rho: f64) -> [f64; 2] {
+        [rho * sl, -self.pole * rho * cl]
     }
     #[inline]
     fn authalic_sin_cos(&self, q: f64) -> (f64, f64) {
@@ -91,8 +98,12 @@ impl Laea {
         (sb, (1.0 - sb * sb).max(0.0).sqrt())
     }
     #[inline]
-    pub(super) fn world_row(&self, sc: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
-        let (sb, cb) = cached_row(y, cache, || self.authalic_sin_cos(self.el.q(row_latitude(y))));
+    pub(super) fn world_row_in(&self, sc: (f64, f64), y: f64, cells: &RowCells) -> [f64; 2] {
+        if self.pole != 0.0 {
+            let (rho, _) = cached_row_in(y, cells, || (self.polar_rho_from_q(self.el.q(row_latitude(y))), 0.0));
+            return self.forward_polar_row(sc, rho);
+        }
+        let (sb, cb) = cached_row_in(y, cells, || self.authalic_sin_cos(self.el.q(row_latitude(y))));
         self.forward_row(sc, sb, cb)
     }
     #[inline]
@@ -133,7 +144,7 @@ fn srat(x: f64, p: f64) -> f64 {
 pub(super) struct Sterea {
     e: f64,
     /// The Gauss sphere's longitude scale, the exponent of its latitude, and its constant.
-    c: f64,
+    pub(super) c: f64,
     ratexp: f64,
     k: f64,
     /// The origin's latitude on the sphere, its sine and cosine.
@@ -158,15 +169,26 @@ impl Sterea {
         let (sinc0, cosc0) = phic0.fast_sin_cos();
         Sterea { e, c, ratexp, k, phic0, sinc0, cosc0, r2: 2.0 * rc * k_0 * el.a }
     }
-    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+    #[inline]
+    fn conformal_sin_cos(&self, phi: f64) -> (f64, f64) {
         let u = self.k * (0.5 * phi + FRAC_PI_4).tan().powf(self.c) * srat(self.e * phi.sin(), self.ratexp);
         // `chi = 2·atan(u) - π/2` => `sin(chi) = (u² - 1)/(u² + 1)`, `cos(chi) = 2u/(u² + 1)`.
         let u2 = u * u;
         let inv = 1.0 / (u2 + 1.0);
-        let (sinc, cosc) = ((u2 - 1.0) * inv, 2.0 * u * inv);
-        let (sl, cl) = (self.c * lam).fast_sin_cos();
+        ((u2 - 1.0) * inv, 2.0 * u * inv)
+    }
+    #[inline]
+    fn forward_row(&self, (sl, cl): (f64, f64), (sinc, cosc): (f64, f64)) -> [f64; 2] {
         let k = self.r2 / (1.0 + self.sinc0 * sinc + self.cosc0 * cosc * cl);
         [k * cosc * sl, k * (self.cosc0 * sinc - self.sinc0 * cosc * cl)]
+    }
+    #[inline]
+    pub(super) fn world_row_in(&self, sc: (f64, f64), y: f64, cells: &RowCells) -> [f64; 2] {
+        let chi = cached_row_in(y, cells, || self.conformal_sin_cos(row_latitude(y)));
+        self.forward_row(sc, chi)
+    }
+    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+        self.forward_row((self.c * lam).fast_sin_cos(), self.conformal_sin_cos(phi))
     }
     pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let rho = hypot_fast(x, y);
@@ -277,14 +299,20 @@ impl Aeqd {
     }
 
     #[inline]
-    pub(super) fn world_row(&self, lam: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
-        self.forward_row(lam, cache.mercator_sin_cos(y))
+    pub(super) fn world_row_in(&self, lam: (f64, f64), y: f64, cells: &RowCells) -> [f64; 2] {
+        let u2 = cached_row_in(y, cells, || reduced_latitude(self.f, mercator_sin_cos_val(y)));
+        self.forward_reduced(lam, u2)
     }
 
     /// From the sines and cosines of the longitude and latitude.
-    pub(super) fn forward_row(&self, (sin_lam, cos_lam): (f64, f64), sc: (f64, f64)) -> [f64; 2] {
+    #[cfg(test)]
+    pub(super) fn forward_row(&self, lam: (f64, f64), sc: (f64, f64)) -> [f64; 2] {
+        self.forward_reduced(lam, reduced_latitude(self.f, sc))
+    }
+
+    /// From the sines and cosines of the longitude and the reduced latitude.
+    fn forward_reduced(&self, (sin_lam, cos_lam): (f64, f64), (su2, cu2): (f64, f64)) -> [f64; 2] {
         let (su1, cu1) = self.origin;
-        let (su2, cu2) = reduced_latitude(self.f, sc);
         let (ss12, cc12) = (su1 * su2, cu1 * cu2);
         let (mut excess, mut sigma, mut last, mut change) = (0.0, 0.0, None, f64::INFINITY);
         for _ in 0..8 {
@@ -332,7 +360,7 @@ impl Aeqd {
                 return [x * k, y * k];
             }
         }
-        self.forward(sin_lam.atan2(cos_lam), sc.0.atan2(sc.1))
+        self.forward(sin_lam.atan2(cos_lam), su2.atan2((1.0 - self.f) * cu2))
     }
 
     pub(super) fn contains(&self, [x, y]: [f64; 2]) -> bool {
@@ -425,8 +453,8 @@ impl Ortho {
     }
 
     #[inline]
-    pub(super) fn world_row(&self, lam: (f64, f64), y: f64, cache: &LatitudeCache) -> [f64; 2] {
-        self.forward_row(lam, cache.mercator_sin_cos(y))
+    pub(super) fn world_row_in(&self, lam: (f64, f64), y: f64, cells: &RowCells) -> [f64; 2] {
+        self.forward_row(lam, cached_row_in(y, cells, || mercator_sin_cos_val(y)))
     }
 
     /// From the sines and cosines of the longitude and latitude.
@@ -435,6 +463,9 @@ impl Ortho {
         // The surface's normal away from the viewer.
         if sinphi * self.sinph0 + cosphi * self.cosph0 * coslam < -1e-10 {
             return [f64::NAN; 2];
+        }
+        if self.es == 0.0 {
+            return [self.a * cosphi * sinlam, self.a * (sinphi * self.cosph0 - cosphi * self.sinph0 * coslam)];
         }
         let nu = 1.0 / (1.0 - self.es * sinphi * sinphi).sqrt();
         [

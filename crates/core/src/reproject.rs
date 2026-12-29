@@ -109,6 +109,12 @@ pub struct Warp {
     /// A hash of the CRS (its PROJJSON), for caches of what depends on the projection alone.
     pub crs_key: u64,
     bbox: [f64; 4],
+    /// Precomputed `full_size / bbox_span` for division-free CRS → full-pixel mapping.
+    crs_scale: [f64; 2],
+    /// Precomputed `bbox_span / full_size` for division-free full-pixel → CRS mapping.
+    crs_pixel: [f64; 2],
+    /// `full_size / 2.0`, used when applying or inverting `turn`.
+    half_size: [f64; 2],
     /// (sin, cos) of the turn of a bearing, from the pixels of `bbox` to the output's (as
     /// `Transform`'s for a Mercator camera).
     turn: Option<(f64, f64)>,
@@ -511,10 +517,16 @@ impl Warp {
         let b = [b[0] - m * ux, b[1] - m * uy, b[2] + m * ux, b[3] + m * uy];
         let (cols, rows) = (size[0].div_ceil(GRID) + 1, size[1].div_ceil(GRID) + 1);
         let css_size = [size[0] as f64 / pixel_ratio, size[1] as f64 / pixel_ratio];
+        let crs_scale = [size[0] as f64 / (b[2] - b[0]), size[1] as f64 / (b[3] - b[1])];
+        let crs_pixel = [(b[2] - b[0]) / size[0] as f64, (b[3] - b[1]) / size[1] as f64];
+        let half_size = [size[0] as f64 / 2.0, size[1] as f64 / 2.0];
         let mut warp = Warp {
             proj,
             crs_key,
             bbox: b,
+            crs_scale,
+            crs_pixel,
+            half_size,
             turn: (bearing % 360.0 != 0.0).then_some((sin, cos)),
             size,
             full_size: size,
@@ -604,6 +616,9 @@ impl Warp {
             proj: Rc::clone(&self.proj),
             crs_key: self.crs_key,
             bbox: self.bbox,
+            crs_scale: self.crs_scale,
+            crs_pixel: self.crs_pixel,
+            half_size: self.half_size,
             turn: self.turn,
             size,
             full_size: self.full_size,
@@ -635,17 +650,19 @@ impl Warp {
     }
 
     /// A pixel position in the output at bearing 0 → in the output.
+    #[inline]
     fn turned(&self, p: [f64; 2]) -> [f64; 2] {
         let Some((s, c)) = self.turn else { return p };
-        let (hx, hy) = (self.full_size[0] as f64 / 2.0, self.full_size[1] as f64 / 2.0);
+        let [hx, hy] = self.half_size;
         let (dx, dy) = (p[0] - hx, p[1] - hy);
         [dx * c - dy * s + hx, dx * s + dy * c + hy]
     }
 
     /// The inverse of `turned`.
+    #[inline]
     fn unturned(&self, p: [f64; 2]) -> [f64; 2] {
         let Some((s, c)) = self.turn else { return p };
-        let (hx, hy) = (self.full_size[0] as f64 / 2.0, self.full_size[1] as f64 / 2.0);
+        let [hx, hy] = self.half_size;
         let (dx, dy) = (p[0] - hx, p[1] - hy);
         [dx * c + dy * s + hx, dy * c - dx * s + hy]
     }
@@ -668,10 +685,11 @@ impl Warp {
         self.proj.has_inverse(self.pixel_crs(x, y))
     }
 
+    #[inline]
     fn pixel_crs(&self, x: f64, y: f64) -> [f64; 2] {
         let [x, y] = self.unturned([x, y]);
         let b = self.bbox;
-        [b[0] + x / self.full_size[0] as f64 * (b[2] - b[0]), b[3] - y / self.full_size[1] as f64 * (b[3] - b[1])]
+        [b[0] + x * self.crs_pixel[0], b[3] - y * self.crs_pixel[1]]
     }
 
     /// Mercator coordinates (world = 1) at an output pixel position; NaN where there are none.
@@ -785,14 +803,47 @@ impl Warp {
 
     /// `world_to_screen` of each point, in place. Supported projections process pairs on Wasm SIMD.
     pub fn world_to_screen_batch(&self, points: &mut [[f64; 2]]) {
+        self.world_to_screen_batch_scaled(points, 1.0);
+    }
+
+    /// `world_to_screen` of each point scaled by `inv_world_size` (world CSS pixels → output
+    /// device pixels when `inv_world_size = 1.0 / world_size`), in place.
+    pub(crate) fn world_to_screen_batch_scaled(&self, points: &mut [[f64; 2]], inv_world_size: f64) {
         #[cfg(test)]
         crate::cache_profile::record(|c| c.projected_points += points.len());
-        for p in points.iter_mut() {
-            p[0] = p[0] * 360.0 - 180.0;
+        if points.is_empty() {
+            return;
+        }
+        if inv_world_size == 1.0 {
+            for p in points.iter_mut() {
+                p[0] = p[0] * 360.0 - 180.0;
+            }
+        } else {
+            let lng_scale = 360.0 * inv_world_size;
+            for p in points.iter_mut() {
+                p[0] = p[0] * lng_scale - 180.0;
+                p[1] *= inv_world_size;
+            }
         }
         self.proj.project_world_rows(points, &self.rows);
-        for p in points.iter_mut() {
-            *p = self.crs_to_screen(*p);
+        let [b0, _, _, b3] = self.bbox;
+        let [sx, sy] = self.crs_scale;
+        let o = self.offset as f64;
+        match self.turn {
+            None => {
+                for p in points.iter_mut() {
+                    *p = [(p[0] - b0) * sx - o, (b3 - p[1]) * sy - o];
+                }
+            }
+            Some((s, c)) => {
+                let [hx, hy] = self.half_size;
+                let (ox, oy) = (hx - o, hy - o);
+                for p in points.iter_mut() {
+                    let dx = (p[0] - b0) * sx - hx;
+                    let dy = (b3 - p[1]) * sy - hy;
+                    *p = [dx * c - dy * s + ox, dx * s + dy * c + oy];
+                }
+            }
         }
     }
 
@@ -810,15 +861,14 @@ impl Warp {
     }
 
     /// CRS coordinates → device pixel of `full_size`, as `Warp::merc` takes them.
+    #[inline]
     fn crs_to_full_pixel(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let b = self.bbox;
-        self.turned([
-            (x - b[0]) / (b[2] - b[0]) * self.full_size[0] as f64,
-            (b[3] - y) / (b[3] - b[1]) * self.full_size[1] as f64,
-        ])
+        self.turned([(x - b[0]) * self.crs_scale[0], (b[3] - y) * self.crs_scale[1]])
     }
 
     /// CRS coordinates → output device pixel.
+    #[inline]
     pub(crate) fn crs_to_screen(&self, p: [f64; 2]) -> [f64; 2] {
         let [sx, sy] = self.crs_to_full_pixel(p);
         let o = self.offset as f64;
@@ -1215,9 +1265,10 @@ impl Warp {
             }
             let any = corners.iter().any(|p| p[0].is_finite()) || self.cell_touches_globe(i, j);
             if any {
+                let cell = self.exact.cell(j * self.cols + i, self.nodes.len());
                 let y_mid = ry as f64 + 0.5;
                 for x in x0..x1 {
-                    out.push(self.merc(x as f64 + 0.5, y_mid));
+                    out.push(ExactCell::sample(cell, x, ry, || self.merc(x as f64 + 0.5, y_mid)));
                 }
             } else {
                 out.resize(out.len() + (x1 - x0), [f64::NAN; 2]);
@@ -1233,15 +1284,81 @@ impl Warp {
         // Clamp polar-cap samples inside the top/bottom rendered Mercator texel row so
         // bilinear filtering does not blend transparent background outside `[0, world_size]`.
         let y_eps = 0.5 / (ws * t.pixel_ratio).max(1.0);
-        for (i, m) in self.inner_pixels() {
-            if m[0].is_nan() {
-                continue;
-            }
-            let my = m[1].clamp(y_eps, 1.0 - y_eps);
-            let [sx, sy] = t.world_to_screen([m[0] * ws + off[0], my * ws + off[1]]);
-            let px = sample(src, sx - 0.5, sy - 0.5);
-            if px != [0.0; 4] {
-                dst.blend(i, px);
+        let y_max = 1.0 - y_eps;
+        let ([w, h], m, o) = (self.size, self.margin, self.offset);
+        let (left, right) = (o + m, o + w - m);
+        if !self.is_empty() && left < right && m < h - m {
+            let inv_grid = 1.0 / GRID as f64;
+            for y in m..h - m {
+                let ry = y + o;
+                let gy = (ry as f64 + 0.5) * inv_grid;
+                let (j, fy) = (gy as usize, gy.fract());
+                let fy1 = 1.0 - fy;
+                let row_base = y * w;
+                for i in left / GRID..right.div_ceil(GRID) {
+                    let corners @ [a, b, c, d] = self.corners(i, j);
+                    let base = i * GRID;
+                    let x0 = base.max(left);
+                    let x1 = (base + GRID).min(right);
+                    if self.is_linear(corners) {
+                        let lx = a[0] * fy1 + c[0] * fy;
+                        let ly = a[1] * fy1 + c[1] * fy;
+                        let rx = b[0] * fy1 + d[0] * fy;
+                        let ry_v = b[1] * fy1 + d[1] * fy;
+                        if ly >= y_eps && ly <= y_max && ry_v >= y_eps && ry_v <= y_max {
+                            let sl = t.world_to_screen([lx * ws + off[0], ly * ws + off[1]]);
+                            let sr = t.world_to_screen([rx * ws + off[0], ry_v * ws + off[1]]);
+                            let dsx = (sr[0] - sl[0]) * inv_grid;
+                            let dsy = (sr[1] - sl[1]) * inv_grid;
+                            let start = (x0 - base) as f64 + 0.5;
+                            let mut sx = sl[0] + dsx * start - 0.5;
+                            let mut sy = sl[1] + dsy * start - 0.5;
+                            for x in x0..x1 {
+                                let px = sample(src, sx, sy);
+                                if px != [0.0; 4] {
+                                    dst.blend(row_base + (x - o), px);
+                                }
+                                sx += dsx;
+                                sy += dsy;
+                            }
+                        } else {
+                            let dx = (rx - lx) * inv_grid;
+                            let dy = (ry_v - ly) * inv_grid;
+                            let start = (x0 - base) as f64 + 0.5;
+                            let mut mx = lx + dx * start;
+                            let mut my = ly + dy * start;
+                            for x in x0..x1 {
+                                let [sx, sy] =
+                                    t.world_to_screen([mx * ws + off[0], my.clamp(y_eps, y_max) * ws + off[1]]);
+                                let px = sample(src, sx - 0.5, sy - 0.5);
+                                if px != [0.0; 4] {
+                                    dst.blend(row_base + (x - o), px);
+                                }
+                                mx += dx;
+                                my += dy;
+                            }
+                        }
+                        continue;
+                    }
+                    let any = corners.iter().any(|p| p[0].is_finite()) || self.cell_touches_globe(i, j);
+                    if !any {
+                        continue;
+                    }
+                    let cell = self.exact.cell(j * self.cols + i, self.nodes.len());
+                    let y_mid = ry as f64 + 0.5;
+                    for x in x0..x1 {
+                        let pt = ExactCell::sample(cell, x, ry, || self.merc(x as f64 + 0.5, y_mid));
+                        if pt[0].is_nan() {
+                            continue;
+                        }
+                        let [sx, sy] =
+                            t.world_to_screen([pt[0] * ws + off[0], pt[1].clamp(y_eps, y_max) * ws + off[1]]);
+                        let px = sample(src, sx - 0.5, sy - 0.5);
+                        if px != [0.0; 4] {
+                            dst.blend(row_base + (x - o), px);
+                        }
+                    }
+                }
             }
         }
         src.px.fill([0; 4]);
@@ -1249,17 +1366,32 @@ impl Warp {
 }
 
 /// Bilinear sample of a premultiplied target at pixel-center coordinates; transparent outside.
+#[inline]
 fn sample(t: &Target, x: f64, y: f64) -> Rgba {
+    const INV_255: f32 = 1.0 / 255.0;
     let (x0, y0) = (x.floor(), y.floor());
     let (fx, fy) = ((x - x0) as f32, (y - y0) as f32);
-    let at = |xi: f64, yi: f64| -> [f32; 4] {
-        if xi < 0.0 || yi < 0.0 || xi >= t.w as f64 || yi >= t.h as f64 {
+    let (fx1, fy1) = (1.0 - fx, 1.0 - fy);
+    let (w00, w10, w01, w11) = (fx1 * fy1 * INV_255, fx * fy1 * INV_255, fx1 * fy * INV_255, fx * fy * INV_255);
+    if x0 >= 0.0 && y0 >= 0.0 && x0 + 1.0 < t.w as f64 && y0 + 1.0 < t.h as f64 {
+        let row0 = y0 as usize * t.w + x0 as usize;
+        let a = t.px[row0];
+        let b = t.px[row0 + 1];
+        let c = t.px[row0 + t.w];
+        let d = t.px[row0 + t.w + 1];
+        if (u32::from_ne_bytes(a) | u32::from_ne_bytes(b) | u32::from_ne_bytes(c) | u32::from_ne_bytes(d)) == 0 {
             return [0.0; 4];
         }
-        t.px[yi as usize * t.w + xi as usize].map(|c| c as f32 / 255.0)
+        return std::array::from_fn(|k| a[k] as f32 * w00 + b[k] as f32 * w10 + c[k] as f32 * w01 + d[k] as f32 * w11);
+    }
+    let at = |xi: f64, yi: f64| -> [u8; 4] {
+        if xi < 0.0 || yi < 0.0 || xi >= t.w as f64 || yi >= t.h as f64 {
+            return [0; 4];
+        }
+        t.px[yi as usize * t.w + xi as usize]
     };
     let (a, b, c, d) = (at(x0, y0), at(x0 + 1.0, y0), at(x0, y0 + 1.0), at(x0 + 1.0, y0 + 1.0));
-    std::array::from_fn(|k| (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy)
+    std::array::from_fn(|k| a[k] as f32 * w00 + b[k] as f32 * w10 + c[k] as f32 * w01 + d[k] as f32 * w11)
 }
 
 #[cfg(test)]
@@ -2398,6 +2530,153 @@ mod tests {
                                 );
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn world_to_screen_batch_matches_scalar_with_and_without_bearing() {
+        for projjson in [
+            test_crs::projected("Equal Earth", test_crs::WGS84, &[]),
+            test_crs::projected(
+                "Lambert Azimuthal Equal Area",
+                test_crs::WGS84,
+                &[("Latitude of natural origin", 90.0)],
+            ),
+        ] {
+            for bearing in [0.0, 37.0] {
+                for margin in [0, 8] {
+                    let view = ProjectedView {
+                        projjson: projjson.clone(),
+                        bbox: [-1.2e7, -8e6, 1.2e7, 8e6],
+                        bearing,
+                        width: 128,
+                        height: 96,
+                        pixel_ratio: 1.5,
+                        margin,
+                        tiled: false,
+                    };
+                    let (warp, merc) = Warp::new(&view).unwrap();
+                    let merc = merc.unwrap();
+                    let t = Transform::new(
+                        merc.center,
+                        merc.zoom,
+                        merc.bearing,
+                        merc.width as f64,
+                        merc.height as f64,
+                        warp.picture_ratio,
+                    )
+                    .reprojected(Rc::new(warp));
+                    let pts: Vec<[f64; 2]> = (-4..=4)
+                        .flat_map(|iy| {
+                            (-6..=6).map(move |ix| {
+                                [
+                                    tile::mercator_x(ix as f64 * 25.0) * t.world_size,
+                                    tile::mercator_y(iy as f64 * 18.0) * t.world_size,
+                                ]
+                            })
+                        })
+                        .collect();
+                    let expected: Vec<[f64; 2]> = pts.iter().map(|&p| t.world_to_screen(p)).collect();
+                    let mut actual = pts;
+                    t.world_to_screen_batch(&mut actual);
+                    for (e, a) in expected.iter().zip(&actual) {
+                        assert!(
+                            (e[0] - a[0]).abs() < 1e-10 && (e[1] - a[1]).abs() < 1e-10,
+                            "bearing={bearing} margin={margin}: expected {e:?}, got {a:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn composite_matches_reference_across_bearing_edges_and_polar_caps() {
+        let ref_sample = |t: &Target, x: f64, y: f64| -> Rgba {
+            let (x0, y0) = (x.floor(), y.floor());
+            let (fx, fy) = ((x - x0) as f32, (y - y0) as f32);
+            let at = |xi: f64, yi: f64| -> [f32; 4] {
+                if xi < 0.0 || yi < 0.0 || xi >= t.w as f64 || yi >= t.h as f64 {
+                    return [0.0; 4];
+                }
+                t.px[yi as usize * t.w + xi as usize].map(|c| c as f32 / 255.0)
+            };
+            let (a, b, c, d) = (at(x0, y0), at(x0 + 1.0, y0), at(x0, y0 + 1.0), at(x0 + 1.0, y0 + 1.0));
+            std::array::from_fn(|k| (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy)
+        };
+        for (projjson, bbox) in [
+            (test_crs::projected("Equal Earth", test_crs::WGS84, &[]), [-1.8e7, -9e6, 1.8e7, 9e6]),
+            (
+                test_crs::projected(
+                    "Lambert Azimuthal Equal Area",
+                    test_crs::WGS84,
+                    &[("Latitude of natural origin", 90.0)],
+                ),
+                [-6e6, -6e6, 6e6, 6e6],
+            ),
+        ] {
+            for bearing in [0.0, 35.0] {
+                let view = ProjectedView {
+                    projjson: projjson.clone(),
+                    bbox,
+                    bearing,
+                    width: 96,
+                    height: 64,
+                    pixel_ratio: 1.0,
+                    margin: 4,
+                    tiled: false,
+                };
+                let (warp, merc) = Warp::new(&view).unwrap();
+                let merc = merc.unwrap();
+                let t = Transform::new(
+                    merc.center,
+                    merc.zoom,
+                    merc.bearing,
+                    merc.width as f64,
+                    merc.height as f64,
+                    warp.picture_ratio,
+                );
+                let sw = (merc.width as f64 * warp.picture_ratio).round().max(1.0) as usize;
+                let sh = (merc.height as f64 * warp.picture_ratio).round().max(1.0) as usize;
+                let mut src = Target::new(sw, sh);
+                for y in 0..sh {
+                    for x in 0..sw {
+                        // Mix opaque, translucent, and transparent pixels.
+                        if (x + y) % 7 != 0 {
+                            let a = (((x * 13 + y * 29) % 200) + 55) as u8;
+                            let r = (((x * 5) % 256) * a as usize / 255) as u8;
+                            let g = (((y * 7) % 256) * a as usize / 255) as u8;
+                            let b = ((((x ^ y) * 3) % 256) * a as usize / 255) as u8;
+                            src.px[y * sw + x] = [r, g, b, a];
+                        }
+                    }
+                }
+                let mut expected = Target::cleared(warp.size[0], warp.size[1], [40, 60, 80, 255]);
+                let (ws, off) = (t.world_size, t.aligned_offset());
+                let y_eps = 0.5 / (ws * t.pixel_ratio).max(1.0);
+                for (i, m) in warp.inner_pixels() {
+                    if m[0].is_nan() {
+                        continue;
+                    }
+                    let my = m[1].clamp(y_eps, 1.0 - y_eps);
+                    let [sx, sy] = t.world_to_screen([m[0] * ws + off[0], my * ws + off[1]]);
+                    let px = ref_sample(&src, sx - 0.5, sy - 0.5);
+                    if px != [0.0; 4] {
+                        expected.blend(i, px);
+                    }
+                }
+                let mut actual = Target::cleared(warp.size[0], warp.size[1], [40, 60, 80, 255]);
+                warp.composite(&mut src, &t, &mut actual);
+                assert!(src.px.iter().all(|&p| p == [0; 4]), "src must be cleared");
+                for (idx, (e, a)) in expected.px.iter().zip(&actual.px).enumerate() {
+                    for ch in 0..4 {
+                        assert!(
+                            e[ch].abs_diff(a[ch]) <= 1,
+                            "bearing={bearing} px={idx} ch={ch}: expected {e:?}, got {a:?}"
+                        );
                     }
                 }
             }

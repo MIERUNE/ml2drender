@@ -85,30 +85,39 @@ pub fn mercator_lat(y: f64) -> f64 {
 
 const LATITUDE_ROWS: usize = 512;
 
+pub(crate) type RowCells = [std::cell::Cell<(u64, f64, f64)>];
+
 /// Scratch space for one projection. Each view must use a separate cache since
 /// the saved values depend on the projection parameters as well as on latitude.
 #[derive(Debug, Default)]
 pub struct LatitudeCache(std::cell::OnceCell<Vec<std::cell::Cell<(u64, f64, f64)>>>);
 
+#[inline]
+pub(crate) fn mercator_sin_cos_val(y: f64) -> (f64, f64) {
+    // Gudermannian: sin(phi) = tanh(u), cos(phi) = sech(u) for u = pi*(1 - 2y).
+    let u = PI * (1.0 - 2.0 * y);
+    let e = (-2.0 * u.abs()).exp();
+    let inv = 1.0 / (1.0 + e);
+    (((1.0 - e) * inv).copysign(u), 2.0 * e.sqrt() * inv)
+}
+
 impl LatitudeCache {
+    #[inline]
+    pub(crate) fn cells(&self) -> &RowCells {
+        self.0.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS])
+    }
+
     /// Sine and cosine of the latitude at a normalized Web Mercator y.
     /// Use a dedicated cache for this operation.
     pub fn mercator_sin_cos(&self, y: f64) -> (f64, f64) {
-        cached_row(y, self, || {
-            // Gudermannian: sin(phi) = tanh(u), cos(phi) = sech(u) for u = pi*(1 - 2y).
-            let u = PI * (1.0 - 2.0 * y);
-            let e = (-2.0 * u.abs()).exp();
-            let inv = 1.0 / (1.0 + e);
-            (((1.0 - e) * inv).copysign(u), 2.0 * e.sqrt() * inv)
-        })
+        cached_row_in(y, self.cells(), || mercator_sin_cos_val(y))
     }
 }
 
 /// One direct-mapped cache per view. A hash collision only evicts a row.
 #[inline]
-fn cached_row(y: f64, cache: &LatitudeCache, compute: impl FnOnce() -> (f64, f64)) -> (f64, f64) {
+pub(crate) fn cached_row_in(y: f64, cells: &RowCells, compute: impl FnOnce() -> (f64, f64)) -> (f64, f64) {
     let key = y.to_bits();
-    let cells = cache.0.get_or_init(|| vec![std::cell::Cell::new((u64::MAX, 0.0, 0.0)); LATITUDE_ROWS]);
     let slot = &cells[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - LATITUDE_ROWS.ilog2())) as usize];
     let (old, a, b) = slot.get();
     if old == key && y.is_finite() {
@@ -226,7 +235,8 @@ impl Projection {
         if get("south").is_some() {
             origin[1] = -origin[1];
         }
-        let mut p = Origin { lon_0, origin, to_meter: num("to_meter")?.unwrap_or(1.0) };
+        let to_meter = num("to_meter")?.unwrap_or(1.0);
+        let mut p = Origin { lon_0, origin, to_meter, inv_to_meter: 1.0 / to_meter };
         let method = match get("proj").unwrap_or("") {
             "longlat" => Method::LongLat,
             "tmerc" => Method::Tmerc(Tmerc::new(el, lat_0, k_0)),
@@ -353,18 +363,36 @@ impl Projection {
     /// Transform a longitude in degrees and a normalized Web Mercator y to CRS coordinates.
     /// Use the same cache only for rows of this projection.
     pub fn project_world_row(&self, lng: f64, y: f64, cache: &LatitudeCache) -> [f64; 2] {
+        let cells = cache.cells();
+        if matches!(self.method, Method::LongLat) {
+            let (lat, _) = cached_row_in(y, cells, || (row_latitude(y).to_degrees(), 0.0));
+            return [lng, lat];
+        }
         let lam = self.p.lam(lng);
         self.p.out(match &self.method {
-            Method::Laea(l) if l.pole == 0.0 => l.world_row(lam.fast_sin_cos(), y, cache),
-            Method::Aea(a) => a.world_row((a.n * lam).fast_sin_cos(), y, cache),
-            Method::Lcc(l) => l.world_row((l.n * lam).fast_sin_cos(), y, cache),
-            Method::Stere(s) => s.world_row(lam.fast_sin_cos(), y, cache),
-            Method::Aeqd(m) => m.world_row(lam.fast_sin_cos(), y, cache),
-            Method::Ortho(m) => m.world_row(lam.fast_sin_cos(), y, cache),
+            Method::LongLat => unreachable!(),
+            Method::Laea(l) => l.world_row_in(lam.fast_sin_cos(), y, cells),
+            Method::Aea(a) => a.world_row_in((a.n * lam).fast_sin_cos(), y, cells),
+            Method::Lcc(l) => l.world_row_in((l.n * lam).fast_sin_cos(), y, cells),
+            Method::Eqdc(e) => e.world_row_in((e.n * lam).fast_sin_cos(), y, cells),
+            Method::Stere(s) => s.world_row_in(lam.fast_sin_cos(), y, cells),
+            Method::Sterea(s) => s.world_row_in((s.c * lam).fast_sin_cos(), y, cells),
+            Method::Aeqd(m) => m.world_row_in(lam.fast_sin_cos(), y, cells),
+            Method::Ortho(m) => m.world_row_in(lam.fast_sin_cos(), y, cells),
             Method::Tmerc(t) => {
-                let (taup, _) = cached_row(y, cache, || (t.conformal_tan(row_latitude(y)), 0.0));
+                let (taup, _) = cached_row_in(y, cells, || (t.conformal_tan(row_latitude(y)), 0.0));
                 t.forward_row(lam, taup)
             }
+            Method::Merc(m) => m.world_row_in(lam, y, cells),
+            Method::EqEarth(e) => e.world_row_in(lam, y, cells),
+            Method::Moll(m) => m.world_row_in(lam, y, cells),
+            Method::Robin(r) => r.world_row_in(lam, y, cells),
+            Method::Sinu(s) => s.world_row_in(lam, y, cells),
+            Method::NatEarth(n) => n.world_row_in(lam, y, cells),
+            Method::Eckert(e, a) => e.world_row_in(*a, lam, y, cells),
+            Method::Eqc(e) => e.world_row_in(lam, y, cells),
+            Method::Cea(c) => c.world_row_in(lam, y, cells),
+            Method::Mill(m) => m.world_row_in(lam, y, cells),
             _ => return self.forward_continuous(lng, mercator_lat(y)),
         })
     }
@@ -372,26 +400,45 @@ impl Projection {
     /// Convert `[longitude in degrees, Mercator y]` to CRS coordinates in place.
     /// Keep each view's latitude cache even when evaluating two longitudes at once.
     pub fn project_world_rows(&self, points: &mut [[f64; 2]], cache: &LatitudeCache) {
-        let scalar = |points: &mut [[f64; 2]]| {
-            for p in points {
-                *p = self.project_world_row(p[0], p[1], cache);
+        if points.is_empty() {
+            return;
+        }
+        let cells = cache.cells();
+        match &self.method {
+            Method::LongLat => {
+                for p in points {
+                    let (lat, _) = cached_row_in(p[1], cells, || (row_latitude(p[1]).to_degrees(), 0.0));
+                    p[1] = lat;
+                }
             }
-        };
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        let points = {
-            let (pairs, rest) = points.as_chunks_mut::<2>();
-            match &self.method {
-                Method::Laea(l) if l.pole == 0.0 => self.p.pairs(pairs, 1.0, |sc, y| l.world_row(sc, y, cache)),
-                Method::Aea(a) => self.p.pairs(pairs, a.n, |sc, y| a.world_row(sc, y, cache)),
-                Method::Lcc(l) => self.p.pairs(pairs, l.n, |sc, y| l.world_row(sc, y, cache)),
-                Method::Stere(s) => self.p.pairs(pairs, 1.0, |sc, y| s.world_row(sc, y, cache)),
-                Method::Aeqd(m) => self.p.pairs(pairs, 1.0, |sc, y| m.world_row(sc, y, cache)),
-                Method::Ortho(m) => self.p.pairs(pairs, 1.0, |sc, y| m.world_row(sc, y, cache)),
-                _ => return scalar(points),
+            Method::Laea(l) => self.p.batch_trig(points, 1.0, |sc, y| l.world_row_in(sc, y, cells)),
+            Method::Aea(a) => self.p.batch_trig(points, a.n, |sc, y| a.world_row_in(sc, y, cells)),
+            Method::Lcc(l) => self.p.batch_trig(points, l.n, |sc, y| l.world_row_in(sc, y, cells)),
+            Method::Eqdc(e) => self.p.batch_trig(points, e.n, |sc, y| e.world_row_in(sc, y, cells)),
+            Method::Stere(s) => self.p.batch_trig(points, 1.0, |sc, y| s.world_row_in(sc, y, cells)),
+            Method::Sterea(s) => self.p.batch_trig(points, s.c, |sc, y| s.world_row_in(sc, y, cells)),
+            Method::Aeqd(m) => self.p.batch_trig(points, 1.0, |sc, y| m.world_row_in(sc, y, cells)),
+            Method::Ortho(m) => self.p.batch_trig(points, 1.0, |sc, y| m.world_row_in(sc, y, cells)),
+            Method::Tmerc(t) => self.p.batch_lam(points, |lam, y| {
+                let (taup, _) = cached_row_in(y, cells, || (t.conformal_tan(row_latitude(y)), 0.0));
+                t.forward_row(lam, taup)
+            }),
+            Method::Merc(m) => self.p.batch_lam(points, |lam, y| m.world_row_in(lam, y, cells)),
+            Method::EqEarth(e) => self.p.batch_lam(points, |lam, y| e.world_row_in(lam, y, cells)),
+            Method::Moll(m) => self.p.batch_lam(points, |lam, y| m.world_row_in(lam, y, cells)),
+            Method::Robin(r) => self.p.batch_lam(points, |lam, y| r.world_row_in(lam, y, cells)),
+            Method::Sinu(s) => self.p.batch_lam(points, |lam, y| s.world_row_in(lam, y, cells)),
+            Method::NatEarth(n) => self.p.batch_lam(points, |lam, y| n.world_row_in(lam, y, cells)),
+            Method::Eckert(e, a) => self.p.batch_lam(points, |lam, y| e.world_row_in(*a, lam, y, cells)),
+            Method::Eqc(e) => self.p.batch_lam(points, |lam, y| e.world_row_in(lam, y, cells)),
+            Method::Cea(c) => self.p.batch_lam(points, |lam, y| c.world_row_in(lam, y, cells)),
+            Method::Mill(m) => self.p.batch_lam(points, |lam, y| m.world_row_in(lam, y, cells)),
+            _ => {
+                for p in points {
+                    *p = self.forward_continuous(p[0], mercator_lat(p[1]));
+                }
             }
-            rest
-        };
-        scalar(points);
+        }
     }
 
     /// `forward` without folding the longitude into `lon_0` ± 180°: past the projection's
@@ -566,27 +613,49 @@ struct Origin {
     origin: [f64; 2],
     /// Metres per CRS unit.
     to_meter: f64,
+    inv_to_meter: f64,
 }
 
 impl Origin {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     #[inline]
-    fn pairs(&self, pairs: &mut [[[f64; 2]; 2]], scale: f64, project: impl Fn((f64, f64), f64) -> [f64; 2]) {
-        for [a, b] in pairs {
-            let [sa, sb] = crate::trig::x2::pair(scale * self.lam(a[0]), scale * self.lam(b[0]));
-            *a = self.out(project(sa, a[1]));
-            *b = self.out(project(sb, b[1]));
+    fn batch_trig(&self, points: &mut [[f64; 2]], scale: f64, project: impl Fn((f64, f64), f64) -> [f64; 2]) {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let points = {
+            let (pairs, rest) = points.as_chunks_mut::<2>();
+            for [a, b] in pairs {
+                let [sa, sb] = crate::trig::x2::pair(scale * self.lam(a[0]), scale * self.lam(b[0]));
+                *a = self.out(project(sa, a[1]));
+                *b = self.out(project(sb, b[1]));
+            }
+            rest
+        };
+        for p in points {
+            *p = self.out(project((scale * self.lam(p[0])).fast_sin_cos(), p[1]));
+        }
+    }
+
+    #[inline]
+    fn batch_lam(&self, points: &mut [[f64; 2]], project: impl Fn(f64, f64) -> [f64; 2]) {
+        for p in points {
+            *p = self.out(project(self.lam(p[0]), p[1]));
         }
     }
 
     /// Longitude difference from the central meridian, in radians.
+    #[inline]
     fn lam(&self, lng: f64) -> f64 {
         (lng - self.lon_0).to_radians()
     }
 
+    #[inline]
     fn out(&self, p: [f64; 2]) -> [f64; 2] {
-        [(self.origin[0] + p[0]) / self.to_meter, (self.origin[1] + p[1]) / self.to_meter]
+        if self.to_meter == 1.0 {
+            [self.origin[0] + p[0], self.origin[1] + p[1]]
+        } else {
+            [(self.origin[0] + p[0]) * self.inv_to_meter, (self.origin[1] + p[1]) * self.inv_to_meter]
+        }
     }
+    #[inline]
     fn local(&self, p: [f64; 2]) -> [f64; 2] {
         [p[0] * self.to_meter - self.origin[0], p[1] * self.to_meter - self.origin[1]]
     }
