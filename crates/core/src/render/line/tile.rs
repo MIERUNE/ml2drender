@@ -103,6 +103,14 @@ impl<'a> LineTile<'a> {
             && (self.shared.is_none() || self.painter.is_some())
     }
 
+    /// The layout of a feature whose stroke can be drawn from its centre line if it is thin.
+    pub(super) fn feature_layout(&self, style: &LineStyle, f: &BucketFeature) -> Option<ThinLayout> {
+        if self.affine.is_none() && !self.thin_warp {
+            return None;
+        }
+        Some(self.thin_layout.unwrap_or_else(|| style.thin_layout(Some(f), &self.tf.tile)))
+    }
+
     /// Draw all features with the painter they share.
     pub(super) fn draw_shared(
         &self,
