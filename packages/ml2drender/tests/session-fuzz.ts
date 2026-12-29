@@ -1,11 +1,11 @@
 // Differential fuzzing: a long-lived session, and one behind a message port, must match a new session given the same
-// declaration. The long-lived ones also get source versions, bursts of submissions and a display to patch.
+// declaration. The long-lived ones also get source versions, bursts of submissions and a display to patch. Drags pass the same start to all of them.
 // Run: FUZZ_SEED=1 FUZZ_STEPS=2000 node tests/session-fuzz.ts (after `pnpm build:wasm`).
 import { deepEqual, equal, ok } from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import {
-  createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession, type MapSession, type RenderedImage, type SubmitOutcome,
+  createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession, type MapSession, type RenderedImage, type SubmitOutcome, transformMercatorView,
 } from '../src/index.ts';
 import { randomInt } from './fuzz-random.ts';
 
@@ -19,10 +19,18 @@ const pick = <T>(values: readonly T[]): T => values[int(values.length)]!;
 const some = <T>(values: readonly T[], n: number): T[] => values.filter(() => !chance(n));
 
 const wasm = await WebAssembly.compile(await readFile(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+/** A glyph range with solid 6 x 8 boxes for "A" and "B". */
+const glyphs = (() => {
+  const field = (number: number, bytes: Iterable<number>) => { const data = [...bytes]; return [number << 3 | 2, data.length % 128 | 128, data.length >> 7, ...data]; };
+  const text = (value: string) => new TextEncoder().encode(value);
+  const glyph = (id: number) => [8, id, ...field(2, Array(12 * 14).fill(255)), 24, 6, 32, 8, 40, 0, 48, 15, 56, 8];
+  return new Uint8Array(field(1, [...field(1, text('f')), ...field(2, text('0-255')), ...field(3, glyph(65)), ...field(3, glyph(66))]));
+})();
+const loadResource = async (url: string) => url.startsWith('/glyphs/') ? glyphs : null;
 // Every reading moves the clock past the TTL now and then, so sources are refreshed in place.
 let now = 0;
 const open = (options: { queryable: boolean; reusePixelBuffer?: boolean }) => createMapSession({
-  wasm, loadResource: async () => null, cache: { ttlMs: 10, clock: () => (now += 7) }, progressive: false, ...options,
+  wasm, loadResource, cache: { ttlMs: 10, clock: () => (now += 7) }, progressive: false, ...options,
 });
 
 /** A session behind a message port, as in a worker. */
@@ -44,6 +52,8 @@ const fillColors = ['red', '#0f0', 'blue', ['global-state', 'c'], ['case', ['boo
 const backgroundColors = ['red', '#0f0', 'blue', ['global-state', 'c'], ['step', ['zoom'], 'pink', 2, 'brown'], 'nope', ['nope']];
 
 function feature(id: number): Json {
+  // Points stay near the tile corner at the center of the view.
+  if (chance(2)) return { type: 'Feature', id, properties: { k: int(2) }, geometry: { type: 'Point', coordinates: [int(25) - 12, int(17) - 8] } };
   const x = -60 + id * 25;
   const ring = [[x, -40], [x + 30, -40], [x + 30, 40], [x, 40], [x, -40]];
   return { type: 'Feature', id, properties: { k: int(2) }, geometry: { type: 'Polygon', coordinates: [ring] } };
@@ -60,13 +70,23 @@ function source(): Json {
 
 function layer(id: string, sources: string[]): Json {
   if (chance(5)) return { id, type: 'background', paint: { 'background-color': pick(backgroundColors), 'background-opacity': pick([1, 0.5, 0.5, -1]) } };
+  const type = pick(['fill', 'fill', 'circle', 'symbol']);
+  const visibility = chance(5) && { visibility: pick(['none', 'visible', ['global-state', 'v']]) };
   return {
     id,
-    type: 'fill',
+    type,
     source: pick(sources),
-    paint: { 'fill-color': pick(fillColors), 'fill-opacity': pick([1, 0.5, ['global-state', 'o']]) },
+    ...(type === 'symbol' ? {
+      layout: { 'text-field': pick(['AB', ['case', ['==', ['get', 'k'], 1], 'A', 'BBA']]), 'text-font': ['f'], 'text-size': 12, ...visibility },
+      paint: { 'text-color': pick(fillColors.slice(0, 4)) },
+    } : {
+      paint: {
+        [`${type}-color`]: pick(fillColors), [`${type}-opacity`]: pick([1, 0.5, ['global-state', 'o']]),
+        ...(type === 'circle' && { 'circle-radius': pick([3, 6.5]) }),
+      },
+      ...(visibility && { layout: visibility }),
+    }),
     ...(chance(4) && { filter: pick([['==', ['get', 'k'], 1], ['==', 'k', 0], ['global-state', 'show']]) }),
-    ...(chance(5) && { layout: { visibility: pick(['none', 'visible', ['global-state', 'v']]) } }),
     ...(chance(5) && { minzoom: pick([1, 2, 3]) }),
   };
 }
@@ -100,9 +120,12 @@ const overlay = (scope: string): Json =>
 const overlays = () => some(['p', 'q'], 3).map(overlay);
 
 function declaration(): Json {
+  const zoom = pick([1, 2, 3]);
+  // Start with four tiles in view, or with a side of the view (24 px from its center) near a tile border.
+  const lng = pick([0, 1, -1]) * 24.5 * 360 / (512 * 2 ** zoom);
   return {
-    style: { version: 8, transition: { duration: 0, delay: 0 }, ...fragment(baseLayers, baseSources) },
-    view: { center: [0, 0], width: 48, height: 32, zoom: pick([1, 2, 3]) },
+    style: { version: 8, glyphs: '/glyphs/{fontstack}/{range}', transition: { duration: 0, delay: 0 }, ...fragment(baseLayers, baseSources) },
+    view: { center: [lng, 0], width: 48, height: 32, zoom, pixelRatio: pick([1, 1, 1.5, 2]) },
     ...states(),
     ...(chance(2) && { overlays: overlays() }),
   };
@@ -122,7 +145,10 @@ function change(previous: Json): Json {
     () => { style.state = { ...style.state, c: { default: pick(['lime', 'navy', 'gold']) } }; },
     () => { next.view.zoom = pick([1, 2, 3]); },
   ];
-  for (let i = 1 + int(2); i > 0; i--) pick(edits)();
+  // A drag moves the camera on most frames, often without any other change.
+  const drag = chance(2);
+  if (drag) next.view = transformMercatorView(next.view, { from: [0, 0], to: [(int(81) - 40) / 8, (int(81) - 40) / 8] });
+  for (let i = drag ? int(2) : 1 + int(2); i > 0; i--) pick(edits)();
   return next;
 }
 
@@ -161,6 +187,7 @@ class Display {
       this.patches++;
       const old = this.pixels;
       if (update.dx || update.dy) {
+        shifts++;
         this.pixels = new Uint8ClampedArray(data.length);
         for (let p = 0; p < data.length / 4; p++) {
           const x = p % width - update.dx, y = Math.floor(p / width) - update.dy;
@@ -190,12 +217,15 @@ async function submitAll(session: Pick<MapSession, 'submit'>, declarations: Json
 }
 
 const accepted = (status: string) => status === 'applied' || status === 'unchanged';
-let drawn = 0, bursts = 0, patches = 0;
+let drawn = 0, bursts = 0, patches = 0, shifts = 0;
 for (let step = 0; step < steps;) {
   const queryable = chance(2);
   const live = open({ queryable });
   const { session: worker, close } = openWorker(queryable);
   const displays = [new Display(), new Display()];
+  // Hosts with animations pass a clock.
+  let time = chance(2) ? 0 : undefined;
+  let panOrigin: Json;
   let current: Json;
   let next = declaration();
   for (let i = 0; i < 12 && step < steps; i++, step++) {
@@ -219,7 +249,8 @@ for (let step = 0; step < steps;) {
       else bursts++;
       if (accepted(expected.status)) {
         current = burst.at(-1);
-        const frames = await Promise.all([live.render(), worker.render(), fresh.render()]);
+        if (time !== undefined) time += int(3) * 16;
+        const frames = await Promise.all([live, worker, fresh].map(s => s.render(time, panOrigin && { panOrigin })));
         const image = frames[2]!.image;
         for (const [n, name] of ['live', 'worker'].entries()) {
           deepEqual(frames[n]!.image.data, image.data, `${name} pixels differ from a new session`);
@@ -246,13 +277,14 @@ for (let step = 0; step < steps;) {
         if (last >= 0) current = burst[last];
       }
     } catch (error) {
-      console.error(`FUZZ_SEED=${seed}, step ${step}\ncurrent: ${JSON.stringify(current)}\nnext: ${burst.map(d => JSON.stringify(d)).join('\nthen: ')}`);
+      console.error(`FUZZ_SEED=${seed}, step ${step}, time ${time}, panOrigin ${JSON.stringify(panOrigin)}\ncurrent: ${JSON.stringify(current)}\nnext: ${burst.map(d => JSON.stringify(d)).join('\nthen: ')}`);
       throw error;
     } finally {
       fresh.dispose();
     }
     // A rejected declaration leaves the session as it was, so continue from the last accepted one.
     next = current ? change(current) : declaration();
+    if (chance(panOrigin ? 8 : 2)) panOrigin = panOrigin ? undefined : current?.view;
   }
   for (const display of displays) patches += display.patches;
   live.dispose();
@@ -260,5 +292,5 @@ for (let step = 0; step < steps;) {
 }
 // A generator that is always rejected would pass without checking anything.
 ok(drawn > steps / 10, `only ${drawn} of ${steps} declarations were drawn`);
-ok(steps < 1000 || (bursts && patches), 'no burst or patched display');
-console.log(`ok: ${steps} declarations (${drawn} drawn, ${bursts} bursts, ${patches} patched displays), seed ${seed}`);
+ok(steps < 1000 || (bursts && patches && shifts), 'no burst, patched display or shifted frame');
+console.log(`ok: ${steps} declarations (${drawn} drawn, ${bursts} bursts, ${patches} patched displays, ${shifts} shifted), seed ${seed}`);
