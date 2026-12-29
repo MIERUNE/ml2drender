@@ -304,6 +304,8 @@ pub struct SymbolInstance {
     pub num_icon_vertices: usize,
     pub collision_circle_diameter: Option<f64>,
     pub text_box_scale: f64,
+    /// The text takes part in placement but waits for glyphs.
+    pub reserved: bool,
     /// `text-variable-anchor(-offset)`: anchors with their offsets (em units).
     pub anchor_offsets: Vec<(String, P)>,
     /// The label in character cells.

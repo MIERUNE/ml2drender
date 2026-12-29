@@ -1062,6 +1062,8 @@ impl Builder<'_> {
             collision_circle_diameter: circle_diameter,
             // `SymbolInstanceArray.textBoxScale` and `TextAnchorOffsetArray.textOffset` are Float32.
             text_box_scale: c.text_box_scale as f32 as f64,
+            reserved: c.horizontal.iter().any(|(_, l)| l.shaping.is_reserved())
+                || c.vertical.is_some_and(|v| v.is_reserved()),
             anchor_offsets: c
                 .variable
                 .into_iter()
@@ -1678,6 +1680,7 @@ mod tests {
             bw: 0,
             bh: 0,
             double: false,
+            reserved: false,
             metrics: Metrics { width: 0., height: 0., left: 0., top: 0., advance: 0. },
         });
         let make = |id: u32| Quad {

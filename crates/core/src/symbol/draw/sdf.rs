@@ -931,7 +931,14 @@ mod tests {
         for [a, b] in [[173, 218], [157, 157]] {
             let mut bitmap = vec![0; 6 * 5];
             bitmap[14..16].copy_from_slice(&[a, b]);
-            let tex = Tex::Glyph(Rc::new(Glyph { bitmap, bw: 2, bh: 1, metrics: Default::default(), double: false }));
+            let tex = Tex::Glyph(Rc::new(Glyph {
+                bitmap,
+                bw: 2,
+                bh: 1,
+                metrics: Default::default(),
+                double: false,
+                reserved: false,
+            }));
             let mut t = Target::new(8, 1);
             draw_textured_quad(&mut t, None, &m, &tex, &paint, &params, pts, [left, right, left, right]);
 

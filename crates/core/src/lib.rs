@@ -2889,7 +2889,15 @@ impl Renderer {
         let defer_eviction =
             self.preview || (now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| !rf.rendered.is_empty()));
         let raster_animation = now_ms.map(|t| (raster_fades.get_or_insert_with(Default::default).as_mut(), t));
+        let reserve = self.preview && self.uses_glyphs() && !self.glyphs.has_faces();
+        if reserve {
+            self.ensure_glyph_plan();
+            self.glyphs.reserve(&self.glyph_plan.borrow().as_ref().unwrap().dependencies);
+        }
         let result = self.render_inner((!defer_eviction).then_some(oldest), animation, raster_animation, None);
+        if reserve {
+            self.glyphs.release();
+        }
         let raster_pending = now_ms.is_some() && raster_fades.as_ref().is_some_and(|rf| rf.pending);
         if let Some(f) = &mut fades {
             if glyph_wait && !raster_pending && !paint_pending && result.is_ok() {

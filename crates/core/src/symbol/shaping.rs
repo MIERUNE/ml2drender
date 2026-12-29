@@ -109,6 +109,13 @@ pub(super) struct ShapeKey<S> {
     pub allow_vertical: bool,
 }
 
+impl Shaping {
+    /// Some glyphs have not arrived, so the label only keeps its place.
+    pub(super) fn is_reserved(&self) -> bool {
+        self.lines.iter().flat_map(|l| &l.glyphs).any(|g| matches!(&g.tex, Tex::Glyph(g) if g.reserved))
+    }
+}
+
 impl ShapeKey<&str> {
     fn to_owned(&self) -> ShapeKey<Box<str>> {
         let Self { numbers, vertical, allow_vertical, .. } = *self;
@@ -880,6 +887,7 @@ pub fn shape_cells(
                 bh: 0,
                 metrics: Metrics { width: 0.0, height: 0.0, left: 0.0, top: 0.0, advance: n as f64 * column },
                 double: false,
+                reserved: false,
             })),
             #[cfg(feature = "font-faces")]
             stack: "",
