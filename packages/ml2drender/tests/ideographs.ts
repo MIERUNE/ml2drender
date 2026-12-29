@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { createCache, type InitOptions, MapRenderer, type StyleSpecification } from '../src/index.ts';
+import { createCache, createMapSession, type InitOptions, MapRenderer, type SessionOptions, type StyleSpecification } from '../src/index.ts';
 import { cssFont, Ideographs } from '../src/ideographs.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -87,6 +87,29 @@ test('progressive views draw ideographs before downloads finish', () => withCanv
   assert.ok(data.some(v => v !== 0));
   assert.equal(renderer.isLoading, false);
   renderer.dispose();
+}));
+
+test('sessions draw ideographs by default unless the host supplies glyphs', () => withCanvas(Canvas, async () => {
+  const download = async (font: string, options: SessionOptions = {}) => {
+    const asked: unknown[] = [];
+    const session = createMapSession({
+      wasm, progressive: false, loadResource: async url => { asked.push(url); return null; }, ...options,
+      ...(options.loadGlyphs && { loadGlyphs: async requests => { asked.push(...requests.flatMap(r => r.codepoints)); return requests.map(() => null); } }),
+    });
+    try {
+      await session.submit({ style: style('か', font), view: { center: [0, 0], zoom: 0, width: 64, height: 64 } });
+      await session.render();
+      return asked;
+    } finally {
+      session.dispose();
+    }
+  };
+  const loadGlyphs: SessionOptions['loadGlyphs'] = async () => [];
+  assert.deepEqual(await download('Session'), []);
+  assert.deepEqual(await download('Session', { localIdeographFontFamily: undefined }), []);
+  assert.deepEqual(await download('Session', { localIdeographFontFamily: false }), ['Session/12288-12543.pbf']);
+  assert.deepEqual(await download('Session', { loadGlyphs }), ['か'.codePointAt(0)]);
+  assert.deepEqual(await download('Session', { loadGlyphs, localIdeographFontFamily: 'serif' }), []);
 }));
 
 test('fonts follow the names in the stack as in GL JS', () => {

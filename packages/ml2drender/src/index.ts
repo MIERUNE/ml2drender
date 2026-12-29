@@ -103,7 +103,8 @@ export interface InitOptions extends CommonInitOptions {
    * Draw Chinese, Japanese and Korean characters with the device's fonts instead of downloading them.
    * Pass a CSS font family such as `'sans-serif'`, the default of GL JS. As there, it follows the names in
    * `text-font`. The picture then depends on the fonts of the device. Requires `OffscreenCanvas`: hosts
-   * without it download these glyphs as usual. Default false.
+   * without it download these glyphs as usual. Defaults to `'sans-serif'` in `createMapSession` without
+   * `loadGlyphs`, and to `false` otherwise.
    */
   localIdeographFontFamily?: string | false;
   /**
@@ -320,13 +321,16 @@ export function createMapSession(options: SessionOptions = {}): MapSession {
   const {
     queryable, reusePixelBuffer = false, retryPolicy = 'backoff',
     onError = (error: unknown) => console.error(error), onResourceError = warnFailure,
+    // A host that supplies its own glyphs expects them to be used.
+    localIdeographFontFamily = options.loadGlyphs ? false : 'sans-serif',
   } = options;
   if (typeof reusePixelBuffer !== 'boolean') throw new TypeError('reusePixelBuffer must be a boolean');
   if (retryPolicy !== 'backoff' && retryPolicy !== 'manual') throw new TypeError("retryPolicy must be 'backoff' or 'manual'");
   return createSession(async (style, invalidate) => {
     const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
     return createBackend(
-      style, { ...options, onInvalidate: progressive ? invalidate : undefined, onError, onResourceError },
+      style,
+      { ...options, localIdeographFontFamily, onInvalidate: progressive ? invalidate : undefined, onError, onResourceError },
       { queryable, reusePixelBuffer, retryPolicy, onArrival: invalidate },
     );
   }, options, !!(options.cache?.shared || options.cache?.reuseStyle));
