@@ -7,6 +7,7 @@ import functools
 import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass
 from typing import Any, Generic, Literal, NamedTuple, TypeVar
 
 import httpx
@@ -15,6 +16,21 @@ from . import _native
 
 Loader = Callable[[str], Awaitable[bytes | None]]
 TileRetention = Literal["lru", "parent", "none"]
+
+
+@dataclass(frozen=True)
+class ResourceFailure:
+    """A resource that arrived but could not be read, such as an HTML page served instead of a tile.
+
+    ``message`` says what was wrong, with the URL.
+    """
+
+    url: str
+    kind: Literal["vector", "raster", "raster-dem", "tilejson", "geojson", "image", "sprite", "glyphs"]
+    message: str
+
+
+OnResourceError = Callable[[ResourceFailure], object]
 
 
 class _CoreView(NamedTuple):
@@ -63,12 +79,21 @@ _T = TypeVar("_T")
 class RenderPool:
     """Only idle cores can move between loops. Tasks, locks and clients stay on their loop."""
 
-    def __init__(self, style: str, load: Loader | None, ttl: float, tiles: TileRetention, max_workers: int) -> None:
+    def __init__(
+        self,
+        style: str,
+        load: Loader | None,
+        ttl: float,
+        tiles: TileRetention,
+        max_workers: int,
+        on_resource_error: OnResourceError | None,
+    ) -> None:
         self._style_json = style
         self._load = load
         self._ttl = ttl
         self._tiles = tiles
         self._max_workers = max_workers
+        self._on_resource_error = on_resource_error
         self._lock = threading.Lock()
         self._active: dict[asyncio.AbstractEventLoop, _Batch] = {}
         self._idle: list[_Slot] = []
@@ -83,7 +108,7 @@ class RenderPool:
         with self._lock:
             batch = self._active.get(loop)
             if batch is None:
-                batch = self._active[loop] = _Batch(self._idle, self._max_workers, self._load)
+                batch = self._active[loop] = _Batch(self._idle, self._max_workers, self._load, self._on_resource_error)
                 self._idle = []
         worker = batch.acquire()
         try:
@@ -218,11 +243,14 @@ class _Worker:
 class _Batch:
     """Renders overlapping on one event loop, possibly across a cache expiry."""
 
-    def __init__(self, idle: list[_Slot], limit: int, load: Loader | None) -> None:
+    def __init__(
+        self, idle: list[_Slot], limit: int, load: Loader | None, on_resource_error: OnResourceError | None
+    ) -> None:
         self.limit = limit
         self.workers = [_Worker(slot, bool(limit)) for slot in idle]
         self.client: httpx.AsyncClient | None = None
         self.load = load
+        self.on_resource_error = on_resource_error
         self.downloads: dict[str, _Request[bytes | None]] = {}
         self._handoff: dict[str, bytes | None] = {}
         self._size = 0
@@ -293,12 +321,16 @@ class _Batch:
                 if not request.waiters:
                     return
 
-                def deliver() -> None:
+                def deliver() -> list[tuple[str, str, str]]:
                     assert slot.native is not None
                     slot.native.set_ticket(request.ticket)
-                    slot.native.provide(url, data)
+                    return slot.native.provide(url, data)
 
-                await worker.call(slot, deliver)
+                failures = await worker.call(slot, deliver)
+                if self.on_resource_error is not None:
+                    # On the event loop. An exception fails the renders waiting for this resource.
+                    for failure in failures:
+                        self.on_resource_error(ResourceFailure(*failure))
             finally:
                 # The core may need the URL again for another tile: that is a new request.
                 if slot.pending.get(url) is request:

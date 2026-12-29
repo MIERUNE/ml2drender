@@ -1,9 +1,10 @@
 import {
-  abortReason, type Backend, type CameraMath, type CoreBox, type CoreState, type CoreView,
+  type Backend, type CameraMath, type CoreBox, type CoreState, type CoreView,
   type FeatureIndex, type FrameOptions, type RenderResult, resourceBytes, type ResourceFailure,
   type ScreenCamera, type StyleSnapshot, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { Arrivals, glyphPattern } from './arrivals.ts';
+import { RenderDownloads, type SharedDownload, waitFor } from './downloads.ts';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import { clearUpdate, getUpdateToken, patchPixelBuffer, readUpdate, recordUpdate } from './frame-update.ts';
 import { HostImages, isSimpleLosslessWebp } from './host-images.ts';
@@ -44,13 +45,9 @@ interface Core {
 interface Subscription { url?: string; glyphFonts?: readonly string[]; needed: boolean }
 
 /** A download that renders share. */
-interface Download {
-  request: Promise<void>;
-  controller: AbortController;
+interface Download extends SharedDownload {
   /** The newest ticket of each core that takes the result. */
   waiters: Map<Core, number>;
-  /** Renders that still wait. */
-  liveWaiters: number;
 }
 
 interface PendingRequest extends Download {
@@ -67,29 +64,6 @@ type GlyphRequests = Set<PendingGlyphBatch>;
 
 function join(download: Download, core: Core, ticket: number): void {
   download.waiters.set(core, Math.max(download.waiters.get(core) ?? 0, ticket));
-  download.liveWaiters++;
-}
-
-/** Wait for a download that `signal` can leave. The last render to leave cancels it, after `forget`. */
-function waitFor(download: Download, signal: AbortSignal | undefined, forget: () => void): Promise<void> {
-  if (!signal) return download.request;
-  return new Promise((resolve, reject) => {
-    const leave = () => {
-      const reason = abortReason(signal);
-      if (--download.liveWaiters === 0) {
-        forget();
-        download.controller.abort(reason);
-      }
-      reject(reason);
-    };
-    if (signal.aborted) return leave();
-    signal.addEventListener('abort', leave, { once: true });
-    const settle = (done: () => void) => {
-      signal.removeEventListener('abort', leave);
-      done();
-    };
-    download.request.then(() => settle(resolve), error => settle(() => reject(error)));
-  });
 }
 
 /** Whether the last render on a retired core has ended, which frees it. */
@@ -641,6 +615,7 @@ export class WasmBackend implements Backend {
     const ticket = ++this.lastTicket;
     this.tickets.add(ticket);
     let arrivals: Arrivals | undefined;
+    let downloads: RenderDownloads | undefined;
     let prepared = false;
     try {
       const notify = !view.tiled && !source.length ? this.onInvalidate : undefined;
@@ -694,17 +669,19 @@ export class WasmBackend implements Backend {
           if (glyphRequests.length) this.followGlyphs(core, glyphRequests, ticket, notify, !!this.onArrival);
           break;
         }
+        // A glyph request may join multiple batches. Early arrivals span rounds.
+        if (signal || urls.length > 1 || glyphRequests.length) downloads ??= new RenderDownloads(signal);
         let loading: Promise<unknown>;
         if (overlap && (arrivals || (urls.length > 0 && total > 1))) {
           arrivals ??= new Arrivals((this.ttlMs === 0 ? 1 : 32) * 1024 * 1024,
             url => this.snapshot.isTileDocument(url));
           loading = arrivals.wait(urls, this.glyphPattern,
-            (url, cache) => this.fetch(core, url, ticket, signal, cache),
-            glyphRequests.length ? () => this.fetchGlyphBatches(core, glyphRequests, ticket, signal) : undefined);
+            (url, cache) => this.fetch(core, url, ticket, downloads, cache),
+            glyphRequests.length ? () => this.fetchGlyphBatches(core, glyphRequests, ticket, downloads) : undefined);
         } else {
           if (round >= 32) throw new Error('Resource requests did not settle');
-          const pending = urls.map((url) => this.fetch(core, url, ticket, signal));
-          if (glyphRequests.length) pending.push(...this.fetchGlyphBatches(core, glyphRequests, ticket, signal));
+          const pending = urls.map((url) => this.fetch(core, url, ticket, downloads));
+          if (glyphRequests.length) pending.push(...this.fetchGlyphBatches(core, glyphRequests, ticket, downloads));
           loading = Promise.all(pending);
         }
         // Give cache hits a chance to finish. Only start CPU work after the loader has
@@ -776,8 +753,10 @@ export class WasmBackend implements Backend {
       // Mark the instance before release tries to trim tiles or free the core.
       if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
       if (prepared && !brokenInstances.has(w)) w.renderer_discard_base?.(core.handle, ticket);
+      downloads?.cancel(error);
       throw error;
     } finally {
+      downloads?.close();
       this.tickets.delete(ticket);
       if (!brokenInstances.has(w)) this.release(core);
     }
@@ -834,8 +813,8 @@ export class WasmBackend implements Backend {
 
   // Share the download, but deliver it once per core with that core's newest ticket.
   // Overlapping renders have separate cores only across a TTL or `OVERLAP_RENDERS` boundary.
-  private fetch(core: Core, url: string, ticket: number, signal?: AbortSignal, glyphs?: Arrivals): Promise<void> {
-    throwIfAborted(signal);
+  private fetch(core: Core, url: string, ticket: number, downloads?: RenderDownloads, glyphs?: Arrivals): Promise<void> {
+    throwIfAborted(downloads?.signal);
     let entry = core.pending.get(url);
     if (entry) {
       join(entry, core, ticket);
@@ -843,7 +822,10 @@ export class WasmBackend implements Backend {
       const w = this.wasm;
       const controller = new AbortController();
       const waiters = new Map([[core, ticket]]);
-      const created: PendingRequest = { waiters, controller, liveWaiters: 1, request: Promise.resolve() };
+      const created: PendingRequest = {
+        waiters, controller, liveWaiters: 0, request: Promise.resolve(),
+        forget: () => core.pending.get(url) === created && core.pending.delete(url),
+      };
       const cached = glyphs?.lookup(url);
       const download = cached ? Promise.resolve(cached) : this.loadResource(url, controller.signal);
       created.request = download.then(async (loaded) => {
@@ -888,19 +870,14 @@ export class WasmBackend implements Backend {
           });
         });
         this.reportFailures(waiters.keys());
-      }).finally(() => {
-        if (core.pending.get(url) === created) core.pending.delete(url);
-      });
-      // Prevent unhandled rejections if all waiters detach via AbortSignal before settlement.
+      }).finally(created.forget);
+      // A later loader can throw synchronously before Promise.all attaches.
       created.request.catch(() => {});
       core.pending.set(url, created);
       entry = created;
     }
     if (glyphs) (entry.glyphWaiters ??= new Set()).add(glyphs);
-    return waitFor(entry, signal, () => {
-      // An abort handler can start another draw before the loader settles.
-      if (core.pending.get(url) === entry) core.pending.delete(url);
-    });
+    return waitFor(entry, downloads);
   }
 
   /** Tell the host about unreadable resources, once for all cores that were given the same one. */
@@ -945,8 +922,8 @@ export class WasmBackend implements Backend {
 
   // Deduplicate in-flight code points across overlapping renders, delivering each batch with the
   // exact code points it requested so concurrent renders cannot lose or misattribute glyphs.
-  private fetchGlyphBatches(core: Core, requests: GlyphRequest[], ticket: number, signal?: AbortSignal): Promise<void>[] {
-    throwIfAborted(signal);
+  private fetchGlyphBatches(core: Core, requests: GlyphRequest[], ticket: number, downloads?: RenderDownloads): Promise<void>[] {
+    throwIfAborted(downloads?.signal);
     const matched = new Set<PendingGlyphBatch>();
     const remaining: GlyphRequest[] = [];
     for (const req of requests) {
@@ -978,7 +955,8 @@ export class WasmBackend implements Backend {
         covered,
         waiters,
         controller,
-        liveWaiters: 1,
+        liveWaiters: 0,
+        forget: () => core.pendingGlyphs.delete(created),
         request: Promise.resolve(),
       };
       created.request = this.loadGlyphs!(snapshot, controller.signal).then((responses) => {
@@ -1006,14 +984,11 @@ export class WasmBackend implements Backend {
             ),
           );
         }
-      }).finally(() => {
-        core.pendingGlyphs.delete(created);
-      });
-      created.request.catch(() => {});
+      }).finally(created.forget);
       core.pendingGlyphs.add(created);
       batches.push(created);
     }
-    return batches.map(batch => waitFor(batch, signal, () => core.pendingGlyphs.delete(batch)));
+    return batches.map(batch => waitFor(batch, downloads));
   }
 
   private createCore(
