@@ -278,15 +278,22 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
                 });
                 (points, Some(triangles))
             }
-            None => {
-                tile.project(&shape, if globe_outline.is_some() { ring_count } else { points.len() }, screen);
-                if let Some(projected) = projected
-                    && painter.fill.visible
-                {
-                    projected.extend_from_slice(&screen[..ring_count]);
+            None => match projected.filter(|_| painter.fill.visible) {
+                // Mercator has no subdivision vertices. Draw directly from the
+                // ring positions that the outline pass will read later.
+                Some(positions) if !painter.is_projected => {
+                    let start = positions.len();
+                    positions.extend(points.iter().map(|&p| tile.to_screen(p)));
+                    (&positions[start..], None)
                 }
-                (screen, None)
-            }
+                cache => {
+                    tile.project(&shape, if globe_outline.is_some() { ring_count } else { points.len() }, screen);
+                    if let Some(positions) = cache {
+                        positions.extend_from_slice(&screen[..ring_count]);
+                    }
+                    (screen, None)
+                }
+            },
         };
     if (!painter.is_projected || smooth || shape.rings()) && outside_clip(active_screen, clip) {
         return;
