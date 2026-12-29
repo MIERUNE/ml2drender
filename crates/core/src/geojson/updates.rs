@@ -92,23 +92,26 @@ impl Rows {
     }
 
     /// Runs of unchanged features and replacements, in source order for each world. A replacement
-    /// hides the original row even when it has no geometry in that world.
-    pub(super) fn runs<'a>(&'a self, base: &'a Parts) -> impl Iterator<Item = (usize, &'a [GFeature])> {
+    /// hides the original row even when it has no geometry in that world. Unchanged runs also give
+    /// their position in `base`.
+    pub(super) fn runs<'a>(&'a self, base: &'a Parts) -> impl Iterator<Item = (usize, Option<usize>, &'a [GFeature])> {
         base.iter().enumerate().flat_map(|(world, features)| {
             let mut rest = features.as_slice();
             let mut edits = self.changes.iter();
             let mut replacement = None;
             std::iter::from_fn(move || {
                 if let Some(run) = replacement.take() {
-                    return Some((world, run));
+                    return Some((world, None, run));
                 }
                 let Some((&row, parts)) = edits.next() else {
-                    return (!rest.is_empty()).then(|| (world, std::mem::take(&mut rest)));
+                    return (!rest.is_empty())
+                        .then(|| (world, Some(features.len() - rest.len()), std::mem::take(&mut rest)));
                 };
+                let start = features.len() - rest.len();
                 let (run, tail) = rest.split_at(first_row(rest, row));
                 rest = &tail[tail.iter().take_while(|f| f.row == row).count()..];
                 replacement = Some(parts[world].as_slice());
-                Some((world, run))
+                Some((world, Some(start), run))
             })
         })
     }
@@ -207,7 +210,7 @@ impl GeoJsonIndex {
         let bounds = |f: &GFeature| [f.min_x, f.min_y, f.max_x, f.max_y];
         let bounds: Vec<_> = match &self.edits {
             None => self.features.iter().flatten().take(limit + 1).map(bounds).collect(),
-            Some(rows) => rows.runs(&self.features).flat_map(|(_, fs)| fs).take(limit + 1).map(bounds).collect(),
+            Some(rows) => rows.runs(&self.features).flat_map(|(_, _, fs)| fs).take(limit + 1).map(bounds).collect(),
         };
         (bounds.len() <= limit).then_some(bounds)
     }
@@ -333,7 +336,7 @@ mod tests {
         index.enable_updates(&data);
         let ordinals = |idx: &GeoJsonIndex| {
             let runs = idx.edits.as_ref().unwrap().runs(&idx.features);
-            runs.flat_map(|(world, fs)| fs.iter().map(move |f| (world, f.row))).collect::<Vec<_>>()
+            runs.flat_map(|(world, _, fs)| fs.iter().map(move |f| (world, f.row))).collect::<Vec<_>>()
         };
         index.commit_update(index.prepare_update(&[], &[]).unwrap());
         assert!(index.edits.as_ref().unwrap().changes.is_empty());
