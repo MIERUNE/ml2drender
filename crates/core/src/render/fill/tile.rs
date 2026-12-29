@@ -209,7 +209,7 @@ impl<'b> FillShape<'b> {
 pub(super) fn fill_tile<'a>(
     ctx: &'a Ctx<'a>,
     tf: &'a TileFeatures<'a>,
-    bucket: Rc<FillBucket>,
+    build: impl FnOnce(Option<[f32; 4]>) -> Rc<FillBucket>,
     tr: [f64; 2],
     clip: [usize; 4],
     rect: Option<[usize; 4]>,
@@ -220,12 +220,16 @@ pub(super) fn fill_tile<'a>(
         let w = world(p);
         [w[0] + tr[0], w[1] + tr[1]]
     };
+    let mercator_area = if !ctx.transform.is_projected() {
+        TileClipInv::new(&|p| ctx.transform.world_to_screen(to_world(p)), clip).and_then(|inv| inv.padded(2.0))
+    } else {
+        None
+    };
+    let bucket = build(mercator_area);
     let crs_warp = bucket.crs_warp(ctx, &tf.tile, tr);
     let projection = FillProjection::new(ctx, &tf.tile, tr);
-    let area = if !ctx.transform.is_projected() {
-        TileClipInv::new(&|p| ctx.transform.world_to_screen(to_world(p)), clip)
-            .and_then(|inv| inv.padded(2.0))
-            .map(|a| (a, false))
+    let area = if let Some(a) = mercator_area {
+        Some((a, false))
     } else if projection.smoothness == TileSmooth::Flat
         && let Some(q) = projection.quad
     {
@@ -410,6 +414,69 @@ mod tests {
     use crate::render::{Mask, dummy_tile};
 
     #[test]
+    fn partial_fill_keeps_enclosing_and_touching_rings_without_caching_the_clip() {
+        use crate::render::{Pass, Target, TileBuckets, bucket_inputs, draw_fill};
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version": 8, "sources": {"s": {"type": "vector"}},
+            "layers": [{"id": "f", "type": "fill", "source": "s", "source-layer": "p",
+                        "paint": {"fill-opacity": 0.5, "fill-translate": [2, 0]}}]
+        }));
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let inputs = bucket_inputs(&style.layers);
+        let mut ctx = Ctx::new(&transform, &images).with_bucket_inputs(&inputs, false);
+        ctx.keep_buckets = false;
+        let square = |l, r| vec![[l, l], [r, l], [r, r], [l, r], [l, l]];
+        let features = [
+            vec![square(512, 1024)],
+            vec![square(2000, 6000)],
+            vec![square(4200, 4500)],
+            vec![square(3000, 5000), square(4040, 4140).into_iter().rev().collect()],
+        ]
+        .into_iter()
+        .map(|rings| mvt::Feature {
+            id: None,
+            ty: GeomType::Polygon,
+            properties: crate::expression::Properties::Object(Default::default()),
+            geometry: mvt::Geometry::from_paths(rings),
+        })
+        .collect();
+        let data = mvt::encode(&[mvt::Layer { name: "p".into(), extent: 8192, features }]);
+        let layers = mvt::decode(&data, |_| true).unwrap();
+        let buckets = TileBuckets::default();
+        let mask = Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
+        let tf = TileFeatures { tile: dummy_tile(), layer: &layers[0], mask: &mask, buckets: Some(&buckets) };
+        let layer = &style.layers[0];
+        let partial = FillBucket::build(layer, &ctx, &tf, 0., Some([4000., 4000., 4200., 4200.]));
+        assert_eq!(partial.polygons.len(), 3);
+        assert_eq!(partial.ring_lens.len(), 4);
+        let draw = |ctx: &Ctx, clip| {
+            let mut target = Target::new(512, 512);
+            target.clip = clip;
+            draw_fill(
+                &mut target,
+                layer,
+                ctx,
+                std::slice::from_ref(&tf),
+                Pass::All,
+                None,
+                #[cfg(feature = "scene-capture")]
+                None,
+            );
+            assert!(target.px.iter().any(|p| p[3] > 0));
+            target.px
+        };
+        let clips = [[250, 250, 266, 266], [34, 34, 70, 70]];
+        let cropped = clips.map(|clip| draw(&ctx, clip));
+        assert!(buckets.borrow().is_empty());
+        ctx.keep_buckets = true;
+        for (clip, pixels) in clips.into_iter().zip(cropped) {
+            assert_eq!(draw(&ctx, clip), pixels);
+        }
+        assert_eq!(buckets.borrow().len(), 1);
+    }
+
+    #[test]
     fn shared_fill_clip_and_outline_storage_preserve_polygon_order() {
         let style = crate::style::Style::parse(serde_json::json!({
             "version": 8, "sources": {"s": {"type": "vector"}},
@@ -444,7 +511,7 @@ mod tests {
         let tf = TileFeatures { tile: dummy_tile(), layer: &layer, mask: &Mask::empty(), buckets: None };
         let bucket = Rc::new(FillBucket::new(&style.layers[0], &ctx, &tf, 0.));
         let mut out = Vec::new();
-        let clipped = |x| fill_tile(&ctx, &tf, bucket.clone(), [0.; 2], [x, 250, x + 16, 266], None, None);
+        let clipped = |x| fill_tile(&ctx, &tf, |_| bucket.clone(), [0.; 2], [x, 250, x + 16, 266], None, None);
         assert_eq!(clipped(250).clipped_groups(0, &mut out).unwrap(), &[(0, 1..3), (0, 6..7), (0, 298..300)]);
         let fragmented = clipped(120).clipped_groups(0, &mut out).unwrap();
         assert_eq!(fragmented.len(), 64);
