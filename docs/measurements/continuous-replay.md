@@ -110,6 +110,31 @@ The largest improvement was at DPR 1. At DPR 2 the p95 changed little and the
 slowest input per run (p99 of 96) took longer. An active synchronous Wasm draw
 still has to finish before the worker can process another camera.
 
+### Background reuse during a Worker pan
+
+A label fade can redraw the last drag position before the next input arrives.
+The renderer now keeps the pixels below the labels across that draw. While
+vector tiles load, it also checks which tiles supply the visible geometry,
+including parent and child fallbacks. A change to that list triggers a full
+repaint. Each frame still gets a fresh feature index and symbol pass.
+
+This separate Chrome run used the same controller for both Wasm builds, with
+`72ca3238` as the baseline. The table shows medians of five runs per build
+after one warm-up pair, alternating the order. Every run showed all 96
+positions and issued 12 requests. Times end at canvas upload.
+
+| DPR | Wasm build | Pan p50 / p95 / p99 (ms) | East tile request (ms) |
+| ---: | --- | ---: | ---: |
+| 1 | Baseline | 1.5 / 5.1 / 5.9 | 0.3 |
+| 1 | Reuse during fades and loading | 1.4 / 3.3 / 5.2 | 0.3 |
+| 2 | Baseline | 2.6 / 11.0 / 12.0 | 0.4 |
+| 2 | Reuse during fades and loading | 2.3 / 6.9 / 11.1 | 0.3 |
+
+A separate fixed-clock replay repeated every fourth drag position and delivered
+resources on the same schedule to both builds. At each DPR the two builds
+produced identical RGBA pixels, ordered feature keys, loading and redraw flags,
+and request sequences across 216 frames, including 30 while loading.
+
 ### Background reuse during loading
 
 With feature queries enabled, a stationary draw can share the pixels and immutable query layers below the first symbol while glyphs arrive and labels fade. The 16 MiB pixel limit still applies. Symbols and later overlays get fresh query records.

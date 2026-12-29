@@ -15,6 +15,9 @@ use super::{
 pub(super) struct PanBackground {
     pub(super) stop: usize,
     pub(super) pixels: Vec<[u8; 4]>,
+    // While tiles are loading, a missing tile can expose a parent or its
+    // children. Match both the drawn tile and the tile supplying its data.
+    pub(super) preview: Option<Vec<Vec<(RenderTile, TileId)>>>,
     // A second view change before drawing must discard the pending shift.
     pub(super) pending: Option<Scroll>,
 }

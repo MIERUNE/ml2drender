@@ -2359,7 +2359,7 @@ impl Renderer {
             Start::Clear => frame_bench::FramePath::Clear,
             Start::Prepare(..) => frame_bench::FramePath::Prepare,
             Start::Prepared(_) => frame_bench::FramePath::Prepared,
-            Start::Scroll(..) => frame_bench::FramePath::Pan,
+            Start::Pan(_) => frame_bench::FramePath::Pan,
             Start::Fade(..) => frame_bench::FramePath::Fade,
         });
         let mut prepare = None;
@@ -2385,22 +2385,24 @@ impl Renderer {
                 background = Some(base.pixels.as_slice());
                 base.stop
             }
-            Start::Scroll(mut base, scroll) => {
+            Start::Pan(mut base) => {
                 debug_assert_eq!(base.pixels.len(), w * h);
-                let dirty = scroll.apply(&mut base.pixels, w, h);
-                let mut surface = render::raster::Target::from_pixels(w, h, std::mem::take(&mut base.pixels));
-                self.paint_regions(
-                    &mut surface,
-                    &ctx,
-                    &mut frame,
-                    &symbol::fade::Placed::default(),
-                    &[],
-                    &dirty,
-                    &visible[..base.stop],
-                    clear,
-                    None,
-                );
-                base.pixels = surface.px;
+                if let Some(scroll) = base.pending.take() {
+                    let dirty = scroll.apply(&mut base.pixels, w, h);
+                    let mut surface = render::raster::Target::from_pixels(w, h, std::mem::take(&mut base.pixels));
+                    self.paint_regions(
+                        &mut surface,
+                        &ctx,
+                        &mut frame,
+                        &symbol::fade::Placed::default(),
+                        &[],
+                        &dirty,
+                        &visible[..base.stop],
+                        clear,
+                        None,
+                    );
+                    base.pixels = surface.px;
+                }
                 // The overlap contains pixels, not hits. Index the whole viewport
                 // in style order before the symbol pass appends its own records.
                 if let Some(index) = index.as_deref_mut() {
