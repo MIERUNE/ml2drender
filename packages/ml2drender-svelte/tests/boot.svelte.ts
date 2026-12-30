@@ -1,6 +1,6 @@
 import type { StyleSpecification } from '@ml2drender/wasm';
 import { flushSync, mount } from 'svelte';
-import type { Camera } from '../src/context.svelte.ts';
+import type { Camera } from '../src/index.ts';
 import Harness from './Harness.svelte';
 import type { HarnessApi, HarnessState, HarnessStats } from './types.ts';
 

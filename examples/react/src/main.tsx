@@ -1,10 +1,8 @@
+import { Map, Marker, Overlay, type Camera, type OverlayProps } from '@ml2drender/react';
 import type { StyleSpecification } from '@ml2drender/wasm';
 import type { Feature } from 'geojson';
 import { StrictMode, useMemo, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Map, type Camera } from './Map.tsx';
-import { Marker } from './Marker.tsx';
-import { Overlay, type OverlayProps } from './Overlay.tsx';
 
 const cities = [
   { name: 'Sapporo', at: [141.35, 43.07] },

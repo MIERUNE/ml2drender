@@ -3,10 +3,7 @@
     type MapCanvasProjection, type MapSnapshot, type StyleSpecification,
   } from '@ml2drender/wasm';
   import { createBrowserSession } from '@ml2drender/wasm/browser';
-  import type { Camera, OverlayProps } from '../src/context.svelte.ts';
-  import Map from '../src/Map.svelte';
-  import Marker from '../src/Marker.svelte';
-  import Overlay from '../src/Overlay.svelte';
+  import { Map, Marker, Overlay, type Camera, type OverlayProps } from '../src/index.ts';
   import type { HarnessState, HarnessStats } from './types.ts';
 
   const POINT = [0, 0] as const;
@@ -96,7 +93,7 @@
       <Overlay
         scope={item.id}
         order={item.order}
-        slot={item.slot}
+        layerSlot={item.slot}
         {sources}
         layers={fills[item.color ?? item.id]}
       />

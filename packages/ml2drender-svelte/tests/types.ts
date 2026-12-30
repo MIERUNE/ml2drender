@@ -1,5 +1,5 @@
 import type { SubmitOutcome } from '@ml2drender/wasm';
-import type { Camera } from '../src/context.svelte.ts';
+import type { Camera } from '../src/index.ts';
 
 export interface HarnessOverlay {
   id: string;

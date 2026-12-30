@@ -4,9 +4,7 @@ import { createBrowserSession } from '@ml2drender/wasm/browser';
 import { Activity, memo, StrictMode, Suspense, use, useLayoutEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
-import { Map, type Camera } from '../src/Map.tsx';
-import { Marker } from '../src/Marker.tsx';
-import { Overlay, type OverlayProps } from '../src/Overlay.tsx';
+import { Map, Marker, Overlay, type Camera, type OverlayProps } from '../src/index.ts';
 
 const POINT = [0, 0] as const;
 const square = (r: number) => ({

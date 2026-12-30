@@ -1,10 +1,7 @@
 <script lang="ts">
+  import { Map, Marker, Overlay, type Camera, type OverlayProps } from '@ml2drender/svelte';
   import type { MapCanvasProjection, StyleSpecification } from '@ml2drender/wasm';
   import type { Feature } from 'geojson';
-  import type { Camera, OverlayProps } from './context.svelte.ts';
-  import Map from './Map.svelte';
-  import Marker from './Marker.svelte';
-  import Overlay from './Overlay.svelte';
 
   const cities = [
     { name: 'Sapporo', at: [141.35, 43.07] },
@@ -90,7 +87,7 @@
   >
     <Overlay scope="places" order={20} sources={placeSources} sourceVersions={placeVersions} layers={placeLayers} />
     {#if route}
-      <Overlay scope="route" slot="belowGrid" order={10} sources={routeSources} sourceVersions={routeVersions} layers={routeLayers} />
+      <Overlay scope="route" layerSlot="belowGrid" order={10} sources={routeSources} sourceVersions={routeVersions} layers={routeLayers} />
     {/if}
     <Marker lngLat={cities[selected].at}>
       <span style="display: block; margin-top: -56px; padding: 2px 8px; border-radius: 4px; background: #fff;">

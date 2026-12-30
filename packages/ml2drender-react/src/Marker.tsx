@@ -1,8 +1,13 @@
 import type { ReactNode } from 'react';
 import { usePresentedMap } from './context.ts';
 
+export interface MarkerProps {
+  lngLat: readonly [number, number];
+  children?: ReactNode;
+}
+
 /** HTML centered on a coordinate of the displayed frame, so it never runs ahead of the canvas. */
-export function Marker({ lngLat, children }: { lngLat: readonly [number, number]; children?: ReactNode }) {
+export function Marker({ lngLat, children }: MarkerProps) {
   const map = usePresentedMap();
   // Longitudes keep their world copy, also after panning around the globe. Use the copy closest to the center.
   const [lng, lat] = lngLat;
