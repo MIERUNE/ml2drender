@@ -163,13 +163,17 @@ const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 
   const crs = { projjson: longlat, tileMatrixSet: { origin: [-180, 90] as [number, number], extentAtZoom0: 360 } };
   for (const r of [...renderers, await WasmRenderer.init(style, { wasm, loadResource, cache: { ttlMs: 0 } })]) {
     for (const map of [r, r.projected(crs)]) {
-      const [png, webp, jpg] = await Promise.all([
+      const [png, webp, lossy, jpg] = await Promise.all([
         map.renderEncoded(tile, 'png', options),
         map.renderEncoded(view, 'webp'),
+        map.renderEncoded(view, { webp: 79.5 }),
         map.renderEncoded(box, { jpeg: 79.5 }),
       ]);
       assert.deepEqual(png, await (await map.renderTile(tile, options)).toPng());
-      assert.deepEqual(webp, await (await map.renderView(view)).toWebp());
+      const image = await map.renderView(view);
+      assert.deepEqual(webp, await image.toWebp());
+      assert.deepEqual(lossy, await image.toWebp(80));
+      await assert.rejects(map.renderEncoded(tile, { webp: NaN }), /quality must be finite/);
       assert.deepEqual(jpg, await (await map.render(box)).toJpeg(80));
       await assert.rejects(map.renderEncoded(tile, { jpeg: NaN }), /quality must be finite/);
       await assert.rejects(map.renderEncoded(view, 'png', { signal: AbortSignal.abort() }), { name: 'AbortError' });
@@ -310,8 +314,8 @@ async function outcome(call: () => Promise<unknown>) {
     const value = await call();
     if (value && typeof value === 'object' && 'toPng' in value) {
       const image = value as Awaited<ReturnType<R['renderView']>>;
-      const [png, webp, jpeg] = await Promise.all([image.toPng(), image.toWebp(), image.toJpeg(80)]);
-      return { width: image.width, height: image.height, data: [...image.data], png: [...png], webp: [...webp], jpeg: [...jpeg] };
+      const [png, webp, lossy, jpeg] = await Promise.all([image.toPng(), image.toWebp(), image.toWebp(80), image.toJpeg(80)]);
+      return { width: image.width, height: image.height, data: [...image.data], png: [...png], webp: [...webp], lossy: [...lossy], jpeg: [...jpeg] };
     }
     return value instanceof Uint8Array ? [...value] : value;
   } catch (error) {

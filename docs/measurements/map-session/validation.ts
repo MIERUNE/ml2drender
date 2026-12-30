@@ -1,4 +1,5 @@
 // Run from the renderer checkout under test. Only reads local files.
+import { createWasmMemory } from '../../../packages/ml2drender/src/wasm-memory.ts';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
@@ -50,7 +51,7 @@ for (const [name, fragment] of Object.entries(cases)) {
 
 // Time only the two synchronous exports. The preloaded input and each style handle
 // stay live through their call. Free the handle before starting another sample.
-const w = (await WebAssembly.instantiate(wasm)).exports as unknown as {
+const w = (await WebAssembly.instantiate(wasm, { env: { memory: createWasmMemory(wasm) } })).exports as unknown as {
   memory: WebAssembly.Memory;
   alloc(n: number): number;
   dealloc(p: number, n: number): void;
@@ -61,6 +62,7 @@ const w = (await WebAssembly.instantiate(wasm)).exports as unknown as {
 function measure(name: string, style: object) {
   const bytes = new TextEncoder().encode(JSON.stringify(style));
   const p = w.alloc(bytes.length);
+  if (!p) throw new RangeError('Cannot allocate Wasm input');
   new Uint8Array(w.memory.buffer, p, bytes.length).set(bytes);
   const samples: number[][] = [[], []];
   for (let i = 0; i < 240; i++) {

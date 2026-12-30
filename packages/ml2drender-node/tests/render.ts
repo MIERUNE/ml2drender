@@ -47,7 +47,9 @@ assert.deepEqual(pixel(0, 0), [255, 255, 255, 255]);
 assert.deepEqual(pixel(32, 16), [255, 0, 0, 255]);
 
 assert.deepEqual([...(await image.toPng()).subarray(1, 4)], [0x50, 0x4e, 0x47]);
-assert.deepEqual([...(await image.toWebp()).subarray(8, 12)], [0x57, 0x45, 0x42, 0x50]);
+assert.equal(new TextDecoder().decode((await image.toWebp()).subarray(12, 16)), 'VP8L');
+assert.equal(new TextDecoder().decode((await image.toWebp(0)).subarray(12, 16)), 'VP8 ');
+await assert.rejects(image.toWebp(Infinity), RangeError);
 assert.deepEqual([...(await image.toJpeg(80)).subarray(0, 2)], [0xff, 0xd8]);
 // A JSON string is not a style.
 await assert.rejects(MapRenderer.init(JSON.stringify(style) as any), /layers array/);

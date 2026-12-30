@@ -8,7 +8,7 @@ import {
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
-async function display(session: DisplaySession = createMapSession({ wasm })) {
+async function display(session: DisplaySession = createMapSession({ wasm, memoryLimit: 96 << 20 })) {
   const frame = await session.render();
   if (!frame) return;
   // @ts-expect-error Only software frames guarantee synchronous pixels.
@@ -115,9 +115,10 @@ async function projectedPngs(renderer: MapRenderer): Promise<Uint8Array<ArrayBuf
   const camera = await utmRenderer.renderView(view);
   const encoded: Uint8Array<ArrayBuffer> = await utmRenderer.renderEncoded(view, { jpeg: 85 });
   void encoded;
+  await renderer.renderEncoded(view, { webp: 80 });
   // @ts-expect-error JPEG requires a quality.
   await renderer.renderEncoded(view, 'jpeg');
-  return Promise.all([box.toPng(), tile.toWebp(), tile.toJpeg(80), camera.toPng()]);
+  return Promise.all([box.toPng(), tile.toWebp(), tile.toWebp(80), tile.toJpeg(80), camera.toPng()]);
 }
 
 async function sourceTile(renderer: MapRenderer): Promise<Response> {
@@ -209,7 +210,7 @@ MapRenderer.init({ version: 7, sources: {}, layers: [] });
 
 async function sharedRender(style: StyleSpecification) {
   using shared = createCache({ styleBytes: 16 << 20, glyphBytes: 4 << 20 });
-  const r = await MapRenderer.init(style, {wasm, cache: {ttlMs: 0, shared}});
+  const r = await MapRenderer.init(style, {wasm, memoryLimit: 96 << 20, cache: {ttlMs: 0, shared}});
   try {
     return await r.renderTile({z: 0, x: 0, y: 0});
   } finally {

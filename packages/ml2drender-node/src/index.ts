@@ -97,7 +97,7 @@ interface Binding extends CameraMath {
   project(projjson: string, lng: number, lat: number): number[];
   unproject(projjson: string, x: number, y: number): number[] | null;
   encodePng(rgba: Uint8Array, width: number, height: number): Promise<Uint8Array<ArrayBuffer>>;
-  encodeWebp(rgba: Uint8Array, width: number, height: number): Promise<Uint8Array<ArrayBuffer>>;
+  encodeWebp(rgba: Uint8Array, width: number, height: number, quality?: number): Promise<Uint8Array<ArrayBuffer>>;
   encodeJpeg(rgba: Uint8Array, width: number, height: number, quality: number): Promise<Uint8Array<ArrayBuffer>>;
 }
 
@@ -200,6 +200,7 @@ class NativeBackend implements Backend {
   encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: ImageFormat): Promise<Uint8Array<ArrayBuffer>> {
     if (format === 'png') return binding.encodePng(rgba, width, height);
     if (format === 'webp') return binding.encodeWebp(rgba, width, height);
+    if ('webp' in format) return binding.encodeWebp(rgba, width, height, format.webp);
     return binding.encodeJpeg(rgba, width, height, format.jpeg);
   }
 

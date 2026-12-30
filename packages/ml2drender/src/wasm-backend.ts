@@ -26,6 +26,10 @@ import { type Core, type GlyphRequests, released, type Requests, WasmResourceLoa
 function encodePixels(w: WasmExports, ptr: number, len: number, width: number, height: number, format: ImageFormat) {
   if (format === 'png') return w.encode_png(ptr, len, width, height);
   if (format === 'webp') return w.encode_webp(ptr, len, width, height);
+  if ('webp' in format) {
+    if (!w.encode_webp_lossy) throw new Error('This WASM build does not support lossy WebP encoding');
+    return w.encode_webp_lossy(ptr, len, width, height, format.webp);
+  }
   return w.encode_jpeg(ptr, len, width, height, format.jpeg);
 }
 
@@ -468,12 +472,13 @@ export class WasmBackend implements Backend {
   private setView(handle: number, view: (CoreView & { pan?: PixelPan }) | CoreBox, projjsonBytes?: Uint8Array) {
     const w = this.wasm;
     if (!('projjson' in view)) {
-      if (view.pan && w.renderer_set_pixel_pan) {
-        const { origin, dx, dy } = view.pan;
-        return w.renderer_set_pixel_pan(handle, view.lng, view.lat, view.zoom, view.width, view.height,
-          view.pixelRatio, ...origin, dx, dy);
-      }
-      return w.renderer_set_view(handle, ...viewArgs(view));
+      const ok = view.pan && w.renderer_set_pixel_pan
+        ? w.renderer_set_pixel_pan(handle, view.lng, view.lat, view.zoom, view.width, view.height,
+          view.pixelRatio, ...view.pan.origin, view.pan.dx, view.pan.dy)
+        : w.renderer_set_view(handle, ...viewArgs(view));
+      // Older modules did not return a status for Mercator updates.
+      if (ok === 0) check(w, ok);
+      return;
     }
     const { bbox, bearing, width, height, pixelRatio, margin, tiled } = view;
     const ok = withBytes(w, projjsonBytes ?? encoder.encode(view.projjson), (ptr, len) =>

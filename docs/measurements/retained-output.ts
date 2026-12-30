@@ -10,8 +10,8 @@ assert.equal(files.length, 2, 'expected baseline.wasm and candidate.wasm');
 const modules = await Promise.all(files.map(path => WebAssembly.compile(readFileSync(path))));
 const memory = new Map<WebAssembly.Module, WebAssembly.Memory>();
 const instantiate = WebAssembly.instantiate;
-const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
-  const instance = await instantiate(module);
+const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+  const instance = await instantiate(module, imports);
   memory.set(module, instance.exports.memory as WebAssembly.Memory);
   return instance;
 });

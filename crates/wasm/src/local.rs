@@ -1,5 +1,6 @@
 //! JS snapshots a font table before style compilation. The table is a
 //! sequence of length-prefixed records, not part of the style JSON.
+use super::{with_inputs, with_renderer};
 use ml2drender::{CompiledStyle, LocalGlyphMetrics, LocalGlyphs};
 
 fn decode(mut data: &[u8]) -> Option<LocalGlyphs> {
@@ -29,46 +30,39 @@ fn decode(mut data: &[u8]) -> Option<LocalGlyphs> {
 }
 
 /// Set a compiled style on a retained renderer. Keep compatible resources.
-///
-/// # Safety
-/// The renderer pointer must be live and exclusively accessible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn renderer_set_compiled_style(renderer: *mut ml2drender::Renderer, handle: u32) -> u32 {
-    super::clear_out();
-    super::STYLES.with_borrow(|styles| {
-        let Some((_, style)) = styles.entries.iter().find(|(id, _)| *id == handle) else {
-            super::set_out(b"No compiled style".to_vec());
-            return 0;
-        };
-        unsafe { &mut *renderer }.set_compiled_style(style);
-        1
+pub extern "C" fn renderer_set_compiled_style(r: u32, handle: u32) -> u32 {
+    with_renderer(r, |renderer| {
+        super::clear_out();
+        super::STYLES.with_borrow(|styles| {
+            let Some((_, style)) = styles.entries.iter().find(|(id, _)| *id == handle) else {
+                super::set_out(b"No compiled style".to_vec());
+                return 0;
+            };
+            renderer.set_compiled_style(style);
+            1
+        })
     })
 }
 
 /// Return a style handle as for style_compile. Both inputs are copied.
-///
-/// # Safety
-/// Both pointer/length pairs must designate readable memory for this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_compile_with_local_glyphs(
-    ptr: *const u8,
-    len: usize,
-    glyphs: *const u8,
-    size: usize,
-) -> u32 {
-    let Some(atlas) = decode(unsafe { super::bytes(glyphs, size) }) else {
-        super::set_out(b"Invalid local glyphs".to_vec());
-        return 0;
-    };
-    super::clear_out_unless_aliased(ptr, len);
-    let json = String::from_utf8_lossy(unsafe { super::bytes(ptr, len) });
-    match CompiledStyle::compile_with_local_glyphs(&json, &atlas) {
-        Ok(style) => super::STYLES.with_borrow_mut(|styles| styles.insert(style)),
-        Err(e) => {
-            super::set_out(e.to_string().into_bytes());
-            0
+pub extern "C" fn style_compile_with_local_glyphs(ptr: *const u8, len: usize, glyphs: *const u8, size: usize) -> u32 {
+    with_inputs([(glyphs, size), (ptr, len)], |[glyph_data, input]| {
+        let Some(atlas) = decode(glyph_data) else {
+            super::set_out(b"Invalid local glyphs".to_vec());
+            return 0;
+        };
+        super::clear_out();
+        let json = String::from_utf8_lossy(input);
+        match CompiledStyle::compile_with_local_glyphs(&json, &atlas) {
+            Ok(style) => super::STYLES.with_borrow_mut(|styles| styles.insert(style)),
+            Err(e) => {
+                super::set_out(e.to_string().into_bytes());
+                0
+            }
         }
-    }
+    })
 }
 
 #[cfg(test)]

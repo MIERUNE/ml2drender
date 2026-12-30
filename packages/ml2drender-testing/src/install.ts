@@ -69,7 +69,7 @@ interface Wasm {
   renderer_set_gl_js_line_breaks(handle: number, enabled: number): void;
   renderer_free(handle: number): void;
   renderer_set_style(handle: number, ptr: number, len: number): number;
-  renderer_set_view(handle: number, ...view: number[]): void;
+  renderer_set_view(handle: number, ...view: number[]): number | void;
   renderer_set_max_zoom(handle: number, maxZoom: number): void;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
   renderer_set_feature_states(handle: number, ptr: number, len: number): number;
@@ -280,9 +280,15 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     fail(`${what} cannot be drawn without WebGL. Use WebGL for this test, or the 'none' mode if it does not look at the map.`);
 
   const withBytes = <T>(w: Wasm, bytes: Uint8Array, call: (ptr: number, len: number) => T): T => {
-    const ptr = w.alloc(bytes.length);
-    new Uint8Array(w.memory.buffer, ptr, bytes.length).set(bytes);
-    try { return call(ptr, bytes.length); } finally { w.dealloc(ptr, bytes.length); }
+    const len = bytes.byteLength;
+    if (!len) return call(0, 0);
+    if (len > 0x7fff_ffff) throw new RangeError('Wasm input is too large');
+    const ptr = w.alloc(len) >>> 0;
+    if (!ptr) throw new RangeError(`Cannot allocate ${len} input bytes in Wasm`);
+    try {
+      new Uint8Array(w.memory.buffer, ptr, len).set(bytes);
+      return call(ptr, len);
+    } finally { w.dealloc(ptr, len); }
   };
   const withText = <T>(w: Wasm, text: string, call: (ptr: number, len: number) => T): T => withBytes(w, encoder.encode(text), call);
   const output = (w: Wasm) => new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice();
@@ -412,7 +418,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
 
     const viewText = view.join();
     if (viewText !== sent.view) {
-      w.renderer_set_view(handle, ...view);
+      if (w.renderer_set_view(handle, ...view) === 0) check(w, 0);
       sent.view = viewText;
       changed = true;
     }
@@ -549,7 +555,11 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     removed = true;
     if (wasm && handle) wasm.renderer_free(handle);
   });
-  compile().then((module) => WebAssembly.instantiate(module)).then((instance) => {
+  compile().then((module) => {
+    // Match the default memory in the Wasm binding. This script runs without imports.
+    const initial = WebAssembly.Module.exports(module).some(e => e.name === 'style_compile_with_local_glyphs') ? 80 : 24;
+    return WebAssembly.instantiate(module, { env: { memory: new WebAssembly.Memory({ initial, maximum: 2048 }) } });
+  }).then((instance) => {
     if (removed) return;
     wasm = instance.exports as unknown as Wasm;
     map.triggerRepaint();

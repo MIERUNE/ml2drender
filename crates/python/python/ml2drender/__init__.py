@@ -239,12 +239,16 @@ class RenderedImage:
     """One credit per attributed source in first visible layer order, independent of pixel coverage."""
 
     async def to_png(self) -> bytes:
-        """Lossless RGBA8 PNG."""
+        """Lossless PNG. Opaque images use RGB."""
         return await asyncio.to_thread(_native.encode_png, self.data, self.width, self.height)
 
-    async def to_webp(self) -> bytes:
-        """Lossless WebP."""
-        return await asyncio.to_thread(_native.encode_webp, self.data, self.width, self.height)
+    async def to_webp(self, quality: float | None = None) -> bytes:
+        """Lossless WebP by default. A quality (0–100) selects lossy color with lossless alpha."""
+        if quality is not None:
+            if not math.isfinite(quality):
+                raise ValueError("quality must be finite")
+            quality = min(100, max(0, _round(quality)))
+        return await asyncio.to_thread(_native.encode_webp, self.data, self.width, self.height, quality)
 
     async def to_jpeg(self, quality: float) -> bytes:
         """JPEG of ``quality`` (1–100, rounded and clamped), flattened over black."""
@@ -258,7 +262,11 @@ class _Jpeg(TypedDict):
     jpeg: float
 
 
-ImageFormat = Literal["png", "webp"] | _Jpeg
+class _Webp(TypedDict):
+    webp: float
+
+
+ImageFormat = Literal["png", "webp"] | _Jpeg | _Webp
 
 
 def _encoder(format: ImageFormat) -> Callable[[RenderedImage], Awaitable[bytes]]:
@@ -266,12 +274,17 @@ def _encoder(format: ImageFormat) -> Callable[[RenderedImage], Awaitable[bytes]]
         return RenderedImage.to_png
     if format == "webp":
         return RenderedImage.to_webp
-    if not isinstance(format, dict) or "jpeg" not in format:
-        raise TypeError("expected png, webp or {'jpeg': quality}")
-    quality = format["jpeg"]
+    if not isinstance(format, dict) or ("webp" in format) == ("jpeg" in format):
+        raise TypeError("expected png, webp, {'webp': quality} or {'jpeg': quality}")
+    if "webp" in format:
+        quality = format["webp"]
+        encode = RenderedImage.to_webp
+    else:
+        quality = format["jpeg"]
+        encode = RenderedImage.to_jpeg
     if not math.isfinite(quality):
         raise ValueError("quality must be finite")
-    return partial(RenderedImage.to_jpeg, quality=quality)
+    return partial(encode, quality=quality)
 
 
 async def _render_encoded(

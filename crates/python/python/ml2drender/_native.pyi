@@ -102,8 +102,8 @@ def project(projjson: str, lng: float, lat: float) -> tuple[float, float]:
 def encode_png(rgba: bytes, width: int, height: int) -> bytes:
     """Lossless PNG of RGBA8 pixels, without the GIL."""
 
-def encode_webp(rgba: bytes, width: int, height: int) -> bytes:
-    """Lossless WebP of RGBA8 pixels, without the GIL."""
+def encode_webp(rgba: bytes, width: int, height: int, quality: int | None = None) -> bytes:
+    """WebP without the GIL. Omit quality for lossless color."""
 
 def encode_jpeg(rgba: bytes, width: int, height: int, quality: int) -> bytes:
     """JPEG of RGBA8 pixels at ``quality`` (1–100), flattened over black, without the GIL."""
