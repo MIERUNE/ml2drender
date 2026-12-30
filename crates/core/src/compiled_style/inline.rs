@@ -122,25 +122,23 @@ impl<'de> Visitor<'de> for Object<'_, '_> {
                     }
                     Pass::Features { counts, sources, script_check, checked, invalid } => {
                         let mut valid = true;
-                        let mut validate = |f: &J| {
-                            if *checked && (f["type"] != "Feature" || !geojson::valid_update(f)) {
-                                valid = false;
-                            }
-                        };
                         if let Some(Data::GeoJson { index, inline: Some(config) }) =
                             sources.as_mut().and_then(|s| s.get_mut(id)).map(|s| &mut s.data)
                         {
                             let mut builder = config.builder(counts[id]);
                             let mut keep = config.filter(script_check);
-                            map.next_value_seed(geojson::Features(&mut |f| {
-                                validate(f);
-                                if keep(f) {
-                                    builder.push(f);
-                                }
-                            }))?;
+                            valid = map.next_value_seed(geojson::Rows {
+                                builder: &mut builder,
+                                keep: &mut keep,
+                                checked: *checked,
+                            })?;
                             *index = Rc::new(builder.finish());
                         } else {
-                            map.next_value_seed(geojson::Features(&mut validate))?;
+                            map.next_value_seed(geojson::Features(&mut |f| {
+                                if *checked && (f["type"] != "Feature" || !geojson::valid_update(f)) {
+                                    valid = false;
+                                }
+                            }))?;
                         }
                         if !valid && invalid.as_ref().is_none_or(|prev| id < prev.as_str()) {
                             **invalid = Some(id.to_owned());
@@ -235,6 +233,62 @@ mod tests {
             Renderer::new(&text, view).unwrap().render().unwrap()
                 == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap()
         );
+    }
+
+    #[test]
+    fn mixed_rows_keep_geometry_order_and_filtered_ids() {
+        let mut doc = style();
+        let f = |g: J| json!({"type":"Feature","properties":{"key":5},"geometry":g});
+        doc["sources"]["b"]["data"]["features"] = json!([
+            f(json!({"coordinates":[-120,0,25],"type":"Point"})),
+            f(json!({"type":"LineString","coordinates":[[0,10],[15,20]]})),
+            f(json!({"type":"Polygon","coordinates":[[[-70,10],[-30,10],[-70,30],[-70,10]]]})),
+            f(json!({"type":"GeometryCollection","geometries":[
+                {"type":"Point","coordinates":[80,10]}, {"type":"Point","coordinates":[110,10]}
+            ]})),
+            f(J::Null),
+            f(json!({"type":"Point","coordinates":[150,0]})),
+        ]);
+        let layers = doc["layers"].as_array_mut().unwrap();
+        layers.push(json!({"type":"line","id":"line","source":"b"}));
+        layers.push(json!({"type":"fill","id":"fill","source":"b"}));
+        let view = View::tile(0, 0, 0, 256);
+        let text = large(&doc);
+        let expected = Renderer::new_checked(&doc.to_string(), view).unwrap().render().unwrap();
+        assert!(expected.iter().any(|&v| v != 0));
+        let escaped = text.replace(r#""geometry":"#, r#""geo\u006detry":"#);
+        assert_ne!(text, escaped);
+        for input in [text, escaped] {
+            assert!(Renderer::new_checked(&input, view).unwrap().render().unwrap() == expected);
+        }
+    }
+
+    #[test]
+    fn malformed_rows_match_checked_and_lenient_tree_readers() {
+        let view = View::tile(0, 0, 0, 64);
+        for row in [
+            json!(null),
+            json!(5),
+            json!([]),
+            json!("feature"),
+            json!(false),
+            json!({}),
+            json!({"type":"Feature","geometry":false}),
+            json!({"type":"Feature","geometry":{"type":"Point","coordinates":[true,0]}}),
+            json!({"type":"Feature","geometry":{"type":"Point","coordinates":[25,10]},"properties":1}),
+            json!({"type":"Other","geometry":{"type":"Point","coordinates":[-25,10]}}),
+        ] {
+            let mut doc = style();
+            doc["sources"]["a"]["data"]["features"][1] = row;
+            let small = doc.to_string();
+            let text = large(&doc);
+            let error = Renderer::new_checked(&small, view).err().unwrap().to_string();
+            assert_eq!(Renderer::new_checked(&text, view).err().unwrap().to_string(), error);
+            assert!(
+                Renderer::new(&text, view).unwrap().render().unwrap()
+                    == Renderer::new(&small, view).unwrap().render().unwrap()
+            );
+        }
     }
 
     #[test]

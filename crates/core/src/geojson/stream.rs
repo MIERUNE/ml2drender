@@ -1,9 +1,11 @@
 //! Reads a GeoJSON document without holding the JSON tree of its features.
 
-use super::{EXTENT, GFeature, GeoJsonIndex, Options, convert_feature, updates};
+use super::{GFeature, GeoJsonIndex, Options, convert_feature, updates};
 use serde_core::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value as J};
 use std::fmt;
+mod row;
+pub(crate) use row::Rows;
 
 /// Converts the elements of `features` and returns the other members. Fails if the document is
 /// not an object or `features` is not an array.
@@ -119,21 +121,6 @@ impl Builder {
             row: 0,
             candidates: Vec::new(),
         }
-    }
-
-    pub(crate) fn push(&mut self, feature: &J) {
-        let start = self.features.len();
-        let options = &self.options;
-        convert_feature(&mut self.features, feature, &feature["geometry"], self.row, self.tolerance, options);
-        // Only rows with no geometry or no guaranteed part in the center
-        // world can lose their ID during conversion and wrapping.
-        if self.editable {
-            let b = options.buffer / EXTENT;
-            if !self.features[start..].iter().any(|f| options.identity || (f.min_x >= -b && f.max_x < 1.0 + b)) {
-                self.candidates.push((self.row, updates::feature_key(feature, options)));
-            }
-        }
-        self.row += 1;
     }
 
     pub(crate) fn finish(mut self) -> GeoJsonIndex {

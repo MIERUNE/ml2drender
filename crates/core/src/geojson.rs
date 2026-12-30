@@ -25,7 +25,7 @@ pub(crate) fn is_type(name: &str) -> bool {
 }
 
 mod stream;
-pub(crate) use stream::{Builder, Count, Features};
+pub(crate) use stream::{Builder, Count, Features, Rows};
 mod updates;
 pub(super) use updates::{Dirty, Update};
 
@@ -202,38 +202,53 @@ fn position(v: &J) -> Option<[f64; 2]> {
     Some([v.get(0)?.as_f64()?, v.get(1)?.as_f64()?])
 }
 
-/// Check the structure the tiler consumes before replacing a working source.
-/// The full style parser is lenient and can otherwise turn malformed data into
-/// an empty index. The patch has already passed serde_json's nesting limit.
-pub(crate) fn valid_update(data: &J) -> bool {
-    fn coordinates(value: &J, depth: u8) -> bool {
-        if depth == 0 {
-            return position(value).is_some();
-        }
-        value.as_array().is_some_and(|items| items.iter().all(|v| coordinates(v, depth - 1)))
+// Borrow the same geometry fields from a JSON tree or a streamed feature.
+struct GeometryRef<'a> {
+    kind: Option<&'a str>,
+    data: &'a J,
+}
+
+impl<'a> GeometryRef<'a> {
+    fn read(g: &'a J) -> Self {
+        let kind = g["type"].as_str();
+        let data = if kind == Some("GeometryCollection") { &g["geometries"] } else { &g["coordinates"] };
+        Self { kind, data }
     }
-    fn geometry(g: &J) -> bool {
-        let depth = match g["type"].as_str() {
+
+    fn valid(self) -> bool {
+        fn coordinates(value: &J, depth: u8) -> bool {
+            if depth == 0 {
+                return position(value).is_some();
+            }
+            value.as_array().is_some_and(|items| items.iter().all(|v| coordinates(v, depth - 1)))
+        }
+        let depth = match self.kind {
             Some("Point") => 0,
             Some("LineString" | "MultiPoint") => 1,
             Some("Polygon" | "MultiLineString") => 2,
             Some("MultiPolygon") => 3,
             Some("GeometryCollection") => {
-                return g["geometries"].as_array().is_some_and(|items| items.iter().all(geometry));
+                return self.data.as_array().is_some_and(|items| items.iter().all(|g| GeometryRef::read(g).valid()));
             }
             _ => return false,
         };
-        coordinates(&g["coordinates"], depth)
+        coordinates(self.data, depth)
     }
+}
+
+/// Check the structure the tiler consumes before replacing a working source.
+/// The full style parser is lenient and can otherwise turn malformed data into
+/// an empty index. The patch has already passed serde_json's nesting limit.
+pub(crate) fn valid_update(data: &J) -> bool {
     fn feature(f: &J) -> bool {
         f["type"] == "Feature"
             && (f["properties"].is_null() || f["properties"].is_object())
-            && f.get("geometry").is_some_and(|g| g.is_null() || geometry(g))
+            && f.get("geometry").is_some_and(|g| g.is_null() || GeometryRef::read(g).valid())
     }
     match data["type"].as_str() {
         Some("FeatureCollection") => data["features"].as_array().is_some_and(|items| items.iter().all(feature)),
         Some("Feature") => feature(data),
-        _ => geometry(data),
+        _ => GeometryRef::read(data).valid(),
     }
 }
 
@@ -725,79 +740,96 @@ fn empty_props() -> Arc<Object> {
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Object::default())))
 }
 
-fn convert_feature(out: &mut Vec<GFeature>, f: &J, geometry: &J, index: usize, sq_tolerance: f64, o: &Options) {
-    if geometry.is_null() {
-        return;
-    }
-    let props = match f.get("properties") {
-        Some(J::Object(map)) if !map.is_empty() => match Value::from_json(&f["properties"]) {
+fn feature_properties(properties: &J) -> Arc<Object> {
+    match properties {
+        J::Object(map) if !map.is_empty() => match Value::from_json(properties) {
             Value::Object(o) => o,
             _ => empty_props(),
         },
         _ => empty_props(),
-    };
-    let id = if let Some(p) = &o.promote_id {
+    }
+}
+
+fn feature_id(props: &Object, index: usize, o: &Options, raw: impl FnOnce() -> Option<Value>) -> Option<Value> {
+    if let Some(p) = &o.promote_id {
         props.get(p.as_str()).cloned().map(promoted_id)
     } else if let Some(value) = o.layer_promote_id.as_ref().and_then(|key| props.get(key.as_str())) {
         Some(promoted_id(value.clone()))
     } else if o.generate_id {
         Some(Value::Number(index as f64))
     } else {
-        f.get("id").filter(|v| !v.is_null()).map(Value::from_json)
-    };
+        raw()
+    }
+}
+
+fn convert_feature(out: &mut Vec<GFeature>, f: &J, geometry: &J, index: usize, sq_tolerance: f64, o: &Options) {
+    if geometry.is_null() {
+        return;
+    }
+    let props = feature_properties(&f["properties"]);
+    let id = feature_id(&props, index, o, || f.get("id").filter(|v| !v.is_null()).map(Value::from_json));
     // All members of a GeometryCollection share the parent feature's properties and ID.
-    convert_geometry(geometry, sq_tolerance, o, 0, &mut |geom| {
+    GeometryRef::read(geometry).convert(sq_tolerance, o, 0, &mut |geom| {
         out.push(with_bbox(index, id.clone(), geom, Arc::clone(&props)));
     });
 }
 
-fn convert_geometry(geometry: &J, sq_tolerance: f64, o: &Options, depth: usize, emit: &mut impl FnMut(Geom)) {
-    if depth > 1024 {
-        return;
-    }
-    if geometry["type"] == "GeometryCollection" {
-        for g in geometry["geometries"].as_array().into_iter().flatten() {
-            convert_geometry(g, sq_tolerance, o, depth + 1, emit);
+fn project_position([x, y]: [f64; 2], identity: bool) -> [f64; 2] {
+    if identity { [crate::tile::identity_x(x), crate::tile::identity_y(y)] } else { [project_x(x), project_y(y)] }
+}
+
+impl GeometryRef<'_> {
+    fn convert(self, sq_tolerance: f64, o: &Options, depth: usize, emit: &mut impl FnMut(Geom)) {
+        if depth > 1024 {
+            return;
         }
-        return;
-    }
-    let coords = &geometry["coordinates"];
-    if coords.as_array().is_none_or(|c| c.is_empty()) {
-        return;
-    }
-    let point = |p: &J| {
-        position(p).map(|[x, y]| {
-            if o.identity {
-                [crate::tile::identity_x(x), crate::tile::identity_y(y), 0.0]
-            } else {
-                [project_x(x), project_y(y), 0.0]
-            }
-        })
-    };
-    let lines = |ls: &J, poly: bool| -> Vec<Slice> {
-        ls.as_array().into_iter().flatten().filter_map(|l| convert_line(l, sq_tolerance, poly, o.identity)).collect()
-    };
-    let geom = match geometry["type"].as_str() {
-        Some("Point") => match point(coords) {
-            Some([x, y, _]) => Geom::Point([x, y]),
-            None => Geom::Points(Vec::new()),
-        },
-        Some("MultiPoint") => Geom::Points(coords.as_array().into_iter().flatten().filter_map(point).collect()),
-        Some("LineString") => Geom::Lines(convert_line(coords, sq_tolerance, false, o.identity).into_iter().collect()),
-        Some("MultiLineString") if o.line_metrics => {
-            for l in lines(coords, false) {
-                emit(Geom::Lines(vec![l]));
+        if self.kind == Some("GeometryCollection") {
+            for g in self.data.as_array().into_iter().flatten() {
+                GeometryRef::read(g).convert(sq_tolerance, o, depth + 1, emit);
             }
             return;
         }
-        Some("MultiLineString") => Geom::Lines(lines(coords, false)),
-        Some("Polygon") => Geom::Polygons(vec![lines(coords, true)]),
-        Some("MultiPolygon") => Geom::Polygons(
-            coords.as_array().into_iter().flatten().map(|p| lines(p, true)).filter(|p| !p.is_empty()).collect(),
-        ),
-        _ => return,
-    };
-    emit(geom);
+        let coords = self.data;
+        if coords.as_array().is_none_or(|c| c.is_empty()) {
+            return;
+        }
+        let point = |p: &J| {
+            position(p).map(|xy| {
+                let [x, y] = project_position(xy, o.identity);
+                [x, y, 0.0]
+            })
+        };
+        let lines = |ls: &J, poly: bool| -> Vec<Slice> {
+            ls.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| convert_line(l, sq_tolerance, poly, o.identity))
+                .collect()
+        };
+        let geom = match self.kind {
+            Some("Point") => match point(coords) {
+                Some([x, y, _]) => Geom::Point([x, y]),
+                None => Geom::Points(Vec::new()),
+            },
+            Some("MultiPoint") => Geom::Points(coords.as_array().into_iter().flatten().filter_map(point).collect()),
+            Some("LineString") => {
+                Geom::Lines(convert_line(coords, sq_tolerance, false, o.identity).into_iter().collect())
+            }
+            Some("MultiLineString") if o.line_metrics => {
+                for l in lines(coords, false) {
+                    emit(Geom::Lines(vec![l]));
+                }
+                return;
+            }
+            Some("MultiLineString") => Geom::Lines(lines(coords, false)),
+            Some("Polygon") => Geom::Polygons(vec![lines(coords, true)]),
+            Some("MultiPolygon") => Geom::Polygons(
+                coords.as_array().into_iter().flatten().map(|p| lines(p, true)).filter(|p| !p.is_empty()).collect(),
+            ),
+            _ => return,
+        };
+        emit(geom);
+    }
 }
 
 fn with_bbox(row: usize, id: Option<Value>, geom: Geom, props: Arc<Object>) -> GFeature {

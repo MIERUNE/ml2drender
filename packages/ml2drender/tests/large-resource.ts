@@ -54,11 +54,11 @@ test('large GeoJSON reaches the parser in one copy', async t => {
   assert.deepEqual(large.image, small.image);
 });
 
-test('a large inline collection fits in a small session and draws the visible point', async () => {
+test('a trailing null geometry keeps a large inline collection within the session budget', async () => {
   // A full JSON tree of these features exceeds the budget even before indexing.
   const features = Array.from({ length: 20_000 }, (_, id) => ({
     type: 'Feature' as const, id, properties: {},
-    geometry: { type: 'Point' as const, coordinates: [id === 0 ? 0 : 90, 0] },
+    geometry: id === 19_999 ? null : { type: 'Point' as const, coordinates: [id === 0 ? 0 : 90, 0] },
   }));
   const data = { type: 'FeatureCollection' as const, features };
   const session = createMapSession({ wasm, immutable: true, progressive: false, memoryLimit: 16 << 20 });

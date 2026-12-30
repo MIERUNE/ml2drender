@@ -33,14 +33,18 @@ fn key(id: &J) -> Option<Id> {
     id.as_str().map(text_key).or_else(|| numeric_key(id.as_f64()?))
 }
 
-pub(super) fn feature_key(f: &J, o: &Options) -> Option<Id> {
+fn feature_key(f: &J, o: &Options) -> Option<Id> {
     if f["type"] != "Feature" {
         return None;
     }
+    raw_key(&f["id"], &f["properties"], o)
+}
+
+pub(super) fn raw_key(raw: &J, properties: &J, o: &Options) -> Option<Id> {
     let id = if let Some(name) = &o.promote_id {
-        f["properties"].get(name)?
+        properties.get(name)?
     } else {
-        o.layer_promote_id.as_ref().and_then(|name| f["properties"].get(name)).unwrap_or(&f["id"])
+        o.layer_promote_id.as_ref().and_then(|name| properties.get(name)).unwrap_or(raw)
     };
     key(id)
 }
