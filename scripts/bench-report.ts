@@ -13,6 +13,7 @@ export function workload(style: string): 'realistic' | 'micro' {
     case 'omt-positron':
       return 'realistic';
     case 'halfCovered':
+    case 'comb':
     case 'fill':
     case 'line':
     case 'buildings':

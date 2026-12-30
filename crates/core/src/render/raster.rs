@@ -469,6 +469,24 @@ mod tests {
     }
 
     #[test]
+    fn scan_groups_coincident_cuts_by_column_before_changing_coverage() {
+        // Two adjacent rectangles and one overlapping both. The opposite
+        // edges at x=6 cancel. Clipping merges the other cuts at each end.
+        let mut points = Vec::new();
+        let mut outline = Vec::new();
+        for (left, right) in [(0., 6.), (6., 12.), (2., 10.)] {
+            let i = points.len() as u32;
+            points.extend([[left, 0.], [right, 0.], [right, 1.], [left, 1.]]);
+            outline.extend([[i, i + 1], [i + 1, i + 2], [i + 2, i + 3], [i + 3, i]]);
+        }
+        let mut runs = Vec::new();
+        assert!(Scan::default().runs([3, 0, 9, 1], &points, &outline, |y, left, right, count| {
+            runs.push((y, left, right, count));
+        }));
+        assert_eq!(runs, [(0, 3, 9, 2)]);
+    }
+
+    #[test]
     fn scan_batches_track_crossings_expirations_and_gaps() {
         // Two strips cross while all four edges stay active. A third starts
         // as the first ends, then the last rectangle follows a gap.
