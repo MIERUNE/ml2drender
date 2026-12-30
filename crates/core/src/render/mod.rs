@@ -428,6 +428,17 @@ impl<'a> Ctx<'a> {
         Some(BucketFeature { feature, id, ty: f.ty, sort_key: 0.0, index, spatial })
     }
 
+    /// Borrow the tile-order row numbers selected by a shared filter pass.
+    fn filter_indices(&self, layer: &Layer, tf: &TileFeatures) -> Option<std::cell::Ref<'_, [usize]>> {
+        let batch = layer.filter_batch.as_ref()?;
+        let key = (layer.filter_id, tf.tile);
+        self.filter_matches.borrow_mut().entry(key).or_insert_with(|| {
+            let env = self.eval_environment(self.transform.zoom).with_filter_zoom(tf.tile.overscaled_z as f64);
+            batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
+        });
+        Some(std::cell::Ref::map(self.filter_matches.borrow(), |cache| cache[&key].features_for(batch)))
+    }
+
     /// Filter at the tile's zoom and sort by `sort_key_prop` if set.
     /// Each bucket reads the selected geometry in the form it needs.
     pub fn bucket_features(&self, layer: &Layer, tf: &TileFeatures, sort_key_prop: Option<&str>) -> Vec<BucketFeature> {
@@ -512,17 +523,8 @@ impl<'a> Ctx<'a> {
             }
             out.push(BucketFeature { feature, id, ty: f.ty, sort_key, index, spatial });
         };
-        let mut cache = self.filter_matches.borrow_mut();
-        let matched = layer.filter_batch.as_ref().map(|batch| {
-            let result = cache.entry((layer.filter_id, tf.tile)).or_insert_with(|| {
-                let display = self.transform.zoom;
-                let env = self.eval_environment(display).with_filter_zoom(zoom);
-                batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
-            });
-            result.features_for(batch)
-        });
-        if let Some(indices) = matched {
-            for &index in indices {
+        if let Some(indices) = self.filter_indices(layer, tf) {
+            for &index in indices.iter() {
                 if raw_bounds.is_none_or(|b| tf.layer.features[index].geometry.any_point_in(b)) {
                     prepare(index, true);
                 }
@@ -1295,7 +1297,7 @@ mod tests {
                 };
                 let mut paths = BucketPaths::default();
                 for f in ctx.bucket_features(&style.layers[0], &tf, None) {
-                    paths.load(&ctx, &tf, &f);
+                    paths.load(&ctx, &tf, f.index);
                     if !paths.crs.is_empty() {
                         tests += same(&paths.crs, &paths.points);
                     }
@@ -1358,13 +1360,13 @@ mod tests {
         let selected = ctx.bucket_features(&style.layers[0], &tf, None);
         assert_eq!(selected.len(), 1);
         let mut paths = BucketPaths::default();
-        paths.load(&ctx, &tf, &selected[0]);
+        paths.load(&ctx, &tf, selected[0].index);
         assert_eq!(paths.points, [[4., 6.], [8., 10.]]);
         assert_eq!(paths.offsets, [0, 1, 2]);
         assert_eq!((cached(0), cached(1)), (None, None));
         assert!(tf.points_in_tile(selected[0].index).eq([[4., 6.], [8., 10.]]));
         let original = cached(0).unwrap();
-        paths.load(&ctx, &tf, &selected[0]);
+        paths.load(&ctx, &tf, selected[0].index);
         assert!(paths.iter().eq(tf.scaled_geometry(selected[0].index).iter().map(Vec::as_slice)));
         assert!(cached(1).is_none());
         let second = ctx.bucket_features(&style.layers[1], &tf, None);
@@ -2067,6 +2069,43 @@ mod tests {
                 matches.features_for(style.layers[1].filter_batch.as_ref().unwrap()),
                 (0..len).collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[test]
+    fn filtered_fills_borrow_rows_only_when_paint_and_order_allow_it() {
+        use bucket::GeometrySelection;
+        use serde_json::json;
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"plain","source":"s","type":"fill","filter":["has","order"]},
+            {"id":"sorted","source":"s","type":"fill","filter":["has","order"],
+             "layout":{"fill-sort-key":["get","order"]}}
+        ]}));
+        let groups = bucket_inputs(&style.layers);
+        let images = crate::sprite::ImageMap::default();
+        let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
+        let features = [json!({}), json!({"order":2}), json!({"order":1})].map(|props| {
+            let Value::Object(o) = Value::from_json(&props) else { unreachable!() };
+            mvt::Feature {
+                id: None,
+                ty: GeomType::Polygon,
+                properties: ex::Properties::Object(o),
+                geometry: mvt::Geometry::from_paths(vec![vec![[0, 0], [1, 0], [1, 1], [0, 0]]]),
+            }
+        });
+        let layer = mvt::Layer { name: "land".into(), extent: 4096, features: features.into_iter().collect() };
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &layer, buckets: None };
+        for query in [false, true] {
+            let ctx = Ctx::new(&transform, &images).with_bucket_inputs(&groups, query);
+            for (i, layer) in style.layers.iter().enumerate() {
+                let rows = ctx.geometry_selection(layer, &tf, "fill-sort-key");
+                assert_eq!(matches!(rows, GeometrySelection::Matched(_)), !query && i == 0);
+                let order = if i == 0 { [1, 2] } else { [2, 1] };
+                assert_eq!([rows.index(0), rows.index(1)], order);
+                let kept = rows.finish(&ctx, layer, &tf, Some(0));
+                assert_eq!(kept.len(), if query { 2 } else { 1 });
+                assert_eq!(kept[0].index, order[0]);
+            }
         }
     }
 

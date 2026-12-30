@@ -14,16 +14,9 @@ impl FillBucket {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
         let mut rounding = (meters > 0.)
             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
-        // If all peers paint every feature alike, we only need one feature
-        // for paint. Without filtering or sorting, read geometry in tile order
-        // and avoid cloning properties and IDs for the whole tile.
-        let per_feature = ctx.keeps_bucket_features(layer);
-        let direct = !per_feature
-            && layer.source_filter.is_none()
-            && layer.filter().is_none()
-            && layer.layout("fill-sort-key").is_constant();
-        let mut features = if direct { Vec::new() } else { ctx.bucket_features(layer, tf, Some("fill-sort-key")) };
-        let count = if direct { tf.layer.features.len() } else { features.len() };
+        let selection = ctx.geometry_selection(layer, tf, "fill-sort-key");
+        let per_feature = selection.per_feature();
+        let count = selection.len();
         let projection = if count == 0 { None } else { MeshProjection::new(ctx, &tf.tile) };
         let loader = (count > 0).then(|| BucketPaths::loader(ctx, tf, Granularity::Fill));
         let mut rings = BucketPaths::default();
@@ -31,7 +24,7 @@ impl FillBucket {
         let mut groups = Vec::new();
         let mut representative = None;
         for i in 0..count {
-            let index = if direct { i } else { features[i].index };
+            let index = selection.index(i);
             if tf.layer.features[index].ty == GeomType::Point {
                 continue;
             }
@@ -53,16 +46,10 @@ impl FillBucket {
         // Buckets outlive the build, often for many renders. Drop the growth slack, and the
         // features themselves when drawing reads only constants from the first one.
         let MeshBuilder { mut polygons, mut points, mut ring_lens, mut crs, mut triangles, mut outline, .. } = mesh;
-        if !per_feature && let Some(first) = representative {
-            if direct {
-                features.push(ctx.prepare_feature(layer, tf, first, false).unwrap());
-            } else {
-                features.swap(0, first);
-                features.truncate(1);
-            }
+        let features = selection.finish(ctx, layer, tf, representative);
+        if !per_feature && !features.is_empty() {
             groups = vec![(0, 0..polygons.len())];
         }
-        features.shrink_to_fit();
         groups.shrink_to_fit();
         polygons.shrink_to_fit();
         points.shrink_to_fit();

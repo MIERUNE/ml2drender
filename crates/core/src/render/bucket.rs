@@ -17,6 +17,73 @@ use crate::mvt::{self, GeomType};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::RenderTile;
 
+/// Fill and line geometry needs only source indices when every peer paints
+/// uniformly and the filter pass already selected the rows in drawing order.
+pub(super) enum GeometrySelection<'a> {
+    All(usize),
+    Matched(std::cell::Ref<'a, [usize]>),
+    Prepared { features: Vec<BucketFeature>, per_feature: bool },
+}
+
+impl Ctx<'_> {
+    pub(super) fn geometry_selection(&self, layer: &Layer, tf: &TileFeatures, sort_key: &str) -> GeometrySelection<'_> {
+        let per_feature = self.keeps_bucket_features(layer);
+        if !per_feature && layer.source_filter.is_none() && layer.layout(sort_key).is_constant() {
+            if layer.filter().is_none() || tf.layer.features.is_empty() {
+                return GeometrySelection::All(tf.layer.features.len());
+            }
+            if let Some(indices) = self.filter_indices(layer, tf) {
+                return GeometrySelection::Matched(indices);
+            }
+        }
+        GeometrySelection::Prepared { features: self.bucket_features(layer, tf, Some(sort_key)), per_feature }
+    }
+}
+
+impl GeometrySelection<'_> {
+    pub(super) fn per_feature(&self) -> bool {
+        matches!(self, Self::Prepared { per_feature: true, .. })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::All(n) => *n,
+            Self::Matched(indices) => indices.len(),
+            Self::Prepared { features, .. } => features.len(),
+        }
+    }
+
+    pub(super) fn index(&self, i: usize) -> usize {
+        match self {
+            Self::All(_) => i,
+            Self::Matched(indices) => indices[i],
+            Self::Prepared { features, .. } => features[i].index,
+        }
+    }
+
+    /// The first usable row may follow points or degenerate paths. Translate
+    /// its selection position back to a source index before preparing paint.
+    pub(super) fn finish(
+        self,
+        ctx: &Ctx,
+        layer: &Layer,
+        tf: &TileFeatures,
+        first: Option<usize>,
+    ) -> Vec<BucketFeature> {
+        let Some(first) = first else { return Vec::new() };
+        if let Self::Prepared { mut features, per_feature } = self {
+            if !per_feature {
+                features.swap(0, first);
+                features.truncate(1);
+            }
+            features.shrink_to_fit();
+            features
+        } else {
+            vec![ctx.prepare_feature(layer, tf, self.index(first), false).unwrap()]
+        }
+    }
+}
+
 /// Reused across the sorted features of one line or fill bucket.
 #[derive(Default)]
 pub(super) struct BucketPaths {
@@ -108,9 +175,9 @@ impl BucketPaths {
     }
 
     #[cfg(test)]
-    pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, f: &BucketFeature) {
+    pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, index: usize) {
         let loader = Self::loader(ctx, tf, Granularity::Line);
-        self.load_with_loader(tf, f.index, None, &loader);
+        self.load_with_loader(tf, index, None, &loader);
     }
 
     pub(super) fn load_with_loader<P: Fn([f64; 2]) -> [f64; 2]>(
