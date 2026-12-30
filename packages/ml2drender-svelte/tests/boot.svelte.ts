@@ -1,6 +1,6 @@
 import type { StyleSpecification } from '@ml2drender/wasm';
 import { flushSync, mount } from 'svelte';
-import type { Camera } from '../src/context.svelte.ts';
+import type { Camera } from '../src/index.ts';
 import Harness from './Harness.svelte';
 import type { HarnessApi, HarnessState, HarnessStats } from './types.ts';
 
@@ -14,6 +14,7 @@ const props = $state<{ state: HarnessState; view: Camera; customStyle?: StyleSpe
     overlays: [],
     dot: false,
     locked: false,
+    still: false,
     retain: false,
     markerLng: 0,
   },
@@ -85,6 +86,7 @@ const harness: HarnessApi = {
       canvas().dispatchEvent(new WheelEvent('wheel', { deltaY, clientX: 200, clientY: 150, bubbles: true, cancelable: true }));
     }
   },
+  takesWheel: () => !canvas().dispatchEvent(new WheelEvent('wheel', { deltaY: 1, bubbles: true, cancelable: true })),
   async markerDrift(frames: number) {
     const channel = new MessageChannel();
     let drift = 0, moved = 0, last = '';

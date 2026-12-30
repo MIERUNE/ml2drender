@@ -174,3 +174,16 @@ test('HTML marker stays aligned with canvas dot during continuous zooming', asyn
   assert.ok(drift < 1.0, `expected < 1 px marker drift, got ${drift}`);
   assert.deepEqual(errors, []);
 });
+
+test('without onViewChange the page keeps its scrolling', async () => {
+  const canvas = () => page.evaluate(() => {
+    const takesWheel = window.harness.takesWheel();
+    const el = document.querySelector('canvas')!;
+    return { takesWheel, touchAction: getComputedStyle(el).touchAction, tabIndex: el.tabIndex };
+  });
+  assert.deepEqual(await canvas(), { takesWheel: true, touchAction: 'none', tabIndex: 0 });
+  await set({ mounted: false });
+  await set({ mounted: true, still: true });
+  await color('#ffff00');
+  assert.deepEqual(await canvas(), { takesWheel: false, touchAction: 'auto', tabIndex: -1 });
+});

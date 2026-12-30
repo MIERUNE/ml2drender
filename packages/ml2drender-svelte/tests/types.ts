@@ -1,5 +1,5 @@
 import type { SubmitOutcome } from '@ml2drender/wasm';
-import type { Camera } from '../src/context.svelte.ts';
+import type { Camera } from '../src/index.ts';
 
 export interface HarnessOverlay {
   id: string;
@@ -15,6 +15,7 @@ export interface HarnessState {
   overlays: HarnessOverlay[];
   dot: boolean;
   locked: boolean;
+  still: boolean;
   retain: boolean;
   markerLng: number;
 }
@@ -37,6 +38,7 @@ export interface HarnessApi {
   mutateCenterLng(lng: number): void;
   pixel(dx?: number, dy?: number, withAlpha?: boolean): string;
   hasMarker(): boolean;
+  takesWheel(): boolean;
   wheel(...deltas: number[]): void;
   markerDrift(frames: number): Promise<{ drift: number; moved: number }>;
 }

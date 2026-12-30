@@ -149,8 +149,8 @@
 <div class={className} style="position: relative; overflow: hidden;">
   <canvas
     bind:this={canvasEl}
-    tabindex="0"
-    style="display: block; width: 100%; height: 100%; touch-action: none; {canvasStyle}"
+    tabindex={onViewChange ? 0 : undefined}
+    style="display: block; width: 100%; height: 100%; {onViewChange ? 'touch-action: none;' : ''} {canvasStyle}"
   ></canvas>
   {@render children?.()}
 </div>

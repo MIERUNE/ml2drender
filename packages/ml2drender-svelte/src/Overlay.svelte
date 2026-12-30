@@ -12,7 +12,7 @@
     state: styleState,
     sourceVersions,
     baseSources,
-    slot,
+    layerSlot,
     beforeId,
     globalState,
     featureState,
@@ -27,7 +27,7 @@
       style: { sources, layers, ...(styleState && { state: styleState }) },
       sourceVersions,
       baseSources,
-      slot,
+      slot: layerSlot,
       beforeId,
       globalState,
       featureState,
@@ -49,7 +49,7 @@
   // Track reactive overlay props (skipping sources guarded by sourceVersions) and update in place.
   $effect.pre(() => {
     void scope;
-    void slot;
+    void layerSlot;
     void beforeId;
     void order;
     for (const id of Object.keys(sources)) {

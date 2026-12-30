@@ -1,10 +1,9 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
-  import { getMapContext } from './context.svelte.ts';
+  import { getPresentedMap, type MarkerProps } from './context.svelte.ts';
 
-  let { lngLat, children }: { lngLat: readonly [number, number]; children?: Snippet } = $props();
+  let { lngLat, children }: MarkerProps = $props();
 
-  const { presented } = getMapContext();
+  const presented = getPresentedMap();
 
   const point = $derived.by(() => {
     const map = presented.current;

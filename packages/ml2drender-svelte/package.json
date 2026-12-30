@@ -1,0 +1,51 @@
+{
+  "name": "@ml2drender/svelte",
+  "version": "1.1.1",
+  "private": true,
+  "description": "Svelte 5 components for interactive ml2drender maps",
+  "license": "BSD-3-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MIERUNE/ml2drender.git",
+    "directory": "packages/ml2drender-svelte"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "svelte": "./src/index.ts"
+    }
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "svelte": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "svelte-package -i src",
+    "typecheck": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "test": "node --test tests/map.test.ts && EXECUTION=main node --test tests/map.test.ts"
+  },
+  "peerDependencies": {
+    "@ml2drender/wasm": "workspace:^",
+    "svelte": "^5.0.0"
+  },
+  "devDependencies": {
+    "@ml2drender/wasm": "workspace:*",
+    "@sveltejs/package": "2.5.8",
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
+    "@types/node": "24.19.2",
+    "playwright-core": "1.66.1",
+    "svelte": "5.63.0",
+    "svelte-check": "4.8.2",
+    "typescript": "6.0.3",
+    "vite": "8.3.7"
+  }
+}

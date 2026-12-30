@@ -10,9 +10,9 @@ export type Camera = Pick<View, 'center' | 'zoom' | 'bearing'>;
 
 export interface MapProps extends Omit<MapSnapshot, 'view' | 'overlays'> {
   view: Camera;
-  /** Camera projection for gestures and motion (`'mercator'`, `'globe'`, or `'vertical-perspective'`). */
+  /** Camera projection for gestures and motion. Give the style the same `projection`. Default `'mercator'`. */
   projection?: MapCanvasProjection;
-  /** Omit to disable gestures. Applied inside `flushSync` so rapid events build on each other. */
+  /** Omit to disable gestures, which is decided when the map mounts. Applied inside `flushSync` so rapid events build on each other. */
   onViewChange?: (view: Camera) => void;
   /** Receives every settled submission. By default rejections are logged. */
   onSubmit?: (outcome: SubmitOutcome) => void;
@@ -23,12 +23,20 @@ export interface MapProps extends Omit<MapSnapshot, 'view' | 'overlays'> {
   children?: Snippet;
 }
 
-export interface OverlayProps extends Omit<MapOverlay, 'style'> {
+export interface OverlayProps extends Omit<MapOverlay, 'style' | 'slot'> {
+  /** A name from the `slots` of `<Map>`. Not `slot`, because Svelte would take the overlay for the content of a
+   * component slot and never mount it. */
+  layerSlot?: MapOverlay['slot'];
   sources?: MapOverlay['style']['sources'];
   layers: MapOverlay['style']['layers'];
   state?: MapOverlay['style']['state'];
   /** Lower draws beneath higher. Set explicitly when overlays mount and unmount dynamically. */
   order?: number;
+}
+
+export interface MarkerProps {
+  lngLat: readonly [number, number];
+  children?: Snippet;
 }
 
 const MAP_CONTEXT = Symbol('ml2drender-svelte-map');
@@ -69,6 +77,12 @@ export function getMapContext(): MapContextValue {
   const ctx = getContext<MapContextValue | undefined>(MAP_CONTEXT);
   if (!ctx) throw new Error('This component must be inside <Map>');
   return ctx;
+}
+
+/** The frame on screen, not the latest requested view. Call it while a component inside `<Map>` initializes,
+ * then read the reactive `current`. */
+export function getPresentedMap(): { readonly current: DisplayedMap | undefined } {
+  return getMapContext().presented;
 }
 
 /** Deeply read reactive properties so Svelte 5 `$effect` tracks nested `$state` mutations. */
