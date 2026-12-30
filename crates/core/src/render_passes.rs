@@ -175,7 +175,7 @@ impl Renderer {
             for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let l = self.source_layer(src, layer, tl.as_ref()).unwrap_or(&empty);
-                let key = self.symbol_key(layer, rt);
+                let key = self.symbol_key(layer, rt, tl.as_ref());
                 // Use completed symbols but never insert incomplete layouts
                 // into the cache shared by glyph-only previews.
                 let readable = !dynamic && (!self.glyph_preview || tile_buckets.borrow().contains_key(&key));

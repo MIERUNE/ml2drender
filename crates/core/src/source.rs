@@ -12,7 +12,7 @@ use crate::mvt;
 use crate::render;
 use crate::supercluster;
 use crate::tile::{self, TileId};
-use crate::{J, VectorLayers};
+use crate::{J, PointBuffer, VectorLayers};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -359,9 +359,9 @@ impl TileCache {
 #[derive(Default)]
 pub(crate) struct VectorCache {
     /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
-    /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
-    /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
-    pub(crate) vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>,
+    /// Include the data tile so fallback parents cannot share the wrong slice, and the buffer
+    /// of its points.
+    pub(crate) vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, PointBuffer), VectorLayers>>,
     /// Layer buckets by `(data tile, canonical tile, overscaled zoom)`, kept across views.
     pub(crate) buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
 }
@@ -543,7 +543,9 @@ impl Source {
     }
 
     #[inline]
-    pub(crate) fn vector_layers(&self) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>> {
+    pub(crate) fn vector_layers(
+        &self,
+    ) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId, PointBuffer), VectorLayers>>> {
         self.vector_cache().map(|v| &v.vector_layers)
     }
 
@@ -619,7 +621,7 @@ impl Source {
         vector
             .vector_layers
             .borrow_mut()
-            .entry((canonical, canonical, false))
+            .entry((canonical, canonical, PointBuffer::Geometry))
             .or_insert_with(|| {
                 let (layer, rows) = index.tile_with_rows(canonical.z, canonical.x, canonical.y);
                 if let Some(rows) = rows {
@@ -1034,7 +1036,10 @@ mod tests {
         tiled.tiles.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
         tiled.other_density.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
         tiled.stale_tiles.insert(data);
-        vector.vector_layers.get_mut().insert((data, child, false), VectorLayers::Ready(Arc::new(Vec::new())));
+        vector
+            .vector_layers
+            .get_mut()
+            .insert((data, child, PointBuffer::Geometry), VectorLayers::Ready(Arc::new(Vec::new())));
         vector.buckets.get_mut().insert((data, child, child.z), Rc::new(std::cell::RefCell::new(HashMap::default())));
         stamp(tiled.last_used.get_mut(), data, clock);
         stamp(slice_last_used.get_mut(), (data, child), clock);
@@ -1052,8 +1057,8 @@ mod tests {
 
         src.invalidate_tile_derived(a);
         assert!(src.tiles().unwrap().contains_key(&a) && src.tiles().unwrap().contains_key(&b));
-        assert!(!src.vector_layers().unwrap().borrow().contains_key(&(a, a_child, false)));
-        assert!(src.vector_layers().unwrap().borrow().contains_key(&(b, b_child, false)));
+        assert!(!src.vector_layers().unwrap().borrow().contains_key(&(a, a_child, PointBuffer::Geometry)));
+        assert!(src.vector_layers().unwrap().borrow().contains_key(&(b, b_child, PointBuffer::Geometry)));
         assert!(!src.slice_last_used().unwrap().borrow().contains_key(&(a, a_child)));
         assert!(src.slice_last_used().unwrap().borrow().contains_key(&(b, b_child)));
         assert!(!src.buckets().unwrap().borrow().contains_key(&(a, a_child, a_child.z)));

@@ -356,6 +356,8 @@ pub(crate) enum BucketKey {
         wrap: i32,
         pixel_ratio: u64,
         tiled: bool,
+        /// Built from points cut to half a tile around the tile (`PointBuffer::Half`).
+        half_buffer: bool,
     },
 }
 

@@ -908,7 +908,8 @@ mod tests {
             r.set_view(view(x));
             r.render().unwrap();
         }
-        let unchanged = r.sources["s"].vector_layers().unwrap().borrow()[&(id(6), id(6), false)].clone();
+        let unchanged =
+            r.sources["s"].vector_layers().unwrap().borrow()[&(id(6), id(6), crate::PointBuffer::Geometry)].clone();
         let mesh =
             r.sources["s"].buckets().unwrap().borrow().iter().find(|((_, t, _), _)| *t == id(6)).unwrap().1.clone();
         r.set_feature_states_json(Some(r#"[{"source":"s","id":1,"state":{"visible":true}}]"#)).unwrap();
@@ -921,9 +922,12 @@ mod tests {
         assert!(Rc::ptr_eq(&r.style, &compiled.style));
         let src = &r.sources["s"];
         for x in [1, 3] {
-            assert!(!src.vector_layers().unwrap().borrow().contains_key(&(id(x), id(x), false)));
+            assert!(!src.vector_layers().unwrap().borrow().contains_key(&(id(x), id(x), crate::PointBuffer::Geometry)));
         }
-        assert!(unchanged.shares_storage(&src.vector_layers().unwrap().borrow()[&(id(6), id(6), false)]));
+        assert!(
+            unchanged
+                .shares_storage(&src.vector_layers().unwrap().borrow()[&(id(6), id(6), crate::PointBuffer::Geometry)])
+        );
         assert!(src.buckets().unwrap().borrow().values().any(|v| Rc::ptr_eq(&mesh, v)));
         for x in [1, 3, 6] {
             r.set_view(view(x));

@@ -125,7 +125,7 @@ proptest! {
                 },
             ],
         };
-        let sliced = mvt::slice_layer(&layer, parent, child, true);
+        let sliced = mvt::slice_layer(&layer, parent, child, Some(1.0));
         let pt_feat = sliced.features.iter().find(|f| f.ty == GeomType::Point).expect("interior point kept");
         let ext_scale = (sliced.extent / extent as u32) as i32;
         prop_assert_eq!(pt_feat.geometry.to_vec(), vec![vec![[expected_x * ext_scale, expected_y * ext_scale]]]);
