@@ -868,34 +868,6 @@ fn make_join(pt: [f64; 2], u_prev: [f64; 2], u_next: [f64; 2], layout: ThinLayou
     (cut(end_includes_zero), cut(!end_includes_zero))
 }
 
-/// Keep one bit per pixel center, starting at cx. Round caps have no linear cut.
-#[inline(always)]
-fn short_mask(cx: f64, cy: f64, clip: EndClip, is_end: bool) -> u32 {
-    let EndClip::HalfPlane { origin, dir, include_zero } = clip else {
-        return 0b1111;
-    };
-    // Orient the normal outwards for a strict cut and inwards for an inclusive
-    // cut. Complementing the latter selects s >= 0, including either signed zero.
-    // Adjacent segments therefore test the same four dots and take opposite bits.
-    let [dx, dy] = if is_end == include_zero { [-dir[0], -dir[1]] } else { dir };
-    let y_term = (cy - origin[1]) * dy;
-    let negative = |x: f64| u32::from((x - origin[0]) * dx + y_term < 0.0);
-    let bits = negative(cx) | negative(cx + 1.0) << 1 | negative(cx + 2.0) << 2 | negative(cx + 3.0) << 3;
-    bits ^ (0b1111 * u32::from(include_zero))
-}
-
-#[inline(always)]
-fn clip_short_span(x: i64, width: i64, cy: f64, start: EndClip, end: EndClip) -> Option<(i64, i64)> {
-    debug_assert!(x >= 0 && (1..=4).contains(&width));
-    let cx = x as usize as f64 + 0.5;
-    let bits = short_mask(cx, cy, start, false) & short_mask(cx, cy, end, true) & ((1u32 << width) - 1);
-    // A row intersected with two half-planes is still a single interval.
-    if bits == 0 {
-        return None;
-    }
-    Some((x + i64::from(bits.trailing_zeros()), x + i64::from(u32::BITS - bits.leading_zeros())))
-}
-
 /// Clip integer pixel interval `[rx0, rx1)` on row `cy` by a linear half-plane.
 /// Guaranteed bit-complementary for adjacent segments sharing `(origin, dir)` with
 /// opposite `is_end` and opposite `include_zero`.
@@ -918,16 +890,28 @@ fn clip_half_plane(
         if include_zero { s >= 0.0 } else { s > 0.0 }
     };
     let keep_left = dx < 0.0;
-    if inside(if keep_left { rx1 - 1 } else { rx0 }) {
-        return (rx0, rx1);
-    }
-    if dx == 0.0 {
-        return (rx1, rx1);
+    // Most caps and joins remove only a few pixels. Walk from the outside
+    // until we find a pixel to keep. Stop after eight tests so a long,
+    // nearly horizontal segment still takes logarithmic time to clip.
+    const PROBES: usize = 8;
+    let (mut lo, mut hi) = (rx0, rx1);
+    if keep_left {
+        for _ in 0..PROBES {
+            if lo == hi || inside(hi - 1) {
+                return (lo, hi);
+            }
+            hi -= 1;
+        }
+    } else {
+        for _ in 0..PROBES {
+            if lo == hi || inside(lo) {
+                return (lo, hi);
+            }
+            lo += 1;
+        }
     }
 
-    // The tested pixel is outside. Find the first pixel on the right
-    // side of the cut using the same predicate, including ties.
-    let (mut lo, mut hi) = if keep_left { (rx0, rx1 - 1) } else { (rx0 + 1, rx1) };
+    // Search only the untested interval, using the same rule at ties.
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if inside(mid) == keep_left {
@@ -1081,24 +1065,16 @@ fn rasterize_segment<const CULL: bool>(
         }
 
         // Clip against start and end half-planes (caps and join bisectors).
-        let width = rx1 - rx0;
-        if width <= 4 {
-            let Some(span) = clip_short_span(rx0, width, cy, start.clip, end.clip) else {
+        if let EndClip::HalfPlane { origin, dir, include_zero } = start.clip {
+            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, false, include_zero);
+            if rx0 >= rx1 {
                 continue;
-            };
-            (rx0, rx1) = span;
-        } else {
-            if let EndClip::HalfPlane { origin, dir, include_zero } = start.clip {
-                (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, false, include_zero);
-                if rx0 >= rx1 {
-                    continue;
-                }
             }
-            if let EndClip::HalfPlane { origin, dir, include_zero } = end.clip {
-                (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, true, include_zero);
-                if rx0 >= rx1 {
-                    continue;
-                }
+        }
+        if let EndClip::HalfPlane { origin, dir, include_zero } = end.clip {
+            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, true, include_zero);
+            if rx0 >= rx1 {
+                continue;
             }
         }
         let yu = y as usize;
@@ -1373,10 +1349,10 @@ mod tests {
     }
 
     #[test]
-    fn short_spans_match_sequential_endpoint_clips() {
+    fn paired_endpoint_clips_match_pixel_centers() {
         let mut clips = vec![EndClip::None];
         for dir in [[1., 0.], [-1., 0.], [0., 1.], [-0., -1.], [0.3, -0.7], [-1e-14, 1.]] {
-            for x in [5.5_f64.next_down(), 5.5, 5.5_f64.next_up(), 6.5] {
+            for x in [5.5_f64.next_down(), 5.5, 5.5_f64.next_up(), 6.5, 12.5, 19.5] {
                 for include in [false, true] {
                     clips.push(EndClip::half_plane([x, 2.5], dir, include));
                 }
@@ -1385,7 +1361,7 @@ mod tests {
         for &start in &clips {
             for &end in &clips {
                 for cy in [1.5, 2.5, 3.5] {
-                    for width in 1..=4 {
+                    for width in [1, 2, 3, 4, 7, 8, 9, 16, 31] {
                         let (mut lo, mut hi) = (4, 4 + width);
                         for (clip, is_end) in [(start, false), (end, true)] {
                             if lo >= hi {
@@ -1395,7 +1371,20 @@ mod tests {
                                 (lo, hi) = clip_half_plane(lo, hi, cy, origin, dir, is_end, include_zero);
                             }
                         }
-                        assert_eq!(clip_short_span(4, width, cy, start, end), (lo < hi).then_some((lo, hi)));
+                        for x in 4..4 + width {
+                            let inside = |clip, is_end: bool| {
+                                let EndClip::HalfPlane { origin, dir, include_zero } = clip else { return true };
+                                let dot = (x as f64 + 0.5 - origin[0]) * dir[0] + (cy - origin[1]) * dir[1];
+                                if dot == 0.0 {
+                                    include_zero
+                                } else if is_end {
+                                    dot < 0.0
+                                } else {
+                                    dot > 0.0
+                                }
+                            };
+                            assert_eq!((lo..hi).contains(&x), inside(start, false) && inside(end, true));
+                        }
                     }
                 }
             }
