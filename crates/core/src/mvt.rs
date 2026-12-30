@@ -511,9 +511,14 @@ fn may_intersect(path: &[[i32; 2]], px_lo: i64, px_hi: i64, py_lo: i64, py_hi: i
 /// maxzoom is cut out of the parent tile, rescaled to the same extent and clipped with a buffer.
 /// The buckets read these float coordinates (not the re-encoded MVT, which only feeds queries),
 /// so they are rounded as `loadGeometry` does, at EXTENT to keep the precision of that rounding.
-/// With `points` (a tile view, see `View::tiled`), points keep a buffer of a whole tile: point labels reaching
+/// In a tile view (`View::tiled`), points keep the buffer `points`, in tiles: point labels reaching
 /// into the tile from its neighbors are placed from it.
-pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::tile::TileId, points: bool) -> Layer {
+pub fn slice_layer(
+    layer: &Layer,
+    parent: crate::tile::TileId,
+    target: crate::tile::TileId,
+    points: Option<f64>,
+) -> Layer {
     const EXTENT: f64 = 8192.0;
     let extent = layer.extent as f64;
     let dz = target.z - parent.z;
@@ -523,7 +528,7 @@ pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::ti
     let oy = (target.y as f64 - parent.y as f64 * scale) * extent;
     let buffer = 128f64.max((128.0 * extent / 4096.0).round());
     let (lo_geom, hi_geom) = (-buffer, extent + buffer);
-    let (lo_pt, hi_pt) = if points { (-extent, 2.0 * extent) } else { (lo_geom, hi_geom) };
+    let (lo_pt, hi_pt) = points.map_or((lo_geom, hi_geom), |tiles| (-tiles * extent, (1.0 + tiles) * extent));
     let to_extent = EXTENT / extent;
     // Exact integer transform for power-of-two extents dividing EXTENT (e.g. 4096, 512).
     let exact_int = dz <= 20 && layer.extent > 0 && (EXTENT as u32).is_multiple_of(layer.extent);
@@ -542,7 +547,7 @@ pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::ti
         [bound(lo, ox, true), bound(hi, ox, false), bound(lo, oy, true), bound(hi, oy, false)]
     };
     let pbox_geom = parent_box(lo_geom, hi_geom);
-    let pbox_pt = if points { parent_box(lo_pt, hi_pt) } else { pbox_geom };
+    let pbox_pt = if points.is_some() { parent_box(lo_pt, hi_pt) } else { pbox_geom };
     let mut features = Vec::new();
     let round = |v: f64| crate::expression::js::round(v * to_extent) as i32;
     let to_child = |p: &[i32; 2]| [p[0] as f64 * scale - ox, p[1] as f64 * scale - oy];
@@ -961,7 +966,7 @@ mod tests {
     fn overzoom_fast_path_matches_clipping_every_path() {
         use crate::tile::TileId;
         // The slicing before the fast path for unclipped features.
-        fn reference(layer: &Layer, parent: TileId, target: TileId, points: bool) -> Vec<Vec<Vec<[i32; 2]>>> {
+        fn reference(layer: &Layer, parent: TileId, target: TileId, points: Option<f64>) -> Vec<Vec<Vec<[i32; 2]>>> {
             let extent = layer.extent as f64;
             let scale = (1u64 << (target.z - parent.z)) as f64;
             let ox = (target.x as f64 - parent.x as f64 * scale) * extent;
@@ -970,10 +975,9 @@ mod tests {
             let to_extent = 8192.0 / extent;
             let mut out = Vec::new();
             for f in &layer.features {
-                let (lo, hi) = if points && f.ty == GeomType::Point {
-                    (-extent, 2.0 * extent)
-                } else {
-                    (-buffer, extent + buffer)
+                let (lo, hi) = match points {
+                    Some(b) if f.ty == GeomType::Point => (-b * extent, (1.0 + b) * extent),
+                    _ => (-buffer, extent + buffer),
                 };
                 let geom: Vec<Vec<[f64; 2]>> = f
                     .geometry
@@ -1028,14 +1032,14 @@ mod tests {
             let layer = Layer { name: "l".into(), extent, features: features.clone() };
             let parent = TileId { z: 12, x: 5, y: 9 };
             for (z, x, y) in [(13, 10, 18), (13, 11, 19), (14, 21, 37), (16, 87, 151)] {
-                for points in [false, true] {
+                for points in [None, Some(0.5), Some(1.0)] {
                     let child = TileId { z, x, y };
                     let fast: Vec<_> = slice_layer(&layer, parent, child, points)
                         .features
                         .into_iter()
                         .map(|f| f.geometry.to_vec())
                         .collect();
-                    assert_eq!(fast, reference(&layer, parent, child, points), "{child:?} {points}");
+                    assert_eq!(fast, reference(&layer, parent, child, points), "{child:?} {points:?}");
                 }
             }
         }
@@ -1116,7 +1120,7 @@ mod tests {
                 .into(),
         };
         let packed = decode(&encode(std::slice::from_ref(&layer)), |_| true).unwrap();
-        for (x, points) in [(0, false), (1, false), (1, true), (0, true)] {
+        for (x, points) in [(0, None), (1, None), (1, Some(1.0)), (0, Some(1.0))] {
             let child = TileId { z: 1, x, y: 0 };
             let slice = |source| {
                 slice_layer(source, parent, child, points)
@@ -1152,7 +1156,7 @@ mod tests {
                 line(vec![[0, 0], [1, 1]]),
             ],
         };
-        let sliced = slice_layer(&layer, parent, child, false);
+        let sliced = slice_layer(&layer, parent, child, None);
         assert_eq!(
             sliced.features[0].geometry.to_vec(),
             vec![vec![[0, 0], [8448, 0]], vec![[8448, 400], [0, 400], [0, 8448]], vec![[400, 8448], [400, 400]],]
@@ -1187,7 +1191,7 @@ mod tests {
         let packed = decode(&encode(std::slice::from_ref(&layer)), |_| true).unwrap();
         for tile in [child, TileId { x: 0, ..child }] {
             let sliced = |source: &Layer| {
-                slice_layer(source, parent, tile, false)
+                slice_layer(source, parent, tile, None)
                     .features
                     .into_iter()
                     .map(|f| f.geometry.to_vec())
@@ -1195,12 +1199,12 @@ mod tests {
             };
             assert_eq!(sliced(&packed[0]), sliced(&layer));
         }
-        let camera = slice_layer(&layer, parent, child, false);
+        let camera = slice_layer(&layer, parent, child, None);
         assert_eq!(camera.features.len(), 3);
         assert_eq!(camera.features[0].geometry.to_vec(), vec![vec![[-256, 400], [8448, 400]]]);
         assert_eq!(camera.features[1].geometry.iter().next().unwrap().len(), 5);
         assert_eq!(camera.features[2].geometry.to_vec(), vec![vec![[-256, -256]], vec![[8448, 8448]]]);
-        let tiled = slice_layer(&layer, parent, child, true);
+        let tiled = slice_layer(&layer, parent, child, Some(1.0));
         assert_eq!(tiled.features[0].geometry.to_vec(), camera.features[0].geometry.to_vec());
         assert_eq!(tiled.features[2].geometry.to_vec(), vec![vec![[-256, -256]], vec![[8448, 8448]], vec![[-8192, 0]]]);
     }
@@ -1232,7 +1236,7 @@ mod tests {
         assert!(std::ptr::eq(copy.iter().next().unwrap(), output[0].geometry.iter().next().unwrap()));
         let parent = crate::tile::TileId { z: 0, x: 0, y: 0 };
         let child = crate::tile::TileId { z: 1, x: 0, y: 0 };
-        let sliced = slice_layer(&decoded[0], parent, child, true);
+        let sliced = slice_layer(&decoded[0], parent, child, Some(1.0));
         assert!(matches!(sliced.features[1].geometry, Geometry::Point([-260, 512])));
         for (expected, actual) in layer.features.iter().zip(output) {
             assert!(expected.geometry.iter().eq(actual.geometry.iter()));

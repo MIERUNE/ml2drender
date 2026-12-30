@@ -60,20 +60,12 @@ impl Probe {
 
     // An existing symbol bucket is a reuse opportunity, not proof that
     // glyph dependencies are unchanged.
-    pub(super) fn labels(
-        &self,
-        renderer: &Renderer,
-        layer: &style::Layer,
-        tile: RenderTile,
-        buckets: &render::TileBuckets,
-        n: usize,
-    ) {
+    pub(super) fn labels(&self, cached: bool, n: usize) {
         if !self.count {
             return;
         }
         self.labels.set(self.labels.get() + n);
-        let key = renderer.symbol_key(layer, tile);
-        if buckets.borrow().contains_key(&key) {
+        if cached {
             self.warm.set(self.warm.get() + n);
         }
     }

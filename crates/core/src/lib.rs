@@ -112,7 +112,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use tile::{RenderTile, TileId, Transform};
-pub(crate) use tile_resolution::{FrameTiles, ResolvedTiles, VectorLayers};
+pub(crate) use tile_resolution::{FrameTiles, PointBuffer, ResolvedTiles, VectorLayers};
 
 #[derive(Debug)]
 pub enum Error {
@@ -1579,7 +1579,7 @@ impl Renderer {
             .with_paint_transitions((!self.paint_transitions.is_empty()).then_some(&self.paint_transitions))
     }
 
-    fn symbol_key(&self, layer: &style::Layer, tile: RenderTile) -> render::BucketKey {
+    fn symbol_key(&self, layer: &style::Layer, tile: RenderTile, layers: Option<&VectorLayers>) -> render::BucketKey {
         render::BucketKey::Symbol {
             layout: layer.bucket_id,
             #[cfg(feature = "scene-capture")]
@@ -1589,6 +1589,7 @@ impl Renderer {
             // picture is downscaled to bound raster memory.
             pixel_ratio: self.view.pixel_ratio.to_bits(),
             tiled: self.tiled(),
+            half_buffer: layers.is_some_and(VectorLayers::has_half_buffer),
         }
     }
 

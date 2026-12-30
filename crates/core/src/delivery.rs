@@ -405,7 +405,7 @@ impl Renderer {
                 // Layout reads the tile zoom and immutable style/feature inputs. A complete
                 // frame records which layer finished glyph lookup (including failed ranges).
                 // Export can build a bucket without requesting glyphs, so a hit alone is insufficient.
-                let key = self.symbol_key(layer, rt);
+                let key = self.symbol_key(layer, rt, tl.as_ref());
                 // Vector export may reload tile data under the same tile ID.
                 let reuse = !src.all_layers();
                 #[cfg(test)]
@@ -422,7 +422,7 @@ impl Renderer {
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
                 if let Some(labels) = scan.collect(&tf, &mut plan.dependencies) {
                     #[cfg(test)]
-                    self.probe.labels(self, layer, rt, buckets, labels.len());
+                    self.probe.labels(buckets.borrow().contains_key(&key), labels.len());
                     plan.labels.insert((index, rt), labels);
                 }
             }

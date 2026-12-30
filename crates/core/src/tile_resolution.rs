@@ -13,6 +13,26 @@ const ZOOM_LEVELS_TO_OVERSCALE: u8 = 4;
 
 pub(crate) type TileLayers = (RenderTile, Option<VectorLayers>, Rc<render::TileBuckets>);
 
+/// The buffer of an overzoomed tile's points.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum PointBuffer {
+    /// That of lines and polygons.
+    Geometry,
+    /// Half a tile (256 px), in a tile view without wide labels.
+    Half,
+    Whole,
+}
+
+impl PointBuffer {
+    fn tiles(self) -> Option<f64> {
+        match self {
+            Self::Geometry => None,
+            Self::Half => Some(0.5),
+            Self::Whole => Some(1.0),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum VectorLayers {
     Ready(Arc<Vec<mvt::Layer>>),
@@ -25,17 +45,22 @@ pub(crate) struct Overzoom {
     parent: Arc<Vec<mvt::Layer>>,
     data: TileId,
     tile: TileId,
-    points: bool,
+    points: PointBuffer,
     pub(crate) layers: Vec<(usize, std::cell::OnceCell<mvt::Layer>)>,
 }
 
 impl Overzoom {
     fn layer<'a>(&self, (index, cell): &'a (usize, std::cell::OnceCell<mvt::Layer>)) -> &'a mvt::Layer {
-        cell.get_or_init(|| mvt::slice_layer(&self.parent[*index], self.data, self.tile, self.points))
+        cell.get_or_init(|| mvt::slice_layer(&self.parent[*index], self.data, self.tile, self.points.tiles()))
     }
 }
 
 impl VectorLayers {
+    /// Whether the points were cut to half a tile around the tile.
+    pub(crate) fn has_half_buffer(&self) -> bool {
+        matches!(self, Self::Overzoom(s) if s.points == PointBuffer::Half)
+    }
+
     pub(crate) fn named(&self, name: &str) -> Option<&mvt::Layer> {
         match self {
             Self::Ready(ls) => ls.iter().find(|l| l.name == name),
@@ -65,6 +90,38 @@ impl VectorLayers {
             _ => false,
         }
     }
+}
+
+/// About how far (px) the point labels of a layer reach from their anchors. `None` if it depends on
+/// the feature.
+fn label_reach(layer: &style::Layer, ctx: &crate::expression::EvalContext) -> Option<f64> {
+    use crate::expression::style::{Layout, Paint};
+    use render::{num, num2};
+    let props = layer.layout_properties();
+    let get = |name: Layout| {
+        let p = layer.layout(name);
+        p.is_feature_constant().then(|| p.evaluate(ctx))
+    };
+    let length = |[x, y]: [f64; 2]| x.hypot(y);
+    if get(Layout::SymbolPlacement)?.as_str() != Some("point") {
+        return Some(0.0);
+    }
+    let mut reach = 0.0f64;
+    if props.is_set(Layout::TextField) {
+        if props.is_set(Layout::TextVariableAnchorOffset) {
+            return None;
+        }
+        // The whole width of a line, as the anchor may be at its end.
+        let width = num(&get(Layout::TextMaxWidth)?) * (1.0 + 2.0 * num(&get(Layout::TextLetterSpacing)?).max(0.0));
+        let [x, y] = num2(&get(Layout::TextOffset)?);
+        let em = length([width + x.abs(), y]) + num(&get(Layout::TextRadialOffset)?).abs();
+        reach = num(&get(Layout::TextSize)?) * em + length(num2(&layer.paint(Paint::TextTranslate).evaluate(ctx)));
+    }
+    if props.is_set(Layout::IconImage) {
+        let offset = length(num2(&get(Layout::IconOffset)?)) * num(&get(Layout::IconSize)?);
+        reach = reach.max(offset + length(num2(&layer.paint(Paint::IconTranslate).evaluate(ctx))));
+    }
+    Some(reach)
 }
 
 // Source coverage and fallback parents stay fixed during one render or glyph query.
@@ -400,9 +457,23 @@ impl Renderer {
         f(&tiles)
     }
 
+    /// A tile view places the labels around a tile too, so that those crossing its border come out
+    /// the same in the next tile. Half a tile is enough unless labels are wide.
+    fn point_buffer(&self) -> PointBuffer {
+        const WIDE: f64 = 200.0;
+        if !self.tiled() {
+            return PointBuffer::Geometry;
+        }
+        let ctx = self.eval_context(self.transform.zoom);
+        let wide = self.style.symbols.iter().any(|&(index, _)| {
+            let layer = &self.style.layers[index];
+            !layer.is_hidden(&ctx) && !label_reach(layer, &ctx).is_some_and(|px| px <= WIDE)
+        });
+        if wide { PointBuffer::Whole } else { PointBuffer::Half }
+    }
+
     pub(crate) fn tile_layers(&self, src: &Source) -> Vec<TileLayers> {
-        // A tile view slices overzoomed tiles with a whole tile of buffer for points.
-        let points = self.tiled();
+        let point_buffer = std::cell::OnceCell::new();
         self.resolve(src)
             .0
             .into_iter()
@@ -412,6 +483,7 @@ impl Renderer {
                     Data::Tiled(tj) => match src.tile(&data_id).cloned().flatten() {
                         Some(TileData::Vector(ls)) if data_id == rt.canonical => Some(VectorLayers::Ready(ls)),
                         Some(TileData::Vector(ls)) => {
+                            let points = *point_buffer.get_or_init(|| self.point_buffer());
                             let slice = || {
                                 // Later views reuse this slice. Its canonical zoom is
                                 // a lower bound on covering zoom, even when overscaling is clamped.
@@ -475,5 +547,37 @@ impl Renderer {
             Data::GeoJson { .. } => ls.iter().next(),
             _ => ls.named(layer.source_layer()?),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PointBuffer;
+    use crate::View;
+
+    #[test]
+    fn only_tiles_with_wide_or_unknown_labels_keep_a_whole_tile_of_points() {
+        let buffer = |layout: serde_json::Value, view: View| {
+            let layers = [
+                serde_json::json!({"id": "hidden", "type": "symbol", "source": "s", "source-layer": "l", "maxzoom": 10, "layout": {"text-field": "a", "text-size": 99}}),
+                serde_json::json!({"id": "roads", "type": "symbol", "source": "s", "source-layer": "l", "layout": {"text-field": "a", "text-size": 99, "symbol-placement": "line"}}),
+                serde_json::json!({"id": "points", "type": "symbol", "source": "s", "source-layer": "l", "layout": layout}),
+            ];
+            let style = serde_json::json!({"version": 8, "sources": {"s": {"type": "vector", "tiles": ["{z}/{x}/{y}"], "maxzoom": 14}}, "layers": layers});
+            crate::Renderer::new(&style.to_string(), view).unwrap().point_buffer()
+        };
+        let tile = || View::tile(16, 35209, 21497, 512);
+        let label = |size: serde_json::Value| serde_json::json!({"text-field": "{name}", "text-size": size});
+        assert_eq!(buffer(label(16.into()), View { tiled: false, ..tile() }), PointBuffer::Geometry);
+        assert_eq!(buffer(label(16.into()), tile()), PointBuffer::Half);
+        assert_eq!(buffer(label(serde_json::json!({"stops": [[10, 40], [15, 20]]})), tile()), PointBuffer::Half);
+        assert_eq!(buffer(label(24.into()), tile()), PointBuffer::Whole);
+        assert_eq!(buffer(label(serde_json::json!(["get", "size"])), tile()), PointBuffer::Whole);
+        let offset = |em: f64| serde_json::json!({"text-field": "{name}", "text-size": 12, "text-offset": [em, 0]});
+        assert_eq!(buffer(offset(1.0), tile()), PointBuffer::Half);
+        assert_eq!(buffer(offset(20.0), tile()), PointBuffer::Whole);
+        let icon = |px: f64| serde_json::json!({"icon-image": "a", "icon-size": 2, "icon-offset": [px, 0]});
+        assert_eq!(buffer(icon(20.0), tile()), PointBuffer::Half);
+        assert_eq!(buffer(icon(150.0), tile()), PointBuffer::Whole);
     }
 }

@@ -515,7 +515,7 @@ impl Renderer {
             for (rt, tl, tile_buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let l = self.source_layer(src, layer, tl.as_ref()).unwrap_or(&empty);
-                let key = self.symbol_key(layer, rt);
+                let key = self.symbol_key(layer, rt, tl.as_ref());
                 let tf = render::TileFeatures {
                     tile: rt,
                     mask: &no_mask,
