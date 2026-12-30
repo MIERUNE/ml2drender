@@ -375,7 +375,7 @@ await session.submit({ style: edited, overlays, view }); // after any other chan
 ```
 
 Edits made in place to the style, sources or state stay unseen until the next `submit`. The
-[Svelte example](examples/svelte) tracks the camera separately and picks the right call by itself.
+[Svelte example](https://github.com/MIERUNE/ml2drender/tree/main/examples/svelte) tracks the camera separately and picks the right call by itself.
 
 #### Skip unchanged sources
 
