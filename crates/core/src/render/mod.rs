@@ -81,7 +81,11 @@ pub(crate) use tile_warp::TileScreenQuad;
 pub use tile_warp::{BENT_MIN, RotationGrid};
 use tile_warp::{TileClipInv, TileSmooth, bent, bounds_overlap, outside_clip, outside_clip_padded};
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use {background::background_color, circle::gpu_circles};
+pub(crate) use {
+    background::background_color,
+    circle::gpu::{gpu_points, needs_pixels},
+    circle::gpu_circles,
+};
 
 pub const EXTENT: f64 = 8192.0;
 

@@ -92,13 +92,15 @@ for (const [name, layout, paint] of [
   }
 });
 
-test('sorted circles with stroke and blur below a translucent background', async t => {
-  for (const result of await run('circles')) {
+for (const sorted of [true, false]) test(`${sorted ? 'sorted ' : ''}circles with stroke and blur below a translucent background`, async t => {
+  for (const result of await run('circles', sorted)) {
     t.diagnostic(JSON.stringify(result));
     assert.equal(result.hits, true);
     assert.ok(result.max <= 3);
-    if (result.action === 'still') assert.equal(result.uploaded, 0);
-    if (result.action === 'move') assert.equal(result.uploaded, 52);
+    const { action, uploaded } = result;
+    if (action === 'still') assert.equal(uploaded, 0);
+    if (action === 'move') assert.equal(uploaded, sorted ? 52 : 12);
+    if (!sorted && ['pan', 'zoom'].includes(action)) assert.equal(uploaded, 0);
   }
 });
 
@@ -195,6 +197,15 @@ test('stages of a change of labels', async t => {
   for (const count of [2_000, 100_000]) {
     for (const kind of ['still', 'pan', 'drag', 'zoom', 'color', 'opacity', 'move', 'rename'] as const) {
       const stages = await run('labelStages', count, kind, count > 10_000 ? 21 : 51);
+      t.diagnostic(`${count} ${kind}: ${JSON.stringify(stages)}`);
+    }
+  }
+});
+
+test('stages of a change of circles', async t => {
+  for (const count of [2_000, 100_000]) {
+    for (const kind of ['still', 'pan', 'drag', 'zoom', 'move', 'color', 'size', 'hover'] as const) {
+      const stages = await run('circleStages', count, kind, count > 10_000 ? 21 : 51);
       t.diagnostic(`${count} ${kind}: ${JSON.stringify(stages)}`);
     }
   }

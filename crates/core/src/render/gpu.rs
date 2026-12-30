@@ -21,10 +21,14 @@ pub(crate) type Shade = [f32; 4];
 pub(crate) enum Channel {
     /// Premultiplied, with the opacity.
     Color,
+    /// Like `Color`, but no opacity is too low to show. That of a circle.
+    Faint,
     /// How far a line reaches from its center, how far its gap does, its soft edge, and its offset.
     Stroke,
     /// The width of a dashed line at the integer zoom, which scales its dashes.
     DashWidth,
+    /// How far a circle reaches, its soft edge, and where its stroke starts.
+    Disk,
 }
 
 impl Channel {
@@ -32,11 +36,30 @@ impl Channel {
         let zoom = ctx.transform.zoom;
         if self == Self::DashWidth { zoom.floor() } else { zoom }
     }
+
+    /// The lowest opacity that shows, if this is a color.
+    fn min_opacity(self) -> Option<f64> {
+        match self {
+            Self::Color => Some(MIN_OPACITY),
+            Self::Faint => Some(f64::NEG_INFINITY),
+            _ => None,
+        }
+    }
+
+    /// The components that move hits. A soft edge does not reach further.
+    fn reach(self) -> &'static [usize] {
+        match self {
+            Self::Stroke => &[0, 1, 3],
+            Self::Disk => &[0],
+            _ => &[],
+        }
+    }
 }
 
 type Keys = (Channel, &'static [Paint]);
 
-/// The paint of a layer, by channel. A fill has a second color only if its outline has its own.
+/// The paint of a layer, by channel. A fill has a second color only if its outline has its own, and a
+/// circle only if it can have a stroke.
 fn channels(layer: &Layer) -> &'static [Keys] {
     const FILL: &[Keys] = &[
         (Channel::Color, &[Paint::FillOpacity, Paint::FillColor]),
@@ -47,7 +70,14 @@ fn channels(layer: &Layer) -> &'static [Keys] {
         (Channel::Stroke, &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur]),
         (Channel::DashWidth, &[Paint::LineWidth]),
     ];
+    const CIRCLE: &[Keys] = &[
+        (Channel::Faint, &[Paint::CircleOpacity, Paint::CircleColor]),
+        (Channel::Disk, &[Paint::CircleRadius, Paint::CircleStrokeWidth, Paint::CircleBlur]),
+        (Channel::Faint, &[Paint::CircleStrokeOpacity, Paint::CircleStrokeColor]),
+    ];
     match layer.layer_type() {
+        LayerType::Circle if layer.paint_properties().is_set(Paint::CircleStrokeWidth) => CIRCLE,
+        LayerType::Circle => &CIRCLE[..2],
         LayerType::Fill if layer.paint_properties().is_set(Paint::FillOutlineColor) => FILL,
         LayerType::Fill => &FILL[..1],
         LayerType::Line if layer.paint_properties().is_set(Paint::LineDasharray) => LINE,
@@ -152,7 +182,7 @@ impl Rule {
     }
 }
 
-/// A bucket whose features become triangles. A slot is the position of a feature in the drawing order.
+/// A bucket whose features become triangles or circles. A slot is the position of a feature in the drawing order.
 pub(crate) trait Shapes {
     /// The name of the pipeline that draws them.
     const KIND: &'static str;
@@ -160,8 +190,13 @@ pub(crate) trait Shapes {
     const LAYER: &'static str = Self::KIND;
     /// Words in a vertex. The last one starts with the slot, so that paint needs no vertex.
     const STRIDE: usize;
-    /// Whether vertices that no triangle uses must be cleared, because they could start an edge.
-    const EDGES: bool = false;
+    /// Whether vertices that no triangle uses must be cleared, because they could start an edge or be
+    /// a circle.
+    const CLEARS: bool = false;
+    /// Without indices, each vertex is an instance.
+    const INDEXED: bool = true;
+    /// Whether nothing shows outside the tile.
+    const CLIPPED: bool = true;
     type Scratch: Default;
     fn slots(&self) -> usize;
     fn feature(&self, slot: usize) -> &BucketFeature;
@@ -345,6 +380,7 @@ pub(crate) struct DashScale {
 pub(crate) struct TileShapes {
     pub(crate) kind: &'static str,
     pub(crate) stride: usize,
+    pub(crate) indexed: bool,
     pub(crate) tile: RenderTile,
     /// Output pixels: [left, top, right, bottom].
     pub(crate) clip: [usize; 4],
@@ -385,7 +421,7 @@ fn replaced<S: Shapes>(
         }
         // Triangles without an area hide what is left of a larger feature.
         mesh.indices.resize(place.room[1] as usize, place.at[0]);
-        if S::EDGES {
+        if S::CLEARS {
             mesh.vertices.resize(place.room[0] as usize * S::STRIDE, 0);
         }
         out.push(Replaced { slot, at: place.at, mesh, hash });
@@ -446,7 +482,9 @@ impl<'a> Painter<'a> {
         let palette = if shared {
             let row: Vec<Value> = keys.iter().map(|&key| constant(key)).collect();
             Some((Rule::Shared, vec![channel.shade(&row, pixel_ratio)]))
-        } else if channel == Channel::Color && layer.paint(keys[0]).is_feature_constant() {
+        } else if let Some(least) = channel.min_opacity()
+            && layer.paint(keys[0]).is_feature_constant()
+        {
             // With one opacity for all features, their colors are those of their classes.
             let color = layer.paint(keys[1]);
             let rule = match ctx.global_state {
@@ -455,7 +493,7 @@ impl<'a> Painter<'a> {
             };
             rule.map(|rule| {
                 let opacity = num(&constant(keys[0]));
-                let shade = |c: &_| if opacity < MIN_OPACITY { [0.; 4] } else { rgba_from_color(c, opacity) };
+                let shade = |c: &_| if opacity < least { [0.; 4] } else { rgba_from_color(c, opacity) };
                 let shades = rule.palette().iter().map(shade).collect();
                 (Rule::Classes(Rc::new(rule)), shades)
             })
@@ -496,17 +534,18 @@ impl<'a> Painter<'a> {
             Some(scan) => scan,
             None => self.columns.insert(plan::PaintScan::new(plan, env).map_err(failed)?),
         };
-        let used = plan.output_count() - usize::from(self.channel == Channel::Color);
+        let used = plan.output_count() - usize::from(self.channel.min_opacity().is_some());
         self.numbers[..used].iter_mut().for_each(|column| column.resize(count, [0.]));
         match self.channel {
-            Channel::Color => {
+            Channel::Color | Channel::Faint => {
+                let least = self.channel.min_opacity().expect("a color");
                 self.colors.resize(count, [[0.; 4]]);
                 let [opacity, ..] = &mut self.numbers;
                 write(scan, rows, &mut [PaintColumn::Number(opacity), PaintColumn::Color(&mut self.colors)])
                     .map_err(failed)?;
                 // The opacity applies before rounding, like on the CPU.
                 let shade = |(&[o], &[c]): (&[f64; 1], &[[f64; 4]; 1])| {
-                    if o < MIN_OPACITY { [0.; 4] } else { c.map(|v| (v * o) as f32) }
+                    if o < least { [0.; 4] } else { c.map(|v| (v * o) as f32) }
                 };
                 Ok(opacity.iter().zip(&self.colors).map(shade).collect())
             }
@@ -514,6 +553,14 @@ impl<'a> Painter<'a> {
                 let [width, ..] = &mut self.numbers;
                 write(scan, rows, &mut [PaintColumn::Number(width)]).map_err(failed)?;
                 Ok(width.iter().map(|&[width]| [width as f32, 0., 0., 0.]).collect())
+            }
+            Channel::Disk => {
+                let [radius, stroke, blur, _] = &mut self.numbers;
+                write(scan, rows, &mut [radius, stroke, blur].map(|column| PaintColumn::Number(column)))
+                    .map_err(failed)?;
+                let [radius, stroke, blur, _] = &self.numbers;
+                let shade = |i: usize| circle::gpu::disk([radius[i][0], stroke[i][0], blur[i][0]], self.pixel_ratio);
+                Ok((0..count).map(shade).collect())
             }
             Channel::Stroke => {
                 write(scan, rows, &mut self.numbers.each_mut().map(|column| PaintColumn::Number(column)))
@@ -587,20 +634,21 @@ impl Channel {
     /// `row` follows `channels`.
     fn shade(self, row: &[Value], pixel_ratio: f64) -> Shade {
         match self {
-            Self::Color => {
+            Self::Color | Self::Faint => {
                 let opacity = num(&row[0]);
-                if opacity < MIN_OPACITY { [0.; 4] } else { color(&row[1], opacity) }
+                if self.min_opacity().is_some_and(|least| opacity < least) { [0.; 4] } else { color(&row[1], opacity) }
             }
             Self::Stroke => line::stroke([0, 1, 2, 3].map(|i| num(&row[i])), pixel_ratio),
+            Self::Disk => circle::gpu::disk([0, 1, 2].map(|i| num(&row[i])), pixel_ratio),
             Self::DashWidth => [num(&row[0]) as f32, 0., 0., 0.],
         }
     }
 }
 
-/// The slots whose hits a new stroke changes, or `None` if any may have.
-fn moved_hits(held: &HeldShades, new: &Shades) -> Option<Vec<usize>> {
-    // A soft edge does not reach further.
-    let differ = |a: &Shade, b: &Shade| [0, 1, 3].iter().any(|&k| a[k] != b[k]);
+/// The slots whose hits a new stroke or size changes, or `None` if any may have. `reach` are the
+/// components that matter.
+fn moved_hits(held: &HeldShades, new: &Shades, reach: &[usize]) -> Option<Vec<usize>> {
+    let differ = |a: &Shade, b: &Shade| reach.iter().any(|&k| a[k] != b[k]);
     match new {
         Shades::Slots(slots) => {
             Some(slots.iter().filter(|(slot, new)| differ(&held.shades[*slot], new)).map(|(slot, _)| *slot).collect())
@@ -645,7 +693,9 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     let mut scratch = S::Scratch::default();
     let mut out = Vec::new();
     for tf in tiles {
-        let Some(clip) = tf.mask.rectangle_clip(clip) else { return unsupported("a rotated tile") };
+        let Some(clip) = (if S::CLIPPED { tf.mask.rectangle_clip(clip) } else { Some(clip) }) else {
+            return unsupported("a rotated tile");
+        };
         if clip[0] >= clip[2] || clip[1] >= clip[3] {
             continue;
         }
@@ -677,8 +727,9 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
                 .map_or(PaintInputs::Unknown, |plan| PaintInputs::new(plan, ctx, painter.channel.zoom(ctx), states));
             let known = known.map(|(held, changed)| (&held.channels[i], changed));
             let new = painter.paint(shapes, layer, &inputs, env_of(painter.channel), states, known)?;
-            if painter.channel == Channel::Stroke {
-                let moved = known.and_then(|(held, _)| moved_hits(held, &new));
+            let reach = painter.channel.reach();
+            if !reach.is_empty() {
+                let moved = known.and_then(|(held, _)| moved_hits(held, &new, reach));
                 hits = hits.zip(moved).map(|(a, b)| [a, b].concat());
             }
             shades.push((inputs, new));
@@ -694,6 +745,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         out.push(TileShapes {
             kind: S::KIND,
             stride: S::STRIDE,
+            indexed: S::INDEXED,
             tile: tf.tile,
             clip,
             to_screen: [(b[0] - a[0]) / EXTENT, (b[1] - a[1]) / EXTENT, a[0], a[1]],

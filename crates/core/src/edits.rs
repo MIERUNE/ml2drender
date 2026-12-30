@@ -268,7 +268,10 @@ fn sync_affected_layers(
             let inputs = bucket_inputs.get_mut(&old).unwrap();
             let (_, force) = scratch.dirty.entry(old).or_insert((*inputs, false));
             *force |= !paint_only
-                || !matches!(spec.layer_type(), LayerType::Fill | LayerType::Line | LayerType::Symbol)
+                || !matches!(
+                    spec.layer_type(),
+                    LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Symbol
+                )
                 || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
             inputs.remove(layer);
         }

@@ -31,7 +31,9 @@ A layer with `line-dasharray` has vertices of its own kind, with the distance al
 
 The CPU places labels, and again only when something that placement reads has changed. All layers share a sheet of glyph and icon pixels and a buffer of 56-byte quads. Each quad keeps all four rounded corners. A placement takes 24 bytes for the anchor relative to the tile, scale, paint index, cosine and sine. Point labels can share one placement across glyphs. Labels following a line use one placement per visible glyph. The shader samples upright rectangles at pixel centers and interpolates texture coordinates over two triangles for rotated quads. Equal paints share a 48-byte record. Each visible glyph uses 8 bytes to select a quad and a placement. The frame reuses unchanged records and releases unused places. The sheet starts over when it holds more than four times the live quads plus 16,384.
 
-Circles use the CPU renderer's paint evaluation, feature ordering, culling and hit recording. Each visible point supplies one 52-byte instance with screen position, radius including stroke, blur, two premultiplied colors and the inner edge of the stroke. WebGPU draws the disk on a quad. Preparing a frame still visits the points. Identical records skip upload, but a pan can change all screen positions. Changes in the visible count replace the layer buffer.
+Circles are points in tile units, 12 bytes each, with a slot for each feature. The view maps them to pixels, so a pan, a zoom or a translation moves none of them. Their paint has channels like that of a line: the color, then the size, the soft edge and the start of the stroke, and the stroke's color if the layer sets a stroke width. The shader makes a quad for each point and applies the CPU's formulas. A tile sends all its points, also those outside the view, and a feature whose point lies in the tile's buffer keeps an empty slot, so that dragging it across a border replaces one slot in each tile.
+
+Circles are still sent in pixels if `circle-sort-key` depends on the feature and the view has several tiles, because circles of one tile may then lie between those of another, or if the view is rotated. Each visible point then supplies one 52-byte instance with everything the shader needs, from the CPU renderer's own evaluation, ordering and culling. Every frame visits the points and builds the hits, a pan can change all instances, and a change in the visible count replaces the buffer.
 
 The prototype supports north-up Mercator views with solid backgrounds at any layer position, solid fills with optional outlines, solid or dashed lines, circles, text and icons. An opaque bottom background clears the target. Other backgrounds blend in style order. Unsupported cases include patterns, gradients on lines, fading labels, labels sorted across tiles, some combinations of sort keys and halos, and layer blending. The host can render the frame on the CPU when preparation reports an unsupported case.
 
@@ -245,9 +247,34 @@ The count passing this screen rose from 2,868 to 3,300 (99.5%) with rotated and 
 
 After building the Wasm module, run `node --test --test-name-pattern='rotated text|labels along|sorted circles' tests/drag.test.ts` in this directory. The fixtures use synthetic glyphs and icons. Each view is compared with a fresh CPU render and ordered hits at ten probes. The earlier label measurements above predate the larger quad and placement records.
 
-In Chrome, for 16 states with rotated text and icons, at most five pixels per frame differed by more than one channel step. The largest difference was 4 out of 255. For three views of seven roads with 196 quads each and five views of circles, every channel was within one step. Ordered hits matched at every probe across all 24 states.
+In Chrome, for 16 states with rotated text and icons, at most five pixels per frame differed by more than one channel step. The largest difference was 4 out of 255. For three views of seven roads with 196 quads each every channel was within one step. Ordered hits matched at every probe.
 
-The circle test puts overlapping points between fills and adds a translucent background above the points. In Chrome an unchanged frame uploaded no mesh data. Moving a point within the same tile wrote 52 bytes. Moving it across the tile boundary wrote 312 bytes as the order changed. These counts exclude per-draw uniforms.
+The circle test puts overlapping points between fills and adds a translucent background above the points. It moves a point within its tile and across a border, pans, zooms to 12.37, uses a pixel ratio of 1.5, and changes the color, the size, the opacity, the blur and the stroke. In all 12 states, with and without `circle-sort-key`, every channel was within one step of a fresh CPU render, and ordered hits matched at ten probes.
+
+| Upload among 1,200 points | Sorted across tiles | Otherwise |
+| --- | ---: | ---: |
+| First frame | 5,148 bytes | 23,984 bytes |
+| Move a point within its tile | 52 bytes | 12 bytes |
+| Move it across a border | 312 bytes | 36 bytes |
+| Pan by 7 pixels | 4,316 bytes | 0 |
+
+These counts exclude per-draw uniforms.
+
+### Changes of circles
+
+Milliseconds in Chrome to apply a change and prepare its frame among 100,000 points with a stroke, each presented at once, as means of 21 changes in two alternating runs of each version. The points spread over sixteen times the area of the view. Before is commit `0163e58a`, which sent all circles in pixels. To repeat it, build the Wasm module of each commit in a target directory of its own and run `node --test --test-name-pattern='stages of a change of circles' tests/drag.test.ts` with each.
+
+| Change | Before | Uploaded | After | Uploaded |
+| --- | ---: | ---: | ---: | ---: |
+| Nothing | 1.4–1.5 | 0 | 0.04–0.06 | 0 |
+| Pan by a pixel | 1.4–1.5 | 342,222 bytes | 0.02–0.03 | 0 |
+| Zoom by 0.01 | 1.2 | 282,828 bytes | 0.04–0.06 | 0 |
+| Move a point | 1.4–1.5 | 52 bytes | 0.04–0.06 | 12 bytes |
+| A color of a `match` | 1.5 | 336,908 bytes | 0.06–0.09 | 64 bytes |
+| One radius for all | 1.4 | 344,119 bytes | 0.04–0.06 | 64 bytes |
+| Hover by `feature-state` | 11.0–11.1 | 52 bytes | 0.12–0.14 | 64 bytes |
+
+Part of the gain after a pan, a zoom or a new radius is that the hits now [wait until someone asks](#later-hits), while the pixel path builds them with every frame. The first frame uploads more, 980 KB instead of 344 KB, or 1.9 MB instead of 344 KB if the radius depends on the feature, because it includes the points of each tile outside the view. The GPU was idle 0.8–1.3 ms after the submission, compared with 0.8–1.1 ms before. With 2,000 points preparing a frame took 0.03–0.07 ms instead of 0.06–0.30 ms.
 
 ## Mismatches
 

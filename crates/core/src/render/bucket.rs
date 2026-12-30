@@ -591,6 +591,10 @@ impl TileFeatures<'_> {
 
 /// Keep a bucket whose tile had only `features` replaced, if its next use can read them again.
 pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> bool {
+    #[cfg(feature = "gpu-prototype")]
+    if let Some(bucket) = bucket.downcast_ref::<super::circle::gpu::CircleBucket>() {
+        return bucket.edits.mark_stale(features);
+    }
     if let Some(bucket) = bucket.downcast_ref::<FillBucket>() {
         bucket.edits.mark_stale(features)
     } else if let Some(bucket) = bucket.downcast_ref::<LineBucket>() {
@@ -603,6 +607,10 @@ pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> boo
 #[cfg(test)]
 pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
     use crate::cache_profile::bytes;
+    #[cfg(feature = "gpu-prototype")]
+    if let Some(b) = bucket.downcast_ref::<super::circle::gpu::CircleBucket>() {
+        return b.cache_bytes();
+    }
     if let Some(b) = bucket.downcast_ref::<FillBucket>() {
         b.cache_bytes()
     } else if let Some(b) = bucket.downcast_ref::<crate::symbol::layout::SymbolBucket>() {

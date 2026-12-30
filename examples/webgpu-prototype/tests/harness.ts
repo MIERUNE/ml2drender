@@ -230,12 +230,12 @@ const tests = {
     return out;
   },
 
-  async circles() {
+  async circles(sorted: boolean) {
     const list = points(1200);
     list[1] = label(2, 252, 260);
     const doc = labelStyle(list);
     Object.assign(doc.layers[2]!, {
-      id: 'dots', type: 'circle', layout: { 'circle-sort-key': ['get', 'kind'] },
+      id: 'dots', type: 'circle', layout: sorted ? { 'circle-sort-key': ['get', 'kind'] } : {},
       paint: {
         'circle-color': ['match', ['get', 'kind'], 0, '#f30', 1, '#43f', '#294'],
         'circle-opacity': 0.7, 'circle-blur': 0.18,
@@ -248,12 +248,27 @@ const tests = {
     const executor = await gpu();
     const core = new Core(wasm, doc, view());
     const out = [];
-    for (const action of ['initial', 'still', 'move', 'cross', 'zoom']) {
-      const camera = action === 'zoom' ? { ...view(21), zoom: 12.37 } : view();
+    const paint = doc.layers[2]!.paint as Record<string, unknown>;
+    const paints: Record<string, [string, unknown]> = {
+      color: ['circle-color', ['match', ['get', 'kind'], 0, '#0af', 1, '#43f', '#294']],
+      size: ['circle-radius', ['match', ['get', 'kind'], 1, 4, 11]],
+      faint: ['circle-opacity', ['match', ['get', 'kind'], 1, 0.006, 0.9]],
+      plain: ['circle-stroke-width', 0],
+      hard: ['circle-blur', 0],
+    };
+    for (const action of ['initial', 'still', 'move', 'cross', 'pan', 'zoom', 'dense', ...Object.keys(paints)]) {
+      const camera = action === 'zoom' ? { ...view(21), zoom: 12.37 } : action === 'pan' ? view(7)
+        : action === 'dense' ? { ...view(), pixelRatio: 1.5 } : view();
       executor.change(core, () => {
         if (action === 'move' || action === 'cross') {
           list[0] = action === 'move' ? label(1, 248, 263) : label(1, 262, 251);
           core.edit([{ type: 'update-geojson', id: 'points', upsert: [list[0]], remove: [] }]);
+        }
+        const edit = paints[action];
+        if (edit) {
+          const [property, value] = edit;
+          paint[property] = value;
+          core.edit([{ type: 'paint', id: 'dots', property, value }]);
         }
         core.setView(camera);
       });
@@ -393,6 +408,48 @@ const tests = {
     executor.destroy();
     const [edit, prepare, submit, idle] = sums.map(v => +(v / repeats).toFixed(2));
     return { edit, prepare, submit, gpu: idle, cpu: +cpu.toFixed(2), uploaded: Math.round(uploaded / repeats), most, whole, first, quads: drawn };
+  },
+
+  async circleStages(count: number, kind: 'still' | 'pan' | 'drag' | 'zoom' | 'move' | 'color' | 'size' | 'hover', repeats: number) {
+    const doc = labelStyle(points(count));
+    const paint: Record<string, unknown> = {
+      'circle-color': ['match', ['get', 'kind'], 0, '#a00', 1, '#070', '#00a'], 'circle-radius': 5, 'circle-stroke-width': 1, 'circle-stroke-color': '#fff',
+    };
+    if (kind === 'hover') paint['circle-radius'] = ['case', ['boolean', ['feature-state', 'on'], false], 9, 5];
+    Object.assign(doc.layers[2]!, { type: 'circle', layout: {}, paint });
+    const core = new Core(wasm, doc, view());
+    const executor = await gpu();
+    executor.change(core, () => {});
+    const first = executor.uploaded;
+    const edit = (property: string, value: unknown) => core.edit([{ type: 'paint', id: 'labels', property, value }]);
+    const change = {
+      still: () => {},
+      pan: (i: number) => core.setView(view(i)),
+      drag: (i: number) => core.setView(view(i * 7)),
+      zoom: (i: number) => core.setView({ ...view(), zoom: 12 + i * 0.01 }),
+      move: (i: number) => core.edit([{ type: 'update-geojson', id: 'points', upsert: [label(1, 250 + i % 2 * 3, 260)], remove: [] }]),
+      color: (i: number) => edit('circle-color', ['match', ['get', 'kind'], 0, i % 2 ? '#a00' : '#b00', 1, '#070', '#00a']),
+      size: (i: number) => edit('circle-radius', 5 + i % 2),
+      hover: (i: number) => core.setStates(i % 2 ? [{ source: 'points', id: 1, state: { on: true } }] : []),
+    }[kind] as (i: number) => void;
+    const sums = [0, 0];
+    let uploaded = 0, most = 0, edited = 0;
+    for (let i = 1; i <= repeats + 3; i++) {
+      const start = performance.now();
+      let prepared = 0;
+      executor.change({ gpuFrame() { const frame = core.gpuFrame(); prepared = performance.now(); return frame; } }, () => { change(i); if (i > 3) edited += performance.now() - start; });
+      const shown = performance.now();
+      await executor.idle();
+      if (i <= 3) continue;
+      sums[0]! += prepared - start;
+      sums[1]! += performance.now() - shown;
+      uploaded += executor.uploaded;
+      most = Math.max(most, executor.uploaded);
+    }
+    core.free();
+    executor.destroy();
+    const [prepare, idle] = sums.map(v => +(v / repeats).toFixed(2));
+    return { edit: +(edited / repeats).toFixed(2), prepare, gpu: idle, uploaded: Math.round(uploaded / repeats), most, first };
   },
 
   /** Give up the hits on screen before each change. */

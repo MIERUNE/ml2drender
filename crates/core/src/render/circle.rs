@@ -1,5 +1,7 @@
 //! Circle layer drawing, screen-space culling, globe tangent grids, and feature queries.
 
+#[cfg(feature = "gpu-prototype")]
+pub(super) mod gpu;
 #[cfg(simd)]
 use super::x4;
 use super::{
@@ -423,7 +425,7 @@ pub fn draw_circle(
     );
 }
 
-/// One instance per point. The screen-space disk, premultiplied colors and inner edge
+/// Circles that sort across tiles or are seen in a rotated view, all in one buffer. One instance per point. The screen-space disk, premultiplied colors and inner edge
 /// match the flat-view branch of draw_circle. Queries keep the original f64 positions.
 #[cfg(feature = "gpu-prototype")]
 pub(crate) fn gpu_circles(

@@ -22,7 +22,7 @@ impl Shapes for FillBucket {
     const KIND: &'static str = "fill";
     /// The position, and the slot with a flag.
     const STRIDE: usize = 3;
-    const EDGES: bool = true;
+    const CLEARS: bool = true;
     type Scratch = Shaper;
 
     fn slots(&self) -> usize {

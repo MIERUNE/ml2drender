@@ -20,7 +20,7 @@ interface Header {
   /** New shade buffers, whose contents follow in the writes. */
   resizes: { mesh: number; channel: 0 | 1 | 2; size: number }[];
   writes: Write[];
-  /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of indices for the others.
+  /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of points, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
   draws: { mesh: number; kind: Kind; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash; label?: Label }[];
   drops: number[];
@@ -28,7 +28,8 @@ interface Header {
   dashes: { dash: number; start: number; length: number }[];
   unusedDashes: number[];
 }
-type Kind = 'background' | 'circle' | 'fill' | 'outline' | 'line' | 'dash' | 'label';
+/** The kind `circle` is for circles in pixels, which sort across tiles or are rotated, and `point` for those of one tile. */
+type Kind = 'background' | 'circle' | 'point' | 'fill' | 'outline' | 'line' | 'dash' | 'label';
 /** The softness of an edge for a font scale of one, how to sample icons, and what this pass draws. */
 interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; fill: boolean }
 /** Repeats for each tile unit and the softness of the ends, for a line of width one, and tile units for each unit of offset. */
@@ -178,10 +179,8 @@ const BACKGROUND = `
 @fragment fn fs() -> @location(0) vec4f { return color; }
 `;
 
-// One instance per point, in circle-sort-key order. Shade at the pixel center just as on the CPU.
-const CIRCLE = `
-struct View { transform: vec4f, pixel: vec2f, size: vec2f }
-@group(0) @binding(0) var<uniform> view: View;
+// Shade at the pixel center just as on the CPU. `params` are the center, the size and the soft edge.
+const DISK = `
 struct Disk {
   @builtin(position) position: vec4f,
   @location(0) @interpolate(flat) params: vec4f,
@@ -189,18 +188,46 @@ struct Disk {
   @location(2) @interpolate(flat) stroke: vec4f,
   @location(3) @interpolate(flat) edge: f32,
 }
-@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) params: vec4f,
-              @location(1) fill: vec4f, @location(2) stroke: vec4f, @location(3) edge: f32) -> Disk {
-  let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
-  let screen = params.xy + (vec2f(corner) * 2.0 - 1.0) * params.z;
-  return Disk(vec4f(screen * view.transform.xy + view.transform.zw, 0, 1), params, fill, stroke, edge);
-}
 @fragment fn fs(d: Disk) -> @location(0) vec4f {
   let dist = length((d.position.xy - d.params.xy) / d.params.z);
   let blur = d.params.w;
   let a = smoothstep(0.0, blur, 1.0 - dist);
   let t = select(0.0, smoothstep(-blur, 0.0, dist - d.edge), d.edge >= 0.0);
   return a * mix(d.fill, d.stroke, t);
+}`;
+
+// Circles that sort across tiles or are rotated: one instance per point, in circle-sort-key order.
+const CIRCLE = `${DISK}
+struct View { transform: vec4f, pixel: vec2f, size: vec2f }
+@group(0) @binding(0) var<uniform> view: View;
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) params: vec4f,
+              @location(1) fill: vec4f, @location(2) stroke: vec4f, @location(3) edge: f32) -> Disk {
+  let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
+  let screen = params.xy + (vec2f(corner) * 2.0 - 1.0) * params.z;
+  return Disk(vec4f(screen * view.transform.xy + view.transform.zw, 0, 1), params, fill, stroke, edge);
+}
+`;
+
+// The circles of one tile, in tile units. The view maps them to pixels, so that a pan moves none.
+const POINT = `${DISK}
+${VIEW}
+/** How far a circle reaches, its soft edge, and where its stroke starts. */
+@group(1) @binding(2) var<storage, read> diskClasses: array<u32>;
+@group(1) @binding(3) var<storage, read> disks: array<vec4f>;
+@group(1) @binding(4) var<storage, read> strokeClasses: array<u32>;
+@group(1) @binding(5) var<storage, read> strokeColors: array<vec4f>;
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) p: vec2f, @location(1) flags: u32) -> Disk {
+  let nothing = Disk(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec4f(), 0);
+  // Room to spare has no flag.
+  if (flags >> 31 == 0) { return nothing; }
+  let slot = flags & 0x3fffffff;
+  let disk = disks[diskClasses[slot]];
+  if (disk.x <= 0) { return nothing; }
+  let center = p * view.scale + view.shift;
+  let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
+  let screen = center + (vec2f(corner) * 2.0 - 1.0) * disk.x;
+  return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(center, disk.xy), colors[classes[slot]],
+    strokeColors[strokeClasses[slot]], disk.z);
 }
 `;
 
@@ -343,7 +370,7 @@ export class Executor {
           module,
           buffers: formats.length ? [{
             arrayStride: code === LABEL ? 8 : formats.at(-1)![1] + 4,
-            stepMode: code === LABEL || code === CIRCLE ? 'instance' : 'vertex',
+            stepMode: code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
           }] : [],
         },
@@ -363,6 +390,7 @@ export class Executor {
     this.#pipelines = {
       background: pipeline(BACKGROUND, 0, [], {}),
       circle: pipeline(CIRCLE, 0, [['float32x4', 0], ['float32x4', 16], ['float32x4', 32], ['float32', 48]], {}),
+      point: pipeline(POINT, 6, [['float32x2', 0], ['uint32', 8]], {}),
       fill: pipeline(FILL, 2, [['float32x2', 0], ['uint32', 8]], { passOp: 'replace' }),
       outline: pipeline(OUTLINE, 3, [], { compare: 'not-equal' }),
       line: pipeline(LINE, 4, [['float32x2', 0], ['sint8x4', 8], ['uint32', 12]], {}),
@@ -458,7 +486,7 @@ export class Executor {
     const views = this.#view(draws.length);
     const data = new Float32Array(draws.length * 64);
     draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], dash, label }, i) =>
-      data.set(kind === 'background' ? [sx, sy, tx, ty] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
+      data.set(kind === 'background' ? [sx, sy, tx, ty] : kind === 'point' ? [sx, sy, tx, ty, 0, 0, width, height] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
         ...(dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows] : [0, 0, 0, 0]), pixelRatio], i * 64));
     this.#device.queue.writeBuffer(views.buffer, 0, data);
@@ -496,6 +524,11 @@ export class Executor {
         const sheet = this.#meshes.get(label.sheet)!;
         pass.setBindGroup(2, sheet.binds.label ??= this.#group(kind, 2, [sheet.buffers.quads!, sheet.buffers.texels!]));
         pass.setVertexBuffer(0, mesh.buffers.instance!);
+        for (const [first, count] of pieces) pass.draw(6, count, 0, first);
+        return;
+      }
+      if (kind === 'point') {
+        pass.setVertexBuffer(0, vertex!);
         for (const [first, count] of pieces) pass.draw(6, count, 0, first);
         return;
       }
@@ -563,6 +596,8 @@ export class Executor {
       outline: [class1, shade1, vertex],
       line: [class0, shade0, class1, shade1],
       dash: [class0, shade0, class1, shade1, class2, shade2],
+      // Any color, if the circles have no stroke.
+      point: [class0, shade0, class1, shade1, class2 ?? class0, shade2 ?? shade0],
       label: [record, paint],
     }[kind] as GPUBuffer[];
     return this.#group(kind, 1, buffers);

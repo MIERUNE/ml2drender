@@ -95,6 +95,20 @@ impl Gpu {
                 assert_eq!(pieces[0][1] * 52, mesh["vertex"].len());
                 return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
             }
+            if d["kind"] == "point" {
+                let circles = pieces.iter().flat_map(|&[first, count]| first..first + count);
+                let circles = circles.filter_map(|v| {
+                    let [x, y, flags] = [0, 1, 2].map(|i| u32::from_le_bytes(word(&mesh["vertex"], v * 3 + i)));
+                    let shade = |k: usize| {
+                        let slot = (flags & 0x3fff_ffff) as usize;
+                        let class = u32::from_le_bytes(word(&mesh[CLASS[k]], slot)) as usize;
+                        mesh[SHADE[k]][class * 16..][..16].iter().copied()
+                    };
+                    let shades = (0..3).filter(|k| mesh.contains_key(CLASS[*k])).flat_map(shade).collect();
+                    (flags >> 31 == 1).then(|| ([vec![x, y], vec![], vec![]], shades))
+                });
+                return (d["clip"].clone(), d["toScreen"].clone(), circles.collect());
+            }
             if d["kind"] == "label" {
                 let read = |b: &[u8], at: usize, n: usize| -> Vec<u32> {
                     (at * n..(at + 1) * n).map(|i| u32::from_le_bytes(word(b, i))).collect()
@@ -979,6 +993,10 @@ random_changes! {
     outline_changes_match_a_new_renderer_1: Scene::with(vec![outlined()]), 14;
     outline_changes_match_a_new_renderer_2: Scene::with(vec![outlined()]), 15;
     outline_changes_match_a_new_renderer_3: Scene::with(vec![outlined(), line()]).defer(), 16;
+    circle_changes_match_a_new_renderer_1: Scene::with(vec![circle()]), 23;
+    circle_changes_match_a_new_renderer_2: Scene::with(vec![circle()]), 24;
+    circle_changes_match_a_new_renderer_3: Scene::with(vec![sorted_circle()]), 25;
+    circle_changes_match_a_new_renderer_4: Scene::with(vec![fill(&paint(), &json!({})), circle()]).defer(), 26;
     changes_with_later_hits_match_a_new_renderer_1: Scene::with(vec![fill(&paint(), &json!({}))]).defer(), 10;
     changes_with_later_hits_match_a_new_renderer_2: Scene::with(vec![line()]).defer(), 11;
     changes_with_later_hits_match_a_new_renderer_3: Scene::with(both()).defer(), 12;
@@ -1017,7 +1035,23 @@ fn random_changes(mut scene: Scene, seed: u64) {
                 continue;
             }
             let ty = if ty == "symbol" { &types[0] } else { ty };
-            match random(if ty == "line" || outlined { 30 } else { 26 }) {
+            match random(if ty == "line" || ty == "circle" || outlined { 30 } else { 26 }) {
+                26.. if ty == "circle" => {
+                    let on = json!(["case", ["boolean", ["feature-state", "on"], false], 12, 2]);
+                    let number = [json!(0), json!(3), json!(["get", "kind"]), on][random(4)].clone();
+                    match random(6) {
+                        0 | 1 => scene.set_paint("circle-radius", number),
+                        2 | 3 => scene.set_paint("circle-stroke-width", number),
+                        4 => scene.set_paint("circle-blur", json!([0., 0.3, 1.][random(3)])),
+                        _ => {
+                            let by_kind = json!(["match", ["get", "kind"], 0, "#800", "#008"]);
+                            scene.set_paint(
+                                "circle-stroke-color",
+                                [json!("#123"), by_kind, by_key_color()][random(3)].clone(),
+                            );
+                        }
+                    }
+                }
                 26.. if ty == "fill" => match random(4) {
                     0 => scene.set_paint("fill-antialias", json!([true, false][random(2)])),
                     1 => scene.set_paint("fill-color", json!("#0ff")),
@@ -1085,9 +1119,14 @@ fn random_changes(mut scene: Scene, seed: u64) {
                 }
                 5 => {
                     let kept = scene.view;
-                    scene.r.set_view(View { bearing: 20., ..kept });
-                    scene.r.gpu_frame().unwrap_err();
-                    scene.r.set_view(kept);
+                    scene.set_view(View { bearing: 20., ..kept });
+                    // Only circles can be rotated.
+                    if types == ["circle"] {
+                        scene.show();
+                    } else {
+                        scene.r.gpu_frame().unwrap_err();
+                    }
+                    scene.set_view(kept);
                 }
                 _ => {
                     let id = scene.features[random(scene.features.len())]["id"].as_u64().unwrap() as usize;
@@ -1099,26 +1138,160 @@ fn random_changes(mut scene: Scene, seed: u64) {
         let written = scene.show();
         small += usize::from(!structural && written > 0 && written < 3000);
     }
-    assert!(small > 4, "{small} steps were small");
+    // Circles that sort across tiles are sent again when their number changes.
+    let sorted = scene.layers[0]["layout"].get("circle-sort-key").is_some();
+    assert!(small > 4 || sorted, "{small} steps were small");
+}
+
+/// A circle at each corner of the parcels.
+fn circle() -> J {
+    json!({"id":"dots","type":"circle","source":"s","paint":{"circle-radius":4,"circle-opacity":0.5,
+        "circle-color":["match",["get","kind"],0,"#800","#008"]}})
+}
+
+fn sorted_circle() -> J {
+    let mut layer = circle();
+    layer["layout"] = json!({"circle-sort-key":["get","kind"]});
+    layer
+}
+
+fn point(id: usize, at: [f64; 2]) -> J {
+    json!({"id":id,"type":"Feature","properties":{"key":id,"kind":id % 3},"geometry":{"type":"Point","coordinates":at}})
+}
+
+/// Enough points for their tiles to be patched, where four tiles meet.
+fn dots(layer: J) -> Scene {
+    let mut layer = layer;
+    layer["filter"] = json!(["==", ["geometry-type"], "Point"]);
+    let mut scene = Scene::with(vec![layer]);
+    let points = (1000..2600).map(|id| point(id, [(id % 40) as f64 * 0.002 - 0.04, (id / 40) as f64 * 0.002 - 0.09]));
+    let points: Vec<J> = points.collect();
+    scene.r.update_geojson("s", &points, &[]).unwrap();
+    scene.features.extend(points);
+    scene.set_view(View { center: [0.0003, 0.0004], ..view() });
+    scene.show();
+    scene
+}
+
+/// Bytes of a point: its place in the tile, and its slot.
+const DOT: usize = 12;
+
+#[test]
+fn circles_send_what_changed() {
+    let mut scene = dots(circle());
+    let tiles = |scene: &Scene| scene.gpu.header["draws"].as_array().unwrap().len();
+    assert_eq!(tiles(&scene), 4);
+    assert_eq!(scene.show(), 0);
+    scene.edit(point(1710, [0.0201, -0.0061]));
+    assert_eq!(scene.show(), DOT);
+    // The same tiles, seen from elsewhere.
+    scene.set_view(View { center: [0.0013, 0.0024], ..view() });
+    assert_eq!(scene.show(), 0);
+    scene.set_view(View { center: [0.0013, 0.0024], zoom: 12.4, ..view() });
+    assert_eq!(scene.show(), 0);
+    scene.set_paint("circle-translate", json!([3, 1]));
+    assert_eq!(scene.show(), 0);
+    scene.set_paint("circle-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
+    assert_written(&mut scene, [("shade0", 4 * 16)]);
+    scene.set_paint("circle-radius", json!(6));
+    assert_written(&mut scene, [("shade1", 4 * 16)]);
+    scene.set_paint("circle-radius", json!(["case", ["boolean", ["feature-state", "on"], false], 12, 6]));
+    scene.show();
+    scene.select(&[1710]);
+    // It is in the buffers of the other tiles too.
+    assert_written(&mut scene, [("shade1", 4 * 16)]);
+    scene.set_paint("circle-stroke-width", json!(2));
+    scene.show();
+    scene.set_paint("circle-stroke-color", json!("#f00"));
+    assert_written(&mut scene, [("shade2", 4 * 16)]);
 }
 
 #[test]
-fn circles_reuse_instances_and_release_empty_layers() {
-    let dots = json!({"id":"dots","type":"circle","source":"s","filter":["==",["geometry-type"],"Point"],
-        "paint":{"circle-radius":["case",["boolean",["feature-state","on"],false],12,6],"circle-color":"#f00"}});
+fn a_change_of_paint_keeps_the_circles_of_a_tile() {
+    let mut scene = dots(circle());
+    let work = |scene: &mut Scene| {
+        crate::cache_profile::WORK.take();
+        scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+        let work = crate::cache_profile::WORK.take();
+        (work.builds, work.patches)
+    };
+    for (name, value) in
+        [("circle-color", json!("#0f0")), ("circle-radius", json!(["get", "kind"])), ("circle-blur", json!(1))]
+    {
+        scene.set_paint(name, value);
+        assert_eq!(work(&mut scene), (0, 0), "{name}");
+    }
+    scene.edit(point(1710, [0.0201, -0.0061]));
+    assert_eq!(work(&mut scene), (0, 4));
+    // Paint that reads the geometry needs buckets that keep it.
+    scene
+        .set_paint("circle-radius", json!(["case", ["within", {"type":"Polygon","coordinates":[[[-0.01,-0.01],[0.01,-0.01],[0.01,0.01],[-0.01,0.01],[-0.01,-0.01]]]}], 9, 3]));
+    assert_eq!(work(&mut scene), (4, 0));
+    scene.show();
+}
+
+#[test]
+fn a_circle_moves_between_tiles() {
+    let mut scene = dots(circle());
+    // The buffers of both tiles have room for it.
+    for (x, most) in [(0.0002, 3000), (-0.0002, 100), (0.0002, 100), (-0.0004, 100), (0.0101, 60_000)] {
+        scene.edit(point(1700, [x, 0.0102]));
+        let written = scene.show();
+        assert!(written <= most, "{x}: {written}");
+    }
+    let mut parts = point(1700, [0., 0.]);
+    for count in [3, 1, 7, 2] {
+        let at: Vec<_> = (0..count).map(|i| [0.003 * i as f64 - 0.004, 0.0021]).collect();
+        parts["geometry"] = json!({"type":"MultiPoint","coordinates":at});
+        scene.edit(parts.clone());
+        scene.show();
+    }
+}
+
+#[test]
+fn faint_circles_show() {
+    let mut scene = Scene::with(vec![circle()]);
+    for opacity in [json!(0.005), json!(["match", ["get", "kind"], 0, 0.005, 0.5]), json!(["*", 0.001, ["get", "key"]])]
+    {
+        scene.set_paint("circle-opacity", opacity);
+        scene.show();
+        let shown = scene.gpu.scene();
+        assert!(shown[0].2.iter().any(|(_, shades)| shades[12..16] == 0.005f32.to_le_bytes()));
+    }
+}
+
+/// Such circles share one buffer in pixels.
+#[test]
+fn circles_that_sort_across_tiles_keep_their_order() {
+    let mut scene = dots(sorted_circle());
+    let kinds = |scene: &Scene| -> Vec<J> {
+        scene.gpu.header["draws"].as_array().unwrap().iter().map(|d| d["kind"].clone()).collect()
+    };
+    assert_eq!(kinds(&scene), ["circle"]);
+    assert_eq!(scene.show(), 0);
+    scene.edit(point(1700, [0.0101, 0.0102]));
+    scene.show();
+    scene.edit(point(1700, [0.0102, 0.0102]));
+    assert_eq!(scene.show(), 52);
+    // One tile needs no such order.
+    scene.set_view(View { center: [0.044, 0.044], width: 256, height: 256, ..view() });
+    scene.show();
+    assert_eq!(kinds(&scene), ["point"]);
+    scene.set_view(View { center: [0.0003, 0.0004], ..view() });
+    scene.show();
+    assert_eq!(kinds(&scene), ["circle"]);
+}
+
+#[test]
+fn circles_release_empty_layers() {
+    let mut dots = circle();
+    dots["filter"] = json!(["==", ["geometry-type"], "Point"]);
     let tint = json!({"id":"tint","type":"background","paint":{"background-opacity":0.25}});
     let mut scene = Scene::with(vec![dots, tint]);
-    let point =
-        |x: f64| json!({"id":1,"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[x,0.044]}});
-    scene.edit(point(0.044));
-    assert_eq!(scene.show(), 52);
+    scene.edit(point(1000, [0.044, 0.044]));
+    assert!(scene.show() > 0);
     assert_eq!(scene.show(), 0);
-    scene.select(&[1]);
-    assert_eq!(scene.show(), 52);
-    scene.edit(point(0.045));
-    assert_eq!(scene.show(), 52);
-    scene.edit(point(10.));
+    scene.edit(point(1000, [10., 0.044]));
     assert_eq!(scene.show(), 0);
-    scene.edit(point(0.044));
-    assert_eq!(scene.show(), 52);
+    assert!(scene.gpu.meshes.is_empty());
 }

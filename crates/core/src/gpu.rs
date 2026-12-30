@@ -40,6 +40,7 @@ pub(crate) struct Meshes {
     sheet_room: Option<(u32, [usize; 2])>,
     /// By layer and tile, and whether they are text.
     labels: HashMap<(Key, bool), (u32, HeldLabels)>,
+    /// By layer, those that `needs_pixels`.
     circles: HashMap<usize, (u32, Vec<[u32; 13]>)>,
     /// The hits of the last frame, by `Layer::index`.
     hits: HashMap<usize, LayerHits>,
@@ -101,6 +102,9 @@ impl Writer {
         let start = self.payload.len();
         self.payload.extend(bytes.flatten());
         let length = self.payload.len() - start;
+        if length == 0 {
+            return;
+        }
         self.writes.push(json!({"mesh":mesh,"buffer":buffer,"offset":offset,"start":start,"length":length}));
     }
 
@@ -313,20 +317,17 @@ impl Renderer {
                         continue;
                     };
                     let resolved = frame.get(self, name, src);
-                    if *layer.layer_type() == LayerType::Circle {
-                        let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                            render::gpu_circles(layer, &ctx, tiles, clip, index.as_deref_mut())
-                        });
-                        if !rows.is_empty() {
-                            tiles.push(((layer.index, render::dummy_tile()), Part::Circles(rows)));
-                        }
-                        continue;
-                    }
                     let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
                     let state = &self.feature_state.log;
+                    let mut in_pixels = Vec::new();
                     let shapes = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                         let shapes = match layer.layer_type() {
                             LayerType::Fill => render::gpu_fills(layer, &ctx, tiles, clip, state, held)?,
+                            LayerType::Circle if render::needs_pixels(layer, &ctx, tiles) => {
+                                in_pixels = render::gpu_circles(layer, &ctx, tiles, clip, index.as_deref_mut());
+                                return Ok(Vec::new());
+                            }
+                            LayerType::Circle => render::gpu_points(layer, &ctx, tiles, clip, state, held)?,
                             _ => render::gpu_lines(layer, &ctx, tiles, clip, state, held)?,
                         };
                         if let Some(index) = &mut index {
@@ -335,6 +336,9 @@ impl Renderer {
                         }
                         Ok::<_, Error>(shapes)
                     })?;
+                    if !in_pixels.is_empty() {
+                        tiles.push(((layer.index, render::dummy_tile()), Part::Circles(in_pixels)));
+                    }
                     tiles.extend(shapes.into_iter().map(|shapes| ((layer.index, shapes.tile), Part::Shapes(shapes))));
                 }
                 LayerType::Symbol => {
@@ -526,7 +530,7 @@ impl Renderer {
                 json!({"mesh":id,"kind":kind,"pieces":pieces,"clip":shapes.clip,"toScreen":shapes.to_screen,
                     "mark":mark})
             };
-            let mut interior = draw(shapes.kind, held.layout.pieces(1), interior);
+            let mut interior = draw(shapes.kind, held.layout.pieces(usize::from(shapes.indexed)), interior);
             if let Some(scale) = shapes.dash {
                 let i = dashes.iter().position(|dash| *dash.key == *scale.dash).unwrap_or_else(|| {
                     meshes.next += 1;
