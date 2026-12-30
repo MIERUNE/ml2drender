@@ -84,7 +84,12 @@ impl StyleImage {
 
     #[cfg(test)]
     pub(crate) fn solid_for_test(w: usize, h: usize, pixel_ratio: f64) -> Rc<StyleImage> {
-        Self::standalone(Image { w, h, data: vec![255u8; w * h * 4] }, pixel_ratio, false)
+        Self::rgba_for_test(w, h, vec![255u8; w * h * 4], pixel_ratio)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rgba_for_test(w: usize, h: usize, data: Vec<u8>, pixel_ratio: f64) -> Rc<StyleImage> {
+        Self::standalone(Image { w, h, data }, pixel_ratio, false)
     }
 
     fn standalone(image: Image, pixel_ratio: f64, sdf: bool) -> Rc<StyleImage> {
