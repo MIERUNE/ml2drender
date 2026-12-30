@@ -868,6 +868,7 @@ struct BucketPlacer<'a> {
     icon_ignore: bool,
     group: u32,
     text_padding: f64,
+    keep_upright: bool,
     proj: TileProjection,
     text_params: BoxParams,
     icon_params: BoxParams,
@@ -930,6 +931,7 @@ impl<'a> BucketPlacer<'a> {
             icon_ignore: lay("icon-ignore-placement").is_truthy(),
             group: lb.group,
             text_padding: num(&lay("text-padding")),
+            keep_upright: lay("text-keep-upright").is_truthy(),
             proj: TileProjection::new(ctx, &tile, padding),
             text_params: params("text", res.text_rotation_alignment == "map", res.text_pitch_alignment == "map"),
             icon_params: params("icon", res.icon_rotation_alignment == "map", res.icon_pitch_alignment == "map"),
@@ -1367,7 +1369,7 @@ impl<'a> BucketPlacer<'a> {
                 let c = place_circles(
                     self.ctx,
                     bucket,
-                    symbol,
+                    (symbol, inst.vertical_text.map(|i| &bucket.text[i])),
                     index,
                     text_mode,
                     self.group,
@@ -1375,6 +1377,7 @@ impl<'a> BucketPlacer<'a> {
                     self.text_padding,
                     tr,
                     self.text_params.pitch_with_map,
+                    self.keep_upright,
                     self.avoid_edges,
                     circle_persp,
                     self.debug,
@@ -1509,7 +1512,7 @@ pub fn sorted_symbol_indexes(bucket: &SymbolBucket, angle: f64) -> Rc<[usize]> {
 fn place_circles(
     ctx: &Ctx,
     bucket: &SymbolBucket,
-    symbol: &super::layout::PlacedSymbol,
+    (symbol, vertical): (&super::layout::PlacedSymbol, Option<&super::layout::PlacedSymbol>),
     index: &CollisionIndex,
     mode: Overlap,
     group: u32,
@@ -1517,13 +1520,23 @@ fn place_circles(
     padding: f64,
     translation: P,
     pitch_with_map: bool,
+    keep_upright: bool,
     avoid_edges: Option<[f64; 4]>,
     (persp, correction): (f64, f64),
     debug: bool,
 ) -> (Vec<[f64; 3]>, bool) {
     let scale = if pitch_with_map { correction / persp } else { persp };
     let font_size = bucket.text_size.for_feature(ctx.transform.zoom, symbol.size) * scale;
-    let Some(path) = super::projection::label_path(ctx, bucket, symbol, font_size, translation, pitch_with_map) else {
+    let Some(path) = super::projection::label_path(
+        ctx,
+        bucket,
+        symbol,
+        vertical,
+        font_size,
+        translation,
+        pitch_with_map,
+        keep_upright,
+    ) else {
         return (vec![], false);
     };
     let radius = diameter * 0.5 * persp + padding;

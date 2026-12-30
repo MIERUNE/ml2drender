@@ -440,3 +440,30 @@ fn strict_validation_covers_what_compilation_tolerates() {
         CompiledStyle::compile(&json).unwrap();
     }
 }
+
+#[test]
+fn hillshade_does_not_stretch_the_last_dem_row_over_a_polar_cap() {
+    // A 4,000 m plateau (terrarium) that ends in a cliff to 0 m at both of Mercator's edges.
+    let rgba: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| if (1..63).contains(&(i / 64)) { [143, 160, 0, 255] } else { [128, 0, 0, 255] })
+        .collect();
+    let dem = ml2d_png::encode_rgba8(&rgba, 64, 64).unwrap();
+    for method in ["standard", "igor", "combined"] {
+        let style = serde_json::json!({"version":8, "projection":{"type":"globe"},
+            "sources":{"dem":{"type":"raster-dem","tiles":["/dem/{z}/{x}/{y}.png"],"tileSize":64,"maxzoom":0,"encoding":"terrarium"}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"white"}},
+                {"id":"shade","type":"hillshade","source":"dem","paint":{"hillshade-method":method,"hillshade-shadow-color":"black"}}]});
+        for lat in [89., -89.] {
+            let view = View { center: [0., lat], zoom: 0., width: 256, height: 256, ..View::tile(0, 0, 0, 256) };
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            for need in r.needs() {
+                r.provide(&need.url, Some(&dem));
+            }
+            let out = r.render().unwrap();
+            let pixel = |x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * 256 + x) * 4..][..4]).unwrap();
+            assert_eq!(pixel(128, 128), [255; 4], "{method} {lat}");
+            // The cliff itself still shades a ring around the cap.
+            assert!((128..256).any(|x| pixel(x, 128)[0] < 230), "{method} {lat}");
+        }
+    }
+}

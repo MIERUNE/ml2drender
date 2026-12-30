@@ -175,7 +175,7 @@ pub struct Warp {
 const POLE: f64 = 3.0;
 
 /// Whether `Warp::merc` clamped this y into a polar cap.
-fn in_cap(y: f64) -> bool {
+pub(crate) fn in_cap(y: f64) -> bool {
     y <= 1e-9 || y >= 1.0 - 2e-9
 }
 

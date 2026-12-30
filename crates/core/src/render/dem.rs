@@ -7,6 +7,7 @@ use super::raster::{self, Mask, Rgba, Target};
 use super::{Ctx, EXTENT, color, num};
 use crate::expression::Value;
 use crate::image::{Decoded, Filter, Image, Texture};
+use crate::reproject::in_cap;
 use crate::style::Layer;
 use crate::tile::{RenderTile, TileId};
 use std::cell::OnceCell;
@@ -1012,6 +1013,9 @@ pub fn draw_direct_hillshade<'a>(
         warp.fill_inner_world_row(m, &mut curr);
     }
     let cos_lut = mercator_cos_lat_lut();
+    // No DEM covers a polar cap. Stretching the slopes of Mercator's last row over it would turn the
+    // cliff where the data ends into a dark disc.
+    let flat = params.shade([0.0; 2]);
     let mut cursor = TileCursor::<(&'a Texture, f32, f32)>::new();
     let load_slope = |id: TileId, dem: &'a DemTile| -> (&'a Texture, f32, f32) {
         let tex = dem.slopes(id.z as f64, false);
@@ -1076,6 +1080,10 @@ pub fn draw_direct_hillshade<'a>(
             let p = curr[c_idx];
             let Some((mx, my)) = world_unit(p, globe) else { return };
             let Some(hit) = cursor.resolve(&grid, mx, my, load_slope) else { return };
+            if in_cap(p[1]) {
+                dst.blend(row_base + c_idx, flat);
+                return;
+            }
             let (tex, a, b) = hit.value;
             let (u, v) = hit.uv();
             let px = tex.sample(u * a + b, v * a + b, params.filter, params.filter, 0.0);
@@ -1097,7 +1105,8 @@ pub fn draw_direct_hillshade<'a>(
                 let mut tp1 = [0.0f32; 4];
                 let mut inv = [0.0f32; 4];
                 for j in 0..4 {
-                    let Some((mx, my)) = world_unit(curr[col + j], globe) else {
+                    let p = curr[col + j];
+                    let Some((mx, my)) = world_unit(p, globe).filter(|_| !in_cap(p[1])) else {
                         ok = false;
                         break;
                     };
