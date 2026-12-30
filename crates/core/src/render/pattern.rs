@@ -97,6 +97,7 @@ pub(super) struct FillSampler<'a> {
     pw: f32,
     ph: f32,
     opacity: f32,
+    opaque: bool,
 }
 
 impl<'a> FillSampler<'a> {
@@ -105,7 +106,7 @@ impl<'a> FillSampler<'a> {
         let tex = img.pattern();
         let (pw, ph) = tex.size();
         let level = tex.level(Filter::Linear, Filter::Linear, 0.0);
-        Self { level, w: img.w as f32, h: img.h as f32, pw: pw as f32, ph: ph as f32, opacity }
+        Self { level, w: img.w as f32, h: img.h as f32, pw: pw as f32, ph: ph as f32, opacity, opaque: tex.is_opaque() }
     }
 
     #[inline(always)]
@@ -154,6 +155,8 @@ impl<'a> FillSampler<'a> {
             let dx_lo_off = f64x2(0.5, hoist(1.5));
             let dx_hi_off = f64x2(2.5, hoist(3.5));
             let layer_v = u32x4_splat(target.layer as u32);
+            let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+            let mask255 = u32x4_splat(hoist(255));
             let mut x = xs.start;
             let x1 = xs.end;
             if gx[1] == 0.0 && simd.pw >= 2 && simd.ph >= 2 && simd.px.len() >= simd.pw * simd.ph {
@@ -162,39 +165,100 @@ impl<'a> FillSampler<'a> {
                 let frac_v = v_s - v_s.floor();
                 let ty = 0.5 + frac_v * self.h;
                 let ty0 = ty.floor();
-                let fy = f32x4_splat(ty - ty0);
+                let fy_s = ty - ty0;
                 let yi = (ty0 as i32).clamp(0, simd.ph as i32 - 2) as usize;
+                // Skip the entire scanline when both sampled pattern rows are completely empty.
+                if simd.ph <= 64 && ((simd.row_nonzero >> yi) & 3) == 0 {
+                    return;
+                }
+                let fy = f32x4_splat(fy_s);
+                let gy = f32x4_sub(k.one, fy);
                 let px_row0 = &simd.px[yi * simd.pw..(yi + 1) * simd.pw];
                 let px_row1 = &simd.px[(yi + 1) * simd.pw..(yi + 2) * simd.pw];
-                while x < x1 && row_base + x + 4 <= target.px.len() {
-                    let i = row_base + x;
-                    let n = (x1 - x).min(4) as u32;
-                    let mut keep = if n == 4 { simd.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
-                    if target.cull {
-                        let occ = super::x4::occlusion4(target, i);
-                        keep = v128_and(keep, u32x4_le(occ, layer_v));
-                    }
-                    if let Some(m) = mask {
-                        let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
-                        keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
-                    }
-                    if v128_any_true(keep) {
-                        let left = f64x2_splat(x as f64);
-                        let dx_lo = f64x2_sub(f64x2_add(left, dx_lo_off), p0x_v);
-                        let dx_hi = f64x2_sub(f64x2_add(left, dx_hi_off), p0x_v);
-                        let u_lo = f32x4_demote_f64x2_zero(f64x2_add(row0_u, f64x2_mul(gx0, dx_lo)));
-                        let u_hi = f32x4_demote_f64x2_zero(f64x2_add(row0_u, f64x2_mul(gx0, dx_hi)));
-                        let u = u32x4_shuffle::<0, 1, 4, 5>(u_lo, u_hi);
-                        let c = simd.sample_const_row4(u, px_row0, px_row1, fy, k);
-                        for _ in 0..count {
-                            super::x4::blend(target, i, c, keep);
+                let left = f64x2_splat(x as f64);
+                let mut u_lo = f64x2_add(row0_u, f64x2_mul(gx0, f64x2_sub(f64x2_add(left, dx_lo_off), p0x_v)));
+                let mut u_hi = f64x2_add(row0_u, f64x2_mul(gx0, f64x2_sub(f64x2_add(left, dx_hi_off), p0x_v)));
+                let u_step4 = f64x2_splat(gx[0] * 4.0);
+                let simd_end = x1.min(target.px.len().saturating_sub(row_base));
+                // When a north-up run repeats an exact power-of-two period of `4..=64` screen
+                // pixels with exact `f32` representation across the scanline, shade one period
+                // once and stamp/blend it across the full 4px blocks.
+                let periodic = if mask.is_none() && (simd.opaque_full || simd.unit_range) && gx[0] > 0.0 {
+                    let p = (1.0 / gx[0]).round() as usize;
+                    let period =
+                        if p > 0 && p <= 64 && p.is_power_of_two() && gx[0] * p as f64 == 1.0 { p.max(4) } else { 0 };
+                    if period != 0 && simd_end.saturating_sub(x) >= period + 4 {
+                        let u_start = row_v[0] + gx[0] * (x as f64 + 0.5 - p0x);
+                        let u_end = row_v[0] + gx[0] * (simd_end as f64 - 0.5 - p0x);
+                        if (u_start * 1024.0).fract() == 0.0 && u_start.abs().max(u_end.abs()) < 8192.0 {
+                            period
+                        } else {
+                            0
                         }
+                    } else {
+                        0
                     }
-                    x += 4;
+                } else {
+                    0
+                };
+                if periodic != 0 {
+                    if let Some(next_x) = simd.draw_periodic_run(
+                        target, row_base, x, simd_end, periodic, u_lo, u_hi, u_step4, px_row0, px_row1, fy, gy, count,
+                        layer_v, bias, mask255, k,
+                    ) {
+                        x = next_x;
+                    } else {
+                        return;
+                    }
+                } else {
+                    while x < x1 && row_base + x + 4 <= target.px.len() {
+                        let i = row_base + x;
+                        let n = (x1 - x).min(4) as u32;
+                        let mut keep = if n == 4 { simd.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
+                        if target.cull {
+                            let occ = super::x4::occlusion4(target, i);
+                            keep = v128_and(keep, u32x4_le(occ, layer_v));
+                        }
+                        if let Some(m) = mask {
+                            let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
+                            keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
+                        }
+                        if v128_any_true(keep) {
+                            let u = u32x4_shuffle::<0, 1, 4, 5>(
+                                f32x4_demote_f64x2_zero(u_lo),
+                                f32x4_demote_f64x2_zero(u_hi),
+                            );
+                            if let Some(c) = simd.sample_const_row4(u, px_row0, px_row1, fy, gy, k) {
+                                if simd.opaque_full && u32x4_all_true(keep) {
+                                    super::x4::store_opaque_unit4(target, i, c, k.f255, bias, mask255);
+                                } else if simd.unit_range {
+                                    for _ in 0..count {
+                                        super::x4::blend_unit4(target, i, c, keep, k.one, k.f255, bias, mask255);
+                                    }
+                                } else {
+                                    for _ in 0..count {
+                                        super::x4::blend(target, i, c, keep);
+                                    }
+                                }
+                            }
+                        }
+                        u_lo = f64x2_add(u_lo, u_step4);
+                        u_hi = f64x2_add(u_hi, u_step4);
+                        x += 4;
+                    }
                 }
             } else {
                 let row1_v = f64x2_splat(row_v[1]);
                 let gx1 = f64x2_splat(gx[1]);
+                let left = f64x2_splat(x as f64);
+                let dx_lo = f64x2_sub(f64x2_add(left, dx_lo_off), p0x_v);
+                let dx_hi = f64x2_sub(f64x2_add(left, dx_hi_off), p0x_v);
+                let mut u_lo = f64x2_add(row0_u, f64x2_mul(gx0, dx_lo));
+                let mut u_hi = f64x2_add(row0_u, f64x2_mul(gx0, dx_hi));
+                let mut v_lo = f64x2_add(row1_v, f64x2_mul(gx1, dx_lo));
+                let mut v_hi = f64x2_add(row1_v, f64x2_mul(gx1, dx_hi));
+                let u_step4 = f64x2_splat(gx[0] * 4.0);
+                let v_step4 = f64x2_splat(gx[1] * 4.0);
                 while x < x1 && row_base + x + 4 <= target.px.len() {
                     let i = row_base + x;
                     let n = (x1 - x).min(4) as u32;
@@ -208,19 +272,30 @@ impl<'a> FillSampler<'a> {
                         keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
                     }
                     if v128_any_true(keep) {
-                        let left = f64x2_splat(x as f64);
-                        let dx_lo = f64x2_sub(f64x2_add(left, dx_lo_off), p0x_v);
-                        let dx_hi = f64x2_sub(f64x2_add(left, dx_hi_off), p0x_v);
-                        let u_lo = f32x4_demote_f64x2_zero(f64x2_add(row0_u, f64x2_mul(gx0, dx_lo)));
-                        let u_hi = f32x4_demote_f64x2_zero(f64x2_add(row0_u, f64x2_mul(gx0, dx_hi)));
-                        let v_lo = f32x4_demote_f64x2_zero(f64x2_add(row1_v, f64x2_mul(gx1, dx_lo)));
-                        let v_hi = f32x4_demote_f64x2_zero(f64x2_add(row1_v, f64x2_mul(gx1, dx_hi)));
-                        let vary = [u32x4_shuffle::<0, 1, 4, 5>(u_lo, u_hi), u32x4_shuffle::<0, 1, 4, 5>(v_lo, v_hi)];
+                        let vary = [
+                            u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi)),
+                            u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(v_lo), f32x4_demote_f64x2_zero(v_hi)),
+                        ];
                         let s = simd.shade4(&vary, k);
-                        for _ in 0..count {
-                            super::x4::blend(target, i, s.c, keep);
+                        let draw = v128_and(s.draw, keep);
+                        if v128_any_true(draw) {
+                            if simd.opaque_full && u32x4_all_true(draw) {
+                                super::x4::store_opaque_unit4(target, i, s.c, k.f255, bias, mask255);
+                            } else if simd.unit_range {
+                                for _ in 0..count {
+                                    super::x4::blend_unit4(target, i, s.c, draw, k.one, k.f255, bias, mask255);
+                                }
+                            } else {
+                                for _ in 0..count {
+                                    super::x4::blend(target, i, s.c, draw);
+                                }
+                            }
                         }
                     }
+                    u_lo = f64x2_add(u_lo, u_step4);
+                    u_hi = f64x2_add(u_hi, u_step4);
+                    v_lo = f64x2_add(v_lo, v_step4);
+                    v_hi = f64x2_add(v_hi, v_step4);
                     x += 4;
                 }
             }
@@ -269,9 +344,12 @@ pub(super) struct SimdFillSampler<'a> {
     wmax_m1: crate::render::v128::v128,
     hmax_m1: crate::render::v128::v128,
     wi: crate::render::v128::v128,
-    inv255: crate::render::v128::v128,
+    scale: crate::render::v128::v128,
     opacity: crate::render::v128::v128,
     full_opacity: bool,
+    opaque_full: bool,
+    unit_range: bool,
+    row_nonzero: u64,
     all_ones: crate::render::v128::v128,
 }
 
@@ -284,6 +362,20 @@ impl<'a> SimdFillSampler<'a> {
         let l = sampler.level.0;
         let pw = l.w;
         let ph = l.h;
+        let full_opacity = sampler.opacity == 1.0;
+        let opaque_full = sampler.opaque && full_opacity;
+        let row_nonzero = if opaque_full || ph > 64 || l.px.len() < pw * ph {
+            u64::MAX
+        } else {
+            let mut bits = 0u64;
+            for r in 0..ph {
+                if l.px[r * pw..(r + 1) * pw].iter().any(|p| u32::from_ne_bytes(*p) != 0) {
+                    bits |= 1u64 << r;
+                }
+            }
+            bits
+        };
+        let scale = if full_opacity { 1.0 / 255.0 } else { (1.0 / 255.0) * sampler.opacity };
         Self {
             px: &l.px,
             pw,
@@ -294,9 +386,12 @@ impl<'a> SimdFillSampler<'a> {
             wmax_m1: i32x4_splat(hoist((pw as i32 - 2).max(0))),
             hmax_m1: i32x4_splat(hoist((ph as i32 - 2).max(0))),
             wi: i32x4_splat(hoist(pw as i32)),
-            inv255: f(1.0 / 255.0),
+            scale: f(scale),
             opacity: f(sampler.opacity),
-            full_opacity: sampler.opacity == 1.0,
+            full_opacity,
+            opaque_full,
+            unit_range: (0.0..=1.0).contains(&sampler.opacity),
+            row_nonzero,
             all_ones: u32x4_splat(hoist(u32::MAX)),
         }
     }
@@ -307,22 +402,36 @@ impl<'a> SimdFillSampler<'a> {
         [g00, g10, g01, g11]: [crate::render::v128::v128; 4],
         fx: crate::render::v128::v128,
         fy: crate::render::v128::v128,
+        gy: crate::render::v128::v128,
         k: &super::x4::K,
     ) -> [crate::render::v128::v128; 4] {
         use crate::render::v128::*;
+        let gx = f32x4_sub(k.one, fx);
+        if self.opaque_full {
+            let (t00, t10, t01, t11) = (
+                k.channels_raw::<3>(g00),
+                k.channels_raw::<3>(g10),
+                k.channels_raw::<3>(g01),
+                k.channels_raw::<3>(g11),
+            );
+            let ch = |c: usize| {
+                let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
+                let bot = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
+                f32x4_mul(f32x4_add(f32x4_mul(top, gy), f32x4_mul(bot, fy)), self.scale)
+            };
+            return [ch(0), ch(1), ch(2), k.one];
+        }
         let (t00, t10, t01, t11) =
             (k.channels_raw::<4>(g00), k.channels_raw::<4>(g10), k.channels_raw::<4>(g01), k.channels_raw::<4>(g11));
-        let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
-        let scale = if self.full_opacity { self.inv255 } else { f32x4_mul(self.inv255, self.opacity) };
         std::array::from_fn(|c| {
             let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
             let bot = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
-            f32x4_mul(f32x4_add(f32x4_mul(top, gy), f32x4_mul(bot, fy)), scale)
+            f32x4_mul(f32x4_add(f32x4_mul(top, gy), f32x4_mul(bot, fy)), self.scale)
         })
     }
 
     /// Sample four pixels along a north-up scanline where `v` (and therefore `row0`, `row1`, `fy`)
-    /// is constant across the whole row.
+    /// is constant across the whole row. Returns `None` when every sampled texel is transparent.
     #[inline(always)]
     fn sample_const_row4(
         &self,
@@ -330,8 +439,9 @@ impl<'a> SimdFillSampler<'a> {
         row0: &[[u8; 4]],
         row1: &[[u8; 4]],
         fy: crate::render::v128::v128,
+        gy: crate::render::v128::v128,
         k: &super::x4::K,
-    ) -> [crate::render::v128::v128; 4] {
+    ) -> Option<[crate::render::v128::v128; 4]> {
         use crate::render::v128::*;
         let frac_u = f32x4_sub(u, f32x4_floor(u));
         let x = f32x4_add(self.half, f32x4_mul(frac_u, self.w));
@@ -341,24 +451,161 @@ impl<'a> SimdFillSampler<'a> {
         let p0 = row0.as_ptr() as *const u8;
         let p1 = row1.as_ptr() as *const u8;
         // SAFETY: `row0` and `row1` each have length `pw >= 2`, and `0 <= xi <= pw - 2`.
-        let pair = |ptr: *const u8, idx: u32| unsafe {
-            let v = (ptr.add(idx as usize * 4) as *const u64).read_unaligned();
-            (v as u32, (v >> 32) as u32)
-        };
+        let pair64 = |ptr: *const u8, idx: u32| unsafe { (ptr.add(idx as usize * 4) as *const u64).read_unaligned() };
         let (i0, i1, i2, i3) = (
             u32x4_extract_lane::<0>(xi),
             u32x4_extract_lane::<1>(xi),
             u32x4_extract_lane::<2>(xi),
             u32x4_extract_lane::<3>(xi),
         );
-        let ((a0, b0), (a1, b1), (a2, b2), (a3, b3)) = (pair(p0, i0), pair(p0, i1), pair(p0, i2), pair(p0, i3));
-        let ((c0, d0), (c1, d1), (c2, d2), (c3, d3)) = (pair(p1, i0), pair(p1, i1), pair(p1, i2), pair(p1, i3));
-        self.blend_rows(
-            [u32x4(a0, a1, a2, a3), u32x4(b0, b1, b2, b3), u32x4(c0, c1, c2, c3), u32x4(d0, d1, d2, d3)],
-            fx,
-            fy,
-            k,
-        )
+        let ab01 = u64x2(pair64(p0, i0), pair64(p0, i1));
+        let ab23 = u64x2(pair64(p0, i2), pair64(p0, i3));
+        let cd01 = u64x2(pair64(p1, i0), pair64(p1, i1));
+        let cd23 = u64x2(pair64(p1, i2), pair64(p1, i3));
+        if !self.opaque_full && !v128_any_true(v128_or(v128_or(ab01, ab23), v128_or(cd01, cd23))) {
+            return None;
+        }
+        let g = [
+            u32x4_shuffle::<0, 2, 4, 6>(ab01, ab23),
+            u32x4_shuffle::<1, 3, 5, 7>(ab01, ab23),
+            u32x4_shuffle::<0, 2, 4, 6>(cd01, cd23),
+            u32x4_shuffle::<1, 3, 5, 7>(cd01, cd23),
+        ];
+        Some(self.blend_rows(g, fx, fy, gy, k))
+    }
+
+    /// Shade one exact power-of-two period of a north-up scanline and stamp/blend it across all
+    /// full 4px blocks in `x..simd_end`. Returns `None` if every pixel in the period is empty.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_periodic_run(
+        &self,
+        target: &mut raster::Target,
+        row_base: usize,
+        mut x: usize,
+        simd_end: usize,
+        period: usize,
+        mut u_lo: crate::render::v128::v128,
+        mut u_hi: crate::render::v128::v128,
+        u_step4: crate::render::v128::v128,
+        px_row0: &[[u8; 4]],
+        px_row1: &[[u8; 4]],
+        fy: crate::render::v128::v128,
+        gy: crate::render::v128::v128,
+        count: usize,
+        layer_v: crate::render::v128::v128,
+        bias: crate::render::v128::v128,
+        mask255: crate::render::v128::v128,
+        k: &super::x4::K,
+    ) -> Option<usize> {
+        use crate::render::v128::*;
+        let chunks = period >> 2;
+        let phase_mask = chunks - 1;
+        if self.opaque_full {
+            let mut packed = [k.zero; 16];
+            let alpha_ff = u32x4_splat(hoist(0xff00_0000));
+            let to_u8 = |val: v128| i32x4_min(i32x4_trunc_sat_f32x4(f32x4_add(f32x4_mul(val, k.f255), bias)), mask255);
+            for slot in &mut packed[..chunks] {
+                let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
+                if let Some(c) = self.sample_const_row4(u, px_row0, px_row1, fy, gy, k) {
+                    *slot = v128_or(
+                        v128_or(to_u8(c[0]), u32x4_shl(to_u8(c[1]), 8)),
+                        v128_or(u32x4_shl(to_u8(c[2]), 16), alpha_ff),
+                    );
+                }
+                u_lo = f64x2_add(u_lo, u_step4);
+                u_hi = f64x2_add(u_hi, u_step4);
+            }
+            let mut phase = 0usize;
+            if !target.cull {
+                while x + 4 <= simd_end {
+                    let dst = target.px[row_base + x..row_base + x + 4].as_mut_ptr() as *mut v128;
+                    unsafe { v128_store(dst, packed[phase]) };
+                    phase = (phase + 1) & phase_mask;
+                    x += 4;
+                }
+            } else {
+                while x + 4 <= simd_end {
+                    let i = row_base + x;
+                    let draw = u32x4_le(super::x4::occlusion4(target, i), layer_v);
+                    if v128_any_true(draw) {
+                        let dst = target.px[i..i + 4].as_mut_ptr() as *mut v128;
+                        let orig = unsafe { v128_load(dst as *const v128) };
+                        unsafe { v128_store(dst, v128_bitselect(packed[phase], orig, draw)) };
+                    }
+                    phase = (phase + 1) & phase_mask;
+                    x += 4;
+                }
+            }
+            return Some(x);
+        }
+        let mut stamp = [([k.zero; 4], k.zero); 16];
+        let mut active = 0u32;
+        for (j, slot) in stamp[..chunks].iter_mut().enumerate() {
+            let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
+            if let Some(c) = self.sample_const_row4(u, px_row0, px_row1, fy, gy, k) {
+                *slot = (
+                    [
+                        f32x4_mul(c[0], k.f255),
+                        f32x4_mul(c[1], k.f255),
+                        f32x4_mul(c[2], k.f255),
+                        f32x4_mul(c[3], k.f255),
+                    ],
+                    f32x4_sub(k.one, c[3]),
+                );
+                active |= 1u32 << j;
+            }
+            u_lo = f64x2_add(u_lo, u_step4);
+            u_hi = f64x2_add(u_hi, u_step4);
+        }
+        if active == 0 {
+            return None;
+        }
+        let mut phase = 0usize;
+        let blend_premul = |orig: v128, s255: [v128; 4], inv: v128| {
+            let ch = |src255: v128, dst_bits: v128| {
+                let dst_f = f32x4_convert_u32x4(dst_bits);
+                i32x4_min(i32x4_trunc_sat_f32x4(f32x4_add(f32x4_add(src255, f32x4_mul(dst_f, inv)), bias)), mask255)
+            };
+            let b0 = ch(s255[0], v128_and(orig, mask255));
+            let b1 = ch(s255[1], v128_and(u32x4_shr(orig, 8), mask255));
+            let b2 = ch(s255[2], v128_and(u32x4_shr(orig, 16), mask255));
+            let b3 = ch(s255[3], u32x4_shr(orig, 24));
+            v128_or(v128_or(b0, u32x4_shl(b1, 8)), v128_or(u32x4_shl(b2, 16), u32x4_shl(b3, 24)))
+        };
+        if !target.cull {
+            while x + 4 <= simd_end {
+                if (active >> phase) & 1 != 0 {
+                    let (s255, inv) = stamp[phase];
+                    let dst = target.px[row_base + x..row_base + x + 4].as_mut_ptr() as *mut v128;
+                    for _ in 0..count {
+                        let orig = unsafe { v128_load(dst as *const v128) };
+                        unsafe { v128_store(dst, blend_premul(orig, s255, inv)) };
+                    }
+                }
+                phase = (phase + 1) & phase_mask;
+                x += 4;
+            }
+        } else {
+            while x + 4 <= simd_end {
+                if (active >> phase) & 1 != 0 {
+                    let i = row_base + x;
+                    let draw = u32x4_le(super::x4::occlusion4(target, i), layer_v);
+                    if v128_any_true(draw) {
+                        let (s255, inv) = stamp[phase];
+                        let dst = target.px[i..i + 4].as_mut_ptr() as *mut v128;
+                        for _ in 0..count {
+                            let orig = unsafe { v128_load(dst as *const v128) };
+                            let out = blend_premul(orig, s255, inv);
+                            unsafe { v128_store(dst, v128_bitselect(out, orig, draw)) };
+                        }
+                    }
+                }
+                phase = (phase + 1) & phase_mask;
+                x += 4;
+            }
+        }
+        Some(x)
     }
 
     #[inline]
@@ -386,25 +633,28 @@ impl<'a> SimdFillSampler<'a> {
         let ptr = self.px.as_ptr() as *const u8;
         // SAFETY: `self.pw >= 2`, `self.ph >= 2`, `self.px.len() >= pw * ph`,
         // and `0 <= xi <= pw - 2`, `0 <= yi <= ph - 2` in every lane.
-        let pair = |idx: u32| unsafe {
-            let v = (ptr.add(idx as usize * 4) as *const u64).read_unaligned();
-            (v as u32, (v >> 32) as u32)
-        };
+        let ptr_bot = unsafe { ptr.add(self.pw * 4) };
+        let pair64 = |base: *const u8, idx: u32| unsafe { (base.add(idx as usize * 4) as *const u64).read_unaligned() };
         let (i0, i1, i2, i3) = (
             u32x4_extract_lane::<0>(top),
             u32x4_extract_lane::<1>(top),
             u32x4_extract_lane::<2>(top),
             u32x4_extract_lane::<3>(top),
         );
-        let ((a0, b0), (a1, b1), (a2, b2), (a3, b3)) = (pair(i0), pair(i1), pair(i2), pair(i3));
-        let wu = self.pw as u32;
-        let ((c0, d0), (c1, d1), (c2, d2), (c3, d3)) = (pair(i0 + wu), pair(i1 + wu), pair(i2 + wu), pair(i3 + wu));
-        let c = self.blend_rows(
-            [u32x4(a0, a1, a2, a3), u32x4(b0, b1, b2, b3), u32x4(c0, c1, c2, c3), u32x4(d0, d1, d2, d3)],
-            fx,
-            fy,
-            k,
-        );
+        let ab01 = u64x2(pair64(ptr, i0), pair64(ptr, i1));
+        let ab23 = u64x2(pair64(ptr, i2), pair64(ptr, i3));
+        let cd01 = u64x2(pair64(ptr_bot, i0), pair64(ptr_bot, i1));
+        let cd23 = u64x2(pair64(ptr_bot, i2), pair64(ptr_bot, i3));
+        if !self.opaque_full && !v128_any_true(v128_or(v128_or(ab01, ab23), v128_or(cd01, cd23))) {
+            return super::x4::Shaded { draw: k.zero, c: [k.zero; 4], uniform: None };
+        }
+        let g = [
+            u32x4_shuffle::<0, 2, 4, 6>(ab01, ab23),
+            u32x4_shuffle::<1, 3, 5, 7>(ab01, ab23),
+            u32x4_shuffle::<0, 2, 4, 6>(cd01, cd23),
+            u32x4_shuffle::<1, 3, 5, 7>(cd01, cd23),
+        ];
+        let c = self.blend_rows(g, fx, fy, f32x4_sub(k.one, fy), k);
         super::x4::Shaded { draw: self.all_ones, c, uniform: None }
     }
 }
@@ -491,11 +741,30 @@ mod tests {
 
     #[test]
     fn fill_sampler_draw_run_matches_scalar_triangles() {
-        let img = crate::sprite::StyleImage::solid_for_test(4, 4, 1.0);
-        for (opacity, gx, gy, count, cull) in
-            [(1.0f32, [0.25, 0.0], [0.0, 0.25], 1usize, false), (0.6f32, [0.17, 0.09], [-0.09, 0.17], 2usize, true)]
-        {
-            let (w, h) = (16, 12);
+        let opaque = crate::sprite::StyleImage::solid_for_test(4, 4, 1.0);
+        let mut sparse_px = vec![0u8; 8 * 8 * 4];
+        // Leave rows 0, 1, 6, 7 completely empty and populate only a subset of columns on rows 2..5
+        // to exercise empty-row skipping, periodic chunk masking, and transparent 4px fast skips.
+        for y in 2..6 {
+            for x in [1usize, 2, 6] {
+                let off = (y * 8 + x) * 4;
+                sparse_px[off..off + 4].copy_from_slice(&[(x * 30) as u8, (y * 40) as u8, 200, 140]);
+            }
+        }
+        let sparse = crate::sprite::StyleImage::rgba_for_test(8, 8, sparse_px, 1.0);
+
+        let cases: [(&StyleImage, f32, [f64; 2], [f64; 2], [f64; 2], usize, bool); 7] = [
+            (&opaque, 1.0, [0.25, 0.0], [0.0, 0.25], [0.125, 0.25], 1, false),
+            (&opaque, 1.0, [0.25, 0.0], [0.0, 0.25], [0.125, 0.25], 1, true),
+            (&opaque, 0.6, [0.19, 0.0], [0.0, 0.19], [0.1, 0.2], 2, false),
+            (&sparse, 1.0, [0.125, 0.0], [0.0, 0.125], [0.0, 0.0], 1, false),
+            (&sparse, 0.75, [0.125, 0.0], [0.0, 0.125], [0.0, 0.0625], 2, true),
+            (&sparse, 0.6, [0.17, 0.09], [-0.09, 0.17], [0.1, 0.2], 2, true),
+            (&opaque, 0.6, [0.17, 0.09], [-0.09, 0.17], [0.1, 0.2], 2, true),
+        ];
+
+        for (img, opacity, gx, gy, v0, count, cull) in cases {
+            let (w, h) = (32, 16);
             let mut actual = Target::cleared(w, h, [20, 40, 60, 200]);
             let mut expected = Target::cleared(w, h, [20, 40, 60, 200]);
             if cull {
@@ -504,22 +773,25 @@ mod tests {
                     t.layer = 1;
                     t.occ = vec![0; w * h];
                     t.occ[3 * w + 5] = 2;
+                    t.occ[5 * w + 12] = 2;
                     t.occ[7 * w + 9] = 2;
+                    for x in 16..20 {
+                        t.occ[4 * w + x] = 2;
+                    }
                 }
             }
             let p0 = [2.0, 1.0];
-            let v0 = [0.1f64, 0.2];
-            let sampler = FillSampler::new(&img, opacity);
+            let sampler = FillSampler::new(img, opacity);
             #[cfg(simd)]
             let (simd, k) = (SimdFillSampler::new(&sampler), crate::render::x4::K::new());
-            for y in 2..10 {
+            for y in 2..14 {
                 let dy = y as f64 + 0.5 - p0[1];
                 let row_v = [v0[0] + gy[0] * dy, v0[1] + gy[1] * dy];
                 sampler.draw_run(
                     &mut actual,
                     None,
                     y,
-                    3..13,
+                    3..29,
                     row_v,
                     gx,
                     p0[0],
@@ -529,13 +801,13 @@ mod tests {
                     #[cfg(simd)]
                     &k,
                 );
-                for x in 3..13 {
+                for x in 3..29 {
                     let i = y * w + x;
                     if !expected.visible(i) {
                         continue;
                     }
                     let dx = x as f64 + 0.5 - p0[0];
-                    let c = sample_fill(&img, [(row_v[0] + gx[0] * dx) as f32, (row_v[1] + gx[1] * dx) as f32])
+                    let c = sample_fill(img, [(row_v[0] + gx[0] * dx) as f32, (row_v[1] + gx[1] * dx) as f32])
                         .map(|v| v * opacity);
                     for _ in 0..count {
                         expected.blend(i, c);
