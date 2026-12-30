@@ -15,6 +15,7 @@ export interface HarnessState {
   overlays: HarnessOverlay[];
   dot: boolean;
   locked: boolean;
+  still: boolean;
   retain: boolean;
   markerLng: number;
 }
@@ -37,6 +38,7 @@ export interface HarnessApi {
   mutateCenterLng(lng: number): void;
   pixel(dx?: number, dy?: number, withAlpha?: boolean): string;
   hasMarker(): boolean;
+  takesWheel(): boolean;
   wheel(...deltas: number[]): void;
   markerDrift(frames: number): Promise<{ drift: number; moved: number }>;
 }

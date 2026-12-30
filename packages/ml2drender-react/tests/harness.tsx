@@ -11,16 +11,16 @@ const square = (r: number) => ({
   type: 'geojson' as const,
   data: { type: 'Polygon' as const, coordinates: [[[-r, -r], [r, -r], [r, r], [-r, r], [-r, -r]]] },
 });
-const base = (color: string): StyleSpecification => ({
+const base = (color: string, globe = false): StyleSpecification => ({
   version: 8,
+  ...(globe && { projection: { type: 'globe' } }),
   sources: { label: square(2) },
   layers: [
     { id: 'land', type: 'background', paint: { 'background-color': color } },
     { id: 'label', type: 'fill', source: 'label', paint: { 'fill-color': '#ffff00' } },
   ],
 });
-const styles = { white: base('#ffffff'), black: base('#000000') };
-const slots = { belowLabel: 'label' };
+const styles = { white: base('#ffffff'), black: base('#000000'), globe: base('#ffffff', true) };
 const sources = { area: square(5) };
 const fill = (color: string): OverlayProps['layers'] => [
   { id: 'fill', type: 'fill', source: 'area', paint: { 'fill-color': color, 'fill-antialias': false } }];
@@ -40,6 +40,7 @@ export interface HarnessState {
   suspended: boolean;
   hidden: boolean;
   locked: boolean;
+  still: boolean;
   retain: boolean;
   remote: boolean;
   markerLng: number;
@@ -47,10 +48,11 @@ export interface HarnessState {
 
 const stats = { requests: 0, offline: false, created: 0, disposed: 0, bystander: 0, submitted: [] as string[][], outcomes: [] as SubmitOutcome[] };
 let state: HarnessState = {
-  mounted: true, base: 'white', overlays: [], dot: false, suspended: false, hidden: false, locked: false, retain: false, remote: false, markerLng: 0,
+  mounted: true, base: 'white', overlays: [], dot: false, suspended: false, hidden: false, locked: false, still: false, retain: false, remote: false, markerLng: 0,
 };
 let update: (state: HarnessState) => void;
 let camera: Camera;
+let moveTo: (view: Camera) => void;
 
 function createSession() {
   const execution = new URLSearchParams(location.search).get('execution') as 'main' | 'worker';
@@ -83,11 +85,13 @@ const Bystander = memo(() => { stats.bystander++; return null; });
 function CameraMap({ state }: { state: HarnessState }) {
   const [view, setView] = useState<Camera>({ center: [0, 0], zoom: 4 });
   camera = view;
+  moveTo = setView;
   return (
     <>
       <Bystander />
-      <Map style={styles[state.base]} slots={slots} view={view} createSession={createSession}
-        onViewChange={next => { if (!state.locked) setView(next); }}
+      <Map style={styles[state.base]} slots={{ belowLabel: 'label' }} view={view} createSession={createSession}
+        projection={state.base === 'globe' ? 'globe' : 'mercator'}
+        onViewChange={state.still ? undefined : next => { if (!state.locked) setView(next); }}
         onSubmit={outcome => stats.outcomes.push(outcome)} canvasStyle={{ width: 400, height: 300 }}>
         {state.overlays.map(({ id, color = id, order, slot }) =>
           <Overlay key={id} scope={id} order={order} slot={slot} sources={sources} layers={fills[color]} />)}
@@ -118,21 +122,25 @@ const canvas = () => document.querySelector('canvas')!;
 const harness = {
   stats,
   camera: () => camera,
+  setView(next: Camera) { flushSync(() => moveTo(next)); },
+  hasMarker: () => !!document.getElementById('marker'),
   set(next: Partial<HarnessState>) {
     state = { ...state, ...next };
     flushSync(() => update(state));
   },
-  /** Color at CSS pixels from the canvas center. */
-  pixel(dx = 0, dy = 0) {
+  /** Color at CSS pixels from the canvas center, with alpha as #rrggbbaa on request. */
+  pixel(dx = 0, dy = 0, withAlpha = false) {
     const el = canvas(), ratio = el.width / el.clientWidth;
     const data = el.getContext('2d')!.getImageData((200 + dx) * ratio, (150 + dy) * ratio, 1, 1).data;
-    return '#' + [...data.slice(0, 3)].map(v => v.toString(16).padStart(2, '0')).join('');
+    return '#' + [...data.slice(0, withAlpha ? 4 : 3)].map(v => v.toString(16).padStart(2, '0')).join('');
   },
   wheel(...deltas: number[]) {
     for (const deltaY of deltas) {
       canvas().dispatchEvent(new WheelEvent('wheel', { deltaY, clientX: 200, clientY: 150, bubbles: true, cancelable: true }));
     }
   },
+  /** Whether the map takes a wheel event from the page. */
+  takesWheel: () => !canvas().dispatchEvent(new WheelEvent('wheel', { deltaY: 1, bubbles: true, cancelable: true })),
   /** Largest distance between the marker and the dot drawn at the same coordinate, over painted frames. */
   async markerDrift(frames: number) {
     const channel = new MessageChannel();

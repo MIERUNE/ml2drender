@@ -14,6 +14,7 @@ const props = $state<{ state: HarnessState; view: Camera; customStyle?: StyleSpe
     overlays: [],
     dot: false,
     locked: false,
+    still: false,
     retain: false,
     markerLng: 0,
   },
@@ -85,6 +86,7 @@ const harness: HarnessApi = {
       canvas().dispatchEvent(new WheelEvent('wheel', { deltaY, clientX: 200, clientY: 150, bubbles: true, cancelable: true }));
     }
   },
+  takesWheel: () => !canvas().dispatchEvent(new WheelEvent('wheel', { deltaY: 1, bubbles: true, cancelable: true })),
   async markerDrift(frames: number) {
     const channel = new MessageChannel();
     let drift = 0, moved = 0, last = '';

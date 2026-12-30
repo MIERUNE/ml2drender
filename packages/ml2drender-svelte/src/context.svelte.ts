@@ -10,9 +10,9 @@ export type Camera = Pick<View, 'center' | 'zoom' | 'bearing'>;
 
 export interface MapProps extends Omit<MapSnapshot, 'view' | 'overlays'> {
   view: Camera;
-  /** Camera projection for gestures and motion (`'mercator'`, `'globe'`, or `'vertical-perspective'`). */
+  /** Camera projection for gestures and motion. Give the style the same `projection`. Default `'mercator'`. */
   projection?: MapCanvasProjection;
-  /** Omit to disable gestures. Applied inside `flushSync` so rapid events build on each other. */
+  /** Omit to disable gestures, which is decided when the map mounts. Applied inside `flushSync` so rapid events build on each other. */
   onViewChange?: (view: Camera) => void;
   /** Receives every settled submission. By default rejections are logged. */
   onSubmit?: (outcome: SubmitOutcome) => void;

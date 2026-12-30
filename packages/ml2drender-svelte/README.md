@@ -15,6 +15,7 @@
 - `layerSlot` names one of the `slots` of `<Map>`. It is `slot` in the session API and in React, but Svelte reserves that attribute.
 - `<Marker>` subscribes directly to `session.presented` so HTML markers stay aligned with the painted canvas and hide automatically when behind a globe horizon.
 - Switching `projection` between `'mercator'` and `'globe'` updates gesture and motion math in place without remounting the canvas.
+- Without `onViewChange` when it mounts, the map takes no gestures and the page scrolls over it.
 
 Tests, from the repository root after `pnpm build:wasm`. They need Chrome, or set `CHROME` to an executable:
 

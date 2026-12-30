@@ -21,16 +21,15 @@ const grid = collection([
   ...Array.from({ length: 37 }, (_, i) => line([[i * 10 - 180, -80], [i * 10 - 180, 80]])),
   ...Array.from({ length: 17 }, (_, i) => line([[-180, i * 10 - 80], [180, i * 10 - 80]])),
 ]);
-const base = (land: string, ink: string): StyleSpecification => ({
+const base = (land: string, ink: string, globe: boolean): StyleSpecification => ({
   version: 8,
+  ...(globe && { projection: { type: 'globe' }, sky: { 'atmosphere-blend': 0.8 } }),
   sources: { grid },
   layers: [
     { id: 'land', type: 'background', paint: { 'background-color': land } },
     { id: 'grid', type: 'line', source: 'grid', paint: { 'line-color': ink, 'line-width': 1 } },
   ],
 });
-const day = base('#ede8de', '#b9b2a3');
-const night = base('#222e40', '#475363');
 const slots = { belowGrid: 'grid' };
 
 const placeSources: OverlayProps['sources'] = {
@@ -51,10 +50,12 @@ function Places({ radius }: { radius: number }) {
 }
 
 /** Holds the camera so that panning does not re-render the rest of the page. */
-function CameraMap({ dark, children }: { dark: boolean; children: ReactNode }) {
+function CameraMap({ dark, globe, children }: { dark: boolean; globe: boolean; children: ReactNode }) {
   const [view, setView] = useState<Camera>({ center: [135, 36], zoom: 4 });
+  const style = useMemo(
+    () => dark ? base('#222e40', '#475363', globe) : base('#ede8de', '#b9b2a3', globe), [dark, globe]);
   return (
-    <Map style={dark ? night : day} slots={slots} view={view} onViewChange={setView}
+    <Map style={style} slots={slots} view={view} projection={globe ? 'globe' : 'mercator'} onViewChange={setView}
       canvasStyle={{ height: 480 }}>
       {children}
     </Map>
@@ -63,6 +64,7 @@ function CameraMap({ dark, children }: { dark: boolean; children: ReactNode }) {
 
 function App() {
   const [dark, setDark] = useState(false);
+  const [globe, setGlobe] = useState(false);
   const [route, setRoute] = useState(true);
   const [radius, setRadius] = useState(7);
   const [selected, setSelected] = useState(1);
@@ -71,13 +73,14 @@ function App() {
       <h1>ml2drender + React</h1>
       <p style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
         <label><input type="checkbox" checked={dark} onChange={e => setDark(e.target.checked)} /> Night</label>
+        <label><input type="checkbox" checked={globe} onChange={e => setGlobe(e.target.checked)} /> Globe</label>
         <label><input type="checkbox" checked={route} onChange={e => setRoute(e.target.checked)} /> Route</label>
         <label>Radius <input type="range" min={3} max={20} value={radius} onChange={e => setRadius(+e.target.value)} /></label>
         <label>Marker <select value={selected} onChange={e => setSelected(+e.target.value)}>
           {cities.map((city, i) => <option key={city.name} value={i}>{city.name}</option>)}
         </select></label>
       </p>
-      <CameraMap dark={dark}>
+      <CameraMap dark={dark} globe={globe}>
         <Places radius={radius} />
         {route && <Overlay scope="route" slot="belowGrid" order={10} sources={routeSources} layers={routeLayers} />}
         <Marker lngLat={cities[selected].at}>

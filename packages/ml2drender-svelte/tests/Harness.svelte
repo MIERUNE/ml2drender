@@ -85,7 +85,7 @@
     {view}
     {projection}
     {createSession}
-    onViewChange={next => { if (!current.locked) view = next; }}
+    onViewChange={current.still ? undefined : next => { if (!current.locked) view = next; }}
     onSubmit={outcome => stats.outcomes.push(outcome)}
     canvasStyle="width: 400px; height: 300px;"
   >

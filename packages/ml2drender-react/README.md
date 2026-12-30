@@ -3,7 +3,7 @@
 `<Map>`, `<Overlay>` and `<Marker>` for React 19 over `createBrowserSession` of `@ml2drender/wasm`, which draws in a worker. **Not published yet**, and the API may change.
 
 ```tsx
-<Map style={style} view={view} onViewChange={setView} slots={{ belowGrid: 'grid' }}>
+<Map style={style} view={view} projection={projection} onViewChange={setView} slots={{ belowGrid: 'grid' }}>
   <Overlay scope="route" slot="belowGrid" order={10} sources={sources} layers={layers} />
   <Marker lngLat={[139.69, 35.69]}>Tokyo</Marker>
 </Map>
@@ -14,7 +14,9 @@
 - Keep `style`, `sources` and `layers` stable with constants or `useMemo`, and replace changed objects. The session treats them as immutable.
 - Keep the view in a small component around `<Map>`. A view held higher up re-renders everything below it while panning.
 - `usePresentedMap()` gives components inside `<Map>` the displayed frame, for projecting coordinates and querying features. It re-renders them on every frame.
-- Gestures use the flat Mercator camera. There is no `projection` prop for a globe yet.
+- When only `view` changes, `<Map>` uses `session.submitView()` and never reads the sources.
+- `projection` sets the camera of gestures and motion. Switch it together with the `projection` of the style, for example to `'globe'`. The map does not remount, and markers behind the horizon hide.
+- Without `onViewChange` when it mounts, the map takes no gestures and the page scrolls over it.
 
 Tests, from the repository root after `pnpm build:wasm`. They need Chrome, or set `CHROME` to an executable:
 
