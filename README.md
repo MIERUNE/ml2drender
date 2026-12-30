@@ -349,6 +349,9 @@ map.update({ zoom: 14, bearing: 20 });
 map.dispose(); // also ends the worker
 ```
 
+Gestures and updates of only `center`, `zoom` or `bearing` do not read the style or its sources again, however large
+they are. After editing the style in place, pass it to `update` again.
+
 It takes the options of `createMapSession`, except `reusePixelBuffer`, and those of `attachMapCanvas`. `loadResource` and `loadGlyphs` still run on
 the page. Pass `execution: 'main'` to draw on the page's own thread, for example where a content security policy
 forbids workers, or to use `cache.shared`. The library never switches by itself: if the worker cannot

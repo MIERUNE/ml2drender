@@ -23,7 +23,8 @@ export type BrowserMapOptions = BrowserMapState & BrowserSessionOptions
 export interface BrowserMap {
   readonly session: BrowserSession;
   readonly controller: MapCanvasController;
-  /** Replace the given parts of the map and keep the rest. */
+  /** Replace the given parts of the map and keep the rest. Gestures, and updates of only `center`, `zoom` or
+   * `bearing`, do not read the other parts again. After editing one of those in place, pass it here. */
   update(next: Partial<BrowserMapState>): void;
   /** Release the canvas, the session and its worker. Safe to repeat. */
   dispose(): void;
@@ -150,12 +151,19 @@ export function createBrowserMap(options: BrowserMapOptions): BrowserMap {
   const session = createBrowserSession(sessionOptions);
 
   const view = (): View | undefined => size && { center: [...state.center], zoom: state.zoom, bearing: state.bearing, ...size };
+  // Whether anything but the camera and size may have changed since the last full submission.
+  let changed = true;
+  // Until a declaration is accepted there is none to move, so each submission carries all of it.
+  let accepted = false;
   const submit = () => {
     const current = view();
     if (!current) return;
     const { center: _c, zoom: _z, bearing: _b, ...declared } = state;
-    void session.submit({ ...declared, view: current }).then(outcome => {
+    const submission = changed || !accepted ? session.submit({ ...declared, view: current }) : session.submitView(current);
+    changed = false;
+    void submission.then(outcome => {
       if (outcome.status === 'disposed') return;
+      if (outcome.status === 'applied') accepted = true;
       if (onSubmit) onSubmit(outcome);
       else if (outcome.status === 'rejected') console.error('Map update rejected', outcome.diagnostics);
     }, sessionOptions.onError ?? console.error);
@@ -186,7 +194,12 @@ export function createBrowserMap(options: BrowserMapOptions): BrowserMap {
   });
   return {
     session, controller,
-    update(next) { state = { ...state, ...next }; submit(); },
+    update(next) {
+      state = { ...state, ...next };
+      const keys = Object.keys(next);
+      if (!keys.length || keys.some(key => key !== 'center' && key !== 'zoom' && key !== 'bearing')) changed = true;
+      submit();
+    },
     dispose() {
       disposed = true;
       clearTimeout(retry);
