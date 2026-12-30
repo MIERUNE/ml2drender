@@ -30,7 +30,8 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     // Quantize the whole frame first. The probabilities precede the tokens they describe.
     let mut counts = Counts::new();
     let mut modes = reserved(cols * rows).ok_or(Error::TooLarge)?;
-    let mut levels: Vec<[Levels; 25]> = Vec::new();
+    let mut store = Store::default();
+    let mut coded = 0;
     let mut above = filled(cols, Context::default()).ok_or(Error::TooLarge)?;
     for y in 0..rows {
         let mut left = Context::default();
@@ -44,8 +45,8 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
             } else {
                 let mb = mb.coeff.map(|block| block.map(|v| v as i16));
                 write(&mut counts, &mb, top, &mut left)?;
-                levels.try_reserve(1).map_err(|_| Error::TooLarge)?;
-                levels.push(mb);
+                store.push(&mb)?;
+                coded += 1;
             }
         }
     }
@@ -58,13 +59,12 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     header.number(7, index)?;
     header.number(6, 0)?; // no quantizer deltas or entropy refresh
     let probs = counts.write_probs(&mut header)?;
-    let coded = levels.len() as u32;
     let unskipped = probability([coded, modes.len() as u32 - coded]);
     header.bit(128, true)?;
     header.number(8, unskipped.into())?;
 
     let mut tokens = TokenWriter { out: Writer::new(), probs };
-    let mut levels = levels.iter();
+    let mut next = store.reader();
     above.fill(Context::default());
     for row in modes.chunks_exact(cols) {
         let mut left = Context::default();
@@ -74,8 +74,8 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
             if skip {
                 left.nonzero.fill(0);
                 top.nonzero.fill(0);
-            } else if let Some(mb) = levels.next() {
-                write(&mut tokens, mb, top, &mut left)?;
+            } else {
+                write(&mut tokens, &next(), top, &mut left)?;
             }
         }
     }
@@ -255,6 +255,56 @@ impl Macroblock {
             }
         }
         Self { y: ymode, uv, coeff }
+    }
+}
+
+// The levels of the coded macroblocks. Each block takes a count and its levels up to the last
+// nonzero one, in fixed chunks so that growing never copies what is already there.
+#[derive(Default)]
+struct Store {
+    chunks: Vec<Vec<i16>>,
+    len: usize, // used in the last chunk
+}
+
+const CHUNK: usize = 1 << 15;
+const MAX_MACROBLOCK: usize = 25 * 17;
+
+impl Store {
+    fn push(&mut self, mb: &[Levels; 25]) -> Result<(), Error> {
+        if self.chunks.is_empty() || CHUNK - self.len < MAX_MACROBLOCK {
+            self.chunks.try_reserve(1).map_err(|_| Error::TooLarge)?;
+            self.chunks.push(filled(CHUNK, 0).ok_or(Error::TooLarge)?);
+            self.len = 0;
+        }
+        let chunk = self.chunks.last_mut().unwrap();
+        for block in mb {
+            let mut len = 0;
+            for (i, &v) in (1i16..).zip(block) {
+                len = len.max(if v != 0 { i } else { 0 });
+            }
+            // Always copy 16 levels. The next block overwrites the trailing zeros.
+            let out = &mut chunk[self.len..][..17];
+            out[0] = len;
+            out[1..].copy_from_slice(block);
+            self.len += 1 + len as usize;
+        }
+        Ok(())
+    }
+
+    // Call it once for each pushed macroblock.
+    fn reader(&self) -> impl FnMut() -> [Levels; 25] {
+        let (mut chunk, mut at) = (0, 0);
+        move || {
+            if CHUNK - at < MAX_MACROBLOCK {
+                (chunk, at) = (chunk + 1, 0);
+            }
+            std::array::from_fn(|_| {
+                let block: &[i16; 17] = self.chunks[chunk][at..][..17].try_into().unwrap();
+                let len = block[0];
+                at += 1 + len as usize;
+                std::array::from_fn(|i| if (i as i16) < len { block[i + 1] } else { 0 })
+            })
+        }
     }
 }
 
