@@ -53,12 +53,77 @@ impl Border {
         Self { top, left, corner, dc }
     }
 
-    pub fn large_row<const N: usize>(&self, mode: usize, x: usize, y: usize) -> [u8; N] {
+    pub fn fill_large(&self, mode: usize, n: usize, out: &mut [[u8; 16]; 16]) {
         match mode {
-            0 => [self.dc as u8; N],
-            1 => std::array::from_fn(|i| self.top[x + i] as u8),
-            2 => [self.left[y] as u8; N],
-            _ => std::array::from_fn(|i| clip(self.left[y] + self.top[x + i] - self.corner)),
+            0 => {
+                let dc = self.dc as u8;
+                for row in &mut out[..n] {
+                    row[..n].fill(dc);
+                }
+            }
+            1 => {
+                let top: [u8; 16] = self.top.map(|v| v as u8);
+                for row in &mut out[..n] {
+                    row[..n].copy_from_slice(&top[..n]);
+                }
+            }
+            2 => {
+                for (row, &l) in out[..n].iter_mut().zip(&self.left[..n]) {
+                    row[..n].fill(l as u8);
+                }
+            }
+            _ => {
+                #[cfg(all(
+                    feature = "simd",
+                    any(
+                        all(target_arch = "wasm32", target_feature = "simd128"),
+                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                        target_arch = "x86_64"
+                    )
+                ))]
+                {
+                    use fearless_simd::{i16x8, prelude::*, u8x16, u16x8};
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        let corner = i16x8::splat(simd, self.corner as i16);
+                        let zero = i16x8::splat(simd, 0);
+                        let c255 = i16x8::splat(simd, 255);
+                        let d0 = i16x8::from_slice(simd, &std::array::from_fn::<i16, 8, _>(|i| self.top[i] as i16)) - corner;
+                        if n == 16 {
+                            let d1 = i16x8::from_slice(simd, &std::array::from_fn::<i16, 8, _>(|i| self.top[8 + i] as i16)) - corner;
+                            for (row, &l) in out.iter_mut().zip(&self.left) {
+                                let lv = i16x8::splat(simd, l as i16);
+                                let a = u16x8::from_bytes((lv + d0).max(zero).min(c255).to_bytes());
+                                let b = u16x8::from_bytes((lv + d1).max(zero).min(c255).to_bytes());
+                                let packed: u8x16<_> = a.narrow(b);
+                                packed.store_slice(row);
+                            }
+                        } else {
+                            for (row, &l) in out[..8].iter_mut().zip(&self.left[..8]) {
+                                let lv = i16x8::splat(simd, l as i16);
+                                let a = u16x8::from_bytes((lv + d0).max(zero).min(c255).to_bytes());
+                                let packed = a.narrow(a).to_array();
+                                row[..8].copy_from_slice(&packed[..8]);
+                            }
+                        }
+                    });
+                }
+                #[cfg(not(all(
+                    feature = "simd",
+                    any(
+                        all(target_arch = "wasm32", target_feature = "simd128"),
+                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                        target_arch = "x86_64"
+                    )
+                )))]
+                {
+                    let delta: [i32; 16] = self.top.map(|v| v - self.corner);
+                    for (row, &l) in out[..n].iter_mut().zip(&self.left[..n]) {
+                        for i in 0..n {
+                            row[i] = clip(l + delta[i]);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -206,16 +271,43 @@ impl Border {
 impl Plane {
     pub fn predict(&mut self, x: usize, y: usize, n: usize, mode: usize) {
         let edge = Border::new(self, x, y, n);
-        for j in 0..n {
-            let start = (y + j) * self.stride + x;
-            let row = &mut self.data[start..][..n];
-            if n == 4 {
+        if n == 4 {
+            for j in 0..4 {
+                let start = (y + j) * self.stride + x;
+                let row = &mut self.data[start..][..4];
                 for i in 0..4 {
                     row[i] = edge.small(mode, i as i32, j as i32);
                 }
-            } else {
-                for (i, dst) in row.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                    *dst = edge.large_row(mode, 8 * i, j);
+            }
+            return;
+        }
+        match mode {
+            0 => {
+                let dc = edge.dc as u8;
+                for j in 0..n {
+                    let start = (y + j) * self.stride + x;
+                    self.data[start..start + n].fill(dc);
+                }
+            }
+            1 => {
+                let top: [u8; 16] = edge.top.map(|v| v as u8);
+                for j in 0..n {
+                    let start = (y + j) * self.stride + x;
+                    self.data[start..start + n].copy_from_slice(&top[..n]);
+                }
+            }
+            2 => {
+                for j in 0..n {
+                    let start = (y + j) * self.stride + x;
+                    self.data[start..start + n].fill(edge.left[j] as u8);
+                }
+            }
+            _ => {
+                let mut tmp = [[0u8; 16]; 16];
+                edge.fill_large(mode, n, &mut tmp);
+                for j in 0..n {
+                    let start = (y + j) * self.stride + x;
+                    self.data[start..start + n].copy_from_slice(&tmp[j][..n]);
                 }
             }
         }

@@ -453,6 +453,69 @@ impl Writer {
         Ok(())
     }
 
+    #[inline(always)]
+    fn step_reserved(&mut self, range: &mut u32, low: &mut u64, bits: &mut u32, prob: u8, bit: bool) {
+        let cut = split(*range, prob);
+        if bit {
+            *low += u64::from(cut);
+            *range -= cut;
+        } else {
+            *range = cut;
+        }
+        let n = range.leading_zeros() - 24;
+        *range <<= n;
+        *low <<= n;
+        *bits += n;
+        if *bits >= BATCH_BYTES as u32 * 8 {
+            (*low, *bits) = self.emit_val_reserved(*low, *bits, BATCH_BYTES);
+        }
+    }
+
+    #[inline(always)]
+    fn step_flag_reserved(&mut self, range: &mut u32, low: &mut u64, bits: &mut u32, bit: bool) {
+        let cut = (*range + 1) >> 1;
+        if bit {
+            *low += u64::from(cut);
+            *range -= cut;
+        } else {
+            *range = cut;
+        }
+        let n = u32::from(*range < 128);
+        *range <<= n;
+        *low <<= n;
+        *bits += n;
+        if *bits >= BATCH_BYTES as u32 * 8 {
+            (*low, *bits) = self.emit_val_reserved(*low, *bits, BATCH_BYTES);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_val_reserved(&mut self, mut low: u64, mut bits: u32, bytes: usize) -> (u64, u32) {
+        bits -= bytes as u32 * 8;
+        let shift = bits + 8;
+        let chunk = low >> shift;
+        low &= (1 << shift) - 1;
+        if chunk >> (bytes * 8) != 0 {
+            for v in self.data.iter_mut().rev() {
+                *v = v.wrapping_add(1);
+                if *v != 0 {
+                    break;
+                }
+            }
+        }
+        self.data.extend_from_slice(&chunk.to_be_bytes()[8 - bytes..]);
+        (low, bits)
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) -> Result<(), Error> {
+        if self.data.capacity() - self.data.len() < additional {
+            self.data.try_reserve(additional).map_err(|_| Error::TooLarge)?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn bit(&mut self, prob: u8, bit: bool) -> Result<(), Error> {
         let (mut range, mut low, mut bits) = (self.range, self.low, self.bits);
@@ -533,27 +596,118 @@ fn walk(
     Ok(())
 }
 
-/// Receives the decisions coding a residual block: first to count them, then to write them.
-pub(super) trait Tokens {
-    fn block_empty(&mut self, plane: usize, ctx: usize) -> Result<u8, Error>;
-    fn block(&mut self, plane: usize, ctx: usize, coeff: &Levels) -> Result<u8, Error>;
-}
-
 /// Writes tokens with the probabilities chosen for the frame.
 pub(super) struct TokenWriter {
     pub out: Writer,
     pub probs: Probs,
 }
 
-impl Tokens for TokenWriter {
-    #[inline]
-    fn block_empty(&mut self, plane: usize, ctx: usize) -> Result<u8, Error> {
-        let start = usize::from(plane == 0);
-        self.out.bit(self.probs[plane][BAND[start]][ctx][0], false)?;
-        Ok(0)
+impl TokenWriter {
+    #[inline(always)]
+    pub fn state(&self) -> (u32, u64, u32) {
+        (self.out.range, self.out.low, self.out.bits)
     }
 
-    fn block(&mut self, plane: usize, mut ctx: usize, coeff: &Levels) -> Result<u8, Error> {
+    #[inline(always)]
+    pub fn set_state(&mut self, (range, low, bits): (u32, u64, u32)) {
+        (self.out.range, self.out.low, self.out.bits) = (range, low, bits);
+    }
+
+    #[inline(always)]
+    pub fn block_empty_in(
+        &mut self,
+        (mut range, mut low, mut bits): (u32, u64, u32),
+        plane: usize,
+        ctx: usize,
+    ) -> (u32, u64, u32) {
+        let start = usize::from(plane == 0);
+        self.out.step_reserved(&mut range, &mut low, &mut bits, self.probs[plane][BAND[start]][ctx][0], false);
+        (range, low, bits)
+    }
+
+    /// Encode a nonzero block whose zigzag-ordered coefficients `zigzag` cover `start..end`.
+    /// Caller must have reserved at least 288 bytes in `self.out`.
+    pub fn block_zigzag_in(
+        &mut self,
+        (mut range, mut low, mut bits): (u32, u64, u32),
+        plane: usize,
+        mut ctx: usize,
+        zigzag: &[i16],
+        end: usize,
+    ) -> (u32, u64, u32) {
+        let start = usize::from(plane == 0);
+        let plane_probs = &self.probs[plane];
+        let mut skip = false;
+        for (offset, &raw) in zigzag.iter().enumerate() {
+            let i = start + offset;
+            let v = i32::from(raw);
+            let p = &plane_probs[BAND[i]][ctx];
+            if !skip {
+                self.out.step_reserved(&mut range, &mut low, &mut bits, p[0], true);
+            }
+            if v == 0 {
+                self.out.step_reserved(&mut range, &mut low, &mut bits, p[1], false);
+                skip = true;
+                ctx = 0;
+                continue;
+            }
+            skip = false;
+            self.out.step_reserved(&mut range, &mut low, &mut bits, p[1], true);
+            let n = v.abs();
+            if n == 1 {
+                self.out.step_reserved(&mut range, &mut low, &mut bits, p[2], false);
+                self.out.step_flag_reserved(&mut range, &mut low, &mut bits, v < 0);
+                ctx = 1;
+                continue;
+            }
+            self.out.step_reserved(&mut range, &mut low, &mut bits, p[2], true);
+            if n <= 4 {
+                self.out.step_reserved(&mut range, &mut low, &mut bits, p[3], false);
+                if n == 2 {
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[4], false);
+                } else {
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[4], true);
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[5], n == 4);
+                }
+            } else {
+                self.out.step_reserved(&mut range, &mut low, &mut bits, p[3], true);
+                let cat = if n < 11 {
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[6], false);
+                    let c = usize::from(n >= 7);
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[7], c != 0);
+                    c
+                } else if n < 35 {
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[6], true);
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[8], false);
+                    let c = usize::from(n >= 19);
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[9], c != 0);
+                    2 + c
+                } else {
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[6], true);
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[8], true);
+                    let c = usize::from(n >= 67);
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, p[10], c != 0);
+                    4 + c
+                };
+                let extra = EXTRA[cat];
+                let value = n - BASE[cat];
+                for (k, &ep) in extra.iter().rev().enumerate().rev() {
+                    self.out.step_reserved(&mut range, &mut low, &mut bits, ep, value & (1 << k) != 0);
+                }
+            }
+            self.out.step_flag_reserved(&mut range, &mut low, &mut bits, v < 0);
+            ctx = 2;
+        }
+        if end < 16 {
+            self.out.step_reserved(&mut range, &mut low, &mut bits, plane_probs[BAND[end]][ctx][0], false);
+        }
+        (range, low, bits)
+    }
+
+    #[cfg(test)]
+    fn block(&mut self, plane: usize, ctx: usize, coeff: &Levels) -> Result<u8, Error> {
+        self.out.reserve(288)?;
+        let mut state = self.state();
         let start = usize::from(plane == 0);
         let mut end = 0;
         for i in (start..16).rev() {
@@ -562,95 +716,35 @@ impl Tokens for TokenWriter {
                 break;
             }
         }
-        let (mut range, mut low, mut bits) = (self.out.range, self.out.low, self.out.bits);
-        let plane_probs = &self.probs[plane];
-        if end == 0 {
-            self.out.step(&mut range, &mut low, &mut bits, plane_probs[BAND[start]][ctx][0], false)?;
-            (self.out.range, self.out.low, self.out.bits) = (range, low, bits);
-            return Ok(0);
-        }
-        // A zero coefficient suppresses the next end-of-block decision.
-        // Emit the single terminating zero bit after the last nonzero value.
-        let mut skip = false;
-        for i in start..end {
-            let v = i32::from(coeff[ZIGZAG[i]]);
-            let p = &plane_probs[BAND[i]][ctx];
-            if !skip {
-                self.out.step(&mut range, &mut low, &mut bits, p[0], true)?;
+        let nz = if end == 0 {
+            state = self.block_empty_in(state, plane, ctx);
+            0
+        } else {
+            let mut zz = [0i16; 16];
+            for i in start..end {
+                zz[i - start] = coeff[ZIGZAG[i]];
             }
-            if v == 0 {
-                self.out.step(&mut range, &mut low, &mut bits, p[1], false)?;
-                skip = true;
-                ctx = 0;
-                continue;
-            }
-            skip = false;
-            self.out.step(&mut range, &mut low, &mut bits, p[1], true)?;
-            let n = v.abs();
-            if n == 1 {
-                self.out.step(&mut range, &mut low, &mut bits, p[2], false)?;
-                self.out.step_flag(&mut range, &mut low, &mut bits, v < 0)?;
-                ctx = 1;
-                continue;
-            }
-            self.out.step(&mut range, &mut low, &mut bits, p[2], true)?;
-            if n <= 4 {
-                self.out.step(&mut range, &mut low, &mut bits, p[3], false)?;
-                if n == 2 {
-                    self.out.step(&mut range, &mut low, &mut bits, p[4], false)?;
-                } else {
-                    self.out.step(&mut range, &mut low, &mut bits, p[4], true)?;
-                    self.out.step(&mut range, &mut low, &mut bits, p[5], n == 4)?;
-                }
-            } else {
-                self.out.step(&mut range, &mut low, &mut bits, p[3], true)?;
-                let cat = if n < 11 {
-                    self.out.step(&mut range, &mut low, &mut bits, p[6], false)?;
-                    let c = usize::from(n >= 7);
-                    self.out.step(&mut range, &mut low, &mut bits, p[7], c != 0)?;
-                    c
-                } else if n < 35 {
-                    self.out.step(&mut range, &mut low, &mut bits, p[6], true)?;
-                    self.out.step(&mut range, &mut low, &mut bits, p[8], false)?;
-                    let c = usize::from(n >= 19);
-                    self.out.step(&mut range, &mut low, &mut bits, p[9], c != 0)?;
-                    2 + c
-                } else {
-                    self.out.step(&mut range, &mut low, &mut bits, p[6], true)?;
-                    self.out.step(&mut range, &mut low, &mut bits, p[8], true)?;
-                    let c = usize::from(n >= 67);
-                    self.out.step(&mut range, &mut low, &mut bits, p[10], c != 0)?;
-                    4 + c
-                };
-                let extra = EXTRA[cat];
-                let value = n - BASE[cat];
-                for (k, &ep) in extra.iter().rev().enumerate().rev() {
-                    self.out.step(&mut range, &mut low, &mut bits, ep, value & (1 << k) != 0)?;
-                }
-            }
-            self.out.step_flag(&mut range, &mut low, &mut bits, v < 0)?;
-            ctx = 2;
-        }
-        if end < 16 {
-            self.out.step(&mut range, &mut low, &mut bits, plane_probs[BAND[end]][ctx][0], false)?;
-        }
-        (self.out.range, self.out.low, self.out.bits) = (range, low, bits);
-        Ok(1)
+            state = self.block_zigzag_in(state, plane, ctx, &zz[..end - start], end);
+            1
+        };
+        self.set_state(state);
+        Ok(nz)
     }
 }
 
 /// How often each decision was false and true.
 pub(super) struct Counts([[[[[u32; 2]; 11]; 3]; 8]; 4]);
 
-impl Tokens for Counts {
+impl Counts {
     #[inline]
-    fn block_empty(&mut self, plane: usize, ctx: usize) -> Result<u8, Error> {
+    pub fn block_empty(&mut self, plane: usize, ctx: usize) {
         let start = usize::from(plane == 0);
         self.0[plane][BAND[start]][ctx][0][0] += 1;
-        Ok(0)
     }
 
-    fn block(&mut self, plane: usize, mut ctx: usize, coeff: &Levels) -> Result<u8, Error> {
+    /// Count decisions for a block, copying its `start..end` zigzag coefficients into `dst`,
+    /// and return its 1-based zigzag end (0 if all zero).
+    pub fn block_into(&mut self, plane: usize, mut ctx: usize, coeff: &Levels, dst: &mut [i16]) -> usize {
         let start = usize::from(plane == 0);
         let mut end = 0;
         for i in (start..16).rev() {
@@ -662,11 +756,13 @@ impl Tokens for Counts {
         let plane_counts = &mut self.0[plane];
         if end == 0 {
             plane_counts[BAND[start]][ctx][0][0] += 1;
-            return Ok(0);
+            return 0;
         }
         let mut skip = false;
         for i in start..end {
-            let v = i32::from(coeff[ZIGZAG[i]]);
+            let raw = coeff[ZIGZAG[i]];
+            dst[i - start] = raw;
+            let v = i32::from(raw);
             let c = &mut plane_counts[BAND[i]][ctx];
             if !skip {
                 c[0][1] += 1;
@@ -714,7 +810,7 @@ impl Tokens for Counts {
         if end < 16 {
             plane_counts[BAND[end]][ctx][0][0] += 1;
         }
-        Ok(1)
+        end
     }
 }
 
