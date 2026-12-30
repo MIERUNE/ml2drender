@@ -972,6 +972,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn predictor_selection_for_map_tiles() {
+        let mut pixels = Vec::new();
+        for y in 0..64u8 {
+            for x in 0..64u8 {
+                pixels.push([x, y, x + y, 255]);
+            }
+        }
+        assert!(should_use_predictor(&pixels, 64, 64));
+
+        // Quantizing the gradient to a few land-cover colors creates long flat runs.
+        for p in &mut pixels {
+            *p = [p[0] & 0x30, p[1] & 0x30, 0, 255];
+        }
+        assert!(!should_use_predictor(&pixels, 64, 64));
+
+        // Frequent color changes alone do not justify prediction on noisy imagery.
+        let mut seed = 1u32;
+        for p in &mut pixels {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [_, r, g, b] = seed.to_le_bytes();
+            *p = [r, g, b, 255];
+        }
+        assert!(!should_use_predictor(&pixels, 64, 64));
+    }
+
+    #[test]
     fn simd_matches_scalar_for_all_modes_and_widths() {
         let mut seed = 0x51a7_9b13u32;
         let mut next = || {

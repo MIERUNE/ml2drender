@@ -50,6 +50,12 @@ cargo build --locked -p ml2d-webp --profile wasm --target wasm32-unknown-unknown
 node tests/wasm/run.ts
 ```
 
-The native tests compare lossy output with `image-webp`. Checked-in synthetic fixtures from cwebp and dwebp 1.6.0 exercise independent implementations, including compressed alpha. Neither tool is needed to run the tests.
+The native tests compare lossy output with `image-webp` and check lossless interoperability in both directions. Generated cases cover color runs near the 4,096-copy boundary, transparent pixels, gradients and truncated files. Checked-in synthetic fixtures from cwebp and dwebp 1.6.0 exercise independent implementations, including compressed alpha. Neither tool is needed to run the tests.
 
 Tests decode with the dev dependency `image-webp`. Version 0.2.4 reads a 16,384-pixel dimension as zero, so the boundary test checks the header and the local decoder.
+
+The WebP fuzz target uses the crate's VP8 and VP8L fixtures plus synthetic RGBA pixels and color runs. From the repository root, set `LIBFUZZER` to the path of the LLVM libFuzzer runtime archive and run the same check as pull request CI.
+
+```sh
+FUZZ_TARGET=webp node scripts/fuzz.ts -seed=1 -runs=100000
+```
