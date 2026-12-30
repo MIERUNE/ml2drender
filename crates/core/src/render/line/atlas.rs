@@ -57,7 +57,7 @@ fn dash_ranges(dasharray: &[f64], stretch: f64) -> Vec<DashRange> {
     ranges
 }
 
-pub(super) fn make_dash(dasharray: &[f64], round: bool) -> Dash {
+pub(in crate::render) fn make_dash(dasharray: &[f64], round: bool) -> Dash {
     let n = if round { 7 } else { 0 };
     let length: f64 = dasharray.iter().sum();
     let w = LINE_ATLAS_WIDTH;
@@ -134,6 +134,62 @@ impl Dash {
     pub(in crate::render) fn coverage(&self, phase: f32, across: f32, gamma: f32) -> f32 {
         let sdf = self.sample(phase, self.n as f32 * (1.0 - across));
         raster::smoothstep(0.5 - gamma, 0.5 + gamma, sdf)
+    }
+
+    /// `coverage` in four lanes, bit for bit, for `|phase| < 4e6` and `across` in -1..=1.
+    #[cfg(simd)]
+    #[inline(always)]
+    pub(in crate::render) fn coverage4(
+        &self,
+        phase: crate::render::v128::v128,
+        across: crate::render::v128::v128,
+        gamma: f32,
+    ) -> crate::render::v128::v128 {
+        use crate::render::v128::*;
+        let one = f32x4_splat(1.0);
+        let tx = f32x4_sub(f32x4_mul(phase, f32x4_splat(LINE_ATLAS_WIDTH as f32)), f32x4_splat(0.5));
+        let x0 = f32x4_floor(tx);
+        let fx = f32x4_sub(tx, x0);
+        let gx = f32x4_sub(one, fx);
+        let idx = v128_and(i32x4_trunc_sat_f32x4(x0), u32x4_splat((LINE_ATLAS_WIDTH - 1) as u32));
+        let columns = [
+            u32x4_extract_lane::<0>(idx) as usize,
+            u32x4_extract_lane::<1>(idx) as usize,
+            u32x4_extract_lane::<2>(idx) as usize,
+            u32x4_extract_lane::<3>(idx) as usize,
+        ];
+        let row = |y: [usize; 4]| {
+            let pair = |k: usize| {
+                let (row, a) = (&self.rows[y[k]], columns[k]);
+                u32::from(row[a]) | u32::from(row[a + 1]) << 8
+            };
+            let pairs = u32x4(pair(0), pair(1), pair(2), pair(3));
+            let left = f32x4_convert_u32x4(v128_and(pairs, u32x4_splat(0xff)));
+            let right = f32x4_convert_u32x4(u32x4_shr(pairs, 8));
+            f32x4_add(f32x4_mul(left, gx), f32x4_mul(right, fx))
+        };
+        let value = if self.n == 0 {
+            row([0; 4])
+        } else {
+            let r = f32x4_mul(f32x4_splat(self.n as f32), f32x4_sub(one, across));
+            let last = 2 * self.n;
+            let r = f32x4_pmin(f32x4_pmax(r, f32x4_splat(0.0)), f32x4_splat(last as f32));
+            let y0 = i32x4_trunc_sat_f32x4(r);
+            let fy = f32x4_sub(r, f32x4_convert_i32x4(y0));
+            let y0 = [
+                u32x4_extract_lane::<0>(y0) as usize,
+                u32x4_extract_lane::<1>(y0) as usize,
+                u32x4_extract_lane::<2>(y0) as usize,
+                u32x4_extract_lane::<3>(y0) as usize,
+            ];
+            let y1 = y0.map(|y| (y + 1).min(last));
+            f32x4_add(f32x4_mul(row(y0), f32x4_sub(one, fy)), f32x4_mul(row(y1), fy))
+        };
+        let sdf = f32x4_div(value, f32x4_splat(255.0));
+        let (e0, e1) = (0.5 - gamma, 0.5 + gamma);
+        let t = f32x4_div(f32x4_sub(sdf, f32x4_splat(e0)), f32x4_splat(e1 - e0));
+        let t = f32x4_clamp01(t, f32x4_splat(0.0), one);
+        f32x4_mul(f32x4_mul(t, t), f32x4_sub(f32x4_splat(3.0), f32x4_mul(f32x4_splat(2.0), t)))
     }
 
     #[inline]

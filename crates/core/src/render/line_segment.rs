@@ -393,8 +393,50 @@ impl Blender {
     }
 }
 
+/// Vector constants of `shade_span4`.
+#[cfg(simd)]
+struct Paint4 {
+    outset: super::v128::v128,
+    outset_sq: super::v128::v128,
+    inner_r: super::v128::v128,
+    inv_blur: super::v128::v128,
+    one: super::v128::v128,
+    bias: super::v128::v128,
+    low_byte: super::v128::v128,
+    lanes: super::v128::v128,
+    c255: [super::v128::v128; 4],
+    ca: super::v128::v128,
+    solid: Option<super::v128::v128>,
+}
+
+#[cfg(simd)]
+impl Paint4 {
+    /// None if blending could leave the range of a byte.
+    fn new(c: Rgba, outset: f64, blur: f64) -> Option<Self> {
+        use super::v128::*;
+        if !c.iter().all(|v| (0.0..=1.0).contains(v)) {
+            return None;
+        }
+        Some(Self {
+            outset: f32x4_splat(outset as f32),
+            outset_sq: f32x4_splat((outset * outset) as f32),
+            inner_r: f32x4_splat((outset - blur) as f32),
+            inv_blur: f32x4_splat((1.0 / blur) as f32),
+            one: f32x4_splat(1.0),
+            bias: f32x4_splat(0.5_f32.next_down()),
+            low_byte: u32x4_splat(0xff),
+            lanes: u32x4(0, 1, 2, 3),
+            c255: c.map(|v| f32x4_splat(v * 255.0)),
+            ca: f32x4_splat(c[3]),
+            solid: raster::opaque_pixel(c).map(|px| u32x4_splat(u32::from_le_bytes(px))),
+        })
+    }
+}
+
 /// Parameters shared by all segments of one feature.
 struct SegPaint {
+    #[cfg(simd)]
+    four: Option<Paint4>,
     color: Rgba,
     stable: bool,
     outset: f64,
@@ -427,6 +469,8 @@ impl PathPainter {
         stable: bool,
     ) -> Self {
         let paint = SegPaint {
+            #[cfg(simd)]
+            four: Paint4::new(c, outset_px, blur_px),
             color: c,
             stable,
             outset: outset_px,
@@ -895,66 +939,118 @@ fn clip_half_plane(
     if keep_left { (rx0, lo) } else { (lo, rx1) }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A row of a segment for `shade_span4`.
+#[cfg(simd)]
+struct Row4<'a> {
+    y: usize,
+    x: [usize; 2],
+    mask: Option<&'a Mask>,
+    /// The first pixel's distance to the right of the segment, along it from its start, and along it
+    /// from its end, with the steps from pixel to pixel.
+    from: [f32; 3],
+    step: [f32; 2],
+    /// Computes the same distances from the position of each pixel instead of adding up steps.
+    exact: Option<&'a dyn Fn(usize) -> [f32; 3]>,
+    /// Set where the row reaches past an end that is not flat, or is dashed.
+    ends: Option<[EndShape; 2]>,
+    dash: Option<(DashPaint<'a>, f64, f64, f64)>,
+}
+
+/// Shade a row four pixels at a time. Each lane repeats the scalar operations below in
+/// the same order, so the picture is the same bit for bit. The last lanes can lie past the row and
+/// keep their pixels.
+///
+/// Rows of thin lines are only a few pixels long and change between gap, fringe and core at places that
+/// are hard to predict, so branches for each pixel cost more than the arithmetic.
+///
+/// `PLAIN` rows have no mask, exact positions, ends or dashes. Most rows are plain and too short to pay
+/// for testing that again at every step.
+#[cfg(simd)]
 #[inline(always)]
-fn shade_body_span<const CULL: bool>(
-    row_px: &mut [[u8; 4]],
-    row_occ: &[u8],
-    layer: u8,
-    px_mask: Option<&Mask>,
-    rx0: usize,
-    yu: usize,
-    mut perp: f32,
-    p_step: f32,
-    paint: &SegPaint,
-) {
-    let outset_f = paint.outset_f;
-    let inner_r = paint.inner_r;
-    let inv_blur = paint.inv_blur;
-    let opaque_px = paint.opaque_px;
-    let blender = &paint.blender;
-
-    if let Some(m) = px_mask {
-        for (k, px) in row_px.iter_mut().enumerate() {
-            let dist = perp.abs();
-            perp += p_step;
-            if dist < outset_f && (!CULL || row_occ[k] <= layer) && m.get(rx0 + k, yu) {
-                if dist <= inner_r {
-                    *px = match opaque_px {
-                        Some(solid) => solid,
-                        None => blender.blend(*px, 1.0),
-                    };
-                } else {
-                    let alpha = ((outset_f - dist) * inv_blur).min(1.0);
-                    *px = blender.blend(*px, alpha);
-                }
+fn shade_span4<const CULL: bool, const PLAIN: bool>(target: &mut Target, row: Row4<'_>, paint: &Paint4) {
+    use super::v128::*;
+    let four = |v: &mut f32, step: f32| {
+        let v1 = *v + step;
+        let v2 = v1 + step;
+        let v3 = v2 + step;
+        let lanes = [*v, v1, v2, v3];
+        *v = v3 + step;
+        lanes
+    };
+    let vector = |[a, b, c, d]: [f32; 4]| f32x4(a, b, c, d);
+    let [mut perp, mut along_a, mut along_b] = row.from;
+    let base = row.y * target.w;
+    let [mut x, to] = row.x;
+    while x < to {
+        let i = base + x;
+        let exact = row.exact.filter(|_| !PLAIN).map(|at| [at(x), at(x + 1), at(x + 2), at(x + 3)]);
+        let p = vector(exact.map_or_else(|| four(&mut perp, row.step[0]), |e| e.map(|v| v[0])));
+        let mut dist = f32x4_abs(p);
+        let mut dash_alpha = None;
+        if !PLAIN && let Some(shapes) = row.ends {
+            let along = exact.map_or_else(|| four(&mut along_a, row.step[1]), |e| e.map(|v| v[1]));
+            let past_end = exact.map_or_else(|| four(&mut along_b, row.step[1]), |e| e.map(|v| v[2]));
+            let (aa, ab, zero) = (vector(along), vector(past_end), f32x4_splat(0.0));
+            // Past the start wins over past the end.
+            for (d, past, shape) in [(ab, f32x4_gt(ab, zero), shapes[1]), (aa, f32x4_lt(aa, zero), shapes[0])] {
+                let shaped = match shape {
+                    EndShape::Flat => f32x4_abs(p),
+                    EndShape::Round => {
+                        let d2 = f32x4_add(f32x4_mul(d, d), f32x4_mul(p, p));
+                        // Set all bits (NaN, which draws nothing) from the squared radius on.
+                        v128_or(f32x4_sqrt(d2), f32x4_ge(d2, paint.outset_sq))
+                    }
+                    EndShape::Bevel { slope } => f32x4_add(f32x4_abs(p), f32x4_mul(f32x4_abs(d), f32x4_splat(slope))),
+                };
+                dist = v128_bitselect(shaped, dist, past);
+            }
+            if let Some((dash, start, slope, length)) = row.dash {
+                let phase = along.map(|aa| ((start + slope * f64::from(aa).clamp(0.0, length)) * dash.scale) as f32);
+                let across = f32x4_pmin(f32x4_pmax(f32x4_div(p, paint.outset), f32x4_neg(paint.one)), paint.one);
+                dash_alpha = Some(dash.texture.coverage4(vector(phase), across, dash.gamma));
             }
         }
-        return;
-    }
-
-    if let Some(solid) = opaque_px {
-        for (k, px) in row_px.iter_mut().enumerate() {
-            let dist = perp.abs();
-            perp += p_step;
-            if dist < outset_f && (!CULL || row_occ[k] <= layer) {
-                if dist <= inner_r {
-                    *px = solid;
-                } else {
-                    let alpha = ((outset_f - dist) * inv_blur).min(1.0);
-                    *px = blender.blend(*px, alpha);
-                }
-            }
+        let mut draw = f32x4_lt(dist, paint.outset);
+        let core = f32x4_le(dist, paint.inner_r);
+        if CULL {
+            draw = v128_and(draw, u32x4_le(super::x4::occlusion4(target, i), u32x4_splat(u32::from(target.layer))));
         }
-    } else {
-        for (k, px) in row_px.iter_mut().enumerate() {
-            let dist = perp.abs();
-            perp += p_step;
-            if dist < outset_f && (!CULL || row_occ[k] <= layer) {
-                let alpha = if dist <= inner_r { 1.0 } else { ((outset_f - dist) * inv_blur).min(1.0) };
-                *px = blender.blend(*px, alpha);
-            }
+        if !PLAIN && let Some(m) = row.mask {
+            let lane = |k: usize| if x + k < to && m.get(x + k, row.y) { u32::MAX } else { 0 };
+            draw = v128_and(draw, u32x4(lane(0), lane(1), lane(2), lane(3)));
         }
+        let quad = target.px[i..i + 4].as_mut_ptr() as *mut v128;
+        if let Some(solid) = paint.solid
+            && dash_alpha.is_none()
+            && x + 4 <= to
+            && u32x4_all_true(v128_and(core, draw))
+        {
+            // SAFETY: `quad` points to four pixels.
+            unsafe { v128_store(quad, solid) };
+            x += 4;
+            continue;
+        }
+        if x + 4 > to {
+            draw = v128_and(draw, u32x4_gt(u32x4_splat((to - x) as u32), paint.lanes));
+        }
+        let mut alpha = f32x4_pmin(f32x4_mul(f32x4_sub(paint.outset, dist), paint.inv_blur), paint.one);
+        alpha = match dash_alpha {
+            Some(coverage) => f32x4_mul(coverage, alpha),
+            None => v128_bitselect(paint.one, alpha, core),
+        };
+        // SAFETY: as above.
+        let dest = unsafe { v128_load(quad) };
+        let inv = f32x4_sub(paint.one, f32x4_mul(paint.ca, alpha));
+        let channel = |shift: u32, color: v128| {
+            let d = f32x4_convert_u32x4(v128_and(u32x4_shr(dest, shift), paint.low_byte));
+            let v = f32x4_add(f32x4_mul(color, alpha), f32x4_mul(d, inv));
+            u32x4_shl(i32x4_trunc_sat_f32x4(f32x4_add(v, paint.bias)), shift)
+        };
+        let [r, g, b, a] = paint.c255;
+        let mixed = v128_or(v128_or(channel(0, r), channel(8, g)), v128_or(channel(16, b), channel(24, a)));
+        // SAFETY: as above.
+        unsafe { v128_store(quad, v128_bitselect(mixed, dest, draw)) };
+        x += 4;
     }
 }
 
@@ -1013,7 +1109,10 @@ fn rasterize_segment<const CULL: bool>(
     let mut cx_mid = if steep { a[0] + (y0 as f64 + 0.5 - a[1]) * slope_x } else { 0.0 };
     let p_step = nx as f32;
     let u_step = ux as f32;
-    let flat_both = matches!(start.shape, EndShape::Flat) && matches!(end.shape, EndShape::Flat);
+    // `Dash::coverage4` finds its texels with 32-bit integers.
+    #[cfg(simd)]
+    let small_phase = pattern
+        .is_none_or(|(dash, from, slope, length)| from.abs().max((from + slope * length).abs()) * dash.scale < 4e6);
 
     for y in y0..y1 {
         let cy = y as f64 + 0.5;
@@ -1063,27 +1162,46 @@ fn rasterize_segment<const CULL: bool>(
         let row_base = y * w;
         let start_idx = row_base + rx0;
         let end_idx = row_base + rx1;
-        let row_px = &mut target.px[start_idx..end_idx];
-        let row_occ: &[u8] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
         let cx0 = rx0 as f64 + 0.5;
         let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
-
-        if !paint.stable && flat_both && pattern.is_none() {
-            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, y, perp0, p_step, paint);
-            continue;
-        }
-
-        // Check whether this row actually reaches past a non-flat endpoint.
         let aa0 = ((cx0 - a[0]) * ux + (cy - a[1]) * uy) as f32;
         let ab0 = ((cx0 - b[0]) * ux + (cy - b[1]) * uy) as f32;
-        let span_dx = (rx1 - 1 - rx0) as f32 * u_step;
-        let need_start = !matches!(start.shape, EndShape::Flat) && (aa0 < 0.0 || aa0 + span_dx < 0.0);
-        let need_end = !matches!(end.shape, EndShape::Flat) && (ab0 > 0.0 || ab0 + span_dx > 0.0);
-
-        if !paint.stable && !need_start && !need_end && pattern.is_none() {
-            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, y, perp0, p_step, paint);
+        #[cfg(simd)]
+        if small_phase
+            && let Some(four) = &paint.four
+            && start_idx + (rx1 - rx0).next_multiple_of(4) <= target.px.len()
+        {
+            // Only some rows reach past an end that is not flat.
+            let span_dx = (rx1 - 1 - rx0) as f32 * u_step;
+            let past_start = !matches!(start.shape, EndShape::Flat) && (aa0 < 0.0 || aa0 + span_dx < 0.0);
+            let past_end = !matches!(end.shape, EndShape::Flat) && (ab0 > 0.0 || ab0 + span_dx > 0.0);
+            let exact = |x: usize| {
+                let cx = cx0 + (x - rx0) as f64;
+                [
+                    ((cx - a[0]) * nx + (cy - a[1]) * ny) as f32,
+                    ((cx - a[0]) * ux + (cy - a[1]) * uy) as f32,
+                    ((cx - b[0]) * ux + (cy - b[1]) * uy) as f32,
+                ]
+            };
+            let row = Row4 {
+                y,
+                x: [rx0, rx1],
+                mask: px_mask,
+                from: [perp0, aa0, ab0],
+                step: [p_step, u_step],
+                exact: paint.stable.then_some(&exact),
+                ends: (paint.stable || past_start || past_end || pattern.is_some()).then_some([start.shape, end.shape]),
+                dash: pattern,
+            };
+            if row.mask.is_none() && row.exact.is_none() && row.ends.is_none() {
+                shade_span4::<CULL, true>(target, row, four);
+            } else {
+                shade_span4::<CULL, false>(target, row, four);
+            }
             continue;
         }
+        let row_px = &mut target.px[start_idx..end_idx];
+        let row_occ: &[u8] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
 
         let mut perp = perp0;
         let mut along_a = aa0;
@@ -1156,6 +1274,63 @@ fn rasterize_segment<const CULL: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `shade_span4` must repeat the scalar loop below it bit for bit.
+    #[cfg(simd)]
+    #[test]
+    fn four_pixels_at_once_match_one_at_a_time() {
+        let mut seed = 7u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(seed >> 8) / f64::from(1 << 24)
+        };
+        const SIZE: usize = 48;
+        let dashes =
+            [([2.0, 1.5], false), ([0.0, 2.0], true)].map(|(d, round)| super::super::line::make_dash(&d, round));
+        for case in 0..600 {
+            let join = [Join::Miter, Join::Bevel, Join::Round][case % 3];
+            let cap = [Cap::Butt, Cap::Square, Cap::Round][case / 3 % 3];
+            let layout = ThinLayout { cap, join, miter_limit: 2.0, round_limit: 1.05 };
+            let a = if case % 2 == 0 { 1.0 } else { random() as f32 };
+            let color = [random() as f32 * a, random() as f32 * a, random() as f32 * a, a];
+            let blur = 1.0 + random();
+            let shift = Shift { by: 0.0, axis: [1.0, 0.0], corner: 15.0 };
+            let outset = blur * 0.5 + random() * 4.0;
+            let mut painter = PathPainter::new([0, 0, SIZE, SIZE], layout, color, outset, blur, shift, case % 5 == 0);
+            let dash = (case % 4 == 0).then(|| DashPaint {
+                texture: &dashes[case / 4 % 2],
+                gamma: random() as f32 * 0.5 + 0.01,
+                scale: 0.05 + random(),
+            });
+            let mut scratch = Scratch::default();
+            let mut at = 0.0;
+            for _ in 0..6 {
+                // Some points lie outside, and the last row and column take part.
+                scratch.push_dash([random() * 60.0 - 6.0, random() * 60.0 - 6.0], at);
+                at += random() * 40.0;
+            }
+            // One pixel in three is outside.
+            let mask = &Mask::from_owners(SIZE, SIZE, 2, (0..SIZE * SIZE).map(|i| u32::from(i % 3 == 0)))[0];
+            let masked = case % 7 == 0;
+            let layer = (random() * 3.0) as u8;
+            let background: Vec<_> = (0..SIZE * SIZE).map(|_| (random() * 4e9) as u32).collect();
+            let draw = |painter: &PathPainter, scratch: &mut Scratch| {
+                let px = background.iter().map(|v| v.to_le_bytes()).collect();
+                let mut target = Target::from_pixels(SIZE, SIZE, px);
+                if case % 3 == 1 {
+                    target.occ = background.iter().map(|v| (v >> 13) as u8 & 3).collect();
+                    target.cull = true;
+                    target.layer = layer;
+                }
+                painter.draw_path(&mut target, masked.then_some(mask), false, scratch, dash);
+                target.px
+            };
+            assert!(painter.paint.four.is_some());
+            let four = draw(&painter, &mut scratch);
+            painter.paint.four = None;
+            assert!(four == draw(&painter, &mut scratch), "case {case}");
+        }
+    }
 
     #[test]
     fn dash_restart_keeps_both_distances_at_one_vertex() {

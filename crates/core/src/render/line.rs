@@ -11,9 +11,11 @@ mod tile;
 mod warped;
 
 pub(super) use atlas::Dash;
-use atlas::{DashEntry, Gradient};
 #[cfg(test)]
-use atlas::{LINE_ATLAS_WIDTH, make_dash};
+use atlas::LINE_ATLAS_WIDTH;
+#[cfg(test)]
+pub(super) use atlas::make_dash;
+use atlas::{DashEntry, Gradient};
 use strip::StripPainter;
 use style::{LinePaint, LineStyle, PAINT_KEYS};
 #[cfg(test)]
