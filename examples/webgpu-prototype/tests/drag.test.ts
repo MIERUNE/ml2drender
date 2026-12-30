@@ -38,16 +38,27 @@ function same(d: { pixels: number; max: number; hits: boolean }, edge = 40) {
 }
 
 // Enough parcels for tiles to be patched, in source order. Sorted ones are always built again.
-for (const [count, sorted] of [[8000, false], [8000, true], [500, false]] as const) test(`a drag among ${count}${sorted ? ' sorted' : ''} parcels uploads one and matches the CPU`, async t => {
-  const [first, ...edits] = await run('drag', count, sorted);
+for (const [count, sorted, layers] of [
+  [8000, false, 'fill'], [8000, true, 'fill'], [500, false, 'fill'],
+  [8000, false, 'line'], [8000, true, 'line'], [8000, false, 'both'], [500, false, 'both'],
+] as const) test(`a drag among ${count}${sorted ? ' sorted' : ''} features (${layers}) uploads one and matches the CPU`, async t => {
+  const [first, ...edits] = await run('drag', count, sorted, layers);
   t.diagnostic(await run('adapter'));
   t.diagnostic(JSON.stringify([first, ...edits]));
   same(first!);
-  assert.deepEqual([first!, ...edits].map(e => e.top.filter(id => id <= 3)), [[3, 2], [3, 2], [3], [3], [3, 2]]);
+  if (layers === 'line') assert.ok([first!, ...edits].every(e => e.corner.includes(2)), 'the corner is hit where it is');
+  else assert.deepEqual([first!, ...edits].map(e => e.top.filter(id => id <= 3)), [[3, 2], [3, 2], [3], [3], [3, 2]]);
   for (const edit of edits) {
     same(edit);
     assert.ok(edit.stale.pixels > 500, 'the edit shows');
-    assert.ok(edit.uploaded > 0 && edit.uploaded < 1000, `${edit.uploaded} of ${first!.uploaded} bytes`);
+    assert.ok(edit.uploaded > 0 && edit.uploaded < (layers === 'fill' ? 1000 : 4000), `${edit.uploaded} of ${first!.uploaded} bytes`);
+  }
+});
+
+for (const layers of ['line', 'both'] as const) test(`styles of lines match the CPU (${layers})`, async t => {
+  for (const state of await run('restyle', 1000, layers)) {
+    t.diagnostic(JSON.stringify(state));
+    same(state);
   }
 });
 
@@ -96,10 +107,22 @@ test('stages of a change', async t => {
   for (const count of [1_000, 10_000, 100_000]) {
     for (const kind of ['move', 'vertex', 'pan', 'recolor', 'palette', 'ramp', 'plain', 'hover'] as const) {
       for (const queries of [true, false]) {
-        const stages = await run('stages', count, kind, ['recolor', 'palette', 'ramp', 'plain', 'hover'].includes(kind) ? 21 : 101, queries);
+        const stages = await run('stages', count, kind, ['recolor', 'palette', 'ramp', 'plain', 'hover'].includes(kind) ? 21 : 101, queries, 'fill');
         t.diagnostic(`${count} ${kind}${queries ? '' : ' without hits'}: ${JSON.stringify(stages)}`);
       }
     }
+  }
+});
+
+const LINE_CHANGES = ['move', 'vertex', 'pan', 'hover', 'recolor', 'palette', 'ramp', 'width', 'widths', 'apart'] as const;
+for (const layers of ['line', 'both'] as const) test(`stages of a change of lines (${layers})`, async t => {
+  for (const kind of LINE_CHANGES) {
+    const repeats = ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21;
+    const stages = await run('stages', 100_000, kind, repeats, true, layers);
+    t.diagnostic(`100000 ${kind}: ${JSON.stringify(stages)}`);
+  }
+  for (const kind of ['width', 'widths'] as const) {
+    t.diagnostic(`100000 ${kind} without hits: ${JSON.stringify(await run('stages', 100_000, kind, 21, false, layers))}`);
   }
 });
 

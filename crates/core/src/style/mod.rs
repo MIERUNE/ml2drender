@@ -32,6 +32,9 @@ pub struct Layer {
     pub icon_paint_plan: PlanSlot,
     pub icon_sort_plan: PlanSlot,
     pub text_field_plan: PlanSlot,
+    /// The plans of `render::gpu::channels`.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) gpu_plans: [PlanSlot; 2],
     pub spec: ex::style::Layer,
     pub(crate) source_filter: Option<Rc<SourceFilter>>,
     pub filter_batch: Option<Rc<ex::plan::FilterGroup>>,
@@ -65,6 +68,8 @@ impl Layer {
             icon_paint_plan: Default::default(),
             icon_sort_plan: Default::default(),
             text_field_plan: Default::default(),
+            #[cfg(feature = "gpu-prototype")]
+            gpu_plans: Default::default(),
             filter_batch,
             source_filter: spec.source().and_then(|id| filters.get(id)).cloned(),
             spec,

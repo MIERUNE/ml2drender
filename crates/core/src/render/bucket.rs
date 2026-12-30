@@ -7,6 +7,7 @@ use super::densify::{Granularity, OrthoChords, PathSink, SMOOTH_BUFFER, Split, U
 use super::fill::FillBucket;
 #[cfg(test)]
 use super::line;
+use super::line::LineBucket;
 use super::raster::Mask;
 use super::rounded;
 use super::{Ctx, EXTENT};
@@ -590,7 +591,11 @@ impl TileFeatures<'_> {
 
 /// Keep a bucket whose tile had only `features` replaced, if its next use can read them again.
 pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> bool {
-    bucket.downcast_ref::<FillBucket>().is_some_and(|b| b.mark_stale(features))
+    if let Some(bucket) = bucket.downcast_ref::<FillBucket>() {
+        bucket.edits.mark_stale(features)
+    } else {
+        bucket.downcast_ref::<LineBucket>().is_some_and(|b| b.edits.mark_stale(features))
+    }
 }
 
 #[cfg(test)]

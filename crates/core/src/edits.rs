@@ -290,9 +290,15 @@ fn sync_affected_layers(
                 None
             };
             let filter_id = layer.filter_id;
+            #[cfg(feature = "gpu-prototype")]
+            let plans = crate::render::gpu::unedited_plans(layer, changes.changed_paint_properties(i));
             *layer = style::Layer::prepare(layer.index, spec.clone(), filter_batch, &style.source_filters);
             layer.filter_id = filter_id;
             layer.promote_id = promote_id;
+            #[cfg(feature = "gpu-prototype")]
+            {
+                layer.gpu_plans = plans;
+            }
         } else {
             // Peers keep their compiled plans. Only the group indices changed.
             layer.spec = spec.clone();

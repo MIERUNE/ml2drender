@@ -1,36 +1,49 @@
 import { Core, loadCore, type Frame, type View } from '../src/core.ts';
 import { Executor } from '../src/executor.ts';
-import { features, middle, replace, style, toLngLat, view, type Parcel } from '../src/scene.ts';
+import { features as parcels, middle as polygon, open, replace, style, toLngLat, view, type Layers, type Shape } from '../src/scene.ts';
 
 const wasm = await loadCore('/ml2drender_wasm.wasm');
 const gpu = async () => Executor.create(document.querySelector('canvas')!.cloneNode() as HTMLCanvasElement);
 
-/** Where the parcels and their overlaps are, and where the dragged corner was and goes. */
-const PROBES = [[170, 170], [230, 230], [255, 255], [270, 280], [310, 260], [325, 295], [380, 340], [290, 330], [350, 230], [20, 20]] as const;
+/** `line` alone draws open lines. */
+const features = (count: number, layers: Layers = 'fill'): Shape[] => layers === 'line' ? parcels(count).map(open) : parcels(count);
+const middle = (x?: number, y?: number, layers: Layers = 'fill'): Shape => layers === 'line' ? open(polygon(x, y)) : polygon(x, y);
 
-interface Difference { pixels: number; max: number; hits: boolean }
+/** Where the parcels and their overlaps are, and where the dragged corner was and goes. */
+const PROBES = [[170, 170], [230, 230], [255, 255], [270, 280], [310, 260], [325, 295], [380, 340], [290, 330], [350, 230], [20, 20],
+  [330, 300], [340, 310], [355, 235], [270, 310]] as const;
+
+type Kind = 'move' | 'vertex' | 'pan' | 'recolor' | 'palette' | 'ramp' | 'plain' | 'hover' | 'width' | 'widths' | 'apart';
+/** Pixels that differ by more than one step of a channel, and by more than eight. */
+interface Difference { pixels: number; far: number; max: number; hits: boolean }
 
 /** Compare what is on screen with a fresh CPU render of the same scene. */
-async function compare(executor: Executor, parcels: Parcel[], camera: View): Promise<Difference> {
+async function compare(executor: Executor, parcels: Shape[], camera: View, layers?: Layers): Promise<Difference> {
   executor.redraw();
   const actual = await executor.pixels();
-  const core = new Core(wasm, style(parcels), camera);
-  const fresh = core.render();
-  let pixels = 0, max = 0;
+  const core = new Core(wasm, style(parcels, false, layers), camera);
+  const result = difference(actual, executor, core.render());
+  core.free();
+  return result;
+}
+
+/** Compare pixels and hits with a render that this frees. */
+function difference(actual: Uint8Array, executor: Executor, fresh: Frame): Difference {
+  let pixels = 0, far = 0, max = 0;
   for (let i = 0; i < actual.length; i += 4) {
     const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(actual[i + k]! - fresh.bytes[i + k]!)));
     if (d > 1) pixels++;
+    if (d > 8) far++;
     max = Math.max(max, d);
   }
   const hits = PROBES.every(([x, y]) => executor.hits(x, y).join() === fresh.hits.at(x, y).join());
   fresh.hits.free();
-  core.free();
-  return { pixels, max, hits };
+  return { pixels, far, max, hits };
 }
 
-const all = (list: Parcel[], ...changed: Parcel[]) => list.map(f => changed.find(c => c.id === f.id) ?? f);
+const all = (list: Shape[], ...changed: Shape[]) => list.map(f => changed.find(c => c.id === f.id) ?? f);
 /** One parcel in the background, recognizably changed. */
-const other = (list: Parcel[]): Parcel => {
+const other = (list: Shape[]): Shape => {
   const f = list[0]!;
   const points = [[10, 10], [60, 10], [60, 60], [10, 60], [10, 10]].map(([x, y]) => toLngLat(x!, y!));
   return { ...f, geometry: { type: 'Polygon', coordinates: [points] } };
@@ -42,26 +55,27 @@ const tests = {
     return `${vendor} ${architecture}`;
   },
 
-  async drag(count: number, sorted: boolean) {
-    const scene = features(count);
-    const core = new Core(wasm, style(scene, sorted), view());
+  async drag(count: number, sorted: boolean, layers: Layers) {
+    const scene = features(count, layers);
+    const core = new Core(wasm, style(scene, sorted, layers), view());
     const executor = await gpu();
-    const steps: (Difference & { uploaded: number; stale: Difference; top: number[] })[] = [];
+    const steps: (Difference & { uploaded: number; stale: Difference; top: number[]; corner: number[] })[] = [];
     let last = scene.slice(0, -3);
-    const show = async (parcels: Parcel[]) => {
+    const show = async (parcels: Shape[], x = 330, y = 300) => {
       executor.prepare(core.gpuFrame());
       executor.present();
       const { uploaded } = executor;
-      const now = await compare(executor, parcels, view());
+      const now = await compare(executor, parcels, view(), layers);
       // A control: the previous scene must be told apart.
-      steps.push({ ...now, uploaded, stale: await compare(executor, last, view()), top: executor.hits(325, 295) });
+      steps.push({ ...now, uploaded, stale: await compare(executor, last, view(), layers), top: executor.hits(325, 295),
+        corner: executor.hits(x, y) });
       last = parcels;
     };
     await show(scene);
     for (const [x, y] of [[340, 310], [355, 235], [270, 310], [330, 300]] as const) {
-      const moved = middle(x, y);
+      const moved = middle(x, y, layers);
       core.edit([replace(moved)]);
-      await show(all(scene, moved));
+      await show(all(scene, moved), x, y);
     }
     return steps;
   },
@@ -126,34 +140,73 @@ const tests = {
     return { uploaded, panned, message, fallback, returned: await compare(executor, scene, view(37)) };
   },
 
-  /** Median milliseconds of each stage of a change, and the mean of the first two, in one tile cover with everything loaded. */
-  async stages(count: number, kind: 'move' | 'vertex' | 'pan' | 'recolor' | 'palette' | 'ramp' | 'plain' | 'hover', repeats: number, queries: boolean) {
-    const core = new Core(wasm, style(features(count)), view(), queries);
+  /** Change the paint of lines and compare every state with the CPU. */
+  async restyle(count: number, layers: Layers) {
+    const scene = features(count, layers);
+    const doc = style(scene, false, layers);
+    const core = new Core(wasm, doc, view());
     const executor = await gpu();
-    // One color for all parcels, or a second one for the hovered parcel.
-    const color = { plain: '#377eb8', hover: ['case', ['boolean', ['feature-state', 'hover'], false], '#e41a1c', '#999'] };
-    if (kind === 'plain' || kind === 'hover') {
-      core.edit([{ type: 'paint', id: 'parcels', property: 'fill-color', value: color[kind] }]);
-    }
     executor.prepare(core.gpuFrame());
     executor.present();
+    const out: (Difference & { name: string; uploaded: number })[] = [];
+    const paint = doc.layers.at(-1)!.paint as Record<string, unknown>;
+    for (const [property, value] of [
+      ['line-width', 1], ['line-width', 12], ['line-gap-width', 6], ['line-width', 4], ['line-offset', 5],
+      ['line-blur', 3], ['line-opacity', 1], ['line-gap-width', 0], ['line-blur', 0],
+      ['line-width', ['match', ['id'], 1, 2, 2, 20, 6]], ['line-width', 0],
+    ] as const) {
+      core.edit([{ type: 'paint', id: 'lines', property, value }]);
+      paint[property] = value;
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      const { uploaded } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, view());
+      out.push({ name: `${property} ${JSON.stringify(value)}`, uploaded, ...difference(actual, executor, fresh.render()) });
+      fresh.free();
+    }
+    return out;
+  },
+
+  /** Median milliseconds of each stage of a change, and the mean of the first two, in one tile cover with everything loaded. */
+  async stages(count: number, kind: Kind, repeats: number, queries: boolean, layers: Layers) {
+    const core = new Core(wasm, style(features(count, layers), false, layers), view(), queries);
+    const executor = await gpu();
+    const edit = (property: string, value: unknown) =>
+      core.edit([{ type: 'paint', id: property.startsWith('line') ? 'lines' : 'parcels', property, value }]);
+    const type = layers === 'line' ? 'line' : 'fill';
+    // One color for all features, or a second one for the hovered feature.
+    if (kind === 'plain') edit(`${type}-color`, '#377eb8');
+    if (kind === 'hover') edit(`${type}-color`, ['case', ['boolean', ['feature-state', 'hover'], false], '#e41a1c', '#999']);
+    const start = performance.now();
+    executor.prepare(core.gpuFrame());
+    const whole = +(performance.now() - start).toFixed(1);
+    executor.present();
     const first = executor.uploaded;
-    const change = {
-      move: (i: number) => core.edit([replace(middle(330 + (i % 2) * 5, 300))]),
+    const ramp = (from: unknown, to: unknown) => ['interpolate', ['linear'], ['id'], 0, from, 100_000, to];
+    const change: (i: number) => void = {
+      move: (i: number) => core.edit([replace(middle(330 + (i % 2) * 5, 300, layers))]),
       // A corner more on every other edit.
       vertex(i: number) {
-        const parcel = middle(330 + i % 5, 300);
-        if (i % 2) parcel.geometry.coordinates[0]!.splice(1, 0, toLngLat(260, 190));
+        const parcel = middle(330 + i % 5, 300, layers);
+        const { type, coordinates } = parcel.geometry;
+        if (i % 2) (type === 'Polygon' ? coordinates[0]! : coordinates).splice(1, 0, toLngLat(260, 190));
         core.edit([replace(parcel)]);
       },
       pan: (i: number) => core.setView(view(1 + i % 2)),
-      recolor: (i: number) => core.edit([{ type: 'paint', id: 'parcels', property: 'fill-opacity', value: 0.5 + (i % 2) * 0.1 }]),
-      palette: (i: number) => core.edit([{ type: 'paint', id: 'parcels', property: 'fill-color',
-        value: ['match', ['id'], 1, '#e41a1c', 2, '#377eb8', 3, '#4daf4a', i % 2 ? '#aaa' : '#999'] }]),
-      ramp: (i: number) => core.edit([{ type: 'paint', id: 'parcels', property: 'fill-color',
-        value: ['interpolate', ['linear'], ['id'], 0, i % 2 ? '#e41a1c' : '#ff7f00', 100_000, '#377eb8'] }]),
-      plain: (i: number) => core.edit([{ type: 'paint', id: 'parcels', property: 'fill-opacity', value: 0.5 + (i % 2) * 0.1 }]),
+      recolor: (i: number) => edit(`${type}-opacity`, 0.5 + (i % 2) * 0.1),
+      palette: (i: number) => edit(`${type}-color`, ['match', ['id'], 1, '#e41a1c', 2, '#377eb8', 3, '#4daf4a', i % 2 ? '#aaa' : '#999']),
+      ramp: (i: number) => edit(`${type}-color`, ramp(i % 2 ? '#e41a1c' : '#ff7f00', '#377eb8')),
+      plain: (i: number) => edit(`${type}-opacity`, 0.5 + (i % 2) * 0.1),
       hover: (i: number) => core.setStates([{ source: 'parcels', id: 1 + i % 3, state: { hover: true } }]),
+      width: (i: number) => edit('line-width', 4 + i % 2),
+      widths: (i: number) => edit('line-width', ['match', ['id'], 1, 2, 2, 8, 4 + i % 2]),
+      // The widths differ by feature, but only the color changes.
+      apart: (i: number) => {
+        if (i === 0) edit('line-width', ramp(2, 6));
+        edit('line-color', ['match', ['id'], 1, '#a00', i % 2 ? '#555' : '#666']);
+      },
     }[kind];
     const rows: number[][] = [];
     for (let i = 0; i < repeats + 3; i++) {
@@ -171,10 +224,12 @@ const tests = {
       if (i >= 3) rows.push(t.slice(1).map((v, k) => v - t[k]!));
     }
     core.free();
+    executor.destroy();
     const median = (k: number) => +rows.map(r => r[k]!).sort((a, b) => a - b)[rows.length >> 1]!.toFixed(2);
     // The clock ticks in steps of 0.1 ms, which a mean sees through.
     const mean = +(rows.reduce((sum, r) => sum + r[0]! + r[1]!, 0) / rows.length).toFixed(3);
-    return { mean, first, edit: median(0), prepare: median(1), submit: median(2), gpu: median(3), uploaded: executor.uploaded };
+    return { mean, whole, first, edit: median(0), prepare: median(1), submit: median(2), gpu: median(3), uploaded: executor.uploaded,
+      memory: wasm.memory.buffer.byteLength >> 20 };
   },
 };
 

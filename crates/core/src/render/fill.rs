@@ -9,17 +9,15 @@ use super::{
 
 mod build;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) mod changes;
+mod gpu;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) mod gpu;
+pub(crate) use gpu::gpu_fills;
 mod interior;
 mod paint;
 mod patch;
 mod tile;
 
 use interior::{BucketCaches, FillPainter, draw_polygon};
-#[cfg(feature = "gpu-prototype")]
-use paint::FeatureFill;
 use paint::{FillLayerPaint, FillPaint};
 use tile::{EdgeCache, FillTile, fill_tile};
 
@@ -42,7 +40,9 @@ pub(super) struct FillBucket {
     outline: RefCell<Vec<[u32; 2]>>,
     /// Screen-space `edge_triangles` meshes for the current camera.
     edge_cache: RefCell<EdgeCache>,
-    edits: patch::Edits,
+    pub(super) edits: super::patch::Edits,
+    /// Elements of the lazy meshes that no polygon refers to any more.
+    unused_mesh: usize,
 }
 
 /// A single simple ring is already the boundary left by cancelling the interior
@@ -560,7 +560,7 @@ fn fill_bucket_for_tile(
 /// The bucket without rounded corners, with the edits since it was last used.
 fn fill_geometry(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, step: f64, smooth: bool) -> Rc<FillBucket> {
     if let Some(bucket) = tf.cached_geometry::<FillBucket>(layer, ctx, step, smooth) {
-        if !bucket.is_stale() {
+        if !bucket.edits.is_stale() {
             return bucket;
         }
         drop(bucket);

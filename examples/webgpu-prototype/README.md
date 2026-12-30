@@ -1,6 +1,6 @@
-# WebGPU fill prototype
+# WebGPU fill and line prototype
 
-A bounded experiment that draws solid fills with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private and the CPU renderer is unchanged.
+A bounded experiment that draws solid fills and lines with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private and the CPU renderer is unchanged.
 
 ```sh
 pnpm install
@@ -15,17 +15,19 @@ pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 
 `Renderer::gpu_frame` (Cargo feature `gpu-prototype`) returns draws, the bytes that changed and a hit index. [The executor](src/executor.ts) queues prepared frames. Presenting applies their writes in order, draws the newest one and switches the hits in the same synchronous step.
 
-Each fill bucket has a revision and logs which features changed. The frame asks for the changes since the revision it last used, and reads only those features to update triangles, colors and hits. Asking does not clear the log, so a frame that fails loses nothing and several consumers can follow one bucket. A bucket that was built again has a new generation. The frame then compares a 64-bit hash for each feature and uploads those that differ.
+Each fill and line bucket has a revision and logs which features changed. The frame asks for the changes since the revision it last used, and reads only those features to update triangles, colors and hits. Asking does not clear the log, so a frame that fails loses nothing and several consumers can follow one bucket. A bucket that was built again has a new generation. The frame then compares a 64-bit hash for each feature and uploads those that differ.
 
 Each feature has a class, and each class a color. With one opacity for the layer, a `match` or `step` on a property or the ID gives the classes, and a single color is one class. A new palette or opacity then uploads a few colors. Otherwise every feature is its own class. Feature states log which features changed too, so a hover evaluates only those.
 
-The core keeps no copy of the geometry it sent, only each feature's place, hash, class and color. A feature that outgrows its place moves the tile to a new mesh, with twice the room for that feature.
+The core keeps no copy of the geometry it sent, only each feature's place, hash, classes and values. A feature that outgrows its place is appended to spare room in the same buffers, with twice the room it needs. The tile is then drawn in pieces, so that the order stays the same. After 64 such features, or without spare room, the tile moves to new buffers.
 
-It accepts an opaque background and solid fills with `fill-antialias: false` in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
+A line has two channels, each with its own classes and values: the color with its opacity, and the stroke with the width, gap, offset and blur. The vertex shader applies the stroke to the center line, so neither channel changes a vertex. An edit of one channel does not evaluate the other, because the plan of an unedited channel outlives the edit.
+
+It accepts an opaque background, solid fills with `fill-antialias: false`, and lines without a pattern, gradient or dashes, in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
 
 ## Result
 
-[The test](tests/drag.test.ts) drags the middle of three overlapping translucent parcels where four tiles meet. Each presented state was compared with a fresh CPU render. On an Apple M4 Pro no channel differed by more than one step of 255, and ordered hits matched at ten points. A comparison with the previous scene found 1,055 to 32,015 different pixels, so the check can fail. Moving a corner among 8,000 parcels uploaded 336 bytes, one parcel in each of four tiles, out of 478,932. Sorted parcels, whose buckets are always built again, uploaded as little. A pan across the same tiles uploaded no geometry. Cancelling, a rejected batch and a frame that was prepared but never shown also matched. [Core tests](../../crates/core/src/gpu/tests.rs) compare triangles, colors and hits with a new renderer after 150 random steps of edits, insertions, removals, paint changes, pans and failed frames.
+[The test](tests/drag.test.ts) drags the middle of three overlapping translucent parcels where four tiles meet. Each presented state was compared with a fresh CPU render. On an Apple M4 Pro no channel differed by more than one step of 255, and ordered hits matched at 14 points. A comparison with the previous scene found 1,055 to 32,015 different pixels, so the check can fail. Moving a corner among 8,000 parcels uploaded 336 bytes, one parcel in each of four tiles, out of 421,912. Sorted parcels, whose buckets are always built again, uploaded as little. A pan across the same tiles uploaded no geometry. Cancelling, a rejected batch and a frame that was prepared but never shown also matched. [Core tests](../../crates/core/src/gpu/tests.rs) compare triangles, colors and hits with a new renderer after 150 random steps each for fills, lines and both: edits, insertions, removals, paint changes, pans and failed frames.
 
 Milliseconds to apply a change and prepare its frame in Chrome, with hits. Each cell is the mean of 101 changes, in two alternating runs of each version. Before is commit `8eb13e43`, which built the edited tiles again and compared every feature.
 
@@ -55,9 +57,30 @@ The next table starts from commit `7e0af8ca`, which kept the geometry but evalua
 | Hover by `feature-state` * | 5.2–5.3 | 0.11–0.16 | 128 bytes |
 | A color of an `interpolate` | 5.2–5.4 | 3.1–3.5 | 921,792 bytes |
 
-The features spread over sixteen times the area of the view. After such an edit, upload and submission took less than the 0.1 ms steps of the browser clock, and the GPU was idle within about 0.6 ms. Adding a corner uploaded 5.8 MB before and 576 bytes after. The rest of a pan is the hit index: without hits it took 0.03 ms or less.
+The features spread over sixteen times the area of the view. After such an edit, upload and submission took less than the 0.1 ms steps of the browser clock, and the GPU was idle within about 0.6 ms. Adding a corner uploaded 5.8 MB before and 576 bytes after. The first corner still uploaded the whole tile at that commit, and now uploads one parcel. The rest of a pan is the hit index: without hits it took 0.03 ms or less.
 
 With 1,000 features a tile has too few to be patched, and moving a corner still takes 0.3 ms. An `interpolate` still evaluates every color, even when only the opacity changes.
+
+### Lines
+
+[The test](tests/drag.test.ts) also drags open lines, and parcels with their boundaries, whose fills and lines overlap and are translucent. It also changes the width, gap, offset, blur and opacity one after another. No channel differed from a fresh CPU render by more than two steps of 255, and no more than 12 pixels differed by two. Ordered hits matched at 14 points. The lines of this test have a large `line-miter-limit`, because the CPU draws lines of up to about 8 pixels with another method when the miter limit is 4 or less. With the default limit, translucent open lines of 5 pixels differed by more than eight steps at 71 pixels, by up to 98, and boundaries by up to 5 anywhere. The cause of the 71 pixels was not investigated.
+
+Milliseconds to apply a change and prepare its frame among 100,000 features in Chrome, with hits. Each range covers the means of three runs, each of 101 changes for the first three rows and 21 for the others. Preparing the whole scene once took 44–50 ms for the lines and 76–83 ms for the parcels with boundaries, after parsing.
+
+| Change | Lines | Uploaded | Parcels and boundaries | Uploaded |
+| --- | ---: | ---: | ---: | ---: |
+| Move a corner | 0.09–0.16 | 1,696 bytes | 0.16–0.25 | 3,152 bytes |
+| Add or remove a corner | 0.11–0.15 | 1,568 bytes | 0.23–0.26 | 3,264 bytes |
+| Hover by `feature-state` | 0.22–0.28 | 128 bytes | 0.22–0.31 | 128 bytes |
+| Opacity of a `match` | 0.11–0.15 | 256 bytes | 0.12–0.14 | 256 bytes |
+| A color of a `match` | 0.12–0.15 | 64 bytes | 0.14–0.23 | 64 bytes |
+| A color of a `match`, with widths by feature | 0.11–0.14 | 64 bytes | 0.16–0.22 | 64 bytes |
+| A color of an `interpolate` | 4.3–4.4 | 921,792 bytes | 4.4–4.6 | 921,792 bytes |
+| One width for all | 4.7–4.8 | 64 bytes | 5.3–5.5 | 64 bytes |
+| A width of a `match` | 14.1–15.0 | 921,664 bytes | 15.0–15.8 | 921,664 bytes |
+| Pan by a pixel | 4.5–4.8 | 0 | 7.2–7.7 | 0 |
+
+In the second pair of columns, the hover and the colors belong to the fill, except where the widths differ by feature. The hit index takes almost all of a pan and of a new width: without hits, one width for all took 0.09–0.17 ms and a width of a `match` 4.0–4.2 ms. A vertex that moves can change the number of triangles of a line, at a sharp or round corner. Without spare room, moving one of 400 lines uploaded 387 KB in a core test, and with it less than 3 KB.
 
 This is one machine. The numbers include neither the session, which looks for the change in the whole collection when it is not told, nor input latency and presentation. To repeat them, run the test. For the old version, check out that commit elsewhere, copy its Wasm into `public` and leave out `recolor`, which it rejects during a paint transition.
 
@@ -65,13 +88,14 @@ This is one machine. The numbers include neither the session, which looks for th
 
 | Core today | What the prototype did | Suggested next step |
 | --- | --- | --- |
-| **An edit discarded the tile's bucket.** Nothing said which features changed. | Solved for fills in source order: buckets are patched and report changes by revision. | Do the same for lines, and for sorted fills. |
-| **A paint edit discarded geometry** when colors vary by feature. | Solved for fills and lines: the bucket stays unless the edit needs other data or changes its shape. Classes avoid evaluating discrete colors again. | Keep the opacity apart from the colors, so that it does not evaluate an `interpolate`. |
-| **Hits belong to a camera.** They are stored in output pixels. | An edit replaces only its own hits. A pan indexes the view again. | Index hits when they are first asked for, as the CPU path does, or store them by tile. |
+| **An edit discarded the tile's bucket.** Nothing said which features changed. | Solved for fills and lines in source order: buckets are patched and report changes by revision. | Do the same for sorted layers, and for features that join or leave. |
+| **A paint edit discarded geometry** when colors vary by feature. | Solved for fills and lines: the bucket stays unless the edit needs other data or changes its shape. Classes avoid evaluating discrete colors again, and the stroke of a line is apart from its color. | Classify numbers like colors, so that a `match` of widths uploads a few values. Keep the opacity apart from the colors, so that it does not evaluate an `interpolate`. |
+| **Hits belong to a camera.** They are stored in output pixels. | An edit replaces only its own hits. A pan and a new width index the view again. | Index hits when they are first asked for, as the CPU path does, or store them by tile. |
 | **A frame assumes that its predecessor was consumed.** Skipping one is harmless when pixels are complete, but not when a frame is a difference. | The executor keeps every prepared frame and applies skipped ones before the next. | Put a revision on uploads and let the consumer acknowledge it, so that a lost device or a long queue leads to a full upload. |
 | **Retained buffers and prepared frames conflict.** Uploading early would redraw the old frame with new geometry while its hits stayed old. | Uploads wait until presentation. | Keep this rule in the session contract. Measure the cost of a large first upload. |
 | **Triangles are built on demand behind `RefCell`, with `usize` indices and `f64` points relative to each polygon.** | Converts the changed features to `f32` positions and `u32` indices. | Leave the CPU format alone. |
 | **Paint is evaluated while drawing.** | Keeps evaluated colors until the paint plan, or a zoom or state that it reads, changes. | Share this rule with the other layer types. |
+| **Thin lines have their own method on the CPU,** which differs from their triangles at some pixels of translucent open lines. | Compared with the triangles of the CPU. | Find the cause before comparing real styles. |
 | **Tile clipping is a pixel mask.** | Uses scissor rectangles, so a rotated view is unsupported. | Add a stencil or clip in the shader. |
 | **Fill antialiasing is a one-pixel outline drawn after the interior,** on by default. | Unsupported. | Draw outlines as lines, or accept a tolerance with multisampling. Needed before most real styles work. |
 | **Old tiles are evicted while rendering.** | Never evicts them, so a long session keeps growing. | Move eviction to frame preparation. |

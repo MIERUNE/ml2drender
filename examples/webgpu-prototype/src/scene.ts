@@ -8,6 +8,11 @@ export interface Parcel {
   properties: { key: number };
   geometry: { type: 'Polygon'; coordinates: Point[][] };
 }
+export interface Line extends Omit<Parcel, 'geometry'> { geometry: { type: 'LineString'; coordinates: Point[] } }
+export type Shape = Parcel | Line;
+
+/** Which layers draw the features. `line` alone draws open lines, and `both` draws parcels with boundaries. */
+export type Layers = 'fill' | 'line' | 'both';
 
 /** Four z12 tiles meet here. */
 const CORNER: Point = [360 / 4096, 0];
@@ -41,21 +46,34 @@ export function features(count: number): Parcel[] {
   ];
 }
 
+/** The feature without its closing segment. */
+export const open = (f: Parcel): Line =>
+  ({ ...f, geometry: { type: 'LineString', coordinates: f.geometry.coordinates[0]!.slice(0, -1) } });
+
 /** The parcels are drawn in source order, or by a sort key that gives the same order. */
-export const style = (features: Parcel[], sorted = false) => ({
+export const style = (features: Shape[], sorted = false, layers: Layers = 'fill') => ({
   version: 8,
   sources: { parcels: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
   layers: [
     { id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } },
-    {
+    ...(layers === 'line' ? [] : [{
       id: 'parcels', type: 'fill', source: 'parcels',
       layout: sorted ? { 'fill-sort-key': ['get', 'key'] } : {},
       paint: {
         'fill-antialias': false, 'fill-opacity': 0.5,
         'fill-color': ['match', ['id'], 1, '#e41a1c', 2, '#377eb8', 3, '#4daf4a', '#999'],
       },
-    },
+    }]),
+    ...(layers === 'fill' ? [] : [{
+      id: 'lines', type: 'line', source: 'parcels',
+      // The CPU draws thin lines with approximate edges, but not with such miters.
+      layout: { 'line-miter-limit': 100, ...(sorted ? { 'line-sort-key': ['get', 'key'] } : {}) },
+      paint: {
+        'line-width': 5, 'line-opacity': 0.6,
+        'line-color': ['match', ['id'], 1, '#a00', 2, '#00a', 3, '#070', '#555'],
+      },
+    }]),
   ],
 });
 
-export const replace = (...upsert: Parcel[]) => ({ type: 'update-geojson', id: 'parcels', upsert, remove: [] });
+export const replace = (...upsert: Shape[]) => ({ type: 'update-geojson', id: 'parcels', upsert, remove: [] });

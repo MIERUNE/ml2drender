@@ -1,4 +1,4 @@
-//! Edited polygons replace their old geometry in a fill bucket, and match a new renderer.
+//! Edited features replace their old geometry in fill and line buckets, and match a new renderer.
 
 use crate::{Renderer, View, cache_profile::WORK, render::BucketKey};
 use serde_json::{Value as J, json};
@@ -248,4 +248,67 @@ fn a_small_neighbor_does_not_rebuild_a_large_tile() {
         assert_eq!(WORK.take().patches, 1);
         assert!(drawn == draw(&mut open(&features, &doc(), view)));
     }
+}
+
+/// Lines of the same features: thin ones from their source points, and wide ones from triangles.
+fn line_docs() -> [J; 3] {
+    let doc = |layout: J, paint: J| {
+        json!({"layers":[{"id":"l","type":"line","source":"s","filter":["get","keep"],
+        "layout":layout,"paint":paint}]})
+    };
+    let color = json!(["match", ["get", "k"], 0, "red", 1, "lime", "blue"]);
+    [
+        doc(json!({}), json!({"line-color":color,"line-opacity":0.6})),
+        doc(
+            json!({"line-join":"round"}),
+            json!({"line-color":color,"line-opacity":0.6,"line-width":9,"line-offset":2}),
+        ),
+        doc(
+            json!({"line-join":["match",["get","k"],0,"round","miter"],"line-cap":"round"}),
+            json!({"line-color":color,"line-width":["+",2,["*",3,["get","k"]]],"line-dasharray":[2, 1]}),
+        ),
+    ]
+}
+
+#[test]
+fn an_edited_line_is_replaced_in_its_bucket() {
+    let shape = |ty: &str, coordinates: J| json!({"type":"Feature","id":8,"properties":{"k":2,"keep":true},"geometry":{"type":ty,"coordinates":coordinates}});
+    for doc in line_docs() {
+        let mut e = Editor::new(doc, view());
+        let original = e.features[8].clone();
+        let before = draw(&mut e.r).0;
+        let zigzag: Vec<_> = (0..40).map(|i| [f64::from(i) * 2. - 40., f64::from(i % 2) * 30.]).collect();
+        for edited in [
+            shape("Polygon", json!([[[-16, -26], [30, -30], [0, -10], [-16, -10], [-16, -26]]])),
+            shape("Polygon", json!([square(-20., -20., 40.), square(-8., -8., 16.)])),
+            shape("LineString", json!(zigzag)),
+            shape("MultiLineString", json!([[[0, 0], [30, 0], [0, 30]], [[-30, 5], [-5, 30]], [[7, 7], [9, 40]]])),
+            shape("LineString", json!([[0, 0], [30, 9]])),
+            original,
+        ] {
+            assert_eq!(e.edit(&[edited]), (0, 1));
+        }
+        assert!(draw(&mut e.r).0 == before);
+        // Several between two frames, and one that leaves the layer.
+        e.update(&[feature(3, json!([square(3., -30., 25.)]))]);
+        e.update(&[feature(20, json!([square(9., -30., 25.)]))]);
+        assert_eq!(e.check(), (0, 1));
+        let mut hidden = e.features[8].clone();
+        hidden["properties"]["keep"] = json!(false);
+        assert_eq!(e.edit(&[hidden]), (1, 0));
+        assert_eq!(e.edit(&[shape("Point", json!([1, 1]))]).1, 0);
+    }
+}
+
+#[test]
+fn lines_and_fills_of_an_edited_parcel_are_replaced_in_each_tile() {
+    let [lines, ..] = line_docs();
+    let mut both = doc();
+    both["layers"].as_array_mut().unwrap().push(lines["layers"][0].clone());
+    let mut e = Editor::new(both, View { center: [0., 0.], zoom: 1.5, ..view() });
+    let across = |s: f64| [feature(14, json!([square(-s / 2., -s / 2., s)]))];
+    e.edit(&across(20.));
+    assert_eq!(e.edit(&across(26.)), (0, 8));
+    e.edit(&[feature(14, json!([square(20., 20., 10.)]))]);
+    e.edit(&across(20.));
 }

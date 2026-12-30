@@ -1,8 +1,8 @@
 //! Builds a tile's `FillBucket`: joins rings to polygons, and shapes them for the projection.
 
-use super::patch::Edits;
 use super::{FillBucket, FillPolygon, bent_short_edge, folded, projected_ring_outline, triangle_outline};
 use crate::render::densify::{CheckedEdges, OrthoBend, subdivide};
+use crate::render::patch::Edits;
 use crate::render::{
     BucketPaths, CrsOffsets, Ctx, EXTENT, GeomType, Granularity, Layer, RefCell, RenderTile, Rounding, SMOOTH_BUFFER,
     Split, TileFeatures, UNPROJECTED, bent, classify_paths, point_bounds, rounded,
@@ -75,6 +75,7 @@ impl FillBucket {
             triangles: RefCell::new(triangles),
             outline: RefCell::new(outline),
             edge_cache: Default::default(),
+            unused_mesh: 0,
             edits: Edits::new(
                 per_feature
                     && meters <= 0.

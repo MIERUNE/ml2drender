@@ -1,0 +1,646 @@
+//! Prototype: the features of one tile as triangles for a GPU, in tile units.
+//!
+//! Compares revisions instead of geometry: only features that changed since the last frame are
+//! read from the CPU bucket and converted. A layer's paint is split into channels, so that an edit
+//! of one neither evaluates nor sends the others, and none of them moves a vertex.
+use super::changes::{ChangeLog, Changes, Revision};
+use super::*;
+use crate::Error;
+use crate::expression::{
+    Environment, Feature, GlobalState, Object,
+    analysis::{ColorClassification, Dependencies},
+    plan::{self, PaintColumn, PropertyPlan},
+    style::{Key, LayerType, Paint},
+};
+use crate::feature_state::FeatureStateKey;
+
+/// What a shader reads for each slot or class from one channel.
+pub(crate) type Shade = [f32; 4];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Channel {
+    /// Premultiplied, with the opacity.
+    Color,
+    /// How far a line reaches from its center, how far its gap does, its soft edge, and its offset.
+    Stroke,
+}
+
+type Keys = (Channel, &'static [Paint]);
+
+/// The paint of a layer type, by channel.
+fn channels(ty: &LayerType) -> &'static [Keys] {
+    const FILL: &[Keys] = &[(Channel::Color, &[Paint::FillOpacity, Paint::FillColor])];
+    const LINE: &[Keys] = &[
+        (Channel::Color, &[Paint::LineOpacity, Paint::LineColor]),
+        (Channel::Stroke, &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur]),
+    ];
+    match ty {
+        LayerType::Fill => FILL,
+        LayerType::Line => LINE,
+        _ => &[],
+    }
+}
+
+/// Take the plans that an edit of the paint properties `changed` leaves as they are.
+pub(crate) fn unedited_plans<'a>(
+    layer: &mut Layer,
+    changed: impl Iterator<Item = &'a str>,
+) -> [std::cell::OnceCell<Rc<PropertyPlan>>; 2] {
+    let mut plans = std::mem::take(&mut layer.gpu_plans);
+    for name in changed {
+        for (plan, (_, keys)) in plans.iter_mut().zip(channels(layer.layer_type())) {
+            if keys.iter().any(|key| key.name() == name) {
+                plan.take();
+            }
+        }
+    }
+    plans
+}
+
+/// What the values of a channel were evaluated from.
+#[derive(Clone)]
+pub(crate) enum PaintInputs {
+    /// A paint edit replaces the plan. The rest is `None` where the plan does not read it.
+    Plan {
+        plan: Rc<PropertyPlan>,
+        zoom: Option<u64>,
+        feature_state: Option<Revision>,
+        global_state: Option<Option<GlobalState>>,
+        /// Strokes are in device pixels in part.
+        pixel_ratio: u64,
+    },
+    /// Depends on something that is not tracked here.
+    Unknown,
+}
+
+impl PaintInputs {
+    fn new(plan: &Rc<PropertyPlan>, ctx: &Ctx, states: &ChangeLog<FeatureStateKey>) -> Self {
+        type D = Dependencies;
+        let reads = plan.dependencies();
+        let host = D::PITCH | D::BEARING | D::DISTANCE_FROM_CAMERA | D::AVAILABLE_IMAGES | D::SUPPORTED_SCRIPT;
+        if reads.intersects(host) {
+            return Self::Unknown;
+        }
+        Self::Plan {
+            plan: plan.clone(),
+            zoom: reads.contains(D::ZOOM).then_some(ctx.transform.zoom.to_bits()),
+            feature_state: reads.contains(D::FEATURE_STATE).then(|| states.now()),
+            global_state: reads.contains(D::GLOBAL_STATE).then(|| ctx.global_state.cloned()),
+            pixel_ratio: ctx.transform.pixel_ratio.to_bits(),
+        }
+    }
+
+    /// Whether nothing else than the feature states differs.
+    fn same_but_states(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Plan { plan: p, zoom: z, global_state: g, pixel_ratio: r, .. },
+                Self::Plan { plan, zoom, global_state, pixel_ratio, .. },
+            ) => {
+                Rc::ptr_eq(p, plan)
+                    && z == zoom
+                    && r == pixel_ratio
+                    && match (g, global_state) {
+                        (Some(a), Some(b)) => GlobalState::changed_keys(a.as_ref(), b.as_ref()).next().is_none(),
+                        (a, b) => a.is_none() && b.is_none(),
+                    }
+            }
+            _ => false,
+        }
+    }
+}
+
+/// How a slot gets its value from a palette.
+#[derive(Clone)]
+pub(crate) enum Rule {
+    /// All slots have the same one.
+    Shared,
+    Classes(Rc<ColorClassification>),
+}
+
+impl Rule {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Shared, Self::Shared) => true,
+            (Self::Classes(a), Self::Classes(b)) => a.same_classes(b),
+            _ => false,
+        }
+    }
+
+    fn class(&self, feature: &BucketFeature) -> u32 {
+        match self {
+            Self::Shared => 0,
+            Self::Classes(rule) => rule.classify(&feature.feature) as u32,
+        }
+    }
+}
+
+/// A bucket whose features become triangles. A slot is the position of a feature in the drawing order.
+pub(crate) trait Shapes {
+    /// The name of the pipeline that draws them.
+    const KIND: &'static str;
+    /// Words in a vertex. The last one starts with the slot, so that paint needs no vertex.
+    const STRIDE: usize;
+    type Scratch: Default;
+    fn slots(&self) -> usize;
+    fn feature(&self, slot: usize) -> &BucketFeature;
+    fn log(&self) -> &ChangeLog<usize>;
+    /// Append the triangles of `slot`, whose first vertex gets the index `base`.
+    fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, scratch: &mut Self::Scratch);
+}
+
+/// The slots of the features with the given `feature-state` keys.
+fn slots_of(shapes: &impl Shapes, keys: &[&str]) -> Vec<usize> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    // Most IDs are small integers, which need no string to compare.
+    const EXACT: u64 = 1 << 53;
+    let numbers: Vec<u64> =
+        keys.iter().filter_map(|key| key.parse().ok().filter(|n: &u64| *n < EXACT && n.to_string() == **key)).collect();
+    let named = |slot: &usize| {
+        let Some(id) = &shapes.feature(*slot).id else { return false };
+        match id.wire_id().filter(|n| *n < EXACT) {
+            Some(n) => numbers.contains(&n),
+            None => keys.contains(&&*id.state_key()),
+        }
+    };
+    (0..shapes.slots()).filter(named).collect()
+}
+
+/// Where a slot's vertices and indices are, and how many fit.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    pub(crate) at: [u32; 2],
+    room: [u32; 2],
+}
+
+/// Drawing a tile in more pieces than this costs more than sending it again.
+const MAX_MOVED: usize = 64;
+
+/// Where a tile's slots are in its buffers.
+#[derive(Clone)]
+pub(crate) struct Layout {
+    /// Where each slot starts, and the end of the last one. Slots can have room to spare.
+    starts: Rc<[[u32; 2]]>,
+    /// Slots that outgrew their place, and were appended to the buffers.
+    moved: std::collections::BTreeMap<usize, Place>,
+    used: [u32; 2],
+    /// The size of the buffers in vertices and indices.
+    pub(crate) capacity: [u32; 2],
+}
+
+impl Layout {
+    fn new(starts: Vec<[u32; 2]>) -> Self {
+        let used = *starts.last().expect("the end of the last slot");
+        let capacity = used.map(|n| n + n / 8 + 1024);
+        Self { starts: starts.into(), moved: Default::default(), used, capacity }
+    }
+
+    fn place(&self, slot: usize) -> Place {
+        self.moved.get(&slot).copied().unwrap_or_else(|| {
+            let (at, end) = (self.starts[slot], self.starts[slot + 1]);
+            Place { at, room: [end[0] - at[0], end[1] - at[1]] }
+        })
+    }
+
+    /// Move a slot to the end, with `room`. `None` if the tile needs new buffers.
+    fn relocate(&mut self, slot: usize, room: [u32; 2]) -> Option<Place> {
+        let end = [0, 1].map(|k| self.used[k] + room[k]);
+        if end[0] > self.capacity[0] || end[1] > self.capacity[1] {
+            return None;
+        }
+        let place = Place { at: std::mem::replace(&mut self.used, end), room };
+        self.moved.insert(slot, place);
+        (self.moved.len() <= MAX_MOVED).then_some(place)
+    }
+
+    /// The first index and the length of each piece to draw, in the order of the slots.
+    pub(crate) fn pieces(&self) -> Vec<[u32; 2]> {
+        let mut out = Vec::with_capacity(self.moved.len() * 2 + 1);
+        let mut next = 0;
+        for (&slot, place) in &self.moved {
+            out.push([next, self.starts[slot][1] - next]);
+            out.push([place.at[1], place.room[1]]);
+            next = self.starts[slot + 1][1];
+        }
+        out.push([next, self.starts.last().map_or(0, |end| end[1]) - next]);
+        out.retain(|piece| piece[1] > 0);
+        out
+    }
+}
+
+/// What the consumer holds of one tile. The geometry itself stays with the GPU.
+#[derive(Clone)]
+pub(crate) struct HeldTile {
+    pub(crate) revision: Revision,
+    pub(crate) layout: Layout,
+    /// Of each slot's geometry, to recognize it in a bucket that was built again.
+    pub(crate) hashes: Vec<u64>,
+    pub(crate) channels: Vec<HeldShades>,
+}
+
+/// What the consumer holds of a channel.
+#[derive(Clone)]
+pub(crate) struct HeldShades {
+    pub(crate) inputs: PaintInputs,
+    /// One for each slot, or for each class if there are any.
+    pub(crate) shades: Vec<Shade>,
+    /// The rule that chose a shade for each slot.
+    pub(crate) classes: Option<(Rule, Vec<u32>)>,
+}
+
+/// One feature's triangles, or a whole tile's.
+#[derive(Default)]
+pub(crate) struct Mesh {
+    /// `Shapes::STRIDE` words for each.
+    pub(crate) vertices: Vec<u32>,
+    pub(crate) indices: Vec<u32>,
+}
+
+impl Mesh {
+    /// Hash the part from `start`, whose first vertex has the index `base`.
+    fn hash(&self, start: [usize; 2], base: u32) -> u64 {
+        let mix = |h: u64, v: u64| {
+            let wide = u128::from(h ^ v) * 0x9e37_79b9_7f4a_7c15;
+            (wide as u64) ^ (wide >> 64) as u64
+        };
+        let (vertices, indices) = (&self.vertices[start[0]..], &self.indices[start[1]..]);
+        let h = mix(0x243f_6a88_85a3_08d3, (vertices.len() as u64) << 32 | indices.len() as u64);
+        let (pairs, last) = vertices.as_chunks::<2>();
+        let h = pairs.iter().fold(h, |h, v| mix(h, u64::from(v[0]) << 32 | u64::from(v[1])));
+        let h = last.iter().fold(h, |h, v| mix(h, u64::from(*v)));
+        indices.iter().fold(h, |h, i| mix(h, u64::from(i - base)))
+    }
+}
+
+/// New triangles of a slot, their place and their hash.
+pub(crate) struct Replaced {
+    pub(crate) slot: usize,
+    pub(crate) at: [u32; 2],
+    pub(crate) mesh: Mesh,
+    pub(crate) hash: u64,
+}
+
+pub(crate) enum Geometry {
+    Slots(Vec<Replaced>, Layout),
+    /// Replace everything: the mesh, the hashes and the places.
+    All(Mesh, Vec<u64>, Layout),
+}
+
+pub(crate) enum Shades {
+    Slots(Vec<(usize, Shade)>),
+    All(Vec<Shade>),
+    /// One for each class.
+    Palette(Rule, Vec<Shade>, Classes),
+}
+
+pub(crate) enum Classes {
+    /// The others keep the class that they have.
+    Slots(Vec<(usize, u32)>),
+    All(Vec<u32>),
+}
+
+pub(crate) struct TileShapes {
+    pub(crate) kind: &'static str,
+    pub(crate) stride: usize,
+    pub(crate) tile: RenderTile,
+    /// Output pixels: [left, top, right, bottom].
+    pub(crate) clip: [usize; 4],
+    /// Tile units to output pixels: `p * xy + zw`.
+    pub(crate) to_screen: [f64; 4],
+    pub(crate) revision: Revision,
+    pub(crate) geometry: Geometry,
+    pub(crate) channels: Vec<(PaintInputs, Shades)>,
+    /// The features of the source layer whose hits changed. `None` if any may have.
+    pub(crate) features: Option<Vec<usize>>,
+}
+
+/// The slots that differ. One that outgrew its place moves to one with twice the room, as an edit
+/// that added a vertex is often followed by another. `None` if the tile needs new buffers.
+fn replaced<S: Shapes>(
+    shapes: &S,
+    scratch: &mut S::Scratch,
+    held: &HeldTile,
+    slots: impl Iterator<Item = usize>,
+) -> Option<Geometry> {
+    let mut layout = held.layout.clone();
+    let mut out = Vec::new();
+    for slot in slots {
+        let mut place = layout.place(slot);
+        let mut mesh = Mesh::default();
+        shapes.add(slot, place.at[0], &mut mesh, scratch);
+        let hash = mesh.hash([0, 0], place.at[0]);
+        if hash == held.hashes[slot] {
+            continue;
+        }
+        let used = [mesh.vertices.len() / S::STRIDE, mesh.indices.len()].map(|n| n as u32);
+        if used[0] > place.room[0] || used[1] > place.room[1] {
+            let old = std::mem::replace(&mut place, layout.relocate(slot, used.map(|n| n * 2))?).at[0];
+            mesh.indices.iter_mut().for_each(|i| *i = *i - old + place.at[0]);
+        }
+        // Triangles without an area hide what is left of a larger feature.
+        mesh.indices.resize(place.room[1] as usize, place.at[0]);
+        out.push(Replaced { slot, at: place.at, mesh, hash });
+    }
+    Some(Geometry::Slots(out, layout))
+}
+
+/// Every slot. Those that had room to spare, or outgrew it, get some again.
+fn rebuilt<S: Shapes>(shapes: &S, scratch: &mut S::Scratch, held: Option<&HeldTile>) -> Geometry {
+    let count = shapes.slots();
+    let (mut mesh, mut starts) = (Mesh::default(), Vec::with_capacity(count + 1));
+    let mut hashes = Vec::with_capacity(count);
+    for slot in 0..count {
+        let start = [mesh.vertices.len() / S::STRIDE, mesh.indices.len()];
+        starts.push(start.map(|v| u32::try_from(v).expect("too many vertices in a tile")));
+        shapes.add(slot, start[0] as u32, &mut mesh, scratch);
+        hashes.push(mesh.hash([start[0] * S::STRIDE, start[1]], start[0] as u32));
+        let Some(room) = held.map(|h| h.layout.place(slot).room.map(|v| v as usize)) else { continue };
+        let used = [mesh.vertices.len() / S::STRIDE - start[0], mesh.indices.len() - start[1]];
+        let room = if used[0] > room[0] || used[1] > room[1] { used.map(|v| v * 2) } else { room };
+        mesh.vertices.resize((start[0] + room[0]) * S::STRIDE, 0);
+        mesh.indices.resize(start[1] + room[1], start[0] as u32);
+    }
+    starts.push([(mesh.vertices.len() / S::STRIDE) as u32, mesh.indices.len() as u32]);
+    Geometry::All(mesh, hashes, Layout::new(starts))
+}
+
+/// How one channel of a layer is evaluated in this frame.
+struct Painter<'a> {
+    channel: Channel,
+    pixel_ratio: f64,
+    /// `None` if all features share the values.
+    plan: Option<&'a Rc<PropertyPlan>>,
+    palette: Option<(Rule, Vec<Shade>)>,
+    /// For single features.
+    scan: Option<PaintScan<'a>>,
+    /// For whole tiles, with buffers to reuse.
+    columns: Option<plan::PaintScan<'a, 1>>,
+    numbers: [Vec<[f64; 1]>; 4],
+    colors: Vec<[[f64; 4]; 1]>,
+}
+
+/// Opacities below this show nothing.
+const MIN_OPACITY: f64 = 0.01;
+
+impl<'a> Painter<'a> {
+    fn new(
+        layer: &'a Layer,
+        ctx: &Ctx<'a>,
+        env: &Environment<'a>,
+        slot: &'a std::cell::OnceCell<Rc<PropertyPlan>>,
+        (channel, keys): Keys,
+    ) -> Self {
+        let pixel_ratio = ctx.transform.pixel_ratio;
+        let shared = keys.iter().all(|&key| layer.paint(key).is_feature_constant());
+        let plan = (!shared).then(|| slot.get_or_init(|| Rc::new(layer.property_plan(keys.iter().copied()))));
+        let constant = |key| ctx.paint(layer, key, None, &dummy_tile());
+        let palette = if shared {
+            let row: Vec<Value> = keys.iter().map(|&key| constant(key)).collect();
+            Some((Rule::Shared, vec![channel.shade(&row, pixel_ratio)]))
+        } else if channel == Channel::Color && layer.paint(keys[0]).is_feature_constant() {
+            // With one opacity for all features, their colors are those of their classes.
+            let color = layer.paint(keys[1]);
+            let rule = match ctx.global_state {
+                Some(state) => color.color_classification_with_state(state),
+                None => color.color_classification(),
+            };
+            rule.map(|rule| {
+                let opacity = num(&constant(keys[0]));
+                let shade = |c: &_| if opacity < MIN_OPACITY { [0.; 4] } else { rgba_from_color(c, opacity) };
+                let shades = rule.palette().iter().map(shade).collect();
+                (Rule::Classes(Rc::new(rule)), shades)
+            })
+        } else {
+            None
+        };
+        Self {
+            channel,
+            pixel_ratio,
+            plan,
+            palette,
+            scan: plan.map(|plan| PaintScan::new(ctx, layer, plan, env)),
+            columns: None,
+            numbers: Default::default(),
+            colors: Vec::new(),
+        }
+    }
+
+    fn one(&mut self, feature: &BucketFeature) -> Shade {
+        let scan = self.scan.as_mut().expect("shared paint has a palette");
+        self.channel.shade(scan.evaluate(feature), self.pixel_ratio)
+    }
+
+    fn all(&mut self, shapes: &impl Shapes, env: &'a Environment<'a>) -> Result<Vec<Shade>, Error> {
+        let count = shapes.slots();
+        let plan = self.plan.expect("shared paint has a palette");
+        if plan.dependencies().contains(Dependencies::GEOMETRY) {
+            return Ok((0..count).map(|slot| self.one(shapes.feature(slot))).collect());
+        }
+        let failed = |e| Error::Unsupported(format!("GPU prototype: {e}"));
+        let states = self.scan.as_ref().and_then(|s| s.states);
+        let rows = (0..count).map(|slot| {
+            let f = shapes.feature(slot);
+            let state = states.and_then(|s| s.get(f.id.as_ref()?.state_key().as_ref())).map(|s| &**s);
+            (&f.feature, state)
+        });
+        let scan = match &mut self.columns {
+            Some(scan) => scan,
+            None => self.columns.insert(plan::PaintScan::new(plan, env).map_err(failed)?),
+        };
+        let used = plan.output_count() - usize::from(self.channel == Channel::Color);
+        self.numbers[..used].iter_mut().for_each(|column| column.resize(count, [0.]));
+        match self.channel {
+            Channel::Color => {
+                self.colors.resize(count, [[0.; 4]]);
+                let [opacity, ..] = &mut self.numbers;
+                write(scan, rows, &mut [PaintColumn::Number(opacity), PaintColumn::Color(&mut self.colors)])
+                    .map_err(failed)?;
+                // The opacity applies before rounding, like on the CPU.
+                let shade = |(&[o], &[c]): (&[f64; 1], &[[f64; 4]; 1])| {
+                    if o < MIN_OPACITY { [0.; 4] } else { c.map(|v| (v * o) as f32) }
+                };
+                Ok(opacity.iter().zip(&self.colors).map(shade).collect())
+            }
+            Channel::Stroke => {
+                write(scan, rows, &mut self.numbers.each_mut().map(|column| PaintColumn::Number(column)))
+                    .map_err(failed)?;
+                let [width, gap, offset, blur] = &self.numbers;
+                let shade =
+                    |i: usize| line::stroke([width[i][0], gap[i][0], offset[i][0], blur[i][0]], self.pixel_ratio);
+                Ok((0..count).map(shade).collect())
+            }
+        }
+    }
+
+    /// The values of a tile. `known` is what the consumer holds, and the slots whose features changed since.
+    fn paint(
+        &mut self,
+        shapes: &impl Shapes,
+        layer: &Layer,
+        inputs: &PaintInputs,
+        env: &'a Environment<'a>,
+        states: &ChangeLog<FeatureStateKey>,
+        known: Option<(&HeldShades, &[usize])>,
+    ) -> Result<Shades, Error> {
+        if let Some((rule, shades)) = &self.palette {
+            let class = |slot: usize| rule.class(shapes.feature(slot));
+            let classes = match known {
+                Some((HeldShades { classes: Some((old, _)), .. }, changed)) if old.same(rule) => {
+                    Classes::Slots(changed.iter().map(|&slot| (slot, class(slot))).collect())
+                }
+                _ => Classes::All((0..shapes.slots()).map(class).collect()),
+            };
+            return Ok(Shades::Palette(rule.clone(), shades.clone(), classes));
+        }
+        // The slots whose geometry or state changed, if nothing else did.
+        let few = known.filter(|(held, _)| held.inputs.same_but_states(inputs)).and_then(|(held, changed)| {
+            let PaintInputs::Plan { feature_state: Some(seen), .. } = held.inputs else {
+                return Some(changed.to_vec());
+            };
+            let keys = match states.since(seen) {
+                Changes::Unchanged => Vec::new(),
+                Changes::Updated(keys) => keys,
+                Changes::Rebuilt => return None,
+            };
+            let here = |(source, source_layer, _): &&FeatureStateKey| {
+                layer.source() == Some(source) && layer.source_layer() == source_layer.as_deref()
+            };
+            let keys: Vec<&str> = keys.iter().filter(here).map(|k| k.2.as_str()).collect();
+            let mut slots = slots_of(shapes, &keys);
+            slots.extend(changed);
+            slots.sort_unstable();
+            slots.dedup();
+            Some(slots)
+        });
+        match few {
+            Some(few) => {
+                Ok(Shades::Slots(few.into_iter().map(|slot| (slot, self.one(shapes.feature(slot)))).collect()))
+            }
+            None => Ok(Shades::All(self.all(shapes, env)?)),
+        }
+    }
+}
+
+fn write<'f>(
+    scan: &mut plan::PaintScan<'_, 1>,
+    rows: impl ExactSizeIterator<Item = (&'f Feature, Option<&'f Object>)>,
+    columns: &mut [PaintColumn<'_, 1, f64>],
+) -> Result<(), plan::PaintError> {
+    scan.write(rows, columns)
+}
+
+impl Channel {
+    /// `row` follows `channels`.
+    fn shade(self, row: &[Value], pixel_ratio: f64) -> Shade {
+        match self {
+            Self::Color => {
+                let opacity = num(&row[0]);
+                if opacity < MIN_OPACITY { [0.; 4] } else { color(&row[1], opacity) }
+            }
+            Self::Stroke => line::stroke([0, 1, 2, 3].map(|i| num(&row[i])), pixel_ratio),
+        }
+    }
+}
+
+/// The slots whose hits a new stroke changes, or `None` if any may have.
+fn moved_hits(held: &HeldShades, new: &Shades) -> Option<Vec<usize>> {
+    // A soft edge does not reach further.
+    let differ = |a: &Shade, b: &Shade| [0, 1, 3].iter().any(|&k| a[k] != b[k]);
+    match new {
+        Shades::Slots(slots) => {
+            Some(slots.iter().filter(|(slot, new)| differ(&held.shades[*slot], new)).map(|(slot, _)| *slot).collect())
+        }
+        Shades::All(new) if held.classes.is_none() && held.shades.len() == new.len() => {
+            Some((0..new.len()).filter(|&slot| differ(&held.shades[slot], &new[slot])).collect())
+        }
+        // Features that changed class changed anyway.
+        Shades::Palette(_, new, Classes::Slots(_)) if !held.shades.iter().zip(new).any(|(a, b)| differ(a, b)) => {
+            Some(Vec::new())
+        }
+        _ => None,
+    }
+}
+
+/// The features of `layer` and how they differ from what is `held`. `bucket` returns `None` for a
+/// tile without any.
+pub(crate) fn tile_shapes<'h, S: Shapes>(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    clip: [usize; 4],
+    states: &ChangeLog<FeatureStateKey>,
+    held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
+    bucket: impl Fn(&TileFeatures) -> Option<Rc<S>>,
+) -> Result<Vec<TileShapes>, Error> {
+    let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id())));
+    if ctx.has_paint_transition(layer.index) {
+        return unsupported("a paint transition");
+    }
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
+    let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
+    let channels = channels(layer.layer_type());
+    let mut painters: Vec<_> =
+        channels.iter().zip(&layer.gpu_plans).map(|(&keys, slot)| Painter::new(layer, ctx, &env, slot, keys)).collect();
+    let mut scratch = S::Scratch::default();
+    let mut out = Vec::new();
+    for tf in tiles {
+        let Some(clip) = tf.mask.rectangle_clip(clip) else { return unsupported("a rotated tile") };
+        if clip[0] >= clip[2] || clip[1] >= clip[3] {
+            continue;
+        }
+        let Some(shapes) = bucket(tf) else { continue };
+        let shapes = &*shapes;
+        let held = held(tf.tile);
+        let changed = match held.map(|h| shapes.log().since(h.revision)) {
+            Some(Changes::Unchanged) => Some(Vec::new()),
+            Some(Changes::Updated(slots)) => Some(slots),
+            Some(Changes::Rebuilt) | None => None,
+        };
+        // Slots mean the same place in the drawing order as long as there are as many of them.
+        let count = shapes.slots();
+        let comparable = held.filter(|h| h.hashes.len() == count);
+        let slots = comparable.and_then(|held| match changed.as_deref() {
+            Some(changed) => replaced(shapes, &mut scratch, held, changed.iter().copied()),
+            // Many small writes cost more than one large one.
+            None => replaced(shapes, &mut scratch, held, 0..count)
+                .filter(|new| matches!(new, Geometry::Slots(slots, _) if slots.len() <= count / 4)),
+        });
+        let geometry = slots.unwrap_or_else(|| rebuilt(shapes, &mut scratch, comparable));
+        let known = held.zip(changed.as_deref());
+        let mut shades = Vec::with_capacity(painters.len());
+        let mut hits = changed.clone();
+        for (i, painter) in painters.iter_mut().enumerate() {
+            let inputs = painter.plan.map_or(PaintInputs::Unknown, |plan| PaintInputs::new(plan, ctx, states));
+            let known = known.map(|(held, changed)| (&held.channels[i], changed));
+            let new = painter.paint(shapes, layer, &inputs, &env, states, known)?;
+            if painter.channel == Channel::Stroke {
+                let moved = known.and_then(|(held, _)| moved_hits(held, &new));
+                hits = hits.zip(moved).map(|(a, b)| [a, b].concat());
+            }
+            shades.push((inputs, new));
+        }
+        let tr = ctx.translate(layer, S::KIND, &tf.tile);
+        let world = ctx.tile_to_world(&tf.tile);
+        let screen = |p: [f64; 2]| {
+            let w = world(p);
+            ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
+        };
+        // North-up Mercator scales and shifts each axis on its own.
+        let (a, b) = (screen([0., 0.]), screen([EXTENT, EXTENT]));
+        out.push(TileShapes {
+            kind: S::KIND,
+            stride: S::STRIDE,
+            tile: tf.tile,
+            clip,
+            to_screen: [(b[0] - a[0]) / EXTENT, (b[1] - a[1]) / EXTENT, a[0], a[1]],
+            revision: shapes.log().now(),
+            geometry,
+            channels: shades,
+            features: hits.map(|slots| slots.iter().map(|&slot| shapes.feature(slot).index).collect()),
+        });
+    }
+    Ok(out)
+}

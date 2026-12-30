@@ -1,6 +1,11 @@
 //! Line layers: port of MapLibre's `LineBucket.addLine` geometry and the `line` shader.
 
 mod atlas;
+#[cfg(feature = "gpu-prototype")]
+mod gpu;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use gpu::{gpu_lines, stroke};
+mod patch;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod proptests;
 mod solid;
@@ -26,8 +31,11 @@ use warped::edge_anchored;
 
 use super::coordinates::TilePoints;
 use super::raster::Target;
-use super::{BucketFeature, Ctx, EXTENT, Subset, TileFeatures, num, subset_in_tile};
-use crate::expression::style::Paint;
+use super::{BucketFeature, BucketKey, Ctx, EXTENT, Subset, TileFeatures, num, subset_in_tile};
+use crate::expression::{
+    Value,
+    style::{Layout, Paint},
+};
 use crate::mvt::GeomType;
 use crate::style::Layer;
 use std::ops::Range;
@@ -206,11 +214,12 @@ enum LineGeom {
 }
 
 /// A line layer's features in one tile (`LineBucket`).
-struct LineBucket {
+pub(super) struct LineBucket {
     features: Vec<BucketFeature>,
     geom: std::cell::RefCell<LineGeom>,
     overscaling: f64,
     bounds: [f64; 4],
+    pub(super) edits: super::patch::Edits,
 }
 
 impl super::GeometryBucket for LineBucket {
@@ -237,6 +246,42 @@ pub(super) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
         }
 }
 
+/// `line-join`, `line-cap`, `line-miter-limit` and `line-round-limit`.
+struct Joints(Value, Value, f64, f64);
+
+impl Joints {
+    const KEYS: [Layout; 4] = [Layout::LineJoin, Layout::LineCap, Layout::LineMiterLimit, Layout::LineRoundLimit];
+
+    /// The joints of all features, if they have the same.
+    fn shared(layer: &Layer, ctx: &Ctx, tile: &crate::tile::RenderTile) -> Option<Self> {
+        Self::KEYS.iter().all(|&k| layer.layout(k).is_feature_constant()).then(|| Self::new(layer, ctx, None, tile))
+    }
+
+    fn new(layer: &Layer, ctx: &Ctx, f: Option<&BucketFeature>, tile: &crate::tile::RenderTile) -> Self {
+        let [join, cap, miter, round] = Self::KEYS.map(|k| ctx.layout(layer, k, f, tile));
+        Self(join, cap, num(&miter), num(&round))
+    }
+
+    fn add_line(&self, b: &mut Builder, path: &[P], is_polygon: bool, overscaling: f64) {
+        let Self(join, cap, miter, round) = self;
+        let (join, cap) = (join.as_str().unwrap_or("miter"), cap.as_str().unwrap_or("butt"));
+        b.add_line(path, is_polygon, join, cap, *miter, *round, overscaling);
+    }
+}
+
+/// The cached bucket of a tile, with the edits since it was last used.
+fn cached_lines(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Rc<LineBucket>> {
+    let bucket = tf.cached_geometry::<LineBucket>(layer, ctx, 0.0, false)?;
+    if !bucket.edits.is_stale() {
+        return Some(bucket);
+    }
+    drop(bucket);
+    // Only buckets under this key are kept for edits.
+    let key = BucketKey::geometry(layer, ctx);
+    let bucket = tf.take_bucket::<LineBucket>(key)?.patched(layer, ctx, tf)?;
+    Some(tf.return_bucket(key, bucket))
+}
+
 impl LineBucket {
     /// Whether every line is outside an area in tile units.
     fn outside(&self, area: [f32; 4]) -> bool {
@@ -260,13 +305,7 @@ impl LineBucket {
         let LineGeom::Raw(raw) = std::mem::replace(&mut *geom, LineGeom::Raw(RawLines::default())) else {
             unreachable!();
         };
-        let l = |name| ctx.layout(layer, name, None, tile);
-        let join = l(crate::expression::style::Layout::LineJoin);
-        let cap = l(crate::expression::style::Layout::LineCap);
-        let miter = num(&l(crate::expression::style::Layout::LineMiterLimit));
-        let round = num(&l(crate::expression::style::Layout::LineRoundLimit));
-        let join_str = join.as_str().unwrap_or("miter");
-        let cap_str = cap.as_str().unwrap_or("butt");
+        let joints = Joints::new(layer, ctx, None, tile);
         let mut b = Builder::default();
         let mut lines = Vec::with_capacity(raw.lines.len());
         let mut unpacked = Vec::new();
@@ -275,7 +314,7 @@ impl LineBucket {
             let lines_start = b.line_starts.len();
             b.vertex_base = vertices_start;
             for path in raw.paths(*fl, &mut unpacked) {
-                b.add_line(path, fl.is_polygon(), join_str, cap_str, miter, round, self.overscaling);
+                joints.add_line(&mut b, path, fl.is_polygon(), self.overscaling);
             }
             if b.vertices.len() > vertices_start {
                 lines.push(FeatureLines::new(
@@ -296,14 +335,16 @@ impl LineBucket {
         let mut paths = super::BucketPaths::default();
         let loader = super::BucketPaths::loader(ctx, tf, super::Granularity::Line);
         let overscaling = overscaling(&tf.tile);
-        let shared_layout = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
-            .iter()
-            .all(|&name| layer.layout(name).is_feature_constant());
+        let shared = Joints::shared(layer, ctx, &tf.tile);
+        let keeps_features = ctx.keeps_bucket_features(layer);
+        let edits = super::patch::Edits::new(
+            keeps_features && ctx.transform.warp().is_none() && layer.layout("line-sort-key").is_constant(),
+        );
 
         // Raw polylines avoid `Builder::add_line` and store ~10× less memory when no feature
         // carries `lineMetrics` clips (which `line-gradient` needs during tessellation).
         let can_raw = prefer_raw
-            && shared_layout
+            && shared.is_some()
             && !features
                 .iter()
                 .filter(|f| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
@@ -348,24 +389,14 @@ impl LineBucket {
                     ));
                 }
             }
-            compact_features(&mut features, &mut lines, ctx.keeps_bucket_features(layer));
+            compact_features(&mut features, &mut lines, keeps_features);
             let bounds = super::point_bounds(points.iter());
             path_starts.shrink_to_fit();
             lines.shrink_to_fit();
             let raw = RawLines { points: TilePoints::new(points, warp.map(|_| crs)), path_starts, lines };
-            return Self { features, geom: std::cell::RefCell::new(LineGeom::Raw(raw)), overscaling, bounds };
+            return Self { features, geom: std::cell::RefCell::new(LineGeom::Raw(raw)), overscaling, bounds, edits };
         }
 
-        let layout = |f| {
-            let l = |name| ctx.layout(layer, name, f, &tf.tile);
-            (
-                l(crate::expression::style::Layout::LineJoin),
-                l(crate::expression::style::Layout::LineCap),
-                num(&l(crate::expression::style::Layout::LineMiterLimit)),
-                num(&l(crate::expression::style::Layout::LineRoundLimit)),
-            )
-        };
-        let shared = shared_layout.then(|| layout(None));
         let mut b = Builder::default();
         let mut lines = Vec::new();
         for (i, f) in
@@ -378,10 +409,10 @@ impl LineBucket {
             };
             b.line_length = tf.layer.features[f.index].geometry.line_length();
             let local;
-            let (join, cap, miter, round) = match &shared {
-                Some(values) => values,
+            let joints = match &shared {
+                Some(joints) => joints,
                 None => {
-                    local = layout(Some(f));
+                    local = Joints::new(layer, ctx, Some(f), &tf.tile);
                     &local
                 }
             };
@@ -390,15 +421,7 @@ impl LineBucket {
             b.vertex_base = vertices_start;
             paths.load_with_loader(tf, f.index, None, &loader);
             for line in paths.iter() {
-                b.add_line(
-                    line,
-                    f.ty == GeomType::Polygon,
-                    join.as_str().unwrap_or("miter"),
-                    cap.as_str().unwrap_or("butt"),
-                    *miter,
-                    *round,
-                    overscaling,
-                );
+                joints.add_line(&mut b, line, f.ty == GeomType::Polygon, overscaling);
             }
             if b.vertices.len() > vertices_start {
                 let bounds = pack_tile_bounds(b.vertices[vertices_start..].iter().map(|v| v.pos));
@@ -411,12 +434,13 @@ impl LineBucket {
                 ));
             }
         }
-        compact_features(&mut features, &mut lines, ctx.keeps_bucket_features(layer));
+        compact_features(&mut features, &mut lines, keeps_features);
         Self {
             features,
             bounds: super::point_bounds(b.vertices.iter().map(|v| &v.pos)),
             geom: std::cell::RefCell::new(LineGeom::Tessellated(TessellatedLines::from_builder(b, lines))),
             overscaling,
+            edits,
         }
     }
 }
@@ -657,7 +681,7 @@ pub(super) fn query_line(
         if tile_clip[0] >= tile_clip[2] || tile_clip[1] >= tile_clip[3] {
             continue;
         }
-        let cached = tf.cached_geometry::<LineBucket>(layer, ctx, 0.0, false);
+        let cached = cached_lines(layer, ctx, tf);
         if cached.as_deref().is_some_and(LineBucket::is_empty) {
             continue;
         }
@@ -712,7 +736,7 @@ pub fn draw_line(
         }
         // An empty layout stays empty until its bucket is invalidated. Skip
         // translation, paint, dash textures and thin-line setup on that tile.
-        let cached = tf.cached_geometry::<LineBucket>(layer, ctx, 0.0, false);
+        let cached = cached_lines(layer, ctx, tf);
         if cached.as_deref().is_some_and(LineBucket::is_empty) {
             continue;
         }

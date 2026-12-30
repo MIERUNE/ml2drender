@@ -3,6 +3,8 @@
 pub(crate) mod atmosphere;
 mod background;
 mod bucket;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod changes;
 mod circle;
 mod coordinates;
 pub mod dem;
@@ -10,15 +12,20 @@ mod densify;
 mod direct;
 mod fill;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use fill::{changes, gpu};
+pub(crate) use fill::gpu_fills;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
 pub mod heatmap;
 #[cfg(all(simd, not(target_arch = "wasm32")))]
 mod kernel;
 #[cfg(simd)]
 mod libm4;
 mod line;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use line::gpu_lines;
 mod line_segment;
 mod paint_extent;
+mod patch;
 mod pattern;
 pub mod raster;
 pub mod raster_layer;
