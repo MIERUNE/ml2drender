@@ -8,7 +8,6 @@ body { margin: 0; font: 14px system-ui; }
 .list button.selected { background: #cfe0fa; }
 .expression.invalid { outline: 2px solid #c22; }
 .message { color: #a00; margin: 0; }
-.stage { position: relative; }
 .map { height: 100%; }
 .bar { position: absolute; top: 8px; left: 8px; background: #fffd; padding: 4px 8px; border-radius: 4px; }
 .credits { position: absolute; right: 0; bottom: 0; background: #fffc; padding: 1px 6px; font-size: 11px; }

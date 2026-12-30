@@ -1,11 +1,13 @@
 <script lang="ts">
   import {
-    attachMapCanvas, createOverlayCollector,
-    type MapCanvasSession, type SubmitOutcome, type View, type ViewportSize,
+    attachMapCanvas, attachMapPicking, createOverlayCollector,
+    type MapCanvasController, type MapCanvasSession, type View, type ViewportSize,
   } from '@ml2drender/wasm';
-  import { createBrowserSession } from '@ml2drender/wasm/browser';
+  import { createBrowserSession, type BrowserSession } from '@ml2drender/wasm/browser';
   import { flushSync, untrack } from 'svelte';
-  import { createPresentedState, setMapContext, trackReactive, trackStyle, type MapProps } from './context.svelte.ts';
+  import {
+    createInvalidLog, createPresentedState, setMapContext, trackReactive, trackStyle, type MapHandle, type MapProps,
+  } from './context.svelte.ts';
 
   /** A failed download is only requested again by a later draw, which a map at rest never makes. */
   const LOADING_REDRAW_MS = 5000;
@@ -21,19 +23,26 @@
     featureState,
     onViewChange,
     onSubmit,
+    onClick,
+    onHover,
+    pickLayers,
+    sessionOptions,
     createSession,
     class: className,
     canvasStyle = '',
     children,
   }: MapProps = $props();
 
-  function logRejection(outcome: SubmitOutcome) {
-    if (outcome.status === 'rejected') console.error('Map update rejected', outcome.diagnostics);
-  }
-
   const collector = createOverlayCollector();
   const presented = createPresentedState();
-  setMapContext({ collector, presented });
+  let session: BrowserSession | undefined;
+  let controller: MapCanvasController | undefined;
+
+  // Also reachable with `bind:this`.
+  export const flyTo: MapHandle['flyTo'] = target => controller?.flyTo(target);
+  export const easeTo: MapHandle['easeTo'] = target => controller?.easeTo(target);
+  export const getSession: MapHandle['getSession'] = () => session;
+  setMapContext({ handle: { flyTo, easeTo, getSession }, collector, presented });
 
   let canvasEl: HTMLCanvasElement | undefined = $state();
   let submit: (() => void) | undefined;
@@ -57,7 +66,10 @@
     const canvas = canvasEl;
     if (!canvas) return;
     return untrack(() => {
-      const session = (createSession ?? (() => createBrowserSession()))();
+      const own = session = (createSession ?? (() => createBrowserSession({
+        queryable: !!(onClick || onHover), overlayErrorPolicy: 'retain-last-valid', ...sessionOptions,
+      })))();
+      const logInvalid = createInvalidLog();
       let size: ViewportSize | undefined;
       let accepted = false;
       declare = true;
@@ -71,35 +83,35 @@
         const nextView = fullView();
         if (!nextView) return;
         const submission = declare
-          ? session.submit({
+          ? own.submit({
             style, sourceVersions, slots, images, globalState, featureState,
             overlays: collector.getSnapshot(),
             view: nextView,
           })
-          : session.submitView(nextView);
+          : own.submitView(nextView);
         declare = false;
         void submission.then(outcome => {
           if (outcome.status === 'applied') accepted = true;
           // Without a valid declaration to move, report what is wrong with this one again.
           else if (outcome.status === 'rejected' && !accepted) declare = true;
-          if (outcome.status !== 'disposed') (onSubmit ?? logRejection)(outcome);
+          if (outcome.status !== 'disposed') (onSubmit ?? logInvalid)(outcome);
         });
       };
 
       let retry: ReturnType<typeof setTimeout> | undefined;
       const drawn: MapCanvasSession = {
-        ...session,
+        ...own,
         async render(nowMs, hints) {
           clearTimeout(retry);
-          const frame = await session.render(nowMs, hints);
+          const frame = await own.render(nowMs, hints);
           clearTimeout(retry);
           if (frame?.isLoading && submit === current) {
-            retry = setTimeout(() => controller.scheduleDraw(), LOADING_REDRAW_MS);
+            retry = setTimeout(() => canvasController.scheduleDraw(), LOADING_REDRAW_MS);
           }
           return frame;
         },
       };
-      const controller = attachMapCanvas(drawn, canvas, {
+      const canvasController = controller = attachMapCanvas(drawn, canvas, {
         projection: () => projection,
         getView: fullView,
         onViewChange: onViewChange
@@ -112,17 +124,26 @@
           schedule(true);
         },
       });
-      const disconnect = presented.connect(session);
+      const disconnect = presented.connect(own);
       const unsubscribe = collector.subscribe(() => schedule());
+      const detachPicking = attachMapPicking(own, canvas, {
+        get layers() { return pickLayers; },
+        get onClick() { return onClick; },
+        get onHover() { return onHover; },
+        get onError() { return sessionOptions?.onError; },
+      });
       schedule();
 
       return () => {
         submit = undefined;
+        session = undefined;
+        controller = undefined;
         clearTimeout(retry);
         unsubscribe();
         disconnect();
-        controller.dispose();
-        session.dispose();
+        detachPicking();
+        canvasController.dispose();
+        own.dispose();
       };
     });
   });

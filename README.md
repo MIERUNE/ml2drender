@@ -366,6 +366,27 @@ If your framework owns the camera, use `createBrowserSession` with `attachMapCan
 `session.presented` gives coordinates at once and feature queries as promises, so `await` the queries in either case.
 `createMapSession` always draws on the calling thread.
 
+#### Clicks, hover and camera moves
+
+`attachMapPicking` reports clicks and what the pointer is over, next to `attachMapCanvas` or `createBrowserMap` on
+the same canvas. The session needs `queryable: true` to find features.
+
+```ts
+import { attachMapPicking } from '@ml2drender/wasm';
+
+const map = createBrowserMap({ canvas, style, center: [139.76, 35.68], zoom: 12, queryable: true });
+const detach = attachMapPicking(map.session, canvas, {
+  layers: ['shops'],
+  onClick: ({ features: [shop], lngLat }) => {
+    if (shop && lngLat) map.controller.flyTo({ center: lngLat, zoom: 16 });
+  },
+  onHover: event => { canvas.style.cursor = event?.features.length ? 'pointer' : ''; },
+});
+```
+
+A drag or pinch is not a click. Hover ends while a button is pressed, and is checked again when the map comes to rest
+under the pointer. `controller.flyTo` and `controller.easeTo` move the camera until a gesture takes over.
+
 #### Move only the camera
 
 When nothing but the camera changed, call `session.submitView(view)`. It keeps the rest of the latest valid

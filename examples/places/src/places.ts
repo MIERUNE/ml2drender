@@ -65,4 +65,6 @@ export const buildingLayers = (id: number | string): Layers => [{
   id: 'outline', type: 'fill', source: 'openmaptiles', 'source-layer': 'building',
   filter: ['==', ['id'], id], paint: { 'fill-color': '#ff3b6b', 'fill-opacity': 0.7 },
 }];
+/** What clicks and hover look for. */
+export const pickLayers = [{ scope: 'places', id: 'points' }, { scope: 'places', id: 'clusters' }, 'building'];
 export const buildingSources = ['openmaptiles'];

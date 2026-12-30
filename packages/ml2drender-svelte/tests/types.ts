@@ -16,6 +16,8 @@ export interface HarnessState {
   dot: boolean;
   locked: boolean;
   still: boolean;
+  /** Leave the session and its outcomes to the defaults. */
+  plain: boolean;
   retain: boolean;
   markerLng: number;
 }
