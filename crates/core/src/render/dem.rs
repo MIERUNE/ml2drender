@@ -429,18 +429,52 @@ pub fn draw_hillshade_tile(
     };
     #[cfg(simd)]
     if params.method == 0 {
+        #[cold]
+        #[inline(never)]
+        fn init_slopes(dem: &DemTile, zoom: f64, identity: bool, filter: Filter) -> (&crate::image::Level, Filter) {
+            dem.slopes(zoom, identity).level(filter, filter, 0.0)
+        }
         let (pts, uv) = quad_geometry(ctx, tile);
         let (a, b) = ([1, 0, 2], [1, 2, 3]);
         let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
         let s4 = simd::Standard::new(params, row_scale, sw, sh);
-        let mut level_cache: Option<(&crate::image::Level, Filter)> = None;
-        let mut shade4 = |v: &[crate::render::v128::v128; 2], k: &super::x4::K| {
-            let level =
-                *level_cache.get_or_insert_with(|| dem.slopes(zoom, identity).level(params.filter, params.filter, 0.0));
-            s4.shade_level(level, v, k)
+        let level_cache: core::cell::Cell<Option<(&crate::image::Level, Filter)>> = core::cell::Cell::new(None);
+        let get_level = || match level_cache.get() {
+            Some(l) => l,
+            None => {
+                let l = init_slopes(dem, zoom, identity, params.filter);
+                level_cache.set(Some(l));
+                l
+            }
         };
+        let mut shade4 = |v: &[crate::render::v128::v128; 2], k: &super::x4::K| s4.shade_level(get_level(), v, k);
         if let Some(q) = raster::convex_quad(a, b, &pts) {
-            super::x4::quad(target, mask, q, tri(a), tri(b), &mut shade, &mut shade4);
+            if let Some(quad) = raster::QuadSetup::new(target.clip, q, tri(a), tri(b)) {
+                let k = super::x4::K::new();
+                quad.setup.runs(|y, x0, x1| {
+                    let (cut, l, r) = quad.row(y, x0, x1);
+                    if params.filter == Filter::Linear
+                        && l.gx[1] == 0.0
+                        && l.row == r.row
+                        && l.gx == r.gx
+                        && l.p0x == r.p0x
+                    {
+                        let (x0, x1, row_mask) = match mask.and_then(|m| m.clip_run(y, x0, x1)) {
+                            Some(run) if run.is_empty() => return,
+                            Some(run) => (run.start, run.end, None),
+                            None => (x0, x1, mask),
+                        };
+                        if row_mask.is_none() {
+                            let (lvl, _) = get_level();
+                            if lvl.w >= 2 && lvl.h >= 2 && lvl.px.len() >= lvl.w * lvl.h {
+                                s4.draw_const_row(target, lvl, y, x0, x1, l, &k, &mut shade);
+                                return;
+                            }
+                        }
+                    }
+                    super::x4::row_pub(target, mask, &k, y, x0, x1, cut, l, r, &mut shade, &mut shade4);
+                });
+            }
         } else {
             for t in [a, b] {
                 let (p, v) = tri(t);
@@ -463,18 +497,44 @@ mod simd {
     use crate::render::v128::*;
 
     fn f(x: f32) -> v128 {
-        f32x4_splat(core::hint::black_box(x))
+        f32x4_splat(hoist(x))
+    }
+
+    struct PowParams {
+        l: L4,
+        base: f32,
+        base_max: f32,
+        max: f32,
+    }
+
+    impl PowParams {
+        #[cold]
+        #[inline(never)]
+        fn sin_cos(&self, len2: v128, q: v128, one: v128) -> (v128, v128) {
+            let slope = self.l.atan(f32x4_mul(q, f32x4_sqrt(len2)));
+            let s = [
+                f32x4_extract_lane::<0>(slope),
+                f32x4_extract_lane::<1>(slope),
+                f32x4_extract_lane::<2>(slope),
+                f32x4_extract_lane::<3>(slope),
+            ]
+            .map(|s| self.base.powf(s));
+            let p = f32x4(s[0], s[1], s[2], s[3]);
+            let scaled = f32x4_mul(f32x4_div(f32x4_sub(p, one), f32x4_splat(self.base_max)), f32x4_splat(self.max));
+            self.l.sin_cos(scaled)
+        }
     }
 
     /// `HillshadeParams` of the standard method, and the tile's row scale and slope texture
     /// size, as vectors.
     pub struct Standard {
-        l: L4,
         filter: Filter,
+        sw: v128,
         sw2: v128,
         inv_sw: v128,
         sh2: v128,
         inv_sh: v128,
+        sh_f: f32,
         one: v128,
         half: v128,
         two: v128,
@@ -494,7 +554,8 @@ mod simd {
         atan_c: [v128; 8],
         k: v128,
         /// `((base^slope - 1) / base_max) * max` unless the exaggeration is 0.5.
-        pow: Option<(f32, f32, f32)>,
+        pow: Option<Box<PowParams>>,
+        grayscale: bool,
         accent: [v128; 4],
         shadow: [v128; 4],
         diff: [v128; 4],
@@ -507,13 +568,20 @@ mod simd {
             let intensity = p.exaggeration;
             let max = 0.5 * PI;
             let (sh0, hi0) = (p.shadows[0], p.highlights[0]);
+            let grayscale = sh0[0] == sh0[1]
+                && sh0[0] == sh0[2]
+                && hi0[0] == hi0[1]
+                && hi0[0] == hi0[2]
+                && p.accent[0] == p.accent[1]
+                && p.accent[0] == p.accent[2];
             Standard {
-                l: L4::new(),
                 filter: p.filter,
+                sw: f(sw),
                 sw2: f(sw - 2.0),
                 inv_sw: f(1.0 / sw),
                 sh2: f(sh - 2.0),
                 inv_sh: f(1.0 / sh),
+                sh_f: sh,
                 one: f(1.0),
                 half: f(0.5),
                 two: f(2.0),
@@ -541,7 +609,9 @@ mod simd {
                 ]
                 .map(f),
                 k: f((intensity * 2.0).clamp(0.0, 1.0)),
-                pow: (intensity != 0.5).then_some((p.base, p.base_max, max)),
+                pow: (intensity != 0.5)
+                    .then(|| Box::new(PowParams { l: L4::new(), base: p.base, base_max: p.base_max, max })),
+                grayscale,
                 accent: p.accent.map(f),
                 shadow: sh0.map(f),
                 diff: std::array::from_fn(|k| f(hi0[k] - sh0[k])),
@@ -574,6 +644,22 @@ mod simd {
             v128_xor(a, v128_and(y, self.sign))
         }
 
+        #[cold]
+        #[inline(never)]
+        fn eval_inv_scale(&self, y: v128) -> v128 {
+            let scale = self.row_scale.as_ref().map_or(self.one, |s| {
+                f32x4(
+                    s.at(f32x4_extract_lane::<0>(y)),
+                    s.at(f32x4_extract_lane::<1>(y)),
+                    s.at(f32x4_extract_lane::<2>(y)),
+                    s.at(f32x4_extract_lane::<3>(y)),
+                )
+            });
+            let s = f32x4_div(self.eight_over_255, scale);
+            self.cache.set(Some((y, s)));
+            s
+        }
+
         /// The pre-resolved slopes `level` at tile fractions `v`, shaded.
         #[inline]
         pub fn shade_level(
@@ -595,21 +681,92 @@ mod simd {
             {
                 cs
             } else {
-                let scale = self.row_scale.as_ref().map_or(self.one, |s| {
-                    let y = v[1];
-                    f32x4(
-                        s.at(f32x4_extract_lane::<0>(y)),
-                        s.at(f32x4_extract_lane::<1>(y)),
-                        s.at(f32x4_extract_lane::<2>(y)),
-                        s.at(f32x4_extract_lane::<3>(y)),
-                    )
-                });
-                let s = f32x4_div(self.eight_over_255, scale);
-                self.cache.set(Some((v[1], s)));
-                s
+                self.eval_inv_scale(v[1])
             };
             let d = [px[0], px[1]].map(|p| f32x4_mul(f32x4_sub(p, self.mid255), inv_scale));
             x4::Shaded { draw: k.all_ones, c: self.shade_deriv(d), uniform: None }
+        }
+
+        /// Fast path for a north-up unmasked scanline (`gx[1] == 0`, `Filter::Linear`): hoists
+        /// vertical texel lookup, row slices, and `inv_scale` once per row and blends inline.
+        #[allow(clippy::too_many_arguments)]
+        #[inline(never)]
+        pub fn draw_const_row(
+            &self,
+            t: &mut Target,
+            lvl: &crate::image::Level,
+            y: usize,
+            x0: usize,
+            x1: usize,
+            plane: raster::RowPlane<2>,
+            k: &x4::K,
+            shade: &mut impl FnMut(&[f32; 2]) -> Option<Rgba>,
+        ) {
+            let v1 = plane.row[1] as f32;
+            let ty = ((v1 * (self.sh_f - 2.0) + 1.0) * (1.0 / self.sh_f)) * (lvl.h as f32);
+            let yf = ty - 0.5;
+            let y0 = yf.floor();
+            let fy_s = yf - y0;
+            let yi = (y0 as i32).clamp(-1, lvl.h as i32);
+            let r0_idx = yi.clamp(0, lvl.h as i32 - 1) as usize;
+            let r1_idx = (yi + 1).clamp(0, lvl.h as i32 - 1) as usize;
+            let row0 = &lvl.px[r0_idx * lvl.w..(r0_idx + 1) * lvl.w];
+            let row1 = &lvl.px[r1_idx * lvl.w..(r1_idx + 1) * lvl.w];
+            let fy = f32x4_splat(fy_s);
+            let gy = f32x4_sub(self.one, fy);
+            let wmax = i32x4_splat(lvl.w as i32 - 1);
+            let scale_s = self.row_scale.as_ref().map_or(1.0, |s| s.at(v1));
+            let inv_scale = f32x4_splat((8.0 / 255.0) / scale_s);
+
+            let row_u = f64x2_splat(plane.row[0]);
+            let gx_u = f64x2_splat(plane.gx[0]);
+            let p0x = f64x2_splat(plane.p0x);
+            let left = f64x2_splat(x0 as f64);
+            let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, hoist(1.5))), p0x);
+            let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, hoist(3.5))), p0x);
+            let mut u_lo = f64x2_add(row_u, f64x2_mul(gx_u, dx_lo));
+            let mut u_hi = f64x2_add(row_u, f64x2_mul(gx_u, dx_hi));
+            let u_step4 = f64x2_splat(plane.gx[0] * 4.0);
+
+            let layer_v = u32x4_splat(t.layer as u32);
+            let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+            let mask255 = u32x4_splat(hoist(255));
+            let row_base = y * t.w;
+            let mut x = x0;
+            while x < x1 && row_base + x + 4 <= t.px.len() {
+                let i = row_base + x;
+                let n = (x1 - x).min(4) as u32;
+                let mut keep = if n == 4 { k.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
+                if t.cull {
+                    keep = v128_and(keep, u32x4_le(x4::occlusion4(t, i), layer_v));
+                }
+                if v128_any_true(keep) {
+                    let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
+                    let tx = f32x4_mul(f32x4_mul(f32x4_add(f32x4_mul(u, self.sw2), self.one), self.inv_sw), self.sw);
+                    let px = x4::sample_const_row_raw::<2>(row0, row1, wmax, tx, fy, gy, k);
+                    if !u32x4_all_true(v128_and(f32x4_eq(px[0], self.mid255), f32x4_eq(px[1], self.mid255))) {
+                        let d = [
+                            f32x4_mul(f32x4_sub(px[0], self.mid255), inv_scale),
+                            f32x4_mul(f32x4_sub(px[1], self.mid255), inv_scale),
+                        ];
+                        let c = self.shade_deriv(d);
+                        x4::blend_unit4(t, i, c, keep, self.one, k.f255, bias, mask255);
+                    }
+                }
+                u_lo = f64x2_add(u_lo, u_step4);
+                u_hi = f64x2_add(u_hi, u_step4);
+                x += 4;
+            }
+            for x in x..x1 {
+                if !t.visible(row_base + x) {
+                    continue;
+                }
+                let dx = x as f64 + 0.5 - plane.p0x;
+                let vary = [(plane.row[0] + plane.gx[0] * dx) as f32, v1];
+                if let Some(c) = shade(&vary) {
+                    t.blend(row_base + x, c);
+                }
+            }
         }
 
         /// Direct projected sampling for four pixels in one tile: pre-scaled `tp0`/`tp1` texture
@@ -642,26 +799,17 @@ mod simd {
         fn shade_deriv(&self, d: [v128; 2]) -> [v128; 4] {
             // `shade`, standard method.
             let len2 = f32x4_add(f32x4_mul(d[0], d[0]), f32x4_mul(d[1], d[1]));
-            let (sin, cos) = match self.pow {
+            let (ka, ks) = match &self.pow {
                 None => {
-                    // For exaggeration == 0.5, scaled == atan(q * len), so
+                    // For exaggeration == 0.5, k == 1.0 and scaled == atan(q * len), so
                     // cos(atan(t)) = 1 / sqrt(1 + t^2), sin(atan(t)) = t / sqrt(1 + t^2).
                     let t2 = f32x4_mul(self.q2, len2);
                     let inv = f32x4_div(self.one, f32x4_sqrt(f32x4_add(self.one, t2)));
-                    (f32x4_mul(f32x4_sqrt(t2), inv), inv)
+                    (f32x4_sub(self.one, inv), f32x4_mul(f32x4_sqrt(t2), inv))
                 }
-                Some((base, base_max, max)) => {
-                    let slope = self.l.atan(f32x4_mul(self.q, f32x4_sqrt(len2)));
-                    let s = [
-                        f32x4_extract_lane::<0>(slope),
-                        f32x4_extract_lane::<1>(slope),
-                        f32x4_extract_lane::<2>(slope),
-                        f32x4_extract_lane::<3>(slope),
-                    ]
-                    .map(|s| base.powf(s));
-                    let p = f32x4(s[0], s[1], s[2], s[3]);
-                    let scaled = f32x4_mul(f32x4_div(f32x4_sub(p, self.one), f32x4_splat(base_max)), f32x4_splat(max));
-                    self.l.sin_cos(scaled)
+                Some(pow) => {
+                    let (sin, cos) = pow.sin_cos(len2, self.q, self.one);
+                    (f32x4_mul(f32x4_sub(self.one, cos), self.k), f32x4_mul(sin, self.k))
                 }
             };
             let aspect = v128_bitselect(
@@ -673,12 +821,77 @@ mod simd {
             let x = f32x4_add(f32x4_mul(f32x4_add(aspect, self.azimuth), self.inv_pi), self.half);
             let m = f32x4_sub(x, f32x4_mul(self.two, f32x4_floor(f32x4_mul(x, self.half))));
             let shade = f32x4_abs(f32x4_sub(m, self.one));
-            let ka = f32x4_mul(f32x4_sub(self.one, cos), self.k);
-            let ks = f32x4_mul(sin, self.k);
+            if self.grayscale {
+                let sc0 = f32x4_mul(f32x4_add(self.shadow[0], f32x4_mul(self.diff[0], shade)), ks);
+                let sc3 = f32x4_mul(f32x4_add(self.shadow[3], f32x4_mul(self.diff[3], shade)), ks);
+                let kai = f32x4_mul(ka, f32x4_sub(self.one, sc3));
+                let rgb = f32x4_add(f32x4_mul(self.accent[0], kai), sc0);
+                let a = f32x4_add(f32x4_mul(self.accent[3], kai), sc3);
+                return [rgb, rgb, rgb, a];
+            }
             let sc: [v128; 4] =
                 std::array::from_fn(|c| f32x4_mul(f32x4_add(self.shadow[c], f32x4_mul(self.diff[c], shade)), ks));
-            let inv = f32x4_sub(self.one, sc[3]);
-            std::array::from_fn(|c| f32x4_add(f32x4_mul(f32x4_mul(self.accent[c], ka), inv), sc[c]))
+            let kai = f32x4_mul(ka, f32x4_sub(self.one, sc[3]));
+            std::array::from_fn(|c| f32x4_add(f32x4_mul(self.accent[c], kai), sc[c]))
+        }
+    }
+
+    pub struct RampInterval {
+        pub valid: bool,
+        pub el_l: v128,
+        pub el_r: v128,
+        pub inv_span: v128,
+        pub base: [v128; 4],
+        pub diff: [v128; 4],
+    }
+
+    pub struct ColorRampSimd {
+        pub op_over_255: v128,
+        pub lo_strict: bool,
+        pub hi_strict: bool,
+        pub lo0: v128,
+        pub hi_last: v128,
+        pub first_color: [v128; 4],
+        pub first_uniform: Option<[u8; 4]>,
+        pub last_color: [v128; 4],
+        pub last_uniform: Option<[u8; 4]>,
+        pub all_opaque: bool,
+        pub intervals: Vec<RampInterval>,
+    }
+
+    impl ColorRampSimd {
+        pub fn new(stops: &[f32], colors: &[[u8; 4]], opacity: f32) -> Self {
+            let n = stops.len();
+            let scale = opacity / 255.0;
+            let color_vec = |c: [u8; 4]| std::array::from_fn(|i| f(c[i] as f32 * scale));
+            let intervals = (0..n - 1)
+                .map(|idx| {
+                    let (a, b) = (stops[idx], stops[idx + 1]);
+                    let ca = colors[idx];
+                    let cb = colors[idx + 1];
+                    RampInterval {
+                        valid: a < b,
+                        el_l: f(a),
+                        el_r: f(b),
+                        inv_span: f(if a < b { 1.0 / (b - a) } else { 0.0 }),
+                        base: color_vec(ca),
+                        diff: std::array::from_fn(|i| f((cb[i] as f32 - ca[i] as f32) * scale)),
+                    }
+                })
+                .collect();
+            Self {
+                op_over_255: f(scale),
+                lo_strict: stops[0] < stops[1],
+                hi_strict: stops[n - 2] < stops[n - 1],
+                lo0: f(stops[0]),
+                hi_last: f(stops[n - 1]),
+                first_color: color_vec(colors[0]),
+                first_uniform: raster::opaque_pixel(colors[0].map(|b| b as f32 / 255.0 * opacity)),
+                last_color: color_vec(colors[n - 1]),
+                last_uniform: raster::opaque_pixel(colors[n - 1].map(|b| b as f32 / 255.0 * opacity)),
+                all_opaque: opacity == 1.0 && colors.iter().all(|c| c[3] == 255),
+                intervals,
+            }
         }
     }
 }
@@ -691,6 +904,8 @@ pub struct ColorRamp {
     colors: Vec<[u8; 4]>,
     opacity: f32,
     filter: Filter,
+    #[cfg(simd)]
+    simd: simd::ColorRampSimd,
 }
 
 /// `RGBAImage.setPixel` (unpremultiplied bytes) followed by the premultiplying upload.
@@ -728,15 +943,185 @@ impl ColorRamp {
             elevations.push(elevations[0] + 1.0);
             colors.push(colors[0]);
         }
+        let opacity = num(&ctx.paint(layer, crate::expression::style::Paint::ColorReliefOpacity, None, &t)) as f32;
+        #[cfg(simd)]
+        let simd = simd::ColorRampSimd::new(&elevations, &colors, opacity);
         ColorRamp {
             elevations,
             colors,
-            opacity: num(&ctx.paint(layer, crate::expression::style::Paint::ColorReliefOpacity, None, &t)) as f32,
+            opacity,
             filter: if ctx.paint(layer, "resampling", None, &t).as_str() == Some("nearest") {
                 Filter::Nearest
             } else {
                 Filter::Linear
             },
+            #[cfg(simd)]
+            simd,
+        }
+    }
+
+    #[cfg(simd)]
+    #[cold]
+    #[inline(never)]
+    fn shade_mixed4(&self, el: crate::render::v128::v128, k: &super::x4::K) -> super::x4::Shaded {
+        use super::x4;
+        use crate::render::v128::*;
+        let texels = x4::lanes(el).map(|el| self.lookup(el));
+        let channels = |pixels: [[u8; 4]; 4]| {
+            let [a, b, c, d] = pixels.map(u32::from_ne_bytes);
+            k.channels_raw::<4>(u32x4(a, b, c, d))
+        };
+        let a = channels(texels.map(|t| t.0));
+        let b = channels(texels.map(|t| t.1));
+        let [f0, f1, f2, f3] = texels.map(|t| t.2);
+        let frac = f32x4(f0, f1, f2, f3);
+        let g = f32x4_sub(k.one, frac);
+        let op_over_255 = self.simd.op_over_255;
+        let c = std::array::from_fn(|i| f32x4_mul(f32x4_add(f32x4_mul(a[i], g), f32x4_mul(b[i], frac)), op_over_255));
+        x4::Shaded { c, draw: k.all_ones, uniform: None }
+    }
+
+    #[cfg(simd)]
+    #[inline]
+    fn shade_el4(&self, el: crate::render::v128::v128, last: &mut usize, k: &super::x4::K) -> super::x4::Shaded {
+        use super::x4;
+        use crate::render::v128::*;
+        let s = &self.simd;
+        // Fast path 1: all 4 lanes below the first stop or above the last stop.
+        if s.lo_strict && u32x4_all_true(f32x4_le(el, s.lo0)) {
+            return x4::Shaded { c: s.first_color, draw: k.all_ones, uniform: s.first_uniform };
+        }
+        if s.hi_strict && u32x4_all_true(f32x4_ge(el, s.hi_last)) {
+            return x4::Shaded { c: s.last_color, draw: k.all_ones, uniform: s.last_uniform };
+        }
+        // Fast path 2: all 4 lanes fall in the same non-degenerate stop interval (check cached
+        // `last` first, then lane 0's interval).
+        let mut idx = *last;
+        let hit = s
+            .intervals
+            .get(idx)
+            .filter(|iv| iv.valid && u32x4_all_true(v128_and(f32x4_ge(el, iv.el_l), f32x4_lt(el, iv.el_r))))
+            .or_else(|| {
+                let e0 = f32x4_extract_lane::<0>(el);
+                let stops = &self.elevations;
+                let (mut l, mut r) = (0usize, stops.len() - 1);
+                while r - l > 1 {
+                    let m = (l + r) / 2;
+                    if e0 < stops[m] {
+                        r = m;
+                    } else {
+                        l = m;
+                    }
+                }
+                idx = l;
+                s.intervals
+                    .get(l)
+                    .filter(|iv| iv.valid && u32x4_all_true(v128_and(f32x4_ge(el, iv.el_l), f32x4_lt(el, iv.el_r))))
+            });
+        if let Some(iv) = hit {
+            *last = idx;
+            let frac = f32x4_clamp01(f32x4_mul(f32x4_sub(el, iv.el_l), iv.inv_span), k.zero, k.one);
+            let c = std::array::from_fn(|i| f32x4_add(iv.base[i], f32x4_mul(iv.diff[i], frac)));
+            return x4::Shaded { c, draw: k.all_ones, uniform: None };
+        }
+        // Mixed stops across the 4 lanes: fall back to per-lane lookup.
+        self.shade_mixed4(el, k)
+    }
+
+    /// Fast path for a north-up unmasked scanline (`gx[1] == 0`, `Filter::Linear`): hoists
+    /// vertical texel lookup and row slices once per row and stores opaque colors inline.
+    #[cfg(simd)]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn draw_const_row(
+        &self,
+        t: &mut Target,
+        dem: &Dem,
+        y: usize,
+        x0: usize,
+        x1: usize,
+        plane: raster::RowPlane<2>,
+        k: &super::x4::K,
+        shade: &mut impl FnMut(&[f32; 2]) -> Option<Rgba>,
+    ) {
+        use super::x4;
+        use crate::render::v128::*;
+        let f = |x: f32| f32x4_splat(hoist(x));
+        let stride = dem.stride as f32;
+        let scale = (stride - 4.0) / stride;
+        let eps = 2.0 / stride;
+        let v1 = plane.row[1] as f32;
+        let ty = (v1 * scale + eps) * stride;
+        let yf = ty - 0.5;
+        let y0 = yf.floor();
+        let fy_s = yf - y0;
+        let yi = (y0 as i32).clamp(-1, dem.stride as i32);
+        let r0_idx = yi.clamp(0, dem.stride as i32 - 1) as usize;
+        let r1_idx = (yi + 1).clamp(0, dem.stride as i32 - 1) as usize;
+        let row0 = &dem.data[r0_idx * dem.stride..(r0_idx + 1) * dem.stride];
+        let row1 = &dem.data[r1_idx * dem.stride..(r1_idx + 1) * dem.stride];
+        let fy = f32x4_splat(fy_s);
+        let gy = f32x4_sub(k.one, fy);
+        let wmax = i32x4_splat(dem.stride as i32 - 1);
+        let (scale_v, eps_v, stride_v) = (f(scale), f(eps), f(stride));
+        let u = dem.unpack;
+        let (u0, u1, u2, u3) = (f(u[0]), f(u[1]), f(u[2]), f(u[3]));
+        let bias = f(0.5_f32.next_down());
+        let max255 = i32x4_splat(hoist(255));
+        let all_opaque = self.simd.all_opaque;
+        let layer_v = u32x4_splat(t.layer as u32);
+
+        let row_u = f64x2_splat(plane.row[0]);
+        let gx_u = f64x2_splat(plane.gx[0]);
+        let p0x = f64x2_splat(plane.p0x);
+        let left = f64x2_splat(x0 as f64);
+        let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, hoist(1.5))), p0x);
+        let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, hoist(3.5))), p0x);
+        let mut u_lo = f64x2_add(row_u, f64x2_mul(gx_u, dx_lo));
+        let mut u_hi = f64x2_add(row_u, f64x2_mul(gx_u, dx_hi));
+        let u_step4 = f64x2_splat(plane.gx[0] * 4.0);
+
+        let row_base = y * t.w;
+        let mut row_last = 0usize;
+        let mut x = x0;
+        while x < x1 && row_base + x + 4 <= t.px.len() {
+            let i = row_base + x;
+            let n = (x1 - x).min(4) as u32;
+            let mut keep = if n == 4 { k.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
+            if t.cull {
+                keep = v128_and(keep, u32x4_le(x4::occlusion4(t, i), layer_v));
+            }
+            if v128_any_true(keep) {
+                let uv = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
+                let tx = f32x4_mul(f32x4_add(f32x4_mul(uv, scale_v), eps_v), stride_v);
+                let px = x4::sample_const_row_raw::<3>(row0, row1, wmax, tx, fy, gy, k);
+                let el = f32x4_sub(
+                    f32x4_add(f32x4_add(f32x4_mul(px[0], u0), f32x4_mul(px[1], u1)), f32x4_mul(px[2], u2)),
+                    u3,
+                );
+                let s = self.shade_el4(el, &mut row_last, k);
+                let all_keep = u32x4_all_true(keep);
+                match s.uniform {
+                    Some(px) if all_keep => t.px[i..i + 4].fill(px),
+                    _ if all_opaque && all_keep => {
+                        x4::store_opaque_unit4(t, i, s.c, k.f255, bias, max255);
+                    }
+                    _ => x4::blend(t, i, s.c, keep),
+                }
+            }
+            u_lo = f64x2_add(u_lo, u_step4);
+            u_hi = f64x2_add(u_hi, u_step4);
+            x += 4;
+        }
+        for x in x..x1 {
+            if !t.visible(row_base + x) {
+                continue;
+            }
+            let dx = x as f64 + 0.5 - plane.p0x;
+            let vary = [(plane.row[0] + plane.gx[0] * dx) as f32, v1];
+            if let Some(c) = shade(&vary) {
+                t.blend(row_base + x, c);
+            }
         }
     }
 
@@ -832,34 +1217,10 @@ pub fn draw_color_relief_tile(
     {
         use super::x4;
         use crate::render::v128::*;
-        let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+        let f = |x: f32| f32x4_splat(hoist(x));
         let u = dem.unpack;
         let (scale_v, eps_v) = (f(scale), f(eps));
         let (u0, u1, u2, u3) = (f(u[0]), f(u[1]), f(u[2]), f(u[3]));
-        let op_over_255 = f(ramp.opacity / 255.0);
-        let stops = &ramp.elevations;
-        let n_stops = stops.len();
-        // Pre-splat each stop's scaled premultiplied color and per-interval bounds/reciprocals so
-        // uniform-interval 4-pixel blocks stay in SIMD without division or scalar extraction.
-        let stop_scaled: Vec<[v128; 4]> =
-            ramp.colors.iter().map(|c| std::array::from_fn(|i| f(c[i] as f32 * (ramp.opacity / 255.0)))).collect();
-        let stop_diffs: Vec<[v128; 4]> = (0..n_stops - 1)
-            .map(|idx| {
-                let a = ramp.colors[idx];
-                let b = ramp.colors[idx + 1];
-                std::array::from_fn(|i| f((b[i] as f32 - a[i] as f32) * (ramp.opacity / 255.0)))
-            })
-            .collect();
-        let stop_bounds: Vec<Option<(v128, v128, v128)>> = (0..n_stops - 1)
-            .map(|idx| {
-                let (a, b) = (stops[idx], stops[idx + 1]);
-                (a < b).then(|| (f(a), f(b), f(1.0 / (b - a))))
-            })
-            .collect();
-        let stop_uniform: Vec<Option<[u8; 4]>> =
-            ramp.colors.iter().map(|c| raster::opaque_pixel(c.map(|b| b as f32 / 255.0 * ramp.opacity))).collect();
-        let lo0 = f(stops[0]);
-        let hi_last = f(stops[n_stops - 1]);
         let mut last = 0usize;
         let mut shade4 = |v: &[v128; 2], k: &x4::K| {
             let u_coord = f32x4_add(f32x4_mul(v[0], scale_v), eps_v);
@@ -867,66 +1228,32 @@ pub fn draw_color_relief_tile(
             let px = x4::sample_pixels_raw::<3>((&dem.data, dem.stride, dem.stride, ramp.filter), u_coord, v_coord, k);
             let el =
                 f32x4_sub(f32x4_add(f32x4_add(f32x4_mul(px[0], u0), f32x4_mul(px[1], u1)), f32x4_mul(px[2], u2)), u3);
-            // Fast path 1: all 4 lanes below the first stop or above the last stop.
-            if stops[0] < stops[1] && u32x4_all_true(f32x4_le(el, lo0)) {
-                return x4::Shaded { c: stop_scaled[0], draw: k.all_ones, uniform: stop_uniform[0] };
-            }
-            if stops[n_stops - 2] < stops[n_stops - 1] && u32x4_all_true(f32x4_ge(el, hi_last)) {
-                return x4::Shaded {
-                    c: stop_scaled[n_stops - 1],
-                    draw: k.all_ones,
-                    uniform: stop_uniform[n_stops - 1],
-                };
-            }
-            // Fast path 2: all 4 lanes fall in the same non-degenerate stop interval (check cached
-            // `last` first, then lane 0's interval).
-            let mut interval = last;
-            let in_interval = |idx: usize| -> Option<(v128, v128)> {
-                let (av, bv, inv_span) = stop_bounds[idx]?;
-                u32x4_all_true(v128_and(f32x4_ge(el, av), f32x4_lt(el, bv))).then_some((av, inv_span))
-            };
-            let hit = in_interval(interval).or_else(|| {
-                let e0 = f32x4_extract_lane::<0>(el);
-                let (mut l, mut r) = (0usize, n_stops - 1);
-                while r - l > 1 {
-                    let m = (l + r) / 2;
-                    if e0 < stops[m] {
-                        r = m;
-                    } else {
-                        l = m;
-                    }
-                }
-                interval = l;
-                in_interval(l)
-            });
-            if let Some((el_l, inv_span)) = hit {
-                last = interval;
-                let frac = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(el, el_l), inv_span), k.zero), k.one);
-                let a = &stop_scaled[interval];
-                let d = &stop_diffs[interval];
-                let c = std::array::from_fn(|i| f32x4_add(a[i], f32x4_mul(d[i], frac)));
-                return x4::Shaded { c, draw: k.all_ones, uniform: None };
-            }
-            // Mixed stops across the 4 lanes: fall back to per-lane lookup.
-            let texels = x4::lanes(el).map(|el| ramp.lookup(el));
-            let channels = |pixels: [[u8; 4]; 4]| {
-                let [a, b, c, d] = pixels.map(u32::from_ne_bytes);
-                k.channels_raw::<4>(u32x4(a, b, c, d))
-            };
-            let a = channels(texels.map(|t| t.0));
-            let b = channels(texels.map(|t| t.1));
-            let [f0, f1, f2, f3] = texels.map(|t| t.2);
-            let frac = f32x4(f0, f1, f2, f3);
-            let g = f32x4_sub(k.one, frac);
-            let c =
-                std::array::from_fn(|i| f32x4_mul(f32x4_add(f32x4_mul(a[i], g), f32x4_mul(b[i], frac)), op_over_255));
-            x4::Shaded { c, draw: k.all_ones, uniform: None }
+            ramp.shade_el4(el, &mut last, k)
         };
         let (pts, uv) = quad_geometry(ctx, tile);
         let (a, b) = ([1, 0, 2], [1, 2, 3]);
         let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
         if let Some(q) = raster::convex_quad(a, b, &pts) {
-            x4::quad(target, mask, q, tri(a), tri(b), &mut shade, &mut shade4);
+            if let Some(quad) = raster::QuadSetup::new(target.clip, q, tri(a), tri(b)) {
+                let k = x4::K::new();
+                let can_const =
+                    ramp.filter == Filter::Linear && dem.stride >= 2 && dem.data.len() >= dem.stride * dem.stride;
+                quad.setup.runs(|y, x0, x1| {
+                    let (cut, l, r) = quad.row(y, x0, x1);
+                    if can_const && l.gx[1] == 0.0 && l.row == r.row && l.gx == r.gx && l.p0x == r.p0x {
+                        let (x0, x1, row_mask) = match mask.and_then(|m| m.clip_run(y, x0, x1)) {
+                            Some(run) if run.is_empty() => return,
+                            Some(run) => (run.start, run.end, None),
+                            None => (x0, x1, mask),
+                        };
+                        if row_mask.is_none() {
+                            ramp.draw_const_row(target, dem, y, x0, x1, l, &k, &mut shade);
+                            return;
+                        }
+                    }
+                    x4::row_pub(target, mask, &k, y, x0, x1, cut, l, r, &mut shade, &mut shade4);
+                });
+            }
         } else {
             for t in [a, b] {
                 let (p, v) = tri(t);
@@ -1213,6 +1540,7 @@ pub fn draw_direct_color_relief<'a>(
             use super::x4;
             use crate::render::v128::*;
             let f = f32x4_splat;
+            let mut last = 0usize;
             while col + 4 <= inner_w {
                 let mut ok = true;
                 let mut shared: Option<(TileId, &Dem)> = None;
@@ -1252,21 +1580,16 @@ pub fn draw_direct_color_relief<'a>(
                     let u = dem.unpack;
                     let part = |i: usize| f32x4_mul(px[i], f(u[i]));
                     let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
-                    let texels = x4::lanes(el).map(|el| ramp.lookup(el));
-                    let channels = |pixels: [[u8; 4]; 4]| {
-                        let [a, b, c, d] = pixels.map(u32::from_ne_bytes);
-                        k_simd.channels_raw::<4>(u32x4(a, b, c, d))
-                    };
-                    let a = channels(texels.map(|t| t.0));
-                    let b = channels(texels.map(|t| t.1));
-                    let [f0, f1, f2, f3] = texels.map(|t| t.2);
-                    let frac = f32x4(f0, f1, f2, f3);
-                    let g = f32x4_sub(f(1.0), frac);
-                    let op_over_255 = f(ramp.opacity / 255.0);
-                    let c = std::array::from_fn(|i| {
-                        f32x4_mul(f32x4_add(f32x4_mul(a[i], g), f32x4_mul(b[i], frac)), op_over_255)
-                    });
-                    x4::blend_row4(dst, row_base + col, c);
+                    let s = ramp.shade_el4(el, &mut last, &k_simd);
+                    let i = row_base + col;
+                    if let Some(px) = s.uniform
+                        && (!dst.cull
+                            || u32x4_all_true(u32x4_le(x4::occlusion4(dst, i), u32x4_splat(dst.layer as u32))))
+                    {
+                        dst.px[i..i + 4].fill(px);
+                    } else {
+                        x4::blend_row4(dst, i, s.c);
+                    }
                     col += 4;
                     continue;
                 }

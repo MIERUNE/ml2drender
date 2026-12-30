@@ -93,7 +93,7 @@ impl L4 {
             s: S.map(d),
             c: C.map(d),
             one64: d(1.0),
-            sign64: u64x2_splat(core::hint::black_box(0x8000_0000_0000_0000)),
+            sign64: u64x2_splat(hoist(0x8000_0000_0000_0000)),
             half_pi64: d(core::f64::consts::FRAC_PI_2),
         }
     }

@@ -151,8 +151,8 @@ impl<'a> FillSampler<'a> {
             let row0_u = f64x2_splat(row_v[0]);
             let gx0 = f64x2_splat(gx[0]);
             let p0x_v = f64x2_splat(p0x);
-            let dx_lo_off = f64x2(0.5, std::hint::black_box(1.5));
-            let dx_hi_off = f64x2(2.5, std::hint::black_box(3.5));
+            let dx_lo_off = f64x2(0.5, hoist(1.5));
+            let dx_hi_off = f64x2(2.5, hoist(3.5));
             let layer_v = u32x4_splat(target.layer as u32);
             let mut x = xs.start;
             let x1 = xs.end;
@@ -280,7 +280,7 @@ impl<'a> SimdFillSampler<'a> {
     #[inline]
     pub(super) fn new(sampler: &FillSampler<'a>) -> Self {
         use crate::render::v128::*;
-        let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+        let f = |x: f32| f32x4_splat(hoist(x));
         let l = sampler.level.0;
         let pw = l.w;
         let ph = l.h;
@@ -291,13 +291,13 @@ impl<'a> SimdFillSampler<'a> {
             w: f(sampler.w),
             h: f(sampler.h),
             half: f(0.5),
-            wmax_m1: i32x4_splat(std::hint::black_box((pw as i32 - 2).max(0))),
-            hmax_m1: i32x4_splat(std::hint::black_box((ph as i32 - 2).max(0))),
-            wi: i32x4_splat(std::hint::black_box(pw as i32)),
+            wmax_m1: i32x4_splat(hoist((pw as i32 - 2).max(0))),
+            hmax_m1: i32x4_splat(hoist((ph as i32 - 2).max(0))),
+            wi: i32x4_splat(hoist(pw as i32)),
             inv255: f(1.0 / 255.0),
             opacity: f(sampler.opacity),
             full_opacity: sampler.opacity == 1.0,
-            all_ones: u32x4_splat(std::hint::black_box(u32::MAX)),
+            all_ones: u32x4_splat(hoist(u32::MAX)),
         }
     }
 
