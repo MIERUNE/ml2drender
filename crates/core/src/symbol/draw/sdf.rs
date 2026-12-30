@@ -37,18 +37,29 @@ fn glyph_footprints(g: &Glyph, indices: crate::render::v128::v128) -> crate::ren
     let stride = g.bw + 4;
     let top = &g.bitmap[..g.bitmap.len() - stride];
     let bottom = &g.bitmap[stride..];
-    let read = |i: u32| {
-        let i = i as usize;
-        let a = &top[i..i + 2];
-        let b = &bottom[i..i + 2];
-        u32::from_le_bytes([a[0], a[1], b[0], b[1]])
+    let max_idx = (g.bh + 2) * stride + g.bw + 2;
+    let i0 = u32x4_extract_lane::<0>(indices) as usize;
+    let i1 = u32x4_extract_lane::<1>(indices) as usize;
+    let i2 = u32x4_extract_lane::<2>(indices) as usize;
+    let i3 = u32x4_extract_lane::<3>(indices) as usize;
+    if bottom.len() >= max_idx + 2 && i0.max(i1).max(i2).max(i3) <= max_idx {
+        let tp = top.as_ptr();
+        let bp = bottom.as_ptr();
+        // SAFETY: `top.len() == bottom.len() >= max_idx + 2` and every `i <= max_idx`,
+        // so `i..i + 2` is in-bounds of both `top` and `bottom`.
+        let read = |i: usize| unsafe {
+            let a = (tp.add(i) as *const u16).read_unaligned().to_le() as u32;
+            let b = (bp.add(i) as *const u16).read_unaligned().to_le() as u32;
+            a | (b << 16)
+        };
+        return u32x4(read(i0), read(i1), read(i2), read(i3));
+    }
+    let read = |i: usize| {
+        let a = u16::from_le_bytes([top[i], top[i + 1]]) as u32;
+        let b = u16::from_le_bytes([bottom[i], bottom[i + 1]]) as u32;
+        a | (b << 16)
     };
-    u32x4(
-        read(u32x4_extract_lane::<0>(indices)),
-        read(u32x4_extract_lane::<1>(indices)),
-        read(u32x4_extract_lane::<2>(indices)),
-        read(u32x4_extract_lane::<3>(indices)),
-    )
+    u32x4(read(i0), read(i1), read(i2), read(i3))
 }
 
 #[cfg(simd)]
@@ -93,6 +104,8 @@ fn sample(tex: &Tex, tx: f32, ty: f32, filter: Filter) -> Rgba {
 #[cfg(simd)]
 struct SdfSimd {
     cutoff255: crate::render::v128::v128,
+    /// Largest byte value guaranteed `< cutoff255` (valid when `cutoff255 > 0`).
+    cutoff_u8: crate::render::v128::v128,
     text_e0: crate::render::v128::v128,
     text_inv_d: crate::render::v128::v128,
     text_hi255: crate::render::v128::v128,
@@ -160,9 +173,11 @@ impl SdfParams {
         #[cfg(simd)]
         let simd = fast.then(|| {
             use crate::render::v128::*;
-            let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+            let f = |x: f32| f32x4_splat(hoist(x));
+            let lo_u8 = if cutoff255 > 0.0 { (cutoff255.ceil() as i32 - 1).clamp(0, 255) as u8 } else { 0 };
             SdfSimd {
                 cutoff255: f(cutoff255),
+                cutoff_u8: u8x16_splat(hoist(lo_u8)),
                 text_e0: f(text_e0_255),
                 text_inv_d: f(text_inv_d_255),
                 text_hi255: f(text_hi255),
@@ -236,7 +251,7 @@ fn eval_ss4(
     k: &crate::render::x4::K,
 ) -> crate::render::v128::v128 {
     use crate::render::v128::*;
-    let t = crate::render::x4::clamp01(f32x4_mul(f32x4_sub(dist255, e0), inv_d), k);
+    let t = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(dist255, e0), inv_d), k.zero), k.one);
     f32x4_mul(f32x4_mul(t, t), f32x4_sub(three, f32x4_mul(two, t)))
 }
 
@@ -272,17 +287,21 @@ fn shade_and_blend_sdf4<const MODE: u8>(
         SDF_HALO => {
             let se = eval_ss4(dist255, s.se_e0, s.halo_inv_d, s.two, s.three, k);
             let sh = eval_ss4(dist255, s.sh_e0, s.halo_inv_d, s.two, s.three, k);
-            let a = crate::render::x4::min(se, f32x4_sub(k.one, sh));
+            let a = f32x4_pmin(se, f32x4_sub(k.one, sh));
             s.halo.map(|c| f32x4_mul(c, a))
         }
         _ => {
-            let alpha = eval_ss4(dist255, s.text_e0, s.text_inv_d, s.two, s.three, k);
             let se = eval_ss4(dist255, s.se_e0, s.halo_inv_d, s.two, s.three, k);
-            let sh = eval_ss4(dist255, s.sh_e0, s.halo_inv_d, s.two, s.three, k);
-            let a_halo = crate::render::x4::min(se, f32x4_sub(k.one, sh));
-            let text_a = f32x4_mul(s.fill[3], alpha);
-            let hw = f32x4_mul(f32x4_sub(k.one, text_a), a_halo);
-            std::array::from_fn(|j| f32x4_add(f32x4_mul(s.fill[j], alpha), f32x4_mul(s.halo[j], hw)))
+            if u32x4_all_true(f32x4_le(dist255, s.text_e0)) {
+                s.halo.map(|c| f32x4_mul(c, se))
+            } else {
+                let alpha = eval_ss4(dist255, s.text_e0, s.text_inv_d, s.two, s.three, k);
+                let sh = eval_ss4(dist255, s.sh_e0, s.halo_inv_d, s.two, s.three, k);
+                let a_halo = f32x4_pmin(se, f32x4_sub(k.one, sh));
+                let text_a = f32x4_mul(s.fill[3], alpha);
+                let hw = f32x4_mul(f32x4_sub(k.one, text_a), a_halo);
+                std::array::from_fn(|j| f32x4_add(f32x4_mul(s.fill[j], alpha), f32x4_mul(s.halo[j], hw)))
+            }
         }
     };
     crate::render::x4::blend(target, i, c, draw);
@@ -375,12 +394,13 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
     let stride = g.bw + 4;
     let w = target.w;
     let u_start = rx as f64 + (x0 as f64 + 0.5 - left) * du - 0.5;
-    let cutoff_positive = params.cutoff255 > 0.0;
 
     #[cfg(simd)]
     {
         use crate::render::v128::*;
         let s = params.simd.as_ref().unwrap();
+        let cutoff_positive = params.cutoff255 > 0.0;
+        let cutoff_u8 = s.cutoff_u8;
         let max_x = u32x4_splat(g.bw as u32 + 2);
         let du_f = du as f32;
         let step = f32x4_splat(du_f);
@@ -397,6 +417,8 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
             let row0 = &g.bitmap[yi * stride..(yi + 1) * stride];
             let row1 = &g.bitmap[(yi + 1) * stride..(yi + 2) * stride];
             let row_base = y * w;
+            let p0 = row0.as_ptr();
+            let p1 = row1.as_ptr();
             let mut u = first;
             let mut x = x0;
             while x < x1 && row_base + x + 4 <= target.px.len() {
@@ -411,9 +433,13 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
                     let x0_f = f32x4_floor(u);
                     let fx = f32x4_sub(u, x0_f);
                     let xi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(x0_f, k.one)), max_x);
-                    let read = |ix: u32| {
+                    // SAFETY: `row0.len() == row1.len() == stride == g.bw + 4` and `xi <= g.bw + 2`,
+                    // so `ix..ix + 2` is strictly in-bounds of both rows.
+                    let read = |ix: u32| unsafe {
                         let ix = ix as usize;
-                        u32::from_le_bytes([row0[ix], row0[ix + 1], row1[ix], row1[ix + 1]])
+                        let a = (p0.add(ix) as *const u16).read_unaligned().to_le() as u32;
+                        let b = (p1.add(ix) as *const u16).read_unaligned().to_le() as u32;
+                        a | (b << 16)
                     };
                     let pixels = u32x4(
                         read(u32x4_extract_lane::<0>(xi)),
@@ -421,7 +447,7 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
                         read(u32x4_extract_lane::<2>(xi)),
                         read(u32x4_extract_lane::<3>(xi)),
                     );
-                    if !cutoff_positive || v128_any_true(pixels) {
+                    if !cutoff_positive || v128_any_true(u8x16_sub_sat(pixels, cutoff_u8)) {
                         let b0 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[0]));
                         let b1 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[1]));
                         let b2 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[2]));
@@ -454,6 +480,7 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
     }
     #[cfg(not(simd))]
     {
+        let cutoff_positive = params.cutoff255 > 0.0;
         for y in y0..y1 {
             let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32 - 0.5;
             let ty0 = ty.floor();
@@ -581,7 +608,6 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
     let gy_v = (rh as f64 * e1[0]) / det;
     let stride = g.bw + 4;
     let w = target.w;
-    let cutoff_positive = params.cutoff255 > 0.0;
 
     #[cfg(simd)]
     let (max_x_v, max_y_v, stride_v, all_ones, layer_v) = {
@@ -612,6 +638,8 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
         {
             use crate::render::v128::*;
             let s = params.simd.as_ref().unwrap();
+            let cutoff_positive = params.cutoff255 > 0.0;
+            let cutoff_u8 = s.cutoff_u8;
             let (mut tx, mut ty) = (u0 as f32, v0 as f32);
             let (du_f, dv_f) = (gx_u as f32, gx_v as f32);
             let mut x = x0;
@@ -634,7 +662,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
                     let yi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(y0_f, k.one)), max_y_v);
                     let indices = i32x4_add(xi, i32x4_mul(yi, stride_v));
                     let pixels = glyph_footprints(g, indices);
-                    if !cutoff_positive || v128_any_true(pixels) {
+                    if !cutoff_positive || v128_any_true(u8x16_sub_sat(pixels, cutoff_u8)) {
                         let b0 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[0]));
                         let b1 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[1]));
                         let b2 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[2]));
@@ -663,7 +691,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
         }
         #[cfg(not(simd))]
         {
-            let _ = (stride, cutoff_positive);
+            let _ = stride;
             let (mut tx, mut ty) = (u0 as f32, v0 as f32);
             let (du_f, dv_f) = (gx_u as f32, gx_v as f32);
             for x in x0..x1 {
