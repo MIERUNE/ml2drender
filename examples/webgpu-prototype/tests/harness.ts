@@ -6,8 +6,8 @@ const wasm = await loadCore('/ml2drender_wasm.wasm');
 const gpu = async () => Executor.create(document.querySelector('canvas')!.cloneNode() as HTMLCanvasElement);
 
 /** `line` alone draws open lines. */
-const features = (count: number, layers: Layers = 'fill'): Shape[] => layers === 'line' ? parcels(count).map(open) : parcels(count);
-const middle = (x?: number, y?: number, layers: Layers = 'fill'): Shape => layers === 'line' ? open(polygon(x, y)) : polygon(x, y);
+const features = (count: number, layers: Layers = 'fill'): Shape[] => layers === 'line' || layers === 'dash' ? parcels(count).map(open) : parcels(count);
+const middle = (x?: number, y?: number, layers: Layers = 'fill'): Shape => layers === 'line' || layers === 'dash' ? open(polygon(x, y)) : polygon(x, y);
 
 /** Where the parcels and their overlaps are, and where the dragged corner was and goes. */
 const PROBES = [[170, 170], [230, 230], [255, 255], [270, 280], [310, 260], [325, 295], [380, 340], [290, 330], [350, 230], [20, 20],
@@ -180,6 +180,51 @@ const tests = {
     return out;
   },
 
+  /** Change dashed lines and the camera. */
+  async dashes(count: number, cap: 'butt' | 'round' | 'square') {
+    const scene = features(count, 'dash');
+    const doc = style(scene, false, 'dash');
+    const line = doc.layers.at(-1)! as unknown as { paint: Record<string, unknown>; layout: Record<string, unknown> };
+    line.layout['line-cap'] = cap;
+    let camera = view();
+    const core = new Core(wasm, doc, camera);
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; dashes: number })[] = [];
+    const check = async (name: string) => {
+      const { uploaded } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera);
+      const result = difference(actual, executor, fresh.render());
+      fresh.free();
+      // A control: how many pixels the dashes change.
+      const solid = new Core(wasm, { ...doc, layers: doc.layers.map(l => l.type === 'line' ? { ...l, paint: { ...l.paint, 'line-dasharray': null } } : l) }, camera);
+      const without = difference(actual, executor, solid.render());
+      solid.free();
+      out.push({ name, uploaded, ...result, dashes: without.pixels });
+    };
+    executor.change(core, () => {});
+    await check('first');
+    for (const [property, value] of [
+      ['line-dasharray', [1, 0.5, 3]], ['line-width', 9], ['line-offset', 4], ['line-gap-width', 5], ['line-gap-width', 0], ['line-offset', 0],
+      ['line-blur', 2], ['line-blur', 0], ['line-width', ['match', ['id'], 1, 2, 2, 14, 6]], ['line-dasharray', [2, 0]],
+      ['line-dasharray', null], ['line-dasharray', ['step', ['zoom'], ['literal', [4, 2]], 13, ['literal', [1, 1]]]],
+      ['line-width', ['interpolate', ['linear'], ['zoom'], 12, 5, 13, 12]],
+    ] as const) {
+      executor.change(core, () => core.edit([{ type: 'paint', id: 'lines', property, value }]));
+      line.paint[property] = value;
+      await check(`${property} ${JSON.stringify(value)}`);
+    }
+    for (const zoom of [12.37, 13.1, 11.6]) {
+      camera = { ...camera, zoom };
+      executor.change(core, () => core.setView(camera));
+      await check(`zoom ${zoom}`);
+    }
+    core.free();
+    executor.destroy();
+    return out;
+  },
+
   /** Give up the hits on screen before each change. */
   async atOnce(layers: Layers) {
     const scene = features(2000, layers);
@@ -289,7 +334,7 @@ const tests = {
     const executor = await gpu();
     const edit = (property: string, value: unknown) =>
       core.edit([{ type: 'paint', id: property.startsWith('line') ? 'lines' : 'parcels', property, value }]);
-    const type = layers === 'line' ? 'line' : 'fill';
+    const type = layers === 'line' || layers === 'dash' ? 'line' : 'fill';
     // One color for all features, or a second one for the hovered feature.
     if (kind === 'plain') edit(`${type}-color`, '#377eb8');
     if (kind === 'hover') edit(`${type}-color`, ['case', ['boolean', ['feature-state', 'hover'], false], '#e41a1c', '#999']);

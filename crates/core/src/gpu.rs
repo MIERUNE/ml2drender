@@ -21,7 +21,10 @@ use crate::{
     tile_resolution::FrameTiles,
 };
 use serde_json::{Value as J, json};
-use std::sync::{Arc, Weak};
+use std::{
+    rc::Rc,
+    sync::{Arc, Weak},
+};
 
 type Key = (usize, RenderTile);
 
@@ -30,8 +33,18 @@ type Key = (usize, RenderTile);
 pub(crate) struct Meshes {
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
+    dashes: Vec<Dashes>,
     /// The hits of the last frame, by `Layer::index`.
     hits: HashMap<usize, LayerHits>,
+}
+
+/// A dash pattern that the executor holds.
+struct Dashes {
+    id: u32,
+    key: Rc<render::DashKey>,
+    rows: usize,
+    full: bool,
+    used: bool,
 }
 
 /// A layer's hits in output pixels, and where they are valid.
@@ -87,8 +100,8 @@ impl Writer {
 }
 
 /// The buffers of each channel.
-const CLASS: [&str; 2] = ["class0", "class1"];
-const SHADE: [&str; 2] = ["shade0", "shade1"];
+const CLASS: [&str; 3] = ["class0", "class1", "class2"];
+const SHADE: [&str; 3] = ["shade0", "shade1", "shade2"];
 
 /// A stencil value that no interior leaves.
 const NO_MARK: u32 = 255;
@@ -182,7 +195,7 @@ fn runs(n: usize, changed: impl Fn(usize) -> bool) -> Vec<std::ops::Range<usize>
 
 impl Renderer {
     /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
-    /// render. Fails for anything but an opaque background, solid lines and solid fills in a
+    /// render. Fails for anything but an opaque background, solid or dashed lines and solid fills in a
     /// north-up Mercator view. Render on the CPU then.
     pub fn gpu_frame(&mut self) -> Result<Vec<u8>, Error> {
         if !self.frame_needs().is_empty() {
@@ -287,6 +300,9 @@ impl Renderer {
         let mut old = std::mem::take(&mut meshes.live);
         // The outlines of a layer follow the interiors of all its tiles.
         let (mut outlines, mut last, mut mark) = (Vec::new(), None, 0);
+        let mut dashes = std::mem::take(&mut meshes.dashes);
+        dashes.iter_mut().for_each(|dash| dash.used = false);
+        let mut new_dashes = Vec::new();
         for (key, shapes) in tiles {
             if last.replace(key.0) != Some(key.0) {
                 draws.append(&mut outlines);
@@ -334,7 +350,7 @@ impl Renderer {
                         out.words(id, CLASS[k], 0, &classes);
                         out.shades(id, k, 0, &channel.shades);
                     }
-                    (id, HeldTile { revision: shapes.revision, layout, hashes, channels })
+                    (id, HeldTile { kind: shapes.kind, revision: shapes.revision, layout, hashes, channels })
                 }
             };
             // An interior leaves its mark, and an outline avoids it.
@@ -343,7 +359,25 @@ impl Renderer {
                 json!({"mesh":id,"kind":kind,"pieces":pieces,"clip":shapes.clip,"toScreen":shapes.to_screen,
                     "mark":mark})
             };
-            draws.push(draw(shapes.kind, held.layout.pieces(1), interior));
+            let mut interior = draw(shapes.kind, held.layout.pieces(1), interior);
+            if let Some(scale) = shapes.dash {
+                let i = dashes.iter().position(|dash| *dash.key == *scale.dash).unwrap_or_else(|| {
+                    meshes.next += 1;
+                    let (texture, full) = scale.dash.texture();
+                    let start = out.payload.len();
+                    out.payload.extend(&texture);
+                    new_dashes.push(json!({"dash":meshes.next,"start":start,"length":texture.len()}));
+                    let rows = texture.len() / 256;
+                    dashes.push(Dashes { id: meshes.next, key: scale.dash.clone(), rows, full, used: false });
+                    dashes.len() - 1
+                });
+                let dash = &mut dashes[i];
+                dash.used = true;
+                let length = dash.key.length();
+                interior["dash"] = json!({"id":dash.id,"rows":dash.rows,"full":dash.full,"along":scale.along / length,
+                    "offset":scale.offset,"soft":1. / self.transform.pixel_ratio / length});
+            }
+            draws.push(interior);
             if shapes.outline != Outline::None {
                 outlines.push(draw("outline", held.layout.pieces(0), avoid));
             }
@@ -352,9 +386,12 @@ impl Renderer {
         draws.append(&mut outlines);
         let mut drops: Vec<u32> = old.into_values().map(|(id, _)| id).collect();
         drops.sort_unstable();
+        let unused: Vec<u32> = dashes.iter().filter(|dash| !dash.used).map(|dash| dash.id).collect();
+        dashes.retain(|dash| dash.used);
+        meshes.dashes = dashes;
         let mut header =
             json!({"width":w,"height":h,"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"resizes":resizes,"writes":out.writes,
-            "draws":draws,"drops":drops})
+            "draws":draws,"drops":drops,"dashes":new_dashes,"unusedDashes":unused})
             .to_string()
             .into_bytes();
         header.resize(header.len().next_multiple_of(4), b' ');

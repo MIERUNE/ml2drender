@@ -5,7 +5,7 @@ import { basename } from 'node:path';
 
 const NEEDS = {
   fill: ['fill-pattern', 'fill-layer-opacity', 'fill-layer-blend'],
-  line: ['line-dasharray', 'line-pattern', 'line-gradient', 'line-layer-opacity', 'line-layer-blend'],
+  line: ['line-pattern', 'line-gradient', 'line-layer-opacity', 'line-layer-blend'],
   background: ['background-pattern'],
 };
 const all = new Map();

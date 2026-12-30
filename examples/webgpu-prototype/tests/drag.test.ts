@@ -40,13 +40,13 @@ function same(d: { pixels: number; max: number; hits: boolean }, edge = 40) {
 // Enough parcels for tiles to be patched, in source order. Sorted ones are always built again.
 for (const [count, sorted, layers] of [
   [8000, false, 'fill'], [8000, false, 'outlined'], [8000, true, 'fill'], [500, false, 'fill'],
-  [8000, false, 'line'], [8000, true, 'line'], [8000, false, 'both'], [500, false, 'both'],
+  [8000, false, 'line'], [8000, false, 'dash'], [8000, true, 'line'], [8000, false, 'both'], [500, false, 'both'],
 ] as const) test(`a drag among ${count}${sorted ? ' sorted' : ''} features (${layers}) uploads one and matches the CPU`, async t => {
   const [first, ...edits] = await run('drag', count, sorted, layers);
   t.diagnostic(await run('adapter'));
   t.diagnostic(JSON.stringify([first, ...edits]));
   same(first!);
-  if (layers === 'line') assert.ok([first!, ...edits].every(e => e.corner.includes(2)), 'the corner is hit where it is');
+  if (layers === 'line' || layers === 'dash') assert.ok([first!, ...edits].every(e => e.corner.includes(2)), 'the corner is hit where it is');
   else assert.deepEqual([first!, ...edits].map(e => e.top.filter(id => id <= 3)), [[3, 2], [3, 2], [3], [3], [3, 2]]);
   for (const edit of edits) {
     same(edit);
@@ -67,6 +67,14 @@ test('outlines of fills match the CPU', async t => {
     t.diagnostic(JSON.stringify(state));
     same(state);
     if (state.name !== 'fill-antialias false') assert.ok(state.outline > 200, 'the outline shows');
+  }
+});
+
+for (const cap of ['butt', 'round', 'square'] as const) test(`dashes match the CPU (${cap})`, async t => {
+  for (const state of await run('dashes', 1000, cap)) {
+    t.diagnostic(JSON.stringify(state));
+    same(state);
+    if (!/null|2,0/.test(state.name)) assert.ok(state.dashes > 200, 'the dashes show');
   }
 });
 
@@ -136,6 +144,15 @@ test('stages of a change', async t => {
 test('stages of a change of fills with an outline', async t => {
   for (const kind of ['move', 'vertex', 'pan', 'palette', 'ramp', 'hover'] as const) {
     for (const layers of ['fill', 'outlined'] as const) {
+      const stages = await run('stages', 100_000, kind, ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21, true, layers, true);
+      t.diagnostic(`100000 ${layers} ${kind} at once: ${JSON.stringify(stages)}`);
+    }
+  }
+});
+
+test('stages of a change of dashed lines', async t => {
+  for (const kind of ['move', 'vertex', 'pan', 'palette', 'ramp', 'hover', 'width', 'widths'] as const) {
+    for (const layers of ['line', 'dash'] as const) {
       const stages = await run('stages', 100_000, kind, ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21, true, layers, true);
       t.diagnostic(`100000 ${layers} ${kind} at once: ${JSON.stringify(stages)}`);
     }

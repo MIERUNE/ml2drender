@@ -4,7 +4,7 @@ mod atlas;
 #[cfg(feature = "gpu-prototype")]
 mod gpu;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use gpu::{gpu_lines, stroke};
+pub(crate) use gpu::{DashKey, gpu_lines, stroke};
 mod patch;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod proptests;

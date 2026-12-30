@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 struct Gpu {
     meshes: BTreeMap<u64, BTreeMap<String, Vec<u8>>>,
+    dashes: BTreeMap<u64, Vec<u8>>,
     header: J,
     written: usize,
 }
@@ -38,6 +39,14 @@ impl Gpu {
             mesh.get_mut(w["buffer"].as_str().unwrap()).unwrap()[offset..offset + length]
                 .copy_from_slice(&payload[start..start + length]);
         }
+        for d in header["dashes"].as_array().unwrap() {
+            let [id, start, length] = ["dash", "start", "length"].map(|k| d[k].as_u64().unwrap());
+            let rows = payload[start as usize..(start + length) as usize].to_vec();
+            assert!(self.dashes.insert(id, rows).is_none());
+        }
+        for id in header["unusedDashes"].as_array().unwrap() {
+            self.dashes.remove(&id.as_u64().unwrap()).unwrap();
+        }
         for id in header["drops"].as_array().unwrap() {
             self.meshes.remove(&id.as_u64().unwrap()).unwrap();
         }
@@ -53,7 +62,11 @@ impl Gpu {
         let word = |b: &[u8], i: usize| -> [u8; 4] { b[i * 4..i * 4 + 4].try_into().unwrap() };
         let draw = |d: &J| {
             let mesh = &self.meshes[&d["mesh"].as_u64().unwrap()];
-            let (stride, channels) = if d["kind"] == "line" { (4, 2) } else { (3, 1) };
+            let (stride, channels) = match d["kind"].as_str().unwrap() {
+                "line" => (4, 2),
+                "dash" => (6, 3),
+                _ => (3, 1),
+            };
             let [vertex, index] = ["vertex", "index"].map(|k| &mesh[k]);
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
             if d["kind"] == "outline" {
@@ -90,7 +103,11 @@ impl Gpu {
                     (c.map(|c| c.0), shades)
                 })
             });
-            (d["clip"].clone(), json!([d["toScreen"], d["mark"]]), triangles.collect())
+            let mut dash = d["dash"].clone();
+            if let Some(id) = dash.get("id").and_then(J::as_u64) {
+                dash["id"] = json!(self.dashes[&id]);
+            }
+            (d["clip"].clone(), json!([d["toScreen"], d["mark"], dash]), triangles.collect())
         };
         draws.iter().map(draw).collect()
     }
@@ -534,7 +551,7 @@ fn sorted_lines_and_joints_by_feature_match() {
 
 #[test]
 fn lines_that_a_shader_cannot_draw_are_refused() {
-    for (name, value) in [("line-dasharray", json!([2, 1])), ("line-pattern", json!("image"))] {
+    for (name, value) in [("line-dasharray", json!(["literal", [0, 0]])), ("line-pattern", json!("image"))] {
         let mut layer = line();
         layer["paint"][name] = value;
         let mut r = Renderer::new(&document(&parcels(), &[layer]), view()).unwrap();
@@ -604,6 +621,67 @@ macro_rules! random_changes {
             random_changes($scene, $seed);
         }
     )*};
+}
+
+fn dashed() -> J {
+    let mut layer = line();
+    layer["paint"]["line-dasharray"] = json!([2, 1]);
+    layer
+}
+
+#[test]
+fn dashes_change_apart_from_the_lines() {
+    let mut scene = Scene::with(vec![dashed()]);
+    let kind = |scene: &Scene| scene.gpu.header["draws"][0]["kind"].clone();
+    assert_eq!((kind(&scene), scene.gpu.dashes.len()), ("dash".into(), 1));
+    scene.set_paint("line-dasharray", json!([3, 1, 1]));
+    assert_eq!(scene.show(), 256, "only the new pattern is sent");
+    assert_eq!(scene.gpu.dashes.len(), 1);
+    // The width scales the dashes too.
+    scene.set_paint("line-width", json!(6));
+    assert_written(&mut scene, [("shade1", 16), ("shade2", 16)]);
+    scene.set_paint("line-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
+    assert_written(&mut scene, [("shade0", 16)]);
+    // Between integer zooms, the stroke grows but the dashes keep their width.
+    scene.set_paint("line-width", json!(["interpolate", ["linear"], ["zoom"], 12, 6, 13, 10]));
+    scene.show();
+    scene.set_view(View { zoom: 12.5, ..view() });
+    assert_written(&mut scene, [("shade1", 16)]);
+    let moved = |scene: &mut Scene, r| {
+        scene.edit(regular(210, place(210), r, 4));
+        scene.show()
+    };
+    let n = moved(&mut scene, 0.004);
+    assert!((1..3000).contains(&n), "{n}");
+    // A solid line has other vertices.
+    scene.set_paint("line-dasharray", json!(null));
+    assert!(scene.show() > 100_000);
+    assert_eq!((kind(&scene), scene.gpu.dashes.len()), ("line".into(), 0));
+    scene.set_paint("line-dasharray", json!([2, 1]));
+    assert!(scene.show() > 100_000);
+}
+
+#[test]
+fn a_channel_that_comes_back_has_no_old_values() {
+    let by_kind = |a, b| json!(["match", ["get", "kind"], 0, a, b]);
+    let by_key = |far: f64| json!(["interpolate", ["linear"], ["get", "key"], 0, 0.1, 400, far]);
+    let mut dash = Scene::with(vec![dashed()]);
+    dash.set_paint("line-width", by_key(9.));
+    dash.show();
+    dash.set_paint("line-dasharray", json!(null));
+    dash.set_paint("line-width", by_key(3.));
+    dash.show();
+    dash.set_paint("line-dasharray", json!([2, 1]));
+    dash.show();
+    let mut fill = Scene::with(vec![outlined()]);
+    fill.set_paint("fill-opacity", by_key(0.9));
+    fill.set_paint("fill-outline-color", by_kind("#f00", "#00f"));
+    fill.show();
+    fill.set_paint("fill-outline-color", json!(null));
+    fill.set_paint("fill-opacity", by_key(0.3));
+    fill.show();
+    fill.set_paint("fill-outline-color", by_kind("#f00", "#00f"));
+    fill.show();
 }
 
 fn outlined() -> J {
@@ -687,6 +765,9 @@ random_changes! {
     polygon_and_boundary_changes_match_a_new_renderer_1: Scene::with(both()), 7;
     polygon_and_boundary_changes_match_a_new_renderer_2: Scene::with(both()), 8;
     polygon_and_boundary_changes_match_a_new_renderer_3: Scene::with(both()), 9;
+    dash_changes_match_a_new_renderer_1: Scene::with(vec![dashed()]), 17;
+    dash_changes_match_a_new_renderer_2: Scene::with(vec![dashed()]).defer(), 18;
+    dash_changes_match_a_new_renderer_3: Scene::with(vec![outlined(), dashed()]), 19;
     outline_changes_match_a_new_renderer_1: Scene::with(vec![outlined()]), 14;
     outline_changes_match_a_new_renderer_2: Scene::with(vec![outlined()]), 15;
     outline_changes_match_a_new_renderer_3: Scene::with(vec![outlined(), line()]).defer(), 16;
@@ -723,6 +804,11 @@ fn random_changes(mut scene: Scene, seed: u64) {
                         );
                     }
                 },
+                29.. if random(2) == 0 => {
+                    let by_zoom = json!(["step", ["zoom"], ["literal", [2, 1]], 12.2, ["literal", [1, 2, 3]]]);
+                    let dashes = [json!(null), json!([3, 1]), json!([2, 0]), by_zoom];
+                    scene.set_paint("line-dasharray", dashes[random(4)].clone());
+                }
                 26.. => {
                     let on = json!(["case", ["boolean", ["feature-state", "on"], false], 12, 2]);
                     let (name, values) = match random(4) {

@@ -23,6 +23,15 @@ pub(crate) enum Channel {
     Color,
     /// How far a line reaches from its center, how far its gap does, its soft edge, and its offset.
     Stroke,
+    /// The width of a dashed line at the integer zoom, which scales its dashes.
+    DashWidth,
+}
+
+impl Channel {
+    fn zoom(self, ctx: &Ctx) -> f64 {
+        let zoom = ctx.transform.zoom;
+        if self == Self::DashWidth { zoom.floor() } else { zoom }
+    }
 }
 
 type Keys = (Channel, &'static [Paint]);
@@ -36,11 +45,13 @@ fn channels(layer: &Layer) -> &'static [Keys] {
     const LINE: &[Keys] = &[
         (Channel::Color, &[Paint::LineOpacity, Paint::LineColor]),
         (Channel::Stroke, &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur]),
+        (Channel::DashWidth, &[Paint::LineWidth]),
     ];
     match layer.layer_type() {
         LayerType::Fill if layer.paint_properties().is_set(Paint::FillOutlineColor) => FILL,
         LayerType::Fill => &FILL[..1],
-        LayerType::Line => LINE,
+        LayerType::Line if layer.paint_properties().is_set(Paint::LineDasharray) => LINE,
+        LayerType::Line => &LINE[..2],
         _ => &[],
     }
 }
@@ -49,8 +60,10 @@ fn channels(layer: &Layer) -> &'static [Keys] {
 pub(crate) fn unedited_plans<'a>(
     layer: &mut Layer,
     changed: impl Iterator<Item = &'a str>,
-) -> [std::cell::OnceCell<Rc<PropertyPlan>>; 2] {
+) -> [std::cell::OnceCell<Rc<PropertyPlan>>; 3] {
     let mut plans = std::mem::take(&mut layer.gpu_plans);
+    // An unused channel would not notice the edits that concern it.
+    plans[channels(layer).len()..].iter_mut().for_each(|plan| drop(plan.take()));
     for name in changed {
         for (plan, (_, keys)) in plans.iter_mut().zip(channels(layer)) {
             if keys.iter().any(|key| key.name() == name) {
@@ -78,7 +91,7 @@ pub(crate) enum PaintInputs {
 }
 
 impl PaintInputs {
-    fn new(plan: &Rc<PropertyPlan>, ctx: &Ctx, states: &ChangeLog<FeatureStateKey>) -> Self {
+    fn new(plan: &Rc<PropertyPlan>, ctx: &Ctx, zoom: f64, states: &ChangeLog<FeatureStateKey>) -> Self {
         type D = Dependencies;
         let reads = plan.dependencies();
         let host = D::PITCH | D::BEARING | D::DISTANCE_FROM_CAMERA | D::AVAILABLE_IMAGES | D::SUPPORTED_SCRIPT;
@@ -87,7 +100,7 @@ impl PaintInputs {
         }
         Self::Plan {
             plan: plan.clone(),
-            zoom: reads.contains(D::ZOOM).then_some(ctx.transform.zoom.to_bits()),
+            zoom: reads.contains(D::ZOOM).then_some(zoom.to_bits()),
             feature_state: reads.contains(D::FEATURE_STATE).then(|| states.now()),
             global_state: reads.contains(D::GLOBAL_STATE).then(|| ctx.global_state.cloned()),
             pixel_ratio: ctx.transform.pixel_ratio.to_bits(),
@@ -143,6 +156,8 @@ impl Rule {
 pub(crate) trait Shapes {
     /// The name of the pipeline that draws them.
     const KIND: &'static str;
+    /// The start of the names of the layer's properties.
+    const LAYER: &'static str = Self::KIND;
     /// Words in a vertex. The last one starts with the slot, so that paint needs no vertex.
     const STRIDE: usize;
     /// Whether vertices that no triangle uses must be cleared, because they could start an edge.
@@ -240,6 +255,7 @@ impl Layout {
 /// What the consumer holds of one tile. The geometry itself stays with the GPU.
 #[derive(Clone)]
 pub(crate) struct HeldTile {
+    pub(crate) kind: &'static str,
     pub(crate) revision: Revision,
     pub(crate) layout: Layout,
     /// Of each slot's geometry, to recognize it in a bucket that was built again.
@@ -317,6 +333,15 @@ pub(crate) enum Outline {
     Everywhere,
 }
 
+/// How a tile of dashed lines uses its dashes. Lengths are in CSS pixels at the integer zoom.
+pub(crate) struct DashScale {
+    pub(crate) dash: Rc<line::DashKey>,
+    /// For each tile unit.
+    pub(crate) along: f64,
+    /// Tile units for each unit of a line's offset.
+    pub(crate) offset: f64,
+}
+
 pub(crate) struct TileShapes {
     pub(crate) kind: &'static str,
     pub(crate) stride: usize,
@@ -329,6 +354,8 @@ pub(crate) struct TileShapes {
     pub(crate) geometry: Geometry,
     pub(crate) channels: Vec<(PaintInputs, Shades)>,
     pub(crate) outline: Outline,
+    /// For the kind `dash`, unless this zoom has no dashes.
+    pub(crate) dash: Option<DashScale>,
     /// The features of the source layer whose hits changed. `None` if any may have.
     pub(crate) features: Option<Vec<usize>>,
 }
@@ -415,7 +442,7 @@ impl<'a> Painter<'a> {
         let pixel_ratio = ctx.transform.pixel_ratio;
         let shared = keys.iter().all(|&key| layer.paint(key).is_feature_constant());
         let plan = (!shared).then(|| slot.get_or_init(|| Rc::new(layer.property_plan(keys.iter().copied()))));
-        let constant = |key| ctx.paint(layer, key, None, &dummy_tile());
+        let constant = |key| ctx.eval_paint(layer, layer.paint(key), None, &dummy_tile(), channel.zoom(ctx));
         let palette = if shared {
             let row: Vec<Value> = keys.iter().map(|&key| constant(key)).collect();
             Some((Rule::Shared, vec![channel.shade(&row, pixel_ratio)]))
@@ -482,6 +509,11 @@ impl<'a> Painter<'a> {
                     if o < MIN_OPACITY { [0.; 4] } else { c.map(|v| (v * o) as f32) }
                 };
                 Ok(opacity.iter().zip(&self.colors).map(shade).collect())
+            }
+            Channel::DashWidth => {
+                let [width, ..] = &mut self.numbers;
+                write(scan, rows, &mut [PaintColumn::Number(width)]).map_err(failed)?;
+                Ok(width.iter().map(|&[width]| [width as f32, 0., 0., 0.]).collect())
             }
             Channel::Stroke => {
                 write(scan, rows, &mut self.numbers.each_mut().map(|column| PaintColumn::Number(column)))
@@ -560,6 +592,7 @@ impl Channel {
                 if opacity < MIN_OPACITY { [0.; 4] } else { color(&row[1], opacity) }
             }
             Self::Stroke => line::stroke([0, 1, 2, 3].map(|i| num(&row[i])), pixel_ratio),
+            Self::DashWidth => [num(&row[0]) as f32, 0., 0., 0.],
         }
     }
 }
@@ -601,9 +634,14 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
+    let floor_env = ctx.eval_environment(ctx.transform.zoom.floor()).with_image_lookup(&lookup);
+    let env_of = |channel| if channel == Channel::DashWidth { &floor_env } else { &env };
     let channels = channels(layer);
-    let mut painters: Vec<_> =
-        channels.iter().zip(&layer.gpu_plans).map(|(&keys, slot)| Painter::new(layer, ctx, &env, slot, keys)).collect();
+    let mut painters: Vec<_> = channels
+        .iter()
+        .zip(&layer.gpu_plans)
+        .map(|(&keys, slot)| Painter::new(layer, ctx, env_of(keys.0), slot, keys))
+        .collect();
     let mut scratch = S::Scratch::default();
     let mut out = Vec::new();
     for tf in tiles {
@@ -621,7 +659,8 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         };
         // Slots mean the same place in the drawing order as long as there are as many of them.
         let count = shapes.slots();
-        let comparable = held.filter(|h| h.hashes.len() == count && h.channels.len() == channels.len());
+        let comparable =
+            held.filter(|h| h.kind == S::KIND && h.hashes.len() == count && h.channels.len() == channels.len());
         let slots = comparable.and_then(|held| match changed.as_deref() {
             Some(changed) => replaced(shapes, &mut scratch, held, changed.iter().copied()),
             // Many small writes cost more than one large one.
@@ -633,16 +672,18 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         let mut shades = Vec::with_capacity(painters.len());
         let mut hits = changed.clone();
         for (i, painter) in painters.iter_mut().enumerate() {
-            let inputs = painter.plan.map_or(PaintInputs::Unknown, |plan| PaintInputs::new(plan, ctx, states));
+            let inputs = painter
+                .plan
+                .map_or(PaintInputs::Unknown, |plan| PaintInputs::new(plan, ctx, painter.channel.zoom(ctx), states));
             let known = known.map(|(held, changed)| (&held.channels[i], changed));
-            let new = painter.paint(shapes, layer, &inputs, &env, states, known)?;
+            let new = painter.paint(shapes, layer, &inputs, env_of(painter.channel), states, known)?;
             if painter.channel == Channel::Stroke {
                 let moved = known.and_then(|(held, _)| moved_hits(held, &new));
                 hits = hits.zip(moved).map(|(a, b)| [a, b].concat());
             }
             shades.push((inputs, new));
         }
-        let tr = ctx.translate(layer, S::KIND, &tf.tile);
+        let tr = ctx.translate(layer, S::LAYER, &tf.tile);
         let world = ctx.tile_to_world(&tf.tile);
         let screen = |p: [f64; 2]| {
             let w = world(p);
@@ -660,6 +701,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             geometry,
             channels: shades,
             outline: Outline::None,
+            dash: None,
             features: hits.map(|slots| slots.iter().map(|&slot| shapes.feature(slot).index).collect()),
         });
     }

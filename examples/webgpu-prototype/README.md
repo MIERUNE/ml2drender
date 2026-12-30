@@ -27,7 +27,9 @@ The outline of a fill, which is on by default, needs no data of its own. One bit
 
 A frame updates the hits of a layer when at most 256 features changed, and shares them when none did. When a layer needs all its hits again, as after a pan or a new width, the frame leaves them out. They are built when someone asks, or just before an edit changes what they were made of, so that they always describe their own frame. If the frame is replaced first, they are never built. Hits built late are kept, so the next edit updates them too.
 
-It accepts an opaque background, solid fills with or without `fill-antialias` and `fill-outline-color`, and lines without a pattern, gradient or dashes, in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
+A layer with `line-dasharray` has vertices of its own kind, with the distance along the line and how much an offset lengthens it, so that solid lines do not carry them. The pattern is the distance texture of the CPU, 256 bytes or 3,840 with round caps, and is sent once for all layers that use it. The line width at the integer zoom scales the dashes, and is a third channel. Setting or removing the dashes sends the tile again, while another pattern sends only itself. A pattern that differs by feature is refused. No layer of the styles below has one, but 72 of 475 have a width that does.
+
+It accepts an opaque background, solid fills with or without `fill-antialias` and `fill-outline-color`, and solid or dashed lines without a pattern or gradient, in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
 
 ## Result
 
@@ -101,6 +103,22 @@ Milliseconds in Chrome among 100,000 parcels, each change presented at once, wit
 | A color of an `interpolate` | 5.0, 1.0 | 5.1, 1.7 | 921,792 bytes |
 | Hover by `feature-state` | 0.25, 0.8 | 0.40, 2.6 | 128 bytes |
 
+### Dashed lines
+
+[The test](tests/drag.test.ts) draws dashed open lines with each cap and changes the pattern, width, gap, offset, blur and zoom, including widths and patterns that depend on the feature or the zoom. At zooms 12 and 13.1, no channel differed from a fresh CPU render by more than two steps of 255, and at most 2 pixels by two. At the fractional zooms 12.37 and 11.6, 2 pixels with butt caps differed by up to 49 steps. As above, these lines have a large `line-miter-limit`. Without the dashes, 2,229 to 44,299 pixels differed, except for the pattern `[2, 0]`, which has no gap unless its caps are round.
+
+Milliseconds to apply a change among 100,000 open lines and prepare its frame, presented at once, with ml-style-vm 0.2.4. This is one run, with 101 changes for the first three rows and 21 for the others. Preparing the whole scene took 37–44 ms with dashes and 33–39 ms without, and uploaded 15.8 MB instead of 11.9 MB.
+
+| Change | Solid | Uploaded | Dashed | Uploaded |
+| --- | ---: | ---: | ---: | ---: |
+| Move a corner | 0.11 | 1,696 bytes | 0.14 | 2,208 bytes |
+| Add or remove a corner | 0.11 | 1,568 bytes | 0.14 | 2,016 bytes |
+| Pan by a pixel | 0.03 | 0 | 0.03 | 0 |
+| A color of a `match` | 0.11 | 64 bytes | 0.11 | 64 bytes |
+| Hover by `feature-state` | 0.24 | 128 bytes | 0.23 | 128 bytes |
+| One width for all | 0.09 | 64 bytes | 0.09 | 128 bytes |
+| A width of a `match` | 3.4 | 921,664 bytes | 6.0 | 1,843,328 bytes |
+
 ### Interpolated colors with ml-style-vm 0.2.4
 
 Version 0.2.4 writes a single color ramp directly. Milliseconds to change a color of an `interpolate` among 100,000 features and prepare the frame, presented at once. Each range covers the means of four runs of 41 changes, which alternated between the versions while other programs kept the machine busy.
@@ -154,14 +172,13 @@ This is one machine. The numbers include neither the session, which looks for th
 | Missing | Layers of 3,316 | Styles of 13 |
 | --- | ---: | ---: |
 | `symbol` | 1,030 | 13 |
-| `line-dasharray` | 475 | 13 |
 | `fill-pattern` | 13 | 5 |
 | `circle` | 10 | 1 |
 | `background` above other layers | 4 | 1 |
 | `fill-extrusion` | 2 | 2 |
 | `raster` | 1 | 1 |
 
-The other 1,781 layers (54%) could be drawn. In 11 of the styles, fills, lines or other layers lie above the first symbol layer, so labels drawn on the CPU cannot simply go on top.
+Before dashes were supported, 475 more layers in all 13 styles were missing, and 1,781 (54%) could be drawn. Now it is 2,256 (68%). In 11 of the styles, fills, lines or other layers lie above the first symbol layer, so labels drawn on the CPU cannot simply go on top.
 
 ## Mismatches
 

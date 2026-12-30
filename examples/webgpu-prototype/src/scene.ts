@@ -12,8 +12,8 @@ export interface Line extends Omit<Parcel, 'geometry'> { geometry: { type: 'Line
 export type Shape = Parcel | Line;
 
 /** Which layers draw the features. `line` alone draws open lines, `both` draws parcels with boundaries,
- * and `outlined` parcels with the thin outline that fills have by default. */
-export type Layers = 'fill' | 'outlined' | 'line' | 'both';
+ * `dash` draws dashed open lines, and `outlined` parcels with the thin outline that fills have by default. */
+export type Layers = 'fill' | 'outlined' | 'line' | 'both' | 'dash';
 
 /** Four z12 tiles meet here. */
 const CORNER: Point = [360 / 4096, 0];
@@ -57,7 +57,7 @@ export const style = (features: Shape[], sorted = false, layers: Layers = 'fill'
   sources: { parcels: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
   layers: [
     { id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } },
-    ...(layers === 'line' ? [] : [{
+    ...(layers === 'line' || layers === 'dash' ? [] : [{
       id: 'parcels', type: 'fill', source: 'parcels',
       layout: sorted ? { 'fill-sort-key': ['get', 'key'] } : {},
       paint: {
@@ -70,7 +70,7 @@ export const style = (features: Shape[], sorted = false, layers: Layers = 'fill'
       // The CPU draws thin lines with approximate edges, but not with such miters.
       layout: { 'line-miter-limit': 100, ...(sorted ? { 'line-sort-key': ['get', 'key'] } : {}) },
       paint: {
-        'line-width': 5, 'line-opacity': 0.6,
+        'line-width': 5, 'line-opacity': 0.6, ...(layers === 'dash' ? { 'line-dasharray': [2, 1] } : {}),
         'line-color': ['match', ['id'], 1, '#a00', 2, '#00a', 3, '#070', '#555'],
       },
     }]),

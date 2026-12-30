@@ -22,7 +22,7 @@ mod kernel;
 mod libm4;
 mod line;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use line::gpu_lines;
+pub(crate) use line::{DashKey, gpu_lines};
 mod line_segment;
 mod paint_extent;
 mod patch;

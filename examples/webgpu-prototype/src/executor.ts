@@ -1,28 +1,33 @@
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
 import type { Frame, Hits } from './core.ts';
 
-type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1';
+type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1' | 'class2' | 'shade2';
 interface Write { mesh: number; buffer: Buffer; offset: number; start: number; length: number }
 interface Header {
   width: number;
   height: number;
   pixelRatio: number;
   clear: [number, number, number, number];
-  /** `shades` has the size of one buffer for each channel: the color, and the stroke of a line or the outline color of a fill. */
+  /** `shades` has the size of one buffer for each channel: the color, the stroke of a line or the outline color of a fill, and the width that scales dashes. */
   creates: { mesh: number; vertex: number; index: number; class: number; shades: number[] }[];
   /** New shade buffers, whose contents follow in the writes. */
-  resizes: { mesh: number; channel: 0 | 1; size: number }[];
+  resizes: { mesh: number; channel: 0 | 1 | 2; size: number }[];
   writes: Write[];
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
-  draws: { mesh: number; kind: Kind; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number] }[];
+  draws: { mesh: number; kind: Kind; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash }[];
   drops: number[];
+  /** New dash patterns: rows of 256 bytes. */
+  dashes: { dash: number; start: number; length: number }[];
+  unusedDashes: number[];
 }
-type Kind = 'fill' | 'outline' | 'line';
+type Kind = 'fill' | 'outline' | 'line' | 'dash';
+/** Repeats for each tile unit and the softness of the ends, for a line of width one, and tile units for each unit of offset. */
+interface Dash { id: number; rows: number; full: boolean; along: number; offset: number; soft: number }
 interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind, GPUBindGroup>> }
 
 const VIEW = `
-struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f }
+struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, dash: vec4f, ratio: f32 }
 @group(0) @binding(0) var<uniform> view: View;
 @group(1) @binding(0) var<storage, read> classes: array<u32>;
 @group(1) @binding(1) var<storage, read> colors: array<vec4f>;`;
@@ -101,6 +106,60 @@ struct Out {
   return in.color * clamp(min(d - (in.stroke.y - in.stroke.z), in.stroke.x - d) / in.stroke.z, 0, 1);
 }`;
 
+// A line whose coverage also follows a pattern (`Dash::coverage` in crates/core/src/render/line/atlas.rs).
+const DASH = `${VIEW}
+@group(1) @binding(2) var<storage, read> strokeClasses: array<u32>;
+@group(1) @binding(3) var<storage, read> strokes: array<vec4f>;
+/** The width at the integer zoom. */
+@group(1) @binding(4) var<storage, read> widthClasses: array<u32>;
+@group(1) @binding(5) var<storage, read> widths: array<vec4f>;
+/** Distances to the nearest end of a dash, four in a word. */
+@group(2) @binding(0) var<storage, read> pattern: array<u32>;
+struct Out {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) color: vec4f,
+  @location(1) @interpolate(flat) stroke: vec4f,
+  @location(2) @interpolate(linear) side: vec3f,
+}
+@vertex fn vertex(@location(0) p: vec2f, @location(1) bytes: vec4i, @location(2) along: f32, @location(3) longer: f32,
+    @location(4) flags: u32) -> Out {
+  let slot = flags & 0x3fffffff;
+  let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
+  let stroke = strokes[strokeClasses[slot]];
+  let extrude = vec4f(bytes) / 63;
+  let shift = stroke.w * side.y * extrude.zw + stroke.x * extrude.xy;
+  // A line that grows from nothing uses its current width.
+  var width = widths[widthClasses[slot]].x;
+  if (width <= 0) { width = select(2 * stroke.x - 1 / view.ratio, stroke.x - stroke.y, stroke.y > 0); }
+  let repeats = view.dash.x / width;
+  var soft = view.dash.z / width;
+  // A pattern without gaps is a solid line, unless the line is very thin.
+  if (view.dash.w < 0 && soft <= 0.5) { soft = 0; }
+  let x = along * repeats - longer * stroke.w * view.dash.y * repeats;
+  return Out(vec4f(p * view.scale + view.shift + shift * view.pixel, 0, 1), colors[classes[slot]], vec4f(stroke.xyz, soft), vec3f(side, x));
+}
+fn texel(x: u32, y: u32) -> f32 {
+  let i = y * 256 + (x & 255);
+  return f32((pattern[i / 4] >> (i % 4 * 8)) & 255);
+}
+fn row(x: f32, y: u32) -> f32 {
+  let i = u32(i32(floor(x)));
+  return mix(texel(i, y), texel(i + 1, y), fract(x));
+}
+@fragment fn fragment(in: Out) -> @location(0) vec4f {
+  let d = length(in.side.xy) * in.stroke.x;
+  var alpha = clamp(min(d - (in.stroke.y - in.stroke.z), in.stroke.x - d) / in.stroke.z, 0, 1);
+  let soft = in.stroke.w;
+  if (view.dash.w != 0 && soft > 0) {
+    let last = abs(view.dash.w) - 1;
+    let y = clamp(last / 2 * (1 - in.side.y), 0, last);
+    let x = in.side.z * 256 - 0.5;
+    let distance = mix(row(x, u32(y)), row(x, min(u32(y) + 1, u32(last))), fract(y)) / 255;
+    alpha *= smoothstep(0.5 - soft, 0.5 + soft, distance);
+  }
+  return in.color * alpha;
+}`;
+
 function parse(bytes: Uint8Array<ArrayBuffer>): [Header, Uint8Array<ArrayBuffer>] {
   const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true);
   return [JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + n))) as Header, bytes.subarray(4 + n)];
@@ -111,6 +170,7 @@ export class Executor {
   readonly #context: GPUCanvasContext;
   readonly #pipelines: Record<Kind, GPURenderPipeline>;
   readonly #meshes = new Map<number, Mesh>();
+  readonly #dashes = new Map<number, { buffer: GPUBuffer; bind: GPUBindGroup }>();
   #stencil?: GPUTexture;
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
   /** Prepared but not presented. The buffers still hold what is on screen. */
@@ -126,14 +186,15 @@ export class Executor {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
     });
     const layout = (...buffers: GPUBufferBindingLayout[]) => device.createBindGroupLayout({
-      entries: buffers.map((buffer, binding) => ({ binding, visibility: GPUShaderStage.VERTEX, buffer })),
+      entries: buffers.map((buffer, binding) => ({ binding, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer })),
     });
     const view = layout({ type: 'uniform', hasDynamicOffset: true });
     const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState) => {
       const module = device.createShaderModule({ code });
-      const storage = Array.from({ length: storages }, () => ({ type: 'read-only-storage' as const }));
+      const readOnly = { type: 'read-only-storage' as const };
+      const storage = Array.from({ length: storages }, () => readOnly);
       return device.createRenderPipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [view, layout(...storage)] }),
+        layout: device.createPipelineLayout({ bindGroupLayouts: [view, layout(...storage), ...(code === DASH ? [layout(readOnly)] : [])] }),
         vertex: {
           module,
           buffers: formats.length ? [{
@@ -158,6 +219,7 @@ export class Executor {
       fill: pipeline(FILL, 2, [['float32x2', 0], ['uint32', 8]], { passOp: 'replace' }),
       outline: pipeline(OUTLINE, 3, [], { compare: 'not-equal' }),
       line: pipeline(LINE, 4, [['float32x2', 0], ['sint8x4', 8], ['uint32', 12]], {}),
+      dash: pipeline(DASH, 6, [['float32x2', 0], ['sint8x4', 8], ['float32', 12], ['float32', 16], ['uint32', 20]], {}),
     };
   }
 
@@ -177,6 +239,7 @@ export class Executor {
   /** Show the newest prepared frame. Frames it overtakes still contribute their uploads. */
   present() {
     const drops: number[] = [];
+    const unused: number[] = [];
     this.uploaded = 0;
     for (const { bytes, hits } of this.#pending) {
       const [header, payload] = parse(bytes);
@@ -190,8 +253,17 @@ export class Executor {
       for (const w of header.writes) {
         this.#device.queue.writeBuffer(this.#meshes.get(w.mesh)!.buffers[w.buffer]!, w.offset, payload, w.start, w.length);
       }
+      for (const { dash, start, length } of header.dashes) {
+        const buffer = this.#buffer(length, GPUBufferUsage.STORAGE);
+        this.#device.queue.writeBuffer(buffer, 0, payload, start, length);
+        const bind = this.#device.createBindGroup({
+          layout: this.#pipelines.dash.getBindGroupLayout(2), entries: [{ binding: 0, resource: { buffer } }],
+        });
+        this.#dashes.set(dash, { buffer, bind });
+      }
       this.uploaded += payload.byteLength;
       drops.push(...header.drops);
+      unused.push(...header.unusedDashes);
       this.#shown?.hits.free();
       this.#shown = { header, hits };
     }
@@ -200,6 +272,10 @@ export class Executor {
     for (const id of drops) {
       for (const buffer of Object.values(this.#meshes.get(id)!.buffers)) buffer.destroy();
       this.#meshes.delete(id);
+    }
+    for (const id of unused) {
+      this.#dashes.get(id)!.buffer.destroy();
+      this.#dashes.delete(id);
     }
   }
 
@@ -229,9 +305,10 @@ export class Executor {
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     const views = this.#view(draws.length);
     const data = new Float32Array(draws.length * 64);
-    draws.forEach(({ toScreen: [sx, sy, tx, ty] }, i) =>
+    draws.forEach(({ toScreen: [sx, sy, tx, ty], dash }, i) =>
       data.set([2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
-        2 * pixelRatio / width, -2 * pixelRatio / height, width, height], i * 64));
+        2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
+        ...(dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows] : [0, 0, 0, 0]), pixelRatio], i * 64));
     this.#device.queue.writeBuffer(views.buffer, 0, data);
     if (this.#stencil?.width !== width || this.#stencil.height !== height) {
       this.#stencil?.destroy();
@@ -246,7 +323,7 @@ export class Executor {
       }],
       depthStencilAttachment: { view: this.#stencil.createView(), stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
-    draws.forEach(({ mesh: id, kind, mark, pieces, clip: [x0, y0, x1, y1] }, i) => {
+    draws.forEach(({ mesh: id, kind, mark, pieces, dash, clip: [x0, y0, x1, y1] }, i) => {
       const mesh = this.#meshes.get(id)!;
       const { vertex, index } = mesh.buffers;
       pass.setPipeline(this.#pipelines[kind]);
@@ -258,6 +335,8 @@ export class Executor {
         for (const [first, count] of pieces) pass.draw(count * 6, 1, first * 6);
         return;
       }
+      // Without dashes at this zoom, the shader reads no pattern, but one must be bound.
+      if (kind === 'dash') pass.setBindGroup(2, dash ? this.#dashes.get(dash.id)!.bind : this.#noDash());
       pass.setVertexBuffer(0, vertex!);
       pass.setIndexBuffer(index!, 'uint32');
       for (const [first, count] of pieces) pass.drawIndexed(count, 1, first);
@@ -301,12 +380,21 @@ export class Executor {
     return this.#device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
   }
 
-  #bind(kind: Kind, { vertex, class0, shade0, class1 = class0, shade1 = shade0 }: Mesh['buffers']) {
+  #empty?: GPUBindGroup;
+  #noDash() {
+    return this.#empty ??= this.#device.createBindGroup({
+      layout: this.#pipelines.dash.getBindGroupLayout(2),
+      entries: [{ binding: 0, resource: { buffer: this.#buffer(4, GPUBufferUsage.STORAGE) } }],
+    });
+  }
+
+  #bind(kind: Kind, { vertex, class0, shade0, class1 = class0, shade1 = shade0, class2, shade2 }: Mesh['buffers']) {
     const buffers = {
       fill: [class0, shade0],
       // The color of the interior, if the outline has none.
       outline: [class1, shade1, vertex],
       line: [class0, shade0, class1, shade1],
+      dash: [class0, shade0, class1, shade1, class2, shade2],
     }[kind] as GPUBuffer[];
     return this.#device.createBindGroup({
       layout: this.#pipelines[kind].getBindGroupLayout(1),
@@ -320,7 +408,7 @@ export class Executor {
       index: this.#buffer(c.index, GPUBufferUsage.INDEX),
     };
     c.shades.forEach((size, i) => {
-      const channel = i as 0 | 1;
+      const channel = i as 0 | 1 | 2;
       buffers[`class${channel}`] = this.#buffer(c.class, GPUBufferUsage.STORAGE);
       buffers[`shade${channel}`] = this.#buffer(size, GPUBufferUsage.STORAGE);
     });
@@ -336,7 +424,7 @@ export class Executor {
         buffer,
         bind: this.#device.createBindGroup({
           layout: this.#pipelines.fill.getBindGroupLayout(0),
-          entries: [{ binding: 0, resource: { buffer, size: 32 } }],
+          entries: [{ binding: 0, resource: { buffer, size: 64 } }],
         }),
       };
     }
