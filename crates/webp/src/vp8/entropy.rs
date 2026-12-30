@@ -1,5 +1,8 @@
 //! VP8 boolean arithmetic coding (RFC 6386 §7) and residual tokens (§13).
-use super::{Block, tables::Probs};
+use super::{
+    Block, Levels,
+    tables::{DEFAULT, Probs, UPDATES},
+};
 use crate::Error;
 
 // Internal nodes are positive indices. A leaf is the complement of its symbol.
@@ -221,67 +224,11 @@ impl Writer {
         Ok(())
     }
 
-    #[inline(always)]
-    fn symbol(&mut self, tree: &[[i8; 2]], probs: &[u8], mut path: u16, mut node: usize) -> Result<(), Error> {
-        while path > 1 {
-            let b = (path & 1) as usize;
-            self.bit(probs[node], b != 0)?;
-            node = tree[node][b] as usize;
-            path >>= 1;
-        }
-        Ok(())
-    }
-
     pub fn modes(&mut self, y: usize, uv: usize) -> Result<(), Error> {
         const LUMA: [u16; 5] = paths(&Y);
         const CHROMA: [u16; 4] = paths(&UV);
-        self.symbol(&Y, &Y_PROBS, LUMA[y], 0)?;
-        self.symbol(&UV, &UV_PROBS, CHROMA[uv], 0)
-    }
-
-    pub fn block(&mut self, probs: &Probs, plane: usize, mut ctx: usize, coeff: &Block) -> Result<u8, Error> {
-        const PATH: [u16; 12] = paths(&TOKEN);
-        let start = usize::from(plane == 0);
-        let end = ZIGZAG.iter().rposition(|&i| coeff[i] != 0).map_or(0, |i| i + 1);
-        // A zero coefficient suppresses the next end-of-block decision.
-        // Emit the single terminating zero bit after the last nonzero value.
-        let mut skip = false;
-        for i in start..end {
-            let v = coeff[ZIGZAG[i]];
-            let n = v.abs();
-            let p = &probs[plane][BAND[i]][ctx];
-            // EOB, zero and one are the first three leaves of TOKEN.
-            if !skip {
-                self.bit(p[0], true)?;
-            }
-            self.bit(p[1], n != 0)?;
-            skip = n == 0;
-            if skip {
-                ctx = 0;
-                continue;
-            }
-            self.bit(p[2], n != 1)?;
-            if n == 1 {
-                self.bit(128, v < 0)?;
-                ctx = 1;
-                continue;
-            }
-            let token = if n <= 4 { n as usize } else { 4 + BASE.partition_point(|&b| b <= n) };
-            self.symbol(&TOKEN, p, PATH[token] >> 3, 3)?;
-            if token >= 5 {
-                let extra = EXTRA[token - 5];
-                let value = n - BASE[token - 5];
-                for (k, &p) in extra.iter().rev().enumerate().rev() {
-                    self.bit(p, value & (1 << k) != 0)?;
-                }
-            }
-            self.bit(128, v < 0)?;
-            ctx = 2;
-        }
-        if end < 16 {
-            self.bit(probs[plane][BAND[end.max(start)]][ctx][0], false)?;
-        }
-        Ok(u8::from(end > start))
+        walk(&Y, LUMA[y], 0, |node, b| self.bit(Y_PROBS[node], b))?;
+        walk(&UV, CHROMA[uv], 0, |node, b| self.bit(UV_PROBS[node], b))
     }
 
     pub fn finish(mut self) -> Result<Vec<u8>, Error> {
@@ -292,6 +239,177 @@ impl Writer {
             self.emit(bytes)?;
         }
         Ok(self.data)
+    }
+}
+
+#[inline(always)]
+fn walk(
+    tree: &[[i8; 2]],
+    mut path: u16,
+    mut node: usize,
+    mut bit: impl FnMut(usize, bool) -> Result<(), Error>,
+) -> Result<(), Error> {
+    while path > 1 {
+        let b = path & 1 != 0;
+        bit(node, b)?;
+        node = tree[node][usize::from(b)] as usize;
+        path >>= 1;
+    }
+    Ok(())
+}
+
+/// Receives the decisions coding a residual block: first to count them, then to write them.
+pub(super) trait Tokens {
+    /// A decision whose probability the frame header can set.
+    fn node(&mut self, plane: usize, band: usize, ctx: usize, node: usize, bit: bool) -> Result<(), Error>;
+    /// A sign or magnitude bit of fixed probability.
+    fn fixed(&mut self, prob: u8, bit: bool) -> Result<(), Error>;
+
+    #[inline(always)]
+    fn block(&mut self, plane: usize, mut ctx: usize, coeff: &Levels) -> Result<u8, Error> {
+        const PATH: [u16; 12] = paths(&TOKEN);
+        let start = usize::from(plane == 0);
+        let end = ZIGZAG.iter().rposition(|&i| coeff[i] != 0).map_or(0, |i| i + 1);
+        // A zero coefficient suppresses the next end-of-block decision.
+        // Emit the single terminating zero bit after the last nonzero value.
+        let mut skip = false;
+        for i in start..end {
+            let v = i32::from(coeff[ZIGZAG[i]]);
+            let n = v.abs();
+            let band = BAND[i];
+            // EOB, zero and one are the first three leaves of TOKEN.
+            if !skip {
+                self.node(plane, band, ctx, 0, true)?;
+            }
+            self.node(plane, band, ctx, 1, n != 0)?;
+            skip = n == 0;
+            if skip {
+                ctx = 0;
+                continue;
+            }
+            self.node(plane, band, ctx, 2, n != 1)?;
+            if n == 1 {
+                self.fixed(128, v < 0)?;
+                ctx = 1;
+                continue;
+            }
+            let token = if n <= 4 { n as usize } else { 4 + BASE.partition_point(|&b| b <= n) };
+            walk(&TOKEN, PATH[token] >> 3, 3, |node, b| self.node(plane, band, ctx, node, b))?;
+            if token >= 5 {
+                let extra = EXTRA[token - 5];
+                let value = n - BASE[token - 5];
+                for (k, &p) in extra.iter().rev().enumerate().rev() {
+                    self.fixed(p, value & (1 << k) != 0)?;
+                }
+            }
+            self.fixed(128, v < 0)?;
+            ctx = 2;
+        }
+        if end < 16 {
+            self.node(plane, BAND[end.max(start)], ctx, 0, false)?;
+        }
+        Ok(u8::from(end > start))
+    }
+}
+
+/// Writes tokens with the probabilities chosen for the frame.
+pub(super) struct TokenWriter {
+    pub out: Writer,
+    pub probs: Probs,
+}
+
+impl Tokens for TokenWriter {
+    #[inline(always)]
+    fn node(&mut self, plane: usize, band: usize, ctx: usize, node: usize, bit: bool) -> Result<(), Error> {
+        self.out.bit(self.probs[plane][band][ctx][node], bit)
+    }
+
+    #[inline(always)]
+    fn fixed(&mut self, prob: u8, bit: bool) -> Result<(), Error> {
+        self.out.bit(prob, bit)
+    }
+}
+
+/// How often each decision was false and true.
+pub(super) struct Counts([[[[[u32; 2]; 11]; 3]; 8]; 4]);
+
+impl Tokens for Counts {
+    #[inline(always)]
+    fn node(&mut self, plane: usize, band: usize, ctx: usize, node: usize, bit: bool) -> Result<(), Error> {
+        self.0[plane][band][ctx][node][usize::from(bit)] += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn fixed(&mut self, _: u8, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+// The cost in 1/256 bit of a decision whose probability is i/256. Integer
+// arithmetic keeps the output identical across platforms.
+const COST: [u32; 257] = {
+    let mut costs = [0; 257];
+    let mut i = 1;
+    while i < 256 {
+        // log2(i) by repeated squaring of a Q30 mantissa.
+        let whole = (i as u32).ilog2();
+        let mut x = (i as u64) << (30 - whole);
+        let mut log = whole;
+        let mut bit = 0;
+        while bit < 8 {
+            x = (x * x) >> 30;
+            log *= 2;
+            if x >= 2 << 30 {
+                x >>= 1;
+                log += 1;
+            }
+            bit += 1;
+        }
+        costs[i] = 2048 - log;
+        i += 1;
+    }
+    costs
+};
+
+/// The probability of a false decision, from 1 to 255.
+pub(super) fn probability([no, yes]: [u32; 2]) -> u8 {
+    let (no, total) = (u64::from(no), u64::from(no) + u64::from(yes));
+    (no * 256 + total / 2).checked_div(total).map_or(255, |p| p.clamp(1, 255) as u8)
+}
+
+fn cost([no, yes]: [u32; 2], prob: u8) -> u64 {
+    let p = usize::from(prob);
+    u64::from(no) * u64::from(COST[p]) + u64::from(yes) * u64::from(COST[256 - p])
+}
+
+impl Counts {
+    pub fn new() -> Self {
+        Self([[[[[0; 2]; 11]; 3]; 8]; 4])
+    }
+
+    /// Write the probabilities that save more than their eight bits, and return the table in use.
+    pub fn write_probs(&self, header: &mut Writer) -> Result<Probs, Error> {
+        let mut probs = DEFAULT;
+        for (i, plane) in probs.iter_mut().enumerate() {
+            for (j, band) in plane.iter_mut().enumerate() {
+                for (k, nodes) in band.iter_mut().enumerate() {
+                    for (l, prob) in nodes.iter_mut().enumerate() {
+                        let count = self.0[i][j][k][l];
+                        let update = UPDATES[i][j][k][l];
+                        let best = probability(count);
+                        let flag = |bit: bool| cost([u32::from(!bit), u32::from(bit)], update);
+                        let better = cost(count, best) + flag(true) + 8 * 256 < cost(count, *prob) + flag(false);
+                        header.bit(update, better)?;
+                        if better {
+                            header.number(8, best.into())?;
+                            *prob = best;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(probs)
     }
 }
 
@@ -331,5 +449,15 @@ mod tests {
             assert_eq!(&writer.data[3..], &19u64.to_be_bytes()[8 - bytes..]);
             assert_eq!((writer.low, writer.bits), (7, 3));
         }
+    }
+
+    #[test]
+    fn costs_are_fixed_point_logarithms() {
+        for (i, &cost) in COST.iter().enumerate().skip(1) {
+            let exact = 256.0 * (8.0 - (i as f64).log2());
+            assert!((f64::from(cost) - exact).abs() <= 1.0, "{i}: {cost} {exact}");
+        }
+        assert_eq!([probability([0, 0]), probability([0, 7]), probability([7, 0])], [255, 1, 255]);
+        assert_eq!(probability([1, 3]), 64);
     }
 }

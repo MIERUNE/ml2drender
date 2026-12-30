@@ -12,6 +12,8 @@ pub(crate) use decode::decode;
 pub use encode::encode_lossy_rgba8;
 
 type Block = [i32; 16];
+// Quantized coefficients. The largest is 16320 / 8, in Y2.
+type Levels = [i16; 16];
 type Quant = [[i32; 2]; 3];
 
 fn quantizer(base: i32, delta: [i32; 5]) -> Quant {

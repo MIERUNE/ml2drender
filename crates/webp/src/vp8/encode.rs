@@ -1,6 +1,10 @@
 //! One intra frame with 16x16 luma prediction, 8x8 chroma and Y2 DC coding.
 use super::{
-    Block, Context, Plane, color, entropy::Writer, inverse, planes, predict::Border, quantizer, tables, walsh,
+    Block, Context, Levels, Plane, color,
+    entropy::{Counts, TokenWriter, Tokens, Writer, probability},
+    inverse, planes,
+    predict::Border,
+    quantizer, walsh,
 };
 use crate::{Error, Pixel, filled, reserved};
 
@@ -20,45 +24,84 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     let mut frame = planes(cols, rows).ok_or(Error::TooLarge)?;
     color::yuv(pixels, w, h, &mut frame);
 
-    // The VP8 quantization index increases with coarseness.
-    let index = ((100 - quality) as usize * 127 + 50) / 100;
-    let q = quantizer(index as i32, [0; 5]).map(|pair| pair.map(Divisor::new));
-    let mut modes = Writer::new();
-    modes.number(4, 0)?; // YUV, clamp hint, no segmentation, normal filter
-    modes.number(6, index / 5)?;
-    modes.number(6, 0)?; // sharpness, no adjustments and one token partition
-    modes.number(7, index)?;
-    modes.number(6, 0)?; // no quantizer deltas or entropy refresh
-    for &prob in tables::UPDATES.as_flattened().as_flattened().as_flattened() {
-        modes.bit(prob, false)?;
-    }
-    modes.bit(128, true)?;
-    modes.number(8, 180)?; // probability of a non-skipped macroblock
+    let index = quantizer_index(quality);
+    let q = quantizer(index as i32, [0; 5]).map(|pair| pair.map(|step| Divisor::new(step, BIAS)));
 
-    let mut tokens = Writer::new();
+    // Quantize the whole frame first. The probabilities precede the tokens they describe.
+    let mut counts = Counts::new();
+    let mut modes = reserved(cols * rows).ok_or(Error::TooLarge)?;
+    let mut levels: Vec<[Levels; 25]> = Vec::new();
     let mut above = filled(cols, Context::default()).ok_or(Error::TooLarge)?;
     for y in 0..rows {
         let mut left = Context::default();
         for (x, top) in above.iter_mut().enumerate() {
             let mb = Macroblock::encode(&mut frame, x, y, &q);
             let skip = mb.coeff.iter().all(|v| *v == [0; 16]);
-            modes.bit(180, skip)?;
-            modes.modes(mb.y, mb.uv)?;
+            modes.push((mb.y as u8, mb.uv as u8, skip));
             if skip {
                 left.nonzero.fill(0);
                 top.nonzero.fill(0);
             } else {
-                mb.write(&mut tokens, top, &mut left)?;
+                let mb = mb.coeff.map(|block| block.map(|v| v as i16));
+                write(&mut counts, &mb, top, &mut left)?;
+                levels.try_reserve(1).map_err(|_| Error::TooLarge)?;
+                levels.push(mb);
             }
         }
     }
     drop(frame);
-    let control = modes.finish()?;
-    let residual = tokens.finish()?;
+
+    let mut header = Writer::new();
+    header.number(4, 0)?; // YUV, clamp hint, no segmentation, normal filter
+    header.number(6, index / 5)?;
+    header.number(6, 0)?; // sharpness, no adjustments and one token partition
+    header.number(7, index)?;
+    header.number(6, 0)?; // no quantizer deltas or entropy refresh
+    let probs = counts.write_probs(&mut header)?;
+    let coded = levels.len() as u32;
+    let unskipped = probability([coded, modes.len() as u32 - coded]);
+    header.bit(128, true)?;
+    header.number(8, unskipped.into())?;
+
+    let mut tokens = TokenWriter { out: Writer::new(), probs };
+    let mut levels = levels.iter();
+    above.fill(Context::default());
+    for row in modes.chunks_exact(cols) {
+        let mut left = Context::default();
+        for (&(y, uv, skip), top) in row.iter().zip(&mut above) {
+            header.bit(unskipped, skip)?;
+            header.modes(y.into(), uv.into())?;
+            if skip {
+                left.nonzero.fill(0);
+                top.nonzero.fill(0);
+            } else if let Some(mb) = levels.next() {
+                write(&mut tokens, mb, top, &mut left)?;
+            }
+        }
+    }
+    let control = header.finish()?;
+    let residual = tokens.out.finish()?;
     if control.len() >= 1 << 19 {
         return Err(Error::TooLarge);
     }
     container(pixels, width, height, &control, &residual)
+}
+
+// The VP8 quantization index increases with coarseness. This is libwebp's
+// curve, so that a quality means about the same as in other encoders:
+// 127 * (1 - cbrt(c)) where c is 2/3 of the quality below 75% and rises twice as fast above.
+fn quantizer_index(quality: u8) -> usize {
+    let q = u32::from(quality);
+    let c = if q < 75 { 2 * q } else { 6 * q - 300 }; // of 300
+    127 - (0..127u32).find(|n| 300 * n.pow(3) >= 127u32.pow(3) * c).unwrap_or(127) as usize
+}
+
+#[test]
+fn quality_follows_libwebp() {
+    // 127 * (1 - cbrt(c)) rounded down, as in VP8SetSegmentParams.
+    for (quality, index) in [(0, 127), (50, 38), (75, 26), (80, 19), (95, 4), (100, 0)] {
+        assert_eq!(quantizer_index(quality), index, "quality {quality}");
+    }
 }
 
 // Forward DCT with sqrt(2)*cos(pi/8) and sqrt(2)*sin(pi/8) in Q14.
@@ -92,24 +135,29 @@ fn dct([a, b, c, d]: [i64; 4]) -> [i64; 4] {
 // 2^shift / step upward adds less than 1/step to the quotient whenever
 // the dividend is below 32768. That cannot cross the next integer.
 // DCT magnitudes are at most 8*255, Y2 at most 8 times that again.
-// Including half a step (<=220), the product still fits in signed i32.
+// Including the bias (<=220), the product still fits in signed i32.
+// libwebp's rounding for luma AC. It makes files 4-7% smaller for about 0.3 dB.
+const BIAS: i32 = 110;
+
 #[derive(Clone, Copy)]
 struct Divisor {
     step: i32,
+    bias: i32,
     multiplier: i32,
     shift: u32,
 }
 
 impl Divisor {
-    fn new(step: i32) -> Self {
+    // The bias is in 1/256 step. Below 128 it favors smaller levels, which take fewer bits.
+    fn new(step: i32, bias: i32) -> Self {
         let shift = 16 + step.ilog2();
         let multiplier = ((1 << shift) + step - 1) / step;
-        Self { step, multiplier, shift }
+        Self { step, bias: (step * bias) >> 8, multiplier, shift }
     }
 
     #[inline(always)]
     fn round(self, value: i32) -> i32 {
-        let n = ((value.abs() + (self.step >> 1)) * self.multiplier) >> self.shift;
+        let n = ((value.abs() + self.bias) * self.multiplier) >> self.shift;
         // Restore the sign without branching on individual coefficients.
         let sign = value >> 31;
         (n ^ sign) - sign
@@ -134,10 +182,12 @@ fn quantize(data: &mut Block, [dc, ac]: [Divisor; 2]) -> Block {
 fn reciprocal_rounding_matches_division() {
     for index in 0..128 {
         for step in quantizer(index, [0; 5]).into_iter().flatten() {
-            let divisor = Divisor::new(step);
-            for n in -16320i32..=16320 {
-                let expected = n.signum() * ((n.abs() + step / 2) / step);
-                assert_eq!(divisor.round(n), expected, "step={step} n={n}");
+            for bias in [0, BIAS, 128] {
+                let divisor = Divisor::new(step, bias);
+                for n in -16320i32..=16320 {
+                    let expected = n.signum() * ((n.abs() + step * bias / 256) / step);
+                    assert_eq!(divisor.round(n), expected, "step={step} n={n}");
+                }
             }
         }
     }
@@ -206,23 +256,24 @@ impl Macroblock {
         }
         Self { y: ymode, uv, coeff }
     }
+}
 
-    fn write(&self, w: &mut Writer, top: &mut Context, left: &mut Context) -> Result<(), Error> {
-        for (i, block) in self.coeff.iter().enumerate() {
-            let (plane, base, n, j) = match i {
-                0 => (1, 0, 1, 0),
-                1..=16 => (0, 1, 4, i - 1),
-                17..=20 => (2, 5, 2, i - 17),
-                _ => (2, 7, 2, i - 21),
-            };
-            let a = &mut top.nonzero[base + j % n];
-            let b = &mut left.nonzero[base + j / n];
-            let nz = w.block(&tables::DEFAULT, plane, usize::from(*a + *b), block)?;
-            *a = nz;
-            *b = nz;
-        }
-        Ok(())
+#[inline(always)]
+fn write(out: &mut impl Tokens, levels: &[Levels; 25], top: &mut Context, left: &mut Context) -> Result<(), Error> {
+    for (i, block) in levels.iter().enumerate() {
+        let (plane, base, n, j) = match i {
+            0 => (1, 0, 1, 0),
+            1..=16 => (0, 1, 4, i - 1),
+            17..=20 => (2, 5, 2, i - 17),
+            _ => (2, 7, 2, i - 21),
+        };
+        let a = &mut top.nonzero[base + j % n];
+        let b = &mut left.nonzero[base + j / n];
+        let nz = out.block(plane, usize::from(*a + *b), block)?;
+        *a = nz;
+        *b = nz;
     }
+    Ok(())
 }
 
 // ALPH stores the green channel of a headerless VP8L stream. Horizontal

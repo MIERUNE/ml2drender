@@ -843,7 +843,7 @@ A `RenderedImage` has:
 - `data`: row-major RGBA pixels in a `Uint8ClampedArray`.
 - `attributions` holds individual `{ source, html }` entries for this image. A session overlay also supplies its `scope`.
 - `toPng()` and `toWebp()` return a lossless PNG or WebP (VP8L). Both preserve RGB values even in fully transparent pixels. Opaque PNGs use RGB.
-- `toWebp(quality)` returns a lossy WebP (VP8) with exact alpha. The encoder rounds and clamps finite quality values to 0–100. Even `toWebp(100)` subsamples color, so use `toWebp()` or `toPng()` for elevation data.
+- `toWebp(quality)` returns a lossy WebP (VP8) with exact alpha. The encoder rounds and clamps finite quality values to 0–100. Quality follows libwebp's scale. Even `toWebp(100)` subsamples color, so use `toWebp()` or `toPng()` for elevation data.
 - `toJpeg(quality)`: a promise of a JPEG. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
 
 Encoding runs inside WASM or on the thread pool in `@ml2drender/node`. Don't modify `data` until an encoder's promise resolves.

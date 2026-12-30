@@ -6,7 +6,7 @@ status: stable
 
 # WebP encoding
 
-The latest comparison covers lossy VP8. The [previous comparison](#reusing-transformed-colors-and-reducing-vp8-work) covers both VP8 and lossless VP8L.
+The latest comparisons cover lossy VP8. An [earlier comparison](#reusing-transformed-colors-and-reducing-vp8-work) covers both VP8 and lossless VP8L.
 
 ## Running the current encoders
 
@@ -16,6 +16,20 @@ From the repository root, pass the width, height and one or more tightly packed 
 cargo run --locked -p ml2d-webp --profile native --example webp_encode -- 512 512 tile.raw
 cargo run --locked -p ml2d-webp --profile native --example time_lossy
 ```
+
+## VP8 probabilities fitted to each image
+
+The baseline is `49db39e1`, which always used the default coefficient probabilities, a linear quality scale and rounding to the nearest level. The inputs are five 256² satellite tiles from the MapLibre GL JS render tests and one 512² vector map tile. Bytes and times are totals and PSNR is the mean over RGB. Times are medians of 15 encodes in Node 26.13.0 with Wasm SIMD128 on Apple Silicon. `cwebp` is version 1.6.0 with `-m 0`.
+
+| Quality | Bytes before | Bytes after | `cwebp -m 0` bytes | PSNR before | PSNR after | Wasm ms before | Wasm ms after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 68,034 | 90,492 | 93,496 | 31.0 dB | 34.2 dB | 5.79 | 8.77 |
+| 80 | 175,242 | 135,626 | 137,968 | 36.5 dB | 37.3 dB | 9.04 | 11.96 |
+| 95 | 399,710 | 239,792 | 234,618 | 41.2 dB | 41.8 dB | 14.79 | 18.92 |
+
+At quality 50 the file grows because libwebp's scale picks a finer quantizer there. The default `cwebp -m 4` makes the five satellite tiles about 15% smaller than this encoder at quality 80.
+
+Logging every decision instead of walking the levels twice took about 16% less time in Wasm. It did not ship because its memory use grows with the coded detail instead of staying within a fixed bound per pixel.
 
 ## VP8 with Wasm SIMD128 dot products
 
