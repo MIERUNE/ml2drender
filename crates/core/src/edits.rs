@@ -268,7 +268,7 @@ fn sync_affected_layers(
             let inputs = bucket_inputs.get_mut(&old).unwrap();
             let (_, force) = scratch.dirty.entry(old).or_insert((*inputs, false));
             *force |= !paint_only
-                || !matches!(spec.layer_type(), LayerType::Fill | LayerType::Line)
+                || !matches!(spec.layer_type(), LayerType::Fill | LayerType::Line | LayerType::Symbol)
                 || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
             inputs.remove(layer);
         }
@@ -380,7 +380,8 @@ fn invalidate_edited_sources(
     });
     for &i in changes.edited().iter().chain(changes.inserted()) {
         let layer = &style.layers[i];
-        if !changes.is_paint_only(i) {
+        // Labels that wait for glyphs may lack the coordinates that new paint reads.
+        if !changes.is_paint_only(i) || scratch.dirty.contains_key(&layer.bucket_id) {
             reset_symbols |= *layer.layer_type() == LayerType::Symbol;
         }
         if let Some(id) = layer.source()
@@ -1246,6 +1247,83 @@ mod tests {
         assert!(r.apply_layer_edits_json(&good).is_err());
         r.set_style(&example().to_string()).unwrap();
         assert_eq!(r.style_revision, 0);
+    }
+
+    #[test]
+    fn paint_edits_keep_the_layout_of_labels() {
+        let doc = json!({"version":8,"glyphs":"/{fontstack}/{range}","transition":{"duration":0},
+            "state":{"ink":{"default":"#070"}},
+            "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+                {"type":"Feature","id":1,"properties":{"n":"A","k":0},"geometry":{"type":"Point","coordinates":[-60,40]}},
+                {"type":"Feature","id":2,"properties":{"n":"AA","k":1},"geometry":{"type":"Point","coordinates":[60,-40]}}]}}},
+            "layers":[
+                {"id":"a","type":"symbol","source":"s","layout":{"text-field":["get","n"],"text-font":["Test Font"],
+                    "icon-image":"dot","text-offset":[0,1]},"paint":{"text-color":"#123"}},
+                {"id":"b","type":"symbol","source":"s","layout":{"text-field":["get","n"],"text-font":["Test Font"],
+                    "icon-image":"dot","text-offset":[0,1]},"paint":{"text-color":"#800","text-translate":[5,5]}}]});
+        let glyphs = crate::camera::synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let supply = |r: &mut Renderer| {
+            r.add_image_rgba("dot", &[255; 8 * 8 * 4], [8, 8], r#"{"sdf":true}"#).unwrap();
+            for need in r.needs() {
+                r.provide(&need.url, Some(&glyphs));
+            }
+        };
+        let states = r#"[{"source":"s","id":2,"state":{"on":true}}]"#;
+        let fresh = |doc: &J| {
+            let mut r = Renderer::new(&doc.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+            r.set_feature_states_json(Some(states)).unwrap();
+            supply(&mut r);
+            r.render().unwrap()
+        };
+        let labels = |r: &Renderer| -> Vec<Rc<dyn std::any::Any>> {
+            let cache = r.sources["s"].buckets().unwrap().borrow();
+            cache.values().flat_map(|b| b.borrow().values().cloned().collect::<Vec<_>>()).collect()
+        };
+        let same = |a: &[Rc<dyn std::any::Any>], b: &[Rc<dyn std::any::Any>]| {
+            a.len() == b.len() && a.iter().all(|a| b.iter().any(|b| Rc::ptr_eq(a, b)))
+        };
+        let area = json!({"type":"Polygon","coordinates":[[[-90,0],[0,0],[0,80],[-90,80],[-90,0]]]});
+        let inside = json!(["case", ["within", area], "#f00", "#00f"]);
+        let on = json!(["case", ["boolean", ["feature-state", "on"], false], 3, 0]);
+        let edits = [
+            ("a", "text-color", json!("#f0f"), true),
+            ("b", "text-color", json!(["match", ["get", "k"], 0, "#ff0", "#0ff"]), true),
+            ("a", "text-halo-color", json!(["global-state", "ink"]), true),
+            ("a", "text-halo-width", on, true),
+            ("b", "icon-opacity", json!(["interpolate", ["linear"], ["get", "k"], 0, 0.3, 1, 1]), true),
+            ("b", "text-translate", json!([-7, 3]), true),
+            // Only this needs the coordinates, and only as long as a peer does.
+            ("b", "icon-color", inside.clone(), false),
+            ("a", "text-color", inside, true),
+            ("b", "icon-color", J::Null, true),
+            ("a", "text-color", J::Null, false),
+            ("a", "text-opacity", json!(0), true),
+        ];
+        // With a frame between the edits, and with all edits before the first frame.
+        for warm in [true, false] {
+            let mut now = doc.clone();
+            let mut r = Renderer::new(&doc.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+            r.set_feature_states_json(Some(states)).unwrap();
+            supply(&mut r);
+            let mut last = if warm { r.render().unwrap() } else { Vec::new() };
+            for (id, name, value, kept) in &edits {
+                let before = labels(&r);
+                r.apply_layer_edits_json(&json!([{"type":"paint","id":id,"property":name,"value":value}]).to_string())
+                    .unwrap();
+                now["layers"][usize::from(*id == "b")]["paint"][name] = value.clone();
+                if warm || *name == "icon-color" {
+                    let shown = r.render().unwrap();
+                    assert!(shown == fresh(&now), "{id} {name}");
+                    // The halo has no width yet.
+                    assert!(!warm || shown != last || *name == "text-halo-color", "{id} {name} shows");
+                    last = shown;
+                }
+                if warm {
+                    assert_eq!(same(&before, &labels(&r)), *kept, "{id} {name}");
+                }
+            }
+            assert!(r.render().unwrap() == fresh(&now));
+        }
     }
 
     #[test]
