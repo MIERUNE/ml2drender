@@ -1,6 +1,6 @@
 # WebGPU fill, line and label prototype
 
-A bounded experiment that draws solid fills, lines and upright labels with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private and the CPU renderer is unchanged.
+A bounded experiment that draws solid fills, lines, circles and labels with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private.
 
 ```sh
 pnpm install
@@ -29,9 +29,11 @@ A frame updates the hits of a layer when at most 256 features changed, and share
 
 A layer with `line-dasharray` has vertices of its own kind, with the distance along the line and how much an offset lengthens it, so that solid lines do not carry them. The pattern is the distance texture of the CPU, 256 bytes or 3,840 with round caps, and is sent once for all layers that use it. The line width at the integer zoom scales the dashes, and is a third channel. Setting or removing the dashes sends the tile again, while another pattern sends only itself. A pattern that differs by feature is refused. No layer of the styles below has one, but 72 of 475 have a width that does.
 
-Labels are laid out and placed by the code of the CPU renderer, for every frame. The frame then lists the glyphs and icons of the labels that found room, in drawing order. What a glyph looks like within its label is a quad of 48 bytes. All layers share one buffer of quads and one of glyph and icon pixels, where equal ones are stored once, so equal labels share everything but their place. The place of a label, relative to its tile, takes 16 bytes, and its paint 48, which labels with equal paint share. The frame keeps unchanged places and paints where they are, and puts new ones where old ones are no longer used. A pan that places the same labels therefore uploads nothing for them, and a label that moves only its new place. The list has 8 bytes for each glyph, and is sent from the first difference on when a label appears or disappears. Quads that are no longer used stay. The shared buffers start again once they hold more than four times the used quads and 16,384 more. The fragment shader reads the pixels itself and interpolates like the CPU, instead of using a texture and a sampler.
+The CPU places labels every frame. All layers share a sheet of glyph and icon pixels and a buffer of 56-byte quads. Each quad keeps all four rounded corners. A placement takes 24 bytes for the anchor relative to the tile, scale, paint index, cosine and sine. Point labels can share one placement across glyphs. Labels following a line use one placement per visible glyph. The shader samples upright rectangles at pixel centers and interpolates texture coordinates over two triangles for rotated quads. Equal paints share a 48-byte record. Each visible glyph uses 8 bytes to select a quad and a placement. The frame reuses unchanged records and releases unused places. The sheet starts over when it holds more than four times the live quads plus 16,384.
 
-It accepts an opaque background, solid fills with or without `fill-antialias` and `fill-outline-color`, solid or dashed lines without a pattern or gradient, and labels that neither turn, follow a line, fade, nor are sorted across tiles, in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
+Circles use the CPU renderer's paint evaluation, feature ordering, culling and hit recording. Each visible point supplies one 52-byte instance with screen position, radius including stroke, blur, two premultiplied colors and the inner edge of the stroke. WebGPU draws the disk on a quad. Preparing a frame still visits the points. Identical records skip upload, but a pan can change all screen positions. Changes in the visible count replace the layer buffer.
+
+The prototype supports north-up Mercator views with solid backgrounds at any layer position, solid fills with optional outlines, solid or dashed lines, circles, text and icons. An opaque bottom background clears the target. Other backgrounds blend in style order. Unsupported cases include patterns, gradients on lines, fading labels, labels sorted across tiles, some combinations of sort keys and halos, and layer blending. The host can render the frame on the CPU when preparation reports an unsupported case.
 
 ## Result
 
@@ -212,19 +214,23 @@ This is one machine. The numbers include neither the session, which looks for th
 
 ## Coverage of real styles
 
-`node coverage.mjs style.json...` counts the visible layers that the prototype can draw, and what the others need. It reads only the declarations, so it neither notices a rotated view nor a value that is refused later. On 2026-12-31 it read 13 public styles: OpenFreeMap Liberty, Bright, Positron, Dark and Fiord, VersaTiles Colorful, Americana, the standard and pale vector styles of GSI, swisstopo, basemap.de, Carto Voyager and the MapLibre demo tiles.
+Run `node coverage.mjs style.json...` to count visible layer declarations with known blockers. The 13 public styles sampled on 2026-12-31 were OpenFreeMap Liberty, Bright, Positron, Dark and Fiord, VersaTiles Colorful, Americana, the standard and pale vector styles of GSI, swisstopo, basemap.de, Carto Voyager and the MapLibre demo tiles.
 
 | Missing | Layers of 3,316 | Styles of 13 |
 | --- | ---: | ---: |
-| Labels turned by `text-rotate` or `icon-rotate` | 323 | 7 |
-| Labels along a line | 102 | 13 |
 | `fill-pattern` | 13 | 5 |
-| `circle` | 10 | 1 |
-| `background` above other layers | 4 | 1 |
 | `fill-extrusion` | 2 | 2 |
 | `raster` | 1 | 1 |
 
-It can draw 2,868 (86%). Before labels it was 2,256 (68%), and before dashes 1,781 (54%). The two styles of GSI have 311 of the layers with turned labels, whose angle comes from the features. Every style still has labels along a line, so none can be drawn whole. In 11 of the styles, fills, lines or other layers lie above the first symbol layer, so labels drawn on the CPU cannot simply go on top.
+The count passing this screen rose from 2,868 to 3,300 (99.5%) with rotated and line-following labels, circles and intermediate backgrounds. The script does not render the styles. Placement, camera, source data and evaluated paint can still cause fallback. No heatmap, hillshade or color-relief layers occurred in the sample. Those types still need the CPU.
+
+### Checks for rotations, circles and background order
+
+After building the Wasm module, run `node --test --test-name-pattern='rotated text|labels along|sorted circles' tests/drag.test.ts` in this directory. The fixtures use synthetic glyphs and icons. Each view is compared with a fresh CPU render and ordered hits at ten probes. The earlier label measurements above predate the larger quad and placement records.
+
+In Chrome, for 16 states with rotated text and icons, at most five pixels per frame differed by more than one channel step. The largest difference was 4 out of 255. For three views of seven roads with 196 quads each and five views of circles, every channel was within one step. Ordered hits matched at every probe across all 24 states.
+
+The circle test puts overlapping points between fills and adds a translucent background above the points. In Chrome an unchanged frame uploaded no mesh data. Moving a point within the same tile wrote 52 bytes. Moving it across the tile boundary wrote 312 bytes as the order changed. These counts exclude per-draw uniforms.
 
 ## Mismatches
 
