@@ -178,11 +178,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
         }
         return true;
     }
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     let (simd, k) = (pattern::SimdFillSampler::new(&sampler), super::x4::K::new());
     // Pattern: one quad per covering tile at the integer zoom.
     let z = t.zoom.floor().max(0.0) as i32;
@@ -225,17 +221,9 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass
                         gx,
                         p0[0],
                         1,
-                        #[cfg(any(
-                            all(target_arch = "wasm32", target_feature = "simd128"),
-                            target_arch = "x86_64",
-                            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                        ))]
+                        #[cfg(simd)]
                         &simd,
-                        #[cfg(any(
-                            all(target_arch = "wasm32", target_feature = "simd128"),
-                            target_arch = "x86_64",
-                            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                        ))]
+                        #[cfg(simd)]
                         &k,
                     );
                 });

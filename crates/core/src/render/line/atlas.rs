@@ -181,11 +181,7 @@ impl Dash {
     }
 
     /// Four-lane flat-cap (`n == 0`) coverage for `|phase| < 4e6` (so `x0` fits in `i32`).
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     #[inline]
     pub(super) fn coverage_flat4(
         &self,
@@ -219,11 +215,7 @@ impl Dash {
     }
 
     /// Four-lane round-cap (`n > 0`) coverage for `|phase| < 4e6`.
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     #[inline]
     pub(super) fn coverage_round4(
         &self,

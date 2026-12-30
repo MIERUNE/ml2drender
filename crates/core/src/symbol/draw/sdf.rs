@@ -30,11 +30,7 @@ fn sample_glyph(g: &Glyph, tx: f32, ty: f32) -> f32 {
 
 /// Each lane holds a bilinear footprint. The two slices have the same
 /// length so both rows share the bound for a pair of adjacent texels.
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 #[inline(always)]
 fn glyph_footprints(g: &Glyph, indices: crate::render::v128::v128) -> crate::render::v128::v128 {
     use crate::render::v128::*;
@@ -55,11 +51,7 @@ fn glyph_footprints(g: &Glyph, indices: crate::render::v128::v128) -> crate::ren
     )
 }
 
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 #[inline]
 fn sample_glyph4(g: &Glyph, v: &[crate::render::v128::v128; 2]) -> crate::render::v128::v128 {
     use crate::render::v128::*;
@@ -98,11 +90,7 @@ fn sample(tex: &Tex, tx: f32, ty: f32, filter: Filter) -> Rgba {
     }
 }
 
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 struct SdfSimd {
     cutoff255: crate::render::v128::v128,
     text_e0: crate::render::v128::v128,
@@ -133,17 +121,9 @@ pub(super) struct SdfParams {
     halo_inv_d_255: f32,
     fill: Rgba,
     halo: Rgba,
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     opaque_fill: Option<[u8; 4]>,
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     simd: Option<SdfSimd>,
 }
 
@@ -166,30 +146,18 @@ impl SdfParams {
         };
         let fill = paint.fill.map(|c| c * total_opacity);
         let halo = paint.halo.map(|c| c * total_opacity);
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         let opaque_fill = m.plain.then(|| raster::opaque_pixel(fill)).flatten();
         let cutoff255 = cutoff * 255.0;
         let text_e0_255 = (0.75 - gamma) * 255.0;
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         let text_hi255 = (0.75 + gamma) * 255.0;
         let text_inv_d_255 = if fast { 1.0 / (2.0 * gamma * 255.0) } else { 0.0 };
         let sh_e0_255 = (inner - gamma_halo) * 255.0;
         let se_e0_255 = (edge - gamma_halo) * 255.0;
         let halo_inv_d_255 = if fast && m.halo { 1.0 / (2.0 * gamma_halo * 255.0) } else { 0.0 };
         let fast = fast && text_inv_d_255.is_finite() && (!m.halo || halo_inv_d_255.is_finite());
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         let simd = fast.then(|| {
             use crate::render::v128::*;
             let f = |x: f32| f32x4_splat(std::hint::black_box(x));
@@ -222,17 +190,9 @@ impl SdfParams {
             halo_inv_d_255,
             fill,
             halo,
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             opaque_fill,
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             simd,
         }
     }
@@ -265,11 +225,7 @@ impl SdfParams {
     }
 }
 
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 #[inline(always)]
 fn eval_ss4(
     dist255: crate::render::v128::v128,
@@ -284,11 +240,7 @@ fn eval_ss4(
     f32x4_mul(f32x4_mul(t, t), f32x4_sub(three, f32x4_mul(two, t)))
 }
 
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 #[inline(always)]
 fn shade_and_blend_sdf4<const MODE: u8>(
     target: &mut Target,
@@ -336,11 +288,7 @@ fn shade_and_blend_sdf4<const MODE: u8>(
     crate::render::x4::blend(target, i, c, draw);
 }
 
-#[cfg(not(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-)))]
+#[cfg(not(simd))]
 #[inline(always)]
 fn sample_glyph_255_row_if_nonzero(
     row0: &[u8],
@@ -362,11 +310,7 @@ fn sample_glyph_255_row_if_nonzero(
     Some(top + (bot - top) * fy)
 }
 
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 #[inline(always)]
 fn sample_glyph_255_row(row0: &[u8], row1: &[u8], bw: usize, tx_m05: f32, fy: f32) -> f32 {
     let x0 = tx_m05.floor();
@@ -395,11 +339,7 @@ fn sample_glyph_255(g: &Glyph, tx_m05: f32, ty_m05: f32) -> f32 {
 
 // Produce the same four rounded coordinates as four iterations of the scalar loop.
 // Adding four times the step in one operation can change an 8-bit SDF edge.
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 #[inline(always)]
 fn sdf_advance4(cursor: &mut f32, step: f32) -> crate::render::v128::v128 {
     let a = *cursor;
@@ -418,12 +358,7 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
     pts: &[P; 4],
     [rx, ry, rw, rh]: [f32; 4],
     params: &SdfParams,
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
-    k: &crate::render::x4::K,
+    #[cfg(simd)] k: &crate::render::x4::K,
 ) {
     let [left, top] = pts[0];
     let [right, bottom] = pts[3];
@@ -442,11 +377,7 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
     let u_start = rx as f64 + (x0 as f64 + 0.5 - left) * du - 0.5;
     let cutoff_positive = params.cutoff255 > 0.0;
 
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     {
         use crate::render::v128::*;
         let s = params.simd.as_ref().unwrap();
@@ -521,11 +452,7 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
             }
         }
     }
-    #[cfg(not(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    )))]
+    #[cfg(not(simd))]
     {
         for y in y0..y1 {
             let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32 - 0.5;
@@ -623,12 +550,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
     pts: &[P; 4],
     [rx, ry, rw, rh]: [f32; 4],
     params: &SdfParams,
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
-    k: &crate::render::x4::K,
+    #[cfg(simd)] k: &crate::render::x4::K,
 ) {
     let [p0, p1, p2, p3] = *pts;
     let e1 = [p1[0] - p0[0], p1[1] - p0[1]];
@@ -661,11 +583,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
     let w = target.w;
     let cutoff_positive = params.cutoff255 > 0.0;
 
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     let (max_x_v, max_y_v, stride_v, all_ones, layer_v) = {
         use crate::render::v128::*;
         (
@@ -690,11 +608,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
         let v0 = ry as f64 + gx_v * dx0 + gy_v * dy0 - 0.5;
         let row_base = y * w;
 
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         {
             use crate::render::v128::*;
             let s = params.simd.as_ref().unwrap();
@@ -747,11 +661,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
                 }
             }
         }
-        #[cfg(not(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        )))]
+        #[cfg(not(simd))]
         {
             let _ = (stride, cutoff_positive);
             let (mut tx, mut ty) = (u0 as f32, v0 as f32);
@@ -780,12 +690,7 @@ pub(super) fn draw_sdf_glyph_direct(
     rect: [f32; 4],
     params: &SdfParams,
     m: &Mode,
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
-    k: &crate::render::x4::K,
+    #[cfg(simd)] k: &crate::render::x4::K,
 ) {
     let axis_aligned = pts[0][1] == pts[1][1]
         && pts[2][1] == pts[3][1]
@@ -800,11 +705,7 @@ pub(super) fn draw_sdf_glyph_direct(
             pts,
             rect,
             params,
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             k,
         ),
         (true, false, true) => draw_sdf_glyph_aa::<SDF_HALO>(
@@ -813,11 +714,7 @@ pub(super) fn draw_sdf_glyph_direct(
             pts,
             rect,
             params,
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             k,
         ),
         (true, true, true) => draw_sdf_glyph_aa::<SDF_BOTH>(
@@ -826,11 +723,7 @@ pub(super) fn draw_sdf_glyph_direct(
             pts,
             rect,
             params,
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             k,
         ),
         (false, true, false) => draw_sdf_glyph_rot::<SDF_PLAIN>(
@@ -839,11 +732,7 @@ pub(super) fn draw_sdf_glyph_direct(
             pts,
             rect,
             params,
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             k,
         ),
         (false, false, true) => draw_sdf_glyph_rot::<SDF_HALO>(
@@ -852,11 +741,7 @@ pub(super) fn draw_sdf_glyph_direct(
             pts,
             rect,
             params,
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             k,
         ),
         (false, true, true) => draw_sdf_glyph_rot::<SDF_BOTH>(
@@ -865,11 +750,7 @@ pub(super) fn draw_sdf_glyph_direct(
             pts,
             rect,
             params,
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             k,
         ),
         _ => {}
@@ -900,11 +781,7 @@ pub(super) fn draw_textured_quad<const N: usize>(
         if fades.as_ref().is_some_and(|(f, _)| f.layered()) { paint.opacity } else { params.total_opacity };
     let (a, b) = ([0, 2, 1], [1, 2, 3]);
     let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
-    #[cfg(not(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    )))]
+    #[cfg(not(simd))]
     // Select the plain glyph shader once per quad so the scalar inner loop
     // can skip texture dispatch and halo checks. Fades use their own blend.
     if N == 3
@@ -981,11 +858,7 @@ pub(super) fn draw_textured_quad<const N: usize>(
         return;
     }
     // Sample the texture and shade four adjacent pixels at a time.
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     {
         use crate::render::v128::*;
         use crate::render::x4;
@@ -1110,11 +983,7 @@ pub(super) fn draw_textured_quad<const N: usize>(
             }
         }
     }
-    #[cfg(not(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    )))]
+    #[cfg(not(simd))]
     for t in [a, b] {
         let (p, v) = tri(t);
         raster::triangle(target, None, p, v, &mut shade);

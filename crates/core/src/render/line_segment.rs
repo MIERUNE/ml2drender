@@ -341,23 +341,11 @@ impl Endpoint {
 
 /// Per-feature premultiplied alpha blender with constants hoisted outside the pixel loop.
 pub(super) struct Blender {
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     c255: super::v128::v128,
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     bias: super::v128::v128,
-    #[cfg(not(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    )))]
+    #[cfg(not(simd))]
     c255: [f32; 4],
     ca: f32,
 }
@@ -366,22 +354,14 @@ impl Blender {
     #[inline]
     pub(super) fn new(c: Rgba) -> Self {
         let c255 = c.map(|v| v * 255.0);
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         {
             use super::v128::*;
             let bias = f32x4_splat(hoist(0.5_f32.next_down()));
             let c255 = f32x4(hoist(c255[0]), c255[1], c255[2], c255[3]);
             Self { c255, bias, ca: c[3] }
         }
-        #[cfg(not(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        )))]
+        #[cfg(not(simd))]
         {
             Self { c255, ca: c[3] }
         }
@@ -389,11 +369,7 @@ impl Blender {
 
     #[inline(always)]
     pub(super) fn blend(&self, dest: [u8; 4], alpha: f32) -> [u8; 4] {
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         {
             use super::v128::*;
             let px = u32x4_splat(u32::from_ne_bytes(dest));
@@ -406,11 +382,7 @@ impl Blender {
             let u8s = u8x16_narrow_i16x8(u16s, u16s);
             u32x4_extract_lane::<0>(u8s).to_ne_bytes()
         }
-        #[cfg(not(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        )))]
+        #[cfg(not(simd))]
         {
             let inv = 1.0 - self.ca * alpha;
             std::array::from_fn(|k| {

@@ -5,11 +5,7 @@ use super::{Rgba, Target};
 /// Match readPixels in the render-test harness, including Uint8Array truncation.
 pub(super) fn unpremultiply_slice(pixels: &mut [[u8; 4]]) {
     cfg_select! {
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ) => {
+        simd => {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                 crate::render::simd::unpremultiply(simd, pixels));
         }
@@ -72,11 +68,7 @@ pub(in crate::render) fn unpremultiply(pixels: &mut [[u8; 4]]) {
 #[inline]
 pub fn blend_pixel(d: [u8; 4], c: Rgba) -> [u8; 4] {
     cfg_select! {
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ) => {
+        simd => {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => crate::render::simd::blend_pixel(simd, d, c))
         }
         _ => {
@@ -275,14 +267,10 @@ impl Target {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
         if mode == LayerBlend::Normal && (0.0..=1.0).contains(&opacity) {
             cfg_select! {
-                any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ) => {
+                simd => {
+                    let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
                     if full {
                         let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
                         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>

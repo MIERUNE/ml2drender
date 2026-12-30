@@ -190,11 +190,7 @@ impl Setup<4> {
 impl<const E: usize> Setup<E> {
     /// Calls `f(y, x0, x1)` for each run `x0..x1` of covered pixels in row `y`.
     pub(in crate::render) fn runs(&self, mut f: impl FnMut(usize, usize, usize)) {
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        ))]
+        #[cfg(simd)]
         if self.x1 - self.x0 < 8 {
             // Row by row, the runs of consecutive pixels inside all three edges, from the left.
             let mut masks = [0u8; narrow::ROWS];
@@ -517,11 +513,7 @@ impl Scan {
 }
 
 /// `Setup::runs` of triangles up to 8 pixels wide, a pair of pixels at a time.
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-    target_arch = "x86_64"
-))]
+#[cfg(simd)]
 mod narrow {
     use super::Setup;
 

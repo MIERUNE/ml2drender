@@ -135,11 +135,7 @@ impl Dem {
         let fill_row = |y: usize, dst: &mut [f32]| {
             let src = &self.data[y * stride..(y + 1) * stride];
             cfg_select! {
-                any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ) => {
+                simd => {
                     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                         super::simd::dem_unpack_row(simd, src, dst, u));
                 }
@@ -160,11 +156,7 @@ impl Dem {
             fill_row(py + 2, &mut r2);
             let out_row = &mut px[py * size..(py + 1) * size];
             cfg_select! {
-                any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ) => {
+                simd => {
                     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                         super::simd::dem_slope_row(simd, &r0, &r1, &r2, out_row, scale));
                 }
@@ -439,11 +431,7 @@ pub fn draw_hillshade_tile(
         let deriv = [(px[0] - 128.0 / 255.0) * 8.0 / scale_factor, (px[1] - 128.0 / 255.0) * 8.0 / scale_factor];
         Some(params.shade(deriv))
     };
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     if params.method == 0 {
         let (pts, uv) = quad_geometry(ctx, tile);
         let (a, b) = ([1, 0, 2], [1, 2, 3]);
@@ -471,11 +459,7 @@ pub fn draw_hillshade_tile(
 /// The standard hillshade for four pixels of a row at once (WASM SIMD): the slope sampling,
 /// `scale_factor` and `HillshadeParams::shade` with the same operations in the same order per
 /// lane, and musl's trigonometry lane by lane (`libm4`), so the image is bit for bit the scalar one.
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 mod simd {
     use super::super::libm4::L4;
     use super::super::x4;
@@ -802,11 +786,7 @@ pub fn draw_color_relief_tile(
     let scale = (stride - 4.0) / stride;
     let eps = 2.0 / stride;
     let mut shade = |v: &[f32; 2]| Some(ramp.sample(dem, (v[0] * scale + eps) * stride, (v[1] * scale + eps) * stride));
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     {
         use super::x4;
         use crate::render::v128::*;
@@ -913,11 +893,7 @@ pub fn draw_color_relief_tile(
             }
         }
     }
-    #[cfg(not(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    )))]
+    #[cfg(not(simd))]
     draw_quad(target, ctx, tile, mask, &mut shade);
 }
 
@@ -982,11 +958,7 @@ pub fn draw_direct_hillshade<'a>(
         let sw = (dem.dem.dim + 2) as f32;
         (tex, (sw - 2.0) / sw, 1.0 / sw)
     };
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     let simd_std = (params.method == 0).then(|| (simd::Standard::new(params, 0.0, 0.0, 1.0, 1.0), super::x4::K::new()));
     let local_turn = |row: usize,
                       col: usize,
@@ -1055,11 +1027,7 @@ pub fn draw_direct_hillshade<'a>(
             }
             dst.blend(row_base + c_idx, params.shade(deriv));
         };
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         if let Some((ref s4, ref k)) = simd_std {
             use crate::render::v128::*;
             while col + 4 <= inner_w {
@@ -1151,11 +1119,7 @@ pub fn draw_direct_color_relief<'a>(
     let globe = warp.is_globe();
     let mut row_world: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut cursor = TileCursor::<&'a Dem>::new();
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     let k_simd = super::x4::K::new();
     for row in 0..inner_h {
         let y = m + row;
@@ -1175,11 +1139,7 @@ pub fn draw_direct_color_relief<'a>(
             let t = v * dim + 2.0;
             dst.blend(row_base + c_idx, ramp.sample(dem, s, t));
         };
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         {
             use super::x4;
             use crate::render::v128::*;

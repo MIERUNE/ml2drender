@@ -134,18 +134,8 @@ impl<'a> FillSampler<'a> {
         gx: [f64; 2],
         p0x: f64,
         count: usize,
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
-        simd: &SimdFillSampler<'a>,
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
-        k: &super::x4::K,
+        #[cfg(simd)] simd: &SimdFillSampler<'a>,
+        #[cfg(simd)] k: &super::x4::K,
     ) {
         let (xs, mask) = match mask.and_then(|m| m.clip_run(y, xs.start, xs.end)) {
             Some(run) => (run, None),
@@ -155,11 +145,7 @@ impl<'a> FillSampler<'a> {
             return;
         }
         let row_base = y * target.w;
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         {
             use crate::render::v128::*;
             let row0_u = f64x2_splat(row_v[0]);
@@ -249,11 +235,7 @@ impl<'a> FillSampler<'a> {
                 }
             }
         }
-        #[cfg(not(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        )))]
+        #[cfg(not(simd))]
         {
             for x in xs {
                 let i = row_base + x;
@@ -275,11 +257,7 @@ impl<'a> FillSampler<'a> {
 /// Padded pattern textures have `pw = img.w + 2 >= 3` and `ph = img.h + 2 >= 3`, with wrapped
 /// 1px borders. Computing texel coordinates `tx = 1 + frac(u) * w` directly avoids `/ pw * pw`
 /// divisions and lets every bilinear 2x2 footprint stay strictly inside `0..pw-1` x `0..ph-1`.
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 #[derive(Clone, Copy)]
 pub(super) struct SimdFillSampler<'a> {
     px: &'a [[u8; 4]],
@@ -297,11 +275,7 @@ pub(super) struct SimdFillSampler<'a> {
     all_ones: crate::render::v128::v128,
 }
 
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 impl<'a> SimdFillSampler<'a> {
     #[inline]
     pub(super) fn new(sampler: &FillSampler<'a>) -> Self {
@@ -536,11 +510,7 @@ mod tests {
             let p0 = [2.0, 1.0];
             let v0 = [0.1f64, 0.2];
             let sampler = FillSampler::new(&img, opacity);
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             let (simd, k) = (SimdFillSampler::new(&sampler), crate::render::x4::K::new());
             for y in 2..10 {
                 let dy = y as f64 + 0.5 - p0[1];
@@ -554,17 +524,9 @@ mod tests {
                     gx,
                     p0[0],
                     count,
-                    #[cfg(any(
-                        all(target_arch = "wasm32", target_feature = "simd128"),
-                        target_arch = "x86_64",
-                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                    ))]
+                    #[cfg(simd)]
                     &simd,
-                    #[cfg(any(
-                        all(target_arch = "wasm32", target_feature = "simd128"),
-                        target_arch = "x86_64",
-                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                    ))]
+                    #[cfg(simd)]
                     &k,
                 );
                 for x in 3..13 {
