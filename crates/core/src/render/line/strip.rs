@@ -132,11 +132,7 @@ struct DashStrip<'a> {
     outset: f32,
     inset_m_blur: f32,
     inv_blur: f32,
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     c4: [crate::render::v128::v128; 4],
     opaque: Option<[u8; 4]>,
     blender: Blender,
@@ -161,11 +157,7 @@ impl<'a> DashStrip<'a> {
             outset,
             inset_m_blur: inset - blur,
             inv_blur: 1.0 / blur,
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             c4: c.map(|v| crate::render::v128::f32x4_splat(crate::render::v128::hoist(v))),
             opaque: raster::opaque_pixel(c),
             blender: Blender::new(c),
@@ -254,11 +246,7 @@ impl<'a> DashStrip<'a> {
             return;
         }
         let mut x = xs.start;
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         if mask.is_none() && xs.end - x >= 4 {
             let safe_phase = const_cov.is_some() || {
                 let p_start = row1 + gx1 * (x as f64 + 0.5 - p0x);
@@ -306,11 +294,7 @@ impl<'a> DashStrip<'a> {
         }
     }
 
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     fn span4(
         &self,
         target: &mut Target,

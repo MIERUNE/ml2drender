@@ -10,13 +10,9 @@ mod densify;
 mod direct;
 mod fill;
 pub mod heatmap;
-#[cfg(any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64"))]
+#[cfg(all(simd, not(target_arch = "wasm32")))]
 mod kernel;
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 mod libm4;
 mod line;
 mod line_segment;
@@ -25,24 +21,12 @@ mod pattern;
 pub mod raster;
 pub mod raster_layer;
 mod rounded;
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 mod simd;
 mod tile_warp;
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 pub(crate) mod v128;
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 pub(crate) mod x4;
 
 use crate::expression::{self as ex, CanonicalTileId, Value};

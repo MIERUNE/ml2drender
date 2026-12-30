@@ -3,11 +3,6 @@
 use fearless_simd::prelude::*;
 use fearless_simd::{f32x4, i32x4, u8x16, u32x4};
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
 #[inline(always)]
 pub(super) fn line_alpha<S: Simd>(
     [round, up]: [f32x4<S>; 2],
@@ -27,11 +22,6 @@ pub(super) fn clamp01<S: Simd>(simd: S, x: f32x4<S>) -> f32x4<S> {
     x.simd_gt(one).select(one, x)
 }
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
 /// Blend four pixels whose source channels are already in 0..=1.
 #[inline(always)]
 pub(super) fn blend<S: Simd>(simd: S, dest: &mut [[u8; 4]; 4], color: [f32x4<S>; 4], keep: fearless_simd::mask32x4<S>) {
@@ -304,11 +294,6 @@ pub(super) fn unpremultiply<S: Simd>(simd: S, pixels: &mut [[u8; 4]]) {
     super::raster::unpremultiply(tail);
 }
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
 /// SIMD fast path for `Target::composite` with `LayerBlend::Normal` and `opacity` in `0.0..=1.0`.
 pub(super) fn composite_normal<S: Simd>(
     simd: S,

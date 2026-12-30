@@ -163,7 +163,7 @@ pub(super) fn solid_line_mask(mask: &Mask, clip: [usize; 4]) -> Option<&Mask> {
     (mask.rectangle_clip(clip) != Some(clip)).then_some(mask)
 }
 
-#[cfg(any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64"))]
+#[cfg(all(simd, not(target_arch = "wasm32")))]
 mod platform {
     use super::*;
     use crate::render::kernel::{LineParams, quad_line, triangle_line};
@@ -222,11 +222,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-    target_arch = "x86_64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-)))]
+#[cfg(not(simd))]
 mod platform {
     use super::*;
 
