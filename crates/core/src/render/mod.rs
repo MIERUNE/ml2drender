@@ -73,6 +73,7 @@ pub(crate) use paint_extent::{
     layer_paint_translate, layer_queries_depend_on_feature_state, layer_size_depends_on_feature_state,
     line_paint_pad_px,
 };
+pub(crate) use patch::Edits;
 use raster::{Mask, Rgba, Target};
 use std::cell::RefCell;
 use std::rc::Rc;

@@ -144,7 +144,7 @@ impl Renderer {
             }
             std::mem::take(&mut plan.labels)
         });
-        let glyphs_resolved = labels.is_some() && !self.preview && self.export.is_none();
+        let glyphs_resolved = self.glyphs_resolved();
         let eval_ctx = self.eval_context(t.zoom);
         for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
@@ -178,7 +178,11 @@ impl Renderer {
                 let key = self.symbol_key(layer, rt, tl.as_ref());
                 // Use completed symbols but never insert incomplete layouts
                 // into the cache shared by glyph-only previews.
-                let readable = !dynamic && (!self.glyph_preview || tile_buckets.borrow().contains_key(&key));
+                let readable = !dynamic
+                    && (!self.glyph_preview
+                        || (tile_buckets.borrow().get(&key))
+                            .and_then(|b| b.downcast_ref::<symbol::layout::SymbolBucket>())
+                            .is_some_and(|b| !b.edits.is_stale()));
                 let tf = render::TileFeatures {
                     tile: rt,
                     mask: &no_mask,
@@ -187,20 +191,23 @@ impl Renderer {
                 };
                 // The layout is camera-independent except for the world copy (in its tile) and the
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
-                buckets.push(tf.bucket_keyed(key, || {
-                    let prepared = labels.as_mut().and_then(|map| {
-                        // Prepared features have no scaled geometry. Avoid cloning
-                        // retained spatial inputs or mutable export data.
-                        if retain_labels && !dynamic && !src.all_layers() && !layer.needs_geometry() {
-                            let cached = map.entry((index, rt)).or_insert_with(|| layout.prepare_labels(&tf));
-                            Some(cached.clone())
-                        } else {
-                            map.remove(&(index, rt))
-                        }
-                    });
-                    let mut bucket = layout.build(&tf, prepared);
-                    bucket.glyph_layer = glyphs_resolved.then_some(index);
-                    bucket
+                let replaced = readable.then(|| self.replace_edited_labels(&mut layout, &tf, key, index)).flatten();
+                buckets.push(replaced.unwrap_or_else(|| {
+                    tf.bucket_keyed(key, || {
+                        let prepared = labels.as_mut().and_then(|map| {
+                            // Prepared features have no scaled geometry. Avoid cloning
+                            // retained spatial inputs or mutable export data.
+                            if retain_labels && !dynamic && !src.all_layers() && !layer.needs_geometry() {
+                                let cached = map.entry((index, rt)).or_insert_with(|| layout.prepare_labels(&tf));
+                                Some(cached.clone())
+                            } else {
+                                map.remove(&(index, rt))
+                            }
+                        });
+                        let mut bucket = layout.build(&tf, prepared);
+                        bucket.glyph_layer = glyphs_resolved.then_some(index);
+                        bucket
+                    })
                 }));
             }
 
@@ -234,6 +241,40 @@ impl Renderer {
         }
         let queries = (!queries.is_empty()).then(|| Rc::new(queries));
         symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries }
+    }
+
+    /// Whether the glyphs of all labels were looked up since the last change of their text.
+    pub(crate) fn glyphs_resolved(&self) -> bool {
+        self.glyphs.plan().is_some() && !self.preview && self.export.is_none()
+    }
+
+    /// The cached labels of a tile with those of its edited features replaced. Otherwise a stale
+    /// bucket leaves the cache, to be built again.
+    pub(crate) fn replace_edited_labels(
+        &self,
+        layout: &mut symbol::layout::BucketBuilder,
+        tf: &render::TileFeatures,
+        key: render::BucketKey,
+        layer: usize,
+    ) -> Option<Rc<symbol::layout::SymbolBucket>> {
+        let glyph_layer = {
+            let cache = tf.buckets?.borrow();
+            let bucket = cache.get(&key)?.downcast_ref::<symbol::layout::SymbolBucket>()?;
+            if !bucket.edits.is_stale() {
+                return None;
+            }
+            bucket.glyph_layer
+        };
+        let bucket = tf.take_bucket::<symbol::layout::SymbolBucket>(key)?;
+        // The plan has looked up the glyphs of the edited features.
+        let resolved = match glyph_layer {
+            Some(looked_up) => looked_up == layer && self.glyphs_resolved(),
+            None => !self.uses_glyphs(),
+        };
+        if !resolved {
+            return None;
+        }
+        Some(tf.return_bucket(key, layout.patch(bucket, tf)?))
     }
 
     pub(crate) fn placement_input<'a>(

@@ -1249,6 +1249,130 @@ mod tests {
         assert_eq!(r.style_revision, 0);
     }
 
+    /// Edits of single features against a new renderer, for layouts whose labels depend on each
+    /// other in different ways.
+    fn replace_labels(seed: u64, layout: J, selected: usize, replaces: bool) {
+        use crate::symbol::layout::SymbolBucket;
+        let point = |x: f64, y: f64| json!({"type":"Point","coordinates":[x, y]});
+        let feature = |id: usize, name: &str, icon: &str, key: usize, geometry: J| json!({"type":"Feature","id":id,"properties":{"n":name,"i":icon,"k":key},"geometry":geometry});
+        let place = |i: usize| [-170. + (i % 25) as f64 * 14., -70. + (i / 25) as f64 * 5.];
+        let glyphs = crate::camera::synthetic_glyph_range(&['A', 'B', '\u{628}', '\u{4e00}'], 10, 10, 10, 11);
+        let supply = |r: &mut Renderer| {
+            loop {
+                let needs = r.needs();
+                if needs.is_empty() {
+                    break;
+                }
+                needs.iter().for_each(|need| r.provide(&need.url, Some(&glyphs)));
+            }
+        };
+        let start = |doc: &J, view: View| {
+            let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+            r.add_image_rgba("dot", &[200; 8 * 8 * 4], [8, 8], r#"{"sdf":false}"#).unwrap();
+            r.add_image_rgba("mark", &[255; 8 * 8 * 4], [8, 8], r#"{"sdf":true}"#).unwrap();
+            r.add_image_rgba("fine", &[90; 8 * 8 * 4], [8, 8], r#"{"sdf":false,"pixelRatio":2}"#).unwrap();
+            supply(&mut r);
+            r
+        };
+        let summary = |r: &Renderer| {
+            let cache = r.sources["s"].buckets().unwrap().borrow();
+            let mut out = Vec::new();
+            for (tile, buckets) in cache.iter() {
+                for bucket in buckets.borrow().values().filter_map(|b| b.downcast_ref::<SymbolBucket>()) {
+                    let flags = [bucket.has_cursive_text, bucket.icons_in_text, bucket.icons_need_linear];
+                    let instances: Vec<_> =
+                        bucket.instances.iter().map(|i| (i.anchor, i.feature, i.text, i.icon)).collect();
+                    out.push(format!(
+                        "{tile:?} {flags:?} {} {:?} {:?} {instances:?}",
+                        bucket.sdf_icons, bucket.demands, bucket.sort_key_ranges
+                    ));
+                }
+            }
+            out.sort();
+            out
+        };
+        let mut state = seed;
+        let mut random = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        for tiled in [false, true] {
+            let mut layout = layout.clone();
+            layout["text-font"] = json!(["Test Font"]);
+            let mut features: Vec<J> = (0..700)
+                .map(|i| {
+                    feature(
+                        i,
+                        ["A", "AB", "B"][i % 3],
+                        ["dot", "dot", "mark"][i % 3],
+                        i % 4,
+                        point(place(i)[0], place(i)[1]),
+                    )
+                })
+                .collect();
+            let document = |features: &[J]| {
+                json!({"version":8,"glyphs":"/{fontstack}/{range}","transition":{"duration":0},
+                        "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
+                        "layers":[{"id":"l","type":"symbol","source":"s","filter":["all",["!=",["get","k"],9],["<",["id"],selected]],"layout":layout,
+                            "paint":{"text-halo-width":1,"text-halo-color":"#fff"}}]})
+            };
+            let view = View { tiled, ..View::tile(0, 0, 0, 256) };
+            let mut r = start(&document(&features), view);
+            r.render().unwrap();
+            let mut patched = 0;
+            for step in 0..20 {
+                for _ in 0..1 + random(2) {
+                    let id = random(selected);
+                    let at = [place(id), place(random(700))][usize::from(random(4) == 0)];
+                    let x = at[0] + random(3) as f64;
+                    let geometry = match random(12) {
+                        0 => json!({"type":"Polygon","coordinates":[[[x,0],[x+9.,0],[x+9.,9],[x,9],[x,0]]]}),
+                        1 => json!({"type":"MultiPoint","coordinates":[[x, 0], [x, 20]]}),
+                        _ => point(x, at[1]),
+                    };
+                    let names = ["A", "AB", "BA", "AAB", "BBBB", "", "\u{628}\u{628}", "\u{4e00}\u{4e00}"];
+                    let icon =
+                        *["mark", "fine", "", "missing"].get(random(24)).unwrap_or(&["dot", "dot", "mark"][id % 3]);
+                    let key = *[9, 0, 1, 2, 3].get(random(40)).unwrap_or(&(id % 4));
+                    let new = feature(id, names[random(8)], icon, key, geometry);
+                    r.update_geojson("s", std::slice::from_ref(&new), &[]).unwrap();
+                    features[id] = new;
+                }
+                supply(&mut r);
+                crate::cache_profile::WORK.take();
+                let shown = r.render().unwrap();
+                patched += crate::cache_profile::WORK.take().patches;
+                let mut fresh = start(&document(&features), view);
+                assert!(shown == fresh.render().unwrap(), "{layout} {tiled} {step}");
+                assert_eq!(summary(&r), summary(&fresh), "{layout} {tiled} {step}");
+            }
+            assert!(if replaces { patched > 3 } else { patched == 0 }, "{layout} {tiled}: {patched}");
+        }
+    }
+
+    macro_rules! edited_labels {
+        ($($name:ident: $layout:tt, $selected:expr, $replaces:expr;)*) => { mod edited_labels { use super::*; $(
+            #[test]
+            fn $name() { replace_labels(stringify!($name).bytes().fold(9_u64, |h, b| h.wrapping_mul(31).wrapping_add(b.into())), json!($layout), $selected, $replaces); }
+        )* } };
+    }
+    edited_labels! {
+        few_labels: {"text-field":["get","n"],"icon-image":["get","i"]}, 30, true;
+        text: {"text-field":["get","n"]}, 700, true;
+        text_and_icons: {"text-field":["get","n"],"icon-image":["get","i"],"text-offset":[0,1]}, 700, true;
+        sorted_labels: {"text-field":["get","n"],"icon-image":["get","i"],"symbol-sort-key":["get","k"]}, 700, true;
+        overlapping_labels: {"text-field":["get","n"],"text-allow-overlap":true,"icon-image":["get","i"],"icon-allow-overlap":true}, 700, true;
+        variable_anchors: {"text-field":["get","n"],"text-variable-anchor":["top","left"],"text-justify":"auto","text-radial-offset":1}, 700, true;
+        images_in_text: {"text-field":["format",["get","n"],{"text-color":"#f00"},["image",["get","i"]],{}]}, 700, true;
+        vertical_text: {"text-field":["get","n"],"text-writing-mode":["vertical","horizontal"]}, 700, true;
+        turned_text: {"text-field":["get","n"],"text-rotate":["*",["get","k"],30],"text-size":["+",8,["get","k"]]}, 700, true;
+        fitted_icons: {"text-field":["get","n"],"icon-image":"dot","icon-text-fit":"both"}, 700, true;
+        icons: {"icon-image":["get","i"]}, 700, true;
+        line_centers: {"text-field":["get","n"],"symbol-placement":"line-center"}, 700, false;
+    }
+
     #[test]
     fn paint_edits_keep_the_layout_of_labels() {
         let doc = json!({"version":8,"glyphs":"/{fontstack}/{range}","transition":{"duration":0},

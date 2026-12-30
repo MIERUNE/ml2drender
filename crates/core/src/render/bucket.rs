@@ -559,13 +559,13 @@ impl TileFeatures<'_> {
     }
 
     /// Take a bucket out of the cache to change it. `None` if it is still used elsewhere.
-    pub(super) fn take_bucket<T: 'static>(&self, key: BucketKey) -> Option<T> {
+    pub(crate) fn take_bucket<T: 'static>(&self, key: BucketKey) -> Option<T> {
         let bucket = self.buckets?.borrow_mut().remove(&key)?;
         Rc::try_unwrap(bucket.downcast::<T>().ok()?).ok()
     }
 
     /// Put back what `take_bucket` returned.
-    pub(super) fn return_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
+    pub(crate) fn return_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
         let b = Rc::new(value);
         if let Some(cache) = self.buckets {
             #[cfg(test)]
@@ -593,8 +593,10 @@ impl TileFeatures<'_> {
 pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> bool {
     if let Some(bucket) = bucket.downcast_ref::<FillBucket>() {
         bucket.edits.mark_stale(features)
+    } else if let Some(bucket) = bucket.downcast_ref::<LineBucket>() {
+        bucket.edits.mark_stale(features)
     } else {
-        bucket.downcast_ref::<LineBucket>().is_some_and(|b| b.edits.mark_stale(features))
+        bucket.downcast_ref::<crate::symbol::layout::SymbolBucket>().is_some_and(|b| b.edits.mark_stale(features))
     }
 }
 
@@ -609,6 +611,7 @@ pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
             + bytes(&b.text)
             + bytes(&b.icon)
             + bytes(&b.line_vertices)
+            + bytes(&b.demands)
             + b.quads.cache_bytes()
     } else {
         line::cache_bytes(bucket)

@@ -495,6 +495,8 @@ impl Renderer {
         let mut new_total = 0usize;
         for &si in &dirty_groups {
             let index = rf.placed.layers[si].0;
+            // Nothing else may hold the buckets whose labels are replaced.
+            rf.placed.layers[si].1.clear();
             let layer = &self.style.layers[index];
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
                 return false;
@@ -522,7 +524,15 @@ impl Renderer {
                     layer: l,
                     buckets: (!dynamic).then_some(tile_buckets),
                 };
-                buckets.push(tf.bucket_keyed(key, || layout.build(&tf, None)));
+                let replaced = self.replace_edited_labels(&mut layout, &tf, key, index);
+                buckets.push(replaced.unwrap_or_else(|| {
+                    tf.bucket_keyed(key, || {
+                        let mut bucket = layout.build(&tf, None);
+                        // So that the next edit can replace labels in it.
+                        bucket.glyph_layer = self.glyphs_resolved().then_some(index);
+                        bucket
+                    })
+                }));
             }
             new_total += buckets.iter().map(|b| b.instances.len()).sum::<usize>();
             if new_total > MAX_DIRTY_SYMBOL_INSTANCES {

@@ -410,17 +410,19 @@ impl Renderer {
                 let reuse = !src.all_layers();
                 #[cfg(test)]
                 let reuse = reuse && !self.probe.recheck_labels;
+                let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
                 if reuse
-                    && buckets
-                        .borrow()
-                        .get(&key)
-                        .and_then(|b| b.downcast_ref::<symbol::layout::SymbolBucket>())
-                        .is_some_and(|b| b.glyph_layer == Some(index))
+                    && let Some(bucket) = buckets.borrow().get(&key)
+                    && let Some(bucket) = bucket.downcast_ref::<symbol::layout::SymbolBucket>()
+                    && bucket.glyph_layer == Some(index)
                 {
+                    // Drawing replaces the labels of edited features.
+                    if bucket.edits.is_stale() {
+                        scan.collect(&tf, Some(&bucket.edits.stale()), &mut plan.dependencies);
+                    }
                     continue;
                 }
-                let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
-                if let Some(labels) = scan.collect(&tf, &mut plan.dependencies) {
+                if let Some(labels) = scan.collect(&tf, None, &mut plan.dependencies) {
                     #[cfg(test)]
                     self.probe.labels(buckets.borrow().contains_key(&key), labels.len());
                     plan.labels.insert((index, rt), labels);

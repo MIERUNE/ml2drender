@@ -384,6 +384,9 @@ pub struct SymbolBucket {
     /// pass as the text would cut through (`hasCursiveText`).
     pub has_cursive_text: bool,
     pub icons_in_text: bool,
+    /// What each feature contributes to the flags above, if features can be replaced.
+    pub(crate) demands: Vec<u8>,
+    pub(crate) edits: crate::render::Edits,
     /// `(sort key, first instance, end instance)`.
     pub sort_key_ranges: Vec<(f64, usize, usize)>,
     pub tile_pixel_ratio: f64,

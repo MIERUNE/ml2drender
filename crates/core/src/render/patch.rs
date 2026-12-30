@@ -6,21 +6,21 @@ const MAX_STALE: usize = 256;
 pub(super) const MIN_UNUSED: usize = 4096;
 
 #[derive(Default)]
-pub(super) struct Edits {
+pub(crate) struct Edits {
     /// Whether features can be replaced: the bucket keeps every feature, in source order, and its
     /// geometry does not depend on a projection.
     patchable: bool,
     /// Features of the source layer that changed since they were last read.
     stale: std::cell::RefCell<Vec<usize>>,
     /// Elements that nothing refers to any more.
-    pub(super) unused: usize,
+    pub(crate) unused: usize,
     /// Positions in the drawing order of the bucket.
     #[cfg(feature = "gpu-prototype")]
     pub(super) log: super::changes::ChangeLog<usize>,
 }
 
 impl Edits {
-    pub(super) fn new(patchable: bool) -> Self {
+    pub(crate) fn new(patchable: bool) -> Self {
         Self { patchable, ..Default::default() }
     }
 
@@ -39,16 +39,20 @@ impl Edits {
         stale.len() <= MAX_STALE
     }
 
-    pub(super) fn is_stale(&self) -> bool {
+    pub(crate) fn is_stale(&self) -> bool {
         !self.stale.borrow().is_empty()
     }
 
-    pub(super) fn take_stale(&self) -> Vec<usize> {
+    pub(crate) fn stale(&self) -> std::cell::Ref<'_, [usize]> {
+        std::cell::Ref::map(self.stale.borrow(), Vec::as_slice)
+    }
+
+    pub(crate) fn take_stale(&self) -> Vec<usize> {
         self.stale.take()
     }
 
     /// Whether what is left unused among `len` elements takes up too much.
-    pub(super) fn is_sparse(&self, len: usize) -> bool {
+    pub(crate) fn is_sparse(&self, len: usize) -> bool {
         self.unused > MIN_UNUSED.max(len / 4)
     }
 }
