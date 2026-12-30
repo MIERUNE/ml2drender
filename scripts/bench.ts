@@ -118,6 +118,14 @@ const brightLayers = (type: 'fill' | 'line') => {
   return style;
 };
 const geojson = (features: object[]) => ({type: 'geojson', data: {type: 'FeatureCollection', features}});
+// Hide the western two Berlin tiles under an opaque polygon. The eastern
+// two still need the original fill buckets and their outlines.
+const halfCovered = brightLayers('fill');
+halfCovered.sources.cover = geojson([{type: 'Feature', properties: {}, geometry: {
+  type: 'Polygon', coordinates: [[tile(14, 8801, 5373), tile(14, 8803, 5373), tile(14, 8803, 5377),
+    tile(14, 8801, 5377), tile(14, 8801, 5373)]],
+}}]);
+halfCovered.layers.push({id: 'cover', type: 'fill', source: 'cover', paint: {'fill-color': '#557799'}});
 const point = (i: number, columns: number, step: number): [number, number] =>
   [berlin[0] - 0.02 + (i % columns) * step, berlin[1] - 0.012 + Math.floor(i / columns) * step * 0.6];
 // Vary how many filters read the same attribute. Each of the 1,500 lines still belongs to one layer.
@@ -153,6 +161,7 @@ const pointLabels = (names: number) => ({
 const styles: Record<string, object> = {
   bright: streets('bright-v9.json'),
   fill: brightLayers('fill'),
+  halfCovered,
   line: brightLayers('line'),
   basic: streets('basic-v9.json'),
   // Real road geometries, synthetic style. Shared short-circuit checks, then
@@ -344,6 +353,7 @@ const cases: Case[] = tileGrids ? [
   // The same in NAD83 Conus Albers: 128 px (3.7 km) inside the tile (7.9 km), and 3.7 km more each side.
   {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}},
   {name: 'raster', style: 'satellite', view: {center: terrain, zoom: 13.5, bearing: 17, width: 512, height: 512, pixelRatio: 2}},
+  {name: 'bright fills z14, half covered', style: 'halfCovered', view: {center: berlin, zoom: 14, width: 1024, height: 1024}},
   {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}},
   {name: 'GeoJSON repeated line labels', style: 'lineLabels', view: {center: [0, 0], zoom: 0, width: 512, height: 512}},
   {name: 'GeoJSON 10k labels', style: 'labels', view: {center: berlin, zoom: 14, width: 512, height: 512}},

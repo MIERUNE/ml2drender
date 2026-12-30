@@ -192,6 +192,33 @@ impl Target {
         !self.cull || self.occ[i] <= self.layer
     }
 
+    /// Can a nonempty tile clip be discarded before preparing its geometry?
+    /// An opaque fill's implicit outline also fails at its own depth. The
+    /// topmost such layer may have culling disabled, but still hides itself.
+    pub(super) fn clip_hidden(&self, [l, t, r, b]: [usize; 4], hide_self: bool) -> bool {
+        // With culling off only equal depths may be rejected. For the
+        // top layer (255) this is equivalent to rejecting depths above 254.
+        if !(self.cull || hide_self && self.layer == u8::MAX) || self.occ.is_empty() {
+            return false;
+        }
+        let threshold = self.layer.saturating_sub(u8::from(hide_self));
+        // Most tiles have a visible corner. Only scan the rectangle if all
+        // four fail the depth test, including every pixel of irregular masks.
+        for y in [t, b - 1] {
+            if self.occ[y * self.w + l] <= threshold || self.occ[y * self.w + r - 1] <= threshold {
+                return false;
+            }
+        }
+        (t..b).all(|y| {
+            let row = &self.occ[y * self.w + l..y * self.w + r];
+            cfg_select! {
+                simd => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                    super::simd::hidden_run(simd, row, threshold)),
+                _ => row.iter().all(|&d| d > threshold),
+            }
+        })
+    }
+
     /// Opaque pass: draw `c` (alpha 1, so it replaces whatever is below) and record the
     /// current layer as the pixel's occluder, unless a layer above already covers it.
     pub fn cover(&mut self, i: usize, c: Rgba) {
@@ -959,6 +986,35 @@ mod tests {
             assert_eq!(t.px, expected);
             assert_eq!(t.occ, [0, 3, 1, 2, 5, 2, 0, 9]);
             assert!(!t.opaque.any());
+        }
+    }
+
+    #[test]
+    fn hidden_clip_respects_depth_ties_and_single_pixel_holes() {
+        let mut target = Target::new(43, 7);
+        let clip = [2, 1, 41, 6];
+        target.occ = vec![0; 43 * 7];
+        for y in 1..6 {
+            target.occ[y * 43 + 2..y * 43 + 41].fill(255);
+        }
+        target.layer = 255;
+        assert!(target.clip_hidden(clip, true));
+        assert!(!target.clip_hidden(clip, false));
+        target.layer = 254;
+        assert!(!target.clip_hidden(clip, false));
+        target.cull = true;
+        assert!(target.clip_hidden(clip, false));
+        // Both full SIMD chunks, their scalar tail, and every row.
+        for y in 1..6 {
+            for x in 2..41 {
+                let i = y * 43 + x;
+                target.occ[i] = 254;
+                assert!(!target.clip_hidden(clip, false));
+                assert!(target.clip_hidden(clip, true));
+                target.occ[i] = 253;
+                assert!(!target.clip_hidden(clip, true));
+                target.occ[i] = 255;
+            }
         }
     }
 
