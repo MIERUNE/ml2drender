@@ -845,19 +845,19 @@ fn make_join(pt: [f64; 2], u_prev: [f64; 2], u_next: [f64; 2], layout: ThinLayou
 /// opposite `is_end` and opposite `include_zero`.
 #[inline(always)]
 fn clip_half_plane(
-    rx0: i64,
-    rx1: i64,
+    rx0: usize,
+    rx1: usize,
     cy: f64,
     origin: [f64; 2],
     dir: [f64; 2],
     is_end: bool,
     include_zero: bool,
-) -> (i64, i64) {
+) -> (usize, usize) {
     // Face the normal into the segment. The signed distance is monotone
     // across a row, so testing its minimum usually accepts the whole span.
     let [dx, dy] = if is_end { [-dir[0], -dir[1]] } else { dir };
     let y_term = (cy - origin[1]) * dy;
-    let inside = |x: i64| {
+    let inside = |x: usize| {
         let s = (x as f64 + 0.5 - origin[0]) * dx + y_term;
         if include_zero { s >= 0.0 } else { s > 0.0 }
     };
@@ -988,11 +988,13 @@ fn rasterize_segment<const CULL: bool>(
     let max_y = (a[1] + pad_ay).max(b[1] + pad_by);
 
     let clip = paint.clip;
-    let y0 = ((min_y - 0.5).ceil() as i64).max(clip[1] as i64);
-    let y1 = ((max_y - 0.5).floor() as i64).min(clip[3] as i64 - 1);
-    let bx0 = ((min_x - 0.5).ceil() as i64).max(clip[0] as i64);
-    let bx1 = ((max_x - 0.5).floor() as i64 + 1).min(clip[2] as i64);
-    if y0 > y1 || bx0 >= bx1 {
+    // Clip in pixel indices. The saturating cast clamps negative bounds to
+    // zero, including an exclusive end just above the first pixel center.
+    let y0 = ((min_y - 0.5).ceil() as usize).max(clip[1]);
+    let y1 = (((max_y - 0.5).floor() + 1.0) as usize).min(clip[3]);
+    let bx0 = ((min_x - 0.5).ceil() as usize).max(clip[0]);
+    let bx1 = (((max_x - 0.5).floor() + 1.0) as usize).min(clip[2]);
+    if y0 >= y1 || bx0 >= bx1 {
         return;
     }
 
@@ -1013,7 +1015,7 @@ fn rasterize_segment<const CULL: bool>(
     let u_step = ux as f32;
     let flat_both = matches!(start.shape, EndShape::Flat) && matches!(end.shape, EndShape::Flat);
 
-    for y in y0..=y1 {
+    for y in y0..y1 {
         let cy = y as f64 + 0.5;
         let (mut rx0, mut rx1) = (bx0, bx1);
 
@@ -1021,8 +1023,8 @@ fn rasterize_segment<const CULL: bool>(
         if steep {
             let mid = cx_mid;
             cx_mid += slope_x;
-            let sx0 = (mid - half_x - 0.5).ceil() as i64;
-            let sx1 = (mid + half_x - 0.5).floor() as i64 + 1;
+            let sx0 = (mid - half_x - 0.5).ceil() as usize;
+            let sx1 = ((mid + half_x - 0.5).floor() + 1.0) as usize;
             if sx0 > rx0 {
                 rx0 = sx0;
             }
@@ -1049,17 +1051,16 @@ fn rasterize_segment<const CULL: bool>(
                 continue;
             }
         }
-        let yu = y as usize;
         let (rx0, rx1, px_mask) = match mask {
-            None => (rx0 as usize, rx1 as usize, None),
-            Some(m) => match m.clip_run(yu, rx0 as usize, rx1 as usize) {
+            None => (rx0, rx1, None),
+            Some(m) => match m.clip_run(y, rx0, rx1) {
                 Some(run) if run.is_empty() => continue,
                 Some(run) => (run.start, run.end, None),
-                None => (rx0 as usize, rx1 as usize, Some(m)),
+                None => (rx0, rx1, Some(m)),
             },
         };
 
-        let row_base = yu * w;
+        let row_base = y * w;
         let start_idx = row_base + rx0;
         let end_idx = row_base + rx1;
         let row_px = &mut target.px[start_idx..end_idx];
@@ -1068,7 +1069,7 @@ fn rasterize_segment<const CULL: bool>(
         let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
 
         if !paint.stable && flat_both && pattern.is_none() {
-            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
+            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, y, perp0, p_step, paint);
             continue;
         }
 
@@ -1080,7 +1081,7 @@ fn rasterize_segment<const CULL: bool>(
         let need_end = !matches!(end.shape, EndShape::Flat) && (ab0 > 0.0 || ab0 + span_dx > 0.0);
 
         if !paint.stable && !need_start && !need_end && pattern.is_none() {
-            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
+            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, y, perp0, p_step, paint);
             continue;
         }
 
@@ -1131,7 +1132,7 @@ fn rasterize_segment<const CULL: bool>(
             } else {
                 p.abs()
             };
-            if dist < outset_f && (!CULL || row_occ[k] <= layer) && px_mask.is_none_or(|m| m.get(rx0 + k, yu)) {
+            if dist < outset_f && (!CULL || row_occ[k] <= layer) && px_mask.is_none_or(|m| m.get(rx0 + k, y)) {
                 if let Some((dash, from, slope, length)) = pattern {
                     let phase = (from + slope * (aa as f64).clamp(0.0, length)) * dash.scale;
                     let coverage = dash.texture.coverage(phase as f32, (p / outset_f).clamp(-1.0, 1.0), dash.gamma);
