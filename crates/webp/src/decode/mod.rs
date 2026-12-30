@@ -113,7 +113,12 @@ impl Group {
             for bits in 0..1 << FAST_BITS {
                 group.fast.push(group.short_code(bits, cache_size, green));
             }
-            if group.fast.iter().all(|entry| matches!(entry, Fast::Slow)) {
+            // Each entry in the 2^FAST_BITS table corresponds to an equal slice of
+            // bit-space probability in a canonical prefix code. Drop the fast table
+            // when fewer than half of the entries resolve in a single lookup so
+            // high-entropy or large-cache streams skip the failing probe per symbol.
+            let hits = group.fast.iter().filter(|entry| !matches!(entry, Fast::Slow)).count();
+            if hits < (1 << FAST_BITS) / 2 {
                 group.fast.clear();
             }
         }
@@ -349,8 +354,22 @@ fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool, green: bool) ->
                 }
                 pixels.push(pixel);
             } else if symbol >= 280 {
-                input.advance(bits)?;
-                pixels.push(cached(&mut cache, symbol - 280));
+                // Consume consecutive cache codes from the same 57-bit window.
+                let mut used = bits;
+                let mut sym = symbol;
+                loop {
+                    pixels.push(cached(&mut cache, sym - 280));
+                    if pixels.len() >= end || used > 57 - 15 {
+                        break;
+                    }
+                    let (next_sym, next_bits) = group.green.lookup(window >> used);
+                    if next_sym < 280 {
+                        break;
+                    }
+                    sym = next_sym;
+                    used += next_bits;
+                }
+                input.advance(used)?;
             } else {
                 input.advance(bits)?;
                 let length = expand(input, symbol - 256)?;
