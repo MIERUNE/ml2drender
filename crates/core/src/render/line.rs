@@ -857,6 +857,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strokes_too_large_to_shade_leave_the_background() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+        for paint in [
+            json!({"line-width": 1e39}),
+            json!({"line-width": 1e100}),
+            json!({"line-width": 1e100, "line-dasharray": [2, 1]}),
+            json!({"line-gap-width": 1e100}),
+            json!({"line-blur": 1e100}),
+        ] {
+            let style = json!({"version":8,
+                "sources":{"s":{"type":"geojson","data":{"type":"LineString","coordinates":[[-20,0],[20,0]]}}},
+                "layers":[{"id":"bg","type":"background","paint":{"background-color":"white"}},
+                    {"id":"line","type":"line","source":"s","layout":{"line-cap":"square"},"paint":paint}]});
+            let pixels = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 32)).unwrap().render().unwrap();
+            assert!(pixels.iter().all(|&channel| channel == 255), "{paint}");
+        }
+    }
+
+    #[test]
     fn long_dash_restarts_at_a_straight_vertex() {
         use crate::{Renderer, View};
         use serde_json::json;

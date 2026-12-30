@@ -95,6 +95,12 @@ impl Stroke {
         }
     }
 
+    /// Whether the shading can hold its size. Infinities turn into NaN coverage, which would erase
+    /// what lies below.
+    fn fits_f32(&self) -> bool {
+        [self.outset, self.inset, self.blur].iter().all(|&v| (v as f32).is_finite())
+    }
+
     /// How far a vertex is from the centre line.
     #[inline(always)]
     fn extrude(&self, v: &Vertex) -> P {
@@ -448,6 +454,9 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         let LineStyle { ctx, dpr, floor_zoom, .. } = *self.style;
         let Some(texture) = self.texture(f, paint.width, dash) else { return };
         let stroke = Stroke::new(&paint, dpr);
+        if !stroke.fits_f32() {
+            return;
+        }
         let projected = warped.is_some();
         let all_near = projected && self.tile.smooth && b.vertices.iter().all(|v| near_tile(v.pos));
         match (warped, self.globe) {
