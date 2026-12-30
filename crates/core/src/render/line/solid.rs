@@ -59,6 +59,7 @@ impl<'a> SolidStrip<'a> {
 struct Straight {
     c: Rgba,
     opaque: Option<[u8; 4]>,
+    blender: Option<crate::render::line_segment::Blender>,
     outset: f32,
     blur: f32,
     /// How far the filled part goes to each side, relative to `outset`.
@@ -71,7 +72,8 @@ impl Straight {
             return None;
         }
         let core = ((outset - blur) / outset) as f64 - 1e-5;
-        (core >= 0.25).then(|| Self { c, opaque: raster::opaque_pixel(c), outset, blur, core })
+        let blender = c.iter().all(|v| (0.0..=1.0).contains(v)).then(|| crate::render::line_segment::Blender::new(c));
+        (core >= 0.25).then(|| Self { c, opaque: raster::opaque_pixel(c), blender, outset, blur, core })
     }
 
     fn quad(&self, target: &mut Target, mask: Option<&Mask>, q: [P; 4], a: Corners, b: Corners) {
@@ -89,7 +91,7 @@ impl Straight {
 
     #[inline]
     fn span(&self, target: &mut Target, mask: Option<&Mask>, y: usize, xs: Range<usize>, side: raster::RowPlane<2>) {
-        let Self { c, opaque, outset, blur, core } = *self;
+        let Self { c, opaque, ref blender, outset, blur, core } = *self;
         let (row, gx, p0x) = (side.row[1], side.gx[1], side.p0x);
         let (xs, mask) = match mask.and_then(|m| m.clip_run(y, xs.start, xs.end)) {
             Some(r) => (r, None),
@@ -110,7 +112,11 @@ impl Straight {
                 let d = up.abs() * outset;
                 let alpha = ((outset - d) * inv_blur).clamp(0.0, 1.0);
                 if alpha > 0.0 {
-                    target.blend(i, c.map(|k| k * alpha));
+                    if let Some(blender) = blender {
+                        target.px[i] = blender.blend(target.px[i], alpha);
+                    } else {
+                        target.blend(i, c.map(|k| k * alpha));
+                    }
                 }
             }
         };
