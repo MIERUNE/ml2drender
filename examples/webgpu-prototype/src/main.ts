@@ -5,7 +5,7 @@ import { features, middle, MIDDLE, replace, style, toLngLat, view } from './scen
 
 const canvas = document.querySelector('canvas')!;
 const status = document.querySelector('output')!;
-const core = new Core(await loadCore('ml2drender_wasm.wasm'), style(features(10_000)), view());
+const core = new Core(await loadCore('ml2drender_wasm.wasm'), style(features(10_000), false, 'outlined'), view());
 const gpu = await Executor.create(canvas);
 let shape = middle();
 let corner = -1;

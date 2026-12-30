@@ -123,6 +123,63 @@ const tests = {
     return { cancelled, rejected: await compare(executor, all(scene, kept), view()), message, uploaded };
   },
 
+  /** Change the paint of fills with an outline, and drag a corner. */
+  async outline(count: number) {
+    const scene = features(count);
+    // A hole, and a part apart from it.
+    const ring = (x: number, y: number, r: number, turn = false) => {
+      const points = [[x - r, y - r], [x + r, y - r * 0.8], [x + r, y + r], [x - r * 0.9, y + r], [x - r, y - r]].map(([x, y]) => toLngLat(x!, y!));
+      return turn ? points.reverse() : points;
+    };
+    scene.push({ type: 'Feature', id: 4, properties: { key: 4 }, geometry: { type: 'MultiPolygon',
+      coordinates: [[ring(110, 400, 60), ring(110, 400, 30, true)], [ring(430, 110, 40)]] } } as unknown as Shape);
+    const doc = style(scene);
+    const paint = doc.layers[1]!.paint as Record<string, unknown>;
+    delete paint['fill-antialias'];
+    let camera = view();
+    const core = new Core(wasm, doc, camera);
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; outline: number })[] = [];
+    const check = async (name: string) => {
+      const { uploaded } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera);
+      const result = difference(actual, executor, fresh.render());
+      fresh.free();
+      // A control: how many pixels the outline changes.
+      const plain = new Core(wasm, { ...doc, layers: doc.layers.map(l => l.type === 'fill' ? { ...l, paint: { ...l.paint, 'fill-antialias': false } } : l) }, camera);
+      const without = difference(actual, executor, plain.render());
+      plain.free();
+      out.push({ name, uploaded, ...result, outline: without.pixels });
+    };
+    executor.change(core, () => {});
+    await check('first');
+    for (const [property, value] of [
+      ['fill-antialias', false], ['fill-antialias', true], ['fill-opacity', 1], ['fill-outline-color', '#000'],
+      ['fill-outline-color', ['match', ['id'], 1, '#fff', '#00f']], ['fill-opacity', 0.4], ['fill-outline-color', null],
+      ['fill-color', '#377eb8'], ['fill-opacity', 1], ['fill-translate', [3.3, 1.7]], ['fill-opacity', 0.5],
+    ] as const) {
+      executor.change(core, () => core.edit([{ type: 'paint', id: 'parcels', property, value }]));
+      if (value === null) delete paint[property];
+      else paint[property] = value;
+      await check(`${property} ${JSON.stringify(value)}`);
+    }
+    for (const [x, y] of [[340, 310], [355.4, 235.2], [330, 300]] as const) {
+      executor.change(core, () => core.edit([replace(middle(x, y))]));
+      (doc.sources.parcels.data as { features: Shape[] }).features = all(scene, middle(x, y));
+      await check(`corner ${x} ${y}`);
+    }
+    for (const change of [{ center: [camera.center[0] + 0.001234, 0.0007] }, { zoom: 12.37 }, { zoom: 11.6, width: 400 }] as const) {
+      camera = { ...camera, ...change } as View;
+      executor.change(core, () => core.setView(camera));
+      await check(JSON.stringify(change));
+    }
+    core.free();
+    executor.destroy();
+    return out;
+  },
+
   /** Give up the hits on screen before each change. */
   async atOnce(layers: Layers) {
     const scene = features(2000, layers);

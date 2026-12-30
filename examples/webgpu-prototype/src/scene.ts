@@ -11,8 +11,9 @@ export interface Parcel {
 export interface Line extends Omit<Parcel, 'geometry'> { geometry: { type: 'LineString'; coordinates: Point[] } }
 export type Shape = Parcel | Line;
 
-/** Which layers draw the features. `line` alone draws open lines, and `both` draws parcels with boundaries. */
-export type Layers = 'fill' | 'line' | 'both';
+/** Which layers draw the features. `line` alone draws open lines, `both` draws parcels with boundaries,
+ * and `outlined` parcels with the thin outline that fills have by default. */
+export type Layers = 'fill' | 'outlined' | 'line' | 'both';
 
 /** Four z12 tiles meet here. */
 const CORNER: Point = [360 / 4096, 0];
@@ -60,11 +61,11 @@ export const style = (features: Shape[], sorted = false, layers: Layers = 'fill'
       id: 'parcels', type: 'fill', source: 'parcels',
       layout: sorted ? { 'fill-sort-key': ['get', 'key'] } : {},
       paint: {
-        'fill-antialias': false, 'fill-opacity': 0.5,
+        'fill-antialias': layers === 'outlined', 'fill-opacity': 0.5,
         'fill-color': ['match', ['id'], 1, '#e41a1c', 2, '#377eb8', 3, '#4daf4a', '#999'],
       },
     }]),
-    ...(layers === 'fill' ? [] : [{
+    ...(layers === 'fill' || layers === 'outlined' ? [] : [{
       id: 'lines', type: 'line', source: 'parcels',
       // The CPU draws thin lines with approximate edges, but not with such miters.
       layout: { 'line-miter-limit': 100, ...(sorted ? { 'line-sort-key': ['get', 'key'] } : {}) },

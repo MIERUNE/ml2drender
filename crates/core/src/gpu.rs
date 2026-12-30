@@ -10,7 +10,9 @@ use crate::{
     query::{LayerIndex, deferred},
     render::{
         self,
-        gpu::{Classes, Geometry, HeldShades, HeldTile, PaintInputs, Replaced, Rule, Shade, Shades, TileShapes},
+        gpu::{
+            Classes, Geometry, HeldShades, HeldTile, Outline, PaintInputs, Replaced, Rule, Shade, Shades, TileShapes,
+        },
         raster::LayerBlend,
     },
     retained::MAX_QUERY_DELTA,
@@ -87,6 +89,9 @@ impl Writer {
 /// The buffers of each channel.
 const CLASS: [&str; 2] = ["class0", "class1"];
 const SHADE: [&str; 2] = ["shade0", "shade1"];
+
+/// A stencil value that no interior leaves.
+const NO_MARK: u32 = 255;
 
 /// Write how a channel changed.
 fn update(
@@ -177,8 +182,8 @@ fn runs(n: usize, changed: impl Fn(usize) -> bool) -> Vec<std::ops::Range<usize>
 
 impl Renderer {
     /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
-    /// render. Fails for anything but an opaque background, solid lines and solid fills without
-    /// antialiasing in a north-up Mercator view. Render on the CPU then.
+    /// render. Fails for anything but an opaque background, solid lines and solid fills in a
+    /// north-up Mercator view. Render on the CPU then.
     pub fn gpu_frame(&mut self) -> Result<Vec<u8>, Error> {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
@@ -268,12 +273,25 @@ impl Renderer {
             }
         }
 
+        let mut marked: Vec<usize> =
+            tiles.iter().filter(|(_, shapes)| shapes.outline == Outline::Outside).map(|(key, _)| key.0).collect();
+        marked.dedup();
+        if marked.len() >= NO_MARK as usize {
+            return unsupported("too many opaque fills with an outline");
+        }
+
         // Everything is supported. Only now change what the executor is told to hold.
         meshes.hits = hits;
         let mut out = Writer::default();
         let (mut creates, mut resizes, mut draws) = (Vec::new(), Vec::new(), Vec::new());
         let mut old = std::mem::take(&mut meshes.live);
+        // The outlines of a layer follow the interiors of all its tiles.
+        let (mut outlines, mut last, mut mark) = (Vec::new(), None, 0);
         for (key, shapes) in tiles {
+            if last.replace(key.0) != Some(key.0) {
+                draws.append(&mut outlines);
+                mark += u32::from(shapes.outline == Outline::Outside);
+            }
             let before = old.remove(&key);
             let (id, held) = match shapes.geometry {
                 Geometry::Slots(slots, layout) => {
@@ -294,7 +312,7 @@ impl Renderer {
                     (id, held)
                 }
                 Geometry::All(mesh, hashes, layout) => {
-                    let known = |k: usize| before.as_ref().map(|b| &b.1.channels[k]);
+                    let known = |k: usize| before.as_ref().and_then(|b| b.1.channels.get(k));
                     let channels: Vec<_> =
                         (0..).zip(shapes.channels).map(|(k, (inputs, new))| complete(inputs, new, known(k))).collect();
                     // A new mesh leaves frames that still use the old one alone.
@@ -319,10 +337,19 @@ impl Renderer {
                     (id, HeldTile { revision: shapes.revision, layout, hashes, channels })
                 }
             };
-            draws.push(json!({"mesh":id,"kind":shapes.kind,"pieces":held.layout.pieces(),"clip":shapes.clip,
-                "toScreen":shapes.to_screen}));
+            // An interior leaves its mark, and an outline avoids it.
+            let (interior, avoid) = if shapes.outline == Outline::Outside { (mark, mark) } else { (0, NO_MARK) };
+            let draw = |kind, pieces, mark| {
+                json!({"mesh":id,"kind":kind,"pieces":pieces,"clip":shapes.clip,"toScreen":shapes.to_screen,
+                    "mark":mark})
+            };
+            draws.push(draw(shapes.kind, held.layout.pieces(1), interior));
+            if shapes.outline != Outline::None {
+                outlines.push(draw("outline", held.layout.pieces(0), avoid));
+            }
             meshes.live.insert(key, (id, held));
         }
+        draws.append(&mut outlines);
         let mut drops: Vec<u32> = old.into_values().map(|(id, _)| id).collect();
         drops.sort_unstable();
         let mut header =

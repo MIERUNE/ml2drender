@@ -10,7 +10,7 @@ struct Gpu {
     written: usize,
 }
 
-/// The vertices of a triangle without their slot, and its shades.
+/// The vertices of a triangle or of an edge without their slot, and its shades.
 type Triangle = ([Vec<u32>; 3], Vec<u8>);
 
 impl Gpu {
@@ -48,13 +48,28 @@ impl Gpu {
     /// What each draw shows, whatever the room between features.
     fn scene(&self) -> Vec<(J, J, Vec<Triangle>)> {
         let draws = self.header["draws"].as_array().unwrap();
-        assert_eq!(draws.len(), self.meshes.len(), "no mesh leaks");
+        let interiors = draws.iter().filter(|d| d["kind"] != "outline").count();
+        assert_eq!(interiors, self.meshes.len(), "no mesh leaks");
         let word = |b: &[u8], i: usize| -> [u8; 4] { b[i * 4..i * 4 + 4].try_into().unwrap() };
         let draw = |d: &J| {
             let mesh = &self.meshes[&d["mesh"].as_u64().unwrap()];
             let (stride, channels) = if d["kind"] == "line" { (4, 2) } else { (3, 1) };
             let [vertex, index] = ["vertex", "index"].map(|k| &mesh[k]);
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
+            if d["kind"] == "outline" {
+                let k = usize::from(mesh.contains_key(CLASS[1]));
+                let read = |v: usize| [0, 1, 2].map(|i| u32::from_le_bytes(word(vertex, v * 3 + i)));
+                let edges = pieces.iter().flat_map(|&[first, count]| first..first + count);
+                let edges = edges.map(|v| (v, read(v))).filter(|(_, [.., flags])| flags >> 31 == 1);
+                let edges = edges.map(|(v, [x, y, flags])| {
+                    let [xx, yy, next] = read(v + 1);
+                    assert_eq!(next & 0x3fff_ffff, flags & 0x3fff_ffff, "an edge stays within its slot");
+                    let slot = (flags & 0x3fff_ffff) as usize;
+                    let class = u32::from_le_bytes(word(&mesh[CLASS[k]], slot)) as usize;
+                    ([vec![x, y], vec![xx, yy], vec![]], mesh[SHADE[k]][class * 16..][..16].to_vec())
+                });
+                return (d["clip"].clone(), json!([d["toScreen"], d["mark"]]), edges.collect());
+            }
             let triangles = pieces.iter().flat_map(|&[first, count]| (first / 3)..(first + count) / 3);
             let corner = |i: usize| {
                 let v = u32::from_le_bytes(word(index, i)) as usize * stride;
@@ -75,7 +90,7 @@ impl Gpu {
                     (c.map(|c| c.0), shades)
                 })
             });
-            (d["clip"].clone(), d["toScreen"].clone(), triangles.collect())
+            (d["clip"].clone(), json!([d["toScreen"], d["mark"]]), triangles.collect())
         };
         draws.iter().map(draw).collect()
     }
@@ -277,11 +292,11 @@ fn a_feature_that_outgrows_its_place_gets_room_for_the_next_edit() {
         scene.edit(regular(210, place(210), 0.004, corners));
         scene.show()
     };
-    assert_eq!(edit(&mut scene, 3), 4 * VERTEX + 24, "the second triangle is cleared");
+    assert_eq!(edit(&mut scene, 3), 5 * VERTEX + 24, "the last vertex and the second triangle are cleared");
     // It moves behind the others, with room for two hexagons: 14 vertices and 24 indices.
-    assert_eq!(edit(&mut scene, 6), 7 * VERTEX + 24 * 4);
+    assert_eq!(edit(&mut scene, 6), 14 * VERTEX + 24 * 4);
     for corners in [7, 9, 10, 5] {
-        assert_eq!(edit(&mut scene, corners), (corners + 1) * VERTEX + 24 * 4);
+        assert_eq!(edit(&mut scene, corners), 14 * VERTEX + 24 * 4);
     }
     // A tile in too many pieces moves to a new mesh, where the feature keeps its room.
     let mut whole = 0;
@@ -290,7 +305,7 @@ fn a_feature_that_outgrows_its_place_gets_room_for_the_next_edit() {
         whole += usize::from(scene.show() > 400 * mesh_bytes(4));
     }
     assert_eq!(whole, 1);
-    assert_eq!(edit(&mut scene, 10), 11 * VERTEX + 24 * 4);
+    assert_eq!(edit(&mut scene, 10), 14 * VERTEX + 24 * 4);
 }
 
 #[test]
@@ -591,6 +606,73 @@ macro_rules! random_changes {
     )*};
 }
 
+fn outlined() -> J {
+    let mut paint = paint();
+    paint["fill-antialias"] = json!(true);
+    fill(&paint, &json!({}))
+}
+
+#[test]
+fn an_outline_needs_no_upload_of_its_own() {
+    let mut scene = Scene::with(vec![outlined(), line()]);
+    let kinds = |scene: &Scene| -> Vec<(J, J)> {
+        let draws = scene.gpu.header["draws"].as_array().unwrap();
+        draws.iter().map(|d| (d["kind"].clone(), d["mark"].clone())).collect()
+    };
+    assert_eq!(kinds(&scene), [("fill".into(), 0.into()), ("outline".into(), 255.into()), ("line".into(), 0.into())]);
+    scene.set_paint("fill-antialias", json!(false));
+    assert_eq!(scene.show(), 0);
+    assert_eq!(kinds(&scene).len(), 2);
+    scene.set_paint("fill-antialias", json!(true));
+    assert_eq!(scene.show(), 0);
+    // An opaque color hides the outline inside.
+    scene.set_paint("fill-color", json!("#123"));
+    scene.set_paint("fill-opacity", json!(1));
+    scene.show();
+    assert_eq!(kinds(&scene)[..2], [("fill".into(), 1.into()), ("outline".into(), 1.into())]);
+    // The first color of its own needs a buffer. The next one changes a single value.
+    scene.set_paint("fill-outline-color", json!("#f00"));
+    scene.show();
+    assert_eq!(kinds(&scene)[1].1, 255);
+    scene.set_paint("fill-outline-color", json!("#0f0"));
+    assert_written(&mut scene, [("shade1", 16)]);
+    scene.set_paint("fill-color", json!("#321"));
+    assert_written(&mut scene, [("shade0", 16)]);
+    let mut scene = Scene::with(vec![outlined()]);
+    scene.edit(regular(210, place(210), 0.004, 4));
+    assert_eq!(scene.show(), mesh_bytes(4));
+}
+
+#[test]
+fn outlines_follow_holes_parts_and_open_rings() {
+    let mut scene = Scene::with(vec![outlined()]);
+    let edges = |scene: &Scene| scene.gpu.scene()[1].2.len();
+    let before = edges(&scene);
+    let square = |r: f64| {
+        let [x, y] = place(210);
+        json!([[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r], [x - r, y - r]])
+    };
+    let hole = |r: f64| {
+        let mut ring = square(r);
+        ring.as_array_mut().unwrap().reverse();
+        ring
+    };
+    let mut change = |geometry: J| {
+        let mut f = scene.features[210].clone();
+        f["geometry"] = geometry;
+        scene.edit(f);
+        scene.show();
+        edges(&scene) as i64 - before as i64
+    };
+    assert_eq!(change(json!({"type":"Polygon","coordinates":[square(0.004), hole(0.002)]})), 4);
+    assert_eq!(change(json!({"type":"MultiPolygon","coordinates":[[square(0.004), hole(0.003)], [square(0.001)]]})), 8);
+    // A fill closes the ring of a line.
+    let [x, y] = place(210);
+    let line = json!([[x, y], [x + 0.004, y], [x + 0.004, y + 0.004]]);
+    assert_eq!(change(json!({"type":"LineString","coordinates":line})), -1);
+    assert_eq!(change(json!({"type":"Polygon","coordinates":[square(0.003)]})), 0);
+}
+
 fn both() -> Vec<J> {
     vec![fill(&paint(), &json!({})), line()]
 }
@@ -605,6 +687,9 @@ random_changes! {
     polygon_and_boundary_changes_match_a_new_renderer_1: Scene::with(both()), 7;
     polygon_and_boundary_changes_match_a_new_renderer_2: Scene::with(both()), 8;
     polygon_and_boundary_changes_match_a_new_renderer_3: Scene::with(both()), 9;
+    outline_changes_match_a_new_renderer_1: Scene::with(vec![outlined()]), 14;
+    outline_changes_match_a_new_renderer_2: Scene::with(vec![outlined()]), 15;
+    outline_changes_match_a_new_renderer_3: Scene::with(vec![outlined(), line()]).defer(), 16;
     changes_with_later_hits_match_a_new_renderer_1: Scene::with(vec![fill(&paint(), &json!({}))]).defer(), 10;
     changes_with_later_hits_match_a_new_renderer_2: Scene::with(vec![line()]).defer(), 11;
     changes_with_later_hits_match_a_new_renderer_3: Scene::with(both()).defer(), 12;
@@ -620,11 +705,24 @@ fn random_changes(mut scene: Scene, seed: u64) {
         state ^= state << 17;
         (state >> 33) as usize % n
     };
+    let outlined = scene.layers[0]["paint"]["fill-antialias"] == true;
     for step in 0..50 {
         let mut structural = false;
         for _ in 0..1 + random(3) {
             let ty = &types[random(types.len())];
-            match random(if ty == "line" { 30 } else { 26 }) {
+            match random(if ty == "line" || outlined { 30 } else { 26 }) {
+                26.. if ty == "fill" => match random(4) {
+                    0 => scene.set_paint("fill-antialias", json!([true, false][random(2)])),
+                    1 => scene.set_paint("fill-color", json!("#0ff")),
+                    _ => {
+                        let on = json!(["case", ["boolean", ["feature-state", "on"], false], "#f00", "#333"]);
+                        let by_kind = json!(["match", ["get", "kind"], 0, "#800", "#008"]);
+                        scene.set_paint(
+                            "fill-outline-color",
+                            [json!(null), json!("#000"), by_kind, on][random(4)].clone(),
+                        );
+                    }
+                },
                 26.. => {
                     let on = json!(["case", ["boolean", ["feature-state", "on"], false], 12, 2]);
                     let (name, values) = match random(4) {

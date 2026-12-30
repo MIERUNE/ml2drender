@@ -8,20 +8,21 @@ interface Header {
   height: number;
   pixelRatio: number;
   clear: [number, number, number, number];
-  /** `shades` has the size of one buffer for each channel: the color, and the stroke of a line. */
+  /** `shades` has the size of one buffer for each channel: the color, and the stroke of a line or the outline color of a fill. */
   creates: { mesh: number; vertex: number; index: number; class: number; shades: number[] }[];
   /** New shade buffers, whose contents follow in the writes. */
   resizes: { mesh: number; channel: 0 | 1; size: number }[];
   writes: Write[];
-  /** `pieces` are the first index and the count of each part, in drawing order. */
-  draws: { mesh: number; kind: Kind; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number] }[];
+  /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of indices for the others.
+   * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
+  draws: { mesh: number; kind: Kind; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number] }[];
   drops: number[];
 }
-type Kind = 'fill' | 'line';
-interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; bind: GPUBindGroup }
+type Kind = 'fill' | 'outline' | 'line';
+interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind, GPUBindGroup>> }
 
 const VIEW = `
-struct View { scale: vec2f, shift: vec2f, pixel: vec2f }
+struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f }
 @group(0) @binding(0) var<uniform> view: View;
 @group(1) @binding(0) var<storage, read> classes: array<u32>;
 @group(1) @binding(1) var<storage, read> colors: array<vec4f>;`;
@@ -29,9 +30,52 @@ struct View { scale: vec2f, shift: vec2f, pixel: vec2f }
 const FILL = `${VIEW}
 struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat) color: vec4f }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) slot: u32) -> Out {
-  return Out(vec4f(p * view.scale + view.shift, 0, 1), colors[classes[slot]]);
+  return Out(vec4f(p * view.scale + view.shift, 0, 1), colors[classes[slot & 0x3fffffff]]);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f { return in.color; }`;
+
+// A line of one pixel, like `gl.LINES`. Backends choose its pixels differently, so this covers more and
+// keeps those that the CPU draws (`line_solid` in crates/core/src/render/raster/scan.rs).
+const OUTLINE = `${VIEW}
+/** Position and slot of each vertex. The highest bit of the slot starts an edge to the next vertex. */
+@group(1) @binding(2) var<storage, read> vertices: array<u32>;
+struct Out {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) color: vec4f,
+  @location(1) @interpolate(flat) ends: vec4f,
+}
+fn screen(i: u32) -> vec2f {
+  let clip = bitcast<vec2f>(vec2u(vertices[i * 3], vertices[i * 3 + 1])) * view.scale + view.shift;
+  return (clip * vec2f(0.5, -0.5) + 0.5) * view.size;
+}
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
+  let nothing = Out(vec4f(0, 0, 0, 1), vec4f(), vec4f());
+  let slot = vertices[i / 6 * 3 + 2];
+  if (slot >> 31 == 0) { return nothing; }
+  let a = screen(i / 6);
+  let b = screen(i / 6 + 1);
+  let d = b - a;
+  let length = max(abs(d.x), abs(d.y));
+  if (length == 0) { return nothing; }
+  let along = d / length;
+  let across = select(vec2f(1, 0), vec2f(0, 1), abs(d.x) >= abs(d.y));
+  let corner = vec2u(0x32u >> (i % 6), 0x2cu >> (i % 6)) & vec2u(1);
+  let end = select(a - along, b + along, corner.x == 1);
+  let p = end + select(-1.0, 1.0, corner.y == 1) * across;
+  return Out(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), colors[classes[slot & 0x3fffffff]], vec4f(a, b));
+}
+@fragment fn fragment(in: Out) -> @location(0) vec4f {
+  let d = in.ends.zw - in.ends.xy;
+  let steep = abs(d.x) < abs(d.y);
+  // [along, across] the main axis
+  let a = select(in.ends.xy, in.ends.yx, steep);
+  let b = select(in.ends.zw, in.ends.wz, steep);
+  let p = select(in.position.xy, in.position.yx, steep);
+  if (p.x < min(a.x, b.x) || p.x >= max(a.x, b.x)) { discard; }
+  let center = a.y + (b.y - a.y) * ((p.x - a.x) / (b.x - a.x));
+  if (ceil(center) - 0.5 != p.y) { discard; }
+  return in.color * (1 - smoothstep(0, 1, abs(p.y - center)));
+}`;
 
 // The same formulas as the CPU's strips (crates/core/src/render/line/strip.rs).
 const LINE = `${VIEW}
@@ -67,6 +111,7 @@ export class Executor {
   readonly #context: GPUCanvasContext;
   readonly #pipelines: Record<Kind, GPURenderPipeline>;
   readonly #meshes = new Map<number, Mesh>();
+  #stencil?: GPUTexture;
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
   /** Prepared but not presented. The buffers still hold what is on screen. */
   #pending: Frame[] = [];
@@ -84,18 +129,19 @@ export class Executor {
       entries: buffers.map((buffer, binding) => ({ binding, visibility: GPUShaderStage.VERTEX, buffer })),
     });
     const view = layout({ type: 'uniform', hasDynamicOffset: true });
-    const pipeline = (code: string, channels: number, formats: [GPUVertexFormat, number][]) => {
+    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState) => {
       const module = device.createShaderModule({ code });
-      const storage = Array.from({ length: channels * 2 }, () => ({ type: 'read-only-storage' as const }));
+      const storage = Array.from({ length: storages }, () => ({ type: 'read-only-storage' as const }));
       return device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: [view, layout(...storage)] }),
         vertex: {
           module,
-          buffers: [{
+          buffers: formats.length ? [{
             arrayStride: formats.at(-1)![1] + 4,
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
-          }],
+          }] : [],
         },
+        depthStencil: { format: 'stencil8', stencilFront: stencil, stencilBack: stencil },
         fragment: {
           module,
           targets: [{
@@ -109,8 +155,9 @@ export class Executor {
       });
     };
     this.#pipelines = {
-      fill: pipeline(FILL, 1, [['float32x2', 0], ['uint32', 8]]),
-      line: pipeline(LINE, 2, [['float32x2', 0], ['sint8x4', 8], ['uint32', 12]]),
+      fill: pipeline(FILL, 2, [['float32x2', 0], ['uint32', 8]], { passOp: 'replace' }),
+      outline: pipeline(OUTLINE, 3, [], { compare: 'not-equal' }),
+      line: pipeline(LINE, 4, [['float32x2', 0], ['sint8x4', 8], ['uint32', 12]], {}),
     };
   }
 
@@ -138,7 +185,7 @@ export class Executor {
         const mesh = this.#meshes.get(id)!;
         mesh.buffers[`shade${channel}`]!.destroy();
         mesh.buffers[`shade${channel}`] = this.#buffer(size, GPUBufferUsage.STORAGE);
-        mesh.bind = this.#bind(mesh.buffers);
+        mesh.binds = {};
       }
       for (const w of header.writes) {
         this.#device.queue.writeBuffer(this.#meshes.get(w.mesh)!.buffers[w.buffer]!, w.offset, payload, w.start, w.length);
@@ -184,8 +231,12 @@ export class Executor {
     const data = new Float32Array(draws.length * 64);
     draws.forEach(({ toScreen: [sx, sy, tx, ty] }, i) =>
       data.set([2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
-        2 * pixelRatio / width, -2 * pixelRatio / height], i * 64));
+        2 * pixelRatio / width, -2 * pixelRatio / height, width, height], i * 64));
     this.#device.queue.writeBuffer(views.buffer, 0, data);
+    if (this.#stencil?.width !== width || this.#stencil.height !== height) {
+      this.#stencil?.destroy();
+      this.#stencil = this.#device.createTexture({ size: [width, height], format: 'stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    }
     const encoder = this.#device.createCommandEncoder();
     const [r, g, b, a] = clear.map(v => v / 255) as Header['clear'];
     const pass = encoder.beginRenderPass({
@@ -193,15 +244,22 @@ export class Executor {
         view: this.#context.getCurrentTexture().createView(),
         clearValue: { r, g, b, a }, loadOp: 'clear', storeOp: 'store',
       }],
+      depthStencilAttachment: { view: this.#stencil.createView(), stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
-    draws.forEach(({ mesh: id, kind, pieces, clip: [x0, y0, x1, y1] }, i) => {
-      const { buffers, bind } = this.#meshes.get(id)!;
+    draws.forEach(({ mesh: id, kind, mark, pieces, clip: [x0, y0, x1, y1] }, i) => {
+      const mesh = this.#meshes.get(id)!;
+      const { vertex, index } = mesh.buffers;
       pass.setPipeline(this.#pipelines[kind]);
       pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
       pass.setBindGroup(0, views.bind, [i * 256]);
-      pass.setBindGroup(1, bind);
-      pass.setVertexBuffer(0, buffers.vertex!);
-      pass.setIndexBuffer(buffers.index!, 'uint32');
+      pass.setBindGroup(1, mesh.binds[kind] ??= this.#bind(kind, mesh.buffers));
+      pass.setStencilReference(mark);
+      if (kind === 'outline') {
+        for (const [first, count] of pieces) pass.draw(count * 6, 1, first * 6);
+        return;
+      }
+      pass.setVertexBuffer(0, vertex!);
+      pass.setIndexBuffer(index!, 'uint32');
       for (const [first, count] of pieces) pass.drawIndexed(count, 1, first);
     });
     pass.end();
@@ -243,17 +301,22 @@ export class Executor {
     return this.#device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
   }
 
-  #bind({ class0, shade0, class1, shade1 }: Mesh['buffers']) {
-    const buffers = class1 ? [class0!, shade0!, class1, shade1!] : [class0!, shade0!];
+  #bind(kind: Kind, { vertex, class0, shade0, class1 = class0, shade1 = shade0 }: Mesh['buffers']) {
+    const buffers = {
+      fill: [class0, shade0],
+      // The color of the interior, if the outline has none.
+      outline: [class1, shade1, vertex],
+      line: [class0, shade0, class1, shade1],
+    }[kind] as GPUBuffer[];
     return this.#device.createBindGroup({
-      layout: this.#pipelines[class1 ? 'line' : 'fill'].getBindGroupLayout(1),
+      layout: this.#pipelines[kind].getBindGroupLayout(1),
       entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
     });
   }
 
   #create(c: Header['creates'][number]) {
     const buffers: Mesh['buffers'] = {
-      vertex: this.#buffer(c.vertex, GPUBufferUsage.VERTEX),
+      vertex: this.#buffer(c.vertex, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE),
       index: this.#buffer(c.index, GPUBufferUsage.INDEX),
     };
     c.shades.forEach((size, i) => {
@@ -261,7 +324,7 @@ export class Executor {
       buffers[`class${channel}`] = this.#buffer(c.class, GPUBufferUsage.STORAGE);
       buffers[`shade${channel}`] = this.#buffer(size, GPUBufferUsage.STORAGE);
     });
-    this.#meshes.set(c.mesh, { buffers, bind: this.#bind(buffers) });
+    this.#meshes.set(c.mesh, { buffers, binds: {} });
   }
 
   #view(count: number) {

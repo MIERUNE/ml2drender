@@ -23,9 +23,11 @@ The core keeps no copy of the geometry it sent, only each feature's place, hash,
 
 A line has two channels, each with its own classes and values: the color with its opacity, and the stroke with the width, gap, offset and blur. The vertex shader applies the stroke to the center line, so neither channel changes a vertex. An edit of one channel does not evaluate the other, because the plan of an unedited channel outlives the edit.
 
+The outline of a fill, which is on by default, needs no data of its own. One bit of a vertex says that an edge leads to the next one, and the shader reads both ends from the vertex buffer. Turning `fill-antialias` on or off therefore uploads nothing. The outline is one pixel wide and is drawn after the interiors of the whole layer. The fragment shader chooses its pixels with the formula of the CPU, instead of relying on how a backend draws lines. The interior of one opaque color hides the outline inside it, which a stencil buffer reproduces for up to 254 such layers. A `fill-outline-color` is a second channel, so the first one sends the tile again, and later ones only their colors.
+
 A frame updates the hits of a layer when at most 256 features changed, and shares them when none did. When a layer needs all its hits again, as after a pan or a new width, the frame leaves them out. They are built when someone asks, or just before an edit changes what they were made of, so that they always describe their own frame. If the frame is replaced first, they are never built. Hits built late are kept, so the next edit updates them too.
 
-It accepts an opaque background, solid fills with `fill-antialias: false`, and lines without a pattern, gradient or dashes, in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
+It accepts an opaque background, solid fills with or without `fill-antialias` and `fill-outline-color`, and lines without a pattern, gradient or dashes, in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
 
 ## Result
 
@@ -84,6 +86,21 @@ Milliseconds to apply a change and prepare its frame among 100,000 features in C
 
 In the second pair of columns, the hover and the colors belong to the fill, except where the widths differ by feature. These frames built all their hits at once, which took almost all of a pan and of a new width: without hits, one width for all took 0.09–0.17 ms and a width of a `match` 4.0–4.2 ms. A vertex that moves can change the number of triangles of a line, at a sharp or round corner. Without spare room, moving one of 400 lines uploaded 387 KB in a core test, and with it less than 3 KB.
 
+### Outlines of fills
+
+[The test](tests/drag.test.ts) draws parcels, a polygon with a hole and a part apart from it, and changes the opacity, the colors, the outline color, the translation and a corner. At zoom 12, and after a pan by a fraction of a pixel, no channel differed from a fresh CPU render by more than one step of 255. At the fractional zooms 12.37 and 11.6, 6 and 7 pixels differed, by up to 49 steps. The shader computes with 32 bits and the CPU with 64, so an edge that passes almost exactly between two pixels may choose the other one, but this was not confirmed for these pixels. Leaving out the outline changed 4,304 to 13,734 pixels, so the check can fail.
+
+Milliseconds in Chrome among 100,000 parcels, each change presented at once, with hits. The first number is the mean time to apply the change and prepare its frame, from 101 changes for the first three rows and 21 for the others. The second is the median time from the submission until the GPU was idle. This is one run.
+
+| Change | Without outline | With outline | Uploaded by either |
+| --- | ---: | ---: | ---: |
+| Move a corner | 0.06, 0.7 | 0.11, 2.3 | 336 bytes |
+| Add or remove a corner | 0.06, 0.7 | 0.10, 2.3 | 864 bytes |
+| Pan by a pixel | 0.02, 0.7 | 0.04, 1.0 | 0 |
+| A color of a `match` | 0.05, 0.8 | 0.13, 2.4 | 64 bytes |
+| A color of an `interpolate` | 5.0, 1.0 | 5.1, 1.7 | 921,792 bytes |
+| Hover by `feature-state` | 0.25, 0.8 | 0.40, 2.6 | 128 bytes |
+
 ### Later hits
 
 Before is commit `ee588f9c`, which built the hits with the frame. Milliseconds in Chrome among 100,000 features, as the means of 51 changes (21 for the widths) in two alternating runs of each version.
@@ -131,7 +148,7 @@ This is one machine. The numbers include neither the session, which looks for th
 | **Paint is evaluated while drawing.** | Keeps evaluated colors until the paint plan, or a zoom or state that it reads, changes. | Share this rule with the other layer types. |
 | **Thin lines have their own method on the CPU,** which differs from their triangles at some pixels of translucent open lines. | Compared with the triangles of the CPU. | Find the cause before comparing real styles. |
 | **Tile clipping is a pixel mask.** | Uses scissor rectangles, so a rotated view is unsupported. | Add a stencil or clip in the shader. |
-| **Fill antialiasing is a one-pixel outline drawn after the interior,** on by default. | Unsupported. | Draw outlines as lines, or accept a tolerance with multisampling. Needed before most real styles work. |
+| **Fill antialiasing is a one-pixel outline drawn after the interior,** on by default. | Solved for solid fills: the outline shares the vertices of the interior. | Cull the edges outside the view if the GPU time matters on weaker devices. |
 | **Old tiles are evicted while rendering.** | Never evicts them, so a long session keeps growing. | Move eviction to frame preparation. |
 
 The retained CPU frame also collects dirty rectangles that this path never reads. Rendering on the CPU after GPU frames still matched a fresh render.

@@ -27,15 +27,19 @@ pub(crate) enum Channel {
 
 type Keys = (Channel, &'static [Paint]);
 
-/// The paint of a layer type, by channel.
-fn channels(ty: &LayerType) -> &'static [Keys] {
-    const FILL: &[Keys] = &[(Channel::Color, &[Paint::FillOpacity, Paint::FillColor])];
+/// The paint of a layer, by channel. A fill has a second color only if its outline has its own.
+fn channels(layer: &Layer) -> &'static [Keys] {
+    const FILL: &[Keys] = &[
+        (Channel::Color, &[Paint::FillOpacity, Paint::FillColor]),
+        (Channel::Color, &[Paint::FillOpacity, Paint::FillOutlineColor]),
+    ];
     const LINE: &[Keys] = &[
         (Channel::Color, &[Paint::LineOpacity, Paint::LineColor]),
         (Channel::Stroke, &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur]),
     ];
-    match ty {
-        LayerType::Fill => FILL,
+    match layer.layer_type() {
+        LayerType::Fill if layer.paint_properties().is_set(Paint::FillOutlineColor) => FILL,
+        LayerType::Fill => &FILL[..1],
         LayerType::Line => LINE,
         _ => &[],
     }
@@ -48,7 +52,7 @@ pub(crate) fn unedited_plans<'a>(
 ) -> [std::cell::OnceCell<Rc<PropertyPlan>>; 2] {
     let mut plans = std::mem::take(&mut layer.gpu_plans);
     for name in changed {
-        for (plan, (_, keys)) in plans.iter_mut().zip(channels(layer.layer_type())) {
+        for (plan, (_, keys)) in plans.iter_mut().zip(channels(layer)) {
             if keys.iter().any(|key| key.name() == name) {
                 plan.take();
             }
@@ -141,6 +145,8 @@ pub(crate) trait Shapes {
     const KIND: &'static str;
     /// Words in a vertex. The last one starts with the slot, so that paint needs no vertex.
     const STRIDE: usize;
+    /// Whether vertices that no triangle uses must be cleared, because they could start an edge.
+    const EDGES: bool = false;
     type Scratch: Default;
     fn slots(&self) -> usize;
     fn feature(&self, slot: usize) -> &BucketFeature;
@@ -215,16 +221,17 @@ impl Layout {
         (self.moved.len() <= MAX_MOVED).then_some(place)
     }
 
-    /// The first index and the length of each piece to draw, in the order of the slots.
-    pub(crate) fn pieces(&self) -> Vec<[u32; 2]> {
+    /// The start and the length of each piece to draw, in the order of the slots: of vertices if `k`
+    /// is 0, or of indices if it is 1.
+    pub(crate) fn pieces(&self, k: usize) -> Vec<[u32; 2]> {
         let mut out = Vec::with_capacity(self.moved.len() * 2 + 1);
         let mut next = 0;
         for (&slot, place) in &self.moved {
-            out.push([next, self.starts[slot][1] - next]);
-            out.push([place.at[1], place.room[1]]);
-            next = self.starts[slot + 1][1];
+            out.push([next, self.starts[slot][k] - next]);
+            out.push([place.at[k], place.room[k]]);
+            next = self.starts[slot + 1][k];
         }
-        out.push([next, self.starts.last().map_or(0, |end| end[1]) - next]);
+        out.push([next, self.starts.last().map_or(0, |end| end[k]) - next]);
         out.retain(|piece| piece[1] > 0);
         out
     }
@@ -301,6 +308,15 @@ pub(crate) enum Classes {
     All(Vec<u32>),
 }
 
+/// The one-pixel outline of a fill, drawn after the interiors of the whole layer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outline {
+    None,
+    /// Only where the layer has no interior.
+    Outside,
+    Everywhere,
+}
+
 pub(crate) struct TileShapes {
     pub(crate) kind: &'static str,
     pub(crate) stride: usize,
@@ -312,6 +328,7 @@ pub(crate) struct TileShapes {
     pub(crate) revision: Revision,
     pub(crate) geometry: Geometry,
     pub(crate) channels: Vec<(PaintInputs, Shades)>,
+    pub(crate) outline: Outline,
     /// The features of the source layer whose hits changed. `None` if any may have.
     pub(crate) features: Option<Vec<usize>>,
 }
@@ -341,6 +358,9 @@ fn replaced<S: Shapes>(
         }
         // Triangles without an area hide what is left of a larger feature.
         mesh.indices.resize(place.room[1] as usize, place.at[0]);
+        if S::EDGES {
+            mesh.vertices.resize(place.room[0] as usize * S::STRIDE, 0);
+        }
         out.push(Replaced { slot, at: place.at, mesh, hash });
     }
     Some(Geometry::Slots(out, layout))
@@ -581,7 +601,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
-    let channels = channels(layer.layer_type());
+    let channels = channels(layer);
     let mut painters: Vec<_> =
         channels.iter().zip(&layer.gpu_plans).map(|(&keys, slot)| Painter::new(layer, ctx, &env, slot, keys)).collect();
     let mut scratch = S::Scratch::default();
@@ -601,7 +621,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         };
         // Slots mean the same place in the drawing order as long as there are as many of them.
         let count = shapes.slots();
-        let comparable = held.filter(|h| h.hashes.len() == count);
+        let comparable = held.filter(|h| h.hashes.len() == count && h.channels.len() == channels.len());
         let slots = comparable.and_then(|held| match changed.as_deref() {
             Some(changed) => replaced(shapes, &mut scratch, held, changed.iter().copied()),
             // Many small writes cost more than one large one.
@@ -609,7 +629,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
                 .filter(|new| matches!(new, Geometry::Slots(slots, _) if slots.len() <= count / 4)),
         });
         let geometry = slots.unwrap_or_else(|| rebuilt(shapes, &mut scratch, comparable));
-        let known = held.zip(changed.as_deref());
+        let known = comparable.zip(changed.as_deref());
         let mut shades = Vec::with_capacity(painters.len());
         let mut hits = changed.clone();
         for (i, painter) in painters.iter_mut().enumerate() {
@@ -639,6 +659,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             revision: shapes.log().now(),
             geometry,
             channels: shades,
+            outline: Outline::None,
             features: hits.map(|slots| slots.iter().map(|&slot| shapes.feature(slot).index).collect()),
         });
     }
