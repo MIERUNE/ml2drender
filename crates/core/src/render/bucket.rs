@@ -175,9 +175,9 @@ impl BucketPaths {
     }
 
     #[cfg(test)]
-    pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, f: &BucketFeature) {
+    pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, index: usize) {
         let loader = Self::loader(ctx, tf, Granularity::Line);
-        self.load_with_loader(tf, f.index, None, &loader);
+        self.load_with_loader(tf, index, None, &loader);
     }
 
     pub(super) fn load_with_loader<P: Fn([f64; 2]) -> [f64; 2]>(
