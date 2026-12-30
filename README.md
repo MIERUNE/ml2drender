@@ -257,6 +257,10 @@ await update({ style, view, globalState: { selectedId } });
 - Keep passing the complete `featureState` array. On a warm renderer a session can send just
   the changed features. Omitting a property clears that override and omitting a feature clears
   its state.
+  State follows the feature ID when the data changes. Give features stable IDs or use `promoteId`. With
+  `generateId`, IDs follow the order of the features, so a selection can move to another feature.
+- A session keeps sprites and glyphs for as long as their URL stays the same. To change them, publish them under
+  a new URL and submit a style that names it. Expired tiles, images, TileJSON and GeoJSON are refreshed in place.
 - The base style must be valid. A submission with an unknown property, a value out of range, a missing source
   or malformed inline GeoJSON is `rejected`, whatever the session showed before. `MapRenderer` skips such
   declarations instead.

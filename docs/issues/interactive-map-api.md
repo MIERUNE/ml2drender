@@ -6,9 +6,9 @@ status: draft
 
 # Proposed TypeScript session contract
 
-This draft records the proposed guarantees for Wasm and Node. After ADR 0004 is accepted, promote the verified guarantees to a Guide and keep outstanding work in the roadmap.
+This draft records the proposed guarantees for Wasm and Node. ADR 0004 is accepted. Next, promote the verified guarantees to a Guide and keep outstanding work in the roadmap.
 
-[ADR 0004](../decisions/0004-reactivity.md) proposes the session contract. It builds on the [style VM’s incremental evaluation guarantee](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/decisions/0002-reactive-state-and-control-api.md). The [original cross-project proposal](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md) covers both projects. The [roadmap](interactive-map-roadmap.md) lists the workflows to support and the evidence each needs. The contract targets the Wasm and Node packages. UI controls and input devices belong to a browser adapter. The same state and coordinate queries should work on a server without a DOM, GPU, or live map widget.
+[ADR 0004](../decisions/0004-reactivity.md) sets the principles of the session contract. It builds on the [style VM’s incremental evaluation guarantee](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/decisions/0002-reactive-state-and-control-api.md). The [original cross-project proposal](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md) covers both projects. The [roadmap](interactive-map-roadmap.md) lists the workflows to support and the evidence each needs. The contract targets the Wasm and Node packages. UI controls and input devices belong to a browser adapter. The same state and coordinate queries should work on a server without a DOM, GPU, or live map widget.
 
 ## Migration scenarios
 
@@ -27,7 +27,7 @@ A replacement API may change how callers construct a renderer, supply a loader o
 | Ask for a redraw | `session.subscribe(invalidate)` signals an applied change or resource arrival. The host schedules `render(nowMs)` and observes `needsRedraw`. | The host owns time and scheduling. The core reports needs and consumes responses. |
 | Read what is visible | `session.presented` exposes the last successful synchronous presentation. Its revision identifies the declaration and its sequence identifies the frame within the session. | The session publishes immutable coordinates and an optional index of displayed circles, fills, lines and placed symbols. |
 | Perform an action | `transformMercatorView` and `fitMercatorBounds` calculate proposed views. `createMercatorMotion` samples easing, flight and pan inertia on the host clock. | The app accepts, modifies or rejects each proposal. Interruptions cancel motion by identity. Replaying state never restarts a command. |
-| Observe progress and errors | Read submission outcomes and frame flags. Wasm progressive sessions report download failures through `onError`. A separate status store remains an [open question](reactivity.md#what-should-a-loading-indicator-promise). | A host loader handles I/O and cancellation. Report only results that still belong to the request. |
+| Observe progress and errors | Read submission outcomes and frame flags. Wasm progressive sessions report download failures through `onError`. There is no separate status store. See [what a loading indicator can promise](reactivity.md#what-should-a-loading-indicator-promise). | A host loader handles I/O and cancellation. Report only results that still belong to the request. |
 
 Keep framework dependencies in adapters. The shared TypeScript session captures inputs and reconciles edits. Rust resolves style expressions, projection, placement and caches. The style VM validates and compiles expressions. No UI adapter should need to order source and layer deletions, rewrite computed image references or wait for a style-load event.
 
