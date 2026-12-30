@@ -1,5 +1,7 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
 pub(crate) mod deferred;
+#[cfg(feature = "gpu-prototype")]
+mod extrusion;
 mod fill;
 mod line;
 mod source;
@@ -27,6 +29,12 @@ use std::{rc::Rc, sync::Arc};
 pub(super) fn supports_layer(ty: &crate::LayerType) -> bool {
     use crate::LayerType;
     matches!(ty, LayerType::Circle | LayerType::Fill | LayerType::Line | LayerType::Symbol)
+}
+
+// CPU redraw paths do not build extrusion hits. Tile decoding must still
+// retain the properties when the same renderer can prepare a WebGPU frame.
+pub(super) fn needs_properties(ty: &crate::LayerType) -> bool {
+    supports_layer(ty) || (cfg!(feature = "gpu-prototype") && *ty == crate::LayerType::FillExtrusion)
 }
 
 // Opt in before decoding. A query can read attributes unused by any style expression.
@@ -181,6 +189,8 @@ struct Circle {
 }
 
 enum Shape {
+    #[cfg(feature = "gpu-prototype")]
+    Building(Box<extrusion::Building>),
     Circle(Circle),
     Fill(fill::Polygon),
     Line(line::Line),
@@ -191,6 +201,8 @@ impl Shape {
     fn bounds(&self) -> Bounds {
         match self {
             Self::Circle(Circle { center: [x, y], radius: r, .. }) => [x - r, y - r, x + r, y + r],
+            #[cfg(feature = "gpu-prototype")]
+            Self::Building(b) => b.bounds,
             Self::Fill(polygon) => polygon.bounds,
             Self::Line(line) => line.bounds,
             Self::Symbol(hit) => hit.bounds,
@@ -200,6 +212,8 @@ impl Shape {
     fn intersects(&self, layer: &LayerIndex, clip: Bounds, bounds: Bounds) -> bool {
         match self {
             Self::Circle(circle) => circle.intersects(bounds),
+            #[cfg(feature = "gpu-prototype")]
+            Self::Building(b) => b.intersects(bounds),
             Self::Fill(polygon) => polygon.intersects(layer, clip, bounds),
             Self::Line(line) => line.intersects(layer, clip, bounds),
             Self::Symbol(hit) => hit.intersects(bounds),
@@ -293,6 +307,8 @@ impl LayerIndex {
             info: LayerInfo {
                 id: layer.id().to_owned(),
                 kind: match layer.layer_type() {
+                    #[cfg(feature = "gpu-prototype")]
+                    crate::LayerType::FillExtrusion => "fill-extrusion",
                     crate::LayerType::Fill => "fill",
                     crate::LayerType::Line => "line",
                     crate::LayerType::Circle => "circle",
@@ -657,6 +673,13 @@ impl FeatureIndex {
                     }
                 }
             } else {
+                #[cfg(feature = "gpu-prototype")]
+                if layer.info.kind == "fill-extrusion" && bounds[0] == bounds[2] && bounds[1] == bounds[3] {
+                    if let Some(id) = layer.front_building(bounds) {
+                        emit(layer, id)?;
+                    }
+                    continue;
+                }
                 for id in layer.candidates(bounds).rev() {
                     emit(layer, id)?;
                 }

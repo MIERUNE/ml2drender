@@ -12,7 +12,7 @@ mod densify;
 mod direct;
 mod fill;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use fill::gpu_fills;
+pub(crate) use fill::{gpu_extrusions, gpu_fills};
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
 pub mod heatmap;

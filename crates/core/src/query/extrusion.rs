@@ -1,0 +1,81 @@
+//! Pick the same surface that won the layer's depth test. The index holds
+//! projected triangles, independent of later camera changes and GPU buffers.
+use super::{Bounds, FeatureIndex, LayerIndex, Shape};
+
+type Triangle = [[f32; 3]; 3];
+pub(super) struct Building {
+    pub(super) bounds: Bounds,
+    triangles: Vec<Triangle>,
+}
+
+impl FeatureIndex {
+    pub(crate) fn extrusion(&mut self, words: &[[u32; 4]]) {
+        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let triangles = words
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|tri| {
+                [0, 1, 2].map(|i| {
+                    let [x, y, z, _] = tri[i].map(f32::from_bits);
+                    bounds[0] = bounds[0].min(x.into());
+                    bounds[1] = bounds[1].min(y.into());
+                    bounds[2] = bounds[2].max(x.into());
+                    bounds[3] = bounds[3].max(y.into());
+                    [x, y, z]
+                })
+            })
+            .collect::<Vec<_>>();
+        if !triangles.is_empty() {
+            self.active().shapes.push(Shape::Building(Box::new(Building { bounds, triangles })));
+        }
+    }
+}
+
+fn depth(tri: Triangle, x: f64, y: f64) -> Option<f64> {
+    let [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = tri.map(|p| p.map(f64::from));
+    let det = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    let b = ((x - ax) * (cy - ay) - (y - ay) * (cx - ax)) / det;
+    let c = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / det;
+    (b >= 0. && c >= 0. && b + c <= 1.).then_some(az + (bz - az) * b + (cz - az) * c)
+}
+
+impl Building {
+    pub(super) fn intersects(&self, [x, y, r, b]: Bounds) -> bool {
+        if x == r && y == b {
+            return self.triangles.iter().any(|&tri| depth(tri, x, y).is_some());
+        }
+        // Separating axes of the box and of each triangle.
+        self.triangles.iter().any(|&tri| {
+            let p = tri.map(|[x, y, _]| [f64::from(x), f64::from(y)]);
+            let edge = |i: usize| {
+                let [x, y] = p[i];
+                let [u, v] = p[(i + 1) % 3];
+                [y - v, u - x]
+            };
+            [[1., 0.], [0., 1.], edge(0), edge(1), edge(2)].into_iter().all(|[u, v]| {
+                let m = (x + r) * 0.5 * u + (y + b) * 0.5 * v;
+                let radius = (r - x) * 0.5 * u.abs() + (b - y) * 0.5 * v.abs();
+                let proj = p.map(|[x, y]| x * u + y * v - m);
+                proj.iter().any(|&f| f <= radius) && proj.iter().any(|&f| f >= -radius)
+            })
+        })
+    }
+}
+
+impl LayerIndex {
+    pub(super) fn front_building(&self, bounds: Bounds) -> Option<usize> {
+        self.candidates(bounds)
+            .filter_map(|id| {
+                let Shape::Building(building) = &self.shapes[self.records[id].shapes.start] else { return None };
+                let z = building
+                    .triangles
+                    .iter()
+                    .filter_map(|&tri| depth(tri, bounds[0], bounds[1]))
+                    .min_by(f64::total_cmp)?;
+                Some((id, z))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+    }
+}

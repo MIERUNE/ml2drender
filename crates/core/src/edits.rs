@@ -33,7 +33,7 @@ impl Source {
             return false;
         }
         let Some(requirements) = self.requirements_mut() else { return false };
-        let queryable = crate::query::supports_layer(layer.layer_type());
+        let queryable = crate::query::needs_properties(layer.layer_type());
         let mut extra = if queries && queryable { PropertyKeys::All } else { PropertyKeys::for_layers([&layer.spec]) };
         if let Some(filter) = &layer.source_filter {
             filter.include_properties(&mut extra);

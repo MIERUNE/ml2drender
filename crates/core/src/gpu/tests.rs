@@ -21,7 +21,7 @@ impl Gpu {
         let payload = &frame[4 + n..];
         for c in header["creates"].as_array().unwrap() {
             let bytes = |size: &J| vec![0; size.as_u64().unwrap() as usize];
-            if let Some(size) = c.get("circles") {
+            if let Some(size) = c.get("vertices") {
                 let mesh = BTreeMap::from([("vertex".into(), bytes(size))]);
                 assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), mesh).is_none());
                 continue;
@@ -91,8 +91,8 @@ impl Gpu {
                 _ => (3, 1),
             };
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
-            if d["kind"] == "circle" {
-                assert_eq!(pieces[0][1] * 52, mesh["vertex"].len());
+            if d["kind"] == "circle" || d["kind"] == "extrusion" {
+                assert_eq!(pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 }, mesh["vertex"].len());
                 return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
             }
             if d["kind"] == "label" {
@@ -1064,4 +1064,61 @@ fn circles_reuse_instances_and_release_empty_layers() {
     assert_eq!(scene.show(), 0);
     scene.edit(point(0.044));
     assert_eq!(scene.show(), 52);
+}
+
+#[test]
+fn extrusion_depth_tracks_height_edits_and_frame_queries() {
+    let buildings = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":["get","height"],"fill-extrusion-opacity":0.5,"fill-extrusion-base":["get","base"],
+        "fill-extrusion-color":["get","color"]}});
+    let block = |id: usize, height: f64| {
+        let mut f = regular(id, [0.044, 0.044], 0.01, 4);
+        f["properties"] = json!({"height":height,"base":0,"color":"#ac0"});
+        f
+    };
+    let mut r = renderer(&[block(1, 200.), block(2, 100.)], &[buildings], view());
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(!gpu.scene().is_empty());
+    let initial = r.take_feature_index().unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.written, 0);
+    r.update_geojson("s", &[block(1, 20.)], &[]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(gpu.written > 0);
+    let query = |index: &FeatureIndex| {
+        let hits: J = serde_json::from_str(&index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap()).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        hits[0]["id"].as_f64().unwrap()
+    };
+    assert_eq!(query(&r.take_feature_index().unwrap()), 2.);
+    assert_eq!(query(&initial), 1.);
+}
+
+#[test]
+fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_queries() {
+    let buildings = json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-color":["match",["get","key"],1,"#ff0000","#0000ff"],
+        "fill-extrusion-height":["get","meters"]}});
+    let mut a = regular(1, [0.026, 0.044], 0.005, 4);
+    let mut b = regular(2, [0.056, 0.044], 0.005, 4);
+    let mut previous = None;
+    for z in [10., 1000.] {
+        a["properties"]["meters"] = json!(z);
+        b["properties"]["meters"] = json!(z);
+        let mut r = renderer(&[a.clone(), b.clone()], std::slice::from_ref(&buildings), View { tiled: true, ..view() });
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame().unwrap());
+        let (_, mesh) = gpu.meshes.first_key_value().unwrap();
+        let data = mesh["vertex"].as_chunks::<16>().0;
+        assert_eq!(data.len(), 12);
+        for expected in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            assert!(data.iter().any(|v| v[12..] == expected));
+        }
+        let screen = data.iter().map(|v| v[..8].to_vec()).collect::<Vec<_>>();
+        if let Some(old) = previous.replace(screen.clone()) {
+            assert_eq!(screen, old);
+        }
+    }
 }

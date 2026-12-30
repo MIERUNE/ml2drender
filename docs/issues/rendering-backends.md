@@ -122,11 +122,13 @@ Start with the ground as an image from the CPU renderer, and add buildings and t
 | Mercator scale varies with latitude, and world coordinates exceed `f32` precision | Use meters around a local origin |
 | Labels have no viewpoint for placement | Omit them at first, or export only positions and text |
 
-This needs `fill-extrusion` evaluation and wall generation, a terrain mesh from DEM tiles, and a GLB writer. None of these exist yet. The first two could later serve a GPU or CPU 3D view. The export does not test reuse of GPU buffers while zoom or pitch changes, so it does not replace a GPU prototype.
+The [WebGPU prototype](../../examples/webgpu-prototype/README.md#flat-roof-buildings) evaluates `fill-extrusion` and builds walls. Export still needs geometry in local meters before projection, joined tile pieces, a terrain mesh from DEM tiles and a GLB writer. The export does not test reuse of GPU buffers while zoom or pitch changes, so it does not replace a GPU prototype.
 
 To check a first version, open an area with buildings across a tile edge in Blender. Confirm the heights, scale, orientation, wall normals and alignment between the ground image and the meshes.
 
-## Height and occlusion in a possible 3D prototype
+## Height and occlusion
+
+The first WebGPU implementation resolves depth within one extrusion layer. Point queries use the projected triangles from the presented frame. Test shared depth across layers, label visibility and pitched views separately before extending this contract.
 
 - Define height and occlusion rules at the interface. Keep the depth buffer private to each backend.
 - Backends resolve pixel visibility. Shared placement and picking need a point visibility query so that a hidden label cannot block another candidate or receive a click. Terrain and building occlusion need separate tests.

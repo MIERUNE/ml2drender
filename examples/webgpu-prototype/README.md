@@ -1,6 +1,6 @@
-# WebGPU fill, line and label prototype
+# WebGPU rendering prototype
 
-A bounded experiment that draws solid fills, lines, circles and labels with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private.
+A bounded experiment that draws solid fills, flat-roof buildings, lines, circles and labels with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private.
 
 ```sh
 pnpm install
@@ -10,6 +10,18 @@ pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 ```
 
 `loadCore(url, memoryLimit)` lets Wasm memory grow up to 512 MiB by default. Pass a limit in bytes to override it. GPU buffers and JavaScript allocations have separate budgets.
+
+## Flat-roof buildings
+
+With the dev server running, open [the building demo](buildings.html) at `/buildings.html`. Drag the height slider for the orange tower or change the layer opacity. Point at a roof or wall to see the building ID. The scene uses synthetic GeoJSON.
+
+The prototype evaluates `fill-extrusion-height`, base, color, optional roof color, opacity, translation and vertical gradient. It reuses the footprint triangles for roofs and builds walls along exterior and courtyard rings. The interactive view looks straight down in north-up Mercator with perspective and a single meter scale at the view center. Tile output uses an orthographic view of roofs so each tile does not introduce its own perspective.
+
+WebGPU allocates depth storage only for frames with extrusions. For each extrusion layer, one pass finds the nearest surface and a second uses depth and stencil to blend that surface once per pixel. Separate layers still compose in style order. Point queries use the presented triangles to return the nearest building in that layer. Box queries report intersecting geometry, including hidden surfaces.
+
+The CPU renderer skips extrusions. The prototype uses fixed wall lighting and has no pitched camera, terrain or label occlusion. Patterns, shaped roofs, rounded corners and ambient occlusion are unsupported. It projects and packs the mesh on the CPU every frame, even when no vertex bytes change. The 2D editing timings below do not measure this work.
+
+Run `node --test --test-name-pattern='extrusions|building demo' tests/drag.test.ts` after building Wasm. The Chrome tests check expected colors and IDs for overlapping translucent buildings, changes to height and base, a courtyard, a tile seam and a hidden layer.
 
 ## How it works
 
@@ -219,10 +231,9 @@ Run `node coverage.mjs style.json...` to count visible layer declarations with k
 | Missing | Layers of 3,316 | Styles of 13 |
 | --- | ---: | ---: |
 | `fill-pattern` | 13 | 5 |
-| `fill-extrusion` | 2 | 2 |
 | `raster` | 1 | 1 |
 
-The count passing this screen rose from 2,868 to 3,300 (99.5%) with rotated and line-following labels, circles and intermediate backgrounds. The script does not render the styles. Placement, camera, source data and evaluated paint can still cause fallback. No heatmap, hillshade or color-relief layers occurred in the sample. Those types still need the CPU.
+The count passing this screen rose from 2,868 to 3,302 (99.6%) with rotated and line-following labels, circles, intermediate backgrounds and two flat-roof extrusion layers. The script does not render the styles. Placement, camera, source data and evaluated paint can still cause fallback. No heatmap, hillshade or color-relief layers occurred in the sample. Those types still need the CPU.
 
 ### Checks for rotations, circles and background order
 

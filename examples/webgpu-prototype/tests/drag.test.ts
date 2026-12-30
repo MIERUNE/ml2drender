@@ -92,6 +92,31 @@ for (const [name, layout, paint] of [
   }
 });
 
+test('extrusions use depth for drawing and picking and blend a translucent layer once', async t => {
+  const white = { color: [255, 255, 255, 255], hits: [] };
+  for (const f of await run('buildings')) {
+    t.diagnostic(JSON.stringify(f));
+    if (f.stage === 'hid') {
+      for (const p of [f.overlap, f.roof, f.wall, f.hole, f.seam, f.outer]) assert.deepEqual(p, white);
+      continue;
+    }
+    const front = ['shorter', 'restore'].includes(f.stage) ? 2 : 1;
+    const tint = (rgb: number[], expected: number[]) => expected.forEach((v,i) => assert.ok(Math.abs(rgb[i]! - v) <= 1));
+    assert.deepEqual(f.overlap.hits, [front]);
+    tint(f.overlap.color, front === 1 ? [255,128,128,255] : [128,128,255,255]);
+    assert.deepEqual(f.roof.hits, [3]);
+    tint(f.roof.color, [128,255,128,255]);
+    assert.deepEqual(f.seam, f.roof);
+    assert.deepEqual(f.outer, f.roof);
+    assert.deepEqual(f.hole, white);
+    if (f.stage === 'start' || f.stage === 'still') {
+      assert.deepEqual(f.wall.hits, [3]);
+      assert.ok(f.wall.color[1]! > 128 && f.wall.color[1]! < 255);
+    } else assert.deepEqual(f.wall, white);
+    if (f.stage === 'still') assert.equal(f.uploaded, 0);
+  }
+});
+
 test('sorted circles with stroke and blur below a translucent background', async t => {
   for (const result of await run('circles')) {
     t.diagnostic(JSON.stringify(result));
@@ -145,6 +170,22 @@ test('a pan uploads no geometry, and an unsupported view falls back', async t =>
   assert.match(result.message, /rotated tile/);
   assert.ok(result.fallback);
   same(result.returned);
+});
+
+test('the building demo changes height and opacity', async () => {
+  const demo = await browser.newPage();
+  demo.on('pageerror', error => errors.push(String(error)));
+  await demo.goto(new URL('../buildings.html', page.url()).href);
+  await demo.waitForFunction(() => document.querySelector('#heightValue')!.textContent === '105 m', null, { timeout: 10000 });
+  const box = (await demo.locator('canvas').boundingBox())!;
+  await demo.mouse.move(box.x + box.width * 380 / 512, box.y + box.height * 120 / 512);
+  assert.equal(await demo.textContent('#hit'), 'Building 9 · 105 m');
+  if (process.env.BUILDING_SCREENSHOT) await demo.locator('main').screenshot({ path: process.env.BUILDING_SCREENSHOT });
+  await demo.locator('#height').press('End');
+  assert.equal(await demo.textContent('#heightValue'), '160 m');
+  await demo.locator('#opacity').press('Home');
+  assert.equal(await demo.textContent('#hit'), 'Ground');
+  await demo.close();
 });
 
 test('the demo drags a corner with the pointer', async () => {

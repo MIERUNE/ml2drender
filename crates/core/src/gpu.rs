@@ -1,4 +1,4 @@
-//! Prototype: prepare a frame of solid fills, lines, circles and labels for a WebGPU executor in the host.
+//! Prototype: prepare a frame of fills, extrusions, lines, circles and labels for a WebGPU executor in the host.
 //!
 //! The format is private and may change without notice. A frame is a little-endian `u32` with the
 //! length of a JSON header (padded to four bytes), the header, and the bytes its writes refer to.
@@ -41,12 +41,14 @@ pub(crate) struct Meshes {
     /// By layer and tile, and whether they are text.
     labels: HashMap<(Key, bool), (u32, HeldLabels)>,
     circles: HashMap<usize, (u32, Vec<[u32; 13]>)>,
+    buildings: HashMap<usize, (u32, Vec<[u32; 4]>)>,
     /// The hits of the last frame, by `Layer::index`.
     hits: HashMap<usize, LayerHits>,
 }
 
 enum Part {
     Circles(Vec<[u32; 13]>),
+    Buildings(Vec<[u32; 4]>),
     Background([f32; 4]),
     Shapes(TileShapes),
     Labels(TileLabels),
@@ -174,6 +176,28 @@ fn update(
     }
 }
 
+/// Screen-space primitives share a single non-indexed vertex buffer per layer.
+fn vertex_buffer<const N: usize>(
+    out: &mut Writer,
+    next: &mut u32,
+    creates: &mut Vec<J>,
+    drops: &mut Vec<u32>,
+    old: Option<(u32, Vec<[u32; N]>)>,
+    rows: &[[u32; N]],
+) -> u32 {
+    if let Some((id, previous)) = old {
+        if previous.len() == rows.len() {
+            update_records(out, id, "vertex", &previous, rows);
+            return id;
+        }
+        drops.push(id);
+    }
+    *next += 1;
+    creates.push(json!({"mesh":*next,"vertices":std::mem::size_of_val(rows)}));
+    out.words(*next, "vertex", 0, rows.as_flattened());
+    *next
+}
+
 /// Write the records of a buffer that differ. Those beyond the end of `old` are new.
 fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: &[[u32; N]], new: &[[u32; N]]) {
     let mut runs = runs(new.len(), |i| old.get(i) != Some(&new[i]));
@@ -227,8 +251,8 @@ fn runs(n: usize, changed: impl Fn(usize) -> bool) -> Vec<std::ops::Range<usize>
 
 impl Renderer {
     /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
-    /// render. Supports solid backgrounds and fills, solid or dashed lines, circles and labels
-    /// in a north-up Mercator view. Render on the CPU for unsupported styles or views.
+    /// render. Supports solid backgrounds and fills, flat-roof extrusions, solid or dashed lines,
+    /// circles and labels in a north-up Mercator view. CPU fallback skips extrusions.
     pub fn gpu_frame(&mut self) -> Result<Vec<u8>, Error> {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
@@ -303,7 +327,7 @@ impl Renderer {
                     };
                     tiles.push(((layer.index, render::dummy_tile()), Part::Background(color)));
                 }
-                LayerType::Fill | LayerType::Line | LayerType::Circle => {
+                LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::FillExtrusion => {
                     if self.layer_opacity(layer).is_some_and(|o| o < 1.)
                         || self.layer_blend(layer) != LayerBlend::Normal
                     {
@@ -313,6 +337,15 @@ impl Renderer {
                         continue;
                     };
                     let resolved = frame.get(self, name, src);
+                    if *layer.layer_type() == LayerType::FillExtrusion {
+                        let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                            render::gpu_extrusions(layer, &ctx, tiles, clip, self.tiled(), index.as_deref_mut())
+                        })?;
+                        if !rows.is_empty() {
+                            tiles.push(((layer.index, render::dummy_tile()), Part::Buildings(rows)));
+                        }
+                        continue;
+                    }
                     if *layer.layer_type() == LayerType::Circle {
                         let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                             render::gpu_circles(layer, &ctx, tiles, clip, index.as_deref_mut())
@@ -380,6 +413,7 @@ impl Renderer {
         let mut out = Writer::default();
         let (mut creates, mut resizes, mut draws) = (Vec::new(), Vec::new(), Vec::new());
         let mut old = std::mem::take(&mut meshes.live);
+        let mut old_buildings = std::mem::take(&mut meshes.buildings);
         let mut old_circles = std::mem::take(&mut meshes.circles);
         let mut old_labels = std::mem::take(&mut meshes.labels);
         let mut drops: Vec<u32> = old_sheet.into_iter().collect();
@@ -429,21 +463,29 @@ impl Renderer {
                     continue;
                 }
                 Part::Circles(rows) => {
-                    let id = match old_circles.remove(&key.0) {
-                        Some((id, previous)) if previous.len() == rows.len() => {
-                            update_records(&mut out, id, "vertex", &previous, &rows);
-                            id
-                        }
-                        old => {
-                            drops.extend(old.map(|(id, _)| id));
-                            meshes.next += 1;
-                            creates.push(json!({"mesh":meshes.next,"circles":std::mem::size_of_val(rows.as_slice())}));
-                            out.words(meshes.next, "vertex", 0, rows.as_flattened());
-                            meshes.next
-                        }
-                    };
+                    let id = vertex_buffer(
+                        &mut out,
+                        &mut meshes.next,
+                        &mut creates,
+                        &mut drops,
+                        old_circles.remove(&key.0),
+                        &rows,
+                    );
                     draws.push(json!({"kind":"circle","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]}));
                     meshes.circles.insert(key.0, (id, rows));
+                    continue;
+                }
+                Part::Buildings(rows) => {
+                    let id = vertex_buffer(
+                        &mut out,
+                        &mut meshes.next,
+                        &mut creates,
+                        &mut drops,
+                        old_buildings.remove(&key.0),
+                        &rows,
+                    );
+                    draws.push(json!({"kind":"extrusion","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]}));
+                    meshes.buildings.insert(key.0, (id, rows));
                     continue;
                 }
                 Part::Labels(labels) => {
@@ -552,6 +594,7 @@ impl Renderer {
         }
         draws.append(&mut outlines);
         drops.extend(old.into_values().map(|(id, _)| id));
+        drops.extend(old_buildings.into_values().map(|(id, _)| id));
         drops.extend(old_circles.into_values().map(|(id, _)| id));
         drops.extend(old_labels.into_values().map(|(id, _)| id));
         drops.sort_unstable();

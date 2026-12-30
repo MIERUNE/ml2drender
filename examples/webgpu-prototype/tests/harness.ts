@@ -230,6 +230,45 @@ const tests = {
     return out;
   },
 
+  async buildings() {
+    const rect = (l: number, t: number, r: number, b: number) =>
+      [toLngLat(l,t), toLngLat(r,t), toLngLat(r,b), toLngLat(l,b), toLngLat(l,t)];
+    const building = (id: number, height: number, base: number, color: string, ...coordinates: ReturnType<typeof rect>[]) =>
+      ({ type: 'Feature', id, properties: { height, base, color }, geometry: { type: 'Polygon', coordinates } });
+    // The tall, red roof must win against the blue one despite coming first.
+    const red = building(1, 3000, 0, '#f00', rect(100, 200, 200, 300));
+    const blue = building(2, 500, 0, '#00f', rect(100, 200, 200, 300));
+    const block = (base: number) => building(3, 3000, base, '#0f0', rect(348, 190, 440, 310), rect(370, 215, 420, 290).reverse());
+    const doc = { version: 8, sources: { parcels: { type: 'geojson', data: { type: 'FeatureCollection', features: [red, blue, block(0)] } } },
+      layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#fff' } },
+        { id: 'buildings', type: 'fill-extrusion', source: 'parcels', paint: {
+          'fill-extrusion-color': ['get', 'color'], 'fill-extrusion-opacity': 0.5,
+          'fill-extrusion-height': ['get', 'height'], 'fill-extrusion-base': ['get', 'base'],
+        } }] };
+    const core = new Core(wasm, doc, view());
+    const executor = await gpu();
+    const out = [];
+    for (const stage of ['start', 'still', 'raised', 'shorter', 'hid', 'restore']) {
+      executor.change(core, () => {
+        if (stage === 'raised' || stage === 'shorter') {
+          const feature = stage === 'raised' ? block(2400) : building(1, 120, 0, '#f00', rect(100, 200, 200, 300));
+          core.edit([{ type: 'update-geojson', id: 'parcels', upsert: [feature], remove: [] }]);
+        }
+        if (stage === 'hid' || stage === 'restore') core.edit([{ type: 'paint', id: 'buildings', property: 'fill-extrusion-opacity', value: stage === 'hid' ? 0 : 0.5 }]);
+      });
+      const rgba = await executor.pixels();
+      const at = (x: number, y: number) => {
+        const offset = (512 * y + x) * 4;
+        return { color: [...rgba.slice(offset, offset + 4)], hits: executor.hits(x + 0.5, y + 0.5) };
+      };
+      out.push({ stage, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
+        hole: at(410, 250), seam: at(385, 256), outer: at(470, 250) });
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
   async circles() {
     const list = points(1200);
     list[1] = label(2, 252, 260);

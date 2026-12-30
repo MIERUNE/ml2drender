@@ -152,10 +152,10 @@ impl CompiledStyle {
             if let Some(src) = sources.get_mut(id) {
                 let max_zoom = layers
                     .iter()
-                    .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
+                    .filter(|l| cfg!(feature = "gpu-prototype") || l.layer_type() != &LayerType::FillExtrusion)
                     .map(|l| l.max_zoom())
                     .fold(f64::NEG_INFINITY, f64::max);
-                let queryable = layers.iter().any(|l| query::supports_layer(l.layer_type()));
+                let queryable = layers.iter().any(|l| query::needs_properties(l.layer_type()));
                 let mut keys = PropertyKeys::for_layers(layers);
                 if let Some(filter) = style.source_filters.get(id) {
                     filter.include_properties(&mut keys);
