@@ -135,20 +135,22 @@ impl<'a> Macroblock<'a> {
         my: usize,
     ) -> Option<Filter> {
         let q = header.quant[self.segment];
-        let mut block = |kind: usize, x: usize, y: usize| {
+        let mut block = |kind: usize, x: usize, y: usize, out: &mut [i32; 16]| {
             let top = &mut self.top.nonzero[x];
             let left = &mut self.left.nonzero[y];
-            let (data, nz) = if self.skip {
-                ([0; 16], 0)
+            let state = if self.skip {
+                0
             } else {
-                r.block(&header.probs, kind, usize::from(*top + *left), q[if kind == 3 { 0 } else { kind }])?
+                r.block(&header.probs, kind, usize::from(*top + *left), q[if kind == 3 { 0 } else { kind }], out)?
             };
+            let nz = u8::from(state != 0);
             *top = nz;
             *left = nz;
-            Some(data)
+            Some(state)
         };
         let split = self.y == 4;
-        let dc = if split { [0; 16] } else { inverse(block(1, 0, 0)?, true) };
+        let mut data = [0; 16];
+        let dc = if split || block(1, 0, 0, &mut data)? == 0 { [0; 16] } else { inverse(data, true) };
         let mut inner = split;
         for (i, plane) in planes.iter_mut().enumerate() {
             let (n, base, kind) = match i {
@@ -163,15 +165,30 @@ impl<'a> Macroblock<'a> {
             }
             for j in 0..n * n {
                 let (bx, by) = (j % n, j / n);
-                let mut data = block(kind, base + bx, base + by)?;
-                if kind == 0 {
-                    data[0] = dc[j];
-                }
+                let state = block(kind, base + bx, base + by, &mut data)?;
                 let (px, py) = (x + 4 * bx, y + 4 * by);
                 if kind == 3 {
                     plane.predict(px, py, 4, self.modes[j]);
                 }
-                inner |= plane.add(px, py, data);
+                if kind == 0 {
+                    let d = dc[j];
+                    if state == 0 {
+                        if d != 0 {
+                            plane.add_dc(px, py, d);
+                            inner = true;
+                        }
+                    } else {
+                        data[0] = d;
+                        plane.add_ac(px, py, data);
+                        inner = true;
+                    }
+                } else if state == 1 {
+                    plane.add_dc(px, py, data[0]);
+                    inner = true;
+                } else if state == 2 {
+                    plane.add_ac(px, py, data);
+                    inner = true;
+                }
             }
         }
         Some(Filter { level: header.levels[self.segment][split as usize], inner })

@@ -4,7 +4,7 @@ use super::{
     entropy::{Counts, TokenWriter, Tokens, Writer, probability},
     inverse, planes,
     predict::Border,
-    quantizer, walsh,
+    quantizer, transpose4x4,
 };
 use crate::{Error, Pixel, filled, reserved};
 
@@ -33,19 +33,19 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     let mut store = Store::default();
     let mut coded = 0;
     let mut above = filled(cols, Context::default()).ok_or(Error::TooLarge)?;
+    let mut mb = Macroblock::new();
     for y in 0..rows {
         let mut left = Context::default();
         for (x, top) in above.iter_mut().enumerate() {
-            let mb = Macroblock::encode(&mut frame, x, y, &q);
-            let skip = mb.coeff.iter().all(|v| *v == [0; 16]);
+            mb.encode(&mut frame, x, y, &q);
+            let skip = mb.nonzero_mask == 0;
             modes.push((mb.y as u8, mb.uv as u8, skip));
             if skip {
                 left.nonzero.fill(0);
                 top.nonzero.fill(0);
             } else {
-                let mb = mb.coeff.map(|block| block.map(|v| v as i16));
-                write(&mut counts, &mb, top, &mut left)?;
-                store.push(&mb)?;
+                write(&mut counts, &mb.levels, mb.nonzero_mask, top, &mut left)?;
+                store.push(&mb.levels, mb.nonzero_mask)?;
                 coded += 1;
             }
         }
@@ -75,7 +75,8 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
                 left.nonzero.fill(0);
                 top.nonzero.fill(0);
             } else {
-                write(&mut tokens, &next(), top, &mut left)?;
+                let mask = next(&mut mb.levels);
+                write(&mut tokens, &mb.levels, mask, top, &mut left)?;
             }
         }
     }
@@ -105,30 +106,61 @@ fn quality_follows_libwebp() {
 }
 
 // Forward DCT with sqrt(2)*cos(pi/8) and sqrt(2)*sin(pi/8) in Q14.
-// For Y2 the Walsh basis has only +/-1 entries. Both normalize by 2.
-fn forward(input: Block, y2: bool) -> Block {
+fn forward_dct(input: Block) -> Block {
     let mut tmp = [0i64; 16];
     for j in 0..4 {
-        let row = std::array::from_fn(|i| input[4 * j + i]);
-        let v = if y2 { walsh(row).map(i64::from) } else { dct(row.map(i64::from)) };
+        let [a, b, c, d] = std::array::from_fn(|i| i64::from(input[4 * j + i]));
+        let v = [
+            (a + b + c + d) << 14,
+            21407 * (a - d) + 8867 * (b - c),
+            (a - b - c + d) << 14,
+            8867 * (a - d) - 21407 * (b - c),
+        ];
         for i in 0..4 {
             tmp[i * 4 + j] = v[i];
         }
     }
     let mut out = [0; 16];
     for i in 0..4 {
-        let col = std::array::from_fn(|j| tmp[4 * i + j]);
-        let v = if y2 { walsh(col.map(|n| n as i32)).map(i64::from) } else { dct(col) };
-        let shift = if y2 { 1 } else { 29 };
+        let [a, b, c, d] = std::array::from_fn(|j| tmp[4 * i + j]);
+        let v = [
+            (a + b + c + d) << 14,
+            21407 * (a - d) + 8867 * (b - c),
+            (a - b - c + d) << 14,
+            8867 * (a - d) - 21407 * (b - c),
+        ];
         for j in 0..4 {
-            out[4 * j + i] = ((v[j] + (1 << (shift - 1))) >> shift) as i32;
+            out[4 * j + i] = ((v[j] + (1 << 28)) >> 29) as i32;
         }
     }
     out
 }
 
-fn dct([a, b, c, d]: [i64; 4]) -> [i64; 4] {
-    [(a + b + c + d) << 14, 21407 * (a - d) + 8867 * (b - c), (a - b - c + d) << 14, 8867 * (a - d) - 21407 * (b - c)]
+// Forward 4x4 Walsh-Hadamard transform for Y2 DC coefficients, normalized by 2.
+fn forward_walsh(input: Block) -> Block {
+    let r = [
+        [input[0], input[1], input[2], input[3]],
+        [input[4], input[5], input[6], input[7]],
+        [input[8], input[9], input[10], input[11]],
+        [input[12], input[13], input[14], input[15]],
+    ];
+    let pass = |[a, b, c, d]: [[i32; 4]; 4]| -> [[i32; 4]; 4] {
+        [
+            std::array::from_fn(|i| a[i] + b[i] + c[i] + d[i]),
+            std::array::from_fn(|i| a[i] + b[i] - c[i] - d[i]),
+            std::array::from_fn(|i| a[i] - b[i] - c[i] + d[i]),
+            std::array::from_fn(|i| a[i] - b[i] + c[i] - d[i]),
+        ]
+    };
+    let t = transpose4x4(pass(r));
+    let w = transpose4x4(pass(t));
+    let mut out = [0; 16];
+    for j in 0..4 {
+        for i in 0..4 {
+            out[4 * j + i] = (w[j][i] + 1) >> 1;
+        }
+    }
+    out
 }
 
 // One divisor per quantization step, shared by every macroblock. Rounding
@@ -165,17 +197,35 @@ impl Divisor {
 }
 
 #[inline(always)]
-fn quantize(data: &mut Block, [dc, ac]: [Divisor; 2]) -> Block {
+fn quantize_only(data: Block, [dc, ac]: [Divisor; 2], out: &mut Levels) -> bool {
+    let first = dc.round(data[0]);
+    let mut any = 0;
+    for (dst, v) in out.iter_mut().zip(data) {
+        let q = ac.round(v);
+        *dst = q as i16;
+        any |= q;
+    }
+    out[0] = first as i16;
+    (any | first) != 0
+}
+
+#[inline(always)]
+fn quantize(data: Block, [dc, ac]: [Divisor; 2], out: &mut Levels) -> (Block, bool, bool) {
     // Run the uniform AC operation across complete vectors and replace DC.
     let first = dc.round(data[0]);
     let mut recon = [0; 16];
-    for (i, v) in data.iter_mut().enumerate() {
-        *v = ac.round(*v);
-        recon[i] = *v * ac.step;
+    let mut any_ac = 0;
+    for (i, (dst, v)) in out.iter_mut().zip(data).enumerate() {
+        let q = ac.round(v);
+        *dst = q as i16;
+        recon[i] = q * ac.step;
+        if i != 0 {
+            any_ac |= q;
+        }
     }
-    data[0] = first;
+    out[0] = first as i16;
     recon[0] = first * dc.step;
-    recon
+    (recon, (any_ac | first) != 0, any_ac != 0)
 }
 
 #[test]
@@ -196,19 +246,26 @@ fn reciprocal_rounding_matches_division() {
 struct Macroblock {
     y: usize,
     uv: usize,
+    nonzero_mask: u32,
     // Y2 followed by 16 luma blocks and 4 blocks for each chroma plane.
-    coeff: [Block; 25],
+    levels: [Levels; 25],
 }
 
 impl Macroblock {
-    fn encode(frame: &mut [Plane; 3], x: usize, y: usize, q: &[[Divisor; 2]; 3]) -> Self {
+    fn new() -> Self {
+        Self { y: 0, uv: 0, nonzero_mask: 0, levels: [[0; 16]; 25] }
+    }
+
+    fn encode(&mut self, frame: &mut [Plane; 3], x: usize, y: usize, q: &[[Divisor; 2]; 3]) {
         let sizes = [16, 8, 8];
         let edges: [Border; 3] = std::array::from_fn(|i| Border::new(&frame[i], x * sizes[i], y * sizes[i], sizes[i]));
         let cost = |i: usize| edges[i].costs(&frame[i], x * sizes[i], y * sizes[i], sizes[i]);
         let (yc, uc, vc) = (cost(0), cost(1), cost(2));
         let ymode = (0..4).min_by_key(|&i| yc[i]).unwrap();
         let uv = (0..4).min_by_key(|&i| uc[i] + vc[i]).unwrap();
-        let mut coeff = [[0; 16]; 25];
+        self.y = ymode;
+        self.uv = uv;
+        self.nonzero_mask = 0;
         let errors = [yc[ymode], uc[uv], vc[uv]];
         for (i, p) in frame.iter_mut().enumerate() {
             // A perfect predictor already matches every sample in this plane.
@@ -216,45 +273,90 @@ impl Macroblock {
                 continue;
             }
             let n = sizes[i];
+            let side = n / 4;
             let (px, py) = (x * n, y * n);
             let base = [1, 17, 21][i];
             let mode = if i == 0 { ymode } else { uv };
             let mut dc = [0; 16];
-            let mut decoded = [[0; 16]; 16];
-            for j in 0..(n / 4).pow(2) {
-                let (bx, by) = (4 * (j % (n / 4)), 4 * (j / (n / 4)));
+            // Later macroblocks read only the bottom row and right column of blocks.
+            let mut border_recon = [[0; 16]; 7];
+            let mut border_ac = [false; 7];
+            let mut border_pos = [(0usize, 0usize, 0usize); 7];
+            let mut border_len = 0usize;
+            for j in 0..side * side {
+                let (bx_i, by_i) = (j % side, j / side);
+                let is_border = bx_i + 1 == side || by_i + 1 == side;
+                let (bx, by) = (4 * bx_i, 4 * by_i);
                 let mut residual = [0; 16];
-                for (k, row) in residual.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let idx = (py + by + k) * p.stride + px + bx;
-                    let dst = p.data[idx..].first_chunk_mut::<4>().unwrap();
-                    let prediction = edges[i].large_row(mode, bx, by + k);
-                    let samples = std::mem::replace(dst, prediction);
-                    *row = std::array::from_fn(|l| i32::from(samples[l]) - i32::from(prediction[l]));
+                if is_border {
+                    for (k, row) in residual.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let idx = (py + by + k) * p.stride + px + bx;
+                        let dst = p.data[idx..].first_chunk_mut::<4>().unwrap();
+                        let prediction = edges[i].large_row::<4>(mode, bx, by + k);
+                        let samples = std::mem::replace(dst, prediction);
+                        *row = std::array::from_fn(|l| i32::from(samples[l]) - i32::from(prediction[l]));
+                    }
+                } else {
+                    for (k, row) in residual.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let idx = (py + by + k) * p.stride + px + bx;
+                        let samples = *p.data[idx..].first_chunk::<4>().unwrap();
+                        let prediction = edges[i].large_row::<4>(mode, bx, by + k);
+                        *row = std::array::from_fn(|l| i32::from(samples[l]) - i32::from(prediction[l]));
+                    }
                 }
-                let c = &mut coeff[base + j];
-                *c = forward(residual, false);
+                let mut c = forward_dct(residual);
                 if i == 0 {
                     dc[j] = std::mem::take(&mut c[0]);
                 }
-                decoded[j] = quantize(c, q[if i == 0 { 0 } else { 2 }]);
-            }
-            if i == 0 {
-                coeff[0] = forward(dc, true);
-                let dc = inverse(quantize(&mut coeff[0], q[1]), true);
-                for j in 0..16 {
-                    decoded[j][0] = dc[j];
+                let dst_levels = &mut self.levels[base + j];
+                if is_border {
+                    let (recon, nz, has_ac) = quantize(c, q[if i == 0 { 0 } else { 2 }], dst_levels);
+                    if nz {
+                        self.nonzero_mask |= 1u32 << (base + j);
+                    }
+                    border_recon[border_len] = recon;
+                    border_ac[border_len] = has_ac;
+                    border_pos[border_len] = (px + bx, py + by, j);
+                    border_len += 1;
+                } else if quantize_only(c, q[if i == 0 { 0 } else { 2 }], dst_levels) {
+                    self.nonzero_mask |= 1u32 << (base + j);
                 }
             }
-            // Later macroblocks read only the bottom and right edges, before loop filtering.
-            let side = n / 4;
-            for row in 0..side - 1 {
-                p.add(px + n - 4, py + 4 * row, decoded[(row + 1) * side - 1]);
-            }
-            for col in 0..side {
-                p.add(px + 4 * col, py + n - 4, decoded[(side - 1) * side + col]);
+            if i == 0 {
+                let y2_c = forward_walsh(dc);
+                let (y2_recon, y2_nz, _) = quantize(y2_c, q[1], &mut self.levels[0]);
+                if y2_nz {
+                    self.nonzero_mask |= 1;
+                    let y2_dc = inverse(y2_recon, true);
+                    for k in 0..border_len {
+                        let (rx, ry, j) = border_pos[k];
+                        let d = y2_dc[j];
+                        if border_ac[k] {
+                            border_recon[k][0] = d;
+                            p.add_ac(rx, ry, border_recon[k]);
+                        } else if d != 0 {
+                            p.add_dc(rx, ry, d);
+                        }
+                    }
+                } else {
+                    for k in 0..border_len {
+                        if border_ac[k] {
+                            let (rx, ry, _) = border_pos[k];
+                            p.add_ac(rx, ry, border_recon[k]);
+                        }
+                    }
+                }
+            } else {
+                for k in 0..border_len {
+                    let (rx, ry, _) = border_pos[k];
+                    if border_ac[k] {
+                        p.add_ac(rx, ry, border_recon[k]);
+                    } else if border_recon[k][0] != 0 {
+                        p.add_dc(rx, ry, border_recon[k][0]);
+                    }
+                }
             }
         }
-        Self { y: ymode, uv, coeff }
     }
 }
 
@@ -270,14 +372,19 @@ const CHUNK: usize = 1 << 15;
 const MAX_MACROBLOCK: usize = 25 * 17;
 
 impl Store {
-    fn push(&mut self, mb: &[Levels; 25]) -> Result<(), Error> {
+    fn push(&mut self, mb: &[Levels; 25], nonzero_mask: u32) -> Result<(), Error> {
         if self.chunks.is_empty() || CHUNK - self.len < MAX_MACROBLOCK {
             self.chunks.try_reserve(1).map_err(|_| Error::TooLarge)?;
             self.chunks.push(filled(CHUNK, 0).ok_or(Error::TooLarge)?);
             self.len = 0;
         }
         let chunk = self.chunks.last_mut().unwrap();
-        for block in mb {
+        for (k, block) in mb.iter().enumerate() {
+            if (nonzero_mask >> k) & 1 == 0 {
+                chunk[self.len] = 0;
+                self.len += 1;
+                continue;
+            }
             let mut len = 0;
             for (i, &v) in (1i16..).zip(block) {
                 len = len.max(if v != 0 { i } else { 0 });
@@ -291,25 +398,40 @@ impl Store {
         Ok(())
     }
 
-    // Call it once for each pushed macroblock.
-    fn reader(&self) -> impl FnMut() -> [Levels; 25] {
+    // Call it once for each pushed macroblock. Populates nonzero blocks in `dst`
+    // and returns the nonzero block bitmask.
+    fn reader(&self) -> impl FnMut(&mut [Levels; 25]) -> u32 {
         let (mut chunk, mut at) = (0, 0);
-        move || {
+        move |dst| {
             if CHUNK - at < MAX_MACROBLOCK {
                 (chunk, at) = (chunk + 1, 0);
             }
-            std::array::from_fn(|_| {
-                let block: &[i16; 17] = self.chunks[chunk][at..][..17].try_into().unwrap();
-                let len = block[0];
+            let data = &self.chunks[chunk];
+            let mut mask = 0u32;
+            for (k, slot) in dst.iter_mut().enumerate() {
+                let len = data[at];
+                if len == 0 {
+                    at += 1;
+                    continue;
+                }
+                mask |= 1u32 << k;
+                let block: &[i16; 17] = data[at..][..17].try_into().unwrap();
                 at += 1 + len as usize;
-                std::array::from_fn(|i| if (i as i16) < len { block[i + 1] } else { 0 })
-            })
+                *slot = std::array::from_fn(|i| if (i as i16) < len { block[i + 1] } else { 0 });
+            }
+            mask
         }
     }
 }
 
 #[inline(always)]
-fn write(out: &mut impl Tokens, levels: &[Levels; 25], top: &mut Context, left: &mut Context) -> Result<(), Error> {
+fn write(
+    out: &mut impl Tokens,
+    levels: &[Levels; 25],
+    nonzero_mask: u32,
+    top: &mut Context,
+    left: &mut Context,
+) -> Result<(), Error> {
     for (i, block) in levels.iter().enumerate() {
         let (plane, base, n, j) = match i {
             0 => (1, 0, 1, 0),
@@ -319,7 +441,11 @@ fn write(out: &mut impl Tokens, levels: &[Levels; 25], top: &mut Context, left: 
         };
         let a = &mut top.nonzero[base + j % n];
         let b = &mut left.nonzero[base + j / n];
-        let nz = out.block(plane, usize::from(*a + *b), block)?;
+        let nz = if (nonzero_mask >> i) & 1 == 0 {
+            out.block_empty(plane, usize::from(*a + *b))?
+        } else {
+            out.block(plane, usize::from(*a + *b), block)?
+        };
         *a = nz;
         *b = nz;
     }

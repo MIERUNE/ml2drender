@@ -11,8 +11,6 @@ pub(super) const UV: [[i8; 2]; 3] = [[!0, 1], [!1, 2], [!2, !3]];
 pub(super) const B: [[i8; 2]; 9] = [[!0, 1], [!1, 2], [!2, 3], [4, 6], [!3, 5], [!5, !6], [!4, 7], [!7, 8], [!8, !9]];
 pub(super) const Y_PROBS: [u8; 4] = [145, 156, 163, 128];
 pub(super) const UV_PROBS: [u8; 3] = [142, 114, 183];
-const TOKEN: [[i8; 2]; 11] =
-    [[!11, 1], [!0, 2], [!1, 3], [4, 6], [!2, 5], [!3, !4], [7, 8], [!5, !6], [9, 10], [!7, !8], [!9, !10]];
 const BASE: [i32; 6] = [5, 7, 11, 19, 35, 67];
 const EXTRA: [&[u8]; 6] = [
     &[159],
@@ -25,68 +23,166 @@ const EXTRA: [&[u8]; 6] = [
 const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 const BAND: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
 
+#[inline(always)]
 fn split(range: u32, prob: u8) -> u32 {
     1 + (((range - 1) * u32::from(prob)) >> 8)
 }
 
 pub(super) struct Reader<'a> {
     data: &'a [u8],
-    code: u32,
+    value: u64,
     range: u32,
-    pending: u32,
-    bits: u32,
+    // Valid buffered bits immediately below the top 8-bit `code` in `value`.
+    // Set to -1 when the stream is empty or starts with 255 so the first bit fails.
+    avail: i32,
     padded: bool,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        let (&first, data) = bytes.split_first().unwrap_or((&255, &[]));
-        Self { data, code: first.into(), range: 255, pending: 0, bits: 0, padded: false }
+        let Some((&first, data)) = bytes.split_first() else {
+            return Self { data: &[], value: 0, range: 255, avail: -1, padded: true };
+        };
+        if first == 255 {
+            return Self { data: &[], value: 0, range: 255, avail: -1, padded: true };
+        }
+        Self { data, value: u64::from(first) << 56, range: 255, avail: 0, padded: false }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self, value: u64, avail: i32) -> Option<(u64, i32)> {
+        if avail < 0 {
+            return None;
+        }
+        if let Some(&chunk) = self.data.first_chunk::<8>() {
+            self.data = &self.data[6..];
+            let v = value | ((u64::from_be_bytes(chunk) & !0xffff) >> (8 + avail as u32));
+            return Some((v, avail + 48));
+        }
+        let byte = if let Some((&v, rest)) = self.data.split_first() {
+            self.data = rest;
+            v
+        } else if !self.padded {
+            self.padded = true;
+            0
+        } else {
+            return None;
+        };
+        let v = value | (u64::from(byte) << (48 - avail as u32));
+        Some((v, avail + 8))
+    }
+
+    #[inline(always)]
+    fn step(&mut self, value: &mut u64, range: &mut u32, avail: &mut i32, prob: u8) -> Option<bool> {
+        let cut = split(*range, prob);
+        let big = u64::from(cut) << 56;
+        let bit = *value >= big;
+        if bit {
+            *value -= big;
+            *range -= cut;
+        } else {
+            *range = cut;
+        }
+        let n = range.leading_zeros() - 24;
+        if n as i32 > *avail {
+            (*value, *avail) = self.refill(*value, *avail)?;
+        }
+        *range <<= n;
+        *value <<= n;
+        *avail -= n as i32;
+        Some(bit)
+    }
+
+    #[inline(always)]
+    fn step_flag(&mut self, value: &mut u64, range: &mut u32, avail: &mut i32) -> Option<bool> {
+        let cut = (*range + 1) >> 1;
+        let big = u64::from(cut) << 56;
+        let bit = *value >= big;
+        if bit {
+            *value -= big;
+            *range -= cut;
+        } else {
+            *range = cut;
+        }
+        let n = u32::from(*range < 128);
+        if n as i32 > *avail {
+            (*value, *avail) = self.refill(*value, *avail)?;
+        }
+        *range <<= n;
+        *value <<= n;
+        *avail -= n as i32;
+        Some(bit)
+    }
+
+    #[inline(always)]
+    fn step_fast(value: &mut u64, range: &mut u32, avail: &mut i32, prob: u8) -> bool {
+        let cut = split(*range, prob);
+        let big = u64::from(cut) << 56;
+        let bit = *value >= big;
+        if bit {
+            *value -= big;
+            *range -= cut;
+        } else {
+            *range = cut;
+        }
+        let n = range.leading_zeros() - 24;
+        *range <<= n;
+        *value <<= n;
+        *avail -= n as i32;
+        bit
+    }
+
+    #[inline(always)]
+    fn step_flag_fast(value: &mut u64, range: &mut u32, avail: &mut i32) -> bool {
+        let cut = (*range + 1) >> 1;
+        let big = u64::from(cut) << 56;
+        let bit = *value >= big;
+        if bit {
+            *value -= big;
+            *range -= cut;
+        } else {
+            *range = cut;
+        }
+        let n = u32::from(*range < 128);
+        *range <<= n;
+        *value <<= n;
+        *avail -= n as i32;
+        bit
+    }
+
+    #[inline(always)]
+    fn refill32(&mut self, value: &mut u64, avail: &mut i32) {
+        if let Some(&chunk) = self.data.first_chunk::<4>() {
+            self.data = &self.data[4..];
+            *value |= u64::from(u32::from_be_bytes(chunk)) << (24 - *avail as u32);
+            *avail += 32;
+        }
     }
 
     #[inline]
     pub fn bit(&mut self, prob: u8) -> Option<bool> {
-        if self.code >= self.range {
-            return None;
-        }
-        let cut = split(self.range, prob);
-        let bit = self.code >= cut;
-        if bit {
-            self.code -= cut;
-            self.range -= cut;
-        } else {
-            self.range = cut;
-        }
-        let n = self.range.leading_zeros() - 24;
-        if n > self.bits {
-            // The final arithmetic interval may extend into one implicit byte.
-            let byte = if let Some((&v, rest)) = self.data.split_first() {
-                self.data = rest;
-                v
-            } else if !self.padded {
-                self.padded = true;
-                0
-            } else {
-                return None;
-            };
-            self.pending = (self.pending << 8) | u32::from(byte);
-            self.bits += 8;
-        }
-        self.range <<= n;
-        self.bits -= n;
-        self.code = (self.code << n) | ((self.pending >> self.bits) & ((1 << n) - 1));
+        let (mut value, mut range, mut avail) = (self.value, self.range, self.avail);
+        let bit = self.step(&mut value, &mut range, &mut avail, prob)?;
+        (self.value, self.range, self.avail) = (value, range, avail);
         Some(bit)
     }
 
+    #[inline]
     pub fn flag(&mut self) -> Option<bool> {
-        self.bit(128)
+        let (mut value, mut range, mut avail) = (self.value, self.range, self.avail);
+        let bit = self.step_flag(&mut value, &mut range, &mut avail)?;
+        (self.value, self.range, self.avail) = (value, range, avail);
+        Some(bit)
     }
 
     pub fn number(&mut self, bits: usize) -> Option<i32> {
+        let (mut value, mut range, mut avail) = (self.value, self.range, self.avail);
         let mut n = 0;
         for _ in 0..bits {
-            n = n * 2 + i32::from(self.flag()?);
+            n = n * 2 + i32::from(self.step_flag(&mut value, &mut range, &mut avail)?);
         }
+        (self.value, self.range, self.avail) = (value, range, avail);
         Some(n)
     }
 
@@ -100,45 +196,184 @@ impl<'a> Reader<'a> {
 
     #[inline]
     pub fn symbol(&mut self, tree: &[[i8; 2]], probs: &[u8], mut node: usize) -> Option<usize> {
+        let (mut value, mut range, mut avail) = (self.value, self.range, self.avail);
         loop {
-            let next = tree[node][self.bit(probs[node])? as usize];
+            let bit = self.step(&mut value, &mut range, &mut avail, probs[node])?;
+            let next = tree[node][bit as usize];
             if next < 0 {
+                (self.value, self.range, self.avail) = (value, range, avail);
                 return Some((!next) as usize);
             }
             node = next as usize;
         }
     }
 
-    pub fn block(&mut self, probs: &Probs, plane: usize, mut ctx: usize, quant: [i32; 2]) -> Option<(Block, u8)> {
-        let mut out = [0; 16];
-        let mut skip = false;
-        let mut nonzero = 0;
-        for i in usize::from(plane == 0)..16 {
-            let token = self.symbol(&TOKEN, &probs[plane][BAND[i]][ctx], skip as usize)?;
-            if token == 11 {
+    // Returns the highest coefficient state: 0 = all zero, 1 = DC only, 2 = has AC.
+    pub fn block(&mut self, probs: &Probs, plane: usize, ctx: usize, quant: [i32; 2], out: &mut Block) -> Option<u8> {
+        // One 16-coefficient block can consume at most 16 * 19 * 7 = 2128 shift bits (< 268 bytes).
+        // When at least 288 bytes remain, 32-bit refills can never hit EOF.
+        if self.avail >= 0 && self.data.len() >= 288 {
+            return Some(self.block_fast(probs, plane, ctx, quant, out));
+        }
+        self.block_checked(probs, plane, ctx, quant, out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn block_checked(
+        &mut self,
+        probs: &Probs,
+        plane: usize,
+        mut ctx: usize,
+        quant: [i32; 2],
+        out: &mut Block,
+    ) -> Option<u8> {
+        let (mut value, mut range, mut avail) = (self.value, self.range, self.avail);
+        let plane_probs = &probs[plane];
+        let mut i = usize::from(plane == 0);
+        let mut p = &plane_probs[BAND[i]][ctx];
+        if !self.step(&mut value, &mut range, &mut avail, p[0])? {
+            (self.value, self.range, self.avail) = (value, range, avail);
+            return Some(0);
+        }
+        *out = [0; 16];
+        let mut state = 0u8;
+        loop {
+            while !self.step(&mut value, &mut range, &mut avail, p[1])? {
+                i += 1;
+                if i == 16 {
+                    (self.value, self.range, self.avail) = (value, range, avail);
+                    return Some(state);
+                }
+                p = &plane_probs[BAND[i]][0];
+            }
+            let mag = if !self.step(&mut value, &mut range, &mut avail, p[2])? {
+                ctx = 1;
+                1
+            } else {
+                ctx = 2;
+                if !self.step(&mut value, &mut range, &mut avail, p[3])? {
+                    if !self.step(&mut value, &mut range, &mut avail, p[4])? {
+                        2
+                    } else if !self.step(&mut value, &mut range, &mut avail, p[5])? {
+                        3
+                    } else {
+                        4
+                    }
+                } else {
+                    let cat = if !self.step(&mut value, &mut range, &mut avail, p[6])? {
+                        usize::from(self.step(&mut value, &mut range, &mut avail, p[7])?)
+                    } else if !self.step(&mut value, &mut range, &mut avail, p[8])? {
+                        2 + usize::from(self.step(&mut value, &mut range, &mut avail, p[9])?)
+                    } else {
+                        4 + usize::from(self.step(&mut value, &mut range, &mut avail, p[10])?)
+                    };
+                    let mut n = 0;
+                    for &prob in EXTRA[cat] {
+                        n = 2 * n + i32::from(self.step(&mut value, &mut range, &mut avail, prob)?);
+                    }
+                    BASE[cat] + n
+                }
+            };
+            let v = if self.step_flag(&mut value, &mut range, &mut avail)? { -mag } else { mag };
+            out[ZIGZAG[i]] = v * quant[usize::from(i > 0)];
+            state = if i > 0 { 2 } else { 1 };
+            i += 1;
+            if i == 16 {
                 break;
             }
-            skip = token == 0;
-            ctx = token.min(2);
-            if skip {
-                continue;
+            p = &plane_probs[BAND[i]][ctx];
+            if !self.step(&mut value, &mut range, &mut avail, p[0])? {
+                break;
             }
-            let mut value = if token < 5 {
-                token as i32
-            } else {
-                let mut n = 0;
-                for &prob in EXTRA[token - 5] {
-                    n = 2 * n + i32::from(self.bit(prob)?);
-                }
-                BASE[token - 5] + n
-            };
-            if self.flag()? {
-                value = -value;
-            }
-            out[ZIGZAG[i]] = value * quant[usize::from(i > 0)];
-            nonzero = 1;
         }
-        Some((out, nonzero))
+        (self.value, self.range, self.avail) = (value, range, avail);
+        Some(state)
+    }
+
+    fn block_fast(&mut self, probs: &Probs, plane: usize, mut ctx: usize, quant: [i32; 2], out: &mut Block) -> u8 {
+        let (mut value, mut range, mut avail) = (self.value, self.range, self.avail);
+        if avail <= 24 {
+            self.refill32(&mut value, &mut avail);
+        }
+        let plane_probs = &probs[plane];
+        let mut i = usize::from(plane == 0);
+        let mut p = &plane_probs[BAND[i]][ctx];
+        if !Self::step_fast(&mut value, &mut range, &mut avail, p[0]) {
+            (self.value, self.range, self.avail) = (value, range, avail);
+            return 0;
+        }
+        *out = [0; 16];
+        let mut state = 0u8;
+        loop {
+            while !Self::step_fast(&mut value, &mut range, &mut avail, p[1]) {
+                i += 1;
+                if i == 16 {
+                    (self.value, self.range, self.avail) = (value, range, avail);
+                    return state;
+                }
+                if avail <= 24 {
+                    self.refill32(&mut value, &mut avail);
+                }
+                p = &plane_probs[BAND[i]][0];
+            }
+            if avail <= 24 {
+                self.refill32(&mut value, &mut avail);
+            }
+            let mag = if !Self::step_fast(&mut value, &mut range, &mut avail, p[2]) {
+                ctx = 1;
+                1
+            } else {
+                ctx = 2;
+                if !Self::step_fast(&mut value, &mut range, &mut avail, p[3]) {
+                    if !Self::step_fast(&mut value, &mut range, &mut avail, p[4]) {
+                        2
+                    } else if !Self::step_fast(&mut value, &mut range, &mut avail, p[5]) {
+                        3
+                    } else {
+                        4
+                    }
+                } else {
+                    if avail <= 24 {
+                        self.refill32(&mut value, &mut avail);
+                    }
+                    let cat = if !Self::step_fast(&mut value, &mut range, &mut avail, p[6]) {
+                        usize::from(Self::step_fast(&mut value, &mut range, &mut avail, p[7]))
+                    } else if !Self::step_fast(&mut value, &mut range, &mut avail, p[8]) {
+                        2 + usize::from(Self::step_fast(&mut value, &mut range, &mut avail, p[9]))
+                    } else {
+                        4 + usize::from(Self::step_fast(&mut value, &mut range, &mut avail, p[10]))
+                    };
+                    let mut n = 0;
+                    for &prob in EXTRA[cat] {
+                        if avail <= 24 {
+                            self.refill32(&mut value, &mut avail);
+                        }
+                        n = 2 * n + i32::from(Self::step_fast(&mut value, &mut range, &mut avail, prob));
+                    }
+                    BASE[cat] + n
+                }
+            };
+            if avail <= 8 {
+                self.refill32(&mut value, &mut avail);
+            }
+            let v = if Self::step_flag_fast(&mut value, &mut range, &mut avail) { -mag } else { mag };
+            out[ZIGZAG[i]] = v * quant[usize::from(i > 0)];
+            state = if i > 0 { 2 } else { 1 };
+            i += 1;
+            if i == 16 {
+                break;
+            }
+            if avail <= 24 {
+                self.refill32(&mut value, &mut avail);
+            }
+            p = &plane_probs[BAND[i]][ctx];
+            if !Self::step_fast(&mut value, &mut range, &mut avail, p[0]) {
+                break;
+            }
+        }
+        (self.value, self.range, self.avail) = (value, range, avail);
+        state
     }
 }
 
@@ -180,30 +415,59 @@ impl Writer {
         Self { data: Vec::new(), range: 255, low: 0, bits: 0 }
     }
 
-    #[inline]
-    pub fn bit(&mut self, prob: u8, bit: bool) -> Result<(), Error> {
-        let cut = split(self.range, prob);
+    #[inline(always)]
+    fn step(&mut self, range: &mut u32, low: &mut u64, bits: &mut u32, prob: u8, bit: bool) -> Result<(), Error> {
+        let cut = split(*range, prob);
         if bit {
-            self.low += u64::from(cut);
-            self.range -= cut;
+            *low += u64::from(cut);
+            *range -= cut;
         } else {
-            self.range = cut;
+            *range = cut;
         }
-        let n = self.range.leading_zeros() - 24;
-        self.range <<= n;
-        self.low <<= n;
-        self.bits += n;
-        if self.bits >= BATCH_BYTES as u32 * 8 {
-            self.emit(BATCH_BYTES)?;
+        let n = range.leading_zeros() - 24;
+        *range <<= n;
+        *low <<= n;
+        *bits += n;
+        if *bits >= BATCH_BYTES as u32 * 8 {
+            (*low, *bits) = self.emit_val(*low, *bits, BATCH_BYTES)?;
         }
         Ok(())
     }
 
-    fn emit(&mut self, bytes: usize) -> Result<(), Error> {
-        self.bits -= bytes as u32 * 8;
-        let shift = self.bits + 8;
-        let chunk = self.low >> shift;
-        self.low &= (1 << shift) - 1;
+    #[inline(always)]
+    fn step_flag(&mut self, range: &mut u32, low: &mut u64, bits: &mut u32, bit: bool) -> Result<(), Error> {
+        let cut = (*range + 1) >> 1;
+        if bit {
+            *low += u64::from(cut);
+            *range -= cut;
+        } else {
+            *range = cut;
+        }
+        let n = u32::from(*range < 128);
+        *range <<= n;
+        *low <<= n;
+        *bits += n;
+        if *bits >= BATCH_BYTES as u32 * 8 {
+            (*low, *bits) = self.emit_val(*low, *bits, BATCH_BYTES)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn bit(&mut self, prob: u8, bit: bool) -> Result<(), Error> {
+        let (mut range, mut low, mut bits) = (self.range, self.low, self.bits);
+        self.step(&mut range, &mut low, &mut bits, prob, bit)?;
+        (self.range, self.low, self.bits) = (range, low, bits);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_val(&mut self, mut low: u64, mut bits: u32, bytes: usize) -> Result<(u64, u32), Error> {
+        bits -= bytes as u32 * 8;
+        let shift = bits + 8;
+        let chunk = low >> shift;
+        low &= (1 << shift) - 1;
         if chunk >> (bytes * 8) != 0 {
             for v in self.data.iter_mut().rev() {
                 *v = v.wrapping_add(1);
@@ -214,21 +478,32 @@ impl Writer {
         }
         self.data.try_reserve(bytes).map_err(|_| Error::TooLarge)?;
         self.data.extend_from_slice(&chunk.to_be_bytes()[8 - bytes..]);
+        Ok((low, bits))
+    }
+
+    #[cfg(test)]
+    fn emit(&mut self, bytes: usize) -> Result<(), Error> {
+        (self.low, self.bits) = self.emit_val(self.low, self.bits, bytes)?;
         Ok(())
     }
 
     pub fn number(&mut self, n: usize, value: usize) -> Result<(), Error> {
+        let (mut range, mut low, mut bits) = (self.range, self.low, self.bits);
         for i in (0..n).rev() {
-            self.bit(128, value & (1 << i) != 0)?;
+            self.step_flag(&mut range, &mut low, &mut bits, value & (1 << i) != 0)?;
         }
+        (self.range, self.low, self.bits) = (range, low, bits);
         Ok(())
     }
 
     pub fn modes(&mut self, y: usize, uv: usize) -> Result<(), Error> {
         const LUMA: [u16; 5] = paths(&Y);
         const CHROMA: [u16; 4] = paths(&UV);
-        walk(&Y, LUMA[y], 0, |node, b| self.bit(Y_PROBS[node], b))?;
-        walk(&UV, CHROMA[uv], 0, |node, b| self.bit(UV_PROBS[node], b))
+        let (mut range, mut low, mut bits) = (self.range, self.low, self.bits);
+        walk(&Y, LUMA[y], 0, |node, b| self.step(&mut range, &mut low, &mut bits, Y_PROBS[node], b))?;
+        walk(&UV, CHROMA[uv], 0, |node, b| self.step(&mut range, &mut low, &mut bits, UV_PROBS[node], b))?;
+        (self.range, self.low, self.bits) = (range, low, bits);
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<Vec<u8>, Error> {
@@ -236,7 +511,7 @@ impl Writer {
         self.number(32, 0)?;
         let bytes = self.bits as usize / 8;
         if bytes != 0 {
-            self.emit(bytes)?;
+            (self.low, self.bits) = self.emit_val(self.low, self.bits, bytes)?;
         }
         Ok(self.data)
     }
@@ -260,56 +535,8 @@ fn walk(
 
 /// Receives the decisions coding a residual block: first to count them, then to write them.
 pub(super) trait Tokens {
-    /// A decision whose probability the frame header can set.
-    fn node(&mut self, plane: usize, band: usize, ctx: usize, node: usize, bit: bool) -> Result<(), Error>;
-    /// A sign or magnitude bit of fixed probability.
-    fn fixed(&mut self, prob: u8, bit: bool) -> Result<(), Error>;
-
-    #[inline(always)]
-    fn block(&mut self, plane: usize, mut ctx: usize, coeff: &Levels) -> Result<u8, Error> {
-        const PATH: [u16; 12] = paths(&TOKEN);
-        let start = usize::from(plane == 0);
-        let end = ZIGZAG.iter().rposition(|&i| coeff[i] != 0).map_or(0, |i| i + 1);
-        // A zero coefficient suppresses the next end-of-block decision.
-        // Emit the single terminating zero bit after the last nonzero value.
-        let mut skip = false;
-        for i in start..end {
-            let v = i32::from(coeff[ZIGZAG[i]]);
-            let n = v.abs();
-            let band = BAND[i];
-            // EOB, zero and one are the first three leaves of TOKEN.
-            if !skip {
-                self.node(plane, band, ctx, 0, true)?;
-            }
-            self.node(plane, band, ctx, 1, n != 0)?;
-            skip = n == 0;
-            if skip {
-                ctx = 0;
-                continue;
-            }
-            self.node(plane, band, ctx, 2, n != 1)?;
-            if n == 1 {
-                self.fixed(128, v < 0)?;
-                ctx = 1;
-                continue;
-            }
-            let token = if n <= 4 { n as usize } else { 4 + BASE.partition_point(|&b| b <= n) };
-            walk(&TOKEN, PATH[token] >> 3, 3, |node, b| self.node(plane, band, ctx, node, b))?;
-            if token >= 5 {
-                let extra = EXTRA[token - 5];
-                let value = n - BASE[token - 5];
-                for (k, &p) in extra.iter().rev().enumerate().rev() {
-                    self.fixed(p, value & (1 << k) != 0)?;
-                }
-            }
-            self.fixed(128, v < 0)?;
-            ctx = 2;
-        }
-        if end < 16 {
-            self.node(plane, BAND[end.max(start)], ctx, 0, false)?;
-        }
-        Ok(u8::from(end > start))
-    }
+    fn block_empty(&mut self, plane: usize, ctx: usize) -> Result<u8, Error>;
+    fn block(&mut self, plane: usize, ctx: usize, coeff: &Levels) -> Result<u8, Error>;
 }
 
 /// Writes tokens with the probabilities chosen for the frame.
@@ -319,14 +546,96 @@ pub(super) struct TokenWriter {
 }
 
 impl Tokens for TokenWriter {
-    #[inline(always)]
-    fn node(&mut self, plane: usize, band: usize, ctx: usize, node: usize, bit: bool) -> Result<(), Error> {
-        self.out.bit(self.probs[plane][band][ctx][node], bit)
+    #[inline]
+    fn block_empty(&mut self, plane: usize, ctx: usize) -> Result<u8, Error> {
+        let start = usize::from(plane == 0);
+        self.out.bit(self.probs[plane][BAND[start]][ctx][0], false)?;
+        Ok(0)
     }
 
-    #[inline(always)]
-    fn fixed(&mut self, prob: u8, bit: bool) -> Result<(), Error> {
-        self.out.bit(prob, bit)
+    fn block(&mut self, plane: usize, mut ctx: usize, coeff: &Levels) -> Result<u8, Error> {
+        let start = usize::from(plane == 0);
+        let mut end = 0;
+        for i in (start..16).rev() {
+            if coeff[ZIGZAG[i]] != 0 {
+                end = i + 1;
+                break;
+            }
+        }
+        let (mut range, mut low, mut bits) = (self.out.range, self.out.low, self.out.bits);
+        let plane_probs = &self.probs[plane];
+        if end == 0 {
+            self.out.step(&mut range, &mut low, &mut bits, plane_probs[BAND[start]][ctx][0], false)?;
+            (self.out.range, self.out.low, self.out.bits) = (range, low, bits);
+            return Ok(0);
+        }
+        // A zero coefficient suppresses the next end-of-block decision.
+        // Emit the single terminating zero bit after the last nonzero value.
+        let mut skip = false;
+        for i in start..end {
+            let v = i32::from(coeff[ZIGZAG[i]]);
+            let p = &plane_probs[BAND[i]][ctx];
+            if !skip {
+                self.out.step(&mut range, &mut low, &mut bits, p[0], true)?;
+            }
+            if v == 0 {
+                self.out.step(&mut range, &mut low, &mut bits, p[1], false)?;
+                skip = true;
+                ctx = 0;
+                continue;
+            }
+            skip = false;
+            self.out.step(&mut range, &mut low, &mut bits, p[1], true)?;
+            let n = v.abs();
+            if n == 1 {
+                self.out.step(&mut range, &mut low, &mut bits, p[2], false)?;
+                self.out.step_flag(&mut range, &mut low, &mut bits, v < 0)?;
+                ctx = 1;
+                continue;
+            }
+            self.out.step(&mut range, &mut low, &mut bits, p[2], true)?;
+            if n <= 4 {
+                self.out.step(&mut range, &mut low, &mut bits, p[3], false)?;
+                if n == 2 {
+                    self.out.step(&mut range, &mut low, &mut bits, p[4], false)?;
+                } else {
+                    self.out.step(&mut range, &mut low, &mut bits, p[4], true)?;
+                    self.out.step(&mut range, &mut low, &mut bits, p[5], n == 4)?;
+                }
+            } else {
+                self.out.step(&mut range, &mut low, &mut bits, p[3], true)?;
+                let cat = if n < 11 {
+                    self.out.step(&mut range, &mut low, &mut bits, p[6], false)?;
+                    let c = usize::from(n >= 7);
+                    self.out.step(&mut range, &mut low, &mut bits, p[7], c != 0)?;
+                    c
+                } else if n < 35 {
+                    self.out.step(&mut range, &mut low, &mut bits, p[6], true)?;
+                    self.out.step(&mut range, &mut low, &mut bits, p[8], false)?;
+                    let c = usize::from(n >= 19);
+                    self.out.step(&mut range, &mut low, &mut bits, p[9], c != 0)?;
+                    2 + c
+                } else {
+                    self.out.step(&mut range, &mut low, &mut bits, p[6], true)?;
+                    self.out.step(&mut range, &mut low, &mut bits, p[8], true)?;
+                    let c = usize::from(n >= 67);
+                    self.out.step(&mut range, &mut low, &mut bits, p[10], c != 0)?;
+                    4 + c
+                };
+                let extra = EXTRA[cat];
+                let value = n - BASE[cat];
+                for (k, &ep) in extra.iter().rev().enumerate().rev() {
+                    self.out.step(&mut range, &mut low, &mut bits, ep, value & (1 << k) != 0)?;
+                }
+            }
+            self.out.step_flag(&mut range, &mut low, &mut bits, v < 0)?;
+            ctx = 2;
+        }
+        if end < 16 {
+            self.out.step(&mut range, &mut low, &mut bits, plane_probs[BAND[end]][ctx][0], false)?;
+        }
+        (self.out.range, self.out.low, self.out.bits) = (range, low, bits);
+        Ok(1)
     }
 }
 
@@ -334,15 +643,78 @@ impl Tokens for TokenWriter {
 pub(super) struct Counts([[[[[u32; 2]; 11]; 3]; 8]; 4]);
 
 impl Tokens for Counts {
-    #[inline(always)]
-    fn node(&mut self, plane: usize, band: usize, ctx: usize, node: usize, bit: bool) -> Result<(), Error> {
-        self.0[plane][band][ctx][node][usize::from(bit)] += 1;
-        Ok(())
+    #[inline]
+    fn block_empty(&mut self, plane: usize, ctx: usize) -> Result<u8, Error> {
+        let start = usize::from(plane == 0);
+        self.0[plane][BAND[start]][ctx][0][0] += 1;
+        Ok(0)
     }
 
-    #[inline(always)]
-    fn fixed(&mut self, _: u8, _: bool) -> Result<(), Error> {
-        Ok(())
+    fn block(&mut self, plane: usize, mut ctx: usize, coeff: &Levels) -> Result<u8, Error> {
+        let start = usize::from(plane == 0);
+        let mut end = 0;
+        for i in (start..16).rev() {
+            if coeff[ZIGZAG[i]] != 0 {
+                end = i + 1;
+                break;
+            }
+        }
+        let plane_counts = &mut self.0[plane];
+        if end == 0 {
+            plane_counts[BAND[start]][ctx][0][0] += 1;
+            return Ok(0);
+        }
+        let mut skip = false;
+        for i in start..end {
+            let v = i32::from(coeff[ZIGZAG[i]]);
+            let c = &mut plane_counts[BAND[i]][ctx];
+            if !skip {
+                c[0][1] += 1;
+            }
+            if v == 0 {
+                c[1][0] += 1;
+                skip = true;
+                ctx = 0;
+                continue;
+            }
+            skip = false;
+            c[1][1] += 1;
+            let n = v.abs();
+            if n == 1 {
+                c[2][0] += 1;
+                ctx = 1;
+                continue;
+            }
+            c[2][1] += 1;
+            if n <= 4 {
+                c[3][0] += 1;
+                if n == 2 {
+                    c[4][0] += 1;
+                } else {
+                    c[4][1] += 1;
+                    c[5][usize::from(n == 4)] += 1;
+                }
+            } else {
+                c[3][1] += 1;
+                if n < 11 {
+                    c[6][0] += 1;
+                    c[7][usize::from(n >= 7)] += 1;
+                } else if n < 35 {
+                    c[6][1] += 1;
+                    c[8][0] += 1;
+                    c[9][usize::from(n >= 19)] += 1;
+                } else {
+                    c[6][1] += 1;
+                    c[8][1] += 1;
+                    c[10][usize::from(n >= 67)] += 1;
+                }
+            }
+            ctx = 2;
+        }
+        if end < 16 {
+            plane_counts[BAND[end]][ctx][0][0] += 1;
+        }
+        Ok(1)
     }
 }
 
@@ -459,5 +831,47 @@ mod tests {
         }
         assert_eq!([probability([0, 0]), probability([0, 7]), probability([7, 0])], [255, 1, 255]);
         assert_eq!(probability([1, 3]), 64);
+    }
+
+    #[test]
+    fn reader_rejects_empty_and_255_and_matches_fast_vs_checked_blocks() {
+        assert!(Reader::new(&[]).bit(128).is_none());
+        assert!(Reader::new(&[255, 0, 0]).bit(1).is_none());
+        assert!(Reader::new(&[255, 0, 0]).block(&DEFAULT, 0, 0, [1, 1], &mut [0; 16]).is_none());
+
+        let mut tw = TokenWriter { out: Writer::new(), probs: DEFAULT };
+        let mut blocks = Vec::new();
+        let vals: [i16; 16] = [0, 1, -1, 2, -3, 4, -5, 7, -11, 19, -35, 67, -120, 500, -1024, 2048];
+        for n in 0..80 {
+            let mut b = [0i16; 16];
+            if n % 4 != 0 {
+                for (k, slot) in b.iter_mut().enumerate() {
+                    *slot = vals[(n + k * 3) % vals.len()];
+                }
+            }
+            let plane = n % 3;
+            if plane == 0 {
+                b[0] = 0;
+            }
+            let ctx = n % 3;
+            let nz = tw.block(plane, ctx, &b).unwrap();
+            blocks.push((plane, ctx, b.map(i32::from), nz));
+        }
+        let bytes = tw.out.finish().unwrap();
+        assert!(bytes.len() > 288, "stream should exercise both block_fast and block_checked");
+
+        let mut fast = Reader::new(&bytes);
+        let mut checked = Reader::new(&bytes);
+        for (idx, &(plane, ctx, expected, expected_nz)) in blocks.iter().enumerate() {
+            let (mut out_f, mut out_c) = ([99; 16], [99; 16]);
+            let sf = fast.block(&DEFAULT, plane, ctx, [1, 1], &mut out_f).unwrap();
+            let sc = checked.block_checked(&DEFAULT, plane, ctx, [1, 1], &mut out_c).unwrap();
+            assert_eq!(sf, sc, "state mismatch at block {idx}");
+            assert_eq!(u8::from(sf != 0), expected_nz, "nz mismatch at block {idx}");
+            if sf != 0 {
+                assert_eq!(out_f, expected, "fast coeff mismatch at block {idx}");
+                assert_eq!(out_c, expected, "checked coeff mismatch at block {idx}");
+            }
+        }
     }
 }
