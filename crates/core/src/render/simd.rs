@@ -178,6 +178,7 @@ pub(super) fn replace_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &[u8]
 }
 
 /// Blend a constant color `count` times over an unmasked run, respecting optional occlusion.
+/// Every pixel gets the value of [`blend_pixel`], wherever the run starts.
 pub(super) fn blend_run<S: Simd>(
     simd: S,
     pixels: &mut [[u8; 4]],
@@ -186,63 +187,37 @@ pub(super) fn blend_run<S: Simd>(
     count: usize,
 ) {
     let c = color.map(|v| v.clamp(0.0, 1.0));
-    {
-        use super::v128::*;
-        // Fixed-point Q7/Q15 integer SrcOver: blends 4 RGBA pixels in 2 `i16x8` vectors via
-        // `i16x8_q15mulr_sat` instead of unpacking to 4 `f32x4` channel vectors.
-        let inv = 1.0 - c[3];
-        let inv_q15 = (inv * 32768.0).round().clamp(0.0, 32767.0) as i16;
-        let inv_v = i16x8_splat(hoist(inv_q15));
-        let s: [i16; 4] = c.map(|v| (v * 255.0 * 128.0).round() as i16 + 64);
-        let src_bias = i16x8(s[0], s[1], s[2], s[3], s[0], s[1], s[2], hoist(s[3]));
-        let (dst_g, dst_rem) = pixels.as_chunks_mut::<4>();
-        if let Some((depth, layer)) = occ {
-            let layer_v = u32x4_splat(u32::from(layer));
-            let (occ_g, occ_rem) = depth.as_chunks::<4>();
-            for (dg, og) in dst_g.iter_mut().zip(occ_g) {
-                let packed = u32::from_le_bytes(*og);
-                let occ4 = u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(u32x4_splat(packed)));
-                let keep = u32x4_le(occ4, layer_v);
-                if !v128_any_true(keep) {
-                    continue;
-                }
-                // SAFETY: `dg` is `&mut [[u8; 4]; 4]` (16 contiguous bytes); `v128_load`/`v128_store`
-                // allow unaligned access across all supported SIMD targets.
-                let orig = unsafe { v128_load(dg.as_ptr() as *const v128) };
-                let mut cur = orig;
-                for _ in 0..count {
-                    let lo = i16x8_shl(u16x8_extend_low_u8x16(cur), 7);
-                    let hi = i16x8_shl(u16x8_extend_high_u8x16(cur), 7);
-                    let out_lo = u16x8_shr(i16x8_add_sat(i16x8_q15mulr_sat(lo, inv_v), src_bias), 7);
-                    let out_hi = u16x8_shr(i16x8_add_sat(i16x8_q15mulr_sat(hi, inv_v), src_bias), 7);
-                    cur = u8x16_narrow_i16x8(out_lo, out_hi);
-                }
-                unsafe { v128_store(dg.as_mut_ptr() as *mut v128, v128_bitselect(cur, orig, keep)) };
+    let src = c.map(|v| f32x4::splat(simd, v));
+    let (dst_g, dst_rem) = pixels.as_chunks_mut::<4>();
+    if let Some((depth, layer)) = occ {
+        let layer_v = u32x4::splat(simd, u32::from(layer));
+        let (occ_g, occ_rem) = depth.as_chunks::<4>();
+        for (dg, og) in dst_g.iter_mut().zip(occ_g) {
+            let keep = u32x4::from_slice(simd, &og.map(u32::from)).simd_le(layer_v);
+            if !keep.any_true() {
+                continue;
             }
-            for (dp, &d) in dst_rem.iter_mut().zip(occ_rem) {
-                if d <= layer {
-                    for _ in 0..count {
-                        *dp = blend_pixel(simd, *dp, c);
-                    }
-                }
+            for _ in 0..count {
+                blend(simd, dg, src, keep);
             }
-        } else {
-            for dg in dst_g {
-                // SAFETY: `dg` is 16 contiguous bytes; `v128_load`/`v128_store` allow unaligned access.
-                let mut cur = unsafe { v128_load(dg.as_ptr() as *const v128) };
-                for _ in 0..count {
-                    let lo = i16x8_shl(u16x8_extend_low_u8x16(cur), 7);
-                    let hi = i16x8_shl(u16x8_extend_high_u8x16(cur), 7);
-                    let out_lo = u16x8_shr(i16x8_add_sat(i16x8_q15mulr_sat(lo, inv_v), src_bias), 7);
-                    let out_hi = u16x8_shr(i16x8_add_sat(i16x8_q15mulr_sat(hi, inv_v), src_bias), 7);
-                    cur = u8x16_narrow_i16x8(out_lo, out_hi);
-                }
-                unsafe { v128_store(dg.as_mut_ptr() as *mut v128, cur) };
-            }
-            for dp in dst_rem {
+        }
+        for (dp, &d) in dst_rem.iter_mut().zip(occ_rem) {
+            if d <= layer {
                 for _ in 0..count {
                     *dp = blend_pixel(simd, *dp, c);
                 }
+            }
+        }
+    } else {
+        let all = f32x4::splat(simd, 0.0).simd_eq(f32x4::splat(simd, 0.0));
+        for dg in dst_g {
+            for _ in 0..count {
+                blend(simd, dg, src, all);
+            }
+        }
+        for dp in dst_rem {
+            for _ in 0..count {
+                *dp = blend_pixel(simd, *dp, c);
             }
         }
     }
@@ -521,6 +496,26 @@ mod tests {
                         });
                         assert_eq!(actual, expected, "blend_run len={len} count={count} use_occ={use_occ}");
                     }
+                }
+            }
+        }
+    }
+
+    // A run can start anywhere, so its pixels must not depend on their position in it. A partial redraw
+    // starts runs where a full one does not.
+    #[test]
+    fn runs_blend_like_single_pixels() {
+        let base: Vec<[u8; 4]> = (0..=255u8).map(|v| [v, 255 - v, v ^ 85, v]).collect();
+        for alpha in (1..100).map(|a| a as f32 / 100.0) {
+            for tint in [0.0, 0.3, 0.75, 1.0] {
+                let color = [tint * alpha, (1.0 - tint) * alpha, 0.5 * alpha, alpha];
+                let expected: Vec<_> = base.iter().map(|&p| super::super::raster::blend_pixel(p, color)).collect();
+                for start in 0..4 {
+                    let mut actual = base.clone();
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        blend_run(simd, &mut actual[start..], None, color, 1);
+                    });
+                    assert_eq!(actual[start..], expected[start..], "alpha={alpha} tint={tint} start={start}");
                 }
             }
         }
