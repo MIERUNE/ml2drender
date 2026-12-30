@@ -24,6 +24,7 @@ pub(crate) fn is_type(name: &str) -> bool {
     )
 }
 
+mod stream;
 mod updates;
 pub(super) use updates::{Dirty, Update};
 
@@ -79,6 +80,12 @@ pub struct Options {
     pub cluster: Option<crate::supercluster::Options>,
     /// True for the built-in `identity` projection (`[-90..90]×[-90..90]`, no wrapping).
     pub identity: bool,
+}
+
+impl Options {
+    fn sq_tolerance(&self) -> f64 {
+        (self.tolerance / ((1u64 << self.maxzoom) as f64 * EXTENT)).powi(2)
+    }
 }
 
 type Parts = [Vec<GFeature>; 3];
@@ -263,7 +270,7 @@ fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool, identity: bool) -
 impl GeoJsonIndex {
     pub fn new(data: &J, mut options: Options) -> GeoJsonIndex {
         options.maxzoom = options.maxzoom.min(crate::tile::MAX_TILE_ZOOM);
-        let sq_tolerance = (options.tolerance / ((1u64 << options.maxzoom) as f64 * EXTENT)).powi(2);
+        let sq_tolerance = options.sq_tolerance();
         let mut features = match data["type"].as_str() {
             Some("FeatureCollection") => Vec::with_capacity(data["features"].as_array().map_or(0, Vec::len)),
             Some(_) => Vec::with_capacity(1),
@@ -282,6 +289,51 @@ impl GeoJsonIndex {
             Some(_) => add(&J::Null, data, 0),
             None => {}
         }
+        Self::from_features(features, options)
+    }
+
+    /// Index a downloaded document, and whether it has a GeoJSON type. The features of a
+    /// collection that `keep` accepts are converted one at a time, because the JSON tree of a
+    /// whole collection takes many times the memory of the document. `None` if it is not JSON.
+    pub(crate) fn read(
+        bytes: &[u8],
+        mut options: Options,
+        keep: &mut dyn FnMut(&J) -> bool,
+    ) -> Option<(GeoJsonIndex, bool)> {
+        options.maxzoom = options.maxzoom.min(crate::tile::MAX_TILE_ZOOM);
+        let mut features = Vec::new();
+        let mut json = serde_json::Deserializer::from_slice(bytes);
+        let seed = stream::Document { features: &mut features, options: &options, keep: &mut *keep };
+        // Documents of another shape take the general path, which also finds the syntax errors.
+        let rest = serde_core::de::DeserializeSeed::deserialize(seed, &mut json).and_then(|rest| {
+            json.end()?;
+            Ok(rest)
+        });
+        match rest {
+            Ok(rest) if rest["type"] == "FeatureCollection" => {
+                features.shrink_to_fit();
+                Some((Self::from_features(features, options), true))
+            }
+            Ok(rest) => {
+                drop(features);
+                let known = rest["type"].as_str().is_some_and(is_type);
+                Some((Self::new(&rest, options), known))
+            }
+            Err(_) => {
+                drop(features);
+                let mut data: J = serde_json::from_slice(bytes).ok()?;
+                if data["type"] == "FeatureCollection"
+                    && let Some(features) = data.get_mut("features").and_then(J::as_array_mut)
+                {
+                    features.retain(keep);
+                }
+                let known = data["type"].as_str().is_some_and(is_type);
+                Some((Self::new(&data, options), known))
+            }
+        }
+    }
+
+    fn from_features(features: Vec<GFeature>, mut options: Options) -> GeoJsonIndex {
         let mut features = wrap(features, &options);
         // Clustering only takes the points; other geometries are dropped. Only the positions inside
         // the world: `getTile` looks across the antimeridian by itself, so a world copy would be

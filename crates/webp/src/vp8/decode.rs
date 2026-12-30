@@ -1,7 +1,7 @@
 use super::entropy::{B, Reader, UV, UV_PROBS, Y, Y_PROBS};
 use super::filter::Filter;
 use super::{Context, Plane, Quant, color, inverse, planes, quantizer, tables};
-use crate::{DecodedImage, decode::MAX_PIXELS, filled, reserved};
+use crate::{DecodedImage, filled, reserved};
 
 fn le24(bytes: &[u8]) -> usize {
     usize::from(bytes[0]) | (usize::from(bytes[1]) << 8) | (usize::from(bytes[2]) << 16)
@@ -178,7 +178,7 @@ impl<'a> Macroblock<'a> {
     }
 }
 
-pub(crate) fn decode(data: &[u8], canvas: Option<(usize, usize)>) -> Option<DecodedImage> {
+pub(crate) fn decode(data: &[u8], canvas: Option<(usize, usize)>, max_pixels: usize) -> Option<DecodedImage> {
     let (frame, body) = data.split_first_chunk::<10>()?;
     let tag = le24(frame);
     // Displayed keyframe, profiles 0..=3.
@@ -187,7 +187,7 @@ pub(crate) fn decode(data: &[u8], canvas: Option<(usize, usize)>) -> Option<Deco
     }
     let width = usize::from(u16::from_le_bytes([frame[6], frame[7]])) & 0x3fff;
     let height = usize::from(u16::from_le_bytes([frame[8], frame[9]])) & 0x3fff;
-    if width == 0 || height == 0 || width * height > MAX_PIXELS || canvas.is_some_and(|d| d != (width, height)) {
+    if width == 0 || height == 0 || width * height > max_pixels || canvas.is_some_and(|d| d != (width, height)) {
         return None;
     }
     let (control, tail) = body.split_at_checked(tag >> 5)?;

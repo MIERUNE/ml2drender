@@ -1,7 +1,6 @@
 //! Still WebP containers and lossless bitstreams (RFC 9649).
 mod container;
-pub use container::decode_rgba8;
-pub(crate) const MAX_PIXELS: usize = 1 << 22;
+pub use container::{decode_rgba8, decode_rgba8_with_limit};
 mod huffman;
 mod transform;
 

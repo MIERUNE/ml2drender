@@ -666,7 +666,7 @@ impl Renderer {
                     pan = None;
                     src.stale = false;
                     // Image sources are uploaded without mipmaps.
-                    let decode = |b| image::Image::decode(b).map(|i| image::Texture::new(&i, false));
+                    let decode = |b| image::Texture::decode(b, false);
                     let next = pixels.map(|p| image::Texture::from_decoded(p, false)).or_else(|| decode(bytes?));
                     if next.is_none() {
                         fail("image", "it is not a valid or supported image");

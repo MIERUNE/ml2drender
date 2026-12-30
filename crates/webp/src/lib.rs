@@ -3,7 +3,7 @@
 
 mod bits;
 mod decode;
-pub use decode::{DecodedImage, decode_rgba8};
+pub use decode::{DecodedImage, decode_rgba8, decode_rgba8_with_limit};
 mod predict;
 mod prefix;
 mod vp8;
