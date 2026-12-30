@@ -172,7 +172,10 @@ mod imp {
     }
     #[inline(always)]
     pub(crate) fn v128_any_true(a: v128) -> bool {
-        unsafe { vmaxvq_u32(as_u32(a)) != 0 }
+        unsafe {
+            let u = vreinterpretq_u64_u32(as_u32(a));
+            (vgetq_lane_u64::<0>(u) | vgetq_lane_u64::<1>(u)) != 0
+        }
     }
     #[inline(always)]
     pub(crate) fn u32x4_all_true(a: v128) -> bool {

@@ -114,6 +114,8 @@ struct SdfSimd {
     halo_inv_d: crate::render::v128::v128,
     two: crate::render::v128::v128,
     three: crate::render::v128::v128,
+    bias: crate::render::v128::v128,
+    mask255: crate::render::v128::v128,
     fill: [crate::render::v128::v128; 4],
     halo: [crate::render::v128::v128; 4],
 }
@@ -159,6 +161,9 @@ impl SdfParams {
         };
         let fill = paint.fill.map(|c| c * total_opacity);
         let halo = paint.halo.map(|c| c * total_opacity);
+        let unit_colors = (0.0..=1.0).contains(&total_opacity)
+            && fill.iter().all(|&c| (0.0..=1.0).contains(&c))
+            && (!m.halo || halo.iter().all(|&c| (0.0..=1.0).contains(&c)));
         #[cfg(simd)]
         let opaque_fill = m.plain.then(|| raster::opaque_pixel(fill)).flatten();
         let cutoff255 = cutoff * 255.0;
@@ -169,7 +174,7 @@ impl SdfParams {
         let sh_e0_255 = (inner - gamma_halo) * 255.0;
         let se_e0_255 = (edge - gamma_halo) * 255.0;
         let halo_inv_d_255 = if fast && m.halo { 1.0 / (2.0 * gamma_halo * 255.0) } else { 0.0 };
-        let fast = fast && text_inv_d_255.is_finite() && (!m.halo || halo_inv_d_255.is_finite());
+        let fast = fast && unit_colors && text_inv_d_255.is_finite() && (!m.halo || halo_inv_d_255.is_finite());
         #[cfg(simd)]
         let simd = fast.then(|| {
             use crate::render::v128::*;
@@ -186,6 +191,8 @@ impl SdfParams {
                 halo_inv_d: f(halo_inv_d_255),
                 two: f(2.0),
                 three: f(3.0),
+                bias: f(0.5_f32.next_down()),
+                mask255: u32x4_splat(hoist(255)),
                 fill: fill.map(f),
                 halo: halo.map(f),
             }
@@ -251,8 +258,40 @@ fn eval_ss4(
     k: &crate::render::x4::K,
 ) -> crate::render::v128::v128 {
     use crate::render::v128::*;
-    let t = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(dist255, e0), inv_d), k.zero), k.one);
+    let t = f32x4_clamp01(f32x4_mul(f32x4_sub(dist255, e0), inv_d), k.zero, k.one);
     f32x4_mul(f32x4_mul(t, t), f32x4_sub(three, f32x4_mul(two, t)))
+}
+
+/// Compact inline SrcOver blend for SDF outputs already in `[0, 1]`.
+/// Avoids a function call (which would spill/reload live SIMD registers across the call)
+/// and omits clamping and the separate opaque branch already handled by `opaque_fill`.
+#[cfg(simd)]
+#[inline(always)]
+fn blend_sdf4(
+    target: &mut Target,
+    i: usize,
+    c: [crate::render::v128::v128; 4],
+    draw: crate::render::v128::v128,
+    s: &SdfSimd,
+    k: &crate::render::x4::K,
+) {
+    use crate::render::v128::*;
+    let dst = target.px[i..i + 4].as_mut_ptr() as *mut v128;
+    let orig = unsafe { v128_load(dst as *const v128) };
+    let inv = f32x4_sub(k.one, c[3]);
+    let ch = |src: v128, dst_bits: v128| {
+        let dst_f = f32x4_convert_u32x4(dst_bits);
+        i32x4_min(
+            i32x4_trunc_sat_f32x4(f32x4_add(f32x4_add(f32x4_mul(src, k.f255), f32x4_mul(dst_f, inv)), s.bias)),
+            s.mask255,
+        )
+    };
+    let b0 = ch(c[0], v128_and(orig, s.mask255));
+    let b1 = ch(c[1], v128_and(u32x4_shr(orig, 8), s.mask255));
+    let b2 = ch(c[2], v128_and(u32x4_shr(orig, 16), s.mask255));
+    let b3 = ch(c[3], u32x4_shr(orig, 24));
+    let out = v128_or(v128_or(b0, u32x4_shl(b1, 8)), v128_or(u32x4_shl(b2, 16), u32x4_shl(b3, 24)));
+    unsafe { v128_store(dst, v128_bitselect(out, orig, draw)) };
 }
 
 #[cfg(simd)]
@@ -304,7 +343,7 @@ fn shade_and_blend_sdf4<const MODE: u8>(
             }
         }
     };
-    crate::render::x4::blend(target, i, c, draw);
+    blend_sdf4(target, i, c, draw, s, k);
 }
 
 #[cfg(not(simd))]
@@ -607,17 +646,32 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
     let gx_v = (-rh as f64 * e1[1]) / det;
     let gy_v = (rh as f64 * e1[0]) / det;
     let stride = g.bw + 4;
+    if g.bitmap.len() < (g.bh + 4) * stride {
+        return;
+    }
     let w = target.w;
+    let (du_f, dv_f) = (gx_u as f32, gx_v as f32);
 
     #[cfg(simd)]
-    let (max_x_v, max_y_v, stride_v, all_ones, layer_v) = {
+    let (s, cutoff_positive, cutoff_u8, max_x_v, max_y_v, stride_v, all_ones, layer_v, step_u, step_v, tp, bp) = {
         use crate::render::v128::*;
+        let s = params.simd.as_ref().unwrap();
+        let tp = g.bitmap.as_ptr();
+        // SAFETY: Checked `g.bitmap.len() >= (g.bh + 4) * stride` above, so `tp.add(stride)` is in-bounds.
+        let bp = unsafe { tp.add(stride) };
         (
+            s,
+            params.cutoff255 > 0.0,
+            s.cutoff_u8,
             u32x4_splat(g.bw as u32 + 2),
             u32x4_splat(g.bh as u32 + 2),
             i32x4_splat(stride as i32),
             u32x4_splat(u32::MAX),
             u32x4_splat(target.layer as u32),
+            f32x4_splat(du_f),
+            f32x4_splat(dv_f),
+            tp,
+            bp,
         )
     };
 
@@ -637,15 +691,11 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
         #[cfg(simd)]
         {
             use crate::render::v128::*;
-            let s = params.simd.as_ref().unwrap();
-            let cutoff_positive = params.cutoff255 > 0.0;
-            let cutoff_u8 = s.cutoff_u8;
             let (mut tx, mut ty) = (u0 as f32, v0 as f32);
-            let (du_f, dv_f) = (gx_u as f32, gx_v as f32);
+            let mut u = sdf_advance4(&mut tx, du_f);
+            let mut v = sdf_advance4(&mut ty, dv_f);
             let mut x = x0;
             while x < x1 && row_base + x + 4 <= target.px.len() {
-                let u = sdf_advance4(&mut tx, du_f);
-                let v = sdf_advance4(&mut ty, dv_f);
                 let i = row_base + x;
                 let n = (x1 - x).min(4) as u32;
                 let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
@@ -661,7 +711,21 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
                     let xi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(x0_f, k.one)), max_x_v);
                     let yi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(y0_f, k.one)), max_y_v);
                     let indices = i32x4_add(xi, i32x4_mul(yi, stride_v));
-                    let pixels = glyph_footprints(g, indices);
+                    // SAFETY: `g.bitmap.len() >= (g.bh + 4) * stride`, `xi <= g.bw + 2`, and `yi <= g.bh + 2`,
+                    // so `off <= (g.bh + 2) * stride + g.bw + 2` and both `tp[off..off+2]` and `bp[off..off+2]`
+                    // are strictly in-bounds.
+                    let read = |idx: u32| unsafe {
+                        let off = idx as usize;
+                        let a = (tp.add(off) as *const u16).read_unaligned().to_le() as u32;
+                        let b = (bp.add(off) as *const u16).read_unaligned().to_le() as u32;
+                        a | (b << 16)
+                    };
+                    let pixels = u32x4(
+                        read(u32x4_extract_lane::<0>(indices)),
+                        read(u32x4_extract_lane::<1>(indices)),
+                        read(u32x4_extract_lane::<2>(indices)),
+                        read(u32x4_extract_lane::<3>(indices)),
+                    );
                     if !cutoff_positive || v128_any_true(u8x16_sub_sat(pixels, cutoff_u8)) {
                         let b0 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[0]));
                         let b1 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[1]));
@@ -673,8 +737,11 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
                         shade_and_blend_sdf4::<MODE>(target, i, dist255, keep, params, s, k);
                     }
                 }
+                u = f32x4_add(f32x4_add(f32x4_add(f32x4_add(u, step_u), step_u), step_u), step_u);
+                v = f32x4_add(f32x4_add(f32x4_add(f32x4_add(v, step_v), step_v), step_v), step_v);
                 x += 4;
             }
+            let (mut tx, mut ty) = (f32x4_extract_lane::<0>(u), f32x4_extract_lane::<0>(v));
             for x in x..x1 {
                 let (u, v) = (tx, ty);
                 tx += du_f;
@@ -693,7 +760,6 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
         {
             let _ = stride;
             let (mut tx, mut ty) = (u0 as f32, v0 as f32);
-            let (du_f, dv_f) = (gx_u as f32, gx_v as f32);
             for x in x0..x1 {
                 let i = row_base + x;
                 if target.visible(i) {

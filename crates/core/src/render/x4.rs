@@ -26,7 +26,7 @@ pub struct K {
     pub(crate) zero: v128,
     pub(crate) one: v128,
     pub(crate) inv255: v128,
-    f255: v128,
+    pub(crate) f255: v128,
     half: v128,
     dx_lo: v128,
     dx_hi: v128,
