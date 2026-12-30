@@ -1,10 +1,7 @@
-// The few Wasm calls the prototype needs. The published package is not involved.
-interface Exports {
-  memory: WebAssembly.Memory;
-  alloc(len: number): number;
-  dealloc(ptr: number, len: number): void;
-  out_ptr(): number;
-  out_len(): number;
+import { createWasmMemory, type MemoryExports, wasmLimit, withOutput, withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
+
+interface Exports extends MemoryExports {
+  init_memory_limit(bytes: number): number;
   renderer_new(ptr: number, len: number, lng: number, lat: number, zoom: number, bearing: number,
     width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
   renderer_set_view(handle: number, lng: number, lat: number, zoom: number, bearing: number,
@@ -42,24 +39,23 @@ export class Hits {
 }
 
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
-const output = (w: Exports) => new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len()).slice();
+const output = (w: Exports) => withOutput(w, bytes => bytes.slice());
 
 function call(w: Exports, input: string, run: (ptr: number, len: number) => number): [number, Uint8Array<ArrayBuffer>] {
-  const bytes = new TextEncoder().encode(input);
-  const ptr = w.alloc(bytes.length);
-  new Uint8Array(w.memory.buffer).set(bytes, ptr);
-  const result = run(ptr, bytes.length);
-  const out = output(w);
-  w.dealloc(ptr, bytes.length);
-  return [result, out];
+  return withText(w, input, (ptr, len) => [run(ptr, len), output(w)]);
 }
 
 const args = (v: View) =>
   [v.center[0], v.center[1], v.zoom, v.bearing ?? 0, v.width, v.height, 1, 0, 0] as const;
 
-export async function loadCore(url: string): Promise<Exports> {
-  const { instance } = await WebAssembly.instantiateStreaming(fetch(url), {});
-  return instance.exports as unknown as Exports;
+export async function loadCore(url: string, memoryLimit = 512 << 20): Promise<Exports> {
+  const module = await WebAssembly.compileStreaming(fetch(url));
+  const limit = wasmLimit(module, memoryLimit);
+  const memory = createWasmMemory(module, limit);
+  const instance = await WebAssembly.instantiate(module, { env: { memory } });
+  const w = instance.exports as unknown as Exports;
+  if (w.memory !== memory || !w.init_memory_limit(limit)) throw new Error('Cannot set Wasm memory limit');
+  return w;
 }
 
 export class Core {

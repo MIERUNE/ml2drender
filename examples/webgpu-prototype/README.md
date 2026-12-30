@@ -9,6 +9,8 @@ pnpm --filter demo-webgpu-prototype dev    # drag a corner of the blue parcel
 pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 ```
 
+`loadCore(url, memoryLimit)` lets Wasm memory grow up to 512 MiB by default. Pass a limit in bytes to override it. GPU buffers and JavaScript allocations have separate budgets.
+
 ## How it works
 
 `Renderer::gpu_frame` (Cargo feature `gpu-prototype`) prepares tiles, evaluates paint, triangulates and compares the result with the meshes it sent before. It returns draws, the changed bytes and a hit index. [The executor](src/executor.ts) queues prepared frames. Presenting applies their writes in order, draws the newest one and switches the hits in the same synchronous step.
