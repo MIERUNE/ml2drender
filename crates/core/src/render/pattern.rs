@@ -97,6 +97,7 @@ pub(super) struct FillSampler<'a> {
     pw: f32,
     ph: f32,
     opacity: f32,
+    #[cfg(simd)]
     opaque: bool,
 }
 
@@ -106,7 +107,16 @@ impl<'a> FillSampler<'a> {
         let tex = img.pattern();
         let (pw, ph) = tex.size();
         let level = tex.level(Filter::Linear, Filter::Linear, 0.0);
-        Self { level, w: img.w as f32, h: img.h as f32, pw: pw as f32, ph: ph as f32, opacity, opaque: tex.is_opaque() }
+        Self {
+            level,
+            w: img.w as f32,
+            h: img.h as f32,
+            pw: pw as f32,
+            ph: ph as f32,
+            opacity,
+            #[cfg(simd)]
+            opaque: tex.is_opaque(),
+        }
     }
 
     #[inline(always)]
