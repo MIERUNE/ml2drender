@@ -646,8 +646,10 @@ impl Source {
         let mut patched: Vec<(TileId, usize)> = Vec::new();
         // The edited features of each patched tile, as a range of `patched`.
         let mut patched_tiles = HashMap::default();
-        let mut all_dirty =
-            dirty.had_removals() || dirty.changed_rows().is_empty() || dirty.changed_rows().len() > max_dirty_changes;
+        let patchable = !dirty.had_removals()
+            && !dirty.changed_rows().is_empty()
+            && dirty.changed_rows().len() <= max_dirty_changes;
+        let mut all_dirty = !patchable;
         if let SourceStorage::GeoJson { vector, geojson_tile_rows, .. } = &mut self.storage {
             let vector_layers = vector.vector_layers.get_mut();
             let tile_rows = geojson_tile_rows.get_mut();
@@ -656,7 +658,8 @@ impl Source {
                     return true;
                 }
                 let start = patched.len();
-                if !all_dirty
+                // A tile that is made again, such as one with few features, does not affect the others.
+                if patchable
                     && let Some(ordinals) = tile_rows.get(&t)
                     && let VectorLayers::Ready(arc) = layers
                     && let Some(layer) = Arc::make_mut(arc).first_mut()
