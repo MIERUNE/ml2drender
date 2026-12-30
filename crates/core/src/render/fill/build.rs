@@ -51,11 +51,18 @@ impl FillBucket {
                 mesh.points.extend_from_slice(ring);
                 mesh.polygons.push(mesh.polygon_with_bounds(start, ring_start, bounds));
             } else if rings.iter().len() == 1 {
-                mesh.add(&rings, &[0], projection.as_ref());
+                mesh.add(&rings, std::iter::once(0), projection.as_ref());
             } else {
-                for polygon in classify_paths(rings.iter(), 500) {
-                    mesh.add(&rings, &polygon, projection.as_ref());
+                // A single feature can hold thousands of disjoint buildings.
+                // Grow the mesh once for the incoming rings. Degenerate rings
+                // and excess holes may leave some of this capacity unused.
+                if projection.is_none() {
+                    mesh.points.reserve(rings.points.len());
+                    mesh.ring_lens.reserve(rings.iter().len());
                 }
+                classify_paths(rings.iter(), 500, |polygon| {
+                    mesh.add(&rings, polygon.iter().map(|&(_, i)| i), projection.as_ref());
+                });
             }
             if per_feature {
                 groups.push((i, first..mesh.polygons.len()));
@@ -295,14 +302,14 @@ impl MeshBuilder {
     fn add<P: Fn([f64; 2]) -> [f64; 2]>(
         &mut self,
         rings: &BucketPaths,
-        polygon: &[usize],
+        polygon: impl Iterator<Item = usize>,
         projection: Option<&MeshProjection<P>>,
     ) {
         let (start, ring_start) = (self.points.len(), self.ring_lens.len());
         self.holes.clear();
         // Rings bring the points projected to test their bends.
         self.projected.clear();
-        for (k, &j) in polygon.iter().enumerate() {
+        for (k, j) in polygon.enumerate() {
             if k != 0 {
                 self.holes.push(self.points.len() - start);
             }

@@ -681,38 +681,77 @@ pub fn classify_rings(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<Vec<
 
 /// `classify_rings` as indices into `rings`.
 pub fn classify_ring_indices(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<usize>> {
-    classify_paths(rings.iter().map(Vec::as_slice), max_rings)
+    let mut polygons = Vec::new();
+    classify_paths(rings.iter().map(Vec::as_slice), max_rings, |polygon| {
+        polygons.push(polygon.iter().map(|&(_, i)| i).collect());
+    });
+    polygons
 }
 
+/// Emit one outer ring and its holes at a time. Multipolygons in a single
+/// feature can contain thousands of disjoint buildings. Reuse the same
+/// (absolute area, ring index) buffer as each building goes into the mesh.
 pub(super) fn classify_paths<'a>(
     rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>,
     max_rings: usize,
-) -> Vec<Vec<usize>> {
+    mut emit: impl FnMut(&[(f64, usize)]),
+) {
     if rings.len() <= 1 {
-        return vec![(0..rings.len()).collect()];
+        emit(&[(0., 0)][..rings.len()]);
+        return;
     }
-    let mut polygons: Vec<Vec<(f64, usize)>> = Vec::new();
-    let mut ccw: Option<bool> = None;
+    let mut polygon = Vec::new();
+    let mut finish = |p: &mut Vec<(f64, usize)>| {
+        if max_rings > 1 && p.len() > max_rings {
+            crate::sort_cold_by(&mut p[1..], |a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            p.truncate(max_rings);
+        }
+        emit(p);
+        p.clear();
+    };
+    let mut ccw = None;
     for (i, ring) in rings.enumerate() {
         let area = signed_area(ring);
         if area == 0.0 {
             continue;
         }
-        let ccw = *ccw.get_or_insert(area < 0.0);
-        if ccw == (area < 0.0) || polygons.is_empty() {
-            polygons.push(vec![(area.abs(), i)]);
-        } else {
-            polygons.last_mut().unwrap().push((area.abs(), i));
+        if *ccw.get_or_insert(area < 0.0) == (area < 0.0) && !polygon.is_empty() {
+            finish(&mut polygon);
+        }
+        polygon.push((area.abs(), i));
+    }
+    if !polygon.is_empty() {
+        finish(&mut polygon);
+    }
+}
+
+#[test]
+fn classified_polygons_keep_holes_and_apply_limits_independently() {
+    let square = |x: f64, size: f64| vec![[x, x], [x + size, x], [x + size, x + size], [x, x + size]];
+    let hole = |x, size| square(x, size).into_iter().rev().collect::<Vec<_>>();
+    let mut rings = [
+        square(0., 0.),
+        square(0., 20.),
+        hole(1., 2.),
+        hole(4., 3.),
+        hole(8., 2.),
+        square(0., 0.),
+        square(30., 20.),
+        hole(31., 2.),
+        hole(34., 3.),
+        square(60., 20.),
+    ];
+    for _ in 0..2 {
+        // The first polygon exceeds the cap. Keep the first of two equally
+        // large holes. The second fits exactly and retains input order.
+        assert_eq!(classify_ring_indices(&rings, 3), [vec![1, 3, 2], vec![6, 7, 8], vec![9]]);
+        assert_eq!(classify_ring_indices(&rings, 0), [vec![1, 2, 3, 4], vec![6, 7, 8], vec![9]]);
+        for ring in &mut rings {
+            ring.reverse();
         }
     }
-    polygons
-        .into_iter()
-        .map(|mut p| {
-            if max_rings > 1 && p.len() > max_rings {
-                crate::sort_cold_by(&mut p[1..], |a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                p.truncate(max_rings);
-            }
-            p.into_iter().map(|(_, r)| r).collect()
-        })
-        .collect()
+    // Empty input and one degenerate ring retain the single-path behavior.
+    assert_eq!(classify_ring_indices(&[], 500), [Vec::<usize>::new()]);
+    assert_eq!(classify_ring_indices(&rings[..1], 500), [vec![0]]);
+    assert!(classify_ring_indices(&[vec![], vec![]], 500).is_empty());
 }
