@@ -345,11 +345,7 @@ impl Texture {
                 let (r0, r1) = (y0.clamp(0, max_y) as usize * l.w, (y0 + 1).clamp(0, max_y) as usize * l.w);
                 let (pa, pb, pc, pd) = (l.px[r0 + xi0], l.px[r0 + xi1], l.px[r1 + xi0], l.px[r1 + xi1]);
                 cfg_select! {
-                    any(
-                        all(target_arch = "wasm32", target_feature = "simd128"),
-                        target_arch = "x86_64",
-                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                    ) => {
+                    simd => {
                         use fearless_simd::prelude::*;
                         use fearless_simd::{f32x4, u32x4};
                         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {

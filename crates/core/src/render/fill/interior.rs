@@ -3,11 +3,7 @@
 use super::paint::{FeatureFill, FillPaint};
 use super::tile::{EdgeCache, FillShape, FillTile, edge_triangles};
 use super::{FillScratch, extend_screen, update_vary};
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 use crate::render::x4;
 use crate::render::{BENT_MIN, Ctx, EXTENT, Mask, Rgba, Target, bent, outside_clip, pattern, raster};
 use crate::reproject::Warp;
@@ -76,20 +72,12 @@ impl FillPainter<'_, '_> {
         }
         if let FillPaint::Color(c) = self.fill.paint {
             let mut solid = |_: &[f32; 0]| Some(c);
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             {
                 let c4 = x4::Constant::new(c);
                 x4::triangle(self.target, Some(self.mask), p, [[]; 3], &mut solid, &mut |_, _| c4.shade());
             }
-            #[cfg(not(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            )))]
+            #[cfg(not(simd))]
             raster::triangle(self.target, Some(self.mask), p, [[]; 3], &mut solid);
             return;
         }
@@ -98,20 +86,12 @@ impl FillPainter<'_, '_> {
         {
             let sampler = pattern::FillSampler::new(img, opacity);
             let mut shade = |v: &[f32; 2]| Some(sampler.shade(*v));
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             {
                 let simd = pattern::SimdFillSampler::new(&sampler);
                 x4::triangle(self.target, Some(self.mask), p, v, &mut shade, &mut |v, k| simd.shade4(v, k));
             }
-            #[cfg(not(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            )))]
+            #[cfg(not(simd))]
             raster::triangle(self.target, Some(self.mask), p, v, &mut shade);
             return;
         }
@@ -175,11 +155,7 @@ impl FillPainter<'_, '_> {
             return false;
         }
         let sampler = pattern::FillSampler::new(img, opacity);
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         let (simd, k) = (pattern::SimdFillSampler::new(&sampler), x4::K::new());
         let mask = self.rect.is_none().then_some(self.mask);
         scan.runs(self.clip, screen, boundary, |y, x0, x1, count| {
@@ -194,17 +170,9 @@ impl FillPainter<'_, '_> {
                 gx,
                 p0[0],
                 count,
-                #[cfg(any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ))]
+                #[cfg(simd)]
                 &simd,
-                #[cfg(any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ))]
+                #[cfg(simd)]
                 &k,
             );
         })
@@ -278,15 +246,22 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
                 });
                 (points, Some(triangles))
             }
-            None => {
-                tile.project(&shape, if globe_outline.is_some() { ring_count } else { points.len() }, screen);
-                if let Some(projected) = projected
-                    && painter.fill.visible
-                {
-                    projected.extend_from_slice(&screen[..ring_count]);
+            None => match projected.filter(|_| painter.fill.visible) {
+                // Mercator has no subdivision vertices. Draw directly from the
+                // ring positions that the outline pass will read later.
+                Some(positions) if !painter.is_projected => {
+                    let start = positions.len();
+                    positions.extend(points.iter().map(|&p| tile.to_screen(p)));
+                    (&positions[start..], None)
                 }
-                (screen, None)
-            }
+                cache => {
+                    tile.project(&shape, if globe_outline.is_some() { ring_count } else { points.len() }, screen);
+                    if let Some(positions) = cache {
+                        positions.extend_from_slice(&screen[..ring_count]);
+                    }
+                    (screen, None)
+                }
+            },
         };
     if (!painter.is_projected || smooth || shape.rings()) && outside_clip(active_screen, clip) {
         return;

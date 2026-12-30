@@ -135,11 +135,7 @@ impl Dem {
         let fill_row = |y: usize, dst: &mut [f32]| {
             let src = &self.data[y * stride..(y + 1) * stride];
             cfg_select! {
-                any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ) => {
+                simd => {
                     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                         super::simd::dem_unpack_row(simd, src, dst, u));
                 }
@@ -160,11 +156,7 @@ impl Dem {
             fill_row(py + 2, &mut r2);
             let out_row = &mut px[py * size..(py + 1) * size];
             cfg_select! {
-                any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ) => {
+                simd => {
                     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                         super::simd::dem_slope_row(simd, &r0, &r1, &r2, out_row, scale));
                 }
@@ -418,15 +410,10 @@ pub fn draw_hillshade_tile(
     params: &HillshadeParams,
     mask: Option<&Mask>,
 ) {
-    // `u_latrange`: latitudes of the tile's top and bottom edges.
     let identity = ctx.transform.identity;
-    let (lat0, lat1) = if identity {
-        (0.0, 0.0)
-    } else {
-        let n = (1u64 << tile.canonical.z) as f64;
-        let lat = |y: f64| crate::tile::mercator_lat(y / n);
-        (lat(tile.canonical.y as f64) as f32, lat(tile.canonical.y as f64 + 1.0) as f32)
-    };
+    // GL JS interpolates the latitude across the tile, which makes slopes up to 55% too gentle at
+    // low zooms. Take it from the Mercator position, as projected views do.
+    let row_scale = (!identity).then(|| RowScale::new(tile.canonical));
     // The slopes texture is `dim + 2` texels square.
     let (sw, sh) = ((dem.dem.dim + 2) as f32, (dem.dem.dim + 2) as f32);
     // Raster sources are not reparsed when overzoomed: their tiles keep `overscaledZ` = the
@@ -435,20 +422,16 @@ pub fn draw_hillshade_tile(
     let mut shade = |v: &[f32; 2]| {
         let tp = [(v[0] * (sw - 2.0) + 1.0) / sw, (v[1] * (sh - 2.0) + 1.0) / sh];
         let px = dem.slopes(zoom, identity).sample(tp[0], tp[1], params.filter, params.filter, 0.0);
-        let scale_factor = ((lat0 - lat1) * (1.0 - v[1]) + lat1).to_radians().cos();
+        let scale_factor = row_scale.as_ref().map_or(1.0, |s| s.at(v[1]));
         let deriv = [(px[0] - 128.0 / 255.0) * 8.0 / scale_factor, (px[1] - 128.0 / 255.0) * 8.0 / scale_factor];
         Some(params.shade(deriv))
     };
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     if params.method == 0 {
         let (pts, uv) = quad_geometry(ctx, tile);
         let (a, b) = ([1, 0, 2], [1, 2, 3]);
         let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
-        let s4 = simd::Standard::new(params, lat0, lat1, sw, sh);
+        let s4 = simd::Standard::new(params, row_scale, sw, sh);
         let mut level_cache: Option<(&crate::image::Level, Filter)> = None;
         let mut shade4 = |v: &[crate::render::v128::v128; 2], k: &super::x4::K| {
             let level =
@@ -471,11 +454,7 @@ pub fn draw_hillshade_tile(
 /// The standard hillshade for four pixels of a row at once (WASM SIMD): the slope sampling,
 /// `scale_factor` and `HillshadeParams::shade` with the same operations in the same order per
 /// lane, and musl's trigonometry lane by lane (`libm4`), so the image is bit for bit the scalar one.
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 mod simd {
     use super::super::libm4::L4;
     use super::super::x4;
@@ -486,7 +465,7 @@ mod simd {
         f32x4_splat(core::hint::black_box(x))
     }
 
-    /// `HillshadeParams` of the standard method, and the tile's latitudes and slope texture
+    /// `HillshadeParams` of the standard method, and the tile's row scale and slope texture
     /// size, as vectors.
     pub struct Standard {
         l: L4,
@@ -499,17 +478,19 @@ mod simd {
         half: v128,
         two: v128,
         zero: v128,
-        dlat: v128,
-        lat1: v128,
-        rad: v128,
+        sign: v128,
+        row_scale: Option<RowScale>,
         mid255: v128,
         eight_over_255: v128,
         inv255: v128,
         q: v128,
         q2: v128,
         azimuth: v128,
+        pi: v128,
         inv_pi: v128,
         half_pi: v128,
+        /// Degree-15 Estrin minimax odd polynomial for `atan(t)` on `[0, 1]` (max error < 2e-7 rad).
+        atan_c: [v128; 8],
         k: v128,
         /// `((base^slope - 1) / base_max) * max` unless the exaggeration is 0.5.
         pow: Option<(f32, f32, f32)>,
@@ -521,7 +502,7 @@ mod simd {
     }
 
     impl Standard {
-        pub fn new(p: &HillshadeParams, lat0: f32, lat1: f32, sw: f32, sh: f32) -> Standard {
+        pub fn new(p: &HillshadeParams, row_scale: Option<RowScale>, sw: f32, sh: f32) -> Standard {
             let intensity = p.exaggeration;
             let max = 0.5 * PI;
             let (sh0, hi0) = (p.shadows[0], p.highlights[0]);
@@ -536,17 +517,28 @@ mod simd {
                 half: f(0.5),
                 two: f(2.0),
                 zero: f(0.0),
-                dlat: f(lat0 - lat1),
-                lat1: f(lat1),
-                rad: f(PI / 180.0),
+                sign: u32x4_splat(hoist(0x8000_0000)),
+                row_scale,
                 mid255: f(128.0),
                 eight_over_255: f(8.0 / 255.0),
                 inv255: f(1.0 / 255.0),
                 q: f(0.625),
                 q2: f(0.625 * 0.625),
                 azimuth: f(p.azimuth),
+                pi: f(PI),
                 inv_pi: f(1.0 / PI),
                 half_pi: f(PI / 2.0),
+                atan_c: [
+                    9.999_999e-1,
+                    -3.333_181e-1,
+                    1.996_696_1e-1,
+                    -1.400_329e-1,
+                    9.868_865_5e-2,
+                    -5.882_975_5e-2,
+                    2.378_052e-2,
+                    -4.559_792e-3,
+                ]
+                .map(f),
                 k: f((intensity * 2.0).clamp(0.0, 1.0)),
                 pow: (intensity != 0.5).then_some((p.base, p.base_max, max)),
                 accent: p.accent.map(f),
@@ -554,6 +546,31 @@ mod simd {
                 diff: std::array::from_fn(|k| f(hi0[k] - sh0[k])),
                 cache: core::cell::Cell::new(None),
             }
+        }
+
+        /// Fast octant-reduced `atan2(y, x)` for finite `x != 0` (max error < 2e-7 rad).
+        #[inline]
+        fn fast_atan2(&self, y: v128, x: v128) -> v128 {
+            let ax = f32x4_abs(x);
+            let ay = f32x4_abs(y);
+            let swap = f32x4_gt(ay, ax);
+            let mn = v128_bitselect(ax, ay, swap);
+            let mx = v128_bitselect(ay, ax, swap);
+            let t = f32x4_div(mn, mx);
+            let t2 = f32x4_mul(t, t);
+            let t4 = f32x4_mul(t2, t2);
+            let t8 = f32x4_mul(t4, t4);
+            let c = &self.atan_c;
+            let p01 = f32x4_add(c[0], f32x4_mul(t2, c[1]));
+            let p23 = f32x4_add(c[2], f32x4_mul(t2, c[3]));
+            let p45 = f32x4_add(c[4], f32x4_mul(t2, c[5]));
+            let p67 = f32x4_add(c[6], f32x4_mul(t2, c[7]));
+            let p03 = f32x4_add(p01, f32x4_mul(t4, p23));
+            let p47 = f32x4_add(p45, f32x4_mul(t4, p67));
+            let mut a = f32x4_mul(t, f32x4_add(p03, f32x4_mul(t8, p47)));
+            a = v128_bitselect(f32x4_sub(self.half_pi, a), a, swap);
+            a = v128_bitselect(f32x4_sub(self.pi, a), a, f32x4_lt(x, self.zero));
+            v128_xor(a, v128_and(y, self.sign))
         }
 
         /// The pre-resolved slopes `level` at tile fractions `v`, shaded.
@@ -577,8 +594,16 @@ mod simd {
             {
                 cs
             } else {
-                let lat = f32x4_add(f32x4_mul(self.dlat, f32x4_sub(self.one, v[1])), self.lat1);
-                let s = f32x4_div(self.eight_over_255, self.l.sin_cos(f32x4_mul(lat, self.rad)).1);
+                let scale = self.row_scale.as_ref().map_or(self.one, |s| {
+                    let y = v[1];
+                    f32x4(
+                        s.at(f32x4_extract_lane::<0>(y)),
+                        s.at(f32x4_extract_lane::<1>(y)),
+                        s.at(f32x4_extract_lane::<2>(y)),
+                        s.at(f32x4_extract_lane::<3>(y)),
+                    )
+                });
+                let s = f32x4_div(self.eight_over_255, scale);
                 self.cache.set(Some((v[1], s)));
                 s
             };
@@ -639,7 +664,7 @@ mod simd {
                 }
             };
             let aspect = v128_bitselect(
-                self.l.atan2(d[1], f32x4_neg(d[0])),
+                self.fast_atan2(d[1], f32x4_neg(d[0])),
                 v128_bitselect(self.half_pi, f32x4_neg(self.half_pi), f32x4_gt(d[1], self.zero)),
                 f32x4_ne(d[0], self.zero),
             );
@@ -802,11 +827,7 @@ pub fn draw_color_relief_tile(
     let scale = (stride - 4.0) / stride;
     let eps = 2.0 / stride;
     let mut shade = |v: &[f32; 2]| Some(ramp.sample(dem, (v[0] * scale + eps) * stride, (v[1] * scale + eps) * stride));
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     {
         use super::x4;
         use crate::render::v128::*;
@@ -817,13 +838,23 @@ pub fn draw_color_relief_tile(
         let op_over_255 = f(ramp.opacity / 255.0);
         let stops = &ramp.elevations;
         let n_stops = stops.len();
-        let n_f = f(n_stops as f32);
-        let inv_n = f(1.0 / n_stops as f32);
-        let half = f(0.5);
-        // Pre-splat each stop's premultiplied color in [0..255] so uniform-interval 4-pixel
-        // blocks stay completely in SIMD without scalar extraction or binary search.
-        let stop_colors: Vec<[v128; 4]> = ramp.colors.iter().map(|c| std::array::from_fn(|i| f(c[i] as f32))).collect();
-        let stop_scaled: Vec<[v128; 4]> = stop_colors.iter().map(|c| c.map(|v| f32x4_mul(v, op_over_255))).collect();
+        // Pre-splat each stop's scaled premultiplied color and per-interval bounds/reciprocals so
+        // uniform-interval 4-pixel blocks stay in SIMD without division or scalar extraction.
+        let stop_scaled: Vec<[v128; 4]> =
+            ramp.colors.iter().map(|c| std::array::from_fn(|i| f(c[i] as f32 * (ramp.opacity / 255.0)))).collect();
+        let stop_diffs: Vec<[v128; 4]> = (0..n_stops - 1)
+            .map(|idx| {
+                let a = ramp.colors[idx];
+                let b = ramp.colors[idx + 1];
+                std::array::from_fn(|i| f((b[i] as f32 - a[i] as f32) * (ramp.opacity / 255.0)))
+            })
+            .collect();
+        let stop_bounds: Vec<Option<(v128, v128, v128)>> = (0..n_stops - 1)
+            .map(|idx| {
+                let (a, b) = (stops[idx], stops[idx + 1]);
+                (a < b).then(|| (f(a), f(b), f(1.0 / (b - a))))
+            })
+            .collect();
         let stop_uniform: Vec<Option<[u8; 4]>> =
             ramp.colors.iter().map(|c| raster::opaque_pixel(c.map(|b| b as f32 / 255.0 * ramp.opacity))).collect();
         let lo0 = f(stops[0]);
@@ -850,12 +881,8 @@ pub fn draw_color_relief_tile(
             // `last` first, then lane 0's interval).
             let mut interval = last;
             let in_interval = |idx: usize| -> Option<(v128, v128)> {
-                let (a, b) = (stops[idx], stops[idx + 1]);
-                if !(a < b) {
-                    return None;
-                }
-                let (av, bv) = (f32x4_splat(a), f32x4_splat(b));
-                u32x4_all_true(v128_and(f32x4_ge(el, av), f32x4_lt(el, bv))).then_some((av, f32x4_splat(b - a)))
+                let (av, bv, inv_span) = stop_bounds[idx]?;
+                u32x4_all_true(v128_and(f32x4_ge(el, av), f32x4_lt(el, bv))).then_some((av, inv_span))
             };
             let hit = in_interval(interval).or_else(|| {
                 let e0 = f32x4_extract_lane::<0>(el);
@@ -871,19 +898,12 @@ pub fn draw_color_relief_tile(
                 interval = l;
                 in_interval(l)
             });
-            if let Some((el_l, span)) = hit {
+            if let Some((el_l, inv_span)) = hit {
                 last = interval;
-                // Match `ColorRamp::lookup` rounding: `t = ((l + (el - el_l) / span + 0.5) / n) * n - 0.5`.
-                let l_f = f32x4_splat(interval as f32);
-                let x = f32x4_mul(f32x4_add(f32x4_add(l_f, f32x4_div(f32x4_sub(el, el_l), span)), half), inv_n);
-                let t = f32x4_sub(f32x4_mul(x, n_f), half);
-                let frac = f32x4_pmax(k.zero, f32x4_sub(t, l_f));
-                let inv_f = f32x4_sub(k.one, frac);
-                let a = &stop_colors[interval];
-                let b = &stop_colors[interval + 1];
-                let c = std::array::from_fn(|i| {
-                    f32x4_mul(f32x4_add(f32x4_mul(a[i], inv_f), f32x4_mul(b[i], frac)), op_over_255)
-                });
+                let frac = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(el, el_l), inv_span), k.zero), k.one);
+                let a = &stop_scaled[interval];
+                let d = &stop_diffs[interval];
+                let c = std::array::from_fn(|i| f32x4_add(a[i], f32x4_mul(d[i], frac)));
                 return x4::Shaded { c, draw: k.all_ones, uniform: None };
             }
             // Mixed stops across the 4 lanes: fall back to per-lane lookup.
@@ -913,12 +933,28 @@ pub fn draw_color_relief_tile(
             }
         }
     }
-    #[cfg(not(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    )))]
+    #[cfg(not(simd))]
     draw_quad(target, ctx, tile, mask, &mut shade);
+}
+
+/// How long a Mercator unit is on the ground along a tile's rows, relative to the equator.
+#[derive(Clone, Copy)]
+struct RowScale {
+    lut: &'static [f32; 513],
+    top: f64,
+    height: f64,
+}
+
+impl RowScale {
+    fn new(tile: crate::tile::TileId) -> Self {
+        let height = 0.5f64.powi(tile.z.into());
+        Self { lut: mercator_cos_lat_lut(), top: tile.y as f64 * height, height }
+    }
+
+    #[inline]
+    fn at(&self, v: f32) -> f32 {
+        mercator_cos_lat_with(self.lut, self.top + f64::from(v) * self.height)
+    }
 }
 
 /// Symmetric 512-interval LUT for `cos(mercator_lat(my)) = sech(π(1 - 2·my))`
@@ -982,12 +1018,8 @@ pub fn draw_direct_hillshade<'a>(
         let sw = (dem.dem.dim + 2) as f32;
         (tex, (sw - 2.0) / sw, 1.0 / sw)
     };
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
-    let simd_std = (params.method == 0).then(|| (simd::Standard::new(params, 0.0, 0.0, 1.0, 1.0), super::x4::K::new()));
+    #[cfg(simd)]
+    let simd_std = (params.method == 0).then(|| (simd::Standard::new(params, None, 1.0, 1.0), super::x4::K::new()));
     let local_turn = |row: usize,
                       col: usize,
                       p: [f64; 2],
@@ -1055,11 +1087,7 @@ pub fn draw_direct_hillshade<'a>(
             }
             dst.blend(row_base + c_idx, params.shade(deriv));
         };
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         if let Some((ref s4, ref k)) = simd_std {
             use crate::render::v128::*;
             while col + 4 <= inner_w {
@@ -1151,11 +1179,7 @@ pub fn draw_direct_color_relief<'a>(
     let globe = warp.is_globe();
     let mut row_world: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut cursor = TileCursor::<&'a Dem>::new();
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     let k_simd = super::x4::K::new();
     for row in 0..inner_h {
         let y = m + row;
@@ -1175,11 +1199,7 @@ pub fn draw_direct_color_relief<'a>(
             let t = v * dim + 2.0;
             dst.blend(row_base + c_idx, ramp.sample(dem, s, t));
         };
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         {
             use super::x4;
             use crate::render::v128::*;
@@ -1372,6 +1392,17 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn hillshade_rows_use_the_latitude_of_their_mercator_position() {
+        for (z, y) in [(0, 0), (1, 0), (1, 1), (3, 1), (14, 4000)] {
+            let scale = RowScale::new(crate::tile::TileId { z, x: 0, y });
+            for v in [0.0f32, 0.25, 0.5, 0.9, 1.0] {
+                let lat = crate::tile::mercator_lat((y as f64 + v as f64) / 2f64.powi(z.into()));
+                assert!((scale.at(v) as f64 - lat.to_radians().cos()).abs() < 1e-5, "{z}/{y} {v}");
             }
         }
     }

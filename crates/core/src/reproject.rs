@@ -920,11 +920,6 @@ impl Warp {
             // A strip of adjacent interior cells usually belongs to one tile.
             // Emit it once per row, keeping mixed cells on the exact path.
             let mut pending: Option<(usize, usize, u32)> = None;
-            let flush = |(left, right, id), emit: &mut dyn FnMut(usize, usize, usize, u32)| {
-                for j in 0..rows {
-                    emit(y + j, left, right, id);
-                }
-            };
             for i in o / GRID..(o + w).div_ceil(GRID) {
                 let k = row_cell * self.cols + i;
                 let x = (i * GRID).saturating_sub(o);
@@ -940,15 +935,35 @@ impl Warp {
                     }
                     let a = nodes[0];
                     let guard = 32.0 * f64::EPSILON * a[0].abs().max(a[1].abs()).max(1.0);
-                    let safe = nodes.iter().all(|p| {
-                        (p[0] - a[0]).abs() < 0.25 - guard
-                            && self.central_x.is_none_or(|c| (p[0] - c).abs() < 0.5 - guard)
-                            && (0..2).all(|q| {
-                                let delta = p[q] * n - (a[q] * n).floor();
-                                let eps = guard * n;
-                                delta > eps && delta < 1.0 - eps
+                    let eps = guard * n;
+                    let tx = (a[0] * n).floor();
+                    let ty = (a[1] * n).floor();
+                    let dx_lim = 0.25 - guard;
+                    let cx_lim = 0.5 - guard;
+                    let lo_x = tx + eps;
+                    let hi_x = tx + 1.0 - eps;
+                    let lo_y = ty + eps;
+                    let hi_y = ty + 1.0 - eps;
+                    let safe = self.central_x.is_none_or(|c| {
+                        (a[0] - c).abs() < cx_lim
+                            && (nodes[1][0] - c).abs() < cx_lim
+                            && (nodes[2][0] - c).abs() < cx_lim
+                            && (nodes[3][0] - c).abs() < cx_lim
+                    }) && {
+                        let ax = a[0] * n;
+                        let ay = a[1] * n;
+                        ax > lo_x
+                            && ax < hi_x
+                            && ay > lo_y
+                            && ay < hi_y
+                            && nodes[1..].iter().all(|p| {
+                                (p[0] - a[0]).abs() < dx_lim && {
+                                    let px = p[0] * n;
+                                    let py = p[1] * n;
+                                    px > lo_x && px < hi_x && py > lo_y && py < hi_y
+                                }
                             })
-                    });
+                    };
                     safe.then(|| lookup(a))
                 };
                 if let Some((_, end, id)) = &mut pending
@@ -958,8 +973,10 @@ impl Warp {
                     *end = right;
                     continue;
                 }
-                if let Some(run) = pending.take() {
-                    flush(run, &mut emit);
+                if let Some((left, right, id)) = pending.take() {
+                    for j in 0..rows {
+                        emit(y + j, left, right, id);
+                    }
                 }
                 if let Some(id) = common {
                     if id != u32::MAX {
@@ -986,8 +1003,10 @@ impl Warp {
                     }
                 }
             }
-            if let Some(run) = pending {
-                flush(run, &mut emit);
+            if let Some((left, right, id)) = pending {
+                for j in 0..rows {
+                    emit(y + j, left, right, id);
+                }
             }
             y += rows;
         }

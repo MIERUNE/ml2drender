@@ -93,9 +93,26 @@ fn round_down(v: f64) -> f32 {
     if f as f64 > v { f.next_down() } else { f }
 }
 
+const BOUNDS_CHUNK: usize = 64;
+
 impl Bounds {
     fn new(f: &GFeature) -> Self {
         Self([f.min_x, f.min_y, -f.max_x, -f.max_y].map(round_down))
+    }
+
+    #[inline]
+    fn union(self, other: Self) -> Self {
+        Self([
+            self.0[0].min(other.0[0]),
+            self.0[1].min(other.0[1]),
+            self.0[2].min(other.0[2]),
+            self.0[3].min(other.0[3]),
+        ])
+    }
+
+    #[inline]
+    fn touches(self, limit: [f32; 4]) -> bool {
+        (self.0[0] <= limit[0]) & (self.0[1] <= limit[1]) & (self.0[2] <= limit[2]) & (self.0[3] <= limit[3])
     }
 }
 
@@ -103,6 +120,7 @@ impl Bounds {
 pub struct GeoJsonIndex {
     features: Rc<Parts>,
     bounds: Rc<[Vec<Bounds>; 3]>,
+    chunks: Rc<[Vec<Bounds>; 3]>,
     options: Options,
     cluster: Option<Arc<crate::supercluster::ClusterIndex>>,
     // Only features with no center-world geometry need a separately retained ID.
@@ -294,8 +312,22 @@ impl GeoJsonIndex {
             }
             Arc::new(crate::supercluster::ClusterIndex::new(points, o))
         });
-        let bounds = Rc::new(std::array::from_fn(|i| features[i].iter().map(Bounds::new).collect()));
-        GeoJsonIndex { features: Rc::new(features), bounds, options, cluster, hidden: None, edits: None }
+        let bounds: [Vec<Bounds>; 3] = std::array::from_fn(|i| features[i].iter().map(Bounds::new).collect());
+        let chunks = Rc::new(std::array::from_fn(|i| {
+            bounds[i]
+                .chunks(BOUNDS_CHUNK)
+                .map(|chunk| chunk.iter().copied().reduce(Bounds::union).expect("nonempty chunk"))
+                .collect()
+        }));
+        GeoJsonIndex {
+            features: Rc::new(features),
+            bounds: Rc::new(bounds),
+            chunks,
+            options,
+            cluster,
+            hidden: None,
+            edits: None,
+        }
     }
 
     pub fn maxzoom(&self) -> u8 {
@@ -322,27 +354,65 @@ impl GeoJsonIndex {
             return layer;
         }
         let clip = TileClip::new(z, x, y, &self.options);
+        let mut scratch = ClipScratch::default();
         let mut features = Vec::new();
-        self.visit(&clip, |_, source| clip.emit(source, |f| features.push(f)));
+        self.visit(&clip, |_, source| clip.emit(source, &mut scratch, |f| features.push(f)));
         Layer { name: String::new(), extent: EXTENT as u32, features }
+    }
+
+    /// Visit an unchanged slice of `self.features[world]` starting at `start`, skipping whole
+    /// `BOUNDS_CHUNK` blocks whose union bounds lie outside `limit`.
+    fn visit_unchanged<F: FnMut(usize, &GFeature)>(
+        &self,
+        world: usize,
+        start: usize,
+        run: &[GFeature],
+        limit: [f32; 4],
+        f: &mut F,
+    ) {
+        let bounds = &self.bounds[world][start..start + run.len()];
+        let chunks = &self.chunks[world];
+        let mut pos = 0usize;
+        let len = run.len();
+        let rem = start % BOUNDS_CHUNK;
+        if rem != 0 {
+            let lead = (BOUNDS_CHUNK - rem).min(len);
+            if chunks[start / BOUNDS_CHUNK].touches(limit) {
+                for (source, &b) in run[..lead].iter().zip(&bounds[..lead]) {
+                    if b.touches(limit) {
+                        f(world, source);
+                    }
+                }
+            }
+            pos = lead;
+        }
+        while pos < len {
+            let end = (pos + BOUNDS_CHUNK).min(len);
+            if chunks[(start + pos) / BOUNDS_CHUNK].touches(limit) {
+                for (source, &b) in run[pos..end].iter().zip(&bounds[pos..end]) {
+                    if b.touches(limit) {
+                        f(world, source);
+                    }
+                }
+            }
+            pos = end;
+        }
     }
 
     /// Visit the features whose bounds may touch the tile, in drawing order.
     fn visit(&self, clip: &TileClip, mut f: impl FnMut(usize, &GFeature)) {
         let limit = [-clip.x1, -clip.y1, clip.x0, clip.y0].map(|v| -round_down(v));
-        let unchanged = |world: usize, start: usize, run: &[GFeature], f: &mut dyn FnMut(usize, &GFeature)| {
-            for (source, Bounds(b)) in run.iter().zip(&self.bounds[world][start..]) {
-                if (b[0] <= limit[0]) & (b[1] <= limit[1]) & (b[2] <= limit[2]) & (b[3] <= limit[3]) {
-                    f(world, source);
+        let Some(rows) = &self.edits else {
+            for (world, run) in self.features.iter().enumerate() {
+                if !run.is_empty() {
+                    self.visit_unchanged(world, 0, run, limit, &mut f);
                 }
             }
-        };
-        let Some(rows) = &self.edits else {
-            return self.features.iter().enumerate().for_each(|(world, run)| unchanged(world, 0, run, &mut f));
+            return;
         };
         for (world, start, run) in rows.runs(&self.features) {
             match start {
-                Some(start) => unchanged(world, start, run, &mut f),
+                Some(start) => self.visit_unchanged(world, start, run, limit, &mut f),
                 None => run.iter().for_each(|source| f(world, source)),
             }
         }
@@ -355,10 +425,11 @@ impl GeoJsonIndex {
     pub(crate) fn tile_with_rows(&self, z: u8, x: u32, y: u32) -> (Layer, Option<Vec<(u8, usize)>>) {
         if self.cluster.is_none() && !self.options.line_metrics && self.edits.is_some() {
             let clip = TileClip::new(z, x, y, &self.options);
+            let mut scratch = ClipScratch::default();
             let mut ordinals = Vec::new();
             let mut features = Vec::new();
             self.visit(&clip, |world, source| {
-                clip.emit(source, |f| {
+                clip.emit(source, &mut scratch, |f| {
                     features.push(f);
                     ordinals.push((world as u8, source.row));
                 });
@@ -390,6 +461,7 @@ impl GeoJsonIndex {
             return false;
         }
         let clip = TileClip::new(tile.z, tile.x, tile.y, &self.options);
+        let mut scratch = ClipScratch::default();
         let mut replacements: Vec<(usize, Feature)> = Vec::new();
         for &row in changed_rows {
             for world in 0..3usize {
@@ -398,7 +470,7 @@ impl GeoJsonIndex {
                 let end = start + ordinals[start..].partition_point(|&o| o == key);
                 let mut next = start;
                 for source in rows.row_features(world, row, &self.features) {
-                    clip.emit(source, |f| {
+                    clip.emit(source, &mut scratch, |f| {
                         replacements.push((next, f));
                         next += 1;
                     });
@@ -414,6 +486,12 @@ impl GeoJsonIndex {
         }
         true
     }
+}
+
+#[derive(Default)]
+struct ClipScratch {
+    pts: Vec<[i32; 2]>,
+    ring: Vec<[f64; 3]>,
 }
 
 struct TileClip {
@@ -440,28 +518,70 @@ impl TileClip {
     }
 
     // Only measured lines emit more than one feature per clipped geometry.
-    fn emit(&self, source: &GFeature, mut emit: impl FnMut(Feature)) {
-        if source.max_y < self.y0 || source.min_y >= self.y1 {
+    fn emit(&self, source: &GFeature, scratch: &mut ClipScratch, mut emit: impl FnMut(Feature)) {
+        if let Geom::Point([px, py]) = source.geom {
+            if px >= self.x0 && px < self.x1 && py >= self.y0 && py < self.y1 {
+                let p = [
+                    (EXTENT * (px * self.z2 - self.x as f64)).round() as i32,
+                    (EXTENT * (py * self.z2 - self.y as f64)).round() as i32,
+                ];
+                emit(Feature {
+                    id: source.id.clone().map(Into::into),
+                    ty: GeomType::Point,
+                    properties: Properties::Object(source.props.clone()),
+                    geometry: Geometry::Point(p),
+                });
+            }
             return;
         }
-        let Some(horizontal) = clip(source, self.x0, self.x1, Axis::X, self.line_metrics) else { return };
-        let Some(f) = clip(&horizontal, self.y0, self.y1, Axis::Y, self.line_metrics) else { return };
+        if source.max_x < self.x0 || source.min_x >= self.x1 || source.max_y < self.y0 || source.min_y >= self.y1 {
+            return;
+        }
+        let f: Cow<'_, GFeature> =
+            if source.min_x >= self.x0 && source.max_x < self.x1 && source.min_y >= self.y0 && source.max_y < self.y1 {
+                Cow::Borrowed(source)
+            } else {
+                let Some(horizontal) = clip(source, self.x0, self.x1, Axis::X, self.line_metrics) else { return };
+                match clip(&horizontal, self.y0, self.y1, Axis::Y, self.line_metrics) {
+                    Some(Cow::Borrowed(_)) => horizontal,
+                    Some(Cow::Owned(owned)) => Cow::Owned(owned),
+                    None => return,
+                }
+            };
 
         let Self { x, y, z2, tolerance, sq, .. } = *self;
         let tp = |p: &[f64; 3]| -> [i32; 2] {
             [(EXTENT * (p[0] * z2 - x as f64)).round() as i32, (EXTENT * (p[1] * z2 - y as f64)).round() as i32]
         };
-        let add_line = |out: &mut crate::mvt::PathBuilder, s: &Slice, is_polygon: bool, is_outer: bool| {
+        let add_line = |out: &mut crate::mvt::PathBuilder,
+                        scratch: &mut ClipScratch,
+                        s: &Slice,
+                        is_polygon: bool,
+                        is_outer: bool| {
             if tolerance > 0.0 && s.size < if is_polygon { sq } else { tolerance } {
                 return;
             }
-            let points = s.points.iter().filter(|p| tolerance == 0.0 || p[2] > sq);
+            if tolerance == 0.0 {
+                if is_polygon {
+                    if needs_rewind(&s.points, is_outer) {
+                        out.push(s.points.iter().rev().map(tp));
+                    } else {
+                        out.push(s.points.iter().map(tp));
+                    }
+                } else {
+                    out.push(s.points.iter().map(tp));
+                }
+                return;
+            }
             if is_polygon {
-                let mut ring: Vec<_> = points.copied().collect();
-                rewind(&mut ring, is_outer);
-                out.push(ring.iter().map(tp));
+                scratch.ring.clear();
+                scratch.ring.extend(s.points.iter().filter(|p| p[2] > sq).copied());
+                rewind(&mut scratch.ring, is_outer);
+                out.push(scratch.ring.iter().map(tp));
             } else {
-                out.push(points.map(tp));
+                scratch.pts.clear();
+                scratch.pts.extend(s.points.iter().filter(|p| p[2] > sq).map(tp));
+                out.push(scratch.pts.iter().copied());
             }
         };
         let (ty, geometry) = match &f.geom {
@@ -474,11 +594,12 @@ impl TileClip {
             Geom::Lines(lines) if self.line_metrics => {
                 for l in lines {
                     let mut g = crate::mvt::PathBuilder::default();
-                    add_line(&mut g, l, false, false);
-                    let g = g.finish();
+                    add_line(&mut g, scratch, l, false, false);
+                    let mut g = g.finish();
                     if g.is_empty() {
                         continue;
                     }
+                    g.line_length = l.size * self.z2 * EXTENT;
                     let mut props = (*f.props).clone();
                     // At zero tolerance a repeated point can survive simplification.
                     let (start, end) = if l.size == 0.0 { (0.0, 0.0) } else { (l.start / l.size, l.end / l.size) };
@@ -496,7 +617,7 @@ impl TileClip {
             Geom::Lines(lines) => {
                 let mut g = crate::mvt::PathBuilder::default();
                 for l in lines {
-                    add_line(&mut g, l, false, false);
+                    add_line(&mut g, scratch, l, false, false);
                 }
                 (GeomType::LineString, Geometry::Ready(g.finish()))
             }
@@ -504,7 +625,7 @@ impl TileClip {
                 let mut g = crate::mvt::PathBuilder::default();
                 for poly in polys {
                     for (i, r) in poly.iter().enumerate() {
-                        add_line(&mut g, r, true, i == 0);
+                        add_line(&mut g, scratch, r, true, i == 0);
                     }
                 }
                 (GeomType::Polygon, Geometry::Ready(g.finish()))
@@ -522,7 +643,7 @@ impl TileClip {
     }
 }
 
-fn rewind(ring: &mut [[f64; 3]], clockwise: bool) {
+fn needs_rewind(ring: &[[f64; 3]], clockwise: bool) -> bool {
     let len = ring.len();
     let mut area = 0.0;
     let mut j = len.wrapping_sub(1);
@@ -530,7 +651,11 @@ fn rewind(ring: &mut [[f64; 3]], clockwise: bool) {
         area += (ring[i][0] - ring[j][0]) * (ring[i][1] + ring[j][1]);
         j = i;
     }
-    if (area > 0.0) == clockwise {
+    (area > 0.0) == clockwise
+}
+
+fn rewind(ring: &mut [[f64; 3]], clockwise: bool) {
+    if needs_rewind(ring, clockwise) {
         ring.reverse();
     }
 }
@@ -921,5 +1046,60 @@ mod tests {
         let tile = index.tile(0, 0, 0);
         let ids: Vec<_> = tile.features.iter().map(|f| f.id.as_ref().unwrap().wire_id().unwrap()).collect();
         assert_eq!(ids, [0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn chunked_visit_and_fast_paths_handle_multi_chunk_and_edits() {
+        // 150 features span 3 chunks (64 + 64 + 22); mix points, interior/clipped lines, and CW/CCW polygons.
+        let mut features = Vec::new();
+        for i in 0..150usize {
+            let lng = -160.0 + (i as f64) * 2.0;
+            let lat = -40.0 + ((i % 20) as f64) * 4.0;
+            let geom = match i % 3 {
+                0 => json!({"type": "Point", "coordinates": [lng, lat]}),
+                1 => {
+                    json!({"type": "LineString", "coordinates": [[lng, lat], [lng + 0.5, lat + 0.25], [lng + 1.0, lat]]})
+                }
+                _ => {
+                    let ring = if i % 6 == 2 {
+                        vec![[lng, lat], [lng + 0.8, lat], [lng + 0.8, lat + 0.8], [lng, lat + 0.8], [lng, lat]]
+                    } else {
+                        vec![[lng, lat], [lng, lat + 0.8], [lng + 0.8, lat + 0.8], [lng + 0.8, lat], [lng, lat]]
+                    };
+                    json!({"type": "Polygon", "coordinates": [ring]})
+                }
+            };
+            features.push(json!({"type": "Feature", "id": i, "properties": {}, "geometry": geom}));
+        }
+        let data = json!({"type": "FeatureCollection", "features": features});
+        for tolerance in [0.0, 3.75] {
+            let mut index = geojson_index(&data, &json!({"maxzoom": 4, "tolerance": tolerance, "buffer": 128}));
+            // Check both unedited and mid-chunk edited visits across multiple tiles and zooms.
+            for &(z, x, y) in &[(2, 0, 1), (2, 1, 1), (2, 2, 2), (4, 4, 8)] {
+                let tile = index.tile(z, x, y);
+                let clip = TileClip::new(z, x, y, &index.options);
+                let mut scratch = ClipScratch::default();
+                let mut expected = Vec::new();
+                for f in index.features.iter().flatten() {
+                    clip.emit(f, &mut scratch, |out| expected.push(out));
+                }
+                assert_eq!(tile.features.len(), expected.len());
+                for (a, b) in tile.features.iter().zip(&expected) {
+                    assert_eq!(
+                        a.id.as_ref().and_then(crate::mvt::FeatureId::wire_id),
+                        b.id.as_ref().and_then(crate::mvt::FeatureId::wire_id)
+                    );
+                    assert_eq!(a.ty, b.ty);
+                    assert_eq!(a.geometry.to_vec(), b.geometry.to_vec());
+                }
+            }
+            // Edit a row mid-chunk (row 70) so visit_unchanged exercises leading unaligned slice.
+            index.enable_updates(&data);
+            let moved = json!({"type": "Feature", "id": 70, "properties": {}, "geometry": {"type": "Point", "coordinates": [-10.0, 10.0]}});
+            let update = index.prepare_update(&[moved], &[]).unwrap();
+            index.commit_update(update);
+            let tile = index.tile(2, 1, 1);
+            assert!(tile.features.iter().any(|f| f.id.as_ref().and_then(crate::mvt::FeatureId::wire_id) == Some(70)));
+        }
     }
 }

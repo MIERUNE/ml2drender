@@ -20,9 +20,10 @@ impl DashEntry {
 }
 
 /// One line-atlas entry (`LineAtlas.addDash`): a signed-distance row (or 2n+1 rows for
-/// round caps) of `LINE_ATLAS_WIDTH` texels, values offset by 128.
+/// round caps) of `LINE_ATLAS_WIDTH` texels (plus a wrapped copy of texel 0 at index
+/// `LINE_ATLAS_WIDTH` for branchless adjacent loads), values offset by 128.
 pub(in crate::render) struct Dash {
-    pub(super) rows: Vec<[u8; LINE_ATLAS_WIDTH]>,
+    pub(super) rows: Vec<[u8; LINE_ATLAS_WIDTH + 1]>,
     pub(super) n: usize,
     full: bool,
     /// Sum of the dasharray, in line widths.
@@ -60,7 +61,7 @@ pub(super) fn make_dash(dasharray: &[f64], round: bool) -> Dash {
     let n = if round { 7 } else { 0 };
     let length: f64 = dasharray.iter().sum();
     let w = LINE_ATLAS_WIDTH;
-    let mut rows = vec![[0u8; LINE_ATLAS_WIDTH]; 2 * n + 1];
+    let mut rows = vec![[0u8; LINE_ATLAS_WIDTH + 1]; 2 * n + 1];
     if length != 0.0 && !dasharray.is_empty() {
         let stretch = w as f64 / length;
         let mut ranges = dash_ranges(dasharray, stretch);
@@ -71,7 +72,7 @@ pub(super) fn make_dash(dasharray: &[f64], round: bool) -> Dash {
                 let row = &mut rows[(n as i64 + y) as usize];
                 let dist_middle = y as f64 / n as f64 * (half + 1.0);
                 let mut ci = 0;
-                for (x, out) in row.iter_mut().enumerate() {
+                for (x, out) in row[..w].iter_mut().enumerate() {
                     let x = x as f64;
                     if x / ranges[ci].right > 1.0 && ci + 1 < ranges.len() {
                         ci += 1;
@@ -86,6 +87,7 @@ pub(super) fn make_dash(dasharray: &[f64], round: bool) -> Dash {
                     };
                     *out = clamp(sd + 128.0);
                 }
+                row[w] = row[0];
             }
         } else {
             // Merge adjacent runs exposed by removing zero-length dashes or gaps.
@@ -106,7 +108,7 @@ pub(super) fn make_dash(dasharray: &[f64], round: bool) -> Dash {
                 ranges[last_i].right = lr;
             }
             let mut ci = 0;
-            for (x, out) in rows[0].iter_mut().enumerate() {
+            for (x, out) in rows[0][..w].iter_mut().enumerate() {
                 let x = x as f64;
                 if x / ranges[ci].right > 1.0 && ci + 1 < ranges.len() {
                     ci += 1;
@@ -115,10 +117,11 @@ pub(super) fn make_dash(dasharray: &[f64], round: bool) -> Dash {
                 let min_dist = (x - r.left).abs().min((x - r.right).abs());
                 *out = clamp(if r.is_dash { min_dist } else { -min_dist } + 128.0);
             }
+            rows[0][w] = rows[0][0];
         }
     }
     // Removing zero-length gaps can leave a single continuous dash, e.g. [2, 0].
-    let full = !round && rows[0].iter().all(|&v| v == 255);
+    let full = !round && rows[0][..w].iter().all(|&v| v == 255);
     Dash { rows, n, full, length }
 }
 
@@ -138,20 +141,136 @@ impl Dash {
         self.n == 0
     }
 
-    /// Flat-cap (`n == 0`) coverage with hoisted smoothstep edge `e0 = 0.5 - gamma`
-    /// and reciprocal `inv_span = 1.0 / (2.0 * gamma)`.
+    /// Flat-cap (`n == 0`) coverage with hoisted 0..255-scaled smoothstep edge
+    /// `e0_255 = (0.5 - gamma) * 255.0` and `inv_span_255 = 1.0 / (2.0 * gamma * 255.0)`.
     #[inline]
-    pub(super) fn coverage_flat(&self, phase: f32, e0: f32, inv_span: f32) -> f32 {
-        let w = LINE_ATLAS_WIDTH as f32;
-        let tx = phase * w - 0.5;
+    pub(super) fn coverage_flat(&self, phase: f32, e0_255: f32, inv_span_255: f32) -> f32 {
+        let tx = phase * LINE_ATLAS_WIDTH as f32 - 0.5;
         let x0 = tx.floor();
         let fx = tx - x0;
         let a = ((x0 as i64) & (LINE_ATLAS_WIDTH as i64 - 1)) as usize;
-        let b = (a + 1) & (LINE_ATLAS_WIDTH - 1);
         let row = &self.rows[0];
-        let sdf = (row[a] as f32 * (1.0 - fx) + row[b] as f32 * fx) / 255.0;
-        let t = ((sdf - e0) * inv_span).clamp(0.0, 1.0);
+        let va = row[a] as f32;
+        let sdf255 = va + (row[a + 1] as f32 - va) * fx;
+        let t = ((sdf255 - e0_255) * inv_span_255).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Round-cap (`n > 0`) coverage with hoisted 0..255-scaled smoothstep edge.
+    #[inline]
+    pub(super) fn coverage_round(&self, phase: f32, across: f32, e0_255: f32, inv_span_255: f32) -> f32 {
+        let tx = phase * LINE_ATLAS_WIDTH as f32 - 0.5;
+        let x0 = tx.floor();
+        let fx = tx - x0;
+        let a = ((x0 as i64) & (LINE_ATLAS_WIDTH as i64 - 1)) as usize;
+        let rows = self.rows.as_slice();
+        let max_y = rows.len() - 1;
+        let r = (self.n as f32 * (1.0 - across)).clamp(0.0, max_y as f32);
+        let y0 = (r as usize).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let fy = r - y0 as f32;
+        let r0 = &rows[y0];
+        let r1 = &rows[y1];
+        let t0 = r0[a] as f32;
+        let top = t0 + (r0[a + 1] as f32 - t0) * fx;
+        let b0 = r1[a] as f32;
+        let bot = b0 + (r1[a + 1] as f32 - b0) * fx;
+        let sdf255 = top + (bot - top) * fy;
+        let t = ((sdf255 - e0_255) * inv_span_255).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Four-lane flat-cap (`n == 0`) coverage for `|phase| < 4e6` (so `x0` fits in `i32`).
+    #[cfg(simd)]
+    #[inline]
+    pub(super) fn coverage_flat4(
+        &self,
+        phase: crate::render::v128::v128,
+        e0_255: crate::render::v128::v128,
+        inv_span_255: crate::render::v128::v128,
+    ) -> crate::render::v128::v128 {
+        use crate::render::v128::*;
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let tx = f32x4_sub(f32x4_mul(phase, f32x4_splat(LINE_ATLAS_WIDTH as f32)), f32x4_splat(0.5));
+        let x0 = f32x4_floor(tx);
+        let fx = f32x4_sub(tx, x0);
+        let idx = v128_and(i32x4_trunc_sat_f32x4(x0), u32x4_splat((LINE_ATLAS_WIDTH - 1) as u32));
+        let a0 = u32x4_extract_lane::<0>(idx) as usize;
+        let a1 = u32x4_extract_lane::<1>(idx) as usize;
+        let a2 = u32x4_extract_lane::<2>(idx) as usize;
+        let a3 = u32x4_extract_lane::<3>(idx) as usize;
+        let row = &self.rows[0];
+        let pairs = u32x4(
+            u16::from_le_bytes([row[a0], row[a0 + 1]]) as u32,
+            u16::from_le_bytes([row[a1], row[a1 + 1]]) as u32,
+            u16::from_le_bytes([row[a2], row[a2 + 1]]) as u32,
+            u16::from_le_bytes([row[a3], row[a3 + 1]]) as u32,
+        );
+        let va = f32x4_convert_u32x4(v128_and(pairs, u32x4_splat(0xff)));
+        let vb = f32x4_convert_u32x4(u32x4_shr(pairs, 8));
+        let sdf255 = f32x4_add(va, f32x4_mul(f32x4_sub(vb, va), fx));
+        let t = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(sdf255, e0_255), inv_span_255), zero), one);
+        f32x4_mul(f32x4_mul(t, t), f32x4_sub(f32x4_splat(3.0), f32x4_mul(f32x4_splat(2.0), t)))
+    }
+
+    /// Four-lane round-cap (`n > 0`) coverage for `|phase| < 4e6`.
+    #[cfg(simd)]
+    #[inline]
+    pub(super) fn coverage_round4(
+        &self,
+        phase: crate::render::v128::v128,
+        across: crate::render::v128::v128,
+        e0_255: crate::render::v128::v128,
+        inv_span_255: crate::render::v128::v128,
+    ) -> crate::render::v128::v128 {
+        use crate::render::v128::*;
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let tx = f32x4_sub(f32x4_mul(phase, f32x4_splat(LINE_ATLAS_WIDTH as f32)), f32x4_splat(0.5));
+        let x0 = f32x4_floor(tx);
+        let fx = f32x4_sub(tx, x0);
+        let idx = v128_and(i32x4_trunc_sat_f32x4(x0), u32x4_splat((LINE_ATLAS_WIDTH - 1) as u32));
+        let a = [
+            u32x4_extract_lane::<0>(idx) as usize,
+            u32x4_extract_lane::<1>(idx) as usize,
+            u32x4_extract_lane::<2>(idx) as usize,
+            u32x4_extract_lane::<3>(idx) as usize,
+        ];
+        let rows = self.rows.as_slice();
+        let max_y = rows.len() - 1;
+        let r = f32x4_pmin(
+            f32x4_pmax(f32x4_mul(f32x4_splat(self.n as f32), f32x4_sub(one, across)), zero),
+            f32x4_splat(max_y as f32),
+        );
+        let y0_i = u32x4_trunc_sat_f32x4(r);
+        let fy = f32x4_sub(r, f32x4_convert_u32x4(y0_i));
+        let y0 = [
+            (u32x4_extract_lane::<0>(y0_i) as usize).min(max_y),
+            (u32x4_extract_lane::<1>(y0_i) as usize).min(max_y),
+            (u32x4_extract_lane::<2>(y0_i) as usize).min(max_y),
+            (u32x4_extract_lane::<3>(y0_i) as usize).min(max_y),
+        ];
+        let mut packed = [0u32; 4];
+        for k in 0..4 {
+            let ak = a[k];
+            let r0 = &rows[y0[k]];
+            let r1 = &rows[(y0[k] + 1).min(max_y)];
+            let top = u16::from_le_bytes([r0[ak], r0[ak + 1]]) as u32;
+            let bot = u16::from_le_bytes([r1[ak], r1[ak + 1]]) as u32;
+            packed[k] = top | (bot << 16);
+        }
+        let w = u32x4(packed[0], packed[1], packed[2], packed[3]);
+        let mask8 = u32x4_splat(0xff);
+        let t0 = f32x4_convert_u32x4(v128_and(w, mask8));
+        let t1 = f32x4_convert_u32x4(v128_and(u32x4_shr(w, 8), mask8));
+        let b0 = f32x4_convert_u32x4(v128_and(u32x4_shr(w, 16), mask8));
+        let b1 = f32x4_convert_u32x4(u32x4_shr(w, 24));
+        let top = f32x4_add(t0, f32x4_mul(f32x4_sub(t1, t0), fx));
+        let bot = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
+        let sdf255 = f32x4_add(top, f32x4_mul(f32x4_sub(bot, top), fy));
+        let t = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(sdf255, e0_255), inv_span_255), zero), one);
+        f32x4_mul(f32x4_mul(t, t), f32x4_sub(f32x4_splat(3.0), f32x4_mul(f32x4_splat(2.0), t)))
     }
 
     /// Bilinear `REPEAT` sample at texture x `u` (0..1 per period) and row offset `r` in
@@ -162,11 +281,11 @@ impl Dash {
         let tx = u * w - 0.5;
         let x0 = tx.floor();
         let fx = tx - x0;
-        let a = (x0 as i64).rem_euclid(LINE_ATLAS_WIDTH as i64) as usize;
-        // Wrap the next texel in integer space. If x0 is too large for f32 to represent
-        // x0 + 1 exactly, tx has no fractional bits and the second texel has zero weight.
-        let b = (a + 1) % LINE_ATLAS_WIDTH;
-        let row = |y: usize| self.rows[y][a] as f32 * (1.0 - fx) + self.rows[y][b] as f32 * fx;
+        let a = ((x0 as i64) & (LINE_ATLAS_WIDTH as i64 - 1)) as usize;
+        let row = |y: usize| {
+            let r = &self.rows[y];
+            r[a] as f32 * (1.0 - fx) + r[a + 1] as f32 * fx
+        };
         // Branch on the atlas shape, which is constant across the stroke. A round cap
         // can hit row zero too, but testing its coordinate would branch per pixel.
         if self.n == 0 && !r.is_nan() {

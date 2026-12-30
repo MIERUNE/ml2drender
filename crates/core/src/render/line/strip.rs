@@ -127,12 +127,13 @@ fn near_tile([x, y]: P) -> bool {
 struct DashStrip<'a> {
     mask: Option<&'a Mask>,
     dash: &'a Dash,
-    gamma: f32,
-    e0: f32,
-    inv_span: f32,
+    e0_255: f32,
+    inv_span_255: f32,
     outset: f32,
     inset_m_blur: f32,
     inv_blur: f32,
+    #[cfg(simd)]
+    c4: [crate::render::v128::v128; 4],
     opaque: Option<[u8; 4]>,
     blender: Blender,
     pending: Option<([usize; 3], [P; 3], [[f32; 2]; 3])>,
@@ -151,12 +152,13 @@ impl<'a> DashStrip<'a> {
         Some(Self {
             mask,
             dash,
-            gamma,
-            e0: 0.5 - gamma,
-            inv_span: 1.0 / span,
+            e0_255: (0.5 - gamma) * 255.0,
+            inv_span_255: 1.0 / (span * 255.0),
             outset,
             inset_m_blur: inset - blur,
             inv_blur: 1.0 / blur,
+            #[cfg(simd)]
+            c4: c.map(|v| crate::render::v128::f32x4_splat(crate::render::v128::hoist(v))),
             opaque: raster::opaque_pixel(c),
             blender: Blender::new(c),
             pending: None,
@@ -232,19 +234,30 @@ impl<'a> DashStrip<'a> {
         let inv_blur = self.inv_blur;
         let dash = self.dash;
         let flat = dash.is_flat();
-        let gamma = self.gamma;
-        let e0 = self.e0;
-        let inv_span = self.inv_span;
+        let e0_255 = self.e0_255;
+        let inv_span_255 = self.inv_span_255;
         let opaque = self.opaque;
         let blender = &self.blender;
         let (row0, row1) = (plane.row[0], plane.row[1]);
         let (gx0, gx1) = (plane.gx[0], plane.gx[1]);
         let p0x = plane.p0x;
-        let const_cov = (flat && gx1 == 0.0).then(|| dash.coverage_flat(row1 as f32, e0, inv_span));
+        let const_cov = (flat && gx1 == 0.0).then(|| dash.coverage_flat(row1 as f32, e0_255, inv_span_255));
         if const_cov == Some(0.0) {
             return;
         }
-        for x in xs {
+        let x = xs.start;
+        #[cfg(simd)]
+        let x = if mask.is_none() && xs.end - x >= 4 {
+            let safe_phase = const_cov.is_some() || {
+                let p_start = row1 + gx1 * (x as f64 + 0.5 - p0x);
+                let p_end = row1 + gx1 * ((xs.end - 1) as f64 + 0.5 - p0x);
+                p_start.abs() < 4_000_000.0 && p_end.abs() < 4_000_000.0
+            };
+            if safe_phase { self.span4(target, row_base, x, xs.end, plane, const_cov) } else { x }
+        } else {
+            x
+        };
+        for x in x..xs.end {
             let i = row_base + x;
             if (cull && target.occ[i] > layer) || mask.is_some_and(|m| !m.get(x, y)) {
                 continue;
@@ -260,7 +273,11 @@ impl<'a> DashStrip<'a> {
                 Some(c) => c,
                 None => {
                     let tex_x = (row1 + gx1 * dx) as f32;
-                    if flat { dash.coverage_flat(tex_x, e0, inv_span) } else { dash.coverage(tex_x, up, gamma) }
+                    if flat {
+                        dash.coverage_flat(tex_x, e0_255, inv_span_255)
+                    } else {
+                        dash.coverage_round(tex_x, up, e0_255, inv_span_255)
+                    }
                 }
             };
             if cov <= 0.0 {
@@ -275,6 +292,107 @@ impl<'a> DashStrip<'a> {
                 target.px[i] = blender.blend(target.px[i], alpha);
             }
         }
+    }
+
+    #[cfg(simd)]
+    fn span4(
+        &self,
+        target: &mut Target,
+        row_base: usize,
+        mut x: usize,
+        end: usize,
+        plane: raster::RowPlane<2>,
+        const_cov: Option<f32>,
+    ) -> usize {
+        use crate::render::v128::*;
+        use crate::render::x4;
+        let cull = target.cull;
+        let layer_v = u32x4_splat(target.layer as u32);
+        let all_ones = u32x4_splat(u32::MAX);
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let outset_v = f32x4_splat(self.outset);
+        let inset_m_blur_v = f32x4_splat(self.inset_m_blur);
+        let inv_blur_v = f32x4_splat(self.inv_blur);
+        let e0_v = f32x4_splat(self.e0_255);
+        let inv_span_v = f32x4_splat(self.inv_span_255);
+        #[allow(clippy::redundant_closure)]
+        let const_cov_v = const_cov.map(|v| f32x4_splat(v));
+        let dx0 = x as f64 + 0.5 - plane.p0x;
+        let (r0, g0) = (plane.row[0], plane.gx[0]);
+        let (r1, g1) = (plane.row[1], plane.gx[1]);
+        let mut up_lo = f64x2(r0 + g0 * dx0, r0 + g0 * (dx0 + 1.0));
+        let mut up_hi = f64x2(r0 + g0 * (dx0 + 2.0), r0 + g0 * (dx0 + 3.0));
+        let up_step = f64x2_splat(4.0 * g0);
+        let mut tx_lo = f64x2(r1 + g1 * dx0, r1 + g1 * (dx0 + 1.0));
+        let mut tx_hi = f64x2(r1 + g1 * (dx0 + 2.0), r1 + g1 * (dx0 + 3.0));
+        let tx_step = f64x2_splat(4.0 * g1);
+        let dash = self.dash;
+        let flat = dash.is_flat();
+        let opaque = self.opaque;
+        let c4 = self.c4;
+
+        while x + 4 <= end {
+            let i = row_base + x;
+            let cur_up_lo = up_lo;
+            let cur_up_hi = up_hi;
+            let cur_tx_lo = tx_lo;
+            let cur_tx_hi = tx_hi;
+            up_lo = f64x2_add(up_lo, up_step);
+            up_hi = f64x2_add(up_hi, up_step);
+            tx_lo = f64x2_add(tx_lo, tx_step);
+            tx_hi = f64x2_add(tx_hi, tx_step);
+            x += 4;
+            let keep = if cull {
+                let k = u32x4_le(x4::occlusion4(target, i), layer_v);
+                if !v128_any_true(k) {
+                    continue;
+                }
+                k
+            } else {
+                all_ones
+            };
+            let cur_up =
+                u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(cur_up_lo), f32x4_demote_f64x2_zero(cur_up_hi));
+            let d = f32x4_mul(f32x4_abs(cur_up), outset_v);
+            let edge_alpha = f32x4_pmin(
+                f32x4_pmax(
+                    f32x4_mul(f32x4_pmin(f32x4_sub(d, inset_m_blur_v), f32x4_sub(outset_v, d)), inv_blur_v),
+                    zero,
+                ),
+                one,
+            );
+            let draw = v128_and(keep, f32x4_gt(edge_alpha, zero));
+            if !v128_any_true(draw) {
+                continue;
+            }
+            let cov = match const_cov_v {
+                Some(cc) => cc,
+                None => {
+                    let tex_x = u32x4_shuffle::<0, 1, 4, 5>(
+                        f32x4_demote_f64x2_zero(cur_tx_lo),
+                        f32x4_demote_f64x2_zero(cur_tx_hi),
+                    );
+                    if flat {
+                        dash.coverage_flat4(tex_x, e0_v, inv_span_v)
+                    } else {
+                        dash.coverage_round4(tex_x, cur_up, e0_v, inv_span_v)
+                    }
+                }
+            };
+            let alpha = f32x4_mul(edge_alpha, cov);
+            let draw = v128_and(draw, f32x4_gt(alpha, zero));
+            if v128_any_true(draw) {
+                if let Some(solid) = opaque
+                    && u32x4_all_true(v128_and(draw, f32x4_ge(alpha, one)))
+                {
+                    target.px[i..i + 4].fill(solid);
+                } else {
+                    x4::blend(target, i, c4.map(|ch| f32x4_mul(ch, alpha)), draw);
+                }
+            }
+        }
+        x
     }
 }
 
@@ -375,6 +493,8 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             broken.extend(points.windows(2).map(|w| bent(to_screen, w[0].0, w[1].0, w[0].1, w[1].1, BENT_MIN)));
         }
         let scratch = &*scratch;
+        // A part far along a `lineMetrics` line leaves too few bits of f32 for the position in a repeat.
+        let repeats = b.vertices.first().map_or(0.0, |v| (v.linesofar * texture.scale_x).floor());
         self.fill(
             target,
             &stroke,
@@ -385,7 +505,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
                 let x = if has_along {
                     scratch.along[scratch.point_of[i] as usize]
                 } else {
-                    b.vertices[i].linesofar * texture.scale_x
+                    b.vertices[i].linesofar * texture.scale_x - repeats
                 };
                 (x - if has_dash_shift { scratch.dash_shift[i] } else { 0.0 }) as f32
             },

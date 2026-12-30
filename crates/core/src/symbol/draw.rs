@@ -2,6 +2,7 @@
 //! `symbol_text_and_icon` shaders): glyph and icon quads rasterized with the GL rules.
 
 mod debug;
+mod icon;
 mod sdf;
 
 pub use debug::draw_collision_debug;
@@ -389,6 +390,9 @@ fn collect_pass_items(
                 }
             }
         }
+        if !along_line {
+            items.reserve(owner.iter().filter(|&&o| o != 0).count());
+        }
         // `updateLineLabels`: in symbol order, a horizontal label too steep for its line hands
         // over to the vertical one that follows it.
         let mut line_positions: Vec<Option<Vec<(P, f64)>>> = vec![None; if along_line { symbols.len() } else { 0 }];
@@ -728,11 +732,7 @@ fn draw_pass(
 
     // For animated symbols, find blocks touched by both directions
     // before shading. Most quads can still use the normal SIMD path.
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     let k = crate::render::x4::K::new();
     loop {
         let survey = fades.as_ref().is_some_and(|f| f.survey);
@@ -791,11 +791,7 @@ fn draw_pass(
                         is_offset,
                         screen_scale,
                         &m,
-                        #[cfg(any(
-                            all(target_arch = "wasm32", target_feature = "simd128"),
-                            target_arch = "x86_64",
-                            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                        ))]
+                        #[cfg(simd)]
                         &k,
                     );
                 }
@@ -945,12 +941,7 @@ fn draw_symbol(
     is_offset: bool,
     screen_scale: P,
     m: &Mode,
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
-    k: &crate::render::x4::K,
+    #[cfg(simd)] k: &crate::render::x4::K,
 ) {
     let t = ctx.transform;
     let dpr = t.pixel_ratio;
@@ -1067,6 +1058,15 @@ fn draw_symbol(
             false
         };
         let rect = patch.rect;
+        // Fast direct blit for axis-aligned non-SDF color icons (no triangle split, hoisted UV).
+        if !crossfade
+            && globe_pitched.is_none()
+            && let Tex::Image(img) = &q.tex
+            && !img.sdf
+            && icon::draw_axis_aligned_icon(target, img, &pts, rect, m.filter, paint.opacity * item.opacity)
+        {
+            continue;
+        }
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
         // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
         if !crossfade
@@ -1088,11 +1088,7 @@ fn draw_symbol(
                     rect,
                     params,
                     m,
-                    #[cfg(any(
-                        all(target_arch = "wasm32", target_feature = "simd128"),
-                        target_arch = "x86_64",
-                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                    ))]
+                    #[cfg(simd)]
                     k,
                 );
                 continue;

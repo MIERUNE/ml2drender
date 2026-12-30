@@ -9,8 +9,9 @@ mod scan;
 
 use std::ops::Range;
 
-#[cfg(test)]
+#[cfg(any(test, not(simd)))]
 pub use blend::round;
+#[cfg(any(test, simd))]
 pub(super) use blend::unpremultiply;
 use blend::unpremultiply_slice;
 pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
@@ -228,11 +229,7 @@ impl Target {
                 return;
             }
             cfg_select! {
-                any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ) => {
+                simd => {
                     if xs.len() >= 4 {
                         let pixels = &mut self.px[start..end];
                         let occ = self.cull.then(|| (&self.occ[start..end], self.layer));
@@ -261,11 +258,7 @@ impl Target {
         if self.cull {
             let depth = &self.occ[range];
             cfg_select! {
-                any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ) => {
+                simd => {
                     if pixels.len() >= 16 {
                         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                             super::simd::replace_run(simd, pixels, depth, self.layer, px));
@@ -301,11 +294,7 @@ impl Target {
 
         let depth = &mut self.occ[range.clone()];
         cfg_select! {
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ) => {
+            simd => {
                 if pixels.len() >= 16 && self.opaque.is_empty() {
                     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                         super::simd::cover_run(simd, pixels, depth, layer, px));

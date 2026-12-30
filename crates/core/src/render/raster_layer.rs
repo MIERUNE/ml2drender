@@ -246,11 +246,7 @@ pub fn draw_quad(
                 Some(params.shade(texel, neutral))
             }
         };
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         {
             let shade4 = simd::Shade::new(params, neutral);
             let mut run4 = |t: &[crate::render::v128::v128; 2], k: &super::x4::K| {
@@ -272,11 +268,7 @@ pub fn draw_quad(
             }
             return;
         }
-        #[cfg(not(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        )))]
+        #[cfg(not(simd))]
         {
             for t in [a, b] {
                 raster::triangle(target, mask, t.map(|i| pts[i]), t.map(|i| uv2[i]), &mut shade);
@@ -284,11 +276,7 @@ pub fn draw_quad(
             return;
         }
     }
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     let shade4 = simd::Shade::new(params, neutral);
     for y in 0..g {
         for x in 0..g {
@@ -317,20 +305,12 @@ pub fn draw_quad(
                     let texel = tex.sample(t[0] / t[2], t[1] / t[2], params.mag, Filter::Linear, lambda);
                     Some(params.shade(texel, neutral))
                 };
-                #[cfg(any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ))]
+                #[cfg(simd)]
                 {
                     let level = tex.level(params.mag, Filter::Linear, lambda);
                     super::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| shade4.shade(level, t, k));
                 }
-                #[cfg(not(any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                )))]
+                #[cfg(not(simd))]
                 raster::triangle(target, mask, p, v, &mut shade);
             }
         }
@@ -340,11 +320,7 @@ pub fn draw_quad(
 /// The raster fragment shader for four pixels of a row at once (WASM SIMD): the perspective
 /// division, `Texture::sample` and `RasterParams::shade` with the same operations in the same
 /// order per lane, so the image is bit for bit the scalar one.
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 mod simd {
     use super::super::x4;
     use super::RasterParams;
@@ -462,11 +438,7 @@ pub fn draw_direct_tiled<'a>(
     // Resolve the parent on a cursor miss, including transitions to a tile with no fade.
     let mut cursor = TileCursor::<(&'a Texture, Option<&ParentFade>)>::new();
     let load = |id: TileId, tex: &'a Texture| (tex, fades.get(&id));
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     let (s4, k_simd) = (simd::Shade::new(params, neutral), super::x4::K::new());
     for row in 0..inner_h {
         let y = m + row;
@@ -478,11 +450,7 @@ pub fn draw_direct_tiled<'a>(
         }
         let row_base = y * dst.w + m;
         let mut col = 0usize;
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ))]
+        #[cfg(simd)]
         if fades.is_empty() {
             use crate::render::v128::*;
             let interior_row = row > 0 && has_next;
@@ -526,11 +494,7 @@ pub fn draw_direct_tiled<'a>(
                 col += 4;
             }
         }
-        #[cfg(not(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        )))]
+        #[cfg(not(simd))]
         if fades.is_empty() && row > 0 && has_next {
             while col + 4 <= inner_w {
                 if let Some((z, tx, ty, (tex, _))) = cursor.last()
@@ -851,11 +815,7 @@ fn draw_globe_mesh_tiled<'a>(
     let mut band = vec![[f64::NAN; 2]; band_rows * inner_w];
     let mut tile_cursor = TileCursor::<&'a Texture>::new();
 
-    #[cfg(any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        target_arch = "x86_64",
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-    ))]
+    #[cfg(simd)]
     let (s4, k_simd) = (simd::Shade::new(params, neutral), super::x4::K::new());
 
     // Track the written span of each row, including halo rows used by mip selection.
@@ -887,11 +847,7 @@ fn draw_globe_mesh_tiled<'a>(
             let has_next = row + 1 < inner_h;
             let row_base = (margin + row) * dst.w + margin;
 
-            #[cfg(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ))]
+            #[cfg(simd)]
             {
                 use crate::render::v128::*;
                 let mut run_start = 0usize;
@@ -978,11 +934,7 @@ fn draw_globe_mesh_tiled<'a>(
                     flush(dst, run_start, run_len, run_lvl.unwrap(), us, vs);
                 }
             }
-            #[cfg(not(any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            )))]
+            #[cfg(not(simd))]
             {
                 let mut col = lo;
                 while col < hi {

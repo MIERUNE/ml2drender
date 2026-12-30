@@ -376,6 +376,7 @@ impl LineBucket {
                 (Some(s), Some(e)) => Some((num(&s.to_value()), num(&e.to_value()))),
                 _ => None,
             };
+            b.line_length = tf.layer.features[f.index].geometry.line_length();
             let local;
             let (join, cap, miter, round) = match &shared {
                 Some(values) => values,
