@@ -14,7 +14,7 @@ import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/featu
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted, glJsLineBreaks,
+  fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, prepareStyle, type StyleSnapshot, throwIfAborted, glJsLineBreaks,
   type FeatureIndex, type FrameOptions, type ImageFormat, type ScreenCamera, type TileRetention, warnFailure,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
@@ -566,7 +566,7 @@ export class MapRenderer extends BaseMapRenderer {
 function createBackend(style: StyleSpecification, options: InitOptions, queryable = false) {
   const ttlMs = cacheTtl(options);
   const filters = sourceFiltersJson(options);
-  return new NativeBackend(styleJson(style, filters), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, glJsLineBreaks(options), filters, options.onResourceError);
+  return new NativeBackend(...prepareStyle(style, filters), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, glJsLineBreaks(options), filters, options.onResourceError);
 }
 
 /** Create a declarative map session. The first submission initializes the renderer. */

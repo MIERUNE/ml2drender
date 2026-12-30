@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   BaseMapRenderer, cacheClock, cacheTiles, cacheTtl, coreView, fetchResource,
-  type InitOptions as CommonInitOptions, renderedImage, sourceFiltersJson, styleJson, StyleSnapshot, glJsLineBreaks,
+  type InitOptions as CommonInitOptions, renderedImage, sourceFiltersJson, prepareStyle, glJsLineBreaks,
   type View, warnFailure,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
@@ -244,8 +244,7 @@ async function createBackend(
   if (shared && ttlMs) throw new RangeError('cache.shared requires cache.ttlMs: 0');
   const glJsBreaks = glJsLineBreaks(options);
   const sourceFilters = sourceFiltersJson(options);
-  const prepared = styleJson(style, sourceFilters);
-  const snapshot = new StyleSnapshot(style);
+  const [prepared, snapshot] = prepareStyle(style, sourceFilters);
   const reuseStyle = shared ? shared.reuseStyle && options.cache?.reuseStyle !== false : !!options.cache?.reuseStyle;
   const input = options.localGlyphs?.length
     ? {json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol()}
