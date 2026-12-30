@@ -386,6 +386,10 @@ impl BucketInputs {
         self.per_feature() == other.per_feature() && (self.geometry_readers == 0) == (other.geometry_readers == 0)
     }
 
+    pub(super) fn single_layer(&self) -> bool {
+        self.members == 1
+    }
+
     pub(crate) fn per_feature(&self) -> bool {
         self.feature_readers != 0
     }

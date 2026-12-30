@@ -212,6 +212,7 @@ pub struct Ctx<'a> {
     /// Inputs required by all layers sharing each layout group's buckets.
     bucket_inputs: Option<&'a HashMap<usize, BucketInputs>>,
     queryable: bool,
+    pub(crate) keep_buckets: bool,
     /// Lay text out in the output's character cells instead of glyphs.
     #[cfg(feature = "scene-capture")]
     pub cells: Option<&'a crate::scene::TextCells>,
@@ -245,6 +246,7 @@ impl<'a> Ctx<'a> {
             cubics: RefCell::default(),
             bucket_inputs: None,
             queryable: false,
+            keep_buckets: true,
             #[cfg(feature = "scene-capture")]
             cells: None,
             paint_transitions: None,

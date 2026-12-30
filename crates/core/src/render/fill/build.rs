@@ -4,7 +4,7 @@ use super::{FillBucket, FillPolygon, bent_short_edge, folded, projected_ring_out
 use crate::render::densify::{CheckedEdges, OrthoBend, subdivide};
 use crate::render::{
     BucketPaths, CrsOffsets, Ctx, EXTENT, GeomType, Granularity, Layer, RefCell, RenderTile, Rounding, SMOOTH_BUFFER,
-    Split, TileFeatures, UNPROJECTED, bent, classify_paths, point_bounds, rounded,
+    Split, TileFeatures, UNPROJECTED, bent, bounds_overlap, classify_paths, rounded,
 };
 use crate::reproject::Warp;
 use std::cell::OnceCell;
@@ -12,6 +12,13 @@ use std::ops::Range;
 
 impl FillBucket {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
+        Self::build(layer, ctx, tf, meters, None)
+    }
+
+    /// For uncached Mercator fills, use the same padded tile-space bounds
+    /// as FillTile::shape before copying single rings into the mesh. Keep
+    /// multi-ring features intact for hole classification.
+    pub(super) fn build(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64, area: Option<[f32; 4]>) -> Self {
         let mut rounding = (meters > 0.)
             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
         let selection = ctx.geometry_selection(layer, tf, "fill-sort-key");
@@ -32,7 +39,18 @@ impl FillBucket {
             rings.load_with_loader(tf, index, rounding.as_mut(), loader.as_ref().unwrap());
             let first = mesh.polygons.len();
             // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
-            if rings.iter().len() == 1 {
+            if rings.iter().len() == 1 && projection.is_none() {
+                let ring = rings.path(0);
+                let bounds = FillPolygon::bounds_of(ring);
+                if area.is_some_and(|a| !bounds_overlap(bounds, a)) {
+                    continue;
+                }
+                let start = mesh.points.len();
+                let ring_start = mesh.ring_lens.len();
+                mesh.ring_lens.push(ring.len());
+                mesh.points.extend_from_slice(ring);
+                mesh.polygons.push(mesh.polygon_with_bounds(start, ring_start, bounds));
+            } else if rings.iter().len() == 1 {
                 mesh.add(&rings, &[0], projection.as_ref());
             } else {
                 for polygon in classify_paths(rings.iter(), 500) {
@@ -61,7 +79,7 @@ impl FillBucket {
             features,
             groups,
             polygons,
-            bounds: point_bounds(points.iter()),
+            bounds: Default::default(),
             points,
             crs,
             ring_lens,
@@ -303,9 +321,13 @@ impl MeshBuilder {
 
     /// The polygon from the points and rings added last, without a mesh.
     fn polygon(&self, start: usize, ring_start: usize) -> FillPolygon {
+        self.polygon_with_bounds(start, ring_start, FillPolygon::bounds_of(&self.points[start..]))
+    }
+
+    fn polygon_with_bounds(&self, start: usize, ring_start: usize, bounds: [f32; 4]) -> FillPolygon {
         FillPolygon {
             crs: 0,
-            bounds: FillPolygon::bounds_of(&self.points[start..]),
+            bounds,
             outline: Default::default(),
             points: start..self.points.len(),
             ring_lens: ring_start..self.ring_lens.len(),

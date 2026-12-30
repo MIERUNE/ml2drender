@@ -20,7 +20,8 @@ type FillGroup = (usize, std::ops::Range<usize>);
 
 /// A fill layer's polygons in one tile, triangulated (lazily on Mercator).
 pub(super) struct FillBucket {
-    bounds: [f64; 4],
+    // Only a bucket shared between globe views needs the bounds of all vertices.
+    bounds: std::cell::OnceCell<[f64; 4]>,
     features: Vec<BucketFeature>,
     groups: Vec<FillGroup>,
     pub(super) polygons: Vec<FillPolygon>,
@@ -402,7 +403,7 @@ impl FillPolygon {
 
 impl GeometryBucket for FillBucket {
     fn bounds(&self) -> [f64; 4] {
-        self.bounds
+        *self.bounds.get_or_init(|| super::point_bounds(self.points.iter()))
     }
 }
 
@@ -776,20 +777,41 @@ pub fn draw_fill(
     let mut clipped = Vec::new();
     let mut screen = Vec::new();
     let mut scratch = FillScratch::default();
+    // Only discard geometry when this layer is its sole consumer. A constant
+    // opaque fill can reuse its interior bucket in the separate outline pass.
+    let one_shot = !ctx.keep_buckets
+        && !capturing
+        && !ctx.queryable
+        && !is_projected
+        && !lp.constant_opaque
+        && lp.rounding.is_none()
+        && lp.shared_paint
+        && ctx.bucket_inputs.and_then(|groups| groups.get(&layer.bucket_id)).is_some_and(|g| g.single_layer());
     for tf in tiles {
         let rect = tf.mask.rectangle_clip(target.clip);
         let clip = if capturing { target.clip } else { rect.unwrap_or_else(|| tf.mask.bounding_clip(target.clip)) };
         if !capturing && (clip[0] >= clip[2] || clip[1] >= clip[3]) {
             continue;
         }
-        let bucket = fill_bucket_for_tile(layer, ctx, tf, lp.rounding);
-        let Some(&(first, _)) = bucket.groups.first() else { continue };
+        let tr = ctx.translate(layer, "fill", &tf.tile);
+        let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
+        let build = |area: Option<[f32; 4]>| {
+            // A partial mesh belongs only to this draw. Never store it in
+            // the tile cache: another world copy may need different polygons.
+            // On nearly complete tiles the normal shared path suffices.
+            if one_shot
+                && let Some(a) = area
+                && (a[2] - a[0]) * (a[3] - a[1]) < (EXTENT as f32).powi(2) / 3.
+            {
+                return Rc::new(FillBucket::build(layer, ctx, tf, 0., Some(a)));
+            }
+            fill_bucket_for_tile(layer, ctx, tf, lp.rounding)
+        };
+        let tile = fill_tile(ctx, tf, build, tr, clip, rect, pattern);
+        let Some(&(first, _)) = tile.bucket.groups.first() else { continue };
         if let Some(index) = &mut index {
             index.begin_tile(tf.mask);
         }
-        let tr = ctx.translate(layer, "fill", &tf.tile);
-        let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
-        let tile = fill_tile(ctx, tf, bucket, tr, clip, rect, pattern);
         let mut caches = tile.bucket.caches(ctx, tr);
         let mut outlines = Vec::new();
         let mut projected = Vec::new();

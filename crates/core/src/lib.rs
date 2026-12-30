@@ -1565,6 +1565,7 @@ impl Renderer {
         }
         ctx.text_quality = self.text_quality;
         ctx.line_breaking = self.line_breaking;
+        ctx.keep_buckets = self.keep_buckets;
         ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]
         {
