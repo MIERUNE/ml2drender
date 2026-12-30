@@ -45,6 +45,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Overlapping glyph requests with slow tiles](glyph-waterfall.md)
 - [Caches for short-lived renderers on random city tiles](short-lived-caches.md)
 - [Timed paint replay in the GL JS render tests](timed-paint.md)
+- [Loading large inline GeoJSON point collections](inline-points.md)
 - [Updating one point in an inline GeoJSON source](geojson-updates.md)
 - [Rendering after the ml-style-vm update](ml-style-vm-d30f430.md)
 

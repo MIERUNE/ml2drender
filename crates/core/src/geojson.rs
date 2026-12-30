@@ -24,6 +24,7 @@ pub(crate) fn is_type(name: &str) -> bool {
     )
 }
 
+pub(crate) mod inline;
 mod stream;
 mod updates;
 pub(super) use updates::{Dirty, Update};
@@ -724,30 +725,42 @@ fn empty_props() -> Arc<Object> {
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Object::default())))
 }
 
-fn convert_feature(out: &mut Vec<GFeature>, f: &J, geometry: &J, index: usize, sq_tolerance: f64, o: &Options) {
-    if geometry.is_null() {
-        return;
-    }
-    let props = match f.get("properties") {
-        Some(J::Object(map)) if !map.is_empty() => match Value::from_json(&f["properties"]) {
+fn feature_properties(properties: &J) -> Arc<Object> {
+    match properties {
+        J::Object(map) if !map.is_empty() => match Value::from_json(properties) {
             Value::Object(o) => o,
             _ => empty_props(),
         },
         _ => empty_props(),
-    };
-    let id = if let Some(p) = &o.promote_id {
+    }
+}
+
+fn feature_id(props: &Object, index: usize, o: &Options, raw: impl FnOnce() -> Option<Value>) -> Option<Value> {
+    if let Some(p) = &o.promote_id {
         props.get(p.as_str()).cloned().map(promoted_id)
     } else if let Some(value) = o.layer_promote_id.as_ref().and_then(|key| props.get(key.as_str())) {
         Some(promoted_id(value.clone()))
     } else if o.generate_id {
         Some(Value::Number(index as f64))
     } else {
-        f.get("id").filter(|v| !v.is_null()).map(Value::from_json)
-    };
+        raw()
+    }
+}
+
+fn convert_feature(out: &mut Vec<GFeature>, f: &J, geometry: &J, index: usize, sq_tolerance: f64, o: &Options) {
+    if geometry.is_null() {
+        return;
+    }
+    let props = feature_properties(&f["properties"]);
+    let id = feature_id(&props, index, o, || f.get("id").filter(|v| !v.is_null()).map(Value::from_json));
     // All members of a GeometryCollection share the parent feature's properties and ID.
     convert_geometry(geometry, sq_tolerance, o, 0, &mut |geom| {
         out.push(with_bbox(index, id.clone(), geom, Arc::clone(&props)));
     });
+}
+
+fn project_position([x, y]: [f64; 2], identity: bool) -> [f64; 2] {
+    if identity { [crate::tile::identity_x(x), crate::tile::identity_y(y)] } else { [project_x(x), project_y(y)] }
 }
 
 fn convert_geometry(geometry: &J, sq_tolerance: f64, o: &Options, depth: usize, emit: &mut impl FnMut(Geom)) {
@@ -765,12 +778,9 @@ fn convert_geometry(geometry: &J, sq_tolerance: f64, o: &Options, depth: usize, 
         return;
     }
     let point = |p: &J| {
-        position(p).map(|[x, y]| {
-            if o.identity {
-                [crate::tile::identity_x(x), crate::tile::identity_y(y), 0.0]
-            } else {
-                [project_x(x), project_y(y), 0.0]
-            }
+        position(p).map(|xy| {
+            let [x, y] = project_position(xy, o.identity);
+            [x, y, 0.0]
         })
     };
     let lines = |ls: &J, poly: bool| -> Vec<Slice> {

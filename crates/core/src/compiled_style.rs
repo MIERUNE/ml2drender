@@ -20,6 +20,14 @@ pub struct CompiledStyle {
     pub(crate) sources: HashMap<String, CompiledSource>,
 }
 
+fn parse_document(text: &str) -> Result<(J, HashMap<String, crate::geojson::inline::Points>), Error> {
+    if let Some(document) = crate::geojson::inline::parse(text) {
+        return Ok(document);
+    }
+    let json = text.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+    Ok((json, HashMap::default()))
+}
+
 impl CompiledStyle {
     /// Check a session overlay in its own namespace before mixing it with the
     /// base. The session suspends layers waiting for a local source. All other
@@ -35,7 +43,7 @@ impl CompiledStyle {
     }
 
     fn check(style_json: &str, rejects: impl Fn(expression::style::DiagnosticCode) -> bool) -> Result<(), Error> {
-        let mut document: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+        let (mut document, _) = parse_document(style_json)?;
         Self::check_document(&document, rejects)?;
         // Hold sources to the rules for adding one by an edit.
         if let Some(J::Object(sources)) = document.get_mut("sources").map(J::take) {
@@ -81,7 +89,7 @@ impl CompiledStyle {
         checked: bool,
         parse: impl FnOnce(J, serde_json::Map<String, J>) -> Result<style::Style, Error>,
     ) -> Result<Self, Error> {
-        let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+        let (mut json, mut points) = parse_document(style_json)?;
         if checked {
             Self::check_document(&json, |_| true)?;
         }
@@ -129,7 +137,8 @@ impl CompiledStyle {
             }
             // A checked session can move the parsed source straight into its index.
             let parsed = if checked { edits::check_source(&id, src)? } else { VmSource::from_json(src) };
-            let (source, promote) = CompiledSource::from_source(parsed, identity_proj, script_check);
+            let (source, promote) =
+                CompiledSource::from_style_source(parsed, identity_proj, script_check, points.remove(&id));
             if let Some(promote) = promote {
                 promote_ids.insert(id.clone(), promote);
             }

@@ -287,6 +287,15 @@ impl CompiledSource {
         identity_proj: bool,
         script_check: &(dyn Fn(&str) -> bool + Sync),
     ) -> (Self, Option<PromoteId>) {
+        Self::from_style_source(source, identity_proj, script_check, None)
+    }
+
+    pub(crate) fn from_style_source(
+        source: VmSource,
+        identity_proj: bool,
+        script_check: &(dyn Fn(&str) -> bool + Sync),
+        points: Option<geojson::inline::Points>,
+    ) -> (Self, Option<PromoteId>) {
         let mut attribution = None;
         let (kind, data) = match source {
             VmSource::Vector(src) => return Self::tiled(SourceKind::Vector, src),
@@ -298,7 +307,10 @@ impl CompiledSource {
                 let data = match src.data {
                     J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
                     data => Data::GeoJson {
-                        index: Rc::new(config.build(data, script_check, true)),
+                        index: Rc::new(match points {
+                            Some(points) => points.build(config.options.clone()),
+                            None => config.build(data, script_check, true),
+                        }),
                         inline: Some(Rc::new(config)),
                     },
                 };

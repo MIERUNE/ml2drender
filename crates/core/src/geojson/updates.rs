@@ -37,12 +37,19 @@ fn feature_key(f: &J, o: &Options) -> Option<Id> {
     if f["type"] != "Feature" {
         return None;
     }
-    let id = if let Some(name) = &o.promote_id {
-        f["properties"].get(name)?
-    } else {
-        o.layer_promote_id.as_ref().and_then(|name| f["properties"].get(name)).unwrap_or(&f["id"])
-    };
-    key(id)
+    key(selected_id(f.get("id"), |name| f["properties"].get(name), o)?)
+}
+
+fn selected_id<'a, T>(raw: Option<&'a T>, get: impl Fn(&str) -> Option<&'a T>, o: &Options) -> Option<&'a T> {
+    if let Some(name) = &o.promote_id { get(name) } else { o.layer_promote_id.as_deref().and_then(get).or(raw) }
+}
+
+fn value_key(value: &super::Value) -> Option<Id> {
+    value.as_str().map(text_key).or_else(|| numeric_key(value.as_f64()?))
+}
+
+pub(super) fn point_key(f: &GFeature, o: &Options) -> Option<Id> {
+    selected_id(f.id.as_ref(), |name| f.props.get(name), o).and_then(value_key)
 }
 
 // Edits are often close together, so widen the search from the start.
@@ -84,7 +91,7 @@ impl Rows {
             let id = group[0]
                 .id
                 .as_ref()
-                .and_then(|v| v.as_str().map(text_key).or_else(|| numeric_key(v.as_f64()?)))
+                .and_then(value_key)
                 .ok_or_else(|| Error::Style("GeoJSON updates require stable IDs".into()))?;
             insert(id, group[0].row)?;
         }
@@ -184,15 +191,22 @@ impl GeoJsonIndex {
     // Delay building the ID table until the first edit. In the common case
     // all IDs already live in projected features, even for multi-geometries.
     pub(crate) fn enable_updates(&mut self, data: &J) {
-        if self.cluster.is_some() || self.options.generate_id || data["type"] != "FeatureCollection" {
+        if data["type"] != "FeatureCollection" {
             return;
         }
         let Some(raw) = data["features"].as_array() else { return };
+        self.enable_rows(raw.len(), |i, options| feature_key(&raw[i], options));
+    }
+
+    pub(super) fn enable_rows(&mut self, len: usize, key: impl Fn(usize, &Options) -> Option<Id>) {
+        if self.cluster.is_some() || self.options.generate_id {
+            return;
+        }
         let mut hidden = Vec::new();
         let mut next = 0;
-        for i in self.features[1].iter().map(|f| f.row).chain([raw.len()]) {
+        for i in self.features[1].iter().map(|f| f.row).chain([len]) {
             while next < i {
-                let Some(id) = feature_key(&raw[next], &self.options) else { return };
+                let Some(id) = key(next, &self.options) else { return };
                 hidden.push((next, id));
                 next += 1;
             }
