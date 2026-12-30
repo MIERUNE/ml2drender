@@ -128,7 +128,9 @@ impl<'de> Visitor<'de> for Document<'_> {
         }
         let object = J::Object(fields);
         match self.0 {
-            Level::Data(id) if object["type"] != "FeatureCollection" || !self.1.contains_key(id) => {
+            // A bare Feature or geometry stays intact in the style. Only a
+            // collection whose rows we extracted needs the type check here.
+            Level::Data(id) if self.1.contains_key(id) && object["type"] != "FeatureCollection" => {
                 return Err(A::Error::custom("not a collection"));
             }
             Level::Source(id)
@@ -291,6 +293,48 @@ mod tests {
             render(&mut renderer)
         };
         assert_eq!(draw(&text), draw(&tree));
+    }
+
+    #[test]
+    fn separate_edits_do_not_disable_point_collection_loading() {
+        let feature = point(73, 7.);
+        let line = json!({"type":"LineString","coordinates":[[-40.,2.],[30.,4.]]});
+        for data in [feature, line] {
+            for first in [false, true] {
+                let points = json!({"type":"geojson","data":{"type":"FeatureCollection","features":[point(7, -30.)]}});
+                let edit = json!({"type":"geojson","data":data});
+                let sources =
+                    if first { json!({"edit":edit,"dots":points}) } else { json!({"dots":points,"edit":edit}) };
+                let text = json!({
+                    "version":8, "sources":sources,
+                    "layers":[
+                        {"id":"dots","source":"dots","type":"circle"},
+                        {"id":"edit","source":"edit","type":if data["type"] == "Feature" { "circle" } else { "line" }}
+                    ]
+                })
+                .to_string();
+                let large = format!("{}{}", " ".repeat(65536), text);
+                let (declaration, rows) = parse(&large).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows["dots"].0.len(), 1);
+                assert_eq!(declaration["sources"]["edit"]["data"], data);
+                let view = View::tile(0, 0, 0, 256);
+                let mut a = Renderer::new_checked(&large, view).unwrap();
+                let mut b = Renderer::new_checked(&text, view).unwrap();
+                assert_eq!(render(&mut a), render(&mut b));
+            }
+        }
+    }
+
+    #[test]
+    fn never_strip_features_from_non_collections() {
+        let text = style(json!([point(7, 1.)]), json!({}));
+        // The extra property keeps the fast parser eligible to try this document.
+        let text = text.replace(
+            r#""type":"FeatureCollection""#,
+            r#""type":"Point","foreign":"FeatureCollection","coordinates":[0,1]"#,
+        );
+        assert!(parse(&text).is_none());
     }
 
     #[test]
