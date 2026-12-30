@@ -143,9 +143,19 @@ Use the existing scanline fills to record the visible roof height per pixel and 
 - **Direct light and shadows.** For buildings that extend down to the ground, sweep the height buffer away from the light. At each step, lower the incoming shadow by the drop along the light ray (`shadow_h -= Δh`). A surface below that height is in shadow. Carry `max(shadow_h, height)` forward. Independent scanlines can run in SIMD, with $O(W \times H)$ work over the padded grid. Scale the loss of direct light by `light.shadow-intensity`. Raised structures need height intervals to let light pass underneath.
 - **Ambient light and ground AO.** Use `light.ambient-color` and `light.ambient-intensity` for the light that remains in shadow. Estimate ground contact from the distance to nearby walls using `fill-extrusion-ambient-occlusion-ground-{intensity,radius}`. Fade the effect as the base rises and avoid counting the same corner twice.
 
+Apply ground AO only to ambient light and directional shadows only to direct light. For each color channel, let `A` and `D` be the ambient and direct contributions on unobstructed ground, `ao` the fraction of ambient light that reaches the ground, and `s` the shadow coverage. Multiply the ground color by `(A * ao + D * (1 - s * shadow_intensity)) / max(A + D, ε)`. This keeps direct sunlight intact near a wall and avoids attenuating ambient light twice in shadow.
+
 Cap shadow reach at low sun angles. Include enough neighboring geometry toward the light for that reach and on all sides for the AO radius. Check seams by comparing separately rendered tiles with a single render of the same area, including a roof crossing an edge and a shadow cast from outside the tile.
 
 Global illumination is out of scope. The Style Spec defines `fill-extrusion-color` as a map color and supplies no physical material parameters for light bouncing between surfaces. Inferring those properties could introduce color shifts the style author did not choose. Reflected light would also make it harder to bound the neighboring data each tile needs.
+
+#### Roof coverage and cost
+
+A local CPU prototype reused the triangle scanlines to fill the height buffer. For layers with only flat roofs, it stored a roof ID per pixel, omitted the normal buffer and precomputed each roof's colors in full sun and full shade. The sweep skipped shadow coverage calculations once the incoming shadow fell below ground level.
+
+For smoother silhouettes, the prototype combined 3×3 coverage masks across triangles and adjacent roofs with a bitwise OR before applying opacity. This avoids cracks along shared edges and double blending on internal diagonals. Each mask costs two bytes per padded pixel. The sweep still uses one height per pixel, sampled at the center. The mask smooths the outer silhouette but leaves steps between adjacent roofs of different heights unchanged. Check a translucent roof split into triangles and a narrow roof that covers only off-center samples.
+
+On Apple Silicon, the scanline and lighting changes reduced render time by 8.7–16.0% across seven cases and preserved the PNG bytes in all five scenes. With silhouette antialiasing enabled, times ranged from 0.5% faster to 4.2% slower than the original prototype. These are median paired changes over 24 runs per case. Execution order alternated and timings excluded PNG encoding. On a 768×768 tile with 1,514 buildings, median redraw time went from 17.70 ms to 14.97 ms, or 18.53 ms with antialiasing. Wasm performance and peak memory remain unmeasured.
 
 ## Spatial indexes for drawing
 
