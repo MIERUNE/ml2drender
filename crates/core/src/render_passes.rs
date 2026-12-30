@@ -14,6 +14,13 @@ use crate::{
     render, reproject, source, style, symbol, tile,
 };
 
+/// The last placement of labels, for frames that change none of its inputs, such as a new color.
+pub(crate) struct LastPlacement {
+    inputs: symbol::placement::Inputs,
+    placements: Rc<Vec<Vec<Vec<symbol::placement::InstancePlacement>>>>,
+    queries: Option<Rc<Vec<Vec<symbol::placement::QueryBoxes>>>>,
+}
+
 impl Renderer {
     /// Draws a tiled raster or an image straight into the projected picture. Returns whether the
     /// source is one of these, even if nothing was visible.
@@ -123,8 +130,14 @@ impl Renderer {
     }
 
     /// Lays out (or reuses) the symbol buckets of all symbol layers and places them, from the top
-    /// layer down. Layers with identical layout share their leader's buckets.
-    pub(crate) fn place_symbols<'a>(&'a self, ctx: &render::Ctx, frame: &mut FrameTiles<'a>) -> symbol::fade::Placed {
+    /// layer down. Layers with identical layout share their leader's buckets. `remember` keeps the
+    /// placement for the next frame, whose labels may be the same.
+    pub(crate) fn place_symbols<'a>(
+        &'a self,
+        ctx: &render::Ctx,
+        frame: &mut FrameTiles<'a>,
+        remember: bool,
+    ) -> symbol::fade::Placed {
         let t = ctx.transform;
         let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
         // Symbols are laid out and placed for all layers before drawing (placement runs from
@@ -220,18 +233,36 @@ impl Renderer {
             plan.labels = labels;
         }
         let placement_input = self.placement_input(&symbol_layers);
+        let inputs = symbol::placement::Inputs::new(ctx, &placement_input, self.tiled());
+        let last = self.last_placement.take();
+        // Reports, the overlay and character cells need more than the result.
+        #[cfg(feature = "label-reports")]
+        let plain = !self.label_reports;
+        #[cfg(not(feature = "label-reports"))]
+        let plain = true;
+        #[cfg(feature = "scene-capture")]
+        let plain = plain && ctx.cells.is_none();
+        let plain = plain && !self.collision_debug;
+        if let Some(last) = last
+            && plain
+            && last.queries.is_some() == self.queries_enabled
+            && last.inputs == inputs
+        {
+            #[cfg(test)]
+            crate::cache_profile::record(|c| c.reused_placements += 1);
+            let (placements, queries) = (Rc::clone(&last.placements), last.queries.clone());
+            if remember {
+                self.last_placement.replace(Some(last));
+            }
+            return symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug: Vec::new(), queries };
+        }
         let mut queries: Vec<_> = if self.queries_enabled {
             symbol_layers.iter().map(|(_, b)| vec![Vec::new(); b.len()]).collect()
         } else {
             Vec::new()
         };
-        let (placements, debug) = symbol::placement::place(
-            ctx,
-            &placement_input,
-            self.tiled(),
-            &mut self.collision.borrow_mut(),
-            &mut queries,
-        );
+        let (placements, debug) =
+            symbol::placement::place(ctx, &placement_input, &inputs, &mut self.collision.borrow_mut(), &mut queries);
         #[cfg(feature = "label-reports")]
         self.report_labels(ctx, frame, &symbol_layers, &leaders, &placements);
         // The draw pass only reads the placements. In low-memory mode let
@@ -239,7 +270,12 @@ impl Renderer {
         if !self.keep_buckets {
             *self.collision.borrow_mut() = None;
         }
-        let queries = (!queries.is_empty()).then(|| Rc::new(queries));
+        let queries = self.queries_enabled.then(|| Rc::new(queries));
+        let placements = Rc::new(placements);
+        if remember && plain && self.keep_buckets {
+            let (placements, queries) = (Rc::clone(&placements), queries.clone());
+            self.last_placement.replace(Some(LastPlacement { inputs, placements, queries }));
+        }
         symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries }
     }
 

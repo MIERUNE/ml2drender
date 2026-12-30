@@ -499,6 +499,7 @@ mod tests {
 
     fn line_bucket(tile: RenderTile, line: &[[f64; 2]]) -> SymbolBucket {
         SymbolBucket {
+            id: 0,
             glyph_layer: None,
             tile,
             features: vec![],
@@ -605,6 +606,7 @@ mod tests {
 
     fn test_bucket(vertices: Vec<P>) -> SymbolBucket {
         SymbolBucket {
+            id: 0,
             glyph_layer: None,
             tile: RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } },
             features: Vec::new(),

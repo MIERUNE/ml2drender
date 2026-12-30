@@ -369,6 +369,7 @@ impl ZoomLayout<'_> {
         let res = &self.resolved;
         let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
         SymbolBucket {
+            id: SymbolBucket::next_id(),
             glyph_layer: None,
             tile,
             features: Vec::new(),

@@ -135,6 +135,7 @@ impl BucketBuilder<'_> {
             part.sdf_icons = sdf_icons.unwrap_or(false);
             bucket.replace(fi, BucketSymbol::from_feature(feature, builder.keeps_text()), part)?;
         }
+        bucket.id = SymbolBucket::next_id();
         (!bucket.edits.is_sparse(bucket.quads.len())).then_some(bucket)
     }
 }

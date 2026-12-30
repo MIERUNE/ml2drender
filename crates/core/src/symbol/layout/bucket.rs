@@ -365,6 +365,8 @@ impl BucketSymbol {
 }
 
 pub struct SymbolBucket {
+    /// Of these contents, which never change under one id.
+    pub(crate) id: u64,
     /// Layer whose glyphs were resolved before this bucket was built.
     pub(crate) glyph_layer: Option<usize>,
     pub tile: RenderTile,
@@ -405,6 +407,11 @@ pub struct SymbolBucket {
 }
 
 impl SymbolBucket {
+    pub(super) fn next_id() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(super) fn push_line(&mut self, line: &[P]) -> Range<usize> {
         let start = self.line_vertices.len();
         self.line_vertices.extend(line.iter().map(|p| p.map(to_i16)));
@@ -423,6 +430,7 @@ impl SymbolBucket {
 }
 
 /// Layout properties with `auto` resolved (`SymbolStyleLayer.recalculate`).
+#[derive(PartialEq)]
 pub struct Resolved {
     pub placement: String,
     pub text_rotation_alignment: String,

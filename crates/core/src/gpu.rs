@@ -282,7 +282,7 @@ impl Renderer {
         let mut hits = HashMap::default();
         // All labels compete for room, so they are placed before any layer is prepared.
         let symbols = |l: &Layer| *l.layer_type() == LayerType::Symbol && !l.is_hidden(&eval);
-        let placed = self.style.layers.iter().any(symbols).then(|| self.place_symbols(&ctx, &mut frame));
+        let placed = self.style.layers.iter().any(symbols).then(|| self.place_symbols(&ctx, &mut frame, true));
         for (i, layer) in self.style.layers.iter().enumerate() {
             if layer.is_hidden(&eval) {
                 continue;

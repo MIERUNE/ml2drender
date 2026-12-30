@@ -118,7 +118,8 @@ type DebugPlacements = Vec<Vec<Option<CollisionDebug>>>;
 pub struct Placed {
     pub layers: Vec<(usize, Buckets)>,
     pub leaders: Vec<Option<usize>>,
-    pub placements: Vec<Placements>,
+    /// Shared with what the renderer remembers of its last placement.
+    pub placements: Rc<Vec<Placements>>,
     pub debug: Vec<DebugPlacements>,
     /// Current placement only, shared across stationary fade frames.
     pub queries: Option<Rc<Vec<Vec<QueryBoxes>>>>,
@@ -261,12 +262,13 @@ impl Fades {
             if leaders[group].is_none() && self.has_labels(group) {
                 leaders[group] = Some(layers.len());
                 layers.push((index, Vec::new()));
-                placements.push(Vec::new());
+                Rc::make_mut(placements).push(Vec::new());
                 if !debug.is_empty() {
                     debug.push(Vec::new());
                 }
             }
         }
+        let placements = Rc::make_mut(placements);
         for (i, ((layer, buckets), rows)) in layers.iter_mut().zip(placements).enumerate() {
             let group = style.layers[*layer].layout_zoom_group_index();
             let history = self.groups.entry(group).or_default();

@@ -857,6 +857,62 @@ fn labels_send_what_changed() {
     assert!((1..12_000).contains(&panned), "{panned}");
 }
 
+/// Labels are placed again only when placement could read something else.
+#[test]
+fn an_unchanged_placement_is_used_again() {
+    let mut layers = labels();
+    let global = |key: &str, default: J| json!(["coalesce", ["global-state", key], default]);
+    layers[1]["layout"]["text-allow-overlap"] = global("overlap", json!(false));
+    layers[1]["paint"]["text-color"] = global("ink", json!("#123"));
+    let mut scene = Scene::with(layers);
+    let reused = |scene: &mut Scene| {
+        crate::cache_profile::WORK.take();
+        scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+        let work = crate::cache_profile::WORK.take();
+        assert!(work.reused_placements <= 1);
+        assert_eq!(work.reused_placements == 0, work.placement_attempts > 0);
+        // Whatever was reused must be what a new renderer places.
+        scene.show();
+        work.reused_placements == 1
+    };
+    assert!(reused(&mut scene));
+    for (name, value, kept) in [
+        ("text-color", json!("#080"), true),
+        ("text-opacity", json!(["match", ["get", "kind"], 0, 0.5, 1]), true),
+        ("text-halo-width", json!(2), true),
+        ("fill-color", json!("#0ff"), true),
+        ("text-translate", json!([9, 4]), false),
+        ("text-translate", json!([9, 4]), true),
+        ("icon-translate", json!([0, 7]), false),
+        ("icon-translate-anchor", json!("viewport"), true),
+    ] {
+        scene.set_paint(name, value);
+        assert_eq!(reused(&mut scene), kept, "{name}");
+    }
+    scene.select(&[3, 4]);
+    assert!(reused(&mut scene), "a feature state");
+    scene.edit(regular(0, [0.0041, 0.004], 0.003, 4));
+    assert!(!reused(&mut scene), "a moved label");
+    for view in
+        [View { center: [0.0441, 0.044], ..view() }, View { zoom: 12.2, ..view() }, View { width: 500, ..view() }]
+    {
+        scene.set_view(view);
+        assert!(!reused(&mut scene), "a new view");
+    }
+    assert!(reused(&mut scene));
+    // The style itself never changes here.
+    for (state, kept) in [(json!({"ink":"#f00"}), true), (json!({"overlap":true}), false), (json!({}), false)] {
+        scene.r.set_global_state_json(Some(&state.to_string())).unwrap();
+        crate::cache_profile::WORK.take();
+        scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+        assert_eq!(crate::cache_profile::WORK.take().reused_placements == 1, kept, "{state}");
+    }
+    let edit = json!([{"type":"layout","id":"labels","property":"text-optional","value":true}]);
+    scene.r.apply_layer_edits_json(&edit.to_string()).unwrap();
+    scene.layers[1]["layout"]["text-optional"] = json!(true);
+    assert!(!reused(&mut scene), "a new layout");
+}
+
 #[test]
 fn labels_of_all_kinds_match_a_new_renderer() {
     for (layout, paint) in [
@@ -949,7 +1005,8 @@ fn random_changes(mut scene: Scene, seed: u64) {
                 let color = [json!("#123"), by_kind, on][random(3)].clone();
                 let number =
                     [json!(0), json!(1), json!(0.5), json!(["match", ["get", "kind"], 0, 1, 0.3])][random(4)].clone();
-                match random(6) {
+                match random(7) {
+                    6 => scene.set_paint("text-translate", json!([random(3) * 5, 0])),
                     0 => scene.set_paint("text-color", color),
                     1 => scene.set_paint("text-halo-color", color),
                     2 => scene.set_paint("text-halo-width", number),

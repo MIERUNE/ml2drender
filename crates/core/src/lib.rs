@@ -628,6 +628,7 @@ pub struct Renderer {
     bucket_inputs: HashMap<usize, render::BucketInputs>,
     /// The collision grid of the last placement, cleared and reused by the next.
     collision: std::cell::RefCell<Option<symbol::placement::CollisionIndex>>,
+    last_placement: std::cell::RefCell<Option<render_passes::LastPlacement>>,
     /// Tile URLs returned by `needs()` and not yet provided, with their source, tile and density.
     /// `provide` matches against these, so a view change in between does not lose them.
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
@@ -813,6 +814,7 @@ impl Renderer {
             preview: false,
             glyph_preview: false,
             collision: Default::default(),
+            last_placement: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
             requested: Default::default(),
@@ -1333,6 +1335,7 @@ impl Renderer {
     pub fn set_keep_buckets(&mut self, keep: bool) {
         self.invalidate_frame();
         self.keep_buckets = keep;
+        *self.last_placement.get_mut() = None;
         if keep {
             self.output_space.disarm();
         } else if self.view.tiled && !self.projection.is_active() {
@@ -1399,6 +1402,7 @@ impl Renderer {
     pub fn trim_tiles(&mut self, keep_parent: bool) {
         self.invalidate_frame();
         self.output_space.reset(!self.keep_buckets);
+        *self.last_placement.get_mut() = None;
         self.raster_fades = None;
         self.requested.get_mut().clear();
         self.glyphs.clear_requests();
@@ -1966,7 +1970,8 @@ impl Renderer {
         } else {
             animation.as_ref().and_then(|(f, _)| f.placed.clone()).unwrap_or_else(|| {
                 let placement = view.placement.as_deref().map(|t| self.ctx_for(t));
-                self.place_symbols(placement.as_ref().unwrap_or(out_ctx), frame)
+                // Fades change what they are given, so a second copy would cost more than it saves.
+                self.place_symbols(placement.as_ref().unwrap_or(out_ctx), frame, animation.is_none())
             })
         };
         if let Some((fades, time)) = animation {

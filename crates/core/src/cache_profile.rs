@@ -10,6 +10,7 @@ pub(crate) struct Work {
     pub patches: usize,
     pub uncached: usize,
     pub placement_attempts: usize,
+    pub reused_placements: usize,
     pub projected_points: usize,
     pub decoded_glyphs: usize,
     pub tile_evictions: usize,
