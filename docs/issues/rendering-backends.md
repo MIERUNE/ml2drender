@@ -147,6 +147,8 @@ In the 2D [point experiments](../measurements/spatial-candidates.md), a linear c
 
 Compare against a linear scan on real tiles. Report absolute frame time with picking on and off, how often the index is used, its construction cost, the number of frames needed to recover that cost and the memory retained until eviction.
 
+[Spatial indexes for 2D and 3D](spatial-indexes.md) compares candidate structures and outlines how to measure CPU selection and GPU transfer costs.
+
 ## First layout experiment
 
 The terminal now passes [`TextCells`](../../crates/core/src/scene.rs), which holds the cell size and a function that returns the column count of each grapheme. Core treats graphemes as glyphs without bitmaps, so the existing line breaking and line layout apply. Placement snaps each candidate box to whole cells before testing it. Collision, picking and drawing then share that box.
