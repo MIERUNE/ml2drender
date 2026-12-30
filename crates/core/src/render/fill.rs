@@ -588,9 +588,10 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
     let occ = if outline_hidden && pass == Pass::Translucent { std::mem::take(&mut target.occ) } else { Vec::new() };
     let cull = target.cull;
     target.cull = cull && occ.is_empty();
+    let below = |i: usize| occ[i] < layer_index || !cull && occ[i] != layer_index;
     let visible = |i: usize| match (outline_hidden, pass) {
         (true, Pass::All) => !covered.get(i),
-        (true, _) => occ[i] < layer_index || !cull && occ[i] != layer_index,
+        (true, _) => below(i),
         _ => true,
     };
     let scroll = ctx.transform.pan.map_or([0; 2], |pan| pan.offset);
@@ -598,6 +599,7 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
         let (mask, projection) = (tile.tf.mask, &tile.projection);
         let clip_rect = tile.rect.unwrap_or(tile.clip);
         let outline_mask = tile.rect.is_none().then_some(mask);
+        let simple_clip = outline_mask.is_none() && scroll == [0; 2];
         let mut cache = projected.as_slice();
         let to_screen = |p: [f64; 2]| tile.to_screen(p);
         let clip_z0 = projection.clip_z0;
@@ -649,20 +651,16 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
                         if let (Some(scene), Some(color)) = (scene.as_deref_mut(), stroke) {
                             scene.push_fill([0; 4], Some(color), ring, &[len], clip_rect);
                         }
-                        for &[a, b] in ring.array_windows::<2>() {
-                            raster::line_solid(target, clip_rect, outline_mask, &visible, a, b, scroll, blender);
-                        }
-                        if open {
-                            raster::line_solid(
-                                target,
-                                clip_rect,
-                                outline_mask,
-                                &visible,
-                                ring[len - 1],
-                                ring[0],
-                                scroll,
-                                blender,
-                            );
+                        // Rectangular tiles have no per-pixel mask. Pick the depth test
+                        // outside the edge loop, keeping the general path for pans and masks.
+                        if simple_clip && !outline_hidden && !target.cull {
+                            raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |_, _, _, _| true);
+                        } else if simple_clip && !occ.is_empty() {
+                            raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |_, i, _, _| below(i));
+                        } else {
+                            raster::solid_ring(target, clip_rect, ring, open, scroll, blender, |t, i, x, y| {
+                                t.visible(i) && visible(i) && outline_mask.is_none_or(|m| m.get(x, y))
+                            });
                         }
                         start += len;
                         continue;

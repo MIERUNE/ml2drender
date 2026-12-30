@@ -732,16 +732,31 @@ impl<const N: usize> QuadSetup<N> {
     }
 }
 
-/// Fast solid-color 1px AA GL line (`gl.LINES`) for fill outlines: pre-clips to `clip_rect`,
-/// steps `minor` incrementally without per-pixel division, skips `mask` lookups when `mask` is
-/// `None` (rectangle clip), and uses the hoisted SIMD single-pixel blender.
-#[allow(clippy::too_many_arguments)]
+/// Dispatch visibility once per ring, including the closing edge of an open ring.
+pub(in crate::render) fn solid_ring(
+    target: &mut Target,
+    clip: [usize; 4],
+    ring: &[[f64; 2]],
+    open: bool,
+    scroll: [i32; 2],
+    blender: &crate::render::line_segment::Blender,
+    visible: impl Fn(&Target, usize, usize, usize) -> bool,
+) {
+    let mut edge = |a, b| line_solid(target, clip, &visible, a, b, scroll, blender);
+    for &[a, b] in ring.array_windows::<2>() {
+        edge(a, b);
+    }
+    if open {
+        edge(ring[ring.len() - 1], ring[0]);
+    }
+}
+
+/// Solid 1px AA GL line for fill outlines, with one reciprocal per segment.
 #[inline]
-pub(in crate::render) fn line_solid(
+pub(super) fn line_solid(
     t: &mut Target,
     clip_rect: [usize; 4],
-    mask: Option<&Mask>,
-    visible: &impl Fn(usize) -> bool,
+    visible: &impl Fn(&Target, usize, usize, usize) -> bool,
     a: [f64; 2],
     b: [f64; 2],
     scroll: [i32; 2],
@@ -776,8 +791,6 @@ pub(in crate::render) fn line_solid(
     }
     let inv_dm = 1.0 / (major_b - major_a);
     let w = t.w;
-    let cull = t.cull;
-    let layer = t.layer;
     for i in start..end {
         let cur = minor_a + minor_d * ((i as f64 + 0.5 - major_a) * inv_dm);
         let boundary = cur.ceil();
@@ -787,7 +800,7 @@ pub(in crate::render) fn line_solid(
         }
         let (x, y) = if x_major { (i as usize, j as usize) } else { (j as usize, i as usize) };
         let index = y * w + x;
-        if (cull && t.occ[index] > layer) || !visible(index) || mask.is_some_and(|m| !m.get(x, y)) {
+        if !visible(t, index, x, y) {
             continue;
         }
         // The selected pixel spans [boundary - 1, boundary] on the minor axis.
