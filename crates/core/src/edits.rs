@@ -266,9 +266,8 @@ fn sync_affected_layers(
         let edited = changes.edited().binary_search(&i).is_ok();
         if !inserted && (edited || old != new) {
             let inputs = bucket_inputs.get_mut(&old).unwrap();
-            let (before, force) = scratch.dirty.entry(old).or_insert((*inputs, false));
+            let (_, force) = scratch.dirty.entry(old).or_insert((*inputs, false));
             *force |= !paint_only
-                || before.per_feature()
                 || !matches!(spec.layer_type(), LayerType::Fill | LayerType::Line)
                 || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
             inputs.remove(layer);
@@ -1364,6 +1363,50 @@ mod tests {
             assert!(Rc::ptr_eq(&line, &mesh(&r, 2)));
         }
         assert!(Renderer::from_style(&compiled, view).render().unwrap() == original);
+    }
+
+    #[test]
+    fn paint_edits_keep_the_geometry_of_data_driven_layers() {
+        let mut doc = example();
+        let square = |x: i32, tone: &str, size: i32| {
+            json!({"type":"Feature","properties":{"tone":tone,"size":size},"geometry":{"type":"Polygon",
+                "coordinates":[[[x,-25],[x + 40,-25],[x + 40,25],[x,25],[x,-25]]]}})
+        };
+        doc["sources"]["s"]["data"] =
+            json!({"type":"FeatureCollection","features":[square(-50, "red", 2), square(10, "lime", 6)]});
+        doc["layers"] = json!([
+            {"id":"a","type":"fill","source":"s","paint":{"fill-color":["get","tone"]}},
+            {"id":"border","type":"line","source":"s","paint":{"line-width":["get","size"]}}
+        ]);
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 128) };
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let mut last = r.render().unwrap();
+        let buckets = |r: &Renderer| -> Vec<_> {
+            let cache = r.sources["s"].buckets().unwrap().borrow();
+            cache.values().flat_map(|b| b.borrow().values().cloned().collect::<Vec<_>>()).collect()
+        };
+        let kept = buckets(&r);
+        assert_eq!(kept.len(), 2);
+        // The edited paint can read other properties, and be the same for all features in part.
+        for (i, layer, property, value) in [
+            (0, "a", "fill-opacity", json!(0.5)),
+            (0, "a", "fill-color", json!(["match", ["get", "size"], 2, "blue", "yellow"])),
+            (0, "a", "fill-opacity", json!(["/", ["get", "size"], 8])),
+            (0, "a", "fill-color", json!("teal")),
+            (1, "border", "line-color", json!(["get", "tone"])),
+            (1, "border", "line-width", json!(["*", 3, ["get", "size"]])),
+            (1, "border", "line-offset", json!(["get", "size"])),
+            (1, "border", "line-dasharray", json!([1, 2])),
+        ] {
+            r.set_paint_property(layer, property, value.clone()).unwrap();
+            doc["layers"][i]["paint"][property] = value;
+            let pixels = r.render().unwrap();
+            assert!(pixels != last, "{property}");
+            assert!(pixels == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap(), "{property}");
+            let now = buckets(&r);
+            assert!(now.len() == 2 && now.iter().all(|b| kept.iter().any(|k| Rc::ptr_eq(b, k))), "{property}");
+            last = pixels;
+        }
     }
 
     #[test]

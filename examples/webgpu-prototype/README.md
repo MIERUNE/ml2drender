@@ -36,9 +36,16 @@ Milliseconds to apply a change and prepare its frame in Chrome, with hits. Each 
 | Pan by a pixel | 10,000 | 0.84–0.85 | 0.19–0.20 |
 | | 100,000 | 7.8–8.1 | 1.5–1.7 |
 
+A paint edit is compared with commit `9ff92db0`, which discarded the geometry when colors vary by feature. The edit changes a constant opacity. Each cell is the mean of 21 changes, in two alternating runs.
+
+| Change | Features | Before | After |
+| --- | ---: | ---: | ---: |
+| Paint edit | 10,000 | 1.85–1.92 | 0.55–0.56 |
+| | 100,000 | 16.3–18.0 | 4.6–4.8 |
+
 The features spread over sixteen times the area of the view. After such an edit, upload and submission took less than the 0.1 ms steps of the browser clock, and the GPU was idle within about 0.6 ms. Adding a corner uploaded 5.8 MB before and 576 bytes after. The rest of a pan is the hit index: without hits it took 0.03 ms or less.
 
-Two cases do not improve. With 1,000 features a tile has too few to be patched, and an edit still takes 0.3 ms. A paint edit takes 18 to 21 ms with 100,000 features, because the core discards the geometry.
+With 1,000 features a tile has too few to be patched, and moving a corner still takes 0.3 ms. The rest of a paint edit is evaluating every color again.
 
 This is one machine. The numbers include neither the session, which looks for the change in the whole collection when it is not told, nor input latency and presentation. To repeat them, run the test. For the old version, check out that commit elsewhere, copy its Wasm into `public` and leave out `recolor`, which it rejects during a paint transition.
 
@@ -47,7 +54,7 @@ This is one machine. The numbers include neither the session, which looks for th
 | Core today | What the prototype did | Suggested next step |
 | --- | --- | --- |
 | **An edit discarded the tile's bucket.** Nothing said which features changed. | Solved for fills in source order: buckets are patched and report changes by revision. | Do the same for lines, and for sorted fills. |
-| **A paint edit discards geometry** when colors vary by feature. | Hashes keep the upload to the colors, but the tile is triangulated again. | Keep the bucket unless the edit needs other properties or changes its shape. |
+| **A paint edit discarded geometry** when colors vary by feature. | Solved for fills and lines: the bucket stays unless the edit needs other data or changes its shape. All colors are still evaluated. | Keep the class of each feature, so that a new palette or opacity needs no evaluation. |
 | **Hits belong to a camera.** They are stored in output pixels. | An edit replaces only its own hits. A pan indexes the view again. | Index hits when they are first asked for, as the CPU path does, or store them by tile. |
 | **A frame assumes that its predecessor was consumed.** Skipping one is harmless when pixels are complete, but not when a frame is a difference. | The executor keeps every prepared frame and applies skipped ones before the next. | Put a revision on uploads and let the consumer acknowledge it, so that a lost device or a long queue leads to a full upload. |
 | **Retained buffers and prepared frames conflict.** Uploading early would redraw the old frame with new geometry while its hits stayed old. | Uploads wait until presentation. | Keep this rule in the session contract. Measure the cost of a large first upload. |
