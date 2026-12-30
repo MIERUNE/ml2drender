@@ -160,6 +160,8 @@ The Rust decoders for [PNG](crates/png/docs/README.md#decoding-and-limits) and [
 
 Set the limit at initialization, for example `MapRenderer.init(style, { wasm, memoryLimit: 96 * 1024 * 1024 })`. The same option works with `createMapSession`. Live input buffers together can use up to half the limit. A single RGBA frame including margins must also fit in half the limit. Styles, caches and simultaneous renders share the instance's memory. Leave additional room for JavaScript, downloaded resources and other instances. See [Wasm memory limits](crates/wasm/README.md) for the host API and error handling.
 
+To draw many images of one style, keep a renderer and call it again. It reuses the style, sprites, glyphs and tiles until `cache.ttlMs`. If each request needs its own renderer, pass a shared cache. Without one, every renderer compiles the style and decodes the sprites and glyphs again. Sharing them cut the time for a 512 px tile by [23 to 54%](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/style-cache.md), depending on the style and not counting downloads.
+
 Create one cache per group of short-lived renderers that can safely reuse the same base styles and receive identical glyph and sprite bytes for a URL. Separate groups when credentials, data versions or virtual resources differ. The loader still owns I/O and response caching.
 
 ```ts
