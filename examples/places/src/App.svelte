@@ -1,15 +1,14 @@
 <script lang="ts">
   import { Map, Marker, Overlay, type Camera } from '@ml2drender/svelte';
-  import type { RenderedFeature, StyleSpecification, SubmitOutcome } from '@ml2drender/wasm';
-  import { bindPicking, createHost } from './host.ts';
+  import type { MapPointerEvent, StyleSpecification, SubmitOutcome } from '@ml2drender/wasm';
   import {
-    basemaps, buildingLayers, buildingSources, categories, defaultColor, loadBasemap, placeLayers, places, placeSources, slots,
+    basemaps, buildingLayers, buildingSources, categories, defaultColor, loadBasemap, pickLayers, placeLayers, places, placeSources, slots,
     type Basemap, type Category, type Place,
   } from './places.ts';
   import Status from './Status.svelte';
 
   let errors = $state(0);
-  const host = createHost({ onError: () => { errors++; } });
+  let map = $state<Map>();
   let basemap = $state<Basemap>('positron');
   let style = $state.raw<StyleSpecification>();
   let enabled = $state<Category[]>([...categories]);
@@ -39,24 +38,21 @@
   ]);
   const outline = $derived(building === undefined ? undefined : buildingLayers(building));
 
-  function flyTo(target: { center: readonly [number, number]; zoom?: number }) {
-    host.flyTo(target, next => { view = next; });
+  function hover(event: MapPointerEvent | undefined) {
+    const feature = event?.features[0];
+    hovered = feature?.layer.id === 'points' ? String(feature.id) : undefined;
   }
-  async function pick(feature: RenderedFeature | undefined) {
+  async function pick({ features: [feature] }: MapPointerEvent) {
     building = feature?.layer.id === 'building' ? feature.id : undefined;
     selected = feature?.layer.id === 'points' ? places.find(place => place.id === feature.id) : undefined;
     if (feature?.layer.id === 'clusters' && feature.geometry?.type === 'Point') {
-      const zoom = await host.presented()!.getClusterExpansionZoom({ scope: 'places', id: 'places' }, feature.properties.cluster_id as number);
-      flyTo({ center: feature.geometry.coordinates, zoom });
+      const zoom = await map!.getSession()!.presented.getSnapshot()!.getClusterExpansionZoom({ scope: 'places', id: 'places' }, feature.properties.cluster_id as number);
+      map?.flyTo({ center: feature.geometry.coordinates, zoom });
     }
   }
   function submitted(outcome: SubmitOutcome) {
     if ('diagnostics' in outcome) problem = outcome.diagnostics.map(({ message }) => message).join('\n');
   }
-  const picking = (stage: HTMLElement) => bindPicking(stage, host, {
-    hover(feature) { hovered = feature?.layer.id === 'points' ? String(feature.id) : undefined; },
-    click: pick,
-  });
 </script>
 
 <div class="app">
@@ -77,26 +73,24 @@
         <li>
           <button class={place.id === selected?.id ? 'selected' : place.id === hovered ? 'hovered' : ''}
             onpointerenter={() => { hovered = place.id; }} onpointerleave={() => { hovered = undefined; }}
-            onclick={() => { selected = place; flyTo({ center: place.at, zoom: 15 }); }}>{place.name}</button>
+            onclick={() => { selected = place; map?.flyTo({ center: place.at, zoom: 15 }); }}>{place.name}</button>
         </li>
       {/each}
     </ul>
   </div>
   {#if style}
-    <div class="stage" {@attach picking}>
-      <Map class="map" {style} {slots} {view} createSession={host.createSession} onSubmit={submitted}
-        onViewChange={next => { host.stopFlight(); view = next; }}>
-        <Overlay scope="places" order={2} {sources} {layers} {featureState} />
-        {#if outline}
-          <Overlay scope="building" order={1} layerSlot="belowLabels" baseSources={buildingSources} layers={outline} />
-        {/if}
-        {#if selected}
-          <Marker lngLat={selected.at}>
-            <div class="popup">{selected.name} <button onclick={() => { selected = undefined; }}>Close</button></div>
-          </Marker>
-        {/if}
-        <Status onRetry={host.retry} />
-      </Map>
-    </div>
+    <Map bind:this={map} class="map" {style} {slots} {view} {pickLayers} onHover={hover} onClick={pick} onSubmit={submitted}
+      sessionOptions={{ onError: () => { errors++; } }} onViewChange={next => { view = next; }}>
+      <Overlay scope="places" order={2} {sources} {layers} {featureState} />
+      {#if outline}
+        <Overlay scope="building" order={1} layerSlot="belowLabels" baseSources={buildingSources} layers={outline} />
+      {/if}
+      {#if selected}
+        <Marker lngLat={selected.at}>
+          <div class="popup">{selected.name} <button onclick={() => { selected = undefined; }}>Close</button></div>
+        </Marker>
+      {/if}
+      <Status />
+    </Map>
   {/if}
 </div>

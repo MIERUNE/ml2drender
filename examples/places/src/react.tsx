@@ -1,20 +1,18 @@
-import { Map, Marker, Overlay, usePresentedMap, type Camera } from '@ml2drender/react';
-import type { RenderedFeature, StyleSpecification, SubmitOutcome } from '@ml2drender/wasm';
-import { memo, StrictMode, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
+import { Map, Marker, Overlay, useMap, usePresentedMap, type Camera, type MapHandle, type MapProps } from '@ml2drender/react';
+import type { MapPointerEvent, StyleSpecification, SubmitOutcome } from '@ml2drender/wasm';
+import { memo, StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { bindPicking, createHost, type Host } from './host.ts';
 import {
-  basemaps, buildingLayers, buildingSources, categories, defaultColor, loadBasemap, placeLayers, places, placeSources, slots,
+  basemaps, buildingLayers, buildingSources, categories, defaultColor, loadBasemap, pickLayers, placeLayers, places, placeSources, slots,
   type Basemap, type Category, type Place,
 } from './places.ts';
 
-interface MapHandle { flyTo(target: { center: readonly [number, number]; zoom?: number }): void }
-
-function Status({ onRetry }: { onRetry: () => void }) {
+function Status() {
+  const { getSession } = useMap();
   const map = usePresentedMap();
   return (
     <>
-      {map?.isLoading && <div className="bar" role="status">Loading <button onClick={onRetry}>Retry</button></div>}
+      {map?.isLoading && <div className="bar" role="status">Loading <button onClick={() => void getSession()?.retryFailed()}>Retry</button></div>}
       <div className="credits">
         {map?.attributions.map(({ source, html }) => <span key={source}>{html.replace(/<[^>]*>|&copy;/g, '')}</span>)}
       </div>
@@ -23,25 +21,9 @@ function Status({ onRetry }: { onRetry: () => void }) {
 }
 
 /** Holds the camera so that moving the map does not re-render the rest of the page. */
-function CameraMap({ ref, host, style, onHover, onPick, onSubmit, children }: {
-  ref: Ref<MapHandle>; host: Host; style: StyleSpecification; children: ReactNode;
-  onHover: (feature: RenderedFeature | undefined) => void;
-  onPick: (feature: RenderedFeature | undefined) => void;
-  onSubmit: (outcome: SubmitOutcome) => void;
-}) {
+function CameraMap(props: Omit<MapProps, 'view' | 'onViewChange'>) {
   const [view, setView] = useState<Camera>({ center: [139.75, 35.68], zoom: 11 });
-  const stage = useRef<HTMLDivElement>(null);
-  useImperativeHandle(ref, () => ({ flyTo: target => host.flyTo(target, setView) }), [host]);
-  useEffect(() => bindPicking(stage.current!, host, { hover: onHover, click: onPick }), [host, onHover, onPick]);
-  return (
-    <div className="stage" ref={stage}>
-      <Map className="map" style={style} slots={slots} view={view} createSession={host.createSession} onSubmit={onSubmit}
-        onViewChange={next => { host.stopFlight(); setView(next); }}>
-        {children}
-        <Status onRetry={host.retry} />
-      </Map>
-    </div>
-  );
+  return <Map {...props} view={view} onViewChange={setView} />;
 }
 
 const PlaceList = memo(({ shown, hovered, selected, onHover, onSelect }: {
@@ -65,7 +47,6 @@ function parse(text: string): unknown {
 
 function App() {
   const [errors, setErrors] = useState(0);
-  const [host] = useState(() => createHost({ onError: () => setErrors(count => count + 1) }));
   const map = useRef<MapHandle>(null);
   const [basemap, setBasemap] = useState<Basemap>('positron');
   const [style, setStyle] = useState<StyleSpecification>();
@@ -92,23 +73,25 @@ function App() {
   ], [hovered, selected]);
   const outline = useMemo(() => building === undefined ? undefined : buildingLayers(building), [building]);
 
-  const hoverFeature = useCallback((feature: RenderedFeature | undefined) =>
-    setHovered(feature?.layer.id === 'points' ? String(feature.id) : undefined), []);
-  const pick = useCallback(async (feature: RenderedFeature | undefined) => {
+  function hover(event: MapPointerEvent | undefined) {
+    const feature = event?.features[0];
+    setHovered(feature?.layer.id === 'points' ? String(feature.id) : undefined);
+  }
+  async function pick({ features: [feature] }: MapPointerEvent) {
     setBuilding(feature?.layer.id === 'building' ? feature.id : undefined);
     setSelected(feature?.layer.id === 'points' ? places.find(place => place.id === feature.id) : undefined);
     if (feature?.layer.id === 'clusters' && feature.geometry?.type === 'Point') {
-      const zoom = await host.presented()!.getClusterExpansionZoom({ scope: 'places', id: 'places' }, feature.properties.cluster_id as number);
+      const zoom = await map.current!.getSession()!.presented.getSnapshot()!.getClusterExpansionZoom({ scope: 'places', id: 'places' }, feature.properties.cluster_id as number);
       map.current?.flyTo({ center: feature.geometry.coordinates, zoom });
     }
-  }, [host]);
+  }
   const select = useCallback((place: Place) => {
     setSelected(place);
     map.current?.flyTo({ center: place.at, zoom: 15 });
   }, []);
-  const submitted = useCallback((outcome: SubmitOutcome) => {
+  function submitted(outcome: SubmitOutcome) {
     if ('diagnostics' in outcome) setProblem(outcome.diagnostics.map(({ message }) => message).join('\n'));
-  }, []);
+  }
 
   return (
     <div className="app">
@@ -130,7 +113,8 @@ function App() {
         <PlaceList shown={shown} hovered={hovered} selected={selected?.id} onHover={setHovered} onSelect={select} />
       </div>
       {style && (
-        <CameraMap ref={map} host={host} style={style} onHover={hoverFeature} onPick={pick} onSubmit={submitted}>
+        <CameraMap ref={map} className="map" style={style} slots={slots} pickLayers={pickLayers} onHover={hover} onClick={pick}
+          onSubmit={submitted} sessionOptions={{ onError: () => setErrors(count => count + 1) }}>
           <Overlay scope="places" order={2} sources={sources} layers={layers} featureState={state} />
           {outline && <Overlay scope="building" order={1} slot="belowLabels" baseSources={buildingSources} layers={outline} />}
           {selected && (
@@ -138,6 +122,7 @@ function App() {
               <div className="popup">{selected.name} <button onClick={() => setSelected(undefined)}>Close</button></div>
             </Marker>
           )}
+          <Status />
         </CameraMap>
       )}
     </div>

@@ -544,8 +544,25 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   canvas.dispatch('pointerup', { pointerId: 10, pointerType: 'touch', button: 0, clientX: 210, clientY: 170 });
   canvas.dispatch('pointerup', { pointerId: 11, pointerType: 'touch', button: 0, clientX: 410, clientY: 170 });
 
+  // Commands start from the current view, and the next gesture takes over.
+  const from = currentView;
+  controller.flyTo({ center: [from.center[0] + 40, 0], zoom: 6 });
+  step(100);
+  assert.ok(currentView.center[0] > from.center[0] && currentView.center[0] < from.center[0] + 40);
+  canvas.dispatch('wheel', { deltaMode: 0, deltaY: 10, clientX: 260, clientY: 170 });
+  const interrupted = currentView;
+  step(5000);
+  assert.equal(currentView, interrupted);
+  controller.easeTo({ bearing: 20 });
+  step(500);
+  assert.equal(currentView.bearing, 20);
+  assert.equal(currentView.zoom, interrupted.zoom);
+
   // Reduced motion: double-click and keyboard jump immediately without animation frames.
   reduced = true;
+  controller.flyTo({ center: [10, 10], zoom: 5, bearing: 0 });
+  step(1);
+  assert.deepEqual([currentView.center, currentView.zoom], [[10, 10], 5]);
   scheduled.clear();
   const zoomBeforeDbl = currentView.zoom;
   canvas.dispatch('dblclick', { clientX: 260, clientY: 170, shiftKey: false });
@@ -559,6 +576,8 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   // Teardown removes every listener and disconnects ResizeObserver.
   controller.dispose();
   controller.dispose();
+  controller.flyTo({ zoom: 1 });
+  assert.equal(scheduled.size, 0);
   assert.equal(roDisconnected, true);
   assert.equal(canvas.listenerCount(), 0);
 }

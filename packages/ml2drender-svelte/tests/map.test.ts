@@ -187,3 +187,16 @@ test('without onViewChange the page keeps its scrolling', async () => {
   await color('#ffff00');
   assert.deepEqual(await canvas(), { takesWheel: false, touchAction: 'auto', tabIndex: -1 });
 });
+
+test('by default an invalid overlay is logged once and leaves the others alone', async () => {
+  await set({ mounted: false });
+  await set({ mounted: true, plain: true, overlays: [{ id: 'red', order: 1 }] });
+  await color('#ff0000', ...AREA);
+  await set({ base: 'black', overlays: [{ id: 'red', color: 'broken', order: 1 }, { id: 'blue', order: 0 }] });
+  await color('#000000', 190, 140);
+  await color('#ff0000', ...AREA);
+  await page.evaluate(() => window.harness.wheel(-10, -10));
+  await settle();
+  assert.equal(errors.length, 1, errors.join());
+  assert.match(errors[0], /invalid parts/);
+});

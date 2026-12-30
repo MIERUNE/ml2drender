@@ -84,9 +84,9 @@
     {slots}
     {view}
     {projection}
-    {createSession}
+    createSession={current.plain ? undefined : createSession}
     onViewChange={current.still ? undefined : next => { if (!current.locked) view = next; }}
-    onSubmit={outcome => stats.outcomes.push(outcome)}
+    onSubmit={current.plain ? undefined : outcome => stats.outcomes.push(outcome)}
     canvasStyle="width: 400px; height: 300px;"
   >
     {#each current.overlays as item (item.id)}

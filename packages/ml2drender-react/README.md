@@ -16,6 +16,10 @@
 - `usePresentedMap()` gives components inside `<Map>` the displayed frame, for projecting coordinates and querying features. It re-renders them on every frame.
 - When only `view` changes, `<Map>` uses `session.submitView()` and never reads the sources.
 - `projection` sets the camera of gestures and motion. Switch it together with the `projection` of the style, for example to `'globe'`. The map does not remount, and markers behind the horizon hide.
+- `onClick` and `onHover` report the position and the features there, topmost first. `pickLayers` limits which layers count. A drag is not a click, and hover is checked again when the map comes to rest under the pointer.
+- A `ref` on `<Map>`, or `useMap()` inside it, gives `flyTo`, `easeTo` and `getSession()`. Camera moves go through `onViewChange`, and the next gesture takes over.
+- An invalid overlay keeps its last valid version, is logged once, and leaves the other overlays, the base style and the camera working. For the strict behavior pass `sessionOptions={{ overlayErrorPolicy: 'reject' }}`.
+- `sessionOptions` also takes `loadResource`, `onError` and the other options of `createBrowserSession`. Set `queryable: true` there to query features without `onClick` or `onHover`.
 - Without `onViewChange` when it mounts, the map takes no gestures and the page scrolls over it.
 
 Tests, from the repository root after `pnpm build:wasm`. They need Chrome, or set `CHROME` to an executable:

@@ -15,6 +15,7 @@ const props = $state<{ state: HarnessState; view: Camera; customStyle?: StyleSpe
     dot: false,
     locked: false,
     still: false,
+    plain: false,
     retain: false,
     markerLng: 0,
   },

@@ -17,9 +17,12 @@ after(async () => {
   await server?.close();
 });
 
-async function open(name: string, fail = false) {
-  const page = await browser.newPage({ viewport: { width: 1060, height: 600 } });
-  page.setDefaultTimeout(5000);
+/** Without motion, a selected place is there at once, however busy the machine is. */
+async function open(name: string, { fail = false, motion = false } = {}) {
+  const page = await browser.newPage({
+    viewport: { width: 1060, height: 600 }, reducedMotion: motion ? 'no-preference' : 'reduce',
+  });
+  page.setDefaultTimeout(10_000);
   const errors: string[] = [], tiles = { fail, delay: 0, requests: 0 };
   page.on('pageerror', error => errors.push(String(error)));
   await page.route('https://tiles.openfreemap.org/**', async route => {
@@ -55,7 +58,7 @@ function driver(page: Page) {
     return n;
   }, color);
   async function count(color: string, accept: (n: number) => boolean): Promise<number> {
-    const end = Date.now() + 5000;
+    const end = Date.now() + 10_000;
     for (;;) {
       const n = await pixels(color);
       if (accept(n)) return n;
@@ -70,14 +73,13 @@ function driver(page: Page) {
   return {
     pixels, count, list, popup, popupX,
     alert: page.getByRole('alert'),
-    /** Select in the list and wait for the flight to end. */
+    /** Select in the list and wait until the map shows the place in the middle. */
     async visit(name: string) {
       await list(name).click();
       await page.waitForFunction(() => {
         const box = document.querySelector('.popup')?.getBoundingClientRect();
         return box && Math.abs(box.x + box.width / 2 - 660) < 1;
-      }, undefined, { timeout: 8000 });
-      await page.waitForTimeout(200);
+      });
     },
     click: (x: number, y: number) => page.mouse.click(260 + x, y),
   };
@@ -110,7 +112,7 @@ for (const name of ['react', 'svelte']) {
     });
 
     test('a gesture takes over from a flight', async () => {
-      const { page, list, popup, popupX, errors } = await open(name);
+      const { page, list, popup, popupX, errors } = await open(name, { motion: true });
       await list('cafe 3').click();
       await page.waitForTimeout(250);
       await page.mouse.move(600, 500);
@@ -203,7 +205,7 @@ for (const name of ['react', 'svelte']) {
     });
 
     test('a retry brings back failed tiles', async () => {
-      const { page, tiles, count, pixels, errors } = await open(name, true);
+      const { page, tiles, count, pixels, errors } = await open(name, { fail: true });
       await page.getByText('failed downloads').waitFor();
       assert.equal(await pixels(BUILDING), 0);
       tiles.fail = false;

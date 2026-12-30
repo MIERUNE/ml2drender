@@ -41,6 +41,8 @@ export interface HarnessState {
   hidden: boolean;
   locked: boolean;
   still: boolean;
+  /** Leave the session and its outcomes to the defaults. */
+  plain: boolean;
   retain: boolean;
   remote: boolean;
   markerLng: number;
@@ -48,7 +50,7 @@ export interface HarnessState {
 
 const stats = { requests: 0, offline: false, created: 0, disposed: 0, bystander: 0, submitted: [] as string[][], outcomes: [] as SubmitOutcome[] };
 let state: HarnessState = {
-  mounted: true, base: 'white', overlays: [], dot: false, suspended: false, hidden: false, locked: false, still: false, retain: false, remote: false, markerLng: 0,
+  mounted: true, base: 'white', overlays: [], dot: false, suspended: false, hidden: false, locked: false, still: false, plain: false, retain: false, remote: false, markerLng: 0,
 };
 let update: (state: HarnessState) => void;
 let camera: Camera;
@@ -89,10 +91,10 @@ function CameraMap({ state }: { state: HarnessState }) {
   return (
     <>
       <Bystander />
-      <Map style={styles[state.base]} slots={{ belowLabel: 'label' }} view={view} createSession={createSession}
+      <Map style={styles[state.base]} slots={{ belowLabel: 'label' }} view={view} createSession={state.plain ? undefined : createSession}
         projection={state.base === 'globe' ? 'globe' : 'mercator'}
         onViewChange={state.still ? undefined : next => { if (!state.locked) setView(next); }}
-        onSubmit={outcome => stats.outcomes.push(outcome)} canvasStyle={{ width: 400, height: 300 }}>
+        onSubmit={state.plain ? undefined : outcome => stats.outcomes.push(outcome)} canvasStyle={{ width: 400, height: 300 }}>
         {state.overlays.map(({ id, color = id, order, slot }) =>
           <Overlay key={id} scope={id} order={order} slot={slot} sources={sources} layers={fills[color]} />)}
         {state.remote && <Overlay scope="remote" sources={remoteSources} layers={fills.red} />}

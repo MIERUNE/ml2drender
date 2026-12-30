@@ -15,6 +15,10 @@
 - `layerSlot` names one of the `slots` of `<Map>`. It is `slot` in the session API and in React, but Svelte reserves that attribute.
 - `<Marker>` subscribes directly to `session.presented` so HTML markers stay aligned with the painted canvas and hide automatically when behind a globe horizon.
 - Switching `projection` between `'mercator'` and `'globe'` updates gesture and motion math in place without remounting the canvas.
+- `onClick` and `onHover` report the position and the features there, topmost first. `pickLayers` limits which layers count. A drag is not a click, and hover is checked again when the map comes to rest under the pointer.
+- `bind:this` on `<Map>`, or `getMap()` inside it, gives `flyTo`, `easeTo` and `getSession()`. Camera moves go through `onViewChange`, and the next gesture takes over.
+- An invalid overlay keeps its last valid version, is logged once, and leaves the other overlays, the base style and the camera working. For the strict behavior pass `sessionOptions={{ overlayErrorPolicy: 'reject' }}`.
+- `sessionOptions` also takes `loadResource`, `onError` and the other options of `createBrowserSession`. Set `queryable: true` there to query features without `onClick` or `onHover`.
 - Without `onViewChange` when it mounts, the map takes no gestures and the page scrolls over it.
 
 Tests, from the repository root after `pnpm build:wasm`. They need Chrome, or set `CHROME` to an executable:

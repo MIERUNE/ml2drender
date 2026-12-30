@@ -3,7 +3,7 @@ import {
   transformGlobeView, transformMercatorView, worldSize, type GlobeProjection, type MercatorTransform,
 } from './camera.ts';
 import { getFrameUpdate } from './frame-update.ts';
-import { createCameraMotion, type MercatorAnimation, type MercatorMotion } from './motion.ts';
+import { createCameraMotion, type MercatorAnimation, type MercatorMotion, type MercatorMotionOptions } from './motion.ts';
 import type { DisplayFrame, MapFrame, RenderHints } from './session.ts';
 
 /** Camera projection used for gesture and motion math in {@link attachMapCanvas}. */
@@ -122,6 +122,11 @@ export interface MapCanvasController<P extends DisplayPresenter = CanvasPresente
   readonly presenter: P;
   /** Drive a {@link MercatorAnimation} on the controller's animation loop until it finishes or is interrupted. */
   animate(animation: MercatorAnimation): void;
+  /** Fly from the current view to a target through `onViewChange`, zooming out for long distances. The next gesture,
+   * resize or motion interrupts it. Jumps under reduced motion. Does nothing without `onViewChange` or a view. */
+  flyTo(target: MercatorMotionOptions): void;
+  /** Like `flyTo`, moving at an even pace over 500 ms unless `durationMs` is given. */
+  easeTo(target: MercatorMotionOptions): void;
   /** Request a coalesced draw on the next animation frame. */
   scheduleDraw(): void;
   /** Detach all listeners, observers, timers and subscriptions. Does not dispose `session` or a caller-supplied `presenter`. Safe to repeat. */
@@ -248,7 +253,7 @@ function contentBox(canvas: HTMLCanvasElement, insets: CanvasInsets = readCanvas
   };
 }
 
-function canvasPoint(canvas: HTMLCanvasElement, clientX: number, clientY: number, insets?: CanvasInsets): [number, number] {
+export function canvasPoint(canvas: HTMLCanvasElement, clientX: number, clientY: number, insets?: CanvasInsets): [number, number] {
   const box = contentBox(canvas, insets);
   return [clientX - box.left, clientY - box.top];
 }
@@ -427,6 +432,12 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     settlePan();
     activeAnimation = animation;
     requestFrame();
+  }
+
+  function moveTo(kind: 'flyTo' | 'easeTo', target: MercatorMotionOptions) {
+    const view = getView();
+    if (disposed || !view || !onViewChange) return;
+    animate(motion[kind](view, isReducedMotion() ? { ...target, durationMs: 0 } : target, now()));
   }
 
   function scheduleDraw() {
@@ -828,6 +839,8 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     motion,
     presenter,
     animate,
+    flyTo: target => moveTo('flyTo', target),
+    easeTo: target => moveTo('easeTo', target),
     scheduleDraw,
     dispose() {
       if (disposed) return;
