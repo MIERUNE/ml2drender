@@ -85,6 +85,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 - [Wasm function sizes and symbol sorting](wasm-functions.md)
 - [Cache replay](cache-replay.md)
+- [Reading inline GeoJSON collections](inline-geojson.md)
 - [GeoJSON tiling and clustering](geojson-tiling.md)
 - [Output-sized Mercator framebuffers](mercator-margin.md)
 - [Projected MVT export](mvt-export.md)

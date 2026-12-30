@@ -73,7 +73,7 @@ impl Source {
     }
 }
 
-fn invalid_source(id: &str) -> Error {
+pub(crate) fn invalid_source(id: &str) -> Error {
     Error::Style(format!("invalid or unsupported source {id:?}"))
 }
 

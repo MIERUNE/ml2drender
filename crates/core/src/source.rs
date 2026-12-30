@@ -101,6 +101,14 @@ pub(crate) struct GeoJsonConfig {
 }
 
 impl GeoJsonConfig {
+    pub(crate) fn builder(&self, count: usize) -> geojson::Builder {
+        geojson::Builder::new(self.options.clone(), count, self.filter.is_none())
+    }
+
+    pub(crate) fn filter<'a>(&'a self, check: &'a (dyn Fn(&str) -> bool + Sync)) -> impl FnMut(&J) -> bool + 'a {
+        geojson_filter(self.filter.as_deref(), check)
+    }
+
     pub(crate) fn from_options(o: GeoJsonOptions, identity: bool) -> Self {
         let scale = geojson::EXTENT / 512.0;
         let cluster = o.cluster.map(|c| supercluster::Options {

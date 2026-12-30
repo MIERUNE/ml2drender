@@ -1,6 +1,6 @@
 //! Reads a GeoJSON document without holding the JSON tree of its features.
 
-use super::{GFeature, Options, convert_feature};
+use super::{EXTENT, GFeature, GeoJsonIndex, Options, convert_feature, updates};
 use serde_core::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value as J};
 use std::fmt;
@@ -35,9 +35,14 @@ impl<'de> Visitor<'de> for Document<'_> {
                 // The last one counts if the key repeats. The type can come later, so another
                 // kind of object may discard these features.
                 self.features.clear();
-                let seed =
-                    Features(Document { features: &mut *self.features, options: self.options, keep: &mut *self.keep });
-                map.next_value_seed(seed)?;
+                let tolerance = self.options.sq_tolerance();
+                let mut row = 0;
+                map.next_value_seed(Features(&mut |feature| {
+                    if (self.keep)(feature) {
+                        convert_feature(self.features, feature, &feature["geometry"], row, tolerance, self.options);
+                        row += 1;
+                    }
+                }))?;
             } else {
                 rest.insert(key, map.next_value()?);
             }
@@ -46,7 +51,7 @@ impl<'de> Visitor<'de> for Document<'_> {
     }
 }
 
-struct Features<'a>(Document<'a>);
+pub(crate) struct Features<'a>(pub &'a mut dyn FnMut(&J));
 
 impl<'de> DeserializeSeed<'de> for Features<'_> {
     type Value = ();
@@ -64,17 +69,84 @@ impl<'de> Visitor<'de> for Features<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let Document { features, options, keep } = self.0;
-        let sq_tolerance = options.sq_tolerance();
-        // generateId numbers the features left after the filter.
-        let mut index = 0;
         while let Some(feature) = seq.next_element::<J>()? {
-            if keep(&feature) {
-                convert_feature(features, &feature, &feature["geometry"], index, sq_tolerance, options);
-                index += 1;
-            }
+            (self.0)(&feature);
         }
         Ok(())
+    }
+}
+
+/// Check the array shape and size the index without allocating feature trees.
+pub(crate) struct Count;
+
+impl<'de> DeserializeSeed<'de> for Count {
+    type Value = usize;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<usize, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Count {
+    type Value = usize;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an array of features")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+        let mut count = 0;
+        while seq.next_element::<serde_core::de::IgnoredAny>()?.is_some() {
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+pub(crate) struct Builder {
+    features: Vec<GFeature>,
+    options: Options,
+    tolerance: f64,
+    row: usize,
+    editable: bool,
+    candidates: Vec<(usize, Option<updates::Id>)>,
+}
+
+impl Builder {
+    pub(crate) fn new(options: Options, count: usize, unfiltered: bool) -> Self {
+        Self {
+            features: if unfiltered { Vec::with_capacity(count) } else { Vec::new() },
+            tolerance: options.sq_tolerance(),
+            editable: unfiltered && !options.generate_id && options.cluster.is_none(),
+            options,
+            row: 0,
+            candidates: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, feature: &J) {
+        let start = self.features.len();
+        let options = &self.options;
+        convert_feature(&mut self.features, feature, &feature["geometry"], self.row, self.tolerance, options);
+        // Only rows with no geometry or no guaranteed part in the center
+        // world can lose their ID during conversion and wrapping.
+        if self.editable {
+            let b = options.buffer / EXTENT;
+            if !self.features[start..].iter().any(|f| options.identity || (f.min_x >= -b && f.max_x < 1.0 + b)) {
+                self.candidates.push((self.row, updates::feature_key(feature, options)));
+            }
+        }
+        self.row += 1;
+    }
+
+    pub(crate) fn finish(mut self) -> GeoJsonIndex {
+        self.features.shrink_to_fit();
+        let mut index = GeoJsonIndex::from_features(self.features, self.options);
+        if self.editable {
+            let mut candidates = self.candidates.into_iter().peekable();
+            index.collect_hidden(self.row, |row, _| {
+                while candidates.next_if(|(i, _)| *i < row).is_some() {}
+                candidates.next_if(|(i, _)| *i == row)?.1
+            });
+        }
+        index
     }
 }
 

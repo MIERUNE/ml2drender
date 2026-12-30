@@ -1,5 +1,7 @@
 //! Style JSON validation and compilation into reusable [`CompiledStyle`] snapshots.
 
+mod inline;
+
 use std::rc::Rc;
 
 use serde_json::Value as J;
@@ -35,7 +37,7 @@ impl CompiledStyle {
     }
 
     fn check(style_json: &str, rejects: impl Fn(expression::style::DiagnosticCode) -> bool) -> Result<(), Error> {
-        let mut document: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+        let (mut document, collections) = inline::parse(style_json)?;
         Self::check_document(&document, rejects)?;
         // Hold sources to the rules for adding one by an edit.
         if let Some(J::Object(sources)) = document.get_mut("sources").map(J::take) {
@@ -43,7 +45,7 @@ impl CompiledStyle {
                 edits::check_source(&id, source)?;
             }
         }
-        Ok(())
+        collections.finish(None, &symbol::is_supported_script, true)
     }
 
     fn check_document(document: &J, rejects: impl Fn(expression::style::DiagnosticCode) -> bool) -> Result<(), Error> {
@@ -81,7 +83,7 @@ impl CompiledStyle {
         checked: bool,
         parse: impl FnOnce(J, serde_json::Map<String, J>) -> Result<style::Style, Error>,
     ) -> Result<Self, Error> {
-        let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+        let (mut json, collections) = inline::parse(style_json)?;
         if checked {
             Self::check_document(&json, |_| true)?;
         }
@@ -135,6 +137,7 @@ impl CompiledStyle {
             }
             sources.insert(id, source);
         }
+        collections.finish(Some(&mut sources), script_check, checked)?;
         #[cfg(not(feature = "font-faces"))]
         let mut style = parse(json, source_filters)?;
         let mut consumers = HashMap::default();

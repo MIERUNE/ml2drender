@@ -25,6 +25,7 @@ pub(crate) fn is_type(name: &str) -> bool {
 }
 
 mod stream;
+pub(crate) use stream::{Builder, Count, Features};
 mod updates;
 pub(super) use updates::{Dirty, Update};
 
