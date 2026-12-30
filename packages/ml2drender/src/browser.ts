@@ -205,6 +205,9 @@ export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresente
   };
 }
 
+/** How long a drag's movement counts toward its inertia. */
+const INERTIA_WINDOW_MS = 100;
+
 interface PointerSample {
   readonly t: number;
   readonly x: number;
@@ -693,7 +696,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     }
     const t = now();
     samples.push({ t, x: point[0], y: point[1] });
-    const cutoff = t - 100;
+    const cutoff = t - INERTIA_WINDOW_MS;
     while (samples.length > 2 && samples[0].t < cutoff) samples.shift();
     if (pixelPan) panOrigin = dragOrigin;
     propose(transformView(dragStartView, { from: dragStartPoint, to: point }));
@@ -723,11 +726,12 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       if (endedDrag && event.type === 'pointerup' && inertia && !isReducedMotion() && samples.length >= 2) {
         const last = samples[samples.length - 1];
         const first = samples[0];
+        const resting = now() - last.t > INERTIA_WINDOW_MS; // Held still before the release.
         const dt = (last.t - first.t) / 1000;
         const dx = last.x - first.x;
         const dy = last.y - first.y;
         const view = getView();
-        if (view && dt > 0 && Math.hypot(dx, dy) > 2) {
+        if (view && !resting && dt > 0 && Math.hypot(dx, dy) > 2) {
           const vx = dx / dt;
           const vy = dy / dt;
           if (Math.hypot(vx, vy) > 40) {

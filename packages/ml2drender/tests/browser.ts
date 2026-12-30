@@ -529,6 +529,19 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   step(50);
   assert.ok(currentView.center[0] > lngAtRelease, 'inertia continues panning after release');
 
+  // Holding still before the release leaves the map where it is.
+  canvas.dispatch('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 210, clientY: 170 });
+  for (const clientX of [185, 160]) {
+    clock += 16;
+    canvas.dispatch('pointermove', { pointerId: 1, pointerType: 'mouse', button: 0, clientX, clientY: 170 });
+  }
+  clock += 1000;
+  const held = currentView.center[0];
+  canvas.dispatch('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 160, clientY: 170 });
+  step(50);
+  step(500);
+  assert.equal(currentView.center[0], held, 'no inertia after a pause');
+
   // Wheel zooms in around cursor and prevents default scrolling.
   const zoomBeforeWheel = currentView.zoom;
   const wheelPrevented = canvas.dispatch('wheel', { deltaMode: 0, deltaY: -150, clientX: 260, clientY: 170 });
