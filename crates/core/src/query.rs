@@ -380,6 +380,8 @@ impl LayerIndex {
 pub struct FeatureIndex {
     #[cfg(feature = "gpu-prototype")]
     terrain: Vec<[[f32; 3]; 3]>,
+    #[cfg(feature = "gpu-prototype")]
+    drape: Option<crate::gpu::camera::Drape>,
     css: [f64; 2],
     identity: bool,
     clip: Bounds,
@@ -595,12 +597,28 @@ impl FeatureIndex {
         let mut serializer = serde_json::Serializer::new(&mut output);
         let mut hits = serializer.serialize_seq(None).map_err(json_error)?;
         #[cfg(feature = "gpu-prototype")]
-        let nearest =
-            (bounds[0] == bounds[2] && bounds[1] == bounds[3]).then(|| self.visible_building(bounds)).flatten();
+        let (nearest, ground_point) = if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
+            let ground = self.terrain_depth(bounds);
+            let nearest = self.visible_building(bounds, ground);
+            let map = self.drape.and_then(|d| d.map_point([r * 0.5, b * 0.5], [bounds[0], bounds[1]], ground?));
+            (nearest, map)
+        } else if self.drape.is_some() {
+            return Err(Error::Unsupported("draped features require a point query".into()));
+        } else {
+            (None, None)
+        };
         for (_i, layer) in self.layers.iter().enumerate().rev() {
             if layer.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
                 continue;
             }
+            // Reuse the flat vector index only at the nearest visible surface.
+            #[cfg(feature = "gpu-prototype")]
+            let bounds = if self.drape.is_some() && matches!(layer.info.kind, "fill" | "line") {
+                let Some([u, v]) = ground_point.filter(|_| nearest.is_none()) else { continue };
+                [u, v, u, v]
+            } else {
+                bounds
+            };
             let origin = self.vector_origin;
             let (clip, bounds) = if origin == [0, 0] || layer.info.kind == "symbol" {
                 (self.clip, bounds)

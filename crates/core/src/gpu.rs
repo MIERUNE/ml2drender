@@ -330,20 +330,33 @@ impl Renderer {
         let mut tiles = Vec::new();
         let mut hits = HashMap::default();
         let camera = camera::Camera::new(&self.transform, pitch, meshes.grid.as_ref(), self.tiled());
+        let mut drape = None;
         if pitch != 0. || meshes.grid.is_some() {
             if self.tiled() || self.transform.identity || self.transform.bearing_deg != 0. {
                 return unsupported("pitch and terrain require a north-up Mercator viewport");
             }
-            if self.style.layers.iter().any(|l| {
-                !l.is_hidden(&eval) && !matches!(l.layer_type(), LayerType::Background | LayerType::FillExtrusion)
-            }) {
-                return unsupported("pitch and terrain currently support only backgrounds and fill-extrusion");
-            }
-            let ground = camera.ground_mesh();
-            if !ground.is_empty() {
-                if let Some(idx) = &mut index {
-                    idx.terrain(&ground);
+            let mut buildings = false;
+            for (i, layer) in self.style.layers.iter().enumerate() {
+                if layer.is_hidden(&eval) {
+                    continue;
                 }
+                match layer.layer_type() {
+                    LayerType::Background if i == 0 => {}
+                    LayerType::FillExtrusion => buildings = true,
+                    LayerType::Fill | LayerType::Line if !buildings => drape = Some(camera.drape()),
+                    LayerType::Fill | LayerType::Line => return unsupported("ground layers above extrusions"),
+                    _ => {
+                        return unsupported(
+                            "pitch and terrain require a base background, ground fills and lines, then buildings",
+                        );
+                    }
+                }
+            }
+            let ground = camera.ground_mesh(drape.is_some());
+            if let Some(idx) = &mut index {
+                idx.terrain(&ground, drape);
+            }
+            if !ground.is_empty() {
                 tiles.push(((usize::MAX, render::dummy_tile()), Part::Buildings(ground)));
             }
         }
@@ -364,6 +377,9 @@ impl Renderer {
                     {
                         clear = color;
                         continue;
+                    }
+                    if drape.is_some() {
+                        return unsupported("draped scenes require a solid background");
                     }
                     let Some(color) = render::background_color(layer, &ctx, w, h) else {
                         return unsupported("patterned or clipped background");
@@ -646,7 +662,7 @@ impl Renderer {
         dashes.retain(|dash| dash.used);
         meshes.dashes = dashes;
         let mut header =
-            json!({"width":w,"height":h,"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
+            json!({"width":w,"height":h,"drape":drape.map(|d|d.0),"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
             "draws":draws,"drops":drops,"dashes":new_dashes,"unusedDashes":unused})
             .to_string()
             .into_bytes();

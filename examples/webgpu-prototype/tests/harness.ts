@@ -230,6 +230,57 @@ const tests = {
     return out;
   },
 
+  async drape() {
+    const area = (id: number, x: number, y: number, w: number, h: number) => ({
+      type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(x,y), toLngLat(x+w,y), toLngLat(x+w,y+h), toLngLat(x,y+h), toLngLat(x,y)]] },
+    });
+    const source = (feature: object) => ({ type: 'geojson', data: feature });
+    const core = new Core(wasm, { version: 8, sources: {
+      park: source(area(1, 88, 118, 320, 116)),
+      road: source({ type: 'Feature', id: 2, properties: {}, geometry: {
+        type: 'LineString', coordinates: [toLngLat(90,176), toLngLat(405,176)] } }),
+      tower: source(area(3, 292, 168, 64, 68)),
+    }, layers: [
+      { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+      { id: 'park', type: 'fill', source: 'park', paint: { 'fill-color': '#00ff00' } },
+      { id: 'road', type: 'line', source: 'road', paint: { 'line-color': '#ff0000', 'line-width': 14 } },
+      { id: 'tower', type: 'fill-extrusion', source: 'tower',
+        paint: { 'fill-extrusion-color': '#0000ff', 'fill-extrusion-height': 1000 } },
+    ] }, view());
+    const executor = await gpu();
+    const [w,n] = toLngLat(0,0), [e,s] = toLngLat(512,512);
+    const out = [];
+    for (const stage of ['flat', 'tilt', 'slope', 'still', 'ridge', 'clear', 'paint', 'retina', 'reset']) {
+      const ratio = stage === 'retina' ? 2 : 1;
+      if (stage === 'paint') {
+        // Skip the frame carrying the color change. Its successor has no writes.
+        core.edit([{ type: 'paint', id: 'road', property: 'line-color', value: '#ff00ff' }]);
+        executor.prepare(core.gpuFrame());
+      }
+      if (stage === 'tilt' || stage === 'retina') core.setView({ ...view(), pitch: 45, pixelRatio: ratio });
+      if (stage === 'slope' || stage === 'ridge') {
+        const h = stage === 'ridge' ? 5000 : 0;
+        core.setTerrain({ columns: 2, rows: 5, bounds: [w,s,e,n],
+          elevations: new Float32Array([0,0,1200,1200,0,0,h,h,0,0]) });
+      }
+      if (stage === 'clear') core.setTerrain();
+      if (stage === 'reset') core.setView(view());
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      const rgba = await executor.pixels();
+      const at = (x: number, y: number) => {
+        const pos = (512 * y * ratio + x) * ratio * 4;
+        return { color: [...rgba.slice(pos, pos + 4)], hits: executor.hits(x + 0.5 / ratio, y + 0.5 / ratio) };
+      };
+      out.push({ stage, passes: executor.groundPasses, road: at(150, 203), north: at(150, 176), park: at(150, 221),
+        seam: at(256, 203), tower: at(320, 203), uploaded: executor.uploaded });
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
   async ridge() {
     const features = [1, 2].map(id => ({ type: 'Feature', id, properties: {},
       geometry: { type: 'Polygon', coordinates: [[toLngLat(160,178), toLngLat(280,178),

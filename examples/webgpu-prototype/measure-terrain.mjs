@@ -25,13 +25,13 @@ try {
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
   const out = await page.evaluate(async () => {
     const results = {};
-    for (const [id, start] of [['pitch', 30], ['height', 90], ['hill', 42]]) {
+    for (const [id, start] of [['pitch', 30], ['height', 90], ['hill', 42], ['road', 3]]) {
       const slider = document.getElementById(id);
       const rows = [];
       for (let i = 0; i < 41; i++) {
         await new Promise(requestAnimationFrame);
         window.written = 0;
-        slider.value = String(start + (i % 20));
+        slider.value = String(start + (i % (id === 'road' ? 10 : 20)));
         const before = performance.now();
         slider.dispatchEvent(new Event('input'));
         const ms = performance.now() - before;

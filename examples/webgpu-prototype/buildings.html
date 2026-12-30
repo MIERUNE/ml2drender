@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
-<title>Terrain and buildings · ml2drender</title>
+<title>Streets and terrain · ml2drender</title>
 <style>
   * { box-sizing: border-box }
   body { margin: 0; background: #f6f6f2; color: #173b40; font: 15px/1.5 system-ui,sans-serif }
@@ -13,29 +13,32 @@
   small { color: #39776f; text-transform: uppercase; font-weight: 650; letter-spacing: .1em }
   h1 { margin: 12px 0; font-size: 25px; letter-spacing: -.04em }
   p { color:#546667; margin: 0 0 16px }
-  label { display:block; font-weight:600; margin: 12px 0 }
+  label { display:block; font-weight:600; margin: 9px 0 }
   input { width:100%; margin:6px 0 0; accent-color: #137569 }
   output { float:right; font-variant-numeric: tabular-nums }
-  #hit { font-size:14px; margin:24px 0 12px; border-top:1px solid #dededa; padding-top:16px }
+  #hit { font-size:14px; margin:14px 0 10px; border-top:1px solid #dededa; padding-top:16px }
   a { font-size:14px; color:#137569 }
   @media (max-width:720px) { main { grid-template-columns:1fr; margin: 2vh auto } }
 </style>
 <main>
-  <canvas width="512" height="512" aria-label="Synthetic city blocks with extruded roofs and walls"></canvas>
+  <canvas width="512" height="512" aria-label="City blocks and roads on sloping terrain"></canvas>
   <section>
     <small>ml2drender · WebGPU</small>
-    <h1>Terrain and buildings</h1>
-    <p>Tilt the camera and raise the hills. Point to a roof or wall to identify the nearest building.</p>
+    <h1>Streets and terrain</h1>
+    <p>Tilt the camera or raise the hills. Point to a building, street or parcel to see what occupies that spot.</p>
     <label>Camera pitch <output id="pitchValue" for="pitch"></output>
       <input id="pitch" type="range" min="0" max="60" value="42">
     </label>
     <label>Hill height <output id="hillValue" for="hill"></output>
       <input id="hill" type="range" min="0" max="150" value="60">
     </label>
+    <label>Road width <output id="roadValue" for="road"></output>
+      <input id="road" type="range" min="3" max="12" value="7">
+    </label>
     <label>Tower height <output id="heightValue" for="height"></output>
       <input id="height" type="range" min="0" max="160" value="105">
     </label>
-    <label>Layer opacity <output id="opacityValue" for="opacity"></output>
+    <label>Building opacity <output id="opacityValue" for="opacity"></output>
       <input id="opacity" type="range" min="0" max="100" value="95">
     </label>
     <p id="hit">Preparing the scene…</p>

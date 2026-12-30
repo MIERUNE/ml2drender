@@ -92,6 +92,33 @@ for (const [name, layout, paint] of [
   }
 });
 
+test('draped roads and fills follow the nearest visible ground through edits and resize', async t => {
+  const states = await run('drape');
+  assert.deepEqual(states.map(s => s.passes), [0, 1, 1, 1, 1, 1, 2, 3, 3]);
+  for (const state of states) t.diagnostic(JSON.stringify(state));
+  for (const { stage, road, north, park, seam, tower, uploaded } of states) {
+    const moved = ['flat', 'slope', 'still', 'reset'].includes(stage);
+    const colored = ['paint', 'retina', 'reset'].includes(stage);
+    const street = moved ? north : road;
+    if (stage === 'ridge') {
+      assert.deepEqual(road.hits, []);
+      assert.ok(road.color[1]! > road.color[0]!);
+      assert.deepEqual(tower.hits, []);
+      continue;
+    }
+    assert.deepEqual(street.hits, [2, 1]);
+    assert.deepEqual(street.color, [255, 0, colored ? 255 : 0, 255]);
+    assert.deepEqual(park.hits, [1]);
+    assert.deepEqual(park.color, [0, 255, 0, 255]);
+    if (!moved) {
+      assert.deepEqual(seam, street);
+      assert.deepEqual(tower.hits, [3]);
+      assert.ok(tower.color[2]! > tower.color[0]!);
+    }
+    if (stage === 'still') assert.equal(uploaded, 0);
+  }
+});
+
 test('pitch, shared depth and a foreground ridge agree with visible building hits', async t => {
   const states = await run('ridge');
   for (const state of states) t.diagnostic(JSON.stringify(state));
@@ -205,6 +232,8 @@ test('the building demo changes height and opacity', async () => {
   assert.equal(await demo.textContent('#pitchValue'), '60°');
   await demo.locator('#hill').press('Home');
   assert.equal(await demo.textContent('#hillValue'), '0 m');
+  await demo.locator('#road').press('End');
+  assert.equal(await demo.textContent('#roadValue'), '12 px');
   await demo.locator('#height').press('End');
   assert.equal(await demo.textContent('#heightValue'), '160 m');
   await demo.locator('#opacity').press('Home');

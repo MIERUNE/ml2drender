@@ -60,6 +60,21 @@ impl HeightField {
     }
 }
 
+/// Inverse of the camera rotation and perspective division. Also sent to
+/// the fragment shader so that a point query samples the same map position.
+#[derive(Clone, Copy)]
+pub(crate) struct Drape(pub(crate) [f64; 4]);
+
+impl Drape {
+    pub(crate) fn map_point(self, center: [f64; 2], screen: [f64; 2], depth: f64) -> Option<[f64; 2]> {
+        let [sin, cos, focal, near] = self.0;
+        let w = near / (1. - depth);
+        let u = (screen[0] - center[0]) * (w / focal) + center[0];
+        let v = (screen[1] - center[1]) * (w / focal) * cos + (focal - w) * sin + center[1];
+        ((0.0..center[0] * 2.).contains(&u) && (0.0..center[1] * 2.).contains(&v)).then_some([u, v])
+    }
+}
+
 pub(crate) struct Camera<'a> {
     t: &'a Transform,
     grid: Option<&'a HeightField>,
@@ -141,9 +156,27 @@ impl<'a> Camera<'a> {
         }
     }
 
-    pub(super) fn ground_mesh(&self) -> Vec<[u32; 4]> {
+    pub(super) fn drape(&self) -> Drape {
+        Drape([self.sin, self.cos, self.focal, self.focal * 0.01])
+    }
+
+    pub(super) fn ground_mesh(&self, need_plane: bool) -> Vec<[u32; 4]> {
         let mut rows = Vec::new();
-        let Some(g) = self.grid else { return rows };
+        let Some(g) = self.grid else {
+            if need_plane {
+                // With pitch alone, put the map on a transparent plane at sea level.
+                let corners = [[0., 0.], [2., 0.], [0., 2.], [2., 2.]].map(|[x, y]| {
+                    let [u, v] = self.t.screen_to_world([x * self.center[0], y * self.center[1]]);
+                    [u, v, 0.]
+                });
+                for tri in [[0, 1, 3], [0, 3, 2]] {
+                    self.triangle(tri.map(|i| corners[i]), |[x, y, z], _| {
+                        rows.push([x.to_bits(), y.to_bits(), z.to_bits(), 0])
+                    });
+                }
+            }
+            return rows;
+        };
         let point = |x, y| {
             [
                 (g.origin[0] + g.step[0] * x as f64) * self.t.world_size,

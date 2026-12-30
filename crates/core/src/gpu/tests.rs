@@ -1162,3 +1162,33 @@ fn query_layer_filters_do_not_reveal_an_occluded_roof() {
     assert_eq!(query("low"), "[]");
     assert_ne!(query("tall"), "[]");
 }
+
+#[test]
+fn the_presented_ground_keeps_its_projection_and_does_not_reorder_overlays() {
+    let shape = regular(1, [0.044, 0.0234], 0.002, 4);
+    let park = fill(&json!({"fill-color":"green"}), &json!({}));
+    let mut r = renderer(std::slice::from_ref(&shape), std::slice::from_ref(&park), view());
+    r.enable_feature_queries();
+    r.defer_feature_hits();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+    assert!(gpu.header["drape"].is_array());
+    let mut old = r.take_feature_index().unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(gpu.header["drape"].is_null());
+    let mut current = r.take_feature_index().unwrap();
+    let hit = |idx: &mut FeatureIndex, y: usize| {
+        idx.complete();
+        let hits = idx.query_json(&json!({"bounds":[256,y,256,y]}).to_string()).unwrap();
+        hits != "[]"
+    };
+    r.settle_hits();
+    assert!(hit(&mut old, 351));
+    assert!(!hit(&mut old, 376));
+    assert!(!hit(&mut current, 351));
+    assert!(hit(&mut current, 376));
+    let houses = json!({"id":"towers","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":220}});
+    let mut r = renderer(&[shape], &[houses, park], view());
+    assert!(matches!(r.gpu_frame_at_pitch(30.), Err(Error::Unsupported(_))));
+    r.gpu_frame().unwrap();
+}

@@ -1,4 +1,4 @@
-// A synthetic block at the equator. At zoom 17 the view spans about 306 m.
+// A synthetic district at the equator. Local drawing coordinates are CSS pixels at zoom 17.
 import { Core, loadCore } from './core.ts';
 import { Executor } from './executor.ts';
 import { toLngLat, view } from './scene.ts';
@@ -6,12 +6,39 @@ import { toLngLat, view } from './scene.ts';
 const canvas = document.querySelector('canvas')!;
 const pitch = document.querySelector<HTMLInputElement>('#pitch')!;
 const hill = document.querySelector<HTMLInputElement>('#hill')!;
+const road = document.querySelector<HTMLInputElement>('#road')!;
 const height = document.querySelector<HTMLInputElement>('#height')!;
 const opacity = document.querySelector<HTMLInputElement>('#opacity')!;
 const hit = document.querySelector('#hit')!;
+const location = (x: number, y: number) => toLngLat(256 + (x - 256) / 32, 256 + (y - 256) / 32);
 const ring = (x: number, y: number, w: number, h: number) =>
-  [[0, 0], [w, 0], [w, h], [0, h], [0, 0]].map(([u, v]) =>
-    toLngLat(256 + (x + u! - 256) / 32, 256 + (y + v! - 256) / 32));
+  [location(x, y), location(x + w, y), location(x + w, y + h), location(x, y + h), location(x, y)];
+
+const names = new Map<number, string>();
+function groundFeature(id: number, name: string, geometry: object) {
+  names.set(id, name);
+  return { type: 'Feature', id, properties: { name }, geometry };
+}
+function districts() {
+  const blocks = Array.from({ length: 25 }, (_, i) => {
+    const x = 33 + 90 * (i % 5), y = 33 + 90 * Math.floor(i / 5);
+    const name = [0, 4, 10, 19, 21].includes(i) ? 'Park' : i % 5 === 3 ? 'Commercial' : 'Residential';
+    return groundFeature(100 + i, name, { type: 'Polygon', coordinates: [ring(x, y, 78, 78)] });
+  });
+  const bank = (offset: number) => Array.from({ length: 41 }, (_, i) =>
+    location(-57 + 15 * i, 511 + 19 * Math.sin(i / 5) + offset));
+  const water = [...bank(0), ...bank(19).reverse()];
+  blocks.push(groundFeature(151, 'River', { type: 'Polygon', coordinates: [[...water, water[0]!]] }));
+  return blocks;
+}
+function streets() {
+  return Array.from({ length: 12 }, (_, i) => {
+    const k = 27 + (i % 6) * 90;
+    const coordinates = i < 6 ? [location(27, k), location(477, k)] : [location(k, 27), location(k, 477)];
+    return groundFeature(200 + i, i === 3 || i === 9 ? 'Avenue' : 'Street', { type: 'LineString', coordinates });
+  });
+}
+const source = (features: object[]) => ({ type: 'geojson', data: { type: 'FeatureCollection', features } });
 
 const tower = 9;
 const buildings = Array.from({ length: 25 }, (_, i) => {
@@ -25,18 +52,29 @@ const buildings = Array.from({ length: 25 }, (_, i) => {
 });
 const style = {
   version: 8,
-  sources: { city: { type: 'geojson', data: { type: 'FeatureCollection', features: buildings } } },
+  sources: { city: source(buildings), land: source(districts()), roads: source(streets()) },
   layers: [
     { id: 'ground', type: 'background', paint: { 'background-color': '#e3e8e5' } },
+    { id: 'parcels', type: 'fill', source: 'land', paint: {
+      'fill-color': ['match', ['get', 'name'], 'Park', '#88c696', 'Commercial', '#efcfa8', 'River', '#64b6cc', '#e9dfca'],
+      'fill-opacity': 0.86,
+    } },
+    { id: 'casing', type: 'line', source: 'roads', layout: { 'line-cap': 'round' },
+      paint: { 'line-color': '#a39f8e', 'line-width': road.valueAsNumber + 2 } },
+    { id: 'streets', type: 'line', source: 'roads', layout: { 'line-cap': 'round' },
+      paint: { 'line-color': '#fffefa', 'line-width': road.valueAsNumber } },
+    { id: 'markings', type: 'line', source: 'roads', filter: ['==', ['get', 'name'], 'Avenue'],
+      paint: { 'line-color': '#d99336', 'line-width': 1.5, 'line-dasharray': [4, 3] } },
     ...[true, false].map(isTower => ({
       id: isTower ? 'tower' : 'blocks', type: 'fill-extrusion', source: 'city',
       filter: [isTower ? '==' : '!=', ['id'], tower],
       paint: {
-      'fill-extrusion-height': ['get', 'meters'],
-      'fill-extrusion-color': ['case', ['==', ['id'], tower], '#ef7333',
-        ['interpolate', ['linear'], ['get', 'meters'], 6, '#b9d3cc', 50, '#237378']],
-      'fill-extrusion-opacity': opacity.valueAsNumber / 100,
-    } })),
+        'fill-extrusion-height': ['get', 'meters'],
+        'fill-extrusion-color': ['case', ['==', ['id'], tower], '#ef7333',
+          ['interpolate', ['linear'], ['get', 'meters'], 6, '#b9d3cc', 50, '#237378']],
+        'fill-extrusion-opacity': opacity.valueAsNumber / 100,
+      },
+    })),
   ],
 };
 // Fixed geographic samples and a separate camera so moving the view never
@@ -56,11 +94,12 @@ try {
   const core = new Core(await loadCore('ml2drender_wasm.wasm'), style, camera());
   const gpu = await Executor.create(canvas);
   let lastHill = -1, lastPitch = pitch.valueAsNumber;
+  let lastWidth = road.valueAsNumber;
   let lastOpacity = opacity.valueAsNumber;
   let pointer: [number, number] | undefined;
   function pick() {
     const id = pointer && gpu.hits(...pointer)[0];
-    hit.textContent = id ? `Building ${id} · ${buildings[id - 1]!.properties.meters} m` : 'Ground';
+    hit.textContent = id ? names.get(id) ?? `Building ${id} · ${buildings[id - 1]!.properties.meters} m` : 'Ground';
   }
   function draw() {
     const feature = buildings[tower - 1]!;
@@ -68,6 +107,11 @@ try {
     if (feature.properties.meters !== height.valueAsNumber) {
       feature.properties.meters = height.valueAsNumber;
       edits.push({ type: 'update-geojson', id: 'city', upsert: [feature], remove: [] });
+    }
+    if (road.valueAsNumber !== lastWidth) {
+      lastWidth = road.valueAsNumber;
+      edits.push({ type: 'paint', id: 'streets', property: 'line-width', value: lastWidth },
+        { type: 'paint', id: 'casing', property: 'line-width', value: lastWidth + 2 });
     }
     if (opacity.valueAsNumber !== lastOpacity) {
       lastOpacity = opacity.valueAsNumber;
@@ -83,6 +127,7 @@ try {
     });
     document.querySelector('#pitchValue')!.textContent = pitch.value + '°';
     document.querySelector('#hillValue')!.textContent = hill.value + ' m';
+    document.querySelector('#roadValue')!.textContent = road.value + ' px';
     document.querySelector('#heightValue')!.textContent = height.value + ' m';
     document.querySelector('#opacityValue')!.textContent = opacity.value + '%';
     pick();
@@ -92,7 +137,7 @@ try {
     pick();
   };
   canvas.onpointerleave = () => { pointer = undefined; pick(); };
-  pitch.oninput = hill.oninput = height.oninput = opacity.oninput = draw;
+  pitch.oninput = hill.oninput = road.oninput = height.oninput = opacity.oninput = draw;
   draw();
 } catch (error) {
   hit.textContent = String(error);

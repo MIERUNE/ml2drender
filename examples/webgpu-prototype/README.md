@@ -13,7 +13,7 @@ pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 
 ## Flat-roof buildings
 
-With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Tilt the camera, raise the hills and change the height or opacity of the buildings. Point at a roof or wall to identify the nearest building. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and a synthetic elevation grid.
+With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Tilt the camera, raise the hills and change the road width, tower height or building opacity. Point at a building, road, river or parcel to identify it. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and a synthetic elevation grid.
 
 The prototype evaluates `fill-extrusion-height`, base, color, optional roof color, opacity, translation and vertical gradient. It reuses the footprint triangles for roofs and builds walls along exterior and courtyard rings. Interactive frames use perspective with a single meter scale at the view center. Tile output uses an orthographic view of roofs so each tile does not introduce its own perspective.
 
@@ -34,27 +34,38 @@ The host provides one decoded grid at a time. Bounds in degrees locate the outer
 
 The two triangles in each cell and the elevation sampler share the same diagonal. A flat roof stands above the highest sampled footprint vertex. Grounded walls reach the lowest sampled vertex. Long edges over valleys and footprints clipped differently in neighboring tiles can still leave gaps or steps.
 
+### Ground fills and roads
+
+For scenes with pitch or a height grid, use a solid background first, then the ground layers (`fill` and `line`), then the `fill-extrusion` layers. The prototype rejects ground layers above buildings to preserve style order. Without a grid, a pitched view uses a plane at sea level.
+
+The executor draws fills, outlines, road casings and dashes into a transparent RGBA8 texture in style order. It costs four bytes per device pixel (4 MiB at 1024 × 1024). At the visible terrain depth the shader reverses perspective and camera rotation to find the point to sample. The texture covers only the flat viewport. Ground outside this rectangle keeps its terrain color. Extending coverage at high pitch will need more map data.
+
+The executor reuses the texture when only pitch, elevation or buildings change. It compares ground draw descriptions, including tile transforms, clips and dash parameters. Mesh writes and buffer resizes invalidate it even in frames that never reach the screen. Resizing the viewport or leaving the draped view releases the texture.
+
+Point queries use the same inverse projection to search the existing flat index. A foreground ridge or building hides the ground behind it. Picking follows vector geometry, so a partially covered edge or a dash gap can differ from the sampled color. Box queries in a draped scene return an unsupported error.
+
 ### Visibility and limits
 
-WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use projected triangles from the presented frame, including terrain occlusion, before applying layer filters. Box queries report intersecting geometry including hidden surfaces.
+WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use projected triangles from the presented frame, including terrain occlusion, before applying layer filters. Without a draped map, box queries report intersecting geometry including hidden surfaces.
 
-Pitch and terrain currently require a north-up Mercator viewport with only background and extrusion layers visible. The CPU renderer skips extrusions. The prototype uses fixed lighting and has no label occlusion. Patterns, shaped roofs, rounded corners and ambient occlusion are unsupported. It projects and packs the mesh on the CPU every frame, even when no vertex bytes change. The 2D editing timings below do not measure this work.
+Pitch and terrain currently require a north-up Mercator viewport. Symbols and circles still require the flat view. The CPU renderer skips extrusions. The prototype uses fixed lighting and has no label occlusion. Patterns, shaped roofs, rounded corners and ambient occlusion are unsupported. It projects and packs the mesh on the CPU every frame, even when no vertex bytes change. The 2D editing timings below do not measure this work.
 
-Run `node --test --test-name-pattern='extrusions|building demo|foreground ridge' tests/drag.test.ts` after building Wasm. The Chrome tests probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer.
+Run `node --test --test-name-pattern='extrusions|building demo|foreground ridge|draped roads' tests/drag.test.ts` after building Wasm. The Chrome tests probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change.
 
 ### Cost of moving the camera
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. It excludes GPU completion and display latency.
 
-One local run with 25 buildings, a 129 × 129 synthetic grid and a 1024 × 1024 output gave these medians over 31 updates after 10 warm-ups per control. The controls run in table order and keep their last value between measurements.
+One local run with 25 buildings, 25 parcels, a river, 12 roads, a 129 × 129 synthetic grid and a 1024 × 1024 output gave these medians over 31 updates after 10 warm-ups per control. The controls run in table order and keep their last value between measurements.
 
 | Control | Handler time | Bytes written |
 | --- | ---: | ---: |
-| Camera pitch | 1.3 ms | 150,240 |
-| One tower height | 1.3 ms | 1,248 |
-| Hill height | 2.0 ms | 121,488 |
+| Camera pitch | 1.4 ms | 155,360 |
+| One tower height | 1.4 ms | 6,368 |
+| Hill height | 2.0 ms | 126,608 |
+| Road width | 1.4 ms | 6,016 |
 
-The screen-space mesh changes with the camera. A future world-space mesh could keep positions on the GPU and send a camera transform. Compare hit accuracy and CPU picking cost before making that change.
+The counts include per-draw uniforms even when the ground texture is reused. The screen-space mesh changes with the camera. A future world-space mesh could keep positions on the GPU and send a camera transform. Compare hit accuracy and CPU picking cost before making that change.
 
 ## How it works
 
