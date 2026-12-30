@@ -13,7 +13,7 @@ const middle = (x?: number, y?: number, layers: Layers = 'fill'): Shape => layer
 const PROBES = [[170, 170], [230, 230], [255, 255], [270, 280], [310, 260], [325, 295], [380, 340], [290, 330], [350, 230], [20, 20],
   [330, 300], [340, 310], [355, 235], [270, 310]] as const;
 
-type Kind = 'move' | 'vertex' | 'pan' | 'recolor' | 'palette' | 'ramp' | 'plain' | 'hover' | 'width' | 'widths' | 'apart';
+type Kind = 'move' | 'vertex' | 'pan' | 'recolor' | 'palette' | 'ramp' | 'plain' | 'hover' | 'width' | 'widths' | 'apart' | 'look' | 'grab';
 /** Pixels that differ by more than one step of a channel, and by more than eight. */
 interface Difference { pixels: number; far: number; max: number; hits: boolean }
 
@@ -87,14 +87,18 @@ const tests = {
     const executor = await gpu();
     executor.prepare(core.gpuFrame());
     executor.present();
+    // Nobody has asked for the hits of the shown frame when the edit comes.
+    core.setView(view(37));
+    executor.prepare(core.gpuFrame());
+    executor.present();
     const before = middle(355, 235), after = middle(270, 310);
     core.edit([replace(before)]);
     executor.prepare(core.gpuFrame());
-    const held = await compare(executor, scene, view());
+    const held = await compare(executor, scene, view(37));
     core.edit([replace(after)]);
     executor.prepare(core.gpuFrame());
     executor.present();
-    return { held, shown: await compare(executor, all(scene, after), view()) };
+    return { held, shown: await compare(executor, all(scene, after), view(37)) };
   },
 
   async cancelAndReject() {
@@ -185,8 +189,13 @@ const tests = {
     executor.present();
     const first = executor.uploaded;
     const ramp = (from: unknown, to: unknown) => ['interpolate', ['linear'], ['id'], 0, from, 100_000, to];
+    const show = () => { executor.prepare(core.gpuFrame()); executor.present(); };
+    const pan = (i: number) => core.setView(view(1 + i % 2));
+    const move = (i: number) => core.edit([replace(middle(330 + (i % 2) * 5, 300, layers))]);
     const change: (i: number) => void = {
-      move: (i: number) => core.edit([replace(middle(330 + (i % 2) * 5, 300, layers))]),
+      move,
+      // The first edit after a pan.
+      grab: move,
       // A corner more on every other edit.
       vertex(i: number) {
         const parcel = middle(330 + i % 5, 300, layers);
@@ -194,7 +203,9 @@ const tests = {
         if (i % 2) (type === 'Polygon' ? coordinates[0]! : coordinates).splice(1, 0, toLngLat(260, 190));
         core.edit([replace(parcel)]);
       },
-      pan: (i: number) => core.setView(view(1 + i % 2)),
+      pan,
+      // A pan, and then a question at one point.
+      look: pan,
       recolor: (i: number) => edit(`${type}-opacity`, 0.5 + (i % 2) * 0.1),
       palette: (i: number) => edit(`${type}-color`, ['match', ['id'], 1, '#e41a1c', 2, '#377eb8', 3, '#4daf4a', i % 2 ? '#aaa' : '#999']),
       ramp: (i: number) => edit(`${type}-color`, ramp(i % 2 ? '#e41a1c' : '#ff7f00', '#377eb8')),
@@ -209,7 +220,9 @@ const tests = {
       },
     }[kind];
     const rows: number[][] = [];
+    const asked: number[] = [];
     for (let i = 0; i < repeats + 3; i++) {
+      if (kind === 'grab') { pan(i); show(); }
       const t = [performance.now()];
       const mark = () => t.push(performance.now());
       change(i);
@@ -221,6 +234,10 @@ const tests = {
       mark();
       await executor.idle();
       mark();
+      if (kind === 'look') {
+        executor.hits(330, 300);
+        if (i >= 3) asked.push(performance.now() - t.at(-1)!);
+      }
       if (i >= 3) rows.push(t.slice(1).map((v, k) => v - t[k]!));
     }
     core.free();
@@ -228,7 +245,8 @@ const tests = {
     const median = (k: number) => +rows.map(r => r[k]!).sort((a, b) => a - b)[rows.length >> 1]!.toFixed(2);
     // The clock ticks in steps of 0.1 ms, which a mean sees through.
     const mean = +(rows.reduce((sum, r) => sum + r[0]! + r[1]!, 0) / rows.length).toFixed(3);
-    return { mean, whole, first, edit: median(0), prepare: median(1), submit: median(2), gpu: median(3), uploaded: executor.uploaded,
+    const ask = asked.length ? { ask: +(asked.reduce((a, b) => a + b) / asked.length).toFixed(3) } : {};
+    return { mean, ...ask, whole, first, edit: median(0), prepare: median(1), submit: median(2), gpu: median(3), uploaded: executor.uploaded,
       memory: wasm.memory.buffer.byteLength >> 20 };
   },
 };

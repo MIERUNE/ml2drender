@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 /// The vector layers missing from a [`FeatureIndex`]. An index can move to another thread, so the
 /// tiles stay in the renderer.
-pub(super) struct Deferred {
+pub(crate) struct Deferred {
     /// Stable slots of all style layers, in draw order.
     order: Vec<usize>,
     built: OnceLock<Built>,
@@ -52,6 +52,13 @@ pub(crate) struct Inputs {
     /// Whether the retained frame lacks the same layers.
     retained: bool,
     scrolling: bool,
+}
+
+#[cfg(feature = "gpu-prototype")]
+impl Inputs {
+    pub(crate) fn id(&self) -> std::sync::Weak<Deferred> {
+        Arc::downgrade(&self.hits)
+    }
 }
 
 impl FeatureIndex {
@@ -141,6 +148,13 @@ impl Renderer {
         self.hit_inputs.extend(inputs);
     }
 
+    /// Add the inputs of a GPU frame. The retained CPU frame stays, and may still need its own.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn add_hit_inputs(&mut self, inputs: Option<Inputs>) {
+        self.hit_inputs.retain(|old| old.retained || Arc::strong_count(&old.hits) > 1);
+        self.hit_inputs.extend(inputs);
+    }
+
     /// Build the hits that indexes still in use left out. Everything but the camera must be as drawn,
     /// so whatever changes the style, its state, images or sources calls this first.
     pub fn settle_hits(&mut self) {
@@ -174,6 +188,10 @@ impl Renderer {
             let built = self.build_hits(&inputs, &inputs.transform, inputs.size);
             if let Some(frame) = frame {
                 frame.set_hits(&built);
+            }
+            #[cfg(feature = "gpu-prototype")]
+            for (i, layer) in &built {
+                self.gpu.settle(&inputs.hits, self.style.layers[*i].index, layer);
             }
             let _ =
                 inputs.hits.built.set(Built { origin: [0, 0], layers: built.into_iter().map(|(_, l)| l).collect() });

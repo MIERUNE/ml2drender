@@ -7,7 +7,7 @@
 use crate::{
     Error, FeatureIndex, HashMap, Renderer,
     expression::style::LayerType,
-    query::LayerIndex,
+    query::{LayerIndex, deferred},
     render::{
         self,
         gpu::{Classes, Geometry, HeldShades, HeldTile, PaintInputs, Replaced, Rule, Shade, Shades, TileShapes},
@@ -19,7 +19,7 @@ use crate::{
     tile_resolution::FrameTiles,
 };
 use serde_json::{Value as J, json};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 type Key = (usize, RenderTile);
 
@@ -36,12 +36,27 @@ pub(crate) struct Meshes {
 struct LayerHits {
     layer: String,
     tiles: Vec<(RenderTile, [usize; 4], [f64; 4])>,
-    index: Arc<LayerIndex>,
+    index: Indexed,
+}
+
+enum Indexed {
+    Now(Arc<LayerIndex>),
+    /// Left out until someone asks. If the index of that frame is freed first, never built.
+    Later(Weak<deferred::Deferred>),
 }
 
 impl Meshes {
     pub(crate) fn holds_any(&self) -> bool {
         !self.live.is_empty()
+    }
+
+    /// Keep hits that were built after their frame, so that the next edit replaces only its own.
+    pub(crate) fn settle(&mut self, of: &Arc<deferred::Deferred>, layer: usize, built: &Arc<LayerIndex>) {
+        if let Some(LayerHits { index, .. }) = self.hits.get_mut(&layer)
+            && matches!(index, Indexed::Later(d) if std::ptr::eq(d.as_ptr(), Arc::as_ptr(of)))
+        {
+            *index = Indexed::Now(Arc::clone(built));
+        }
     }
 }
 
@@ -178,19 +193,28 @@ impl Renderer {
         // A failed frame leaves what the executor holds as it was.
         let result = self.build_gpu_frame(&mut meshes);
         self.gpu = meshes;
-        let (bytes, index) = result?;
+        let (bytes, index, inputs) = result?;
+        self.add_hit_inputs(inputs);
         self.feature_index = index;
         Ok(bytes)
     }
 
     #[allow(clippy::type_complexity)]
-    fn build_gpu_frame(&self, meshes: &mut Meshes) -> Result<(Vec<u8>, Option<Box<FeatureIndex>>), Error> {
+    fn build_gpu_frame(
+        &self,
+        meshes: &mut Meshes,
+    ) -> Result<(Vec<u8>, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
         let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what}")));
         let [w, h] = self.transform.pixel_size();
         let clip = [0, 0, w, h];
         let ctx = self.ctx();
         let eval = self.eval_context(self.transform.zoom);
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
+        if let Some(index) = &mut index {
+            // Only a layer that would be indexed whole is left out, so unlike on the CPU an edit
+            // at rest still patches the last hits.
+            index.defer = self.defer_hits && self.keep_buckets && self.paint_transitions.is_empty();
+        }
         let mut frame = FrameTiles::default();
         let mut clear = [0u8; 4];
         let mut tiles = Vec::new();
@@ -223,7 +247,7 @@ impl Renderer {
                         };
                         if let Some(index) = &mut index {
                             let old = meshes.hits.get(&layer.index);
-                            hits.insert(layer.index, layer_hits(index, layer, &ctx, tiles, clip, &shapes, old));
+                            hits.insert(layer.index, layer_hits(index, (i, layer), &ctx, tiles, clip, &shapes, old));
                         }
                         Ok::<_, Error>(shapes)
                     })?;
@@ -232,8 +256,16 @@ impl Renderer {
                 _ => return unsupported("a layer other than fills and lines"),
             }
         }
-        if let Some(index) = &mut index {
+        let inputs = index.as_mut().and_then(|index| {
             index.finish();
+            self.defer_hits(index, (&self.transform, (w, h), false), frame, false)
+        });
+        if let Some(inputs) = &inputs {
+            for LayerHits { index, .. } in hits.values_mut() {
+                if let Indexed::Later(id) = index {
+                    *id = inputs.id();
+                }
+            }
         }
 
         // Everything is supported. Only now change what the executor is told to hold.
@@ -302,14 +334,15 @@ impl Renderer {
         let mut bytes = (header.len() as u32).to_le_bytes().to_vec();
         bytes.append(&mut header);
         bytes.append(&mut out.payload);
-        Ok((bytes, index))
+        Ok((bytes, index, inputs))
     }
 }
 
-/// Index the hits of a layer. The changes that updated its triangles also say which hits to replace.
+/// Index the hits of a layer, or leave them for later if all are needed. The changes that updated its
+/// triangles also say which hits to replace.
 fn layer_hits(
     index: &mut FeatureIndex,
-    layer: &Layer,
+    (position, layer): (usize, &Layer),
     ctx: &render::Ctx,
     tiles: &[render::TileFeatures],
     clip: [usize; 4],
@@ -324,13 +357,17 @@ fn layer_hits(
         .collect::<Option<Vec<_>>>()
         .map(|c| c.into_iter().flatten().collect());
     let finish = |index| LayerHits { layer: layer.id().to_owned(), tiles: place.clone(), index };
-    if let (Some(old), Some(changed)) = (old.filter(|o| o.layer == layer.id() && o.tiles == place), changed) {
+    let old = old.filter(|o| o.layer == layer.id() && o.tiles == place).and_then(|o| match &o.index {
+        Indexed::Now(index) => Some(index),
+        _ => None,
+    });
+    if let (Some(old), Some(changed)) = (old, changed) {
         if changed.is_empty() {
-            index.push_layer(old.index.clone());
-            return finish(old.index.clone());
+            index.push_layer(old.clone());
+            return finish(Indexed::Now(old.clone()));
         }
         let order: Vec<RenderTile> = tiles.iter().map(|tf| tf.tile).collect();
-        if let Some((base, replaced)) = old.index.delta_base(&order) {
+        if let Some((base, replaced)) = old.delta_base(&order) {
             let mut replaced = replaced.cloned().unwrap_or_default();
             replaced.extend(changed);
             if replaced.len() <= MAX_QUERY_DELTA {
@@ -338,13 +375,16 @@ fn layer_hits(
                 subset.sort_unstable_by_key(|(tile, i)| (order.iter().position(|t| t == tile), *i));
                 index.begin_delta_layer(layer, clip, base, order, replaced);
                 render::query_vector_layer(layer, ctx, tiles, clip, Some(&subset), index);
-                return finish(index.finish_layer().expect("a layer was begun"));
+                return finish(Indexed::Now(index.finish_layer().expect("a layer was begun")));
             }
         }
     }
+    if index.skip(position) {
+        return finish(Indexed::Later(Weak::new()));
+    }
     index.begin_layer(layer, clip);
     render::query_vector_layer(layer, ctx, tiles, clip, None, index);
-    finish(index.finish_layer().expect("a layer was begun"))
+    finish(Indexed::Now(index.finish_layer().expect("a layer was begun")))
 }
 
 #[cfg(test)]

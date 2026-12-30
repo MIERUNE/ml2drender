@@ -142,6 +142,26 @@ struct Scene {
     view: View,
     r: Renderer,
     gpu: Gpu,
+    /// Indexes to ask later, with the hits of their own frame. `None` asks at once.
+    later: Option<Vec<(Box<FeatureIndex>, Vec<String>)>>,
+    shown: usize,
+}
+
+/// The hits at a grid of points.
+fn hits(r: &mut Renderer, mut index: Box<FeatureIndex>) -> Vec<String> {
+    if index.awaits_hits() {
+        r.settle_hits();
+    }
+    index.complete();
+    let point = |x: usize, y: usize| index.query_json(&json!({"bounds":[x, y, x + 1, y + 1]}).to_string()).unwrap();
+    (0..512).step_by(24).flat_map(|x| (0..512).step_by(24).map(move |y| (x, y))).map(|(x, y)| point(x, y)).collect()
+}
+
+#[track_caller]
+fn assert_hits(r: &mut Renderer, index: Box<FeatureIndex>, expected: &[String]) {
+    for (i, (actual, expected)) in hits(r, index).iter().zip(expected).enumerate() {
+        assert_eq!(actual, expected, "hits at point {i}");
+    }
 }
 
 impl Scene {
@@ -152,7 +172,8 @@ impl Scene {
     fn with(layers: Vec<J>) -> Self {
         let features = parcels();
         let r = Renderer::new(&document(&features, &layers), view()).unwrap();
-        let mut scene = Self { features, layers, states: json!([]), view: view(), r, gpu: Gpu::default() };
+        let mut scene =
+            Self { features, layers, states: json!([]), view: view(), r, gpu: Gpu::default(), later: None, shown: 0 };
         scene.r.enable_feature_queries();
         // Tiles record where their features come from once a source has been edited.
         scene.edit(scene.features[0].clone());
@@ -194,16 +215,6 @@ impl Scene {
     /// Prepare a frame, compare it with a new renderer, and return the size of its uploads.
     #[track_caller]
     fn show(&mut self) -> usize {
-        let hits = |r: &mut Renderer| -> Vec<String> {
-            let index = r.take_feature_index().unwrap();
-            let point =
-                |x: usize, y: usize| index.query_json(&json!({"bounds":[x, y, x + 1, y + 1]}).to_string()).unwrap();
-            (0..512)
-                .step_by(24)
-                .flat_map(|x| (0..512).step_by(24).map(move |y| (x, y)))
-                .map(|(x, y)| point(x, y))
-                .collect()
-        };
         self.gpu.apply(&self.r.gpu_frame().unwrap());
         let mut fresh = Renderer::new(&document(&self.features, &self.layers), self.view).unwrap();
         fresh.enable_feature_queries();
@@ -211,10 +222,32 @@ impl Scene {
         let mut expected = Gpu::default();
         expected.apply(&fresh.gpu_frame().unwrap());
         assert!(self.gpu.scene() == expected.scene(), "triangles or colors differ");
-        for (i, (actual, expected)) in hits(&mut self.r).iter().zip(hits(&mut fresh)).enumerate() {
-            assert_eq!(*actual, expected, "hits at point {i}");
+        let index = self.r.take_feature_index().unwrap();
+        let expected = fresh.take_feature_index().unwrap();
+        let expected = hits(&mut fresh, expected);
+        self.shown += 1;
+        match &mut self.later {
+            // Hold some indexes for a few changes, and free others without asking.
+            Some(later) if self.shown % 3 == 1 => later.push((index, expected)),
+            Some(_) if self.shown % 3 == 2 => {}
+            _ => assert_hits(&mut self.r, index, &expected),
+        }
+        if self.later.as_ref().is_some_and(|l| l.len() > 1) {
+            self.ask_first();
         }
         self.gpu.written
+    }
+
+    #[track_caller]
+    fn ask_first(&mut self) {
+        let (index, expected) = self.later.as_mut().unwrap().remove(0);
+        assert_hits(&mut self.r, index, &expected);
+    }
+
+    fn defer(mut self) -> Self {
+        self.r.defer_feature_hits();
+        self.later = Some(Vec::new());
+        self
     }
 }
 
@@ -495,12 +528,65 @@ fn lines_that_a_shader_cannot_draw_are_refused() {
     }
 }
 
+#[test]
+fn hits_are_indexed_when_asked_and_then_patched() {
+    let mut scene = Scene::with(both()).defer();
+    let frame = |scene: &mut Scene| {
+        scene.r.gpu_frame().unwrap();
+        scene.r.take_feature_index().unwrap()
+    };
+    let pan = |scene: &mut Scene, dx: f64| scene.set_view(View { center: [0.044 + dx, 0.044], ..view() });
+    let edit = |scene: &mut Scene, r: f64| scene.edit(regular(210, place(210), r, 4));
+    assert!(!frame(&mut scene).awaits_hits(), "nothing changed");
+    pan(&mut scene, 0.001);
+    let held = frame(&mut scene);
+    assert!(held.awaits_hits());
+    // The edit builds the hits of the frame in use, and patches them for the next.
+    edit(&mut scene, 0.004);
+    assert!(!held.awaits_hits());
+    assert!(!frame(&mut scene).awaits_hits());
+    // Nobody can ask for the hits of this frame any more, so they are never built.
+    pan(&mut scene, 0.002);
+    drop(frame(&mut scene));
+    edit(&mut scene, 0.002);
+    let last = frame(&mut scene);
+    assert!(last.awaits_hits());
+    scene.r.settle_hits();
+    assert!(!last.awaits_hits());
+    edit(&mut scene, 0.003);
+    assert!(!frame(&mut scene).awaits_hits());
+    // A new width moves the hits of the lines only.
+    scene.set_paint("line-width", json!(9));
+    assert!(frame(&mut scene).awaits_hits());
+}
+
+#[test]
+fn a_gpu_frame_leaves_the_later_hits_of_the_cpu_frame_alone() {
+    let mut scene = Scene::with(both()).defer();
+    scene.r.render().unwrap();
+    for step in 1..4 {
+        scene.set_view(View { center: [0.044 + step as f64 * 0.001, 0.044], ..view() });
+        scene.r.render().unwrap();
+        drop(scene.r.take_feature_index());
+        scene.r.gpu_frame().unwrap();
+        scene.edit(regular(210, place(210), 0.002 + step as f64 * 0.001, 4));
+        let pixels = scene.r.render().unwrap();
+        let index = scene.r.take_feature_index().unwrap();
+        let mut fresh = Renderer::new(&document(&scene.features, &scene.layers), scene.view).unwrap();
+        fresh.enable_feature_queries();
+        assert!(pixels == fresh.render().unwrap());
+        let expected = fresh.take_feature_index().unwrap();
+        let expected = hits(&mut fresh, expected);
+        assert_hits(&mut scene.r, index, &expected);
+    }
+}
+
 /// Independent sequences, so that they run at the same time.
 macro_rules! random_changes {
-    ($($name:ident: $layers:expr, $seed:expr;)*) => {$(
+    ($($name:ident: $scene:expr, $seed:expr;)*) => {$(
         #[test]
         fn $name() {
-            random_changes($layers, $seed);
+            random_changes($scene, $seed);
         }
     )*};
 }
@@ -510,19 +596,23 @@ fn both() -> Vec<J> {
 }
 
 random_changes! {
-    fill_changes_match_a_new_renderer_1: vec![fill(&paint(), &json!({}))], 1;
-    fill_changes_match_a_new_renderer_2: vec![fill(&paint(), &json!({}))], 2;
-    fill_changes_match_a_new_renderer_3: vec![fill(&paint(), &json!({}))], 3;
-    line_changes_match_a_new_renderer_1: vec![line()], 4;
-    line_changes_match_a_new_renderer_2: vec![line()], 5;
-    line_changes_match_a_new_renderer_3: vec![line()], 6;
-    polygon_and_boundary_changes_match_a_new_renderer_1: both(), 7;
-    polygon_and_boundary_changes_match_a_new_renderer_2: both(), 8;
-    polygon_and_boundary_changes_match_a_new_renderer_3: both(), 9;
+    fill_changes_match_a_new_renderer_1: Scene::with(vec![fill(&paint(), &json!({}))]), 1;
+    fill_changes_match_a_new_renderer_2: Scene::with(vec![fill(&paint(), &json!({}))]), 2;
+    fill_changes_match_a_new_renderer_3: Scene::with(vec![fill(&paint(), &json!({}))]), 3;
+    line_changes_match_a_new_renderer_1: Scene::with(vec![line()]), 4;
+    line_changes_match_a_new_renderer_2: Scene::with(vec![line()]), 5;
+    line_changes_match_a_new_renderer_3: Scene::with(vec![line()]), 6;
+    polygon_and_boundary_changes_match_a_new_renderer_1: Scene::with(both()), 7;
+    polygon_and_boundary_changes_match_a_new_renderer_2: Scene::with(both()), 8;
+    polygon_and_boundary_changes_match_a_new_renderer_3: Scene::with(both()), 9;
+    changes_with_later_hits_match_a_new_renderer_1: Scene::with(vec![fill(&paint(), &json!({}))]).defer(), 10;
+    changes_with_later_hits_match_a_new_renderer_2: Scene::with(vec![line()]).defer(), 11;
+    changes_with_later_hits_match_a_new_renderer_3: Scene::with(both()).defer(), 12;
+    changes_with_later_hits_match_a_new_renderer_4: Scene::with(both()).defer(), 13;
 }
 
-fn random_changes(layers: Vec<J>, seed: u64) {
-    let types: Vec<String> = layers.iter().map(|l| l["type"].as_str().unwrap().to_owned()).collect();
+fn random_changes(mut scene: Scene, seed: u64) {
+    let types: Vec<String> = scene.layers.iter().map(|l| l["type"].as_str().unwrap().to_owned()).collect();
     let (mut state, mut small) = (seed.wrapping_mul(0x2545_f491_4f6c_dd1d), 0);
     let mut random = |n: usize| {
         state ^= state << 13;
@@ -530,7 +620,6 @@ fn random_changes(layers: Vec<J>, seed: u64) {
         state ^= state << 17;
         (state >> 33) as usize % n
     };
-    let mut scene = Scene::with(layers);
     for step in 0..50 {
         let mut structural = false;
         for _ in 0..1 + random(3) {

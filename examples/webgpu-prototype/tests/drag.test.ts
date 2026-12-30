@@ -105,8 +105,8 @@ test('the demo drags a corner with the pointer', async () => {
 
 test('stages of a change', async t => {
   for (const count of [1_000, 10_000, 100_000]) {
-    for (const kind of ['move', 'vertex', 'pan', 'recolor', 'palette', 'ramp', 'plain', 'hover'] as const) {
-      for (const queries of [true, false]) {
+    for (const kind of ['move', 'vertex', 'pan', 'look', 'grab', 'recolor', 'palette', 'ramp', 'plain', 'hover'] as const) {
+      for (const queries of kind === 'look' ? [true] : [true, false]) {
         const stages = await run('stages', count, kind, ['recolor', 'palette', 'ramp', 'plain', 'hover'].includes(kind) ? 21 : 101, queries, 'fill');
         t.diagnostic(`${count} ${kind}${queries ? '' : ' without hits'}: ${JSON.stringify(stages)}`);
       }
@@ -114,7 +114,7 @@ test('stages of a change', async t => {
   }
 });
 
-const LINE_CHANGES = ['move', 'vertex', 'pan', 'hover', 'recolor', 'palette', 'ramp', 'width', 'widths', 'apart'] as const;
+const LINE_CHANGES = ['move', 'vertex', 'pan', 'look', 'grab', 'hover', 'recolor', 'palette', 'ramp', 'width', 'widths', 'apart'] as const;
 for (const layers of ['line', 'both'] as const) test(`stages of a change of lines (${layers})`, async t => {
   for (const kind of LINE_CHANGES) {
     const repeats = ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21;

@@ -23,11 +23,13 @@ The core keeps no copy of the geometry it sent, only each feature's place, hash,
 
 A line has two channels, each with its own classes and values: the color with its opacity, and the stroke with the width, gap, offset and blur. The vertex shader applies the stroke to the center line, so neither channel changes a vertex. An edit of one channel does not evaluate the other, because the plan of an unedited channel outlives the edit.
 
+A frame updates the hits of a layer when at most 256 features changed, and shares them when none did. When a layer needs all its hits again, as after a pan or a new width, the frame leaves them out. They are built when someone asks, or just before an edit changes what they were made of, so that they always describe their own frame. If the frame is replaced first, they are never built. Hits built late are kept, so the next edit updates them too.
+
 It accepts an opaque background, solid fills with `fill-antialias: false`, and lines without a pattern, gradient or dashes, in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
 
 ## Result
 
-[The test](tests/drag.test.ts) drags the middle of three overlapping translucent parcels where four tiles meet. Each presented state was compared with a fresh CPU render. On an Apple M4 Pro no channel differed by more than one step of 255, and ordered hits matched at 14 points. A comparison with the previous scene found 1,055 to 32,015 different pixels, so the check can fail. Moving a corner among 8,000 parcels uploaded 336 bytes, one parcel in each of four tiles, out of 421,912. Sorted parcels, whose buckets are always built again, uploaded as little. A pan across the same tiles uploaded no geometry. Cancelling, a rejected batch and a frame that was prepared but never shown also matched. [Core tests](../../crates/core/src/gpu/tests.rs) compare triangles, colors and hits with a new renderer after 150 random steps each for fills, lines and both: edits, insertions, removals, paint changes, pans and failed frames.
+[The test](tests/drag.test.ts) drags the middle of three overlapping translucent parcels where four tiles meet. Each presented state was compared with a fresh CPU render. On an Apple M4 Pro no channel differed by more than one step of 255, and ordered hits matched at 14 points. A comparison with the previous scene found 1,055 to 32,015 different pixels, so the check can fail. Moving a corner among 8,000 parcels uploaded 336 bytes, one parcel in each of four tiles, out of 421,912. Sorted parcels, whose buckets are always built again, uploaded as little. A pan across the same tiles uploaded no geometry. Cancelling, a rejected batch and a frame that was prepared but never shown also matched. [Core tests](../../crates/core/src/gpu/tests.rs) compare triangles, colors and hits with a new renderer after 150 random steps each for fills, lines and both: edits, insertions, removals, paint changes, pans and failed frames. Another 200 steps leave hits for later, and ask for some of them only after several more changes.
 
 Milliseconds to apply a change and prepare its frame in Chrome, with hits. Each cell is the mean of 101 changes, in two alternating runs of each version. Before is commit `8eb13e43`, which built the edited tiles again and compared every feature.
 
@@ -57,7 +59,7 @@ The next table starts from commit `7e0af8ca`, which kept the geometry but evalua
 | Hover by `feature-state` * | 5.2–5.3 | 0.11–0.16 | 128 bytes |
 | A color of an `interpolate` | 5.2–5.4 | 3.1–3.5 | 921,792 bytes |
 
-The features spread over sixteen times the area of the view. After such an edit, upload and submission took less than the 0.1 ms steps of the browser clock, and the GPU was idle within about 0.6 ms. Adding a corner uploaded 5.8 MB before and 576 bytes after. The first corner still uploaded the whole tile at that commit, and now uploads one parcel. The rest of a pan is the hit index: without hits it took 0.03 ms or less.
+The features spread over sixteen times the area of the view. After such an edit, upload and submission took less than the 0.1 ms steps of the browser clock, and the GPU was idle within about 0.6 ms. Adding a corner uploaded 5.8 MB before and 576 bytes after. The first corner still uploaded the whole tile at that commit, and now uploads one parcel. The rest of a pan was the hit index, which now [waits until it is needed](#later-hits).
 
 With 1,000 features a tile has too few to be patched, and moving a corner still takes 0.3 ms. An `interpolate` still evaluates every color, even when only the opacity changes.
 
@@ -80,7 +82,26 @@ Milliseconds to apply a change and prepare its frame among 100,000 features in C
 | A width of a `match` | 14.1–15.0 | 921,664 bytes | 15.0–15.8 | 921,664 bytes |
 | Pan by a pixel | 4.5–4.8 | 0 | 7.2–7.7 | 0 |
 
-In the second pair of columns, the hover and the colors belong to the fill, except where the widths differ by feature. The hit index takes almost all of a pan and of a new width: without hits, one width for all took 0.09–0.17 ms and a width of a `match` 4.0–4.2 ms. A vertex that moves can change the number of triangles of a line, at a sharp or round corner. Without spare room, moving one of 400 lines uploaded 387 KB in a core test, and with it less than 3 KB.
+In the second pair of columns, the hover and the colors belong to the fill, except where the widths differ by feature. These frames built all their hits at once, which took almost all of a pan and of a new width: without hits, one width for all took 0.09–0.17 ms and a width of a `match` 4.0–4.2 ms. A vertex that moves can change the number of triangles of a line, at a sharp or round corner. Without spare room, moving one of 400 lines uploaded 387 KB in a core test, and with it less than 3 KB.
+
+### Later hits
+
+Before is commit `ee588f9c`, which built the hits with the frame. Milliseconds in Chrome among 100,000 features, as the means of 51 changes (21 for the widths) in two alternating runs of each version.
+
+| Step | | Fills | Lines | Parcels and boundaries |
+| --- | --- | ---: | ---: | ---: |
+| Pan by a pixel | before | 1.5 | 3.2 | 5.0–5.6 |
+| | after | 0.01–0.02 | 0.02 | 0.02–0.04 |
+| First question after a pan | before | 0.04–0.05 | 0.05 | 0.08–0.09 |
+| | after | 1.4–1.5 | 3.3 | 5.3 |
+| First edit after a pan | before | 0.06–0.11 | 0.09–0.10 | 0.15–0.18 |
+| | after | 1.5–1.6 | 3.3 | 5.0–5.2 |
+| One width for all, repeatedly | before | | 3.3–3.4 | 3.7–3.8 |
+| | after | | 3.4 | 3.6 |
+| A width of a `match`, repeatedly | before | | 10.8–11.2 | 11.5 |
+| | after | | 11.0–11.1 | 11.1–11.2 |
+
+A pan no longer depends on the number of features, and the first question or edit after it pays once. Repeated new widths gain nothing: the frame on screen can still be asked, so the next edit builds its hits first. A host that edits, prepares and presents without returning to the event loop could free the hits on screen before the edit, because nobody can ask in between. This was not tried. The times of other edits did not change.
 
 This is one machine. The numbers include neither the session, which looks for the change in the whole collection when it is not told, nor input latency and presentation. To repeat them, run the test. For the old version, check out that commit elsewhere, copy its Wasm into `public` and leave out `recolor`, which it rejects during a paint transition.
 
@@ -90,7 +111,7 @@ This is one machine. The numbers include neither the session, which looks for th
 | --- | --- | --- |
 | **An edit discarded the tile's bucket.** Nothing said which features changed. | Solved for fills and lines in source order: buckets are patched and report changes by revision. | Do the same for sorted layers, and for features that join or leave. |
 | **A paint edit discarded geometry** when colors vary by feature. | Solved for fills and lines: the bucket stays unless the edit needs other data or changes its shape. Classes avoid evaluating discrete colors again, and the stroke of a line is apart from its color. | Classify numbers like colors, so that a `match` of widths uploads a few values. Keep the opacity apart from the colors, so that it does not evaluate an `interpolate`. |
-| **Hits belong to a camera.** They are stored in output pixels. | An edit replaces only its own hits. A pan and a new width index the view again. | Index hits when they are first asked for, as the CPU path does, or store them by tile. |
+| **Hits belong to a camera.** They are stored in output pixels. | An edit replaces only its own hits. A pan and a new width leave the hits for later, with the mechanism of the CPU path. | Let the host give up the hits on screen before an edit that it presents at once. Store hits by tile if the first question after a pan is too slow. |
 | **A frame assumes that its predecessor was consumed.** Skipping one is harmless when pixels are complete, but not when a frame is a difference. | The executor keeps every prepared frame and applies skipped ones before the next. | Put a revision on uploads and let the consumer acknowledge it, so that a lost device or a long queue leads to a full upload. |
 | **Retained buffers and prepared frames conflict.** Uploading early would redraw the old frame with new geometry while its hits stayed old. | Uploads wait until presentation. | Keep this rule in the session contract. Measure the cost of a large first upload. |
 | **Triangles are built on demand behind `RefCell`, with `usize` indices and `f64` points relative to each polygon.** | Converts the changed features to `f32` positions and `u32` indices. | Leave the CPU format alone. |
