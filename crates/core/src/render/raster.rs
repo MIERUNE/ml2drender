@@ -11,6 +11,7 @@ use std::ops::Range;
 
 #[cfg(any(test, not(simd)))]
 pub use blend::round;
+#[cfg(any(test, simd))]
 pub(super) use blend::unpremultiply;
 use blend::unpremultiply_slice;
 pub use blend::{LayerBlend, blend_pixel, opaque_pixel};

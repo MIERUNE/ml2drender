@@ -267,10 +267,10 @@ impl Target {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
         if mode == LayerBlend::Normal && (0.0..=1.0).contains(&opacity) {
             cfg_select! {
                 simd => {
+                    let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
                     if full {
                         let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
                         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>

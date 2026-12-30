@@ -245,18 +245,18 @@ impl<'a> DashStrip<'a> {
         if const_cov == Some(0.0) {
             return;
         }
-        let mut x = xs.start;
+        let x = xs.start;
         #[cfg(simd)]
-        if mask.is_none() && xs.end - x >= 4 {
+        let x = if mask.is_none() && xs.end - x >= 4 {
             let safe_phase = const_cov.is_some() || {
                 let p_start = row1 + gx1 * (x as f64 + 0.5 - p0x);
                 let p_end = row1 + gx1 * ((xs.end - 1) as f64 + 0.5 - p0x);
                 p_start.abs() < 4_000_000.0 && p_end.abs() < 4_000_000.0
             };
-            if safe_phase {
-                x = self.span4(target, row_base, x, xs.end, plane, const_cov);
-            }
-        }
+            if safe_phase { self.span4(target, row_base, x, xs.end, plane, const_cov) } else { x }
+        } else {
+            x
+        };
         for x in x..xs.end {
             let i = row_base + x;
             if (cull && target.occ[i] > layer) || mask.is_some_and(|m| !m.get(x, y)) {
