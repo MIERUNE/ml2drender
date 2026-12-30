@@ -1,5 +1,6 @@
 //! Builds a tile's `FillBucket`: joins rings to polygons, and shapes them for the projection.
 
+use super::patch::Edits;
 use super::{FillBucket, FillPolygon, bent_short_edge, folded, projected_ring_outline, triangle_outline};
 use crate::render::densify::{CheckedEdges, OrthoBend, subdivide};
 use crate::render::{
@@ -38,14 +39,7 @@ impl FillBucket {
             representative.get_or_insert(i);
             rings.load_with_loader(tf, index, rounding.as_mut(), loader.as_ref().unwrap());
             let first = mesh.polygons.len();
-            // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
-            if rings.iter().len() == 1 {
-                mesh.add(&rings, &[0], projection.as_ref());
-            } else {
-                for polygon in classify_paths(rings.iter(), 500) {
-                    mesh.add(&rings, &polygon, projection.as_ref());
-                }
-            }
+            each_polygon(&rings, |polygon| mesh.add(&rings, polygon, projection.as_ref()));
             if per_feature {
                 groups.push((i, first..mesh.polygons.len()));
             }
@@ -81,7 +75,24 @@ impl FillBucket {
             triangles: RefCell::new(triangles),
             outline: RefCell::new(outline),
             edge_cache: Default::default(),
+            edits: Edits::new(
+                per_feature
+                    && meters <= 0.
+                    && ctx.transform.warp().is_none()
+                    && layer.layout("fill-sort-key").is_constant(),
+            ),
         }
+    }
+}
+
+/// The polygons that `rings` make up, each with its outer ring first.
+pub(super) fn each_polygon(rings: &BucketPaths, mut f: impl FnMut(&[usize])) {
+    // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
+    if rings.iter().len() == 1 {
+        return f(&[0]);
+    }
+    for polygon in classify_paths(rings.iter(), 500) {
+        f(&polygon);
     }
 }
 
@@ -316,17 +327,7 @@ impl MeshBuilder {
 
     /// The polygon from the points and rings added last, without a mesh.
     fn polygon(&self, start: usize, ring_start: usize) -> FillPolygon {
-        FillPolygon {
-            crs: 0,
-            bounds: FillPolygon::bounds_of(&self.points[start..]),
-            outline: Default::default(),
-            points: start..self.points.len(),
-            ring_lens: ring_start..self.ring_lens.len(),
-            triangles: Default::default(),
-            edge: false,
-            ring_outline: false,
-            rings: false,
-        }
+        FillPolygon::lazy(&self.points, start..self.points.len(), ring_start..self.ring_lens.len())
     }
 
     fn project<P: Fn([f64; 2]) -> [f64; 2]>(
