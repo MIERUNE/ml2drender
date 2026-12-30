@@ -39,7 +39,7 @@ function openWorker(queryable: boolean) {
   // A reused buffer must stay with the worker, so frames are copied then.
   const reusePixelBuffer = chance(2);
   const stop = serveWorkerSession(port2, () => open({ queryable, reusePixelBuffer }), { transfer: !reusePixelBuffer });
-  const session = createWorkerSession(port1, { onError: error => { throw error; } });
+  const session = createWorkerSession(port1, { immutable: chance(2), onError: error => { throw error; } });
   return { session, close() { session.dispose(); stop(); port1.close(); port2.close(); } };
 }
 
