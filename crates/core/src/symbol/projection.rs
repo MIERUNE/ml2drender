@@ -460,10 +460,10 @@ pub fn label_path(
 ) -> Option<Vec<P>> {
     let proj = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map);
     let [first, last] = proj.label_ends(sym, vertical, font_size, keep_upright)?;
-    // Both paths start at the anchor. Where the whole label is on one side of it, skip the
-    // stretch before the label.
+    // Both paths start at the anchor, which GL JS skips. Where the whole label is on one side of
+    // it, also skip the stretch before the label. A line offset can move the two starts apart.
     let shared = first.path.iter().zip(&last.path).take_while(|(a, b)| a == b).count();
-    let shared = shared.min(first.path.len() - 1).min(last.path.len() - 1);
+    let shared = shared.max(1).min(first.path.len() - 1).min(last.path.len() - 1);
     let mut path: Vec<P> = first.path[shared..].iter().rev().copied().collect();
     path.extend_from_slice(&last.path[shared..]);
     if proj.pitch_with_map_globe {
