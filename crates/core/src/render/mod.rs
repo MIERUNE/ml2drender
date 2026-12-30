@@ -40,7 +40,7 @@ pub use background::{Pass, background_clear, draw_background};
 #[cfg(test)]
 pub(crate) use bucket::cache_bytes;
 pub use bucket::{BucketFeature, TileBuckets, TileFeatures, classify_ring_indices, classify_rings};
-pub(crate) use bucket::{BucketInputs, BucketKey, GeometryBucket, HostShape, StoredShape, bucket_inputs};
+pub(crate) use bucket::{BucketInputs, BucketKey, GeometryBucket, HostShape, StoredShape, bucket_inputs, keep_edited};
 use bucket::{BucketPaths, Rounding, classify_paths, geometry_type, point_bounds, signed_area};
 pub use circle::draw_circle;
 use circle::query_circle;

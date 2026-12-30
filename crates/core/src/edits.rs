@@ -875,6 +875,8 @@ impl Renderer {
 }
 
 #[cfg(test)]
+mod fill_patch_tests;
+#[cfg(test)]
 mod source_tests;
 
 #[cfg(test)]

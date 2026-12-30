@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::densify::{Granularity, OrthoChords, PathSink, SMOOTH_BUFFER, Split, UNPROJECTED, densify_into};
-#[cfg(test)]
 use super::fill::FillBucket;
 #[cfg(test)]
 use super::line;
@@ -558,6 +557,23 @@ impl TileFeatures<'_> {
         Some(bucket)
     }
 
+    /// Take a bucket out of the cache to change it. `None` if it is still used elsewhere.
+    pub(super) fn take_bucket<T: 'static>(&self, key: BucketKey) -> Option<T> {
+        let bucket = self.buckets?.borrow_mut().remove(&key)?;
+        Rc::try_unwrap(bucket.downcast::<T>().ok()?).ok()
+    }
+
+    /// Put back what `take_bucket` returned.
+    pub(super) fn return_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
+        let b = Rc::new(value);
+        if let Some(cache) = self.buckets {
+            #[cfg(test)]
+            crate::cache_profile::record(|c| c.patches += 1);
+            cache.borrow_mut().insert(key, b.clone());
+        }
+        b
+    }
+
     fn store_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
         let b = Rc::new(value);
         let Some(cache) = self.buckets else {
@@ -570,6 +586,11 @@ impl TileFeatures<'_> {
         cache.borrow_mut().insert(key, b.clone());
         b
     }
+}
+
+/// Keep a bucket whose tile had only `features` replaced, if its next use can read them again.
+pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> bool {
+    bucket.downcast_ref::<FillBucket>().is_some_and(|b| b.mark_stale(features))
 }
 
 #[cfg(test)]
