@@ -140,6 +140,8 @@ struct DashStrip<'a> {
     inv_blur: f32,
     #[cfg(simd)]
     c4: [crate::render::v128::v128; 4],
+    #[cfg(simd)]
+    cutoff_u8: crate::render::v128::v128,
     opaque: Option<[u8; 4]>,
     blender: Blender,
     pending: Option<([usize; 3], [P; 3], [[f32; 2]; 3])>,
@@ -155,16 +157,24 @@ impl<'a> DashStrip<'a> {
         if !span.is_normal() || span <= 0.0 {
             return None;
         }
+        let e0_255 = (0.5 - gamma) * 255.0;
+        #[cfg(simd)]
+        let cutoff_u8 = {
+            let lo_u8 = if e0_255 > 0.0 { (e0_255.ceil() as i32 - 1).clamp(0, 255) as u8 } else { 0 };
+            crate::render::v128::u8x16_splat(crate::render::v128::hoist(lo_u8))
+        };
         Some(Self {
             mask,
             dash,
-            e0_255: (0.5 - gamma) * 255.0,
+            e0_255,
             inv_span_255: 1.0 / (span * 255.0),
             outset,
             inset_m_blur: inset - blur,
             inv_blur: 1.0 / blur,
             #[cfg(simd)]
             c4: c.map(|v| crate::render::v128::f32x4_splat(crate::render::v128::hoist(v))),
+            #[cfg(simd)]
+            cutoff_u8,
             opaque: raster::opaque_pixel(c),
             blender: Blender::new(c),
             pending: None,
@@ -314,14 +324,19 @@ impl<'a> DashStrip<'a> {
         use crate::render::x4;
         let cull = target.cull;
         let layer_v = u32x4_splat(target.layer as u32);
-        let all_ones = u32x4_splat(u32::MAX);
-        let zero = f32x4_splat(0.0);
-        let one = f32x4_splat(1.0);
+        let all_ones = u32x4_splat(hoist(u32::MAX));
+        let zero = f32x4_splat(hoist(0.0));
+        let one = f32x4_splat(hoist(1.0));
+        let f255 = f32x4_splat(hoist(255.0));
+        let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+        let mask255 = u32x4_splat(hoist(255));
         let outset_v = f32x4_splat(self.outset);
         let inset_m_blur_v = f32x4_splat(self.inset_m_blur);
         let inv_blur_v = f32x4_splat(self.inv_blur);
         let e0_v = f32x4_splat(self.e0_255);
         let inv_span_v = f32x4_splat(self.inv_span_255);
+        let cutoff_positive = self.e0_255 > 0.0;
+        let cutoff_u8 = self.cutoff_u8;
         #[allow(clippy::redundant_closure)]
         let const_cov_v = const_cov.map(|v| f32x4_splat(v));
         let dx0 = x as f64 + 0.5 - plane.p0x;
@@ -361,11 +376,9 @@ impl<'a> DashStrip<'a> {
             let cur_up =
                 u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(cur_up_lo), f32x4_demote_f64x2_zero(cur_up_hi));
             let d = f32x4_mul(f32x4_abs(cur_up), outset_v);
-            let edge_alpha = f32x4_pmin(
-                f32x4_pmax(
-                    f32x4_mul(f32x4_pmin(f32x4_sub(d, inset_m_blur_v), f32x4_sub(outset_v, d)), inv_blur_v),
-                    zero,
-                ),
+            let edge_alpha = f32x4_clamp01(
+                f32x4_mul(f32x4_pmin(f32x4_sub(d, inset_m_blur_v), f32x4_sub(outset_v, d)), inv_blur_v),
+                zero,
                 one,
             );
             let draw = v128_and(keep, f32x4_gt(edge_alpha, zero));
@@ -382,7 +395,11 @@ impl<'a> DashStrip<'a> {
                     if flat {
                         dash.coverage_flat4(tex_x, e0_v, inv_span_v)
                     } else {
-                        dash.coverage_round4(tex_x, cur_up, e0_v, inv_span_v)
+                        let Some(c) = dash.coverage_round4(tex_x, cur_up, e0_v, inv_span_v, cutoff_positive, cutoff_u8)
+                        else {
+                            continue;
+                        };
+                        c
                     }
                 }
             };
@@ -394,7 +411,7 @@ impl<'a> DashStrip<'a> {
                 {
                     target.px[i..i + 4].fill(solid);
                 } else {
-                    x4::blend(target, i, c4.map(|ch| f32x4_mul(ch, alpha)), draw);
+                    x4::blend_unit4(target, i, c4.map(|ch| f32x4_mul(ch, alpha)), draw, one, f255, bias, mask255);
                 }
             }
         }

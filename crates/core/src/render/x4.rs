@@ -311,6 +311,38 @@ pub(crate) fn blend_row4(t: &mut Target, i: usize, c: [v128; 4]) {
     }
 }
 
+/// Compact inline SrcOver blend for premultiplied `[0, 1]` colors (omitting clamping and
+/// the separate opaque branch when the caller already fast-paths opaque runs).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn blend_unit4(
+    t: &mut Target,
+    i: usize,
+    c: [v128; 4],
+    draw: v128,
+    one: v128,
+    f255: v128,
+    bias: v128,
+    mask255: v128,
+) {
+    let dst = t.px[i..i + 4].as_mut_ptr() as *mut v128;
+    let orig = unsafe { v128_load(dst as *const v128) };
+    let inv = f32x4_sub(one, c[3]);
+    let ch = |src: v128, dst_bits: v128| {
+        let dst_f = f32x4_convert_u32x4(dst_bits);
+        i32x4_min(
+            i32x4_trunc_sat_f32x4(f32x4_add(f32x4_add(f32x4_mul(src, f255), f32x4_mul(dst_f, inv)), bias)),
+            mask255,
+        )
+    };
+    let b0 = ch(c[0], v128_and(orig, mask255));
+    let b1 = ch(c[1], v128_and(u32x4_shr(orig, 8), mask255));
+    let b2 = ch(c[2], v128_and(u32x4_shr(orig, 16), mask255));
+    let b3 = ch(c[3], u32x4_shr(orig, 24));
+    let out = v128_or(v128_or(b0, u32x4_shl(b1, 8)), v128_or(u32x4_shl(b2, 16), u32x4_shl(b3, 24)));
+    unsafe { v128_store(dst, v128_bitselect(out, orig, draw)) };
+}
+
 /// `f32::clamp(x, 0, 1)` per lane (NaN stays NaN, -0 stays -0).
 #[inline]
 pub fn clamp01(x: v128, k: &K) -> v128 {
