@@ -230,7 +230,67 @@ const tests = {
     return out;
   },
 
-  /** Change labels and the camera. */
+  async circles() {
+    const list = points(1200);
+    list[1] = label(2, 252, 260);
+    const doc = labelStyle(list);
+    Object.assign(doc.layers[2]!, {
+      id: 'dots', type: 'circle', layout: { 'circle-sort-key': ['get', 'kind'] },
+      paint: {
+        'circle-color': ['match', ['get', 'kind'], 0, '#f30', 1, '#43f', '#294'],
+        'circle-opacity': 0.7, 'circle-blur': 0.18,
+        'circle-radius': ['match', ['get', 'kind'], 1, 10, 6],
+        'circle-stroke-width': 2, 'circle-stroke-color': '#654', 'circle-stroke-opacity': 0.85,
+        'circle-translate': [1.5, -2],
+      },
+    });
+    doc.layers.splice(3, 0, { id: 'tint', type: 'background', paint: { 'background-color': 'rgba(80,140,70,0.25)' } });
+    const executor = await gpu();
+    const core = new Core(wasm, doc, view());
+    const out = [];
+    for (const action of ['initial', 'still', 'move', 'cross', 'zoom']) {
+      const camera = action === 'zoom' ? { ...view(21), zoom: 12.37 } : view();
+      executor.change(core, () => {
+        if (action === 'move' || action === 'cross') {
+          list[0] = action === 'move' ? label(1, 248, 263) : label(1, 262, 251);
+          core.edit([{ type: 'update-geojson', id: 'points', upsert: [list[0]], remove: [] }]);
+        }
+        core.setView(camera);
+      });
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera);
+      out.push({ ...difference(actual, executor, fresh.render(), LABEL_PROBES), action, uploaded: executor.uploaded });
+      fresh.free();
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
+  async roadLabels() {
+    const roads = Array.from({length: 7}, (_, i) => {
+      const y = 50 + 65 * i;
+      return { ...label(i + 1, 0, 0, 'Road ' + i), geometry: {
+        type: 'LineString', coordinates: [toLngLat(-25, y), toLngLat(200, y - 37), toLngLat(520, y + 60)],
+      }};
+    });
+    const doc = labelStyle([], { 'symbol-placement': 'line', 'symbol-spacing': 120, 'text-size': 18 });
+    Object.assign(doc.sources.points.data, { features: roads });
+    const executor = await gpu();
+    const core = new Core(wasm, doc, view()).supply();
+    const out = [];
+    for (const camera of [view(), view(17), { ...view(), zoom:12.37 }]) {
+      executor.change(core, () => { core.setView(camera); core.supply(); });
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera).supply();
+      out.push({ ...difference(actual, executor, fresh.render(), LABEL_PROBES), quads: executor.quads });
+      fresh.free();
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
   async labels(count: number, layout: object, paint: object) {
     const list = points(count);
     const doc = labelStyle(list, layout, paint);

@@ -21,6 +21,11 @@ impl Gpu {
         let payload = &frame[4 + n..];
         for c in header["creates"].as_array().unwrap() {
             let bytes = |size: &J| vec![0; size.as_u64().unwrap() as usize];
+            if let Some(size) = c.get("circles") {
+                let mesh = BTreeMap::from([("vertex".into(), bytes(size))]);
+                assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), mesh).is_none());
+                continue;
+            }
             if let Some(sizes) = c.get("sheet").or(c.get("label")).and_then(J::as_object) {
                 let mesh = sizes.iter().map(|(k, size)| (k.clone(), bytes(size))).collect();
                 assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), mesh).is_none());
@@ -76,6 +81,9 @@ impl Gpu {
         assert!(used.is_superset(&held) && self.meshes.len() <= held.len() + 1, "no mesh leaks");
         let word = |b: &[u8], i: usize| -> [u8; 4] { b[i * 4..i * 4 + 4].try_into().unwrap() };
         let draw = |d: &J| {
+            if d["kind"] == "background" {
+                return (d["clip"].clone(), d["toScreen"].clone(), vec![]);
+            }
             let mesh = &self.meshes[&d["mesh"].as_u64().unwrap()];
             let (stride, channels) = match d["kind"].as_str().unwrap() {
                 "line" => (4, 2),
@@ -83,6 +91,10 @@ impl Gpu {
                 _ => (3, 1),
             };
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
+            if d["kind"] == "circle" {
+                assert_eq!(pieces[0][1] * 52, mesh["vertex"].len());
+                return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
+            }
             if d["kind"] == "label" {
                 let read = |b: &[u8], at: usize, n: usize| -> Vec<u32> {
                     (at * n..(at + 1) * n).map(|i| u32::from_le_bytes(word(b, i))).collect()
@@ -90,13 +102,13 @@ impl Gpu {
                 let sheet = &self.meshes[&d["label"]["sheet"].as_u64().unwrap()];
                 let quads = (0..pieces[0][1]).map(|i| {
                     let at = read(&mesh["instance"], i, 2);
-                    let mut quad = read(&sheet["quads"], at[0] as usize, 12);
+                    let mut quad = read(&sheet["quads"], at[0] as usize, 14);
                     // The pixels themselves instead of where they are.
                     let (size, texels) =
                         ((quad[10] & 0xffff) * (quad[10] >> 16), std::mem::take(&mut quad[9]) as usize);
                     let words = if quad[11] == 0 { size.div_ceil(4) } else { size } as usize;
                     quad.extend((texels..texels + words).map(|i| u32::from_le_bytes(word(&sheet["texels"], i))));
-                    let mut record = read(&mesh["record"], at[1] as usize, 4);
+                    let mut record = read(&mesh["record"], at[1] as usize, 6);
                     let paint = read(&mesh["paint"], std::mem::take(&mut record[3]) as usize, 12);
                     ([quad, record, paint], Vec::new())
                 });
@@ -833,7 +845,7 @@ fn labels_send_what_changed() {
     scene.edit(regular(0, [0.0041, 0.004], 0.003, 4));
     let fill = mesh_bytes(4);
     let sent = scene.show() - fill;
-    assert_eq!(sent, 2 * 16, "the positions of its icon and its text");
+    assert_eq!(sent, 2 * 24, "the positions of its icon and its text");
     let of_labels = |scene: &mut Scene, x| {
         scene.set_view(View { center: [x, 0.044], ..view() });
         scene.show();
@@ -872,18 +884,23 @@ fn labels_of_all_kinds_match_a_new_renderer() {
 }
 
 #[test]
-fn labels_that_are_not_drawn_yet_are_refused_and_leave_nothing_behind() {
+fn rotating_and_following_a_line_match_fresh_labels() {
     let mut scene = Scene::with(labels());
     let long = json!({"type":"LineString","coordinates":[[0.01, 0.04], [0.08, 0.042]]});
     scene.edit(json!({"type":"Feature","id":1000,"properties":{"key":1,"kind":1},"geometry":long}));
     scene.show();
     for (name, value) in [("text-rotate", json!(30)), ("icon-rotate", json!(30)), ("symbol-placement", json!("line"))] {
-        let edit = |value: J| json!([{"type":"layout","id":"labels","property":name,"value":value}]).to_string();
-        scene.r.apply_layer_edits_json(&edit(value)).unwrap();
-        let error = scene.r.gpu_frame().unwrap_err().to_string();
-        assert!(error.contains("turned labels") || error.contains("along a line"), "{error}");
-        scene.r.apply_layer_edits_json(&edit(J::Null)).unwrap();
-        assert_eq!(scene.show(), 0);
+        for change in [value, J::Null] {
+            let edit = json!([{"type":"layout","id":"labels","property":name,"value":change}]);
+            scene.r.apply_layer_edits_json(&edit.to_string()).unwrap();
+            if change.is_null() {
+                scene.layers[1]["layout"].as_object_mut().unwrap().remove(name);
+            } else {
+                scene.layers[1]["layout"][name] = change;
+            }
+            scene.show();
+            assert_eq!(scene.show(), 0);
+        }
     }
 }
 
@@ -1026,4 +1043,25 @@ fn random_changes(mut scene: Scene, seed: u64) {
         small += usize::from(!structural && written > 0 && written < 3000);
     }
     assert!(small > 4, "{small} steps were small");
+}
+
+#[test]
+fn circles_reuse_instances_and_release_empty_layers() {
+    let dots = json!({"id":"dots","type":"circle","source":"s","filter":["==",["geometry-type"],"Point"],
+        "paint":{"circle-radius":["case",["boolean",["feature-state","on"],false],12,6],"circle-color":"#f00"}});
+    let tint = json!({"id":"tint","type":"background","paint":{"background-opacity":0.25}});
+    let mut scene = Scene::with(vec![dots, tint]);
+    let point =
+        |x: f64| json!({"id":1,"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[x,0.044]}});
+    scene.edit(point(0.044));
+    assert_eq!(scene.show(), 52);
+    assert_eq!(scene.show(), 0);
+    scene.select(&[1]);
+    assert_eq!(scene.show(), 52);
+    scene.edit(point(0.045));
+    assert_eq!(scene.show(), 52);
+    scene.edit(point(10.));
+    assert_eq!(scene.show(), 0);
+    scene.edit(point(0.044));
+    assert_eq!(scene.show(), 52);
 }

@@ -28,6 +28,10 @@ fn covers_view(t: &Transform, w: usize, h: usize) -> bool {
 
 /// Clear a target directly to a solid bottom background.
 pub fn background_clear(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<[u8; 4]> {
+    raster::opaque_pixel(background_color(layer, ctx, w, h)?)
+}
+
+pub(crate) fn background_color(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<[f32; 4]> {
     let covered = match ctx.transform.warp() {
         Some(world) => world.all_valid,
         None => covers_view(ctx.transform, w, h),
@@ -37,10 +41,7 @@ pub fn background_clear(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<
     }
     let tile = dummy_tile();
     let opacity = num(&ctx.paint(layer, crate::expression::style::Paint::BackgroundOpacity, None, &tile));
-    raster::opaque_pixel(color(
-        &ctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile),
-        opacity,
-    ))
+    Some(color(&ctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile), opacity))
 }
 
 /// Returns whether anything was drawn in `Pass::Opaque`.

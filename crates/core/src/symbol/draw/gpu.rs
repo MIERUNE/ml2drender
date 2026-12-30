@@ -7,9 +7,9 @@ use crate::{Error, HashMap};
 use std::hash::Hash;
 
 /// Corners, fixed offsets, least scale, texture rectangle, and where its pixels are.
-pub(crate) type QuadWords = [u32; 12];
-/// Output pixels from the tile's corner, the font scale, and which paint.
-pub(crate) type Record = [u32; 4];
+pub(crate) type QuadWords = [u32; 14];
+/// Output pixels from the tile's corner, the font scale, paint index and rotation (cosine and sine).
+pub(crate) type Record = [u32; 6];
 /// Premultiplied colors of the fill and the halo, opacity, halo width and halo blur.
 pub(crate) type PaintWords = [u32; 12];
 
@@ -41,7 +41,7 @@ pub(crate) struct SheetWrites {
 impl Sheet {
     /// Sizes in words.
     pub(crate) fn sizes(&self) -> [usize; 2] {
-        [self.quads.len() * 12, self.texels as usize]
+        [self.quads.len() * QuadWords::default().len(), self.texels as usize]
     }
 
     /// Whether most of it is left over from other views.
@@ -120,6 +120,9 @@ impl Sheet {
             self.image(tex),
             w as u32 | (h as u32) << 16,
             kind,
+            // The corners of a rotated glyph are rounded independently.
+            pack(corners[1]),
+            pack(corners[2]),
         ];
         let next = self.quads.len() as u32;
         let (at, frame) = self.quads.entry(words).or_insert_with(|| {
@@ -147,7 +150,7 @@ pub(crate) struct TileLabels {
     pub(crate) passes: Vec<[bool; 2]>,
 }
 
-/// List what [`draw_symbol_layer`] draws. Fails for labels that turn, follow a line, fade or are
+/// List what [`draw_symbol_layer`] draws. Fails for labels that fade or are
 /// sorted across tiles.
 pub(crate) fn gpu_labels(
     layer: &Layer,
@@ -172,18 +175,7 @@ pub(crate) fn gpu_labels(
         if !pass_shows(layer, ctx, &first.tile, is_text) {
             continue;
         }
-        let (alignment, pitch) = if is_text {
-            (&res.text_rotation_alignment, &res.text_pitch_alignment)
-        } else {
-            (&res.icon_rotation_alignment, &res.icon_pitch_alignment)
-        };
-        if alignment != "viewport" && res.placement != "point" {
-            let empty = |b: &Rc<SymbolBucket>| if is_text { b.text.is_empty() } else { b.icon.is_empty() };
-            if buckets.iter().all(empty) {
-                continue;
-            }
-            return unsupported("labels along a line");
-        }
+        let pitch = if is_text { &res.text_pitch_alignment } else { &res.icon_pitch_alignment };
         let (items, sorted) = collect_pass_items(layer, ctx, 0., &res, buckets, placements, &order, is_text, None);
         if items.is_empty() {
             continue;
@@ -215,9 +207,8 @@ pub(crate) fn gpu_labels(
                 passes: modes.iter().map(|m| [m.halo, m.plain]).collect(),
             };
             for item in items {
-                let Positions::Uniform(at, angle) = item.positions else { return unsupported("labels along a line") };
-                if angle + item.symbol_rotation != 0. {
-                    return unsupported("turned labels");
+                if matches!(item.positions, Positions::Tile(..)) {
+                    return unsupported("globe labels");
                 }
                 if item.opacity != 1. || item.outgoing {
                     return unsupported("fading labels");
@@ -225,28 +216,38 @@ pub(crate) fn gpu_labels(
                 let sym = &(if is_text { &bucket.text } else { &bucket.icon })[item.symbol];
                 let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
                 let font_scale = (if is_text { size / 24. } else { size }) as f32;
-                let at = [0, 1].map(|k| (at[k] - corner[k] / scale[k]) as f32);
+                let per_quad = matches!(item.positions, Positions::PerQuad(_));
                 let patches = bucket.quads.patches(sym.quads);
                 let mut section = None;
+                let mut paint = 0;
                 for (qi, q) in bucket.quads(sym).iter().enumerate() {
-                    let c = q.corners;
-                    if c[0][1] != c[1][1] || c[2][1] != c[3][1] || c[0][0] != c[2][0] || c[1][0] != c[3][0] {
-                        return unsupported("turned labels");
-                    }
-                    if section.replace(q.section) != Some(q.section) {
+                    let Some((at, angle)) = item.positions.get(qi) else { continue };
+                    let changed = section.replace(q.section) != Some(q.section);
+                    if changed {
                         let p = paint_for(&mut pass, ctx, bucket, sym, q.section as usize, is_text);
                         let ([a, b, c, d], [e, f, g, h]) = (p.fill, p.halo);
                         let words =
                             [a, b, c, d, e, f, g, h, p.opacity, p.halo_width, p.halo_blur, 0.].map(f32::to_bits);
                         let next = paints.len() as u32;
-                        let paint = *paints.entry(words).or_insert(next);
+                        paint = *paints.entry(words).or_insert(next);
                         if paint == next {
                             labels.paints.push(words);
                         }
-                        labels.records.push([at[0].to_bits(), at[1].to_bits(), font_scale.to_bits(), paint]);
+                    }
+                    if changed || per_quad {
+                        let [x, y] = [0, 1].map(|k| ((at[k] - corner[k] / scale[k]) as f32).to_bits());
+                        let (sin, cos) = (angle + item.symbol_rotation).sin_cos();
+                        labels.records.push([
+                            x,
+                            y,
+                            font_scale.to_bits(),
+                            paint,
+                            (cos as f32).to_bits(),
+                            (sin as f32).to_bits(),
+                        ]);
                     }
                     let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
-                    let quad = sheet.quad(c, &q.tex, &patch);
+                    let quad = sheet.quad(q.corners, &q.tex, &patch);
                     labels.instances.push([quad, labels.records.len() as u32 - 1]);
                 }
             }
@@ -272,7 +273,15 @@ impl HeldLabels {
     /// takes places that nothing uses any more.
     pub(crate) fn arrange(labels: &TileLabels, held: Option<&Self>) -> Self {
         let (paints, paint_at) = keep_places(held.map_or(&[], |h| &h.paints), &labels.paints);
-        let records: Vec<Record> = labels.records.iter().map(|&[x, y, s, p]| [x, y, s, paint_at[p as usize]]).collect();
+        let records: Vec<Record> = labels
+            .records
+            .iter()
+            .copied()
+            .map(|mut record| {
+                record[3] = paint_at[record[3] as usize];
+                record
+            })
+            .collect();
         let (records, record_at) = keep_places(held.map_or(&[], |h| &h.records), &records);
         let instances: Vec<_> = labels.instances.iter().map(|&[q, r]| [q, record_at[r as usize]]).collect();
         let sizes = [instances.len(), records.len(), paints.len()];

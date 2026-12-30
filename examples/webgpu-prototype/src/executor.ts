@@ -14,7 +14,7 @@ interface Header {
   pixelRatio: number;
   clear: [number, number, number, number];
   /** `shades` has the size of one buffer for each channel: the color, the stroke of a line or the outline color of a fill, and the width that scales dashes. */
-  creates: (MeshSizes | { mesh: number; label: Record<LabelBuffer, number> } | { mesh: number; sheet: Record<SheetBuffer, number> })[];
+  creates: (MeshSizes | { mesh: number; circles: number } | { mesh: number; label: Record<LabelBuffer, number> } | { mesh: number; sheet: Record<SheetBuffer, number> })[];
   /** Larger buffers for the sheet, which keep what the old ones hold. */
   grows: { mesh: number; sheet: Record<SheetBuffer, number> }[];
   /** New shade buffers, whose contents follow in the writes. */
@@ -28,7 +28,7 @@ interface Header {
   dashes: { dash: number; start: number; length: number }[];
   unusedDashes: number[];
 }
-type Kind = 'fill' | 'outline' | 'line' | 'dash' | 'label';
+type Kind = 'background' | 'circle' | 'fill' | 'outline' | 'line' | 'dash' | 'label';
 /** The softness of an edge for a font scale of one, how to sample icons, and what this pass draws. */
 interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; fill: boolean }
 /** Repeats for each tile unit and the softness of the ends, for a line of width one, and tile units for each unit of offset. */
@@ -169,12 +169,47 @@ fn row(x: f32, y: u32) -> f32 {
   return in.color * alpha;
 }`;
 
-// The same formulas as the CPU's upright quads (crates/core/src/symbol/draw/{sdf,icon}.rs). It computes the
-// texture coordinate from the pixel instead of interpolating it, and chooses the pixels itself.
+// A background higher in the stack uses the four transform words as a premultiplied color.
+const BACKGROUND = `
+@group(0) @binding(0) var<uniform> color: vec4f;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(vec2f(vec2u(i & 1u, i >> 1u)) * 4.0 - 1.0, 0, 1);
+}
+@fragment fn fs() -> @location(0) vec4f { return color; }
+`;
+
+// One instance per point, in circle-sort-key order. Shade at the pixel center just as on the CPU.
+const CIRCLE = `
+struct View { transform: vec4f, pixel: vec2f, size: vec2f }
+@group(0) @binding(0) var<uniform> view: View;
+struct Disk {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) params: vec4f,
+  @location(1) @interpolate(flat) fill: vec4f,
+  @location(2) @interpolate(flat) stroke: vec4f,
+  @location(3) @interpolate(flat) edge: f32,
+}
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) params: vec4f,
+              @location(1) fill: vec4f, @location(2) stroke: vec4f, @location(3) edge: f32) -> Disk {
+  let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
+  let screen = params.xy + (vec2f(corner) * 2.0 - 1.0) * params.z;
+  return Disk(vec4f(screen * view.transform.xy + view.transform.zw, 0, 1), params, fill, stroke, edge);
+}
+@fragment fn fs(d: Disk) -> @location(0) vec4f {
+  let dist = length((d.position.xy - d.params.xy) / d.params.z);
+  let blur = d.params.w;
+  let a = smoothstep(0.0, blur, 1.0 - dist);
+  let t = select(0.0, smoothstep(-blur, 0.0, dist - d.edge), d.edge >= 0.0);
+  return a * mix(d.fill, d.stroke, t);
+}
+`;
+
+// Upright glyphs use the CPU's pixel-center rules. Rotated ones interpolate
+// texture coordinates on the triangles used by the CPU's symbol renderer.
 const LABEL = `
 struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, label: vec4f, ratio: f32 }
-struct Quad { tl: u32, br: u32, fixedTl: u32, fixedBr: u32, least: u32, x: f32, y: f32, w: f32, h: f32, texels: u32, size: u32, kind: u32 }
-struct Record { at: vec2f, scale: f32, paint: u32 }
+struct Quad { tl: u32, br: u32, fixedTl: u32, fixedBr: u32, least: u32, x: f32, y: f32, w: f32, h: f32, texels: u32, size: u32, kind: u32, tr: u32, bl: u32 }
+struct Record { at: vec2f, scale: f32, paint: u32, rotation: vec2f }
 struct Paint { fill: vec4f, halo: vec4f, opacity: f32, width: f32, blur: f32, unused: f32 }
 @group(0) @binding(0) var<uniform> view: View;
 @group(1) @binding(0) var<storage, read> records: array<Record>;
@@ -186,22 +221,35 @@ struct Out {
   @location(0) @interpolate(flat) ends: vec4f,
   @location(1) @interpolate(flat) edge: vec4f,
   @location(2) @interpolate(flat) which: vec2u,
+  @location(3) @interpolate(linear) uv: vec2f,
 }
 fn pair(v: u32) -> vec2f { return vec2f(vec2i(i32(v << 16) >> 16, i32(v) >> 16)); }
 @vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) which: vec2u) -> Out {
   let quad = quads[which.x];
   let record = records[which.y];
   let paint = paints[record.paint];
-  if (paint.opacity < 0.1) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec2u()); }
+  if (paint.opacity < 0.1) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec2u(), vec2f()); }
   let scale = max(pair(quad.least) / 256, vec2f(record.scale));
   let a = (record.at + pair(quad.tl) / 32 * scale + pair(quad.fixedTl) / 16) * view.scale + view.shift;
   let b = (record.at + pair(quad.br) / 32 * scale + pair(quad.fixedBr) / 16) * view.scale + view.shift;
   let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
-  let p = select(a - 1, b + 1, corner == vec2u(1));
+  // Preserve the CPU's pixel-center rules for upright rectangles. For other
+  // quads use the CPU triangle diagonal and interpolate the actual UVs.
+  let c = record.rotation;
+  let upright = all(c == vec2f(1, 0)) && all(pair(quad.tr) == vec2f(pair(quad.br).x, pair(quad.tl).y))
+    && all(pair(quad.bl) == vec2f(pair(quad.tl).x, pair(quad.br).y)) && all(b > a);
+  var p = select(a - 1, b + 1, corner == vec2u(1));
+  if (!upright) {
+    let corners = array(quad.tl, quad.tr, quad.bl, quad.br);
+    let fixed = select(pair(quad.fixedTl), pair(quad.fixedBr), corner == vec2u(1));
+    let v = pair(corners[corner.x + 2u * corner.y]) / 32 * scale + fixed / 16;
+    let r = vec2f(c.x * v.x - c.y * v.y, c.y * v.x + c.x * v.y);
+    p = (record.at + r) * view.scale + view.shift;
+  }
   let gamma = view.label.x / record.scale;
   let halo = (paint.blur * 1.19 / 8 + view.label.x) / record.scale;
   let edge = (6 - paint.width / record.scale) / 8;
-  return Out(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(a, b), vec4f(gamma, halo, edge, 0), vec2u(which.x, record.paint));
+  return Out(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(a, b), vec4f(gamma, halo, edge, select(0., 1., upright)), vec2u(which.x, record.paint), vec2f(corner));
 }
 /** A glyph has two empty pixels around it, of which the outer one is never the nearest. */
 fn glyph(quad: Quad, x: i32, y: i32) -> f32 {
@@ -217,10 +265,14 @@ fn icon(quad: Quad, x: i32, y: i32) -> vec4f {
   let p = in.position.xy;
   let a = in.ends.xy;
   let b = in.ends.zw;
-  if (p.x < a.x || p.x >= b.x || p.y <= a.y || p.y > b.y) { discard; }
+  var uv = in.uv;
+  if (in.edge.w != 0) {
+    if (p.x < a.x || p.x >= b.x || p.y <= a.y || p.y > b.y) { discard; }
+    uv = (p - a) / (b - a);
+  }
   let quad = quads[in.which.x];
   let paint = paints[in.which.y];
-  let t = vec2f(quad.x, quad.y) + (p - a) * (vec2f(quad.w, quad.h) / (b - a));
+  let t = vec2f(quad.x, quad.y) + uv * vec2f(quad.w, quad.h);
   if (quad.kind == 2 && view.label.y == 0) {
     let i = vec2i(floor(t));
     return icon(quad, i.x, i.y) * paint.opacity;
@@ -286,12 +338,12 @@ export class Executor {
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
       return device.createRenderPipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [view, layout(...storage), ...(code === DASH ? [layout(readOnly)] : code === LABEL ? [layout(readOnly, readOnly)] : [])] }),
+        layout: device.createPipelineLayout({ bindGroupLayouts: [view, ...(storages ? [layout(...storage)] : []), ...(code === DASH ? [layout(readOnly)] : code === LABEL ? [layout(readOnly, readOnly)] : [])] }),
         vertex: {
           module,
           buffers: formats.length ? [{
             arrayStride: code === LABEL ? 8 : formats.at(-1)![1] + 4,
-            stepMode: code === LABEL ? 'instance' : 'vertex',
+            stepMode: code === LABEL || code === CIRCLE ? 'instance' : 'vertex',
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
           }] : [],
         },
@@ -309,6 +361,8 @@ export class Executor {
       });
     };
     this.#pipelines = {
+      background: pipeline(BACKGROUND, 0, [], {}),
+      circle: pipeline(CIRCLE, 0, [['float32x4', 0], ['float32x4', 16], ['float32x4', 32], ['float32', 48]], {}),
       fill: pipeline(FILL, 2, [['float32x2', 0], ['uint32', 8]], { passOp: 'replace' }),
       outline: pipeline(OUTLINE, 3, [], { compare: 'not-equal' }),
       line: pipeline(LINE, 4, [['float32x2', 0], ['sint8x4', 8], ['uint32', 12]], {}),
@@ -403,8 +457,8 @@ export class Executor {
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     const views = this.#view(draws.length);
     const data = new Float32Array(draws.length * 64);
-    draws.forEach(({ toScreen: [sx, sy, tx, ty], dash, label }, i) =>
-      data.set(label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
+    draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], dash, label }, i) =>
+      data.set(kind === 'background' ? [sx, sy, tx, ty] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
         ...(dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows] : [0, 0, 0, 0]), pixelRatio], i * 64));
     this.#device.queue.writeBuffer(views.buffer, 0, data);
@@ -422,11 +476,20 @@ export class Executor {
       depthStencilAttachment: { view: this.#stencil.createView(), stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
     draws.forEach(({ mesh: id, kind, mark, pieces, dash, label, clip: [x0, y0, x1, y1] }, i) => {
-      const mesh = this.#meshes.get(id)!;
-      const { vertex, index } = mesh.buffers;
       pass.setPipeline(this.#pipelines[kind]);
       pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
       pass.setBindGroup(0, views.bind, [i * 256]);
+      if (kind === 'background') {
+        pass.draw(3);
+        return;
+      }
+      const mesh = this.#meshes.get(id)!;
+      const { vertex, index } = mesh.buffers;
+      if (kind === 'circle') {
+        pass.setVertexBuffer(0, vertex!);
+        pass.draw(6, pieces[0]![1]);
+        return;
+      }
       pass.setBindGroup(1, mesh.binds[kind] ??= this.#bind(kind, mesh.buffers));
       pass.setStencilReference(mark);
       if (label) {
@@ -493,7 +556,7 @@ export class Executor {
     });
   }
 
-  #bind(kind: Kind, { vertex, class0, shade0, class1 = class0, shade1 = shade0, class2, shade2, record, paint }: Mesh['buffers']) {
+  #bind(kind: Exclude<Kind, 'background' | 'circle'>, { vertex, class0, shade0, class1 = class0, shade1 = shade0, class2, shade2, record, paint }: Mesh['buffers']) {
     const buffers = {
       fill: [class0, shade0],
       // The color of the interior, if the outline has none.
@@ -529,6 +592,10 @@ export class Executor {
   }
 
   #create(c: Header['creates'][number]) {
+    if ('circles' in c) {
+      this.#meshes.set(c.mesh, { buffers: { vertex: this.#buffer(c.circles, GPUBufferUsage.VERTEX) }, binds: {} });
+      return;
+    }
     if ('sheet' in c) {
       const { quads, texels } = c.sheet;
       this.#meshes.set(c.mesh, { buffers: { quads: this.#buffer(quads, SHEET), texels: this.#buffer(texels, SHEET) }, binds: {} });

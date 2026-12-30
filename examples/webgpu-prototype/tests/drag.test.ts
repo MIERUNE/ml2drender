@@ -80,6 +80,7 @@ for (const cap of ['butt', 'round', 'square'] as const) test(`dashes match the C
 
 for (const [name, layout, paint] of [
   ['text and icons', {}, {}],
+  ['rotated text and icons', { 'text-rotate': ['*', ['get', 'kind'], -26], 'icon-rotate': 32 }, {}],
   ['icons with a distance', { 'icon-image': 'mark', 'icon-size': 1.3 }, { 'icon-color': '#070', 'icon-halo-color': '#ff0', 'icon-halo-width': 2 }],
   ['overlapping labels', { 'text-allow-overlap': true, 'icon-allow-overlap': true, 'text-letter-spacing': -0.1 }, {}],
   ['images in text', { 'text-field': ['format', ['get', 'name'], { 'text-color': '#f0f' }, ['image', 'dot'], {}, 'x', { 'font-scale': 1.5 }] }, {}],
@@ -88,6 +89,24 @@ for (const [name, layout, paint] of [
     t.diagnostic(JSON.stringify(state));
     same(state);
     assert.ok(state.labels > 2000, 'the labels show');
+  }
+});
+
+test('sorted circles with stroke and blur below a translucent background', async t => {
+  for (const result of await run('circles')) {
+    t.diagnostic(JSON.stringify(result));
+    assert.equal(result.hits, true);
+    assert.ok(result.max <= 3);
+    if (result.action === 'still') assert.equal(result.uploaded, 0);
+    if (result.action === 'move') assert.equal(result.uploaded, 52);
+  }
+});
+
+test('labels along a road match the CPU', async t => {
+  for (const result of await run('roadLabels')) {
+    t.diagnostic(JSON.stringify(result));
+    same(result);
+    assert.ok(result.quads > 20);
   }
 });
 
