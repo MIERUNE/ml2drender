@@ -4,6 +4,9 @@ import {
 import { projectPoint, unprojectPoint } from './camera.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
 import { capture } from './snapshot.ts';
+import {
+  attachSources, detachSources, encodeSources, sameSources, type DetachedSource, type KnownSources, type SentSource,
+} from './source-transfer.ts';
 import type { MapOverlay } from './overlays.ts';
 import type {
   ClusterFeature, ClusterLeavesOptions, FeatureQueryOptions, FeatureQueryResult, QueryGeometry,
@@ -107,7 +110,8 @@ export interface WorkerSessionOptions {
   loadResource?: ResourceLoader;
   /** Treat submitted snapshot branches (`style`, `overlays`, `images`, `slots`, `globalState`,
    * `featureState`, `sourceVersions`) as immutable so unchanged top-level references are omitted
-   * from `postMessage` payloads and reused by reference inside the worker. Overlay
+   * from `postMessage` payloads and reused by reference inside the worker. So are unchanged sources
+   * and the unchanged features of a GeoJSON source, both matched by reference. Overlay
    * `featureState` arrays are also matched by scope when the overlays list changes. */
   immutable?: boolean;
   /** Receive progressive download errors forwarded from the worker. Defaults to `console.error`. */
@@ -178,6 +182,8 @@ interface Submission {
   readonly viewOnly?: true;
   readonly reuse?: readonly DeltaField[];
   readonly reuseOverlayStates?: ReadonlySet<string>;
+  /** Immutable sources, held by reference until the message is posted. The snapshot has `null` in their place. */
+  readonly detached?: readonly DetachedSource[];
 }
 
 // Only combine ordinary cameras. Let the session report malformed inputs and
@@ -213,6 +219,7 @@ function withPlain<T, R>(value: T, use: (value: T) => R): R {
 // our own copy and allocate only changed branches. Versioned sources may have
 // non-JSON placeholders that only the worker can resolve.
 function captureSubmission(message: Submission, previous?: Submission): Submission | SubmitOutcome {
+  if (message.detached) return cloneSubmission(message);
   if (!previous?.snapshot.style || message.snapshot.sourceVersions || previous.snapshot.sourceVersions) {
     return withPlain(message, value => structuredClone(value));
   }
@@ -227,7 +234,14 @@ function captureSubmission(message: Submission, previous?: Submission): Submissi
   return { ...copy, snapshot: { ...copy.snapshot, style: owned } };
 }
 
+/** Copy a message, except for its immutable sources. */
+function cloneSubmission<T extends Submission>({ detached, ...message }: T): T {
+  const copy = withPlain(message, value => structuredClone(value)) as T;
+  return detached ? { ...copy, detached } : copy;
+}
+
 function sameDeclaration(a: Submission, b: Submission): boolean {
+  if (!sameSources(a.detached, b.detached)) return false;
   // Images have non-JSON buffers and scoped deltas depend on the preceding acknowledgement.
   if (a.viewOnly !== b.viewOnly) return false;
   if (a.snapshot.images || b.snapshot.images || a.reuseOverlayStates || b.reuseOverlayStates) return false;
@@ -238,7 +252,7 @@ function sameDeclaration(a: Submission, b: Submission): boolean {
 
 type HostMessage =
   | { readonly type: 'init'; readonly hasHostLoader: boolean }
-  | ({ readonly type: 'submit'; readonly id: number } & Submission)
+  | ({ readonly type: 'submit'; readonly id: number; readonly sources?: readonly SentSource[] } & Submission)
   | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints; readonly interrupt?: Int32Array }
   | { readonly type: 'present'; readonly sequence: number }
   | {
@@ -486,6 +500,7 @@ export function createWorkerSession(
   let skipped = false;
   let confirmed: SentVersions = new Map();
   let confirmedRefs: SnapshotRefs | undefined;
+  const sentSources: KnownSources = new Map();
   let duringCommit: Array<Extract<HostMessage, { id: number }>> | undefined;
   // Protect the first frame of each revision so a fast drag cannot starve the
   // display. A refresh of an already shown revision can yield to new input.
@@ -501,9 +516,19 @@ export function createWorkerSession(
   function send(payload: HostMessage) {
     // A submit inside commit must reach the worker after the presentation.
     // Capture even these reentrant calls synchronously, before user code can mutate them.
-    if (duringCommit && 'id' in payload) duringCommit.push(withPlain(payload, value => structuredClone(value)));
-    else {
-      withPlain(payload, value => endpoint.postMessage(wrap(value)));
+    if (duringCommit && 'id' in payload) {
+      duringCommit.push(payload.type === 'submit' ? cloneSubmission(payload) : withPlain(payload, value => structuredClone(value)));
+    } else {
+      let message = payload;
+      let sent: (() => void) | undefined;
+      if (payload.type === 'submit' && payload.detached) {
+        const { detached, ...rest } = payload;
+        const encoded = encodeSources(sentSources, rest.snapshot, detached, rest.reuse);
+        message = { ...rest, sources: encoded.sources };
+        sent = encoded.sent;
+      }
+      withPlain(message, value => endpoint.postMessage(wrap(value)));
+      sent?.();
       // Signal only after a successful post. A failed clone must leave the
       // active draw alone. The worker still validates every submission.
       if (payload.type === 'submit' || payload.type === 'dispose') {
@@ -788,7 +813,8 @@ export function createWorkerSession(
     confirmedRefs = sharedRefs;
     submissions++;
     try {
-      const message = { snapshot: encoded, ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }) };
+      const { snapshot, detached } = immutable ? detachSources(encoded) : { snapshot: encoded };
+      const message: Submission = { snapshot, ...(detached && { detached }), ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }) };
       // Capture now, before user code can mutate the snapshot. A shared declaration
       // can still fail validation, in which case every caller receives the rejection.
       const captured = drawing.size ? captureSubmission(message, held.at(-1)?.latest) : message;
@@ -949,6 +975,7 @@ export function serveWorkerSession(
   let session: MapSession | undefined;
   let unsubscribe: (() => void) | undefined;
   let lastAccepted: MapSnapshot | undefined;
+  const receivedSources: KnownSources = new Map();
 
   function send(payload: WorkerMessage, transfers?: Transferable[]) {
     if (disposed) return;
@@ -1002,6 +1029,7 @@ export function serveWorkerSession(
     session?.dispose();
     session = undefined;
     lastAccepted = undefined;
+    receivedSources.clear();
   }
 
   function onMessage(event: MessageEvent) {
@@ -1038,6 +1066,7 @@ export function serveWorkerSession(
           return;
         }
         let snapshot = msg.snapshot as MapSnapshot;
+        if (msg.sources) attachSources(receivedSources, snapshot, msg.sources, msg.reuse);
         if (msg.reuse?.length && lastAccepted) {
           const merged: Record<string, unknown> = { ...snapshot };
           for (const field of msg.reuse) {

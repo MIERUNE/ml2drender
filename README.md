@@ -401,7 +401,8 @@ skip copying that source across the message port. This also works during a burst
 updates if every intervening submission keeps the source and token in the same scope.
 
 For immutable snapshots, pass `{ immutable: true }` to `createWorkerSession` to skip
-transferring unchanged top-level branches. The proxy also matches each overlay's
+transferring unchanged top-level branches and sources. For a changed GeoJSON source it
+transfers only the features that are new objects. The proxy also matches each overlay's
 `featureState` array by reference within its `scope`, even if components rebuild or
 reorder the overlays. Keep the array when only the view changes. Replace it and any
 changed entries when the selection changes. Set `immutable: true` on the worker's
