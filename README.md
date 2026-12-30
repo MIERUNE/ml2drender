@@ -1166,11 +1166,13 @@ microseconds spent inside `render()`, excluding fixture loading and image
 comparison. Use these single samples to find expensive cases and confirm
 performance changes with repeated benchmarks.
 
-The renderer uses the Cargo package name `ml2drender`. Its CLI and host bindings use the `ml2drender-*` prefix. Libraries that work independently of the renderer, such as `ml2d-projection`, use `ml2d-*`.
+The renderer uses the Cargo package name `ml2drender`. Its CLI and host bindings use the `ml2drender-*` prefix. Libraries that work independently of the renderer, such as `ml2d-projection`, [`ml2d-png`](crates/png/README.md) and [`ml2d-webp`](crates/webp/README.md), use `ml2d-*`.
 
 ```text
 crates/core/               rendering engine (sans-IO)
 crates/projection/         PROJJSON parsing and coordinate transforms (ml2d-projection)
+crates/png/                PNG codec for RGBA8 images (ml2d-png)
+crates/webp/               lossless WebP codec for RGBA8 images (ml2d-webp)
 crates/wasm/               C ABI for WebAssembly
 crates/napi/               Node-API addon
 crates/python/             Python extension

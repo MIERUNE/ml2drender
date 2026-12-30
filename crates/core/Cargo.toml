@@ -37,15 +37,16 @@ earcut = "0.4.13"
 flatgeom = { version = "0.2.0", default-features = false }
 tinymvt = "0.5.0"
 miniz_oxide = "0.8"
-png = "0.18"
-fdeflate = "0.3.7"
+ml2d-png = { path = "../png" }
 zune-jpeg = "0.4"
 image-webp = "0.2"
+ml2d-webp = { path = "../webp" }
 i_overlay = { version = "9", default-features = false }
 jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
 ml2d-projection = { path = "../projection" }
 
 [dev-dependencies]
+png = "0.18"
 ml2d-projection = { path = "../projection", features = ["test-support"] }
 
 [lints]

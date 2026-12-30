@@ -48,15 +48,15 @@ impl Dem {
         let dim = w;
         let stride = dim + 4;
         let mut data = Vec::with_capacity(stride * stride);
+        // Copy the original, unpremultiplied RGB values one scanline
+        // at a time. Only the two pixels at each end need replication.
+        let pixels = rgba.as_chunks::<4>().0;
         for y in 0..stride {
-            for x in 0..stride {
-                let (sx, sy) = (
-                    (x as isize - 2).clamp(0, dim as isize - 1) as usize,
-                    (y as isize - 2).clamp(0, dim as isize - 1) as usize,
-                );
-                let i = (sy * dim + sx) * 4;
-                data.push([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
-            }
+            let start = y.saturating_sub(2).min(dim - 1) * dim;
+            let row = &pixels[start..start + dim];
+            data.extend_from_slice(&[row[0]; 2]);
+            data.extend_from_slice(row);
+            data.extend_from_slice(&[row[dim - 1]; 2]);
         }
         Some(Dem { dim, stride, data, pack_factors, unpack })
     }
@@ -1265,6 +1265,22 @@ mod tests {
         assert_eq!(pack(-1.5, factors), [0, 0, 255]);
         assert_eq!(pack(-1.51, factors), [0, 0, 254]);
         assert_eq!(pack(1.5, factors), [0, 0, 2]);
+    }
+
+    #[test]
+    fn webp_terrarium_preserves_fractional_heights_and_border() {
+        let rgba = [[127, 255, 128, 255], [128, 0, 1, 255], [128, 17, 32, 128], [129, 3, 255, 0]];
+        let bytes = ml2d_webp::encode_rgba8(rgba.as_flattened(), 2, 2).unwrap();
+        let image = Image::decode(&bytes).unwrap();
+        let dem = Dem::new(&image, "terrarium", [0.; 4]).unwrap();
+        for y in -2isize..4 {
+            for x in -2isize..4 {
+                let i = (y.clamp(0, 1) * 2 + x.clamp(0, 1)) as usize;
+                assert_eq!(dem.data[dem.idx(x, y)], rgba[i]);
+                let meters = [-0.5, 1. / 256., 17.125, 259. + 255. / 256.][i];
+                assert_eq!(dem.elevation_at(x as f64 + 0.5, y as f64 + 0.5), meters);
+            }
+        }
     }
 
     #[test]

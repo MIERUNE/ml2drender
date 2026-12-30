@@ -625,11 +625,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml2d-png"
+version = "0.0.0"
+dependencies = [
+ "crc32fast",
+ "fearless_simd",
+ "png",
+]
+
+[[package]]
 name = "ml2d-projection"
 version = "0.0.0"
 dependencies = [
  "geographiclib-rs",
  "serde_json",
+]
+
+[[package]]
+name = "ml2d-webp"
+version = "0.0.0"
+dependencies = [
+ "image-webp",
 ]
 
 [[package]]
@@ -639,7 +655,6 @@ dependencies = [
  "brotli",
  "brotli-decompressor",
  "earcut",
- "fdeflate",
  "fearless_simd",
  "flatgeom",
  "harfrust",
@@ -651,7 +666,9 @@ dependencies = [
  "libc",
  "miniz_oxide 0.8.9",
  "ml-style-vm",
+ "ml2d-png",
  "ml2d-projection",
+ "ml2d-webp",
  "png",
  "proptest",
  "serde_core",

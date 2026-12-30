@@ -206,22 +206,13 @@ pub struct View {
 
 /// Lossless WebP of row-major RGBA8 pixels, e.g. the output of [`Renderer::render`].
 pub fn encode_webp(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
-    // The encoder panics (a WASM trap) on a size mismatch instead of returning an error.
-    if rgba.len() as u64 != width as u64 * height as u64 * 4 {
-        return Err(Error::ImageEncoding(format!("{} bytes is not {width}x{height} RGBA", rgba.len())));
-    }
-    let mut bytes = Vec::new();
-    let mut encoder = image_webp::WebPEncoder::new(&mut bytes);
-    // Without the predictor transform, vector map renders come out 10–30% smaller and encoding is
-    // about 10% faster; hillshade and raster imagery grow by 10–30%, but the total over the render
-    // tests' real-world maps plus raster, pattern and terrain shading is still 6% smaller.
-    let mut params = image_webp::EncoderParams::default();
-    params.use_predictor_transform = false;
-    encoder.set_params(params);
-    encoder
-        .encode(rgba, width, height, image_webp::ColorType::Rgba8)
-        .map_err(|e| Error::ImageEncoding(e.to_string()))?;
-    Ok(bytes)
+    ml2d_webp::encode_rgba8(rgba, width, height).map_err(|_| {
+        Error::ImageEncoding(if rgba.len() as u64 != width as u64 * height as u64 * 4 {
+            format!("{} bytes is not {width}x{height} RGBA", rgba.len())
+        } else {
+            format!("{width}x{height} is outside WebP's 1 to 16384 px range")
+        })
+    })
 }
 
 /// Baseline JPEG of row-major RGBA8 pixels at `quality` (1–100), flattened over black, with 4:2:0

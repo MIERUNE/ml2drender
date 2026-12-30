@@ -1,0 +1,387 @@
+//! Single-chunk lossless WebP tiles (RFC 9649 §3).
+mod huffman;
+mod transform;
+
+use super::Pixel;
+use huffman::{Reader, Table};
+use transform::Transform;
+
+/// Straight RGBA8 in row-major order, including RGB beneath transparent pixels.
+#[derive(Debug)]
+pub struct DecodedImage {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<[u8; 4]>,
+}
+
+/// Decode a single VP8L chunk. Returns `None` for invalid or unsupported data,
+/// including lossy and extended containers. This tile path limits output to
+/// 4,194,304 pixels, with at most 256 prefix groups per image and a shared
+/// budget of 1,048,576 lookup slots for full prefix tables.
+pub fn decode_rgba8(bytes: &[u8]) -> Option<DecodedImage> {
+    let header = bytes.first_chunk::<25>()?;
+    let word = |i| u32::from_le_bytes(header[i..i + 4].try_into().unwrap()) as usize;
+    let size = word(16);
+    if &header[..4] != b"RIFF"
+        || &header[8..16] != b"WEBPVP8L"
+        || header[20] != 0x2f
+        || word(4) != bytes.len() - 8
+        || size < 5
+        || size > bytes.len() - 20
+        || size + size % 2 != bytes.len() - 20
+    {
+        return None;
+    }
+    let dimensions = word(21);
+    let width = 1 + (dimensions & 0x3fff);
+    let height = 1 + ((dimensions >> 14) & 0x3fff);
+    if dimensions >> 29 != 0 || width * height > 1 << 22 {
+        return None;
+    }
+    let mut input = Reader::new(&bytes[25..20 + size])?;
+    let mut transforms = Vec::new();
+    let mut seen = 0;
+    let mut w = width;
+    while input.read(1)? != 0 {
+        let kind = input.read(2)?;
+        if seen & (1 << kind) != 0 {
+            return None;
+        }
+        seen |= 1 << kind;
+        transforms.push(Transform::parse(&mut input, kind, &mut w, height)?);
+    }
+    let mut pixels = image(&mut input, w, height, true)?;
+    for transform in transforms.into_iter().rev() {
+        transform.undo(&mut pixels, &mut w, height)?;
+    }
+    Some(DecodedImage { width, height, pixels })
+}
+
+// Meta images and predictor/color transforms share the same block grid.
+struct Grid {
+    shift: usize,
+    columns: usize,
+    pixels: Vec<Pixel>,
+}
+
+impl Grid {
+    fn parse(input: &mut Reader<'_>, w: usize, h: usize) -> Option<Self> {
+        let shift = 2 + input.read(3)?;
+        let columns = w.div_ceil(1 << shift);
+        let pixels = image(input, columns, h.div_ceil(1 << shift), false)?;
+        Some(Self { shift, columns, pixels })
+    }
+
+    fn at(&self, x: usize, y: usize) -> Pixel {
+        self.pixels[(y >> self.shift) * self.columns + (x >> self.shift)]
+    }
+
+    fn end(&self, x: usize, w: usize) -> usize {
+        (((x >> self.shift) + 1) << self.shift).min(w)
+    }
+}
+
+// Fold frequent complete literal and cache codes into a single lookup.
+const FAST_BITS: usize = 10;
+
+#[derive(Clone, Copy)]
+enum Fast {
+    Literal(Pixel, u8),
+    // Keep the first length too. The next block can use different codes.
+    Cached { first: u16, second: u16, single_bits: u8, pair_bits: u8, has_pair: bool },
+    Slow,
+}
+
+struct Group {
+    fast: Vec<Fast>,
+    green: Table,
+    red: Table,
+    blue: Table,
+    alpha: Table,
+    distance: Table,
+}
+
+impl Group {
+    fn parse(input: &mut Reader<'_>, cache_size: usize, fast: bool) -> Option<Self> {
+        let mut group = Self {
+            fast: Vec::new(),
+            green: Table::parse(input, 280 + cache_size)?,
+            red: Table::parse(input, 256)?,
+            blue: Table::parse(input, 256)?,
+            alpha: Table::parse(input, 256)?,
+            distance: Table::parse(input, 40)?,
+        };
+        if fast {
+            group.fast = (0..1 << FAST_BITS).map(|bits| group.short_code(bits)).collect();
+            if group.fast.iter().all(|entry| matches!(entry, Fast::Slow)) {
+                group.fast.clear();
+            }
+        }
+        Some(group)
+    }
+
+    fn short_code(&self, bits: u64) -> Fast {
+        let (g, ng) = self.green.lookup(bits);
+        if g >= 280 && ng <= FAST_BITS {
+            let (next, n) = self.green.lookup(bits >> ng);
+            let has_pair = next >= 280 && ng + n <= FAST_BITS;
+            return Fast::Cached {
+                first: (g - 280) as u16,
+                second: next.saturating_sub(280) as u16,
+                single_bits: ng as u8,
+                pair_bits: (ng + n) as u8,
+                has_pair,
+            };
+        }
+        if g >= 256 || ng > FAST_BITS {
+            return Fast::Slow;
+        }
+        let (r, nr) = self.red.lookup(bits >> ng);
+        let (b, nb) = self.blue.lookup(bits >> (ng + nr));
+        let (a, na) = self.alpha.lookup(bits >> (ng + nr + nb));
+        let total = ng + nr + nb + na;
+        if total <= FAST_BITS { Fast::Literal([r as u8, g as u8, b as u8, a as u8], total as u8) } else { Fast::Slow }
+    }
+
+    // Read one window for all four channels on typical tiles.
+    #[inline]
+    fn literal(&self, input: &mut Reader<'_>, green: usize, window: u64, bits: usize) -> Option<Pixel> {
+        let (r, nr) = self.red.lookup(window >> bits);
+        let (b, nb) = self.blue.lookup(window >> (bits + nr));
+        let used = bits + nr + nb;
+        let a = if used <= 57 - 15 {
+            let (a, na) = self.alpha.lookup(window >> used);
+            input.advance(used + na)?;
+            a
+        } else {
+            input.advance(used)?;
+            self.alpha.read(input)?
+        };
+        Some([r as u8, green as u8, b as u8, a as u8])
+    }
+}
+
+// The first 120 distances are spatial offsets. Each entry stores
+// 16 * dy + (8 - dx) from RFC 9649 Figure 20.
+const NEAR: [u8; 120] = [
+    24, 7, 23, 25, 40, 6, 39, 41, 22, 26, 38, 42, 56, 5, 55, 57, 21, 27, 54, 58, 37, 43, 72, 4, 71, 73, 20, 28, 53, 59,
+    70, 74, 36, 44, 88, 69, 75, 52, 60, 3, 87, 89, 19, 29, 86, 90, 35, 45, 68, 76, 85, 91, 51, 61, 104, 2, 103, 105,
+    18, 30, 102, 106, 34, 46, 84, 92, 67, 77, 101, 107, 50, 62, 120, 1, 119, 121, 83, 93, 17, 31, 100, 108, 66, 78,
+    118, 122, 33, 47, 117, 123, 49, 63, 99, 109, 82, 94, 0, 116, 124, 65, 79, 16, 32, 98, 110, 48, 115, 125, 81, 95,
+    64, 114, 126, 97, 111, 80, 113, 127, 96, 112,
+];
+
+fn expand(input: &mut Reader<'_>, symbol: usize) -> Option<usize> {
+    if symbol < 4 {
+        return Some(symbol + 1);
+    }
+    let bits = symbol / 2 - 1;
+    Some(1 + ((2 + (symbol & 1)) << bits) + input.read(bits)?)
+}
+
+#[inline]
+fn cache_index([r, g, b, a]: Pixel, bits: usize) -> usize {
+    (u32::from_be_bytes([a, r, g, b]).wrapping_mul(0x1e35a7bd) >> (32 - bits)) as usize
+}
+
+// Reading an occupied slot re-inserts the same pixel into that slot.
+// An untouched slot yields transparent black, which always hashes to zero.
+#[inline]
+fn cached(cache: &mut [Pixel], index: usize) -> Pixel {
+    let pixel = cache[index];
+    if (pixel == [0; 4]) & (index != 0) {
+        cache[0] = pixel;
+    }
+    pixel
+}
+
+fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool) -> Option<Vec<Pixel>> {
+    let mut cache_bits = 0;
+    let mut cache = Vec::new();
+    if input.read(1)? != 0 {
+        cache_bits = input.read(4)?;
+        if !(1..=11).contains(&cache_bits) {
+            return None;
+        }
+        cache.resize(1 << cache_bits, [0; 4]);
+    }
+    let group_id = |[r, g, _, _]: Pixel| u16::from_be_bytes([r, g]) as usize;
+    let mut count = 1;
+    let meta = if main && input.read(1)? != 0 {
+        let grid = Grid::parse(input, w, h)?;
+        count = 1 + grid.pixels.iter().copied().map(group_id).max()?;
+        if count > 256 {
+            return None;
+        }
+        Some(grid)
+    } else {
+        None
+    };
+    let groups =
+        (0..count).map(|_| Group::parse(input, cache.len(), w * h >= 4096 * count)).collect::<Option<Vec<_>>>()?;
+    // A declared cache may be unused, particularly on noisy images.
+    if cache_bits != 0 && !groups.iter().any(|group| group.green.has_cache_codes()) {
+        cache_bits = 0;
+    }
+    let total = w * h;
+    let mut pixels = Vec::new();
+    // A fast cache lookup writes two pixels together, even for a single
+    // code at the very end. Reserve the extra four bytes up front.
+    pixels.try_reserve_exact(total + usize::from(cache_bits != 0)).ok()?;
+    while pixels.len() < total {
+        let (group, end) = if let Some(grid) = &meta {
+            let x = pixels.len() % w;
+            let y = pixels.len() / w;
+            (&groups[group_id(grid.at(x, y))], y * w + grid.end(x, w))
+        } else {
+            (&groups[0], total)
+        };
+        // A copy may cross any number of blocks. Select the next group
+        // from the destination position after the entire copy.
+        while pixels.len() < end {
+            if !group.fast.is_empty() {
+                let mut window = input.window();
+                let mut used = 0;
+                while pixels.len() < end && used <= 57 - FAST_BITS {
+                    let len = match group.fast[window as usize & ((1 << FAST_BITS) - 1)] {
+                        Fast::Literal(p, len) => {
+                            if cache_bits != 0 {
+                                cache[cache_index(p, cache_bits)] = p;
+                            }
+                            pixels.push(p);
+                            len
+                        }
+                        Fast::Cached { first, second, single_bits, pair_bits, has_pair } => {
+                            // A fixed two-pixel write avoids an unpredictable
+                            // branch on code length. For a single code, repeat
+                            // the same lookup so the spare read has no side effects.
+                            let pair = has_pair & (pixels.len() + 1 < end);
+                            let a = cached(&mut cache, first as usize);
+                            let b = cached(&mut cache, if pair { second } else { first } as usize);
+                            let new_len = pixels.len() + 1 + usize::from(pair);
+                            pixels.extend([a, b]);
+                            pixels.truncate(new_len);
+                            if pair { pair_bits } else { single_bits }
+                        }
+                        Fast::Slow => break,
+                    };
+                    used += len as usize;
+                    window >>= len;
+                }
+                input.advance(used)?;
+                if pixels.len() >= end || used > 57 - FAST_BITS {
+                    continue;
+                }
+            }
+            let window = input.window();
+            let (symbol, bits) = group.green.lookup(window);
+            if symbol < 256 {
+                let pixel = group.literal(input, symbol, window, bits)?;
+                if cache_bits != 0 {
+                    cache[cache_index(pixel, cache_bits)] = pixel;
+                }
+                pixels.push(pixel);
+            } else if symbol >= 280 {
+                input.advance(bits)?;
+                pixels.push(cached(&mut cache, symbol - 280));
+            } else {
+                input.advance(bits)?;
+                let length = expand(input, symbol - 256)?;
+                let dist_symbol = group.distance.read(input)?;
+                let code = expand(input, dist_symbol)?;
+                let distance = if code > NEAR.len() {
+                    code - NEAR.len()
+                } else {
+                    let offset = NEAR[code - 1] as usize;
+                    ((offset >> 4) * w + 8).saturating_sub(offset & 15).max(1)
+                };
+                let start = pixels.len().checked_sub(distance)?;
+                if length > total - pixels.len() {
+                    return None;
+                }
+                let stop = pixels.len() + length;
+                if distance == 1 {
+                    let value = pixels[start];
+                    if value == [0; 4] {
+                        pixels.resize(stop, [0; 4]);
+                    } else {
+                        pixels.resize(stop, value);
+                    }
+                } else {
+                    // Reuse the growing destination for overlapping copies.
+                    while pixels.len() < stop {
+                        let n = (pixels.len() - start).min(stop - pixels.len());
+                        pixels.extend_from_within(start..start + n);
+                    }
+                }
+                if cache_bits != 0 && distance != 1 {
+                    // A full period replays the pixels immediately preceding
+                    // this copy, so only a partial final period changes the cache.
+                    let tail = if length < distance { length } else { length % distance };
+                    for &p in &pixels[stop - tail..] {
+                        cache[cache_index(p, cache_bits)] = p;
+                    }
+                }
+            }
+        }
+    }
+    Some(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::{Bits, Writer};
+    use crate::prefix::{single, tree};
+
+    #[test]
+    fn cache_pair_stops_at_a_group_boundary() {
+        // Two four-pixel blocks per row, large enough to enable fast lookup.
+        // The last code of group 0 and first code of group 1 both use bit 1,
+        // but only the first is a cache reference.
+        let mut out = Writer::new(8, 1024, false);
+        out.put(Bits::new(0, 1)); // no transform
+        out.put(Bits::new(3, 5)); // two cache slots
+        out.put(Bits::new(1, 4)); // meta image with 4x4 blocks
+        out.put(Bits::new(0, 1)); // no cache in the meta image
+        let other_channels = |out: &mut Writer| {
+            for value in [0, 0, 255, 0] {
+                single(out, value);
+            }
+        };
+        out.put(Bits::new(3, 3)); // two one-bit symbols, 0 and 1
+        out.put(Bits::new(0, 1));
+        out.put(Bits::new(1, 8));
+        other_channels(&mut out);
+        for _ in 0..256 {
+            out.put(Bits::new(2, 2));
+        }
+        let pixel = [0, 5, 0, 255];
+        let index = 280 + cache_index(pixel, 1);
+        let mut counts = [0; 282];
+        counts[5] = 1024;
+        counts[index] = 3072;
+        let left = tree(&mut out, &counts);
+        other_channels(&mut out);
+        let right = tree(&mut out, &[1024, 3072]);
+        other_channels(&mut out);
+        out.allocate(0);
+        for _ in 0..1024 {
+            for code in [left[5], left[index], left[index], left[index], right[1], right[0], right[1], right[1]] {
+                out.put(code);
+            }
+        }
+        let decoded = decode_rgba8(&out.finish()).unwrap();
+        let one = [0, 1, 0, 255];
+        for &row in decoded.pixels.as_chunks::<8>().0 {
+            assert_eq!(row, [pixel, pixel, pixel, pixel, one, [0, 0, 0, 255], one, one]);
+        }
+    }
+
+    #[test]
+    fn uninitialized_cache_read_updates_slot_zero() {
+        let mut cache = [[11, 12, 13, 255], [0; 4]];
+        assert_eq!(cached(&mut cache, 1), [0; 4]);
+        assert_eq!(cached(&mut cache, 0), [0; 4]);
+    }
+}

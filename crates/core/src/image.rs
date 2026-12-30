@@ -13,11 +13,13 @@ impl Image {
     /// PNG, JPEG or WebP, by magic bytes.
     pub fn decode(bytes: &[u8]) -> Option<Image> {
         if bytes.starts_with(b"\x89PNG") {
-            decode_png(png_reader(bytes)?)
+            let image = decode_png(bytes)?;
+            Some(Image { w: image.width as usize, h: image.height as usize, data: image.pixels.into_flattened() })
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             decode_jpeg(bytes)
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            decode_webp(bytes)
+            let image = decode_webp(bytes)?;
+            Some(Image { w: image.width, h: image.height, data: image.pixels.into_flattened() })
         } else {
             None
         }
@@ -87,39 +89,38 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Image> {
     Some(Image { w, h, data })
 }
 
-fn decode_webp(bytes: &[u8]) -> Option<Image> {
+// DEMs need the original channel values. Only the texture path below
+// premultiplies, after both decoders have produced straight RGBA.
+fn decode_webp(bytes: &[u8]) -> Option<ml2d_webp::DecodedImage> {
+    if let Some(image) = ml2d_webp::decode_rgba8(bytes) {
+        return Some(image);
+    }
+    // Retain support for lossy and extended WebP and larger images.
     let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
     let (w, h) = dec.dimensions();
-    let mut buf = vec![0; dec.output_buffer_size()?];
-    dec.read_image(&mut buf).ok()?;
-    let data = if dec.has_alpha() {
-        buf
-    } else {
-        buf.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect()
-    };
-    Some(Image { w: w as usize, h: h as usize, data })
-}
-
-fn png_reader(bytes: &[u8]) -> Option<png::Reader<std::io::Cursor<&[u8]>>> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
-    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    dec.read_info().ok()
-}
-
-fn decode_png(mut reader: png::Reader<std::io::Cursor<&[u8]>>) -> Option<Image> {
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    buf.truncate(info.buffer_size());
-    let data = match info.color_type {
-        png::ColorType::Rgba => buf,
-        png::ColorType::Rgb => buf.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => {
-            buf.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
+    let (width, height) = (w as usize, h as usize);
+    let n = width.checked_mul(height)?;
+    let len = dec.output_buffer_size()?;
+    if n == 0 || len != n.checked_mul(if dec.has_alpha() { 4 } else { 3 })? {
+        return None;
+    }
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(n).ok()?;
+    pixels.resize(n, [0; 4]);
+    dec.read_image(&mut pixels.as_flattened_mut()[..len]).ok()?;
+    if !dec.has_alpha() {
+        for i in (0..n).rev() {
+            let rgb = &pixels.as_flattened()[3 * i..][..3];
+            pixels[i] = [rgb[0], rgb[1], rgb[2], 255];
         }
-        png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        png::ColorType::Indexed => return None,
-    };
-    Some(Image { w: info.width as usize, h: info.height as usize, data })
+    }
+    Some(ml2d_webp::DecodedImage { width, height, pixels })
+}
+
+fn decode_png(bytes: &[u8]) -> Option<ml2d_png::Image> {
+    // DEFLATE shrinks data to 1/1032 at best and a pixel takes at least one bit.
+    // A header that claims more pixels than that is damaged.
+    ml2d_png::decode_rgba8(bytes, bytes.len().saturating_mul(1032 * 8)).ok()
 }
 
 /// Straight RGBA8 decoded by the host, borrowed while a resource is delivered.
@@ -171,46 +172,9 @@ impl Texture {
     /// Decode a raster tile directly into its first mip level when possible.
     pub(crate) fn decode_tile(bytes: &[u8]) -> Option<Self> {
         let img = if bytes.starts_with(b"\x89PNG") {
-            let mut reader = png_reader(bytes)?;
-            // Check the expanded frame. A PNG with a transparent RGB key
-            // (tRNS) decodes to RGBA and still needs premultiplication.
-            match reader.output_color_type() {
-                (png::ColorType::Rgb, png::BitDepth::Eight) => {
-                    let n = reader.output_buffer_size()? / 3;
-                    let mut px = Vec::new();
-                    px.try_reserve_exact(n).ok()?;
-                    px.resize(n, [0; 4]);
-                    let info = reader.next_frame(px.as_flattened_mut()).ok()?;
-                    px.truncate(info.buffer_size() / 3);
-                    // Expand from the end so writes cannot touch unread triples.
-                    for i in (0..px.len()).rev() {
-                        let rgb = &px.as_flattened()[3 * i..][..3];
-                        px[i] = [rgb[0], rgb[1], rgb[2], 255];
-                    }
-                    drop(reader);
-                    return Some(Self::from_level_opaque(
-                        Level { w: info.width as usize, h: info.height as usize, px },
-                        true,
-                        true,
-                    ));
-                }
-                (png::ColorType::Rgba, png::BitDepth::Eight) => {
-                    let n = reader.output_buffer_size()? / 4;
-                    let mut px = Vec::new();
-                    px.try_reserve_exact(n).ok()?;
-                    px.resize(n, [0; 4]);
-                    let info = reader.next_frame(px.as_flattened_mut()).ok()?;
-                    px.truncate(info.buffer_size() / 4);
-                    drop(reader);
-                    let opaque = premultiply_in_place(&mut px);
-                    return Some(Self::from_level_opaque(
-                        Level { w: info.width as usize, h: info.height as usize, px },
-                        true,
-                        opaque,
-                    ));
-                }
-                _ => decode_png(reader)?,
-            }
+            let ml2d_png::Image { width, height, pixels: mut px } = decode_png(bytes)?;
+            let opaque = premultiply_in_place(&mut px);
+            return Some(Self::from_level_opaque(Level { w: width as usize, h: height as usize, px }, true, opaque));
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
             let mut dec = zune_jpeg::JpegDecoder::new_with_options(
@@ -229,35 +193,9 @@ impl Texture {
             dec.decode_into(px.as_flattened_mut()).ok()?;
             return Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, true, true));
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-            let (w, h) = dec.dimensions();
-            let (w, h) = (w as usize, h as usize);
-            let buf_size = dec.output_buffer_size()?;
-            if !dec.has_alpha() {
-                let n = w.checked_mul(h)?;
-                if buf_size != n.checked_mul(3)? {
-                    return None;
-                }
-                let mut px = Vec::new();
-                px.try_reserve_exact(n).ok()?;
-                px.resize(n, [0; 4]);
-                dec.read_image(&mut px.as_flattened_mut()[..buf_size]).ok()?;
-                for i in (0..n).rev() {
-                    let rgb = &px.as_flattened()[3 * i..][..3];
-                    px[i] = [rgb[0], rgb[1], rgb[2], 255];
-                }
-                return Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, true, true));
-            }
-            let n = w.checked_mul(h)?;
-            if buf_size != n.checked_mul(4)? {
-                return None;
-            }
-            let mut px = Vec::new();
-            px.try_reserve_exact(n).ok()?;
-            px.resize(n, [0; 4]);
-            dec.read_image(&mut px.as_flattened_mut()[..buf_size]).ok()?;
+            let ml2d_webp::DecodedImage { width: w, height: h, pixels: mut px } = decode_webp(bytes)?;
             let opaque = premultiply_in_place(&mut px);
-            return Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, true, opaque));
+            return Some(Self::from_level_opaque(Level { w, h, px }, true, opaque));
         } else {
             Image::decode(bytes)?
         };
@@ -593,6 +531,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn oversized_png_header_is_rejected() {
+        let mut bytes = png_tile(png::ColorType::Rgb, png::BitDepth::Eight, None, &[7; 45]);
+        // Claim 40,000 x 40,000 pixels and repair the checksum of the header.
+        for at in [16, 20] {
+            bytes[at..at + 4].copy_from_slice(&40_000u32.to_be_bytes());
+        }
+        let mut crc = !0u32;
+        for &byte in &bytes[12..29] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = crc >> 1 ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        assert!(Image::decode(&bytes).is_none());
+        assert!(Texture::decode_tile(&bytes).is_none());
+        assert!(matches!(ml2d_png::decode_rgba8(&bytes, 1 << 20), Err(ml2d_png::Error::TooLarge)));
+    }
+
+    #[test]
+    fn lossy_webp_falls_back_to_the_general_decoder() {
+        // Solid 4x4 RGB (127, 0, 0) encoded with cwebp in lossy mode.
+        let bytes = include_bytes!("../tests/solid-lossy.webp");
+        assert!(ml2d_webp::decode_rgba8(bytes).is_none());
+        let img = Image::decode(bytes).unwrap();
+        assert_eq!((img.w, img.h), (4, 4));
+        let tex = Texture::decode_tile(bytes).unwrap();
+        assert_eq!(tex.base.px.as_flattened(), img.data);
+        assert!(tex.is_opaque());
+        assert!(img.data[0] > 100 && img.data[1] < 10 && img.data[2] < 10);
     }
 
     /// Decodes whatever files `MLR_DECODE_FILES` (comma-separated) points at.
