@@ -7,6 +7,7 @@ mod crossfade;
 pub mod draw;
 pub mod fade;
 pub mod glyph_cache;
+mod glyph_files;
 pub mod glyphs;
 mod ideographs;
 pub mod layout;

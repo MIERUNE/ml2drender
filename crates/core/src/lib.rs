@@ -1322,11 +1322,13 @@ impl Renderer {
     /// With `false`, a render drops each fill and line bucket once the last layer using it is
     /// drawn, instead of keeping it for later renders: a renderer that draws one view needs less
     /// memory (WASM memory never shrinks, so its peak is what a host must fit).
+    /// Nor does it keep glyph files, so text that needs other letters of one asks for it again.
     /// A one-shot render also bypasses the compiled sky's ray cache. It does not
     /// evict cached rays belonging to other renderers that share the style.
     pub fn set_keep_buckets(&mut self, keep: bool) {
         self.invalidate_frame();
         self.keep_buckets = keep;
+        self.glyphs.store.set_keep_files(keep);
         if keep {
             self.output_space.disarm();
         } else if self.view.tiled && !self.projection.is_active() {

@@ -5,10 +5,11 @@
 //! load leaves its glyphs missing (MapLibre would draw them with the browser's fonts instead).
 //!
 //! Only the glyphs of the code points the text needs are kept from a range file (CJK text uses
-//! a few glyphs from each of many ranges); a range is needed again when text needs one of its
-//! code points that was not looked up yet.
+//! a few glyphs from each of many ranges). When text needs one of its code points that was not looked
+//! up yet, the range comes from `GlyphFiles`, or is needed again if it is not there.
 
 use super::glyph_cache::GlyphCache;
+use super::glyph_files::GlyphFiles;
 use super::ideographs::is_ideograph;
 use crate::hash::HashMap;
 use crate::pbf::Reader;
@@ -336,7 +337,10 @@ pub struct Glyphs {
     local_ideographs: bool,
     /// Glyphs shared with other renderers.
     cache: Option<GlyphCache>,
-    /// Glyphs [`needs`](Self::needs) took from `cache` (`None`: missing in the font), held here so that
+    /// Range files provided before, unless `discard_files`.
+    files: RefCell<GlyphFiles>,
+    discard_files: bool,
+    /// Glyphs [`needs`](Self::needs) took from `cache` or `files` (`None`: missing in the font), held here so that
     /// eviction cannot take them back, until [`settle`](Self::settle) moves them to `stacks`.
     taken: RefCell<HashMap<String, HashMap<u32, Option<Rc<Glyph>>>>>,
     /// The code points [`reserve`](Self::reserve) stands in for.
@@ -384,6 +388,7 @@ impl Glyphs {
             self.url.clone_from(&style.glyphs);
             self.stacks.clear();
             self.taken.get_mut().clear();
+            self.files.get_mut().clear();
             self.shaped.clear();
         }
         #[cfg(feature = "font-faces")]
@@ -418,6 +423,14 @@ impl Glyphs {
         #[cfg(not(feature = "font-faces"))]
         {
             false
+        }
+    }
+
+    /// Whether to keep range files for text that needs more of their glyphs later.
+    pub(crate) fn set_keep_files(&mut self, keep: bool) {
+        self.discard_files = !keep;
+        if !keep {
+            self.files.get_mut().clear();
         }
     }
 
@@ -527,14 +540,18 @@ impl Glyphs {
                         .is_some_and(|r| r.failed || r.looked_up.contains(&cp))
             };
             let mut fallback = font.map(|f| f.fallback_letters(cps)).unwrap_or_default();
-            if let Some(cache) = &self.cache {
+            if self.cache.is_some() || !self.files.borrow().is_empty() {
                 let taken = taken.entry(stack.clone()).or_default();
                 let take = |taken: &mut HashMap<_, _>, cps: &BTreeSet<u32>| {
-                    let unknown: Vec<_> =
-                        cps.iter().copied().filter(|cp| !known(*cp) && !taken.contains_key(cp)).collect();
-                    cache.get(cache_url, stack, unknown.into_iter(), |cp, glyph| {
-                        taken.insert(cp, glyph);
-                    });
+                    let unknown = |taken: &HashMap<_, _>| -> Vec<u32> {
+                        cps.iter().copied().filter(|cp| !known(*cp) && !taken.contains_key(cp)).collect()
+                    };
+                    if let Some(cache) = &self.cache {
+                        cache.get(cache_url, stack, unknown(taken).into_iter(), |cp, glyph| {
+                            taken.insert(cp, glyph);
+                        });
+                    }
+                    self.take_from_files(cache_url, stack, &unknown(taken), taken);
                 };
                 take(taken, cps);
                 let missing = |cp: &&u32| taken.get(cp).is_some_and(Option::is_none);
@@ -553,6 +570,21 @@ impl Glyphs {
             }
         }
         out
+    }
+
+    /// Decode those of the sorted `cps` whose range file is still here into `taken`.
+    fn take_from_files(&self, cache_url: &str, stack: &str, cps: &[u32], taken: &mut HashMap<u32, Option<Rc<Glyph>>>) {
+        let mut files = self.files.borrow_mut();
+        for cps in cps.chunk_by(|a, b| a / 256 == b / 256) {
+            let Some(bytes) = files.get(stack, cps[0] / 256) else { continue };
+            let glyphs = parse(bytes, &cps.iter().copied().collect());
+            if let Some(cache) = &self.cache {
+                cache.insert(cache_url, stack, cps.iter().map(|cp| (*cp, glyphs.get(cp).cloned())));
+            }
+            for cp in cps {
+                taken.insert(*cp, glyphs.get(cp).cloned());
+            }
+        }
     }
 
     /// Missing code points grouped by font stack (across 256-codepoint ranges).
@@ -630,6 +662,12 @@ impl Glyphs {
     /// The range file `key` (`None`: failed to load), keeping the glyphs of `wanted`.
     pub fn provide(&mut self, key: (String, u32), wanted: &BTreeSet<u32>, bytes: Option<&[u8]>) {
         self.settle();
+        if let Some(bytes) = bytes
+            && !self.discard_files
+            && is_complete(bytes)
+        {
+            self.files.get_mut().insert(&key.0, key.1, bytes);
+        }
         let stack = key.0.clone();
         let font = self.stacks.entry(key.0).or_default();
         let range = font.ranges.entry(key.1).or_default();
@@ -737,6 +775,27 @@ mod tests {
         assert_eq!(glyphs.stack("B").unwrap().get('A').unwrap().metrics.advance, 13.);
         assert!(glyphs.stack("A").unwrap().get('B').is_none());
         assert!(glyphs.stack("A").unwrap().get('あ').is_none());
+    }
+
+    #[test]
+    fn other_letters_of_a_provided_file_need_no_request() {
+        // The file has "A" and "B".
+        let file = [10, 12, 26, 4, 8, 65, 56, 8, 26, 4, 8, 66, 56, 9];
+        let text = |s: &str| Dependencies::from([("f".into(), s.chars().map(|c| c as u32).collect())]);
+        let mut glyphs = Glyphs::new(Some("{fontstack}/{range}"));
+        for (_, (key, wanted)) in glyphs.needs(&text("A")) {
+            glyphs.provide(key, &wanted, Some(&file));
+        }
+        assert!(glyphs.get("f", 'B').is_none());
+        assert!(glyphs.needs(&text("ABC")).is_empty());
+        glyphs.settle();
+        assert_eq!(glyphs.get("f", 'B').unwrap().metrics.advance, 9.);
+        assert!(glyphs.get("f", 'C').is_none());
+        // Other files and fonts are still needed.
+        assert_eq!(glyphs.needs(&text("ABĀ")).len(), 1);
+        // A host that keeps little downloads the file again.
+        glyphs.set_keep_files(false);
+        assert_eq!(glyphs.needs(&text("ABD")).len(), 1);
     }
 
     #[test]

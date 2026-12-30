@@ -209,7 +209,8 @@ test('early range buffers respect the per-draw TTL budgets', {timeout: 3000}, as
       await nextTurn();
       late.resolve(b);
       assert.deepEqual((await drawing).data, expected);
-      assert.equal(calls, 1 + extra);
+      // With a TTL the core keeps the file as well.
+      assert.equal(calls, ttlMs ? 1 : 1 + extra);
       r.dispose();
     }
   }
