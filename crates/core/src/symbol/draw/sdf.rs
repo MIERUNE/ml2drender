@@ -956,7 +956,7 @@ pub(super) fn draw_textured_quad<const N: usize>(
     {
         use crate::render::v128::*;
         use crate::render::x4;
-        let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+        let f = |x: f32| f32x4_splat(hoist(x));
         let to = total_opacity;
         // Fast path for non-SDF color icons: skip all SDF smoothstep/halo setup, hoist the icon
         // mip level and dimensions once per quad, and skip blending transparent 4-pixel footprints.

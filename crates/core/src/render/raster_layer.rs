@@ -344,7 +344,7 @@ mod simd {
 
     impl Shade {
         pub fn new(p: &RasterParams, neutral: bool) -> Shade {
-            let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+            let f = |x: f32| f32x4_splat(hoist(x));
             Shade {
                 neutral,
                 zero: f(0.0),
