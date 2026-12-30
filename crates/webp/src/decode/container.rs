@@ -1,4 +1,4 @@
-use super::{DecodedImage, MAX_PIXELS, lossless};
+use super::{DecodedImage, lossless};
 
 fn chunk<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8; 4], &'a [u8])> {
     let (kind, tail) = rest.split_first_chunk()?;
@@ -13,6 +13,11 @@ fn chunk<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8; 4], &'a [u8])> {
 /// Returns `None` for unsupported or invalid data, failed reservations and
 /// images larger than 4,194,304 pixels. Animation is unsupported.
 pub fn decode_rgba8(bytes: &[u8]) -> Option<DecodedImage> {
+    decode_rgba8_with_limit(bytes, 1 << 22)
+}
+
+/// [`decode_rgba8`] for images of up to `max_pixels` pixels.
+pub fn decode_rgba8_with_limit(bytes: &[u8], max_pixels: usize) -> Option<DecodedImage> {
     let (riff, tail) = bytes.strip_prefix(b"RIFF")?.split_first_chunk()?;
     if u32::from_le_bytes(*riff) as usize != tail.len() {
         return None;
@@ -28,7 +33,7 @@ pub fn decode_rgba8(bytes: &[u8]) -> Option<DecodedImage> {
         }
         let size = |i| 1 + u32::from_le_bytes([header[i], header[i + 1], header[i + 2], 0]) as usize;
         let (w, h) = (size(4), size(7));
-        if w.checked_mul(h)? > MAX_PIXELS {
+        if w.checked_mul(h)? > max_pixels {
             return None;
         }
         canvas = Some((w, h));
@@ -51,7 +56,7 @@ pub fn decode_rgba8(bytes: &[u8]) -> Option<DecodedImage> {
     }
     match kind {
         b"VP8 " => {
-            let mut out = crate::vp8::decode(data, canvas)?;
+            let mut out = crate::vp8::decode(data, canvas, max_pixels)?;
             if let Some(bytes) = alpha {
                 apply_alpha(bytes, &mut out)?;
             }
@@ -61,7 +66,7 @@ pub fn decode_rgba8(bytes: &[u8]) -> Option<DecodedImage> {
             let (word, payload) = data.strip_prefix(&[0x2f])?.split_first_chunk()?;
             let d = u32::from_le_bytes(*word) as usize;
             let (w, h) = (1 + (d & 0x3fff), 1 + ((d >> 14) & 0x3fff));
-            if d >> 29 != 0 || w * h > MAX_PIXELS || canvas.is_some_and(|c| c != (w, h)) {
+            if d >> 29 != 0 || w * h > max_pixels || canvas.is_some_and(|c| c != (w, h)) {
                 return None;
             }
             lossless(payload, w, h)

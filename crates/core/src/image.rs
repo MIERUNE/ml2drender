@@ -18,7 +18,7 @@ impl Image {
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             decode_jpeg(bytes)
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            let image = ml2d_webp::decode_rgba8(bytes)?;
+            let image = decode_webp(bytes)?;
             Some(Image { w: image.width, h: image.height, data: image.pixels.into_flattened() })
         } else {
             None
@@ -89,10 +89,30 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Image> {
     Some(Image { w, h, data })
 }
 
+// Room for large sprite sheets and image sources. Allocations that do not fit
+// in memory, such as below a Wasm limit, still fail without a trap.
+const MAX_SIDE: usize = 8192;
+
 // DEMs need straight RGBA, including RGB beneath zero alpha. Premultiply only
 // when uploading the decoded pixels to a texture.
+fn decode_webp(bytes: &[u8]) -> Option<ml2d_webp::DecodedImage> {
+    ml2d_webp::decode_rgba8_with_limit(bytes, MAX_SIDE * MAX_SIDE)
+}
+
 fn decode_png(bytes: &[u8]) -> Option<ml2d_png::Image<[u8; 4]>> {
-    ml2d_png::decode_pixels(bytes, ml2d_png::DecodeLimits::default()).ok()
+    let base = ml2d_png::DecodeLimits::default();
+    // Every other limit grows with the pixels.
+    let scale = (MAX_SIDE * MAX_SIDE).div_ceil(base.max_pixels);
+    let limits = ml2d_png::DecodeLimits {
+        max_pixels: MAX_SIDE * MAX_SIDE,
+        max_input_bytes: base.max_input_bytes * scale,
+        max_chunks: base.max_chunks * scale,
+        max_idat_chunks: base.max_idat_chunks * scale,
+        max_scanline_bytes: base.max_scanline_bytes * scale,
+        max_deflate_blocks: base.max_deflate_blocks * scale,
+        max_memory_bytes: base.max_memory_bytes * scale,
+    };
+    ml2d_png::decode_pixels(bytes, limits).ok()
 }
 
 /// Straight RGBA8 decoded by the host, borrowed while a resource is delivered.
@@ -141,12 +161,17 @@ impl Texture {
         self.opaque
     }
 
-    /// Decode a raster tile directly into its first mip level when possible.
+    /// Decode a raster tile directly into its first mip level.
     pub(crate) fn decode_tile(bytes: &[u8]) -> Option<Self> {
-        let img = if bytes.starts_with(b"\x89PNG") {
+        Self::decode(bytes, true)
+    }
+
+    /// Decode into the first mip level. A second copy of a large image might not fit in memory.
+    pub(crate) fn decode(bytes: &[u8], mipmaps: bool) -> Option<Self> {
+        if bytes.starts_with(b"\x89PNG") {
             let ml2d_png::Image { width, height, rgba: mut px } = decode_png(bytes)?;
             let opaque = premultiply_in_place(&mut px);
-            return Some(Self::from_level_opaque(Level { w: width as usize, h: height as usize, px }, true, opaque));
+            Some(Self::from_level_opaque(Level { w: width as usize, h: height as usize, px }, mipmaps, opaque))
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
             let mut dec = zune_jpeg::JpegDecoder::new_with_options(
@@ -163,15 +188,14 @@ impl Texture {
             px.try_reserve_exact(n).ok()?;
             px.resize(n, [0; 4]);
             dec.decode_into(px.as_flattened_mut()).ok()?;
-            return Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, true, true));
+            Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, mipmaps, true))
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            let ml2d_webp::DecodedImage { width: w, height: h, pixels: mut px } = ml2d_webp::decode_rgba8(bytes)?;
+            let ml2d_webp::DecodedImage { width: w, height: h, pixels: mut px } = decode_webp(bytes)?;
             let opaque = premultiply_in_place(&mut px);
-            return Some(Self::from_level_opaque(Level { w, h, px }, true, opaque));
+            Some(Self::from_level_opaque(Level { w, h, px }, mipmaps, opaque))
         } else {
-            Image::decode(bytes)?
-        };
-        Some(Self::new(&img, true))
+            None
+        }
     }
 
     /// `premultiplyAlpha` (rounded) on upload; `mipmaps` like `gl.generateMipmap` (box filter),
@@ -523,6 +547,21 @@ mod tests {
         assert!(Image::decode(&bytes).is_none());
         assert!(Texture::decode_tile(&bytes).is_none());
         assert!(matches!(ml2d_png::decode_rgba8(&bytes, 1 << 20), Err(ml2d_png::Error::TooLarge)));
+    }
+
+    #[test]
+    fn large_sprite_sheets_decode() {
+        // Above the codecs' own default of 4,194,304 pixels.
+        let (w, h) = (2304, 2048);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i / 97) as u8, (i % w) as u8, (i / w) as u8, 255]).collect();
+        for bytes in [crate::encode_png(&rgba, w, h).unwrap(), crate::encode_webp(&rgba, w, h).unwrap()] {
+            let image = Image::decode(&bytes).unwrap();
+            assert_eq!((image.w, image.h), (w as usize, h as usize));
+            assert!(image.data == rgba);
+            assert!(Texture::decode_tile(&bytes).is_some());
+        }
+        let lossy = crate::encode_webp_lossy(&rgba, w, h, 80).unwrap();
+        assert!(Image::decode(&lossy).is_some());
     }
 
     #[test]
