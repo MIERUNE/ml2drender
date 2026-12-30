@@ -29,7 +29,7 @@ A frame updates the hits of a layer when at most 256 features changed, and share
 
 A layer with `line-dasharray` has vertices of its own kind, with the distance along the line and how much an offset lengthens it, so that solid lines do not carry them. The pattern is the distance texture of the CPU, 256 bytes or 3,840 with round caps, and is sent once for all layers that use it. The line width at the integer zoom scales the dashes, and is a third channel. Setting or removing the dashes sends the tile again, while another pattern sends only itself. A pattern that differs by feature is refused. No layer of the styles below has one, but 72 of 475 have a width that does.
 
-The CPU places labels every frame. All layers share a sheet of glyph and icon pixels and a buffer of 56-byte quads. Each quad keeps all four rounded corners. A placement takes 24 bytes for the anchor relative to the tile, scale, paint index, cosine and sine. Point labels can share one placement across glyphs. Labels following a line use one placement per visible glyph. The shader samples upright rectangles at pixel centers and interpolates texture coordinates over two triangles for rotated quads. Equal paints share a 48-byte record. Each visible glyph uses 8 bytes to select a quad and a placement. The frame reuses unchanged records and releases unused places. The sheet starts over when it holds more than four times the live quads plus 16,384.
+The CPU places labels, and again only when something that placement reads has changed. All layers share a sheet of glyph and icon pixels and a buffer of 56-byte quads. Each quad keeps all four rounded corners. A placement takes 24 bytes for the anchor relative to the tile, scale, paint index, cosine and sine. Point labels can share one placement across glyphs. Labels following a line use one placement per visible glyph. The shader samples upright rectangles at pixel centers and interpolates texture coordinates over two triangles for rotated quads. Equal paints share a 48-byte record. Each visible glyph uses 8 bytes to select a quad and a placement. The frame reuses unchanged records and releases unused places. The sheet starts over when it holds more than four times the live quads plus 16,384.
 
 Circles use the CPU renderer's paint evaluation, feature ordering, culling and hit recording. Each visible point supplies one 52-byte instance with screen position, radius including stroke, blur, two premultiplied colors and the inner edge of the stroke. WebGPU draws the disk on a quad. Preparing a frame still visits the points. Identical records skip upload, but a pan can change all screen positions. Changes in the visible count replace the layer buffer.
 
@@ -164,7 +164,24 @@ Commit `aa4ef003`, measured above as after, still laid out all labels of a tile 
 | | after | 2.2 | 2.8–3.0 |
 | Nothing | after | 2.1–2.2 | 2.6 |
 
-Among 2,000 points, moving one took 0.6–0.7 ms before and 0.2 ms after. What remains is the placement of all labels, which every frame repeats.
+Among 2,000 points, moving one took 0.6–0.7 ms before and 0.2 ms after. What remained was mostly the placement of all labels, which every frame repeated.
+
+A frame now uses the last placement again if nothing that placement reads has changed: the camera, the labels of each tile and the evaluated settings of their layers, such as overlaps and translations. The renderer compares these values themselves, so no edit has to announce that it affects placement. A color, an opacity, a halo or a feature state keeps the placement. A moved label can change which others find room, so it does not, and neither does any pan or zoom. While labels fade on the CPU, moving frames do not keep a copy. Milliseconds to apply a change among 100,000 points and draw it, before (`4c5f24fb`) and after, in two alternating runs of 31 changes each.
+
+| Change | | Prepare for the GPU | Draw on the CPU |
+| --- | --- | ---: | ---: |
+| Nothing | before | 2.2–2.4 | 2.7–3.0 |
+| | after | 0.5 | 1.1 |
+| A color of a `match` | before | 2.2–2.4 | 2.8–3.0 |
+| | after | 0.5 | 1.2 |
+| Opacity of the text | before | 2.2–2.7 | 2.8–3.4 |
+| | after | 0.6–0.7 | 1.1–1.4 |
+| Move a point | before | 2.3–2.6 | 2.8–3.3 |
+| | after | 2.3–2.7 | 2.9–3.3 |
+| Pan by a pixel | before | 2.3–2.7 | 2.8–3.3 |
+| | after | 2.3–2.7 | 2.8–3.2 |
+
+Among 2,000 points, a color took 0.19–0.20 ms before and 0.16–0.17 ms after. Listing the visible glyphs still reads every label of the tiles.
 
 ### Interpolated colors with ml-style-vm 0.2.4
 
@@ -243,7 +260,7 @@ The circle test puts overlapping points between fills and adds a translucent bac
 | **Retained buffers and prepared frames conflict.** Uploading early would redraw the old frame with new geometry while its hits stayed old. | Uploads wait until presentation. | Keep this rule in the session contract. Measure the cost of a large first upload. |
 | **Triangles are built on demand behind `RefCell`, with `usize` indices and `f64` points relative to each polygon.** | Converts the changed features to `f32` positions and `u32` indices. | Leave the CPU format alone. |
 | **Paint is evaluated while drawing.** | Keeps evaluated colors until the paint plan, or a zoom or state that it reads, changes. | Share this rule with the other layer types. |
-| **Placement starts from nothing for every frame.** | Compares the labels that found room with those of the last frame, so that little is sent. A paint edit keeps the layout, and an edited point replaces only its own labels. | Skip placement when nothing that it reads changed. |
+| **A pan, a zoom or a moved label places all labels again.** | Uses the last placement again when nothing that it reads changed, and compares the labels that found room with those of the last frame, so that little is sent. A paint edit keeps the layout, and an edited point replaces only its own labels. | Leave out labels far from the view, or place again only around what moved. |
 | **Glyphs and icons have no identity beyond their address.** | Holds each one that it sent, and shares quads by their content. | Give the glyph store and the sprite a number for each image. |
 | **Thin lines have their own method on the CPU,** which differs from their triangles at some pixels of translucent open lines. | Compared with the triangles of the CPU. | Find the cause before comparing real styles. |
 | **Tile clipping is a pixel mask.** | Uses scissor rectangles, so a rotated view is unsupported. | Add a stencil or clip in the shader. |
