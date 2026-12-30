@@ -595,10 +595,11 @@ impl TileClip {
                 for l in lines {
                     let mut g = crate::mvt::PathBuilder::default();
                     add_line(&mut g, scratch, l, false, false);
-                    let g = g.finish();
+                    let mut g = g.finish();
                     if g.is_empty() {
                         continue;
                     }
+                    g.line_length = l.size * self.z2 * EXTENT;
                     let mut props = (*f.props).clone();
                     // At zero tolerance a repeated point can survive simplification.
                     let (start, end) = if l.size == 0.0 { (0.0, 0.0) } else { (l.start / l.size, l.end / l.size) };

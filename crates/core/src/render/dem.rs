@@ -410,15 +410,10 @@ pub fn draw_hillshade_tile(
     params: &HillshadeParams,
     mask: Option<&Mask>,
 ) {
-    // `u_latrange`: latitudes of the tile's top and bottom edges.
     let identity = ctx.transform.identity;
-    let (lat0, lat1) = if identity {
-        (0.0, 0.0)
-    } else {
-        let n = (1u64 << tile.canonical.z) as f64;
-        let lat = |y: f64| crate::tile::mercator_lat(y / n);
-        (lat(tile.canonical.y as f64) as f32, lat(tile.canonical.y as f64 + 1.0) as f32)
-    };
+    // GL JS interpolates the latitude across the tile, which makes slopes up to 55% too gentle at
+    // low zooms. Take it from the Mercator position, as projected views do.
+    let row_scale = (!identity).then(|| RowScale::new(tile.canonical));
     // The slopes texture is `dim + 2` texels square.
     let (sw, sh) = ((dem.dem.dim + 2) as f32, (dem.dem.dim + 2) as f32);
     // Raster sources are not reparsed when overzoomed: their tiles keep `overscaledZ` = the
@@ -427,7 +422,7 @@ pub fn draw_hillshade_tile(
     let mut shade = |v: &[f32; 2]| {
         let tp = [(v[0] * (sw - 2.0) + 1.0) / sw, (v[1] * (sh - 2.0) + 1.0) / sh];
         let px = dem.slopes(zoom, identity).sample(tp[0], tp[1], params.filter, params.filter, 0.0);
-        let scale_factor = ((lat0 - lat1) * (1.0 - v[1]) + lat1).to_radians().cos();
+        let scale_factor = row_scale.as_ref().map_or(1.0, |s| s.at(v[1]));
         let deriv = [(px[0] - 128.0 / 255.0) * 8.0 / scale_factor, (px[1] - 128.0 / 255.0) * 8.0 / scale_factor];
         Some(params.shade(deriv))
     };
@@ -436,7 +431,7 @@ pub fn draw_hillshade_tile(
         let (pts, uv) = quad_geometry(ctx, tile);
         let (a, b) = ([1, 0, 2], [1, 2, 3]);
         let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
-        let s4 = simd::Standard::new(params, lat0, lat1, sw, sh);
+        let s4 = simd::Standard::new(params, row_scale, sw, sh);
         let mut level_cache: Option<(&crate::image::Level, Filter)> = None;
         let mut shade4 = |v: &[crate::render::v128::v128; 2], k: &super::x4::K| {
             let level =
@@ -470,7 +465,7 @@ mod simd {
         f32x4_splat(core::hint::black_box(x))
     }
 
-    /// `HillshadeParams` of the standard method, and the tile's latitudes and slope texture
+    /// `HillshadeParams` of the standard method, and the tile's row scale and slope texture
     /// size, as vectors.
     pub struct Standard {
         l: L4,
@@ -484,9 +479,7 @@ mod simd {
         two: v128,
         zero: v128,
         sign: v128,
-        dlat: v128,
-        lat1: v128,
-        rad: v128,
+        row_scale: Option<RowScale>,
         mid255: v128,
         eight_over_255: v128,
         inv255: v128,
@@ -509,7 +502,7 @@ mod simd {
     }
 
     impl Standard {
-        pub fn new(p: &HillshadeParams, lat0: f32, lat1: f32, sw: f32, sh: f32) -> Standard {
+        pub fn new(p: &HillshadeParams, row_scale: Option<RowScale>, sw: f32, sh: f32) -> Standard {
             let intensity = p.exaggeration;
             let max = 0.5 * PI;
             let (sh0, hi0) = (p.shadows[0], p.highlights[0]);
@@ -525,9 +518,7 @@ mod simd {
                 two: f(2.0),
                 zero: f(0.0),
                 sign: u32x4_splat(hoist(0x8000_0000)),
-                dlat: f(lat0 - lat1),
-                lat1: f(lat1),
-                rad: f(PI / 180.0),
+                row_scale,
                 mid255: f(128.0),
                 eight_over_255: f(8.0 / 255.0),
                 inv255: f(1.0 / 255.0),
@@ -603,8 +594,16 @@ mod simd {
             {
                 cs
             } else {
-                let lat = f32x4_add(f32x4_mul(self.dlat, f32x4_sub(self.one, v[1])), self.lat1);
-                let s = f32x4_div(self.eight_over_255, self.l.sin_cos(f32x4_mul(lat, self.rad)).1);
+                let scale = self.row_scale.as_ref().map_or(self.one, |s| {
+                    let y = v[1];
+                    f32x4(
+                        s.at(f32x4_extract_lane::<0>(y)),
+                        s.at(f32x4_extract_lane::<1>(y)),
+                        s.at(f32x4_extract_lane::<2>(y)),
+                        s.at(f32x4_extract_lane::<3>(y)),
+                    )
+                });
+                let s = f32x4_div(self.eight_over_255, scale);
                 self.cache.set(Some((v[1], s)));
                 s
             };
@@ -938,6 +937,26 @@ pub fn draw_color_relief_tile(
     draw_quad(target, ctx, tile, mask, &mut shade);
 }
 
+/// How long a Mercator unit is on the ground along a tile's rows, relative to the equator.
+#[derive(Clone, Copy)]
+struct RowScale {
+    lut: &'static [f32; 513],
+    top: f64,
+    height: f64,
+}
+
+impl RowScale {
+    fn new(tile: crate::tile::TileId) -> Self {
+        let height = 0.5f64.powi(tile.z.into());
+        Self { lut: mercator_cos_lat_lut(), top: tile.y as f64 * height, height }
+    }
+
+    #[inline]
+    fn at(&self, v: f32) -> f32 {
+        mercator_cos_lat_with(self.lut, self.top + f64::from(v) * self.height)
+    }
+}
+
 /// Symmetric 512-interval LUT for `cos(mercator_lat(my)) = sech(π(1 - 2·my))`
 /// (max error < 5e-6 across `[0, 1]`, avoiding per-pixel transcendental calls).
 pub(super) fn mercator_cos_lat_lut() -> &'static [f32; 513] {
@@ -1000,7 +1019,7 @@ pub fn draw_direct_hillshade<'a>(
         (tex, (sw - 2.0) / sw, 1.0 / sw)
     };
     #[cfg(simd)]
-    let simd_std = (params.method == 0).then(|| (simd::Standard::new(params, 0.0, 0.0, 1.0, 1.0), super::x4::K::new()));
+    let simd_std = (params.method == 0).then(|| (simd::Standard::new(params, None, 1.0, 1.0), super::x4::K::new()));
     let local_turn = |row: usize,
                       col: usize,
                       p: [f64; 2],
@@ -1357,6 +1376,17 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn hillshade_rows_use_the_latitude_of_their_mercator_position() {
+        for (z, y) in [(0, 0), (1, 0), (1, 1), (3, 1), (14, 4000)] {
+            let scale = RowScale::new(crate::tile::TileId { z, x: 0, y });
+            for v in [0.0f32, 0.25, 0.5, 0.9, 1.0] {
+                let lat = crate::tile::mercator_lat((y as f64 + v as f64) / 2f64.powi(z.into()));
+                assert!((scale.at(v) as f64 - lat.to_radians().cos()).abs() < 1e-5, "{z}/{y} {v}");
             }
         }
     }

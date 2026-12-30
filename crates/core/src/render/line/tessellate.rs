@@ -69,13 +69,16 @@ pub(super) struct Builder {
     pub(super) vertices: Vec<Vertex>,
     /// Index of each line's first vertex, relative to `vertex_base`.
     pub(super) line_starts: Vec<u32>,
-    /// Each line's `linesofar` per unit of distance (`lineMetrics` clips scale it).
+    /// Each line's `linesofar` per unit of distance. Rounding and simplifying a `lineMetrics` part
+    /// change its length a little, and this keeps its ends where the whole line has them.
     pub(super) line_scales: Vec<f64>,
     pub(super) vertex_base: usize,
     distance: f64,
     /// `lineMetrics` clip of the current feature (geojson-vt start/end fractions).
     pub(super) clip: Option<(f64, f64)>,
     pub(super) clips: Vec<(f64, f64)>,
+    /// Tile units of the whole line that `clip` is a part of, or 0 if unknown.
+    pub(super) line_length: f64,
     total_distance: f64,
     scaled_distance: f64,
     pub(super) max_line_length: f64,
@@ -138,8 +141,9 @@ impl Builder {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn add_half_vertex(&mut self, p: P, ex: f64, ey: f64, ox: f64, oy: f64, round: bool, up: bool) {
-        let total =
-            if self.clip.is_some() { self.scaled_distance * (MAX_LINE_DISTANCE - 1.0) } else { self.scaled_distance };
+        // GL JS stores the progress of a `lineMetrics` line as a fraction of the largest distance,
+        // so its dashes and patterns stretch with the line. Measure in tile units like other lines.
+        let total = if self.clip.is_some() { self.scaled_distance * self.whole_length() } else { self.scaled_distance };
         // Stored as an integer of half the distance (LINE_DISTANCE_SCALE), decoded times two.
         let linesofar = ((total * 0.5) as i64 as f64) * 2.0;
         // A collapsed clip has a constant color and no distance along its ramp.
@@ -189,6 +193,13 @@ impl Builder {
         }
     }
 
+    fn whole_length(&self) -> f64 {
+        match self.clip {
+            Some((s, e)) if self.line_length == 0.0 && e > s => self.total_distance / (e - s),
+            _ => self.line_length,
+        }
+    }
+
     fn update_scaled_distance(&mut self) {
         self.scaled_distance = match self.clip {
             Some((s, e)) => s + (e - s) * self.distance / self.total_distance,
@@ -227,7 +238,7 @@ impl Builder {
             self.max_line_length = self.max_line_length.max(self.total_distance);
         }
         self.line_scales.push(match self.clip {
-            Some((s, e)) => (e - s) * (MAX_LINE_DISTANCE - 1.0) / self.total_distance,
+            Some((s, e)) => (e - s) * self.whole_length() / self.total_distance,
             None => 1.0,
         });
         if join == "bevel" {

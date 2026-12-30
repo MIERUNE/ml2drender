@@ -493,6 +493,8 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             broken.extend(points.windows(2).map(|w| bent(to_screen, w[0].0, w[1].0, w[0].1, w[1].1, BENT_MIN)));
         }
         let scratch = &*scratch;
+        // A part far along a `lineMetrics` line leaves too few bits of f32 for the position in a repeat.
+        let repeats = b.vertices.first().map_or(0.0, |v| (v.linesofar * texture.scale_x).floor());
         self.fill(
             target,
             &stroke,
@@ -503,7 +505,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
                 let x = if has_along {
                     scratch.along[scratch.point_of[i] as usize]
                 } else {
-                    b.vertices[i].linesofar * texture.scale_x
+                    b.vertices[i].linesofar * texture.scale_x - repeats
                 };
                 (x - if has_dash_shift { scratch.dash_shift[i] } else { 0.0 }) as f32
             },

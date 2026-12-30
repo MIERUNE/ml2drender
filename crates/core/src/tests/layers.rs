@@ -327,6 +327,35 @@ fn zero_length_geojson_line_has_finite_clip_metrics() {
 }
 
 #[test]
+fn line_metrics_leave_dashes_in_units_of_the_line_width() {
+    use serde_json::json;
+    let draw = |metrics: bool, coordinates: J, zoom: f64, center: [f64; 2], gradient: bool| {
+        let mut paint = json!({"line-width":8,"line-dasharray":[2,2]});
+        if gradient {
+            paint["line-gradient"] = json!(["interpolate", ["linear"], ["line-progress"], 0, "#000", 1, "#000"]);
+        }
+        let style = json!({"version":8,"sources":{"g":{"type":"geojson","lineMetrics":metrics,
+            "data":{"type":"LineString","coordinates":coordinates}}},
+            "layers":[{"id":"l","type":"line","source":"g","paint":paint}]});
+        let view = View { center, zoom, width: 512, height: 64, ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.render().unwrap()
+    };
+    // Within one tile a line has the same dashes with and without metrics.
+    let line = || json!([[-120, 0], [100, 0]]);
+    let plain = draw(false, line(), 0.0, [0.0, 0.0], false);
+    assert!(plain == draw(true, line(), 0.0, [0.0, 0.0], false));
+    // Every dash and gap is 16 px long, also across tiles and far from the start of a long line.
+    for (zoom, center) in [(0.0, [0.0, 0.0]), (3.0, [0.0, 0.0]), (6.0, [90.0, 0.0]), (18.0, [170.0, 0.0])] {
+        let image = draw(true, json!([[-179, 0], [179, 0]]), zoom, center, true);
+        let row: Vec<bool> = (8..504).map(|x| image[(32 * 512 + x) * 4 + 3] > 127).collect();
+        let runs: Vec<usize> = row.chunk_by(|a, b| a == b).map(<[bool]>::len).collect();
+        assert!(runs.len() > 28, "zoom {zoom}: {runs:?}");
+        assert!(runs[1..runs.len() - 1].iter().all(|n| (15..=17).contains(n)), "zoom {zoom}: {runs:?}");
+    }
+}
+
+#[test]
 fn skipped_rasters_preserve_pending_pixels() {
     use serde_json::json;
     let png = encode_png(&[60, 80, 120, 255].repeat(16), 4, 4).unwrap();
