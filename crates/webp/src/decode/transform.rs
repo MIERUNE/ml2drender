@@ -16,7 +16,7 @@ impl Transform {
             2 => Self::Green,
             _ => {
                 let count = input.read(8)? + 1;
-                let mut colors = image(input, count, 1, false)?;
+                let mut colors = image(input, count, 1, false, false)?;
                 for i in 1..count {
                     colors[i] = add(colors[i - 1], colors[i]);
                 }
@@ -56,10 +56,7 @@ impl Transform {
             }
             Self::Green => {
                 for pixel in pixels {
-                    let v = u32::from_le_bytes(*pixel);
-                    let g = (v >> 8) & 0xff;
-                    let rb = ((v & 0xff00ff) + (g | (g << 16))) & 0xff00ff;
-                    *pixel = ((v & 0xff00ff00) | rb).to_le_bytes();
+                    *pixel = add_green(*pixel);
                 }
             }
             Self::Palette { width, bits, colors } => {
@@ -79,6 +76,16 @@ impl Transform {
         }
         Some(())
     }
+}
+
+// Undo subtract-green, which leaves green in place. Transparent black
+// stays the only pixel that maps to transparent black.
+#[inline(always)]
+pub(super) fn add_green(pixel: Pixel) -> Pixel {
+    let v = u32::from_le_bytes(pixel);
+    let g = (v >> 8) & 0xff;
+    let rb = ((v & 0xff00ff) + (g | (g << 16))) & 0xff00ff;
+    ((v & 0xff00ff00) | rb).to_le_bytes()
 }
 
 // Keep byte lanes independent even when the next prediction immediately
@@ -128,6 +135,28 @@ fn clamped<const HALF: bool>(row: &mut [Pixel], top: &[Pixel], x: usize, end: us
     }
 }
 
+// Predictor 11 picks left or top, whichever is closer to
+// left + top - top-left. Its choice is often clear without any distances.
+#[inline(always)]
+fn select(row: &mut [Pixel], top: &[Pixel], x: usize, end: usize) {
+    let distance = |a: Pixel, b: Pixel| (0..4).map(|i| a[i].abs_diff(b[i]) as u16).sum::<u16>();
+    let mut left = row[x - 1];
+    let mut corner = top[x - 1];
+    for (p, &above) in row[x..end].iter_mut().zip(&top[x..end]) {
+        // If one neighbor equals top-left, the other one is the prediction.
+        let use_left = if above == corner {
+            true
+        } else if left == corner {
+            false
+        } else {
+            distance(above, corner) < distance(left, corner)
+        };
+        left = add(*p, if use_left { left } else { above });
+        *p = left;
+        corner = above;
+    }
+}
+
 const BLACK: Pixel = [0, 0, 0, 255];
 
 #[inline(always)]
@@ -144,10 +173,6 @@ fn prediction(mode: u8, l: Pixel, tl: Pixel, t: Pixel, tr: Pixel) -> Pixel {
         8 => avg(tl, t),
         9 => avg(t, tr),
         10 => avg(avg(l, tl), avg(t, tr)),
-        11 => {
-            let distance = |px: Pixel| (0..4).map(|i| px[i].abs_diff(tl[i]) as u16).sum::<u16>();
-            if distance(t) < distance(l) { l } else { t }
-        }
         _ => unreachable!(),
     }
 }
@@ -191,7 +216,7 @@ fn predict(pixels: &mut [Pixel], w: usize, grid: &Grid) -> Option<()> {
                 8 => block::<8>(row, top, x, end),
                 9 => block::<9>(row, top, x, end),
                 10 => block::<10>(row, top, x, end),
-                11 => block::<11>(row, top, x, end),
+                11 => select(row, top, x, end),
                 12 => clamped::<false>(row, top, x, end),
                 13 => clamped::<true>(row, top, x, end),
 
@@ -206,6 +231,29 @@ fn predict(pixels: &mut [Pixel], w: usize, grid: &Grid) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_matches_the_definition() {
+        let mut seed = 5u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            // Few values, so that neighbors are often equal or equally far.
+            seed.to_le_bytes().map(|v| (v >> 6) * 85)
+        };
+        for _ in 0..1000 {
+            let top: [Pixel; 9] = std::array::from_fn(|_| next());
+            let mut row: [Pixel; 9] = std::array::from_fn(|_| next());
+            let mut expected = row;
+            for x in 1..9 {
+                let (l, t, tl) = (expected[x - 1], top[x], top[x - 1]);
+                let p: [i32; 4] = std::array::from_fn(|i| l[i] as i32 + t[i] as i32 - tl[i] as i32);
+                let far = |v: Pixel| (0..4).map(|i| (p[i] - v[i] as i32).abs()).sum::<i32>();
+                expected[x] = add(expected[x], if far(l) < far(t) { l } else { t });
+            }
+            select(&mut row, &top, 1, 9);
+            assert_eq!(row, expected);
+        }
+    }
 
     #[test]
     fn packed_predictors_match_independent_channel_math() {

@@ -408,12 +408,14 @@ pub(crate) fn premultiply_pixel(p: [u8; 4]) -> [u8; 4] {
 
 #[inline]
 fn premultiply_in_place(px: &mut [[u8; 4]]) -> bool {
+    // Most tiles are opaque. Test their pixels several at a time.
     let mut opaque = true;
-    for p in px {
-        let a = p[3];
-        if a != 255 {
+    for block in px.chunks_mut(16) {
+        if block.iter().fold(255, |alpha, p| alpha & p[3]) != 255 {
             opaque = false;
-            *p = premultiply_pixel(*p);
+            for p in block {
+                *p = premultiply_pixel(*p);
+            }
         }
     }
     opaque

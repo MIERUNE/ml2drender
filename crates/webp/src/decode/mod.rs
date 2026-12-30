@@ -4,7 +4,7 @@ mod transform;
 
 use super::Pixel;
 use huffman::{Reader, Table};
-use transform::Transform;
+use transform::{Transform, add_green};
 
 fn reserved<T>(len: usize) -> Option<Vec<T>> {
     let mut values = Vec::new();
@@ -66,7 +66,13 @@ fn lossless(bytes: &[u8], width: usize, height: usize) -> Option<DecodedImage> {
         seen |= 1 << kind;
         transforms.push(Transform::parse(&mut input, kind, &mut w, height)?);
     }
-    let mut pixels = image(&mut input, w, height, true)?;
+    // The first transform to undo is often subtract-green. Undo it while
+    // decoding, without another pass over the image.
+    let green = matches!(transforms.last(), Some(Transform::Green));
+    if green {
+        transforms.pop();
+    }
+    let mut pixels = image(&mut input, w, height, true, green)?;
     for transform in transforms.into_iter().rev() {
         transform.undo(&mut pixels, &mut w, height)?;
     }
@@ -84,7 +90,7 @@ impl Grid {
     fn parse(input: &mut Reader<'_>, w: usize, h: usize) -> Option<Self> {
         let shift = 2 + input.read(3)?;
         let columns = w.div_ceil(1 << shift);
-        let pixels = image(input, columns, h.div_ceil(1 << shift), false)?;
+        let pixels = image(input, columns, h.div_ceil(1 << shift), false, false)?;
         Some(Self { shift, columns, pixels })
     }
 
@@ -102,7 +108,8 @@ const FAST_BITS: usize = 10;
 
 #[derive(Clone, Copy)]
 enum Fast {
-    Literal(Pixel, u8),
+    // The final pixel, and the cache slot of the coded one.
+    Literal { pixel: Pixel, slot: u16, bits: u8 },
     // Keep the first length too. The next block can use different codes.
     Cached { first: u16, second: u16, single_bits: u8, pair_bits: u8, has_pair: bool },
     // A copy of the previous pixel.
@@ -126,7 +133,7 @@ struct Group {
 }
 
 impl Group {
-    fn parse(input: &mut Reader<'_>, cache_size: usize, fast: bool) -> Option<Self> {
+    fn parse(input: &mut Reader<'_>, cache_size: usize, fast: bool, green: bool) -> Option<Self> {
         let mut group = Self {
             fast: Vec::new(),
             runs: false,
@@ -140,7 +147,7 @@ impl Group {
             group.runs = group.distance.constant() == Some(1);
             group.fast = reserved(1 << FAST_BITS)?;
             for bits in 0..1 << FAST_BITS {
-                group.fast.push(group.short_code(bits));
+                group.fast.push(group.short_code(bits, cache_size, green));
             }
             if group.fast.iter().all(|entry| matches!(entry, Fast::Slow)) {
                 group.fast.clear();
@@ -162,7 +169,7 @@ impl Group {
         (used <= FAST_BITS).then_some((1 + base + ((bits >> n) as usize & ((1 << extra) - 1)), used))
     }
 
-    fn short_code(&self, bits: u64) -> Fast {
+    fn short_code(&self, bits: u64, cache_size: usize, green: bool) -> Fast {
         if let Some((copies, bits)) = self.run(bits) {
             return Fast::Run { copies: copies as u16, bits: bits as u8 };
         }
@@ -185,7 +192,12 @@ impl Group {
         let (b, nb) = self.blue.lookup(bits >> (ng + nr));
         let (a, na) = self.alpha.lookup(bits >> (ng + nr + nb));
         let total = ng + nr + nb + na;
-        if total <= FAST_BITS { Fast::Literal([r as u8, g as u8, b as u8, a as u8], total as u8) } else { Fast::Slow }
+        if total > FAST_BITS {
+            return Fast::Slow;
+        }
+        let pixel = [r as u8, g as u8, b as u8, a as u8];
+        let slot = if cache_size == 0 { 0 } else { cache_index(pixel, cache_size.ilog2() as usize) as u16 };
+        Fast::Literal { pixel: if green { add_green(pixel) } else { pixel }, slot, bits: total as u8 }
     }
 
     // Decode the codes in one window. False if the next code needs the full tables.
@@ -204,12 +216,12 @@ impl Group {
         let mut used = 0;
         while pixels.len() < end && used <= 57 - FAST_BITS {
             let len = match self.fast[window as usize & ((1 << FAST_BITS) - 1)] {
-                Fast::Literal(p, len) => {
+                Fast::Literal { pixel, slot, bits } => {
                     if cache_bits != 0 {
-                        cache[cache_index(p, cache_bits)] = p;
+                        cache[slot as usize] = pixel;
                     }
-                    pixels.push(p);
-                    len
+                    pixels.push(pixel);
+                    bits
                 }
                 Fast::Cached { first, second, single_bits, pair_bits, has_pair } => {
                     // A fixed two-pixel write avoids an unpredictable
@@ -300,7 +312,9 @@ fn cached(cache: &mut [Pixel], index: usize) -> Pixel {
     pixel
 }
 
-fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool) -> Option<Vec<Pixel>> {
+// With `green`, return pixels with subtract-green undone. The color cache
+// then holds final pixels too, but its slots still come from the coded ones.
+fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool, green: bool) -> Option<Vec<Pixel>> {
     let mut cache_bits = 0;
     let mut cache = Vec::new();
     if input.read(1)? != 0 {
@@ -324,7 +338,7 @@ fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool) -> Option<Vec<P
     };
     let mut groups = reserved(count)?;
     for _ in 0..count {
-        groups.push(Group::parse(input, cache.len(), w * h >= 4096 * count)?);
+        groups.push(Group::parse(input, cache.len(), w * h >= 4096 * count, green)?);
     }
     // A declared cache may be unused, particularly on noisy images.
     if cache_bits != 0 && !groups.iter().any(|group| group.green.has_cache_codes()) {
@@ -358,9 +372,10 @@ fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool) -> Option<Vec<P
             let window = input.window();
             let (symbol, bits) = group.green.lookup(window);
             if symbol < 256 {
-                let pixel = group.literal(input, symbol, window, bits)?;
+                let raw = group.literal(input, symbol, window, bits)?;
+                let pixel = if green { add_green(raw) } else { raw };
                 if cache_bits != 0 {
-                    cache[cache_index(pixel, cache_bits)] = pixel;
+                    cache[cache_index(raw, cache_bits)] = pixel;
                 }
                 pixels.push(pixel);
             } else if symbol >= 280 {
@@ -401,7 +416,9 @@ fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool) -> Option<Vec<P
                     // this copy, so only a partial final period changes the cache.
                     let tail = if length < distance { length } else { length % distance };
                     for &p in &pixels[stop - tail..] {
-                        cache[cache_index(p, cache_bits)] = p;
+                        let raw =
+                            if green { [p[0].wrapping_sub(p[1]), p[1], p[2].wrapping_sub(p[1]), p[3]] } else { p };
+                        cache[cache_index(raw, cache_bits)] = p;
                     }
                 }
             }
@@ -510,6 +527,46 @@ mod tests {
             // One pixel too many, which still fits in the reserved memory.
             *lengths.last_mut().unwrap() += 1;
             assert!(decode_rgba8(&copies(64, 64, &lengths)).is_none(), "{last}");
+        }
+    }
+
+    #[test]
+    fn cache_slots_ignore_the_undone_green_transform() {
+        // Two pixels share a slot as coded, but not after undoing the
+        // transform. Copying the first one must put it back in that slot.
+        let coded = |g: usize| [10, g as u8, 20, 255];
+        let slot = |g| cache_index(coded(g), 1);
+        let a = (1..256).find(|&g| slot(g) != cache_index(add_green(coded(g)), 1)).unwrap();
+        let b = (1..256).find(|&g| g != a && slot(g) == slot(a)).unwrap();
+        // The larger image uses the fast lookup.
+        for size in [5, 80] {
+            let mut out = Writer::new(size, size, false).unwrap();
+            out.put(Bits::new(5, 3)); // subtract green
+            out.put(Bits::new(0, 1)); // no other transform
+            out.put(Bits::new(3, 5)); // two cache slots
+            out.put(Bits::new(0, 1)); // no meta image
+            let count = size * size / 5;
+            let mut counts = [0; 282];
+            for symbol in [a, b, 256] {
+                counts[symbol] = count;
+            }
+            counts[280 + slot(a)] = 2 * count;
+            let codes = tree(&mut out, &counts);
+            for value in [10, 20, 255, 4] {
+                single(&mut out, value);
+            }
+            out.allocate(count.into()).unwrap();
+            for _ in 0..count {
+                let cached = codes[280 + slot(a)];
+                for code in [codes[a], cached, codes[b], codes[256], Bits::new(1, 1), cached] {
+                    out.put(code); // the lone bit completes distance 2
+                }
+            }
+            let decoded = decode_rgba8(&out.finish()).unwrap();
+            let [a, b] = [a, b].map(|g| add_green(coded(g)));
+            for &row in decoded.pixels.as_chunks::<5>().0 {
+                assert_eq!(row, [a, a, b, a, a]);
+            }
         }
     }
 

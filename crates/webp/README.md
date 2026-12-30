@@ -35,6 +35,9 @@ data in the DEM path.
 
 The decoder accepts a single VP8L chunk. It handles all four transforms,
 spatial prefix groups, overlapping copies and the color cache.
+Subtract-green is undone while decoding when it is the first transform to
+undo, without another pass over the image. Predictor mode 11 skips the
+distances when a neighbor equals the top-left pixel.
 Predictor modes 12 and 13 operate on four 16-bit lanes in one word. The
 decoder skips color transforms with zero coefficients, both for whole
 images and for individual blocks.
