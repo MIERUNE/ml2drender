@@ -13,11 +13,7 @@ use std::ops::Range;
 pub use blend::round;
 #[cfg(any(test, simd))]
 pub(super) use blend::unpremultiply;
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 pub(super) use blend::unpremultiply_pixel;
 use blend::unpremultiply_slice;
 pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
