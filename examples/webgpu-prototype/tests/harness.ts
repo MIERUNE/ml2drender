@@ -321,10 +321,18 @@ const tests = {
       most = Math.max(most, executor.uploaded);
     }
     const drawn = executor.quads;
+    // The same changes, drawn by the CPU renderer.
+    let cpu = 0;
+    for (let i = 1; i <= repeats + 3; i++) {
+      const start = performance.now();
+      change(i);
+      core.render().hits.free();
+      if (i > 3) cpu += (performance.now() - start) / repeats;
+    }
     core.free();
     executor.destroy();
     const [edit, prepare, submit, idle] = sums.map(v => +(v / repeats).toFixed(2));
-    return { edit, prepare, submit, gpu: idle, uploaded: Math.round(uploaded / repeats), most, whole, first, quads: drawn };
+    return { edit, prepare, submit, gpu: idle, cpu: +cpu.toFixed(2), uploaded: Math.round(uploaded / repeats), most, whole, first, quads: drawn };
   },
 
   /** Give up the hits on screen before each change. */

@@ -138,7 +138,19 @@ Milliseconds in Chrome, each change presented at once, as means of 51 changes am
 | Move a point | 1.0 | 32 bytes | 29–44 | 352 bytes |
 | Rename a point | 1.0 | 36 bytes | 29–43 | 39 bytes |
 
-The uploads are small, but the core does too much. Without a change, it still places all labels again. An edit lays out labels again: a new color drops the symbol buckets of the layer, although `apply_layer_edits` keeps those of fills and lines, and a point rebuilds the bucket of its tile. The two runs of the last two rows differed more than the others, and the reason is unknown.
+The uploads are small, but the core does too much. Without a change, it still places all labels again, and a point rebuilds the labels of its tile. The two runs of the last two rows differed more than the others, and the reason is unknown.
+
+The table is from commit `f570fbcb`, where a new color or opacity also dropped the layout of the labels, although an edit of fills and lines keeps their geometry. Now it stays unless the edit changes whether paint reads coordinates. Milliseconds to apply a change among 100,000 points and draw it, before and after, in two alternating runs of 21 changes each. The times of this session were shorter overall.
+
+| Change | | Prepare for the GPU | Draw on the CPU |
+| --- | --- | ---: | ---: |
+| A color of a `match` | before | 27.3–28.4 | 27.9–28.9 |
+| | after | 2.3–2.4 | 2.7 |
+| Opacity of the text | before | 27.3–28.2 | 28.2–29.0 |
+| | after | 2.3–2.4 | 2.7–2.9 |
+| Move a point | before | 29.3–29.9 | 29.8–31.0 |
+| | after | 29.5–30.1 | 30.3–30.8 |
+| Nothing | after | 2.1–2.3 | 2.7 |
 
 ### Interpolated colors with ml-style-vm 0.2.4
 
@@ -213,7 +225,7 @@ It can draw 2,868 (86%). Before labels it was 2,256 (68%), and before dashes 1,7
 | **Retained buffers and prepared frames conflict.** Uploading early would redraw the old frame with new geometry while its hits stayed old. | Uploads wait until presentation. | Keep this rule in the session contract. Measure the cost of a large first upload. |
 | **Triangles are built on demand behind `RefCell`, with `usize` indices and `f64` points relative to each polygon.** | Converts the changed features to `f32` positions and `u32` indices. | Leave the CPU format alone. |
 | **Paint is evaluated while drawing.** | Keeps evaluated colors until the paint plan, or a zoom or state that it reads, changes. | Share this rule with the other layer types. |
-| **A paint edit drops the layout of labels,** and placement starts from nothing for every frame. | Compares the labels that found room with those of the last frame, so that little is sent. | Keep the symbol buckets of a paint edit that needs no other data. Then update the labels of one edited point, and skip placement when nothing that it reads changed. |
+| **An edited point lays out all labels of its tile again,** and placement starts from nothing for every frame. | Compares the labels that found room with those of the last frame, so that little is sent. A paint edit now keeps the layout. | Update the labels of one edited point, and skip placement when nothing that it reads changed. |
 | **Glyphs and icons have no identity beyond their address.** | Holds each one that it sent, and shares quads by their content. | Give the glyph store and the sprite a number for each image. |
 | **Thin lines have their own method on the CPU,** which differs from their triangles at some pixels of translucent open lines. | Compared with the triangles of the CPU. | Find the cause before comparing real styles. |
 | **Tile clipping is a pixel mask.** | Uses scissor rectangles, so a rotated view is unsupported. | Add a stencil or clip in the shader. |
