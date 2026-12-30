@@ -2,6 +2,7 @@
 
 use super::{Data, LayerType, Renderer, Source, SourceKind, TileData, TileJson, mvt, render, stamp, style, tile};
 use crate::hash::HashMap;
+use crate::reproject::Warp;
 use crate::tile::{RenderTile, TileId, Transform};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -186,11 +187,16 @@ impl Renderer {
         let raster = src.kind.is_raster();
         // Rasters and DEMs at the resolution of a projected view's Mercator picture, which may be
         // coarser than the output (`Warp::picture_ratio`).
-        let tile_size = match self.active_warp() {
-            Some(w) if raster && w.picture_ratio != w.pixel_ratio => tile_size * w.pixel_ratio / w.picture_ratio,
-            _ => tile_size,
+        let zoom_at = |ratio: f64, w: &Warp| self.transform.covering_zoom(tile_size * w.pixel_ratio / ratio, raster);
+        let z = match self.active_warp() {
+            // Not below the source's minzoom only because finer tiles would not show.
+            Some(w) if raster => {
+                let z = zoom_at(w.picture_ratio, w);
+                // DEMs keep theirs: the strength of a hillshade depends on it.
+                if src.kind == SourceKind::RasterDem { z } else { z.min(zoom_at(w.tile_ratio, w).max(minzoom as i32)) }
+            }
+            _ => self.transform.covering_zoom(tile_size, raster),
         };
-        let z = self.transform.covering_zoom(tile_size, raster);
         if z < minzoom as i32 {
             return vec![];
         }
