@@ -211,6 +211,10 @@ mod imp {
     pub(crate) fn i16x8_splat(x: i16) -> v128 {
         unsafe { from_i16(vdupq_n_s16(x)) }
     }
+    #[inline(always)]
+    pub(crate) fn u8x16_splat(x: u8) -> v128 {
+        unsafe { from_u8(vdupq_n_u8(x)) }
+    }
 
     // Lane extract
     #[inline(always)]
@@ -506,6 +510,10 @@ mod imp {
     pub(crate) fn u8x16_narrow_i16x8(a: v128, b: v128) -> v128 {
         unsafe { from_u8(vcombine_u8(vqmovun_s16(as_i16(a)), vqmovun_s16(as_i16(b)))) }
     }
+    #[inline(always)]
+    pub(crate) fn u8x16_sub_sat(a: v128, b: v128) -> v128 {
+        unsafe { from_u8(vqsubq_u8(as_u8(a), as_u8(b))) }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -658,6 +666,10 @@ mod imp {
     #[inline(always)]
     pub(crate) fn i16x8_splat(x: i16) -> v128 {
         unsafe { v128(_mm_set1_epi16(x)) }
+    }
+    #[inline(always)]
+    pub(crate) fn u8x16_splat(x: u8) -> v128 {
+        unsafe { v128(_mm_set1_epi8(x as i8)) }
     }
 
     // Lane extract
@@ -1040,6 +1052,10 @@ mod imp {
     pub(crate) fn u8x16_narrow_i16x8(a: v128, b: v128) -> v128 {
         unsafe { v128(_mm_packus_epi16(a.0, b.0)) }
     }
+    #[inline(always)]
+    pub(crate) fn u8x16_sub_sat(a: v128, b: v128) -> v128 {
+        unsafe { v128(_mm_subs_epu8(a.0, b.0)) }
+    }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1127,5 +1143,12 @@ mod tests {
         assert_eq!(to_u32(u32x4_shuffle::<2, 3, 2, 3>(u32x4(1, 2, 3, 4), u32x4(5, 6, 7, 8))), [3, 4, 3, 4]);
         let packed = u64x2(0x0000_0002_0000_0001, 0x0000_0004_0000_0003);
         assert_eq!(to_u32(packed), [1, 2, 3, 4]);
+        let sat: [u8; 16] = unsafe {
+            core::mem::transmute(u8x16_sub_sat(
+                u8x16(0, 10, 170, 171, 255, 169, 170, 200, 0, 1, 2, 3, 170, 171, 254, 255),
+                u8x16_splat(170),
+            ))
+        };
+        assert_eq!(sat, [0, 0, 0, 1, 85, 0, 0, 30, 0, 0, 0, 0, 0, 1, 84, 85]);
     }
 }
