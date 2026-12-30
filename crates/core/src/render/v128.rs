@@ -7,6 +7,13 @@
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) use core::arch::wasm32::*;
 
+/// Clamp finite values to `[0, 1]`, preserving `NaN` (so `trunc_sat` maps `NaN` to `0`).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(crate) fn f32x4_clamp01(v: v128, zero: v128, one: v128) -> v128 {
+    f32x4_pmin(f32x4_pmax(v, zero), one)
+}
+
 /// Prevent V8 from rematerializing `v128.const` inside inner loops on wasm32; no-op on native.
 #[inline(always)]
 pub(crate) fn hoist<T>(x: T) -> T {
@@ -329,6 +336,10 @@ mod imp {
         unsafe { from_f32(vminq_f32(as_f32(a), as_f32(b))) }
     }
     #[inline(always)]
+    pub(crate) fn f32x4_clamp01(v: v128, zero: v128, one: v128) -> v128 {
+        unsafe { from_f32(vminq_f32(vmaxq_f32(as_f32(v), as_f32(zero)), as_f32(one))) }
+    }
+    #[inline(always)]
     pub(crate) fn f32x4_pmin(a: v128, b: v128) -> v128 {
         unsafe {
             let (af, bf) = (as_f32(a), as_f32(b));
@@ -435,14 +446,6 @@ mod imp {
     #[inline(always)]
     pub(crate) fn i32x4_eq(a: v128, b: v128) -> v128 {
         unsafe { from_u32(vceqq_s32(as_i32(a), as_i32(b))) }
-    }
-    #[inline(always)]
-    pub(crate) fn i32x4_lt(a: v128, b: v128) -> v128 {
-        unsafe { from_u32(vcltq_s32(as_i32(a), as_i32(b))) }
-    }
-    #[inline(always)]
-    pub(crate) fn i32x4_ge(a: v128, b: v128) -> v128 {
-        unsafe { from_u32(vcgeq_s32(as_i32(a), as_i32(b))) }
     }
     #[inline(always)]
     pub(crate) fn u32x4_lt(a: v128, b: v128) -> v128 {
@@ -778,6 +781,10 @@ mod imp {
         unsafe { from_f32(_mm_max_ps(as_f32(b), as_f32(a))) }
     }
     #[inline(always)]
+    pub(crate) fn f32x4_clamp01(v: v128, zero: v128, one: v128) -> v128 {
+        f32x4_pmin(f32x4_pmax(v, zero), one)
+    }
+    #[inline(always)]
     pub(crate) fn f32x4_min(a: v128, b: v128) -> v128 {
         // IEEE min: propagate NaN, -0.0 < +0.0.
         unsafe {
@@ -949,13 +956,10 @@ mod imp {
     pub(crate) fn i32x4_eq(a: v128, b: v128) -> v128 {
         unsafe { v128(_mm_cmpeq_epi32(a.0, b.0)) }
     }
+    #[cfg(not(target_feature = "sse4.1"))]
     #[inline(always)]
-    pub(crate) fn i32x4_lt(a: v128, b: v128) -> v128 {
+    fn i32x4_lt(a: v128, b: v128) -> v128 {
         unsafe { v128(_mm_cmplt_epi32(a.0, b.0)) }
-    }
-    #[inline(always)]
-    pub(crate) fn i32x4_ge(a: v128, b: v128) -> v128 {
-        v128_not(i32x4_lt(a, b))
     }
     #[inline(always)]
     pub(crate) fn u32x4_lt(a: v128, b: v128) -> v128 {
@@ -1150,5 +1154,12 @@ mod tests {
             ))
         };
         assert_eq!(sat, [0, 0, 0, 1, 85, 0, 0, 30, 0, 0, 0, 0, 0, 1, 84, 85]);
+
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        assert_eq!(to_f32(f32x4_clamp01(f32x4(-1.5, -0.0, 0.25, 1.5), zero, one)), [0.0, 0.0, 0.25, 1.0]);
+        let edge = to_f32(f32x4_clamp01(f32x4(f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 1.0), zero, one));
+        assert!(edge[0].is_nan());
+        assert_eq!(&edge[1..], &[0.0, 1.0, 1.0]);
     }
 }
