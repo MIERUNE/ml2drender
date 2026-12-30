@@ -1193,6 +1193,7 @@ packages/ml2drender-react/   React components for interactive maps (not publishe
 packages/ml2drender-svelte/  Svelte 5 components for interactive maps (not published yet)
 examples/react/            page using the React components
 examples/svelte/           page using the Svelte components
+examples/places/           one application in both, with browser tests
 ```
 
 You need Node.js (version in `.node-version`), pnpm (version in `packageManager`), Rust via rustup (version in `rust-toolchain.toml`), and uv for Python. CI (`.github/workflows/build.yml`) builds and tests every package on Linux, macOS and Windows. To release, bump the version, merge, and run the `Release` workflow (`release.yml`) on `main`: on Apple silicon macOS (the XCFramework is byte-identical to CI's only on the same host triple) it points `Package.swift` at the release's XCFramework and its checksum in a commit that only the tag `v<version>` holds, and makes a draft release. Publishing the draft runs `publish.yml`, which publishes to npm and PyPI and attaches CI's XCFramework to the release.

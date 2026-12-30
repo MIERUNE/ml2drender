@@ -22,8 +22,30 @@ Resolve each question by checking the promised behavior or narrowing the ADR exp
 - **`MapRenderer` slimming scope and migration**: `MapRenderer` deprecates its imperative edits (`setStyle`, `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter`, `setLayerZoomRange`) and continuous-frame hooks (`onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading`, `isFading`), to be removed in 2.0. `globalState` covers variants of paint, layout and filters. The Python and Swift renderers have neither the edits nor the hooks. Before removal, move the browser demo to an internal API, because it draws projected views as they load and [sessions do not support them](interactive-map-roadmap.md), then migrate the tests and benchmarks that use these members.
 - **Source replacement and `feature-state` identity**: when a source is replaced with unchanged ID, type, and options, `MapSession` currently reapplies declared `featureState` by feature ID, matching a fresh session ([session-reconciliation.md](session-reconciliation.md)). With `generateId: true` or a URL-backed GeoJSON whose records reorder, the same textual ID can refer to a different feature. Alternatives: keep fresh-session equivalence and recommend stable IDs / `promoteId`, or introduce explicit source generations / reset semantics. Next check: test ID-reassignment cases against [complete replacement](../measurements/structural-edits/geojson-submit.md) and scoped queries.
 - **Sprite and glyph freshness (`#348` remainder)**: stale-while-revalidate refreshes expired tiles, images, TileJSON, and GeoJSON in place, but sprites and glyphs never expire and do not reflect updated contents served at an unchanged URL. Alternatives: extend stale-while-revalidate to sprites and glyphs (invalidating dependent symbol/pattern buckets on byte change) or document sprites and glyphs as immutable per URL. Next check: measure the memory and redraw cost of revalidating sprite JSON/PNG and glyph ranges vs. URL versioning.
-- **Explicit cross-scope source references and named layer slots**: `#479` added opt-in named overlay `slots` (coexisting with `beforeId`) and explicit read-only `baseSources` bindings while preserving default scope isolation. Next check: exercise base-source highlights and slot reordering across style swaps with delayed resources in a real multi-component app before finalizing ADR 0004.
-- **Fault isolation for an invalid overlay fragment**: whole-snapshot atomic rejection remains the default so the displayed map stays consistent, and `#490` added opt-in `overlayErrorPolicy: 'retain-last-valid'` to keep valid sibling overlays and camera updates moving while quarantining an invalid scope with diagnostics. Next check: evaluate both policies in a multi-component app alongside `OverlayCollector` (`#480`) before locking ADR 0004.
+- **Explicit cross-scope source references and named layer slots**: `#479` added opt-in named overlay `slots` (coexisting with `beforeId`) and explicit read-only `baseSources` bindings while preserving default scope isolation. The [application trial](#trial-in-an-application) covered highlights and slots across basemap switches with delayed tiles.
+- **Fault isolation for an invalid overlay fragment**: whole-snapshot atomic rejection remains the default so the displayed map stays consistent, and `#490` added opt-in `overlayErrorPolicy: 'retain-last-valid'` to keep valid sibling overlays and camera updates moving while quarantining an invalid scope with diagnostics. The [application trial](#trial-in-an-application) favors `retain-last-valid` as the default of the framework packages, where separate components own the overlays. Decide this, and whether valid `featureState` should still apply while the layers of its scope are invalid.
+
+## Trial in an application
+
+[`examples/places`](../../examples/places/README.md) is one application written with both framework packages: a list, filters and a clustered map that share selection and hover, three basemaps, a highlighted basemap building, an editable expression and a retry. Its browser tests run the same checks on both. The basemap server is replaced by one that can delay or fail tiles.
+
+**What held.** Both versions behave the same.
+
+- A building highlighted through `baseSources` returned after a switch to a basemap without buildings and back, also with tiles 300 ms late. Meanwhile the submission carried a `missing-source` diagnostic. The slot, given as a list of candidate layers, needed no change for the basemap that lacked them all.
+- A selected place stayed selected while a filter removed it and brought it back, with `promoteId`.
+- `retryFailed()` recovered the failed tiles without moving the map.
+- With `retain-last-valid`, a broken expression left basemap switches and the camera working, and its diagnostic stayed on later camera updates.
+
+**What `<Map>` lacks.** Each version needs the same 94 lines of `src/host.ts` around the component.
+
+- Moving the camera with an animation. The controller inside `<Map>` owns a motion helper, but the application cannot reach it. It has to run a second one and stop it on every gesture.
+- Clicks and hover. The application has to find the canvas, tell a click from a drag, drop outdated hover results and ask again when the map moves under a resting pointer.
+- The session, for `retryFailed()` and queries from outside `<Map>`. The only way is to keep it from `createSession`, which is also the only way to set `queryable` and `overlayErrorPolicy`.
+
+**Limits to decide on.**
+
+- An invalid layer holds back its whole scope. While the expression was broken, a new selection in the same overlay did not appear either. With the default `reject`, the basemap did not switch either.
+- With `generateId`, removing the first point moved the selection to the next one. The state follows the ID, as declared.
 
 ## Implemented in #474
 
