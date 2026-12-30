@@ -78,6 +78,19 @@ for (const cap of ['butt', 'round', 'square'] as const) test(`dashes match the C
   }
 });
 
+for (const [name, layout, paint] of [
+  ['text and icons', {}, {}],
+  ['icons with a distance', { 'icon-image': 'mark', 'icon-size': 1.3 }, { 'icon-color': '#070', 'icon-halo-color': '#ff0', 'icon-halo-width': 2 }],
+  ['overlapping labels', { 'text-allow-overlap': true, 'icon-allow-overlap': true, 'text-letter-spacing': -0.1 }, {}],
+  ['images in text', { 'text-field': ['format', ['get', 'name'], { 'text-color': '#f0f' }, ['image', 'dot'], {}, 'x', { 'font-scale': 1.5 }] }, {}],
+] as const) test(`labels match the CPU (${name})`, async t => {
+  for (const state of await run('labels', 1500, layout, paint)) {
+    t.diagnostic(JSON.stringify(state));
+    same(state);
+    assert.ok(state.labels > 2000, 'the labels show');
+  }
+});
+
 test('a prepared frame changes nothing until it is presented', async t => {
   const { held, shown } = await run('delayed');
   t.diagnostic(JSON.stringify({ held, shown }));
@@ -155,6 +168,15 @@ test('stages of a change of dashed lines', async t => {
     for (const layers of ['line', 'dash'] as const) {
       const stages = await run('stages', 100_000, kind, ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21, true, layers, true);
       t.diagnostic(`100000 ${layers} ${kind} at once: ${JSON.stringify(stages)}`);
+    }
+  }
+});
+
+test('stages of a change of labels', async t => {
+  for (const count of [2_000, 100_000]) {
+    for (const kind of ['still', 'pan', 'drag', 'zoom', 'color', 'opacity', 'move', 'rename'] as const) {
+      const stages = await run('labelStages', count, kind, count > 10_000 ? 21 : 51);
+      t.diagnostic(`${count} ${kind}: ${JSON.stringify(stages)}`);
     }
   }
 });

@@ -1,27 +1,36 @@
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
 import type { Frame, Hits } from './core.ts';
 
-type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1' | 'class2' | 'shade2';
+type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1' | 'class2' | 'shade2' | LabelBuffer | SheetBuffer;
+/** The labels of a tile: which quad and record to draw, the place of each label, and their paint. */
+type LabelBuffer = 'instance' | 'record' | 'paint';
+/** What all labels share: the quads of glyphs and icons, and their pixels. */
+type SheetBuffer = 'quads' | 'texels';
 interface Write { mesh: number; buffer: Buffer; offset: number; start: number; length: number }
+interface MeshSizes { mesh: number; vertex: number; index: number; class: number; shades: number[] }
 interface Header {
   width: number;
   height: number;
   pixelRatio: number;
   clear: [number, number, number, number];
   /** `shades` has the size of one buffer for each channel: the color, the stroke of a line or the outline color of a fill, and the width that scales dashes. */
-  creates: { mesh: number; vertex: number; index: number; class: number; shades: number[] }[];
+  creates: (MeshSizes | { mesh: number; label: Record<LabelBuffer, number> } | { mesh: number; sheet: Record<SheetBuffer, number> })[];
+  /** Larger buffers for the sheet, which keep what the old ones hold. */
+  grows: { mesh: number; sheet: Record<SheetBuffer, number> }[];
   /** New shade buffers, whose contents follow in the writes. */
   resizes: { mesh: number; channel: 0 | 1 | 2; size: number }[];
   writes: Write[];
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
-  draws: { mesh: number; kind: Kind; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash }[];
+  draws: { mesh: number; kind: Kind; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash; label?: Label }[];
   drops: number[];
   /** New dash patterns: rows of 256 bytes. */
   dashes: { dash: number; start: number; length: number }[];
   unusedDashes: number[];
 }
-type Kind = 'fill' | 'outline' | 'line' | 'dash';
+type Kind = 'fill' | 'outline' | 'line' | 'dash' | 'label';
+/** The softness of an edge for a font scale of one, how to sample icons, and what this pass draws. */
+interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; fill: boolean }
 /** Repeats for each tile unit and the softness of the ends, for a line of width one, and tile units for each unit of offset. */
 interface Dash { id: number; rows: number; full: boolean; along: number; offset: number; soft: number }
 interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind, GPUBindGroup>> }
@@ -160,10 +169,93 @@ fn row(x: f32, y: u32) -> f32 {
   return in.color * alpha;
 }`;
 
+// The same formulas as the CPU's upright quads (crates/core/src/symbol/draw/{sdf,icon}.rs). It computes the
+// texture coordinate from the pixel instead of interpolating it, and chooses the pixels itself.
+const LABEL = `
+struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, label: vec4f, ratio: f32 }
+struct Quad { tl: u32, br: u32, fixedTl: u32, fixedBr: u32, least: u32, x: f32, y: f32, w: f32, h: f32, texels: u32, size: u32, kind: u32 }
+struct Record { at: vec2f, scale: f32, paint: u32 }
+struct Paint { fill: vec4f, halo: vec4f, opacity: f32, width: f32, blur: f32, unused: f32 }
+@group(0) @binding(0) var<uniform> view: View;
+@group(1) @binding(0) var<storage, read> records: array<Record>;
+@group(1) @binding(1) var<storage, read> paints: array<Paint>;
+@group(2) @binding(0) var<storage, read> quads: array<Quad>;
+@group(2) @binding(1) var<storage, read> texels: array<u32>;
+struct Out {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) ends: vec4f,
+  @location(1) @interpolate(flat) edge: vec4f,
+  @location(2) @interpolate(flat) which: vec2u,
+}
+fn pair(v: u32) -> vec2f { return vec2f(vec2i(i32(v << 16) >> 16, i32(v) >> 16)); }
+@vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) which: vec2u) -> Out {
+  let quad = quads[which.x];
+  let record = records[which.y];
+  let paint = paints[record.paint];
+  if (paint.opacity < 0.1) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec2u()); }
+  let scale = max(pair(quad.least) / 256, vec2f(record.scale));
+  let a = (record.at + pair(quad.tl) / 32 * scale + pair(quad.fixedTl) / 16) * view.scale + view.shift;
+  let b = (record.at + pair(quad.br) / 32 * scale + pair(quad.fixedBr) / 16) * view.scale + view.shift;
+  let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
+  let p = select(a - 1, b + 1, corner == vec2u(1));
+  let gamma = view.label.x / record.scale;
+  let halo = (paint.blur * 1.19 / 8 + view.label.x) / record.scale;
+  let edge = (6 - paint.width / record.scale) / 8;
+  return Out(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(a, b), vec4f(gamma, halo, edge, 0), vec2u(which.x, record.paint));
+}
+/** A glyph has two empty pixels around it, of which the outer one is never the nearest. */
+fn glyph(quad: Quad, x: i32, y: i32) -> f32 {
+  let i = u32(y) * (quad.size & 0xffff) + u32(x);
+  return f32((texels[quad.texels + i / 4] >> (i % 4 * 8)) & 255) / 255;
+}
+fn icon(quad: Quad, x: i32, y: i32) -> vec4f {
+  let size = vec2i(i32(quad.size & 0xffff), i32(quad.size >> 16));
+  let p = clamp(vec2i(x, y), vec2i(0), size - 1);
+  return unpack4x8unorm(texels[quad.texels + u32(p.y * size.x + p.x)]);
+}
+@fragment fn fragment(in: Out) -> @location(0) vec4f {
+  let p = in.position.xy;
+  let a = in.ends.xy;
+  let b = in.ends.zw;
+  if (p.x < a.x || p.x >= b.x || p.y <= a.y || p.y > b.y) { discard; }
+  let quad = quads[in.which.x];
+  let paint = paints[in.which.y];
+  let t = vec2f(quad.x, quad.y) + (p - a) * (vec2f(quad.w, quad.h) / (b - a));
+  if (quad.kind == 2 && view.label.y == 0) {
+    let i = vec2i(floor(t));
+    return icon(quad, i.x, i.y) * paint.opacity;
+  }
+  let corner = floor(t - 0.5);
+  let f = t - 0.5 - corner;
+  let i = vec2i(corner);
+  var distance = 0.0;
+  if (quad.kind == 0) {
+    let size = vec2i(i32(quad.size & 0xffff), i32(quad.size >> 16));
+    let j = clamp(i, vec2i(-1), size - 3) + 1;
+    distance = mix(mix(glyph(quad, j.x, j.y), glyph(quad, j.x + 1, j.y), f.x),
+      mix(glyph(quad, j.x, j.y + 1), glyph(quad, j.x + 1, j.y + 1), f.x), f.y);
+  } else {
+    let color = mix(mix(icon(quad, i.x, i.y), icon(quad, i.x + 1, i.y), f.x),
+      mix(icon(quad, i.x, i.y + 1), icon(quad, i.x + 1, i.y + 1), f.x), f.y);
+    if (quad.kind == 2) { return color * paint.opacity; }
+    distance = color.a;
+  }
+  var fill = vec4f();
+  var halo = vec4f();
+  if (view.label.w != 0) { fill = paint.fill * paint.opacity * smoothstep(0.75 - in.edge.x, 0.75 + in.edge.x, distance); }
+  if (view.label.z != 0) {
+    let soft = in.edge.y;
+    halo = paint.halo * paint.opacity * min(smoothstep(in.edge.z - soft, in.edge.z + soft, distance), 1 - smoothstep(0.75, 0.75 + 2 * soft, distance));
+  }
+  return fill + (1 - fill.a) * halo;
+}`;
+
 function parse(bytes: Uint8Array<ArrayBuffer>): [Header, Uint8Array<ArrayBuffer>] {
   const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true);
   return [JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + n))) as Header, bytes.subarray(4 + n)];
 }
+
+const SHEET = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
 
 export class Executor {
   readonly #device: GPUDevice;
@@ -194,11 +286,12 @@ export class Executor {
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
       return device.createRenderPipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [view, layout(...storage), ...(code === DASH ? [layout(readOnly)] : [])] }),
+        layout: device.createPipelineLayout({ bindGroupLayouts: [view, layout(...storage), ...(code === DASH ? [layout(readOnly)] : code === LABEL ? [layout(readOnly, readOnly)] : [])] }),
         vertex: {
           module,
           buffers: formats.length ? [{
-            arrayStride: formats.at(-1)![1] + 4,
+            arrayStride: code === LABEL ? 8 : formats.at(-1)![1] + 4,
+            stepMode: code === LABEL ? 'instance' : 'vertex',
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
           }] : [],
         },
@@ -220,6 +313,7 @@ export class Executor {
       outline: pipeline(OUTLINE, 3, [], { compare: 'not-equal' }),
       line: pipeline(LINE, 4, [['float32x2', 0], ['sint8x4', 8], ['uint32', 12]], {}),
       dash: pipeline(DASH, 6, [['float32x2', 0], ['sint8x4', 8], ['float32', 12], ['float32', 16], ['uint32', 20]], {}),
+      label: pipeline(LABEL, 2, [['uint32x2', 0]], {}),
     };
   }
 
@@ -230,6 +324,9 @@ export class Executor {
     device.addEventListener('uncapturederror', event => console.error(event.error.message));
     return new Executor(device, canvas);
   }
+
+  /** Glyphs and icons in the presented frame, counting each pass. */
+  get quads() { return this.#shown!.header.draws.reduce((n, d) => d.label ? n + d.pieces[0]![1] : n, 0); }
 
   get info() { return this.#device.adapterInfo; }
 
@@ -244,6 +341,7 @@ export class Executor {
     for (const { bytes, hits } of this.#pending) {
       const [header, payload] = parse(bytes);
       for (const c of header.creates) this.#create(c);
+      for (const { mesh, sheet } of header.grows) this.#grow(this.#meshes.get(mesh)!, sheet);
       for (const { mesh: id, channel, size } of header.resizes) {
         const mesh = this.#meshes.get(id)!;
         mesh.buffers[`shade${channel}`]!.destroy();
@@ -305,8 +403,8 @@ export class Executor {
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     const views = this.#view(draws.length);
     const data = new Float32Array(draws.length * 64);
-    draws.forEach(({ toScreen: [sx, sy, tx, ty], dash }, i) =>
-      data.set([2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
+    draws.forEach(({ toScreen: [sx, sy, tx, ty], dash, label }, i) =>
+      data.set(label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
         ...(dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows] : [0, 0, 0, 0]), pixelRatio], i * 64));
     this.#device.queue.writeBuffer(views.buffer, 0, data);
@@ -323,7 +421,7 @@ export class Executor {
       }],
       depthStencilAttachment: { view: this.#stencil.createView(), stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
-    draws.forEach(({ mesh: id, kind, mark, pieces, dash, clip: [x0, y0, x1, y1] }, i) => {
+    draws.forEach(({ mesh: id, kind, mark, pieces, dash, label, clip: [x0, y0, x1, y1] }, i) => {
       const mesh = this.#meshes.get(id)!;
       const { vertex, index } = mesh.buffers;
       pass.setPipeline(this.#pipelines[kind]);
@@ -331,6 +429,13 @@ export class Executor {
       pass.setBindGroup(0, views.bind, [i * 256]);
       pass.setBindGroup(1, mesh.binds[kind] ??= this.#bind(kind, mesh.buffers));
       pass.setStencilReference(mark);
+      if (label) {
+        const sheet = this.#meshes.get(label.sheet)!;
+        pass.setBindGroup(2, sheet.binds.label ??= this.#group(kind, 2, [sheet.buffers.quads!, sheet.buffers.texels!]));
+        pass.setVertexBuffer(0, mesh.buffers.instance!);
+        for (const [first, count] of pieces) pass.draw(6, count, 0, first);
+        return;
+      }
       if (kind === 'outline') {
         for (const [first, count] of pieces) pass.draw(count * 6, 1, first * 6);
         return;
@@ -388,21 +493,56 @@ export class Executor {
     });
   }
 
-  #bind(kind: Kind, { vertex, class0, shade0, class1 = class0, shade1 = shade0, class2, shade2 }: Mesh['buffers']) {
+  #bind(kind: Kind, { vertex, class0, shade0, class1 = class0, shade1 = shade0, class2, shade2, record, paint }: Mesh['buffers']) {
     const buffers = {
       fill: [class0, shade0],
       // The color of the interior, if the outline has none.
       outline: [class1, shade1, vertex],
       line: [class0, shade0, class1, shade1],
       dash: [class0, shade0, class1, shade1, class2, shade2],
+      label: [record, paint],
     }[kind] as GPUBuffer[];
+    return this.#group(kind, 1, buffers);
+  }
+
+  #group(kind: Kind, group: number, buffers: GPUBuffer[]) {
     return this.#device.createBindGroup({
-      layout: this.#pipelines[kind].getBindGroupLayout(1),
+      layout: this.#pipelines[kind].getBindGroupLayout(group),
       entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
     });
   }
 
+  #grow(sheet: Mesh, sizes: Record<SheetBuffer, number>) {
+    const encoder = this.#device.createCommandEncoder();
+    const old: GPUBuffer[] = [];
+    for (const name of ['quads', 'texels'] as const) {
+      const from = sheet.buffers[name]!;
+      if (from.size === sizes[name]) continue;
+      const to = this.#buffer(sizes[name], SHEET);
+      encoder.copyBufferToBuffer(from, 0, to, 0, from.size);
+      sheet.buffers[name] = to;
+      old.push(from);
+    }
+    this.#device.queue.submit([encoder.finish()]);
+    old.forEach(buffer => buffer.destroy());
+    sheet.binds = {};
+  }
+
   #create(c: Header['creates'][number]) {
+    if ('sheet' in c) {
+      const { quads, texels } = c.sheet;
+      this.#meshes.set(c.mesh, { buffers: { quads: this.#buffer(quads, SHEET), texels: this.#buffer(texels, SHEET) }, binds: {} });
+      return;
+    }
+    if ('label' in c) {
+      const { instance, record, paint } = c.label;
+      this.#meshes.set(c.mesh, { binds: {}, buffers: {
+        instance: this.#buffer(instance, GPUBufferUsage.VERTEX),
+        record: this.#buffer(record, GPUBufferUsage.STORAGE),
+        paint: this.#buffer(paint, GPUBufferUsage.STORAGE),
+      } });
+      return;
+    }
     const buffers: Mesh['buffers'] = {
       vertex: this.#buffer(c.vertex, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE),
       index: this.#buffer(c.index, GPUBufferUsage.INDEX),

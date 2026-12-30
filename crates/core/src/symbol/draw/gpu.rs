@@ -1,0 +1,320 @@
+//! Prototype: the icons and labels of one tile as quads for a GPU.
+//!
+//! Placement stays on the CPU. A quad holds only what its glyph and its place within the label give,
+//! so equal labels share their quads and a label that moves sends its position alone.
+use super::*;
+use crate::{Error, HashMap};
+use std::hash::Hash;
+
+/// Corners, fixed offsets, least scale, texture rectangle, and where its pixels are.
+pub(crate) type QuadWords = [u32; 12];
+/// Output pixels from the tile's corner, the font scale, and which paint.
+pub(crate) type Record = [u32; 4];
+/// Premultiplied colors of the fill and the halo, opacity, halo width and halo blur.
+pub(crate) type PaintWords = [u32; 12];
+
+const GLYPH: u32 = 0;
+const SDF_ICON: u32 = 1;
+const ICON: u32 = 2;
+
+/// The images and quads that all layers share. The executor holds a copy, which only grows.
+#[derive(Default)]
+pub(crate) struct Sheet {
+    /// By address. Holding an image keeps its address from being used again.
+    images: HashMap<usize, (u32, Tex)>,
+    quads: HashMap<QuadWords, (u32, u64)>,
+    /// Four glyph pixels in a word, or one of an icon.
+    texels: u32,
+    /// Quads used by the current frame.
+    used: usize,
+    frame: u64,
+    new: SheetWrites,
+}
+
+/// What a frame adds, and where.
+#[derive(Default)]
+pub(crate) struct SheetWrites {
+    pub(crate) quads: Vec<QuadWords>,
+    pub(crate) texels: Vec<u32>,
+}
+
+impl Sheet {
+    /// Sizes in words.
+    pub(crate) fn sizes(&self) -> [usize; 2] {
+        [self.quads.len() * 12, self.texels as usize]
+    }
+
+    /// Whether most of it is left over from other views.
+    pub(crate) fn wasteful(&self) -> bool {
+        self.quads.len() > 4 * self.used + 16_384
+    }
+
+    pub(crate) fn begin(&mut self) {
+        self.frame += 1;
+        self.used = 0;
+    }
+
+    /// Take what the executor must add at the end of what it has.
+    pub(crate) fn take_new(&mut self) -> SheetWrites {
+        std::mem::take(&mut self.new)
+    }
+
+    /// Forget what a failed frame added.
+    pub(crate) fn roll_back(&mut self) {
+        let new = self.take_new();
+        let quads = (self.quads.len() - new.quads.len()) as u32;
+        self.texels -= new.texels.len() as u32;
+        self.quads.retain(|_, (at, _)| *at < quads);
+        let texels = self.texels;
+        self.images.retain(|_, (at, _)| *at < texels);
+    }
+
+    fn image(&mut self, tex: &Tex) -> u32 {
+        let key = match tex {
+            Tex::Glyph(g) => Rc::as_ptr(g) as usize,
+            Tex::Image(i) => Rc::as_ptr(i) as usize,
+        };
+        if let Some((at, _)) = self.images.get(&key) {
+            return *at;
+        }
+        let new = &mut self.new.texels;
+        let before = new.len();
+        match tex {
+            Tex::Glyph(g) => {
+                // A glyph without pixels still has a rectangle, which a wide halo can fill.
+                let size = (g.bw + 4) * (g.bh + 4);
+                let bytes = if g.bitmap.len() < size { &[][..] } else { &g.bitmap[..size] };
+                new.extend(bytes.chunks(4).map(|c| {
+                    let mut word = [0; 4];
+                    word[..c.len()].copy_from_slice(c);
+                    u32::from_le_bytes(word)
+                }));
+                new.resize(before + size.div_ceil(4), 0);
+            }
+            Tex::Image(i) => new
+                .extend(i.icon().level(Filter::Linear, Filter::Linear, 0.).0.px.iter().map(|p| u32::from_le_bytes(*p))),
+        }
+        let at = self.texels;
+        self.texels += (new.len() - before) as u32;
+        self.images.insert(key, (at, tex.clone()));
+        at
+    }
+
+    fn quad(&mut self, corners: [[i16; 2]; 4], tex: &Tex, patch: &IconPatch) -> u32 {
+        let pack = |[a, b]: [i16; 2]| a as u16 as u32 | (b as u16 as u32) << 16;
+        let (w, h, kind) = match tex {
+            Tex::Glyph(g) => (g.bw + 4, g.bh + 4, GLYPH),
+            Tex::Image(i) => (i.w + 2, i.h + 2, if i.sdf { SDF_ICON } else { ICON }),
+        };
+        let [x, y, rw, rh] = patch.rect.map(f32::to_bits);
+        let words = [
+            pack(corners[0]),
+            pack(corners[3]),
+            pack(patch.pixel_offset_tl),
+            pack(patch.pixel_offset_br),
+            pack(patch.min_font_scale),
+            x,
+            y,
+            rw,
+            rh,
+            self.image(tex),
+            w as u32 | (h as u32) << 16,
+            kind,
+        ];
+        let next = self.quads.len() as u32;
+        let (at, frame) = self.quads.entry(words).or_insert_with(|| {
+            self.new.quads.push(words);
+            (next, 0)
+        });
+        self.used += usize::from(std::mem::replace(frame, self.frame) != self.frame);
+        *at
+    }
+}
+
+/// The icons or the text of one tile, bottom to top.
+pub(crate) struct TileLabels {
+    pub(crate) tile: RenderTile,
+    pub(crate) is_text: bool,
+    /// `[quad, index into records]`
+    pub(crate) instances: Vec<[u32; 2]>,
+    pub(crate) records: Vec<Record>,
+    pub(crate) paints: Vec<PaintWords>,
+    /// From CSS pixels to output pixels: `p * xy + zw`.
+    pub(crate) to_screen: [f64; 4],
+    pub(crate) gamma: f32,
+    pub(crate) linear: bool,
+    /// Whether each pass draws the halo and the fill.
+    pub(crate) passes: Vec<[bool; 2]>,
+}
+
+/// List what [`draw_symbol_layer`] draws. Fails for labels that turn, follow a line, fade or are
+/// sorted across tiles.
+pub(crate) fn gpu_labels(
+    layer: &Layer,
+    ctx: &Ctx,
+    (w, h): (usize, usize),
+    buckets: &[Rc<SymbolBucket>],
+    placements: &[Vec<InstancePlacement>],
+    sheet: &mut Sheet,
+) -> Result<Vec<TileLabels>, Error> {
+    let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what}")));
+    let Some(first) = buckets.first() else { return Ok(Vec::new()) };
+    let res = Resolved::for_view(layer, ctx, &first.tile);
+    let mut order: Vec<usize> = (0..buckets.len()).collect();
+    sort_bucket_indices(&mut order, buckets, ctx.transform);
+    let t = ctx.transform;
+    let scale = screen_scale(t, w, h);
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
+    let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
+    let mut out: Vec<TileLabels> = Vec::new();
+    for is_text in [false, true] {
+        if !pass_shows(layer, ctx, &first.tile, is_text) {
+            continue;
+        }
+        let (alignment, pitch) = if is_text {
+            (&res.text_rotation_alignment, &res.text_pitch_alignment)
+        } else {
+            (&res.icon_rotation_alignment, &res.icon_pitch_alignment)
+        };
+        if alignment != "viewport" && res.placement != "point" {
+            let empty = |b: &Rc<SymbolBucket>| if is_text { b.text.is_empty() } else { b.icon.is_empty() };
+            if buckets.iter().all(empty) {
+                continue;
+            }
+            return unsupported("labels along a line");
+        }
+        let (items, sorted) = collect_pass_items(layer, ctx, 0., &res, buckets, placements, &order, is_text, None);
+        if items.is_empty() {
+            continue;
+        }
+        if sorted && items.iter().any(|item| item.bucket != items[0].bucket) {
+            return unsupported("labels sorted across tiles");
+        }
+        let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
+        let style = PassStyle::new(layer, ctx, is_text, pitch == "map", pass.halo_const);
+        for items in items.chunk_by(|a, b| a.bucket == b.bucket) {
+            let bucket = &buckets[items[0].bucket];
+            // The CPU draws each group of equal keys on its own, halos first.
+            let modes: Vec<Mode> = style.modes(bucket).collect();
+            if sorted && modes.len() > 1 && items.iter().any(|item| item.sort_key != items[0].sort_key) {
+                return unsupported("sorted text whose halos overlap");
+            }
+            let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
+            let corner = t.world_to_screen(ctx.tile_to_world(&bucket.tile)([0., 0.]));
+            let mut paints = HashMap::default();
+            let mut labels = TileLabels {
+                tile: bucket.tile,
+                is_text,
+                instances: Vec::new(),
+                records: Vec::new(),
+                paints: Vec::new(),
+                to_screen: [scale[0], scale[1], corner[0], corner[1]],
+                gamma: (if is_text { ctx.text_quality.edge_gamma() } else { 0.105 }) / t.pixel_ratio as f32,
+                linear: modes[0].filter == Filter::Linear,
+                passes: modes.iter().map(|m| [m.halo, m.plain]).collect(),
+            };
+            for item in items {
+                let Positions::Uniform(at, angle) = item.positions else { return unsupported("labels along a line") };
+                if angle + item.symbol_rotation != 0. {
+                    return unsupported("turned labels");
+                }
+                if item.opacity != 1. || item.outgoing {
+                    return unsupported("fading labels");
+                }
+                let sym = &(if is_text { &bucket.text } else { &bucket.icon })[item.symbol];
+                let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
+                let font_scale = (if is_text { size / 24. } else { size }) as f32;
+                let at = [0, 1].map(|k| (at[k] - corner[k] / scale[k]) as f32);
+                let patches = bucket.quads.patches(sym.quads);
+                let mut section = None;
+                for (qi, q) in bucket.quads(sym).iter().enumerate() {
+                    let c = q.corners;
+                    if c[0][1] != c[1][1] || c[2][1] != c[3][1] || c[0][0] != c[2][0] || c[1][0] != c[3][0] {
+                        return unsupported("turned labels");
+                    }
+                    if section.replace(q.section) != Some(q.section) {
+                        let p = paint_for(&mut pass, ctx, bucket, sym, q.section as usize, is_text);
+                        let ([a, b, c, d], [e, f, g, h]) = (p.fill, p.halo);
+                        let words =
+                            [a, b, c, d, e, f, g, h, p.opacity, p.halo_width, p.halo_blur, 0.].map(f32::to_bits);
+                        let next = paints.len() as u32;
+                        let paint = *paints.entry(words).or_insert(next);
+                        if paint == next {
+                            labels.paints.push(words);
+                        }
+                        labels.records.push([at[0].to_bits(), at[1].to_bits(), font_scale.to_bits(), paint]);
+                    }
+                    let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
+                    let quad = sheet.quad(c, &q.tex, &patch);
+                    labels.instances.push([quad, labels.records.len() as u32 - 1]);
+                }
+            }
+            if !labels.instances.is_empty() {
+                out.push(labels);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The labels of one tile as the executor holds them.
+pub(crate) struct HeldLabels {
+    pub(crate) instances: Vec<[u32; 2]>,
+    pub(crate) records: Vec<Record>,
+    pub(crate) paints: Vec<PaintWords>,
+    /// How many of each fit.
+    pub(crate) capacity: [usize; 3],
+}
+
+impl HeldLabels {
+    /// Arrange labels so that little of `held` changes. What it has keeps its place, and the rest
+    /// takes places that nothing uses any more.
+    pub(crate) fn arrange(labels: &TileLabels, held: Option<&Self>) -> Self {
+        let (paints, paint_at) = keep_places(held.map_or(&[], |h| &h.paints), &labels.paints);
+        let records: Vec<Record> = labels.records.iter().map(|&[x, y, s, p]| [x, y, s, paint_at[p as usize]]).collect();
+        let (records, record_at) = keep_places(held.map_or(&[], |h| &h.records), &records);
+        let instances: Vec<_> = labels.instances.iter().map(|&[q, r]| [q, record_at[r as usize]]).collect();
+        let sizes = [instances.len(), records.len(), paints.len()];
+        let room = |n: usize| n + n / 2 + 4;
+        let fits = held
+            .map(|h| h.capacity)
+            .filter(|c| sizes.iter().zip(c).all(|(n, c)| n <= c) && records.len() <= 4 * labels.records.len() + 64);
+        match fits {
+            Some(capacity) => Self { instances, records, paints, capacity },
+            None if held.is_some() => Self::arrange(labels, None),
+            None => Self { instances, records, paints, capacity: sizes.map(room) },
+        }
+    }
+}
+
+/// Put each of `new` where `old` has it, or else where `old` has something that `new` does not.
+fn keep_places<T: Copy + Eq + Hash>(old: &[T], new: &[T]) -> (Vec<T>, Vec<u32>) {
+    let mut at: HashMap<T, u32> = HashMap::default();
+    for (i, v) in old.iter().enumerate() {
+        at.entry(*v).or_insert(i as u32);
+    }
+    let mut used = vec![false; old.len()];
+    for v in new {
+        if let Some(&i) = at.get(v) {
+            used[i as usize] = true;
+        }
+    }
+    let mut out = old.to_vec();
+    let mut free = (0..old.len()).filter(|&i| !used[i]);
+    let places = new
+        .iter()
+        .map(|v| {
+            // An unused place can still be listed under its old value, which `new` does not have.
+            *at.entry(*v).or_insert_with(|| {
+                let i = free.next().unwrap_or_else(|| {
+                    out.push(*v);
+                    out.len() - 1
+                });
+                out[i] = *v;
+                i as u32
+            })
+        })
+        .collect();
+    (out, places)
+}

@@ -1,4 +1,4 @@
-import { createWasmMemory, type MemoryExports, wasmLimit, withOutput, withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
+import { createWasmMemory, type MemoryExports, wasmLimit, withBytes, withOutput, withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
 
 interface Exports extends MemoryExports {
   init_memory_limit(bytes: number): number;
@@ -9,6 +9,12 @@ interface Exports extends MemoryExports {
     width: number, height: number, pixelRatio: number, margin: number, tiled: number): void;
   renderer_enable_feature_queries(handle: number): void;
   renderer_apply_layer_edits(handle: number, ptr: number, len: number): number;
+  renderer_glyph_needs(handle: number): number;
+  renderer_set_external_glyphs(handle: number, enabled: number): void;
+  renderer_provide_glyphs(handle: number, font: number, fontLength: number, codePoints: number, codePointsLength: number,
+    data: number, length: number, found: number): void;
+  renderer_add_image(handle: number, name: number, nameLength: number, rgba: number, length: number, width: number, height: number,
+    options: number, optionsLength: number): number;
   renderer_gpu_frame(handle: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_take_feature_index(handle: number): number;
@@ -17,7 +23,9 @@ interface Exports extends MemoryExports {
   renderer_free(handle: number): void;
 }
 
-export interface View { center: [number, number]; zoom: number; bearing?: number; width: number; height: number }
+import { glyphs, images } from './labels.ts';
+
+export interface View { center: [number, number]; zoom: number; bearing?: number; width: number; height: number; pixelRatio?: number }
 export interface Hit { id: number; layer: string }
 
 /** A prepared frame. Its hits belong to it alone, whatever happens to the renderer next. */
@@ -48,7 +56,7 @@ function call(w: Exports, input: string, run: (ptr: number, len: number) => numb
 }
 
 const args = (v: View) =>
-  [v.center[0], v.center[1], v.zoom, v.bearing ?? 0, v.width, v.height, 1, 0, 0] as const;
+  [v.center[0], v.center[1], v.zoom, v.bearing ?? 0, v.width, v.height, v.pixelRatio ?? 1, 0, 0] as const;
 
 export async function loadCore(url: string, memoryLimit = 512 << 20): Promise<Exports> {
   const module = await WebAssembly.compileStreaming(fetch(url));
@@ -69,6 +77,26 @@ export class Core {
     this.#w = w;
     this.#handle = handle;
     if (queries) w.renderer_enable_feature_queries(handle);
+  }
+  /** Provide the glyphs and images of labels. Call again when an edit brings new characters. */
+  supply() {
+    const [w, handle] = [this.#w, this.#handle];
+    for (const { name, sdf, size, rgba } of images) {
+      withText(w, name, (n, nl) => withBytes(w, rgba, (p, l) => withText(w, JSON.stringify({ sdf }), (o, ol) =>
+        w.renderer_add_image(handle, n, nl, p, l, size, size, o, ol))));
+    }
+    w.renderer_set_external_glyphs(handle, 1);
+    if (!w.renderer_glyph_needs(handle)) return this;
+    const needs = output(w);
+    const read = new DataView(needs.buffer, needs.byteOffset, needs.length);
+    for (let i = 0; i < needs.length;) {
+      const font = needs.slice(i + 4, i += 4 + read.getUint32(i, true));
+      const codes = needs.slice(i + 4, i += 4 + read.getUint32(i, true) * 4);
+      const data = glyphs([...new Uint32Array(codes.buffer)]);
+      withBytes(w, font, (f, fl) => withBytes(w, codes, (c, cl) => withBytes(w, data, (d, dl) =>
+        w.renderer_provide_glyphs(handle, f, fl, c, cl, d, dl, 1))));
+    }
+    return this;
   }
   setView(view: View) { this.#w.renderer_set_view(this.#handle, ...args(view)); }
   /** Apply every edit or none. */

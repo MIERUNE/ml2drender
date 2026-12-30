@@ -2,6 +2,8 @@ import { Core, loadCore, type Frame, type View } from '../src/core.ts';
 import { Executor } from '../src/executor.ts';
 import { features as parcels, middle as polygon, open, replace, style, toLngLat, view, type Layers, type Shape } from '../src/scene.ts';
 
+import { label, labelStyle, points } from '../src/labels.ts';
+
 const wasm = await loadCore('/ml2drender_wasm.wasm');
 const gpu = async () => Executor.create(document.querySelector('canvas')!.cloneNode() as HTMLCanvasElement);
 
@@ -13,6 +15,9 @@ const middle = (x?: number, y?: number, layers: Layers = 'fill'): Shape => layer
 const PROBES = [[170, 170], [230, 230], [255, 255], [270, 280], [310, 260], [325, 295], [380, 340], [290, 330], [350, 230], [20, 20],
   [330, 300], [340, 310], [355, 235], [270, 310]] as const;
 
+/** Around the label that moves, and others in the view. */
+const LABEL_PROBES = [[250, 260], [262, 251], [250, 275], [262, 270], [100, 100], [130, 300], [300, 300], [400, 200], [20, 480], [350, 256]] as const;
+type LabelKind = 'still' | 'pan' | 'drag' | 'zoom' | 'move' | 'rename' | 'color' | 'opacity';
 type Kind = 'move' | 'vertex' | 'pan' | 'recolor' | 'palette' | 'ramp' | 'plain' | 'hover' | 'width' | 'widths' | 'apart' | 'look' | 'grab';
 /** Pixels that differ by more than one step of a channel, and by more than eight. */
 interface Difference { pixels: number; far: number; max: number; hits: boolean }
@@ -28,7 +33,7 @@ async function compare(executor: Executor, parcels: Shape[], camera: View, layer
 }
 
 /** Compare pixels and hits with a render that this frees. */
-function difference(actual: Uint8Array, executor: Executor, fresh: Frame): Difference {
+function difference(actual: Uint8Array, executor: Executor, fresh: Frame, probes: readonly (readonly [number, number])[] = PROBES): Difference {
   let pixels = 0, far = 0, max = 0;
   for (let i = 0; i < actual.length; i += 4) {
     const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(actual[i + k]! - fresh.bytes[i + k]!)));
@@ -36,7 +41,7 @@ function difference(actual: Uint8Array, executor: Executor, fresh: Frame): Diffe
     if (d > 8) far++;
     max = Math.max(max, d);
   }
-  const hits = PROBES.every(([x, y]) => executor.hits(x, y).join() === fresh.hits.at(x, y).join());
+  const hits = probes.every(([x, y]) => executor.hits(x, y).join() === fresh.hits.at(x, y).join());
   fresh.hits.free();
   return { pixels, far, max, hits };
 }
@@ -223,6 +228,103 @@ const tests = {
     core.free();
     executor.destroy();
     return out;
+  },
+
+  /** Change labels and the camera. */
+  async labels(count: number, layout: object, paint: object) {
+    const list = points(count);
+    const doc = labelStyle(list, layout, paint);
+    let camera = view();
+    const core = new Core(wasm, doc, camera).supply();
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; labels: number })[] = [];
+    const check = async (name: string) => {
+      const { uploaded } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera).supply();
+      const result = difference(actual, executor, fresh.render(), LABEL_PROBES);
+      fresh.free();
+      // A control: how many pixels the labels change.
+      const bare = new Core(wasm, { ...doc, layers: doc.layers.filter(l => l.id !== 'labels') }, camera);
+      const without = difference(actual, executor, bare.render(), []);
+      bare.free();
+      out.push({ name, uploaded, ...result, labels: without.pixels });
+    };
+    const symbols = doc.layers[2] as unknown as { paint: Record<string, unknown>; layout: Record<string, unknown> };
+    const edit = async (type: 'paint' | 'layout', property: string, value: unknown) => {
+      executor.change(core, () => core.edit([{ type, id: 'labels', property, value }]));
+      symbols[type][property] = value;
+      await check(`${property} ${JSON.stringify(value)}`);
+    };
+    executor.change(core, () => {});
+    await check('first');
+    await edit('paint', 'text-color', ['match', ['get', 'kind'], 0, '#a0a', 1, '#070', '#00a']);
+    await edit('paint', 'text-halo-width', 2.5);
+    await edit('paint', 'text-halo-blur', 1);
+    await edit('paint', 'text-opacity', 0.6);
+    await edit('paint', 'icon-opacity', 0.5);
+    await edit('layout', 'text-size', 19);
+    for (const [x, y, name] of [[262, 251, 'No 1'], [262.4, 251.7, 'Renamed 1']] as const) {
+      const moved = label(1, x, y, name);
+      executor.change(core, () => { core.edit([{ type: 'update-geojson', id: 'points', upsert: [moved], remove: [] }]); core.supply(); });
+      list[0] = moved;
+      await check(`moved ${x} ${y} ${name}`);
+    }
+    const [lng, lat] = camera.center;
+    for (const change of [{ center: [lng + 0.01, lat] }, { center: [lng + 0.0123456, lat + 0.0034567] }, { zoom: 12.37 }, { zoom: 11.6 }, { width: 400, zoom: 12.8 }, { pixelRatio: 2 }, { pixelRatio: 1.5, width: 401 }] as const) {
+      camera = { ...camera, ...change } as View;
+      // Images and glyphs are laid out again for another pixel ratio.
+      executor.change(core, () => { core.setView(camera); core.supply(); });
+      await check(JSON.stringify(change));
+    }
+    core.free();
+    executor.destroy();
+    return out;
+  },
+
+  /** Milliseconds of each stage of a change of labels, and what it uploads. Means of all changes. */
+  async labelStages(count: number, kind: LabelKind, repeats: number) {
+    // The label that changes comes first, so that it always finds room.
+    const layout = kind === 'move' || kind === 'rename' ? { 'symbol-sort-key': ['min', ['id'], 2] } : {};
+    const core = new Core(wasm, labelStyle(points(count), layout), view()).supply();
+    const executor = await gpu();
+    const start = performance.now();
+    executor.change(core, () => {});
+    const whole = +(performance.now() - start).toFixed(1);
+    const first = executor.uploaded;
+    const paint = (property: string, value: unknown) => core.edit([{ type: 'paint', id: 'labels', property, value }]);
+    const point = (i: number, name?: string) =>
+      core.edit([{ type: 'update-geojson', id: 'points', upsert: [label(1, 250 + i % 2 * 3, 260, name)], remove: [] }]);
+    const change = {
+      still: () => {},
+      pan: (i: number) => core.setView(view(i)),
+      drag: (i: number) => core.setView(view(i * 7)),
+      zoom: (i: number) => core.setView({ ...view(), zoom: 12 + i * 0.01 }),
+      move: (i: number) => point(i),
+      rename: (i: number) => point(0, `No ${i % 9 + 1}`),
+      color: (i: number) => paint('text-color', ['match', ['get', 'kind'], 0, i % 2 ? '#a00' : '#b00', 1, '#070', '#00a']),
+      opacity: (i: number) => paint('text-opacity', 0.5 + i % 2 * 0.1),
+    }[kind] as (i: number) => void;
+    const sums = [0, 0, 0, 0];
+    let uploaded = 0, most = 0;
+    for (let i = 1; i <= repeats + 3; i++) {
+      const t = [performance.now()];
+      const mark = () => t.push(performance.now());
+      executor.change({ gpuFrame() { const frame = core.gpuFrame(); mark(); return frame; } }, () => { change(i); mark(); });
+      mark();
+      await executor.idle();
+      mark();
+      if (i <= 3) continue;
+      t.slice(1).forEach((v, k) => { sums[k]! += v - t[k]!; });
+      uploaded += executor.uploaded;
+      most = Math.max(most, executor.uploaded);
+    }
+    const drawn = executor.quads;
+    core.free();
+    executor.destroy();
+    const [edit, prepare, submit, idle] = sums.map(v => +(v / repeats).toFixed(2));
+    return { edit, prepare, submit, gpu: idle, uploaded: Math.round(uploaded / repeats), most, whole, first, quads: drawn };
   },
 
   /** Give up the hits on screen before each change. */

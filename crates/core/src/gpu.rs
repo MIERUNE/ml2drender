@@ -1,4 +1,4 @@
-//! Prototype: prepare a frame of solid fills and lines for a WebGPU executor in the host.
+//! Prototype: prepare a frame of solid fills, lines and labels for a WebGPU executor in the host.
 //!
 //! The format is private and may change without notice. A frame is a little-endian `u32` with the
 //! length of a JSON header (padded to four bytes), the header, and the bytes its writes refer to.
@@ -17,6 +17,7 @@ use crate::{
     },
     retained::MAX_QUERY_DELTA,
     style::Layer,
+    symbol::draw::gpu::{HeldLabels, Sheet, TileLabels, gpu_labels},
     tile::RenderTile,
     tile_resolution::FrameTiles,
 };
@@ -34,8 +35,18 @@ pub(crate) struct Meshes {
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
     dashes: Vec<Dashes>,
+    sheet: Sheet,
+    /// The executor's name of the sheet, and the words that its quads and texels have room for.
+    sheet_room: Option<(u32, [usize; 2])>,
+    /// By layer and tile, and whether they are text.
+    labels: HashMap<(Key, bool), (u32, HeldLabels)>,
     /// The hits of the last frame, by `Layer::index`.
     hits: HashMap<usize, LayerHits>,
+}
+
+enum Part {
+    Shapes(TileShapes),
+    Labels(TileLabels),
 }
 
 /// A dash pattern that the executor holds.
@@ -103,6 +114,9 @@ impl Writer {
 const CLASS: [&str; 3] = ["class0", "class1", "class2"];
 const SHADE: [&str; 3] = ["shade0", "shade1", "shade2"];
 
+/// Runs of fewer equal values than this are sent again, as a write has a cost of its own.
+const GAP: usize = 4;
+
 /// A stencil value that no interior leaves.
 const NO_MARK: u32 = 255;
 
@@ -157,6 +171,21 @@ fn update(
     }
 }
 
+/// Write the places of a label buffer that differ. Those beyond the end of `old` are new.
+fn update_labels<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: &[[u32; N]], new: &[[u32; N]]) {
+    let mut runs = runs(new.len(), |i| old.get(i) != Some(&new[i]));
+    runs.dedup_by(|b, a| {
+        let near = b.start - a.end < GAP;
+        if near {
+            a.end = b.end;
+        }
+        near
+    });
+    for run in runs {
+        out.words(id, buffer, run.start * N, new[run].as_flattened());
+    }
+}
+
 /// All values of a channel, those that did not change from `held`.
 fn complete(inputs: PaintInputs, new: Shades, held: Option<&HeldShades>) -> HeldShades {
     let (shades, classes) = match new {
@@ -195,8 +224,8 @@ fn runs(n: usize, changed: impl Fn(usize) -> bool) -> Vec<std::ops::Range<usize>
 
 impl Renderer {
     /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
-    /// render. Fails for anything but an opaque background, solid or dashed lines and solid fills in a
-    /// north-up Mercator view. Render on the CPU then.
+    /// render. Fails for anything but an opaque background, solid or dashed lines, solid fills and
+    /// upright labels in a north-up Mercator view. Render on the CPU then.
     pub fn gpu_frame(&mut self) -> Result<Vec<u8>, Error> {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
@@ -207,9 +236,19 @@ impl Renderer {
         }
         // Like `render`, show the values that paint transitions lead to.
         self.step_paint_transitions(None);
+        self.glyphs.store.settle();
         let mut meshes = std::mem::take(&mut self.gpu);
         // A failed frame leaves what the executor holds as it was.
-        let result = self.build_gpu_frame(&mut meshes);
+        let kept = meshes.sheet.wasteful().then(|| (std::mem::take(&mut meshes.sheet), meshes.sheet_room.take()));
+        meshes.sheet.begin();
+        let old_sheet = kept.as_ref().and_then(|(_, room)| *room).map(|(id, _)| id);
+        let result = self.build_gpu_frame(&mut meshes, old_sheet);
+        if result.is_err() {
+            meshes.sheet.roll_back();
+            if let Some((sheet, room)) = kept {
+                (meshes.sheet, meshes.sheet_room) = (sheet, room);
+            }
+        }
         self.gpu = meshes;
         let (bytes, index, inputs) = result?;
         self.add_hit_inputs(inputs);
@@ -221,6 +260,7 @@ impl Renderer {
     fn build_gpu_frame(
         &self,
         meshes: &mut Meshes,
+        old_sheet: Option<u32>,
     ) -> Result<(Vec<u8>, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
         let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what}")));
         let [w, h] = self.transform.pixel_size();
@@ -237,6 +277,9 @@ impl Renderer {
         let mut clear = [0u8; 4];
         let mut tiles = Vec::new();
         let mut hits = HashMap::default();
+        // All labels compete for room, so they are placed before any layer is prepared.
+        let symbols = |l: &Layer| *l.layer_type() == LayerType::Symbol && !l.is_hidden(&eval);
+        let placed = self.style.layers.iter().any(symbols).then(|| self.place_symbols(&ctx, &mut frame));
         for (i, layer) in self.style.layers.iter().enumerate() {
             if layer.is_hidden(&eval) {
                 continue;
@@ -269,9 +312,25 @@ impl Renderer {
                         }
                         Ok::<_, Error>(shapes)
                     })?;
-                    tiles.extend(shapes.into_iter().map(|shapes| ((layer.index, shapes.tile), shapes)));
+                    tiles.extend(shapes.into_iter().map(|shapes| ((layer.index, shapes.tile), Part::Shapes(shapes))));
                 }
-                _ => return unsupported("a layer other than fills and lines"),
+                LayerType::Symbol => {
+                    let placed = placed.as_ref().expect("labels are placed");
+                    let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { continue };
+                    if placed.debug.get(group).is_some_and(|debug| debug.iter().any(|d| !d.is_empty())) {
+                        return unsupported("collision boxes");
+                    }
+                    let (buckets, places) = (&placed.layers[group].1, &placed.placements[group]);
+                    let labels = gpu_labels(layer, &ctx, (w, h), buckets, places, &mut meshes.sheet)?;
+                    tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l))));
+                    if let (Some(index), Some((name, src))) =
+                        (&mut index, layer.source().and_then(|s| self.sources.get_key_value(s)))
+                    {
+                        let resolved = frame.get(self, name, src);
+                        self.index_symbols(index, layer, &ctx, src, resolved, placed, ((w, h), clip));
+                    }
+                }
+                _ => return unsupported("a layer other than fills, lines and labels"),
             }
         }
         let inputs = index.as_mut().and_then(|index| {
@@ -286,8 +345,8 @@ impl Renderer {
             }
         }
 
-        let mut marked: Vec<usize> =
-            tiles.iter().filter(|(_, shapes)| shapes.outline == Outline::Outside).map(|(key, _)| key.0).collect();
+        let outside = |part: &Part| matches!(part, Part::Shapes(s) if s.outline == Outline::Outside);
+        let mut marked: Vec<usize> = tiles.iter().filter(|(_, part)| outside(part)).map(|(key, _)| key.0).collect();
         marked.dedup();
         if marked.len() >= NO_MARK as usize {
             return unsupported("too many opaque fills with an outline");
@@ -298,16 +357,78 @@ impl Renderer {
         let mut out = Writer::default();
         let (mut creates, mut resizes, mut draws) = (Vec::new(), Vec::new(), Vec::new());
         let mut old = std::mem::take(&mut meshes.live);
+        let mut old_labels = std::mem::take(&mut meshes.labels);
+        let mut drops: Vec<u32> = old_sheet.into_iter().collect();
+        let mut grows = Vec::new();
+        let sizes = meshes.sheet.sizes();
+        let added = meshes.sheet.take_new();
+        if sizes[0] > 0 {
+            let room = sizes.map(|n| (n + n / 2).max(1024));
+            let bytes = |[quads, texels]: [usize; 2]| json!({"quads":quads * 4,"texels":texels * 4});
+            let sheet = match &mut meshes.sheet_room {
+                Some((id, held)) => {
+                    if sizes.iter().zip(&*held).any(|(n, held)| n > held) {
+                        // Leave the one that still fits as it is.
+                        *held = [0, 1].map(|k| if sizes[k] > held[k] { room[k] } else { held[k] });
+                        grows.push(json!({"mesh":*id,"sheet":bytes(*held)}));
+                    }
+                    *id
+                }
+                None => {
+                    meshes.next += 1;
+                    creates.push(json!({"mesh":meshes.next,"sheet":bytes(room)}));
+                    meshes.sheet_room = Some((meshes.next, room));
+                    meshes.next
+                }
+            };
+            let quads = added.quads.as_flattened();
+            for (buffer, end, new) in [("quads", sizes[0], quads), ("texels", sizes[1], &added.texels)] {
+                if !new.is_empty() {
+                    out.words(sheet, buffer, end - new.len(), new);
+                }
+            }
+        }
         // The outlines of a layer follow the interiors of all its tiles.
         let (mut outlines, mut last, mut mark) = (Vec::new(), None, 0);
         let mut dashes = std::mem::take(&mut meshes.dashes);
         dashes.iter_mut().for_each(|dash| dash.used = false);
         let mut new_dashes = Vec::new();
-        for (key, shapes) in tiles {
+        for (key, part) in tiles {
             if last.replace(key.0) != Some(key.0) {
                 draws.append(&mut outlines);
-                mark += u32::from(shapes.outline == Outline::Outside);
+                mark += u32::from(outside(&part));
             }
+            let shapes = match part {
+                Part::Shapes(shapes) => shapes,
+                Part::Labels(labels) => {
+                    let key = (key, labels.is_text);
+                    let before = old_labels.remove(&key);
+                    let new = HeldLabels::arrange(&labels, before.as_ref().map(|(_, held)| held));
+                    let (id, held) = match before {
+                        // Buffers of another size are new ones, which leave the old frame alone.
+                        Some((id, held)) if held.capacity == new.capacity => (id, Some(held)),
+                        before => {
+                            drops.extend(before.map(|(id, _)| id));
+                            meshes.next += 1;
+                            let [instance, record, paint] = new.capacity;
+                            creates.push(json!({"mesh":meshes.next,
+                                "label":{"instance":instance * 8,"record":record * 16,"paint":paint * 48}}));
+                            (meshes.next, None)
+                        }
+                    };
+                    let old = held.as_ref();
+                    update_labels(&mut out, id, "instance", old.map_or(&[], |h| &h.instances), &new.instances);
+                    update_labels(&mut out, id, "record", old.map_or(&[], |h| &h.records), &new.records);
+                    update_labels(&mut out, id, "paint", old.map_or(&[], |h| &h.paints), &new.paints);
+                    for [halo, fill] in &labels.passes {
+                        draws.push(json!({"mesh":id,"kind":"label","pieces":[[0, new.instances.len()]],"clip":clip,
+                            "toScreen":labels.to_screen,"mark":0,"label":{"sheet":meshes.sheet_room.map(|(id, _)| id),
+                            "gamma":labels.gamma,"linear":labels.linear,"halo":halo,"fill":fill}}));
+                    }
+                    meshes.labels.insert(key, (id, new));
+                    continue;
+                }
+            };
             let before = old.remove(&key);
             let (id, held) = match shapes.geometry {
                 Geometry::Slots(slots, layout) => {
@@ -384,13 +505,14 @@ impl Renderer {
             meshes.live.insert(key, (id, held));
         }
         draws.append(&mut outlines);
-        let mut drops: Vec<u32> = old.into_values().map(|(id, _)| id).collect();
+        drops.extend(old.into_values().map(|(id, _)| id));
+        drops.extend(old_labels.into_values().map(|(id, _)| id));
         drops.sort_unstable();
         let unused: Vec<u32> = dashes.iter().filter(|dash| !dash.used).map(|dash| dash.id).collect();
         dashes.retain(|dash| dash.used);
         meshes.dashes = dashes;
         let mut header =
-            json!({"width":w,"height":h,"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"resizes":resizes,"writes":out.writes,
+            json!({"width":w,"height":h,"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
             "draws":draws,"drops":drops,"dashes":new_dashes,"unusedDashes":unused})
             .to_string()
             .into_bytes();

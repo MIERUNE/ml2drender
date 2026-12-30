@@ -1,5 +1,5 @@
 // TypeScript's DOM library has the WebGPU interfaces without the flag namespaces.
-declare const GPUBufferUsage: Record<'MAP_READ' | 'COPY_DST' | 'INDEX' | 'VERTEX' | 'UNIFORM' | 'STORAGE', number>;
+declare const GPUBufferUsage: Record<'MAP_READ' | 'COPY_DST' | 'INDEX' | 'VERTEX' | 'UNIFORM' | 'STORAGE' | 'COPY_SRC', number>;
 declare const GPUMapMode: Record<'READ', number>;
 declare const GPUShaderStage: Record<'VERTEX' | 'FRAGMENT', number>;
 declare const GPUTextureUsage: Record<'RENDER_ATTACHMENT' | 'COPY_SRC', number>;

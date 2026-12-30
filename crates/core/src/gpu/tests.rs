@@ -1,6 +1,6 @@
 use super::*;
 use crate::View;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Stands in for the executor: buffers by mesh, and the last header.
 #[derive(Default)]
@@ -21,12 +21,25 @@ impl Gpu {
         let payload = &frame[4 + n..];
         for c in header["creates"].as_array().unwrap() {
             let bytes = |size: &J| vec![0; size.as_u64().unwrap() as usize];
+            if let Some(sizes) = c.get("sheet").or(c.get("label")).and_then(J::as_object) {
+                let mesh = sizes.iter().map(|(k, size)| (k.clone(), bytes(size))).collect();
+                assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), mesh).is_none());
+                continue;
+            }
             let mut mesh = BTreeMap::from(["vertex", "index"].map(|k| (k.to_string(), bytes(&c[k]))));
             for (k, size) in c["shades"].as_array().unwrap().iter().enumerate() {
                 mesh.insert(CLASS[k].into(), bytes(&c["class"]));
                 mesh.insert(SHADE[k].into(), bytes(size));
             }
             assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), mesh).is_none());
+        }
+        for g in header["grows"].as_array().unwrap() {
+            let mesh = self.meshes.get_mut(&g["mesh"].as_u64().unwrap()).unwrap();
+            for (k, size) in g["sheet"].as_object().unwrap() {
+                let buffer = mesh.get_mut(k).unwrap();
+                assert!(buffer.len() <= size.as_u64().unwrap() as usize);
+                buffer.resize(size.as_u64().unwrap() as usize, 0);
+            }
         }
         for r in header["resizes"].as_array().unwrap() {
             let mesh = self.meshes.get_mut(&r["mesh"].as_u64().unwrap()).unwrap();
@@ -57,8 +70,10 @@ impl Gpu {
     /// What each draw shows, whatever the room between features.
     fn scene(&self) -> Vec<(J, J, Vec<Triangle>)> {
         let draws = self.header["draws"].as_array().unwrap();
-        let interiors = draws.iter().filter(|d| d["kind"] != "outline").count();
-        assert_eq!(interiors, self.meshes.len(), "no mesh leaks");
+        let used = draws.iter().flat_map(|d| [&d["mesh"], &d["label"]["sheet"]]).filter_map(J::as_u64);
+        let held: BTreeSet<u64> = self.meshes.iter().filter(|(_, m)| !m.contains_key("quads")).map(|m| *m.0).collect();
+        let used: BTreeSet<u64> = used.collect();
+        assert!(used.is_superset(&held) && self.meshes.len() <= held.len() + 1, "no mesh leaks");
         let word = |b: &[u8], i: usize| -> [u8; 4] { b[i * 4..i * 4 + 4].try_into().unwrap() };
         let draw = |d: &J| {
             let mesh = &self.meshes[&d["mesh"].as_u64().unwrap()];
@@ -67,8 +82,29 @@ impl Gpu {
                 "dash" => (6, 3),
                 _ => (3, 1),
             };
-            let [vertex, index] = ["vertex", "index"].map(|k| &mesh[k]);
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
+            if d["kind"] == "label" {
+                let read = |b: &[u8], at: usize, n: usize| -> Vec<u32> {
+                    (at * n..(at + 1) * n).map(|i| u32::from_le_bytes(word(b, i))).collect()
+                };
+                let sheet = &self.meshes[&d["label"]["sheet"].as_u64().unwrap()];
+                let quads = (0..pieces[0][1]).map(|i| {
+                    let at = read(&mesh["instance"], i, 2);
+                    let mut quad = read(&sheet["quads"], at[0] as usize, 12);
+                    // The pixels themselves instead of where they are.
+                    let (size, texels) =
+                        ((quad[10] & 0xffff) * (quad[10] >> 16), std::mem::take(&mut quad[9]) as usize);
+                    let words = if quad[11] == 0 { size.div_ceil(4) } else { size } as usize;
+                    quad.extend((texels..texels + words).map(|i| u32::from_le_bytes(word(&sheet["texels"], i))));
+                    let mut record = read(&mesh["record"], at[1] as usize, 4);
+                    let paint = read(&mesh["paint"], std::mem::take(&mut record[3]) as usize, 12);
+                    ([quad, record, paint], Vec::new())
+                });
+                let mut label = d["label"].clone();
+                label["sheet"] = J::Null;
+                return (d["clip"].clone(), json!([d["toScreen"], label]), quads.collect());
+            }
+            let [vertex, index] = ["vertex", "index"].map(|k| &mesh[k]);
             if d["kind"] == "outline" {
                 let k = usize::from(mesh.contains_key(CLASS[1]));
                 let read = |v: usize| [0, 1, 2].map(|i| u32::from_le_bytes(word(vertex, v * 3 + i)));
@@ -158,13 +194,31 @@ fn style(features: &[J], paint: &J, layout: &J) -> String {
 fn document(features: &[J], layers: &[J]) -> String {
     let background = json!({"id":"bg","type":"background","paint":{"background-color":"#fff"}});
     let layers: Vec<_> = [&background].into_iter().chain(layers).collect();
-    json!({"version":8,"sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
+    json!({"version":8,"glyphs":"/{fontstack}/{range}","sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
         "layers":layers})
     .to_string()
 }
 
 fn view() -> View {
     View { center: [0.044, 0.044], zoom: 12., width: 512, height: 512, tiled: false, ..View::tile(0, 0, 0, 512) }
+}
+
+/// A renderer that has the glyphs and images of the labels.
+fn renderer(features: &[J], layers: &[J], view: View) -> Renderer {
+    let mut r = Renderer::new(&document(features, layers), view).unwrap();
+    if layers.iter().any(|l| l["type"] == "symbol") {
+        let options = |sdf: bool| json!({"sdf":sdf}).to_string();
+        let pixels = |k: usize| (0..8 * 8 * 4).map(|i| (i * k % 251) as u8).collect::<Vec<_>>();
+        r.add_image_rgba("dot", &pixels(7), [8, 8], &options(false)).unwrap();
+        r.add_image_rgba("mark", &pixels(5), [8, 8], &options(true)).unwrap();
+        for need in r.needs() {
+            let glyphs =
+                crate::camera::synthetic_glyph_range(&"AB0123456789".chars().collect::<Vec<_>>(), 8, 10, 10, 9);
+            r.provide(&need.url, Some(&glyphs));
+        }
+        assert!(r.needs().is_empty());
+    }
+    r
 }
 
 struct Scene {
@@ -203,7 +257,7 @@ impl Scene {
 
     fn with(layers: Vec<J>) -> Self {
         let features = parcels();
-        let r = Renderer::new(&document(&features, &layers), view()).unwrap();
+        let r = renderer(&features, &layers, view());
         let mut scene =
             Self { features, layers, states: json!([]), view: view(), r, gpu: Gpu::default(), later: None, shown: 0 };
         scene.r.enable_feature_queries();
@@ -235,7 +289,10 @@ impl Scene {
 
     /// Edit the layer whose type starts the name.
     fn set_paint(&mut self, name: &str, value: J) {
-        let ty = name.split('-').next().unwrap();
+        let ty = match name.split('-').next().unwrap() {
+            "text" | "icon" => "symbol",
+            ty => ty,
+        };
         let layer = self.layers.iter_mut().find(|l| l["type"] == ty).unwrap();
         layer["paint"][name] = value.clone();
         let id = layer["id"].clone();
@@ -248,7 +305,7 @@ impl Scene {
     #[track_caller]
     fn show(&mut self) -> usize {
         self.gpu.apply(&self.r.gpu_frame().unwrap());
-        let mut fresh = Renderer::new(&document(&self.features, &self.layers), self.view).unwrap();
+        let mut fresh = renderer(&self.features, &self.layers, self.view);
         fresh.enable_feature_queries();
         fresh.set_feature_states_json(Some(&self.states.to_string())).unwrap();
         let mut expected = Gpu::default();
@@ -755,7 +812,85 @@ fn both() -> Vec<J> {
     vec![fill(&paint(), &json!({})), line()]
 }
 
+/// Labels over parcels, most of which find no room.
+fn labels() -> Vec<J> {
+    let symbols = json!({"id":"labels","type":"symbol","source":"s",
+        "layout":{"text-field":["concat","A",["get","key"]],"text-font":["Test Font"],"text-size":10,"icon-image":"dot",
+            "text-anchor":"top","text-offset":[0,0.5]},
+        "paint":{"text-color":["match",["get","kind"],0,"#800","#008"],"text-halo-color":"#fff","text-halo-width":1}});
+    vec![fill(&paint(), &json!({})), symbols]
+}
+
+#[test]
+fn labels_send_what_changed() {
+    let mut scene = Scene::with(labels());
+    let kinds: Vec<_> = scene.gpu.scene().iter().map(|(.., quads)| quads.len()).collect();
+    assert!(kinds.len() == 3 && kinds[1] > 20 && kinds[2] > 60, "{kinds:?}");
+    assert_eq!(scene.show(), 0);
+    scene.set_paint("text-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
+    assert_written(&mut scene, [("paint", 48)]);
+    // The first label is always placed.
+    scene.edit(regular(0, [0.0041, 0.004], 0.003, 4));
+    let fill = mesh_bytes(4);
+    let sent = scene.show() - fill;
+    assert_eq!(sent, 2 * 16, "the positions of its icon and its text");
+    let of_labels = |scene: &mut Scene, x| {
+        scene.set_view(View { center: [x, 0.044], ..view() });
+        scene.show();
+        let sizes = written(scene);
+        ["instance", "record", "paint", "quads", "texels"].iter().filter_map(|k| sizes.get(*k)).sum::<u64>()
+    };
+    assert_eq!(of_labels(&mut scene, 0.0445), 0, "the same labels are placed");
+    let panned = of_labels(&mut scene, 0.08);
+    assert!((1..12_000).contains(&panned), "{panned}");
+}
+
+#[test]
+fn labels_of_all_kinds_match_a_new_renderer() {
+    for (layout, paint) in [
+        (json!({"icon-image":"mark"}), json!({"icon-color":"#f00","icon-halo-color":"#0f0","icon-halo-width":2})),
+        (json!({"icon-size":1.5,"text-letter-spacing":-0.1}), json!({"text-halo-width":2})),
+        (json!({"icon-text-fit":"both","text-variable-anchor":["top","left"]}), json!({"text-translate":[3,4]})),
+        (json!({"text-field":["format","A",{"text-color":"#f00"},["image","dot"],"B",{"font-scale":2}]}), json!({})),
+        (json!({"text-allow-overlap":true,"icon-allow-overlap":true}), json!({})),
+        (json!({"text-size":["interpolate",["linear"],["zoom"],12,["+",8,["get","kind"]],13,20]}), json!({})),
+    ] {
+        let mut layers = labels();
+        for (part, values) in [("layout", layout), ("paint", paint)] {
+            layers[1][part].as_object_mut().unwrap().extend(values.as_object().unwrap().clone());
+        }
+        let mut scene = Scene::with(layers);
+        for step in 1..4 {
+            scene.set_view(View { center: [0.044 + step as f64 * 0.0031, 0.044], ..view() });
+            scene.show();
+            scene.edit(regular(step, place(step), 0.002, 4));
+            scene.show();
+        }
+        scene.set_view(View { zoom: 12.4, ..view() });
+        scene.show();
+    }
+}
+
+#[test]
+fn labels_that_are_not_drawn_yet_are_refused_and_leave_nothing_behind() {
+    let mut scene = Scene::with(labels());
+    let long = json!({"type":"LineString","coordinates":[[0.01, 0.04], [0.08, 0.042]]});
+    scene.edit(json!({"type":"Feature","id":1000,"properties":{"key":1,"kind":1},"geometry":long}));
+    scene.show();
+    for (name, value) in [("text-rotate", json!(30)), ("icon-rotate", json!(30)), ("symbol-placement", json!("line"))] {
+        let edit = |value: J| json!([{"type":"layout","id":"labels","property":name,"value":value}]).to_string();
+        scene.r.apply_layer_edits_json(&edit(value)).unwrap();
+        let error = scene.r.gpu_frame().unwrap_err().to_string();
+        assert!(error.contains("turned labels") || error.contains("along a line"), "{error}");
+        scene.r.apply_layer_edits_json(&edit(J::Null)).unwrap();
+        assert_eq!(scene.show(), 0);
+    }
+}
+
 random_changes! {
+    label_changes_match_a_new_renderer_1: Scene::with(labels()), 20;
+    label_changes_match_a_new_renderer_2: Scene::with(labels()), 21;
+    label_changes_match_a_new_renderer_3: Scene::with(labels()).defer(), 22;
     fill_changes_match_a_new_renderer_1: Scene::with(vec![fill(&paint(), &json!({}))]), 1;
     fill_changes_match_a_new_renderer_2: Scene::with(vec![fill(&paint(), &json!({}))]), 2;
     fill_changes_match_a_new_renderer_3: Scene::with(vec![fill(&paint(), &json!({}))]), 3;
@@ -791,6 +926,23 @@ fn random_changes(mut scene: Scene, seed: u64) {
         let mut structural = false;
         for _ in 0..1 + random(3) {
             let ty = &types[random(types.len())];
+            if ty == "symbol" && random(2) == 0 {
+                let on = json!(["case", ["boolean", ["feature-state", "on"], false], "#f00", "#333"]);
+                let by_kind = json!(["match", ["get", "kind"], 0, "#800", 1, "#080", "#008"]);
+                let color = [json!("#123"), by_kind, on][random(3)].clone();
+                let number =
+                    [json!(0), json!(1), json!(0.5), json!(["match", ["get", "kind"], 0, 1, 0.3])][random(4)].clone();
+                match random(6) {
+                    0 => scene.set_paint("text-color", color),
+                    1 => scene.set_paint("text-halo-color", color),
+                    2 => scene.set_paint("text-halo-width", number),
+                    3 => scene.set_paint("text-opacity", number),
+                    4 => scene.set_paint("icon-opacity", number),
+                    _ => scene.set_view(View { zoom: 12. + random(3) as f64 * 0.3, ..view() }),
+                }
+                continue;
+            }
+            let ty = if ty == "symbol" { &types[0] } else { ty };
             match random(if ty == "line" || outlined { 30 } else { 26 }) {
                 26.. if ty == "fill" => match random(4) {
                     0 => scene.set_paint("fill-antialias", json!([true, false][random(2)])),

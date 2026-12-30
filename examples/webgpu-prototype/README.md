@@ -1,6 +1,6 @@
-# WebGPU fill and line prototype
+# WebGPU fill, line and label prototype
 
-A bounded experiment that draws solid fills and lines with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private and the CPU renderer is unchanged.
+A bounded experiment that draws solid fills, lines and upright labels with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private and the CPU renderer is unchanged.
 
 ```sh
 pnpm install
@@ -29,7 +29,9 @@ A frame updates the hits of a layer when at most 256 features changed, and share
 
 A layer with `line-dasharray` has vertices of its own kind, with the distance along the line and how much an offset lengthens it, so that solid lines do not carry them. The pattern is the distance texture of the CPU, 256 bytes or 3,840 with round caps, and is sent once for all layers that use it. The line width at the integer zoom scales the dashes, and is a third channel. Setting or removing the dashes sends the tile again, while another pattern sends only itself. A pattern that differs by feature is refused. No layer of the styles below has one, but 72 of 475 have a width that does.
 
-It accepts an opaque background, solid fills with or without `fill-antialias` and `fill-outline-color`, and solid or dashed lines without a pattern or gradient, in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
+Labels are laid out and placed by the code of the CPU renderer, for every frame. The frame then lists the glyphs and icons of the labels that found room, in drawing order. What a glyph looks like within its label is a quad of 48 bytes. All layers share one buffer of quads and one of glyph and icon pixels, where equal ones are stored once, so equal labels share everything but their place. The place of a label, relative to its tile, takes 16 bytes, and its paint 48, which labels with equal paint share. The frame keeps unchanged places and paints where they are, and puts new ones where old ones are no longer used. A pan that places the same labels therefore uploads nothing for them, and a label that moves only its new place. The list has 8 bytes for each glyph, and is sent from the first difference on when a label appears or disappears. Quads that are no longer used stay. The shared buffers start again once they hold more than four times the used quads and 16,384 more. The fragment shader reads the pixels itself and interpolates like the CPU, instead of using a texture and a sampler.
+
+It accepts an opaque background, solid fills with or without `fill-antialias` and `fill-outline-color`, solid or dashed lines without a pattern or gradient, and labels that neither turn, follow a line, fade, nor are sorted across tiles, in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
 
 ## Result
 
@@ -119,6 +121,25 @@ Milliseconds to apply a change among 100,000 open lines and prepare its frame, p
 | One width for all | 0.09 | 64 bytes | 0.09 | 128 bytes |
 | A width of a `match` | 3.4 | 921,664 bytes | 6.0 | 1,843,328 bytes |
 
+### Labels
+
+[The test](tests/drag.test.ts) draws labelled points with icons between two translucent fills, and changes colors, halos, opacities, the size, a position, a name and the camera, including fractional zooms and pixel ratios of 1.5 and 2. It repeats this for icons that store a distance, overlapping labels, and text with images and several colors. In all 64 states no channel differed from a fresh CPU render by more than one step of 255, and ordered hits matched at 10 points. Leaving out the labels changed at least 18,905 pixels, so the check can fail. The glyphs and icons are computed shapes, not those of a real font.
+
+Milliseconds in Chrome, each change presented at once, as means of 51 changes among 2,000 points and 21 among 100,000, in two runs. The points spread over sixteen times the area of the view, and 876 and 2,241 glyphs and icons were drawn. The first frame uploaded 33 KB and 59 KB.
+
+| Change | 2,000 points | Uploaded | 100,000 points | Uploaded |
+| --- | ---: | ---: | ---: | ---: |
+| Nothing | 0.3 | 0 | 3.0–3.3 | 0 |
+| Pan by a pixel | 0.3 | 0.2 KB | 3.3 | 12 KB |
+| Pan by 7 pixels | 0.3 | 0.5 KB | 3.4–3.6 | 21 KB |
+| Zoom by 0.01 | 0.3 | 4.1 KB | 3.2 | 22 KB |
+| A color of a `match` | 1.0 | 192 bytes | 41–42 | 192 bytes |
+| Opacity of the text | 0.9 | 576 bytes | 41 | 576 bytes |
+| Move a point | 1.0 | 32 bytes | 29–44 | 352 bytes |
+| Rename a point | 1.0 | 36 bytes | 29–43 | 39 bytes |
+
+The uploads are small, but the core does too much. Without a change, it still places all labels again. An edit lays out labels again: a new color drops the symbol buckets of the layer, although `apply_layer_edits` keeps those of fills and lines, and a point rebuilds the bucket of its tile. The two runs of the last two rows differed more than the others, and the reason is unknown.
+
 ### Interpolated colors with ml-style-vm 0.2.4
 
 Version 0.2.4 writes a single color ramp directly. Milliseconds to change a color of an `interpolate` among 100,000 features and prepare the frame, presented at once. Each range covers the means of four runs of 41 changes, which alternated between the versions while other programs kept the machine busy.
@@ -171,14 +192,15 @@ This is one machine. The numbers include neither the session, which looks for th
 
 | Missing | Layers of 3,316 | Styles of 13 |
 | --- | ---: | ---: |
-| `symbol` | 1,030 | 13 |
+| Labels turned by `text-rotate` or `icon-rotate` | 323 | 7 |
+| Labels along a line | 102 | 13 |
 | `fill-pattern` | 13 | 5 |
 | `circle` | 10 | 1 |
 | `background` above other layers | 4 | 1 |
 | `fill-extrusion` | 2 | 2 |
 | `raster` | 1 | 1 |
 
-Before dashes were supported, 475 more layers in all 13 styles were missing, and 1,781 (54%) could be drawn. Now it is 2,256 (68%). In 11 of the styles, fills, lines or other layers lie above the first symbol layer, so labels drawn on the CPU cannot simply go on top.
+It can draw 2,868 (86%). Before labels it was 2,256 (68%), and before dashes 1,781 (54%). The two styles of GSI have 311 of the layers with turned labels, whose angle comes from the features. Every style still has labels along a line, so none can be drawn whole. In 11 of the styles, fills, lines or other layers lie above the first symbol layer, so labels drawn on the CPU cannot simply go on top.
 
 ## Mismatches
 
@@ -191,6 +213,8 @@ Before dashes were supported, 475 more layers in all 13 styles were missing, and
 | **Retained buffers and prepared frames conflict.** Uploading early would redraw the old frame with new geometry while its hits stayed old. | Uploads wait until presentation. | Keep this rule in the session contract. Measure the cost of a large first upload. |
 | **Triangles are built on demand behind `RefCell`, with `usize` indices and `f64` points relative to each polygon.** | Converts the changed features to `f32` positions and `u32` indices. | Leave the CPU format alone. |
 | **Paint is evaluated while drawing.** | Keeps evaluated colors until the paint plan, or a zoom or state that it reads, changes. | Share this rule with the other layer types. |
+| **A paint edit drops the layout of labels,** and placement starts from nothing for every frame. | Compares the labels that found room with those of the last frame, so that little is sent. | Keep the symbol buckets of a paint edit that needs no other data. Then update the labels of one edited point, and skip placement when nothing that it reads changed. |
+| **Glyphs and icons have no identity beyond their address.** | Holds each one that it sent, and shares quads by their content. | Give the glyph store and the sprite a number for each image. |
 | **Thin lines have their own method on the CPU,** which differs from their triangles at some pixels of translucent open lines. | Compared with the triangles of the CPU. | Find the cause before comparing real styles. |
 | **Tile clipping is a pixel mask.** | Uses scissor rectangles, so a rotated view is unsupported. | Add a stencil or clip in the shader. |
 | **Fill antialiasing is a one-pixel outline drawn after the interior,** on by default. | Solved for solid fills: the outline shares the vertices of the interior. | Cull the edges outside the view if the GPU time matters on weaker devices. |
