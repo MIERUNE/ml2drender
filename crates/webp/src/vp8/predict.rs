@@ -94,7 +94,56 @@ impl Border {
         })
     }
 
-    #[cfg(not(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(all(
+        feature = "simd",
+        any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+    ))]
+    pub fn costs(&self, plane: &Plane, x: usize, y: usize, n: usize) -> [i32; 4] {
+        use fearless_simd::{i16x8, prelude::*, u8x16, u16x8, u32x4, u64x2};
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            let mut scores_lo = [u32x4::splat(simd, 0); 4];
+            let mut scores_hi = [u32x4::splat(simd, 0); 4];
+            let dc = i16x8::splat(simd, self.dc as i16);
+            let corner = i16x8::splat(simd, self.corner as i16);
+            let zero = i16x8::splat(simd, 0);
+            let c255 = i16x8::splat(simd, 255);
+            for dx in (0..n).step_by(8) {
+                let t = self.top[dx..].first_chunk::<8>().unwrap().map(|v| v as i16);
+                let top = i16x8::from_slice(simd, &t);
+                let delta = top - corner;
+                for j in 0..n {
+                    let start = (y + j) * plane.stride + x + dx;
+                    let src = u64::from_le_bytes(*plane.data[start..].first_chunk::<8>().unwrap());
+                    let samples = i16x8::from_bytes(
+                        u8x16::from_bytes(u64x2::from_slice(simd, &[src, 0]).to_bytes()).widen().0.to_bytes(),
+                    );
+                    let left = i16x8::splat(simd, self.left[j] as i16);
+                    let tm = (left + delta).max(zero).min(c255);
+                    for (k, p) in [dc, top, left, tm].into_iter().enumerate() {
+                        let d = samples - p;
+                        // |d| <= 255 so d*d <= 65025 fits in u16x8.
+                        let sq = u16x8::from_bytes((d * d).to_bytes());
+                        let (lo, hi) = sq.widen();
+                        scores_lo[k] += lo;
+                        scores_hi[k] += hi;
+                    }
+                }
+            }
+            std::array::from_fn(|k| {
+                let s = (scores_lo[k] + scores_hi[k]).to_array();
+                (s[0] + s[1] + s[2] + s[3]) as i32
+            })
+        })
+    }
+
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    )))]
     // Score eight independent samples per row. Keep the lanes separate
     // through all rows and reduce once for each prediction mode.
     pub fn costs(&self, plane: &Plane, x: usize, y: usize, n: usize) -> [i32; 4] {
