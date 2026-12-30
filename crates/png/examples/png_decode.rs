@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let start = Instant::now();
             let out = black_box(decode()?);
             samples.push(start.elapsed());
-            assert_eq!(out.pixels.len(), image.pixels.len());
+            assert_eq!(out.rgba.len(), image.rgba.len());
         }
         samples.sort_unstable();
         println!("{path}  {}x{}  {:.3} ms median", image.width, image.height, samples[15].as_secs_f64() * 1000.0);

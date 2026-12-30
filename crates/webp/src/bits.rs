@@ -52,6 +52,11 @@ impl Writer {
         }
     }
 
+    /// Discard accumulated data-bit counts from a completed transform sub-image.
+    pub fn reset_count(&mut self) {
+        self.data_bits = 0;
+    }
+
     // The histogram gives the exact output size before writing the pixels.
     // Leave one word of slack for the last overlapping write.
     pub fn allocate(&mut self, extra: u64) -> Result<(), super::Error> {

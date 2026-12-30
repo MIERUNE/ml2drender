@@ -10,10 +10,16 @@ test('retry failed downloads, stream wasm and share compilation', async t => {
   const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(bytes, { headers: { 'Content-Type': 'application/wasm' } }));
   fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 404 }));
   await assert.rejects(MapRenderer.init(style), /WASM not found/);
-  const [a] = await Promise.all([MapRenderer.init(style), MapRenderer.init(style)]);
+  const [a, b] = await Promise.all([
+    MapRenderer.init(style),
+    MapRenderer.init(style, { memoryLimit: 16 << 20, cache: { ttlMs: 0 } }),
+  ]);
   assert.equal(fetch.mock.callCount(), 2);
   assert.equal(stream.mock.callCount(), 1);
   assert.equal((await a.renderTile({ z: 0, x: 0, y: 0 })).width, 256);
+  await assert.rejects(b.renderView({ center: [0, 0], zoom: 0, width: 2048, height: 2048 }), /memory budget/);
+  a.dispose();
+  b.dispose();
 });
 
 test('compile buffered bytes for non-wasm MIME types', async t => {

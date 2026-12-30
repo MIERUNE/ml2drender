@@ -1,3 +1,34 @@
+const PAGE_BYTES = 65536;
+const DEFAULT_BYTES = 128 << 20;
+
+/** Normalize once for both instance sharing and the engine's page limit.
+ * Zero is reserved for a legacy module that owns its memory. */
+export function wasmLimit(module: WebAssembly.Module | undefined, bytes?: number): number {
+  if (bytes !== undefined && (!Number.isSafeInteger(bytes) || bytes < (8 << 20) || bytes > 2 ** 31)) {
+    throw new RangeError('memoryLimit must be an integer byte count between 8 MiB and 2 GiB');
+  }
+  if (module && !WebAssembly.Module.imports(module).some(i => i.kind === 'memory' && i.module === 'env' && i.name === 'memory')) {
+    if (bytes !== undefined) throw new Error('This WASM build does not support memoryLimit');
+    return 0;
+  }
+  return Math.floor((bytes ?? DEFAULT_BYTES) / PAGE_BYTES) * PAGE_BYTES;
+}
+
+// The standard build needs 21 pages for the stack and static data. The optional
+// font-faces tables raise this to 73. Leave some room for build-to-build changes.
+const initialPages = new WeakMap<WebAssembly.Module, number>();
+
+/** Supply a fresh memory to each instance, including standalone benchmark callers. */
+export function createWasmMemory(module: WebAssembly.Module, limit = DEFAULT_BYTES): WebAssembly.Memory {
+  let initial = initialPages.get(module);
+  if (initial === undefined) {
+    const fonts = WebAssembly.Module.exports(module).some(e => e.name === 'style_compile_with_local_glyphs');
+    initial = fonts ? 80 : 24;
+    initialPages.set(module, initial);
+  }
+  return new WebAssembly.Memory({ initial, maximum: limit / PAGE_BYTES });
+}
+
 /** The shared input, output and numeric buffers of one Wasm instance. */
 export interface MemoryExports {
   memory: WebAssembly.Memory;
@@ -56,7 +87,10 @@ export function withBytes<T>(w: MemoryExports, bytes: Uint8Array, call: (ptr: nu
   let ptr: number | undefined;
   try {
     if (!len) return call(0, 0);
-    ptr = w.alloc(len) >>> 0;
+    if (len > 0x7fff_ffff) throw new RangeError('Wasm input is too large');
+    const allocated = w.alloc(len) >>> 0;
+    if (!allocated) throw new RangeError(`Cannot allocate ${len} input bytes in Wasm`);
+    ptr = allocated;
     new Uint8Array(w.memory.buffer, ptr, len).set(bytes);
     return call(ptr, len);
   } catch (error) {

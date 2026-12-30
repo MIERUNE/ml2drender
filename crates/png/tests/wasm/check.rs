@@ -23,8 +23,8 @@ pub extern "C" fn decode() {
     assert!(matches!(png::decode_rgba8(&png, 1 << 20), Err(png::Error::TooLarge)));
     drop(rgba);
     let image = png::decode_rgba8(&png, 1 << 20).unwrap();
-    assert_eq!(image.pixels.len(), 1 << 20);
-    assert!(image.pixels.iter().all(|&v| v == [17; 4]));
+    assert_eq!(image.rgba.len(), 4 << 20);
+    assert!(image.rgba.iter().all(|&v| v == 17));
 }
 
 #[unsafe(no_mangle)]

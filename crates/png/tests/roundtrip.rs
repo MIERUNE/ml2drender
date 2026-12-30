@@ -25,7 +25,7 @@ proptest::proptest! {
         encoder.write_header().unwrap().write_image_data(pixels.as_flattened()).unwrap();
         let image = decode_rgba8(&file, n).unwrap();
         proptest::prop_assert_eq!((image.width, image.height), (w, h));
-        proptest::prop_assert_eq!(image.pixels, pixels);
+        proptest::prop_assert_eq!(image.rgba, pixels.as_flattened());
         proptest::prop_assert!(decode_rgba8(&file[..cut % file.len()], n).is_err());
     }
 }
@@ -49,7 +49,7 @@ fn roundtrip(data: &[u8], w: u32, h: u32) -> Vec<u8> {
     // Exercise the distance-one decoder with every run length the encoder
     // emits, including runs crossing a sliding-window boundary.
     #[cfg(feature = "decode")]
-    assert_eq!(decode_rgba8(&bytes, data.len() / 4).unwrap().pixels.as_flattened(), data);
+    assert_eq!(decode_rgba8(&bytes, data.len() / 4).unwrap().rgba, data);
     bytes
 }
 
@@ -127,6 +127,17 @@ fn alpha_after_opaque_rows() {
                 roundtrip(&data, w as u32, 6);
             }
         }
+    }
+}
+
+#[test]
+fn alpha_inside_and_outside_edge_bands() {
+    // The two outer rows at each end are probed for this height.
+    let (w, h) = (65, 257);
+    for y in [1, 2, h - 3, h - 2] {
+        let mut data = [19, 70, 253, 255].repeat(w * h);
+        data[(y * w + w - 1) * 4 + 3] = 0;
+        roundtrip(&data, w as u32, h as u32);
     }
 }
 
@@ -222,18 +233,17 @@ fn expand_other_color_types() {
             e.set_trns(vec![0, 12]);
         }
         e.write_header().unwrap().write_image_data(&src).unwrap();
-        assert_eq!(decode_rgba8(&bytes, 2).unwrap().pixels.as_flattened(), want);
+        assert_eq!(decode_rgba8(&bytes, 2).unwrap().rgba, want);
     }
 }
 
 #[cfg(feature = "decode")]
 #[test]
-fn reads_the_static_image_of_an_animation() {
+fn rejects_animation() {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_animated(1, 0).unwrap();
     encoder.write_header().unwrap().write_image_data(&[1, 2, 3, 4]).unwrap();
-    assert!(bytes.windows(4).any(|kind| kind == b"acTL"));
-    assert_eq!(decode_rgba8(&bytes, 1).unwrap().pixels, [[1, 2, 3, 4]]);
+    assert!(matches!(decode_rgba8(&bytes, 1), Err(Error::Animated)));
 }

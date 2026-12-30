@@ -46,12 +46,14 @@ impl Adler32 {
 #[cfg(feature = "decode")]
 mod decode;
 #[cfg(feature = "decode")]
-pub use decode::{DecodeLimits, Image, decode_rgba8, decode_rgba8_with_limits};
+pub use decode::{DecodeLimits, Image, decode_pixels, decode_rgba8, decode_rgba8_with_limits};
 
 #[derive(Debug)]
 pub enum Error {
     Dimensions,
     TooLarge,
+    #[cfg(feature = "decode")]
+    Animated,
     #[cfg(feature = "decode")]
     /// The file is damaged or not a PNG. The text says what is wrong.
     Decode(&'static str),
@@ -61,6 +63,8 @@ impl std::fmt::Display for Error {
         match self {
             Self::Dimensions => f.write_str("invalid PNG dimensions or RGBA8 length"),
             Self::TooLarge => f.write_str("image exceeds the size limit"),
+            #[cfg(feature = "decode")]
+            Self::Animated => f.write_str("expected a static PNG"),
             #[cfg(feature = "decode")]
             Self::Decode(reason) => write!(f, "invalid PNG: {reason}"),
         }
@@ -361,6 +365,19 @@ impl Sink<'_> {
     fn sym(&mut self, i: usize) {
         self.put(CODES[i] as u64, LENS[i] as u32);
     }
+    // A run and its following pixel usually fit in one write. RGB always
+    // fits (17 + 3 * 11 bits). For RGBA leave room for the partial byte.
+    #[inline(always)]
+    fn run_pixel<const CH: usize>(&mut self, run: u32, bits: u64, lengths: u32) {
+        let len = (run + lengths) & 255;
+        if CH == 4 && len > 56 {
+            self.put((run >> 8) as u64, run & 255);
+            self.put(bits, lengths & 255);
+        } else {
+            self.put((run >> 8) as u64 | bits.wrapping_shl(run), len);
+        }
+    }
+
     // One pixel and the zero run before it, from RUN.
     #[inline(always)]
     fn pixel<const CH: usize, const SUM: bool>(&mut self, run: u32, x: u32) {
@@ -377,15 +394,7 @@ impl Sink<'_> {
             let rg = simd::PAIRS[x as u16 as usize];
             let ba = if CH == 3 { LIT[(x >> 16) as u8 as usize] } else { simd::PAIRS[(x >> 16) as usize] };
             let bits = (rg >> 8) as u64 | ((ba >> 8) as u64).wrapping_shl(rg);
-            let len = (run + rg + ba) & 255;
-            // RGB always fits: 17 bits of run + 3 * 11 bits of literals.
-            // With alpha, split long codes to leave room for the carry.
-            if CH == 4 && len > 56 {
-                self.put((run >> 8) as u64, run & 255);
-                self.put(bits, (rg + ba) & 255);
-            } else {
-                self.put((run >> 8) as u64 | bits.wrapping_shl(run), len);
-            }
+            self.run_pixel::<CH>(run, bits, rg + ba);
             return;
         }
         let [a, b, c, d] = x.to_le_bytes().map(|v| LIT[v as usize]);
@@ -398,11 +407,9 @@ impl Sink<'_> {
             self.put((run >> 8) as u64 | bits.wrapping_shl(run), (run + a + b + c + alpha) & 255);
             return;
         }
-        if run != 0 {
-            self.put((run >> 8) as u64, run & 255);
-        }
         let hi = (c >> 8) | (d >> 8).wrapping_shl(c);
-        self.put(lo | (hi as u64).wrapping_shl(a + b), (a + b + c + d) & 255);
+        let bits = lo | (hi as u64).wrapping_shl(a + b);
+        self.run_pixel::<CH>(run, bits, a + b + c + d);
     }
     // Keep the long-run writer out of the Wasm changed-pixel loop.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -776,7 +783,7 @@ fn store_rows<const CH: usize>(out: &mut Vec<u8>, pixels: &[u8], line: &mut [u8]
     debug_assert_eq!((remaining, left), (0, 0));
 }
 
-fn row_opaque(row: &[u8]) -> bool {
+fn opaque_band(row: &[u8]) -> bool {
     const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
     let (pairs, tail) = row.as_chunks::<8>();
     let mut acc = ALPHA_MASK;
@@ -788,8 +795,7 @@ fn row_opaque(row: &[u8]) -> bool {
 
 /// Encode row-major, straight-alpha RGBA8 including RGB under zero alpha.
 /// Writes an RGB PNG when every pixel is opaque and an RGBA PNG otherwise.
-/// Returns TooLarge when the compressed image does not fit a single IDAT of
-/// 2 GiB or allocation fails.
+/// Returns TooLarge when the stream cannot fit a single IDAT or allocation fails.
 pub fn encode_rgba8(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
     if !(1..=0x7fffffff).contains(&width)
         || !(1..=0x7fffffff).contains(&height)
@@ -797,21 +803,22 @@ pub fn encode_rgba8(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, E
     {
         return Err(Error::Dimensions);
     }
-    // Probe both edges to avoid a late restart on a transparent bottom
-    // border. Alpha changes in the interior still trigger an RGBA restart.
+    // At most 44 bits per pixel, plus the row filter, header and scratch.
+    if width as u64 * height as u64 * 6 + height as u64 + 32768 > i32::MAX as u64 {
+        return Err(Error::TooLarge);
+    }
+    // Probe thin edge bands, including antialiasing just inside a tile.
+    // Inspect about 1% of the input even on large opaque maps. Interior
+    // alpha changes are still caught by the scanline filter.
     let stride = width as usize * 4;
-    if row_opaque(&pixels[..stride])
-        && (height == 1 || row_opaque(&pixels[pixels.len() - stride..]))
+    let band = stride * (height as usize).div_ceil(256);
+    if opaque_band(&pixels[..band])
+        && (height == 1 || opaque_band(&pixels[pixels.len() - band..]))
         && let Some(png) = encode::<3>(pixels, width, height)?
     {
-        return fits(png);
+        return Ok(png);
     }
-    fits(encode::<4>(pixels, width, height)?.ok_or(Error::Dimensions)?)
-}
-
-// Chunk lengths have 31 bits. Counting the other chunks too is close enough.
-fn fits(png: Vec<u8>) -> Result<Vec<u8>, Error> {
-    if png.len() > i32::MAX as usize { Err(Error::TooLarge) } else { Ok(png) }
+    encode::<4>(pixels, width, height)?.ok_or(Error::Dimensions)
 }
 
 // None if CH = 3 and a pixel is not opaque.

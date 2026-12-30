@@ -1,4 +1,4 @@
-//! Compare the renderer's image-webp settings and ml2d-webp on raw RGBA8.
+//! Compare the renderer's former image-webp settings and ml2d-webp on raw RGBA8.
 use std::{hint::black_box, time::Instant};
 
 fn baseline(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {

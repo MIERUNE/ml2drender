@@ -9,18 +9,22 @@ use inflate::{Inflate, SLACK, WINDOW};
 
 /// Decoded pixels in row-major order with straight alpha.
 #[derive(Debug)]
-pub struct Image {
+pub struct Image<T = u8> {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<[u8; 4]>,
+    pub rgba: Vec<T>,
 }
 
-/// Limits for one PNG. The input slice is owned by the caller.
+/// Limits for one static PNG. The input slice is owned by the caller.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeLimits {
     pub max_pixels: usize,
     pub max_input_bytes: usize,
+    /// All chunks through IEND, including metadata and empty chunks.
+    pub max_chunks: usize,
     pub max_idat_chunks: usize,
+    /// Filter bytes and packed scanlines for all passes, even when streamed.
+    pub max_scanline_bytes: usize,
     pub max_deflate_blocks: usize,
     /// Requested heap storage, including the returned RGBA, scratch buffers,
     /// IDAT bookkeeping and an allowance for DEFLATE tables.
@@ -32,8 +36,10 @@ impl Default for DecodeLimits {
         Self {
             max_pixels: 2048 * 2048,
             max_input_bytes: 32 << 20,
+            max_chunks: 8192,
             max_idat_chunks: 4096,
-            max_deflate_blocks: 65536,
+            max_scanline_bytes: 40 << 20,
+            max_deflate_blocks: 8192,
             max_memory_bytes: 64 << 20,
         }
     }
@@ -42,6 +48,7 @@ impl Default for DecodeLimits {
 struct Budget {
     bytes: usize,
     blocks: usize,
+    scanlines: usize,
 }
 
 impl Budget {
@@ -107,31 +114,43 @@ impl Header {
     }
 }
 
-/// Decode a PNG, expanding palettes and stripping 16-bit samples to
+/// Decode a static PNG, expanding palettes and stripping 16-bit samples to
 /// their high bytes. No gamma correction or color conversion is applied.
 ///
 /// Uses the default [`DecodeLimits`] with the supplied pixel limit.
 /// Like most decoders, this ignores damaged ancillary chunks, and accepts
-/// missing or surplus compressed data behind the last pixel. An animated PNG
-/// decodes to its static image.
+/// missing or surplus compressed data behind the last pixel.
 pub fn decode_rgba8(bytes: &[u8], max_pixels: usize) -> Result<Image, Error> {
     decode_rgba8_with_limits(bytes, DecodeLimits { max_pixels, ..Default::default() })
 }
 
 /// Decode with explicit resource limits. A limit violation returns [`Error::TooLarge`].
 pub fn decode_rgba8_with_limits(bytes: &[u8], limits: DecodeLimits) -> Result<Image, Error> {
+    let Image { width, height, rgba } = decode_pixels(bytes, limits)?;
+    Ok(Image { width, height, rgba: rgba.into_flattened() })
+}
+
+/// Decode directly into four-byte pixels so a texture can take ownership
+/// of the output allocation. The limits are the same as for [`decode_rgba8_with_limits`].
+pub fn decode_pixels(bytes: &[u8], limits: DecodeLimits) -> Result<Image<[u8; 4]>, Error> {
     if bytes.len() > limits.max_input_bytes {
         return Err(Error::TooLarge);
     }
     let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").ok_or(Error::Decode("not a PNG file"))?;
-    let mut budget = Budget { bytes: limits.max_memory_bytes, blocks: limits.max_deflate_blocks };
+    let mut budget = Budget {
+        bytes: limits.max_memory_bytes,
+        blocks: limits.max_deflate_blocks,
+        scanlines: limits.max_scanline_bytes,
+    };
     budget.charge(inflate::TABLE_BYTES)?;
     let mut header: Option<Header> = None;
     let mut palette: Option<([[u8; 4]; 256], usize)> = None;
     let mut transparent: Option<&[u8]> = None;
     let mut parts: Vec<&[u8]> = Vec::new();
     let mut ended_data = false;
+    let mut chunks_left = limits.max_chunks;
     loop {
+        chunks_left = chunks_left.checked_sub(1).ok_or(Error::TooLarge)?;
         let (len, tail) = rest.split_first_chunk::<4>().ok_or(TRUNCATED)?;
         let len = (u32::from_be_bytes(*len) as usize).checked_add(4).ok_or(TRUNCATED)?;
         let (chunk, tail) = tail.split_at_checked(len).ok_or(TRUNCATED)?;
@@ -180,6 +199,7 @@ pub fn decode_rgba8_with_limits(bytes: &[u8], limits: DecodeLimits) -> Result<Im
             b"IEND" => break,
             _ if critical => return Err(Error::Decode("unknown critical chunk")),
             _ if !intact || !parts.is_empty() => {}
+            b"acTL" if data.len() == 8 => return Err(Error::Animated),
             b"tRNS" if transparent.is_none() => {
                 let valid = match h.color {
                     0 => data.len() >= 2,
@@ -222,7 +242,7 @@ pub fn decode_rgba8_with_limits(bytes: &[u8], limits: DecodeLimits) -> Result<Im
         _ => None,
     };
     let (w, h) = (header.width as usize, header.height as usize);
-    let mut pixels = budget.buffer(w * h)?;
+    let mut pixels = budget.buffer::<[u8; 4]>(w * h)?;
     let rgba = pixels.as_flattened_mut();
     if header.interlaced || header.depth != 8 {
         general::read(&header, stream, table.as_ref(), transparent, rgba, &mut budget)?;
@@ -243,7 +263,7 @@ pub fn decode_rgba8_with_limits(bytes: &[u8], limits: DecodeLimits) -> Result<Im
             }
         }
     }
-    Ok(Image { width: header.width, height: header.height, pixels })
+    Ok(Image { width: header.width, height: header.height, rgba: pixels })
 }
 
 // The DEFLATE data inside a zlib stream.
@@ -302,6 +322,9 @@ impl Rows<'_> {
     ) -> Result<(), Error> {
         let row = self.w * N + 1;
         let total = row.checked_mul(h).ok_or(Error::TooLarge)?;
+        if total > budget.scanlines {
+            return Err(Error::TooLarge);
+        }
         self.line = budget.buffer(if N < 3 { row - 1 } else { 0 })?;
         let size = total.min(GROUP.saturating_mul(row).saturating_add(WINDOW + STEP));
         // One more byte lets the final call look for the end code.
@@ -427,7 +450,7 @@ mod tests {
     }
 
     fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-        decode_rgba8(bytes, 1 << 20).ok().map(|i| (i.width, i.height, i.pixels.into_flattened()))
+        decode_rgba8(bytes, 1 << 20).ok().map(|i| (i.width, i.height, i.rgba))
     }
 
     fn next(x: &mut u32) -> u32 {
@@ -508,6 +531,42 @@ mod tests {
         adler.update(raw);
         out.extend_from_slice(&adler.finish().to_be_bytes());
         out
+    }
+
+    proptest::proptest! {
+        // Exercise both row paths, chunk splitting and exact budget boundaries
+        // with independently generated stored blocks.
+        #[test]
+        fn proptests_png_work_limits(
+            width in 1usize..=65,
+            height in 1usize..=33,
+            interlaced in proptest::bool::ANY,
+            depth in proptest::sample::select(vec![8u8, 16]),
+            split in 0usize..16384,
+            metadata in 0usize..16,
+            mut seed in proptest::prelude::any::<u32>(),
+        ) {
+            let raw = rows(width, height, 4 * depth as usize, interlaced, &mut seed);
+            let stream = stored(&raw);
+            let i = split.min(stream.len());
+            let mut chunks = vec![ihdr(width as u32, height as u32, depth, 6, interlaced as u8)];
+            chunks.extend((0..metadata).map(|_| chunk(b"tEXt", b"k\0v")));
+            chunks.extend([chunk(b"IDAT", &stream[..i]), chunk(b"IDAT", &stream[i..]), chunk(b"IEND", &[])]);
+            let png = file(&chunks);
+            let limits = DecodeLimits {
+                max_chunks: chunks.len(),
+                max_scanline_bytes: raw.len(),
+                ..Default::default()
+            };
+            let decoded = decode_pixels(&png, limits).unwrap();
+            proptest::prop_assert_eq!(decoded.rgba.len(), width * height);
+            for lower in [
+                DecodeLimits { max_chunks: chunks.len() - 1, ..limits },
+                DecodeLimits { max_scanline_bytes: raw.len() - 1, ..limits },
+            ] {
+                proptest::prop_assert!(matches!(decode_pixels(&png, lower), Err(Error::TooLarge)));
+            }
+        }
     }
 
     // Filtered random rows. Few distinct values make transparent colors hit.
@@ -664,14 +723,18 @@ mod tests {
             let limits = DecodeLimits {
                 max_pixels: 1,
                 max_input_bytes: bytes.len(),
+                max_chunks: 5,
                 max_idat_chunks: 3,
+                max_scanline_bytes: line + 1,
                 max_memory_bytes: memory,
                 max_deflate_blocks: 2,
             };
-            assert_eq!(decode_rgba8_with_limits(&bytes, limits).unwrap().pixels, [[0; 4]]);
+            assert_eq!(decode_rgba8_with_limits(&bytes, limits).unwrap().rgba, [0; 4]);
             for lower in [
                 DecodeLimits { max_pixels: 0, ..limits },
                 DecodeLimits { max_input_bytes: bytes.len() - 1, ..limits },
+                DecodeLimits { max_chunks: 4, ..limits },
+                DecodeLimits { max_scanline_bytes: line, ..limits },
                 DecodeLimits { max_idat_chunks: 2, ..limits },
                 DecodeLimits { max_memory_bytes: memory - 1, ..limits },
                 DecodeLimits { max_deflate_blocks: 1, ..limits },
@@ -739,7 +802,6 @@ mod tests {
                     ("wrong checksum", false, vec![plte(), chunk(b"IDAT", &wrong)]),
                     ("bytes after the stream", true, vec![plte(), chunk(b"IDAT", &[&data[..], &[5; 40]].concat())]),
                     ("short data", false, vec![plte(), chunk(b"IDAT", &stored(&raw[..3]))]),
-                    ("acTL", true, vec![chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]), plte(), idat()]),
                     ("short acTL", true, vec![chunk(b"acTL", &[0; 4]), plte(), idat()]),
                     ("late acTL", true, vec![plte(), idat(), chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0])]),
                 ] {

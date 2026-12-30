@@ -89,9 +89,19 @@ jobs:
         run: |
           if [ "$EXPLORE" = true ]; then export PROPTEST_CASES=8192; else export PROPTEST_CASES=2048 PROPTEST_RNG_SEED=1; fi
           cargo test --release --locked -p ml2drender proptests
+          cargo test --release --locked -p ml2d-png --tests proptests
+          cargo test --release --locked -p ml2d-webp --tests proptests
           # Reused pixels depend on long sequences, so explore more of them.
           if [ "$EXPLORE" = true ]; then PROPTEST_CASES=32768 cargo test --release --locked -p ml2drender proptests::reuse; fi
+      - name: Check PNG allocation failures on wasm32
+        run: node crates/png/tests/wasm/run.ts
+      - name: Check WebP allocation failures on wasm32
+        run: node crates/webp/tests/wasm/run.ts
       - run: pnpm build:wasm
+      - name: Check Wasm allocation limits and recovery across input lifetimes
+        run: |
+          if [ "$EXPLORE" = true ]; then export FUZZ_SEED="$GITHUB_RUN_NUMBER" FUZZ_STEPS=32768; fi
+          node crates/wasm/tests/limits.ts
       - name: Compare concurrent downloads with a tile waiter model
         run: |
           if [ "$EXPLORE" = true ]; then export FUZZ_SEED="$GITHUB_RUN_NUMBER" FUZZ_STEPS=512; else export FUZZ_SEED=1 FUZZ_STEPS=64; fi

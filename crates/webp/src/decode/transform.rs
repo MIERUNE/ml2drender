@@ -256,6 +256,19 @@ mod tests {
     }
 
     #[test]
+    fn green_transform_keeps_carries_out_of_green_and_alpha() {
+        let mut pixels: Vec<_> = (0..=255u8)
+            .flat_map(|g| (0..=255u8).map(move |r| [r, g, 255 - r, if r > 127 { 0 } else { 255 }]))
+            .collect();
+        let original = pixels.clone();
+        let mut width = 256;
+        Transform::Green.undo(&mut pixels, &mut width, 256).unwrap();
+        for ([r, g, b, a], actual) in original.into_iter().zip(pixels) {
+            assert_eq!(actual, [r.wrapping_add(g), g, b.wrapping_add(g), a]);
+        }
+    }
+
+    #[test]
     fn packed_predictors_match_independent_channel_math() {
         let mut seed = 17u32;
         let mut next = || {
@@ -264,6 +277,13 @@ mod tests {
         };
         for _ in 0..10000 {
             let (l, tl, t, residual) = (next(), next(), next(), next());
+            // Mode 11 selects the closer neighbor to the gradient estimate.
+            let estimate = |i: usize| i16::from(l[i]) + i16::from(t[i]) - i16::from(tl[i]);
+            let error = |p: Pixel| (0..4).map(|i| (estimate(i) - i16::from(p[i])).abs()).sum::<i16>();
+            let selected = if error(l) < error(t) { l } else { t };
+            let mut row = [l, residual];
+            select(&mut row, &[tl, t], 1, 2);
+            assert_eq!(row[1], add(residual, selected));
             let mut full = [l, residual];
             let mut half = full;
             clamped::<false>(&mut full, &[tl, t], 1, 2);

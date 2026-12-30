@@ -204,8 +204,13 @@ export interface FeatureState {
   state: Record<string, unknown>;
 }
 
-/** Output of a static render. JPEG quality is rounded and clamped to 1–100, as in `RenderedImage.toJpeg`. */
-export type ImageFormat = 'png' | 'webp' | { jpeg: number };
+/** Static output. Use 'webp' for lossless WebP. Lossy quality is rounded and clamped to 0–100 for WebP and 1–100 for JPEG. */
+export type ImageFormat = 'png' | 'webp' | { webp: number } | { jpeg: number };
+
+function webp(quality: number): ImageFormat {
+  if (!Number.isFinite(quality)) throw new RangeError('quality must be finite');
+  return { webp: Math.min(100, Math.max(0, Math.round(quality))) };
+}
 
 function jpeg(quality: number): ImageFormat {
   if (!Number.isFinite(quality)) throw new RangeError('quality must be finite');
@@ -308,10 +313,10 @@ export interface RenderedImage {
   readonly isLoading: boolean;
   /** Whether this frame needs another render to advance symbol or raster fades. */
   readonly isFading: boolean;
-  /** Encode `data` as an owned, lossless RGBA8 PNG. */
+  /** Encode `data` as a lossless PNG. Opaque images use RGB. */
   toPng(): Promise<Uint8Array<ArrayBuffer>>;
-  /** Encode `data` as an owned, lossless WebP. */
-  toWebp(): Promise<Uint8Array<ArrayBuffer>>;
+  /** Encode lossless WebP by default. A quality (0–100) selects lossy color with lossless alpha. */
+  toWebp(quality?: number): Promise<Uint8Array<ArrayBuffer>>;
   /** Encode `data` as an owned JPEG of `quality` (1–100), flattened over black. */
   toJpeg(quality: number): Promise<Uint8Array<ArrayBuffer>>;
 }
@@ -512,7 +517,6 @@ export interface StyleValidator {
 
 /** Image encoding of rendered RGBA pixels. */
 export interface ImageEncoder {
-  /** PNG, WebP, or JPEG of `quality` (an integer in 1..=100) of RGBA pixels. */
   encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: ImageFormat): Promise<Uint8Array<ArrayBuffer>>;
 }
 
@@ -1129,8 +1133,10 @@ export abstract class BaseMapRenderer {
 
   async #encode(view: CoreView | CoreBox, format: ImageFormat, options?: RenderOptions) {
     if (format !== 'png' && format !== 'webp') {
-      if (!format || typeof format !== 'object' || !('jpeg' in format)) throw new TypeError('expected png, webp or { jpeg: quality }');
-      format = jpeg(format.jpeg);
+      if (!format || typeof format !== 'object' || ('webp' in format) === ('jpeg' in format)) {
+        throw new TypeError('expected png, webp, { webp: quality } or { jpeg: quality }');
+      }
+      format = 'webp' in format ? webp(format.webp) : jpeg(format.jpeg);
     }
     const state = coreState(options);
     if (this.#backend.renderEncoded) return this.#backend.renderEncoded(view, format, state, options?.signal);
@@ -1217,7 +1223,7 @@ export function renderedImage(backend: ImageEncoder, view: CoreView | CoreBox, r
   return {
     width, height, data, isLoading, isFading, attributions: result.attributions,
     toPng: async () => backend.encode(bytes, width, height, 'png'),
-    toWebp: async () => backend.encode(bytes, width, height, 'webp'),
+    toWebp: async quality => backend.encode(bytes, width, height, quality === undefined ? 'webp' : webp(quality)),
     toJpeg: async (quality) => backend.encode(bytes, width, height, jpeg(quality)),
   };
 }

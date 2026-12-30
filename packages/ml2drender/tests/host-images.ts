@@ -29,6 +29,12 @@ const blank = await MapRenderer.init({
 }, { wasm });
 const picture = await blank.renderView(view);
 const webp = await picture.toWebp(), jpeg = await picture.toJpeg(100), png = await picture.toPng();
+const lossy = await picture.toWebp(90);
+assert.equal(isSimpleLosslessWebp(webp), true);
+assert.equal(new TextDecoder().decode(lossy.subarray(12, 16)), 'VP8 ');
+assert.deepEqual(await picture.toWebp(-1), await picture.toWebp(0));
+assert.deepEqual(await picture.toWebp(101), await picture.toWebp(100));
+await assert.rejects(picture.toWebp(NaN), RangeError);
 blank.dispose();
 
 let decoded: string[] = [];
@@ -62,6 +68,7 @@ const close = (a: number[], b: number[]) => a.every((x, i) => Math.abs(x - b[i])
 test('without a host decoder, WASM decodes every format', async () => {
   for (const imageDecoder of ['auto', 'host', 'wasm'] as const) {
     assert.deepEqual(color(await draw(raster, webp, { imageDecoder })), blue);
+    assert.ok(close(color(await draw(raster, lossy, { imageDecoder })), blue));
     assert.ok(close(color(await draw(raster, jpeg, { imageDecoder })), blue));
   }
 });

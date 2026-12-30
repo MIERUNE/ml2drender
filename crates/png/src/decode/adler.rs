@@ -33,16 +33,37 @@ impl Adler {
     feature = "simd",
     any(
         all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
     )
 ))]
 #[inline]
 fn sums(blocks: &[[u8; 16]]) -> (u32, u32) {
-    use fearless_simd::{i16x8, prelude::*, u8x16, u16x8, u32x4};
     #[cfg(target_arch = "aarch64")]
-    let simd = fearless_simd::Level::baseline().as_neon().unwrap();
+    {
+        sums_with(fearless_simd::Level::baseline().as_neon().unwrap(), blocks)
+    }
     #[cfg(target_arch = "wasm32")]
-    let simd = fearless_simd::WasmSimd128::assume_supported();
+    {
+        sums_with(fearless_simd::WasmSimd128::assume_supported(), blocks)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        fearless_simd::dispatch!(fearless_simd::Level::new(), simd => sums_with(simd, blocks))
+    }
+}
+
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
+))]
+#[inline(always)]
+fn sums_with<S: fearless_simd::Simd>(simd: S, blocks: &[[u8; 16]]) -> (u32, u32) {
+    use fearless_simd::{i16x8, prelude::*, u8x16, u16x8, u32x4};
     // Groups of four blocks shorten the chain of prefix additions.
     let (groups, rest) = blocks.as_chunks::<4>();
     let zero = u16x8::splat(simd, 0);
@@ -84,7 +105,8 @@ fn sums(blocks: &[[u8; 16]]) -> (u32, u32) {
     feature = "simd",
     any(
         all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
     )
 )))]
 #[inline]

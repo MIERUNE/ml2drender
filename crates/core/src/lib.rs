@@ -208,13 +208,19 @@ pub struct View {
 pub fn encode_webp(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
     ml2d_webp::encode_rgba8(rgba, width, height).map_err(|err| {
         Error::ImageEncoding(match err {
-            ml2d_webp::Error::Dimensions if rgba.len() as u64 != width as u64 * height as u64 * 4 => {
+            ml2d_webp::Error::Dimensions if rgba.len() as u128 != width as u128 * height as u128 * 4 => {
                 format!("{} bytes is not {width}x{height} RGBA", rgba.len())
             }
             ml2d_webp::Error::Dimensions => format!("{width}x{height} is outside WebP's 1 to 16384 px range"),
             err => err.to_string(),
         })
     })
+}
+
+/// Lossy WebP at quality 0–100 with lossless alpha. Even quality 100 uses
+/// 4:2:0 color subsampling. Use [`encode_webp`] for elevation data.
+pub fn encode_webp_lossy(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, Error> {
+    ml2d_webp::encode_lossy_rgba8(rgba, width, height, quality).map_err(|e| Error::ImageEncoding(e.to_string()))
 }
 
 /// Baseline JPEG of row-major RGBA8 pixels at `quality` (1–100), flattened over black, with 4:2:0

@@ -1,10 +1,13 @@
-//! Lossless WebP for RGBA8 map images. See RFC 9649 §§2.6 and 3.
+//! Still WebP for RGBA8 map images (RFC 9649 and RFC 6386).
 #![forbid(unsafe_code)]
 
 mod bits;
 mod decode;
 pub use decode::{DecodedImage, decode_rgba8};
+mod predict;
 mod prefix;
+mod vp8;
+pub use vp8::encode_lossy_rgba8;
 
 use bits::{Bits, Data, Writer};
 use prefix::tree;
@@ -15,6 +18,8 @@ use std::hint::select_unpredictable;
 pub enum Error {
     /// Invalid width, height or RGBA8 byte length.
     Dimensions,
+    /// Lossy quality outside 0..=100.
+    Quality,
     /// An allocation failed or the image exceeds a codec limit.
     TooLarge,
 }
@@ -23,6 +28,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Dimensions => "invalid WebP dimensions or RGBA8 length",
+            Self::Quality => "WebP quality must be between 0 and 100",
             Self::TooLarge => "WebP image exceeds a size or allocation limit",
         })
     }
@@ -30,6 +36,19 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 type Pixel = [u8; 4];
+
+fn reserved<T>(len: usize) -> Option<Vec<T>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).ok()?;
+    Some(values)
+}
+
+fn filled<T: Clone>(len: usize, value: T) -> Option<Vec<T>> {
+    let mut values = reserved(len)?;
+    values.resize(len, value);
+    Some(values)
+}
+
 const MAX_COPY: usize = 4096;
 const SHORT: usize = 64;
 // The color cache may use fewer slots than these tables provide.
@@ -53,17 +72,23 @@ fn cache_bits(pixels: usize) -> u32 {
     }
 }
 
+// Keep the subtract-green result in ARGB order for both the cache and
+// the run log. The log replaces alpha with the copy count and hit flag.
 #[inline]
-fn subtract_green([r, g, b, a]: Pixel) -> Pixel {
-    [r.wrapping_sub(g), g, b.wrapping_sub(g), a]
+fn transform([r, g, b, a]: Pixel) -> u32 {
+    u32::from_le_bytes([b.wrapping_sub(g), g, r.wrapping_sub(g), a])
 }
 
 // The cache hashes the transformed pixel in ARGB order, including RGB under
 // zero alpha (RFC 9649 §3.6.2.3).
 #[inline]
-fn insert([r, g, b, a]: Pixel, bits: u32, cache: &mut [u32; CACHE_SIZE]) -> (usize, bool) {
-    let color = u32::from_be_bytes([a, r, g, b]);
-    let key = (color.wrapping_mul(0x1e35a7bd) >> (32 - bits)) as usize % CACHE_SIZE;
+fn cache_key(color: u32, bits: u32) -> usize {
+    (color.wrapping_mul(0x1e35a7bd) >> (32 - bits)) as usize
+}
+
+#[inline]
+fn insert(color: u32, bits: u32, cache: &mut [u32; CACHE_SIZE]) -> (usize, bool) {
+    let key = cache_key(color, bits) % CACHE_SIZE;
     (key, std::mem::replace(&mut cache[key], color) == color)
 }
 
@@ -143,6 +168,9 @@ pub fn encode_rgba8(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Err
         return Err(Error::Dimensions);
     }
     let pixels = rgba.as_chunks::<4>().0;
+    if predict::should_use_predictor(pixels, width as usize, height as usize) {
+        return predict::encode_predicted(pixels, width, height);
+    }
     let capacity = run_capacity(pixels);
     let mut log = Vec::new();
     if capacity != 0 && log.try_reserve_exact(capacity).is_ok() {
@@ -199,41 +227,46 @@ fn encode<const RECORD: bool>(
     let mut blue = [0; 256];
     let mut alpha = [0; 256];
     let mut short = [0; SHORT];
-    runs(pixels, |pixel, mut copies| {
-        let pixel = subtract_green(pixel);
-        let (key, hit) = insert(pixel, bits, &mut cache);
-        let [r, g, b, a] = pixel.map(usize::from);
-        has_alpha |= a != 255;
-        // Increment literal or cache counts without branching on hits.
-        let literal = u32::from(!hit);
-        green[CACHE_START + key] += u32::from(hit);
-        green[g] += literal;
-        red[r] += literal;
-        blue[b] += literal;
-        if has_alpha {
-            alpha[a] += literal;
-        }
-        if RECORD && log.len() + 2 <= capacity {
-            // The upper byte holds the cache flag and copy count. If
-            // needed, alpha is read from the original run's first pixel.
-            let color = if hit { HIT | key as u32 } else { u32::from_le_bytes(pixel) & 0xffffff };
+    // Keep the histogram and log cursors in the loop that consumes the
+    // change masks, avoiding a callback per run on detailed map tiles.
+    runs(
+        pixels,
+        #[inline(always)]
+        |pixel, mut copies| {
+            let pixel = transform(pixel);
+            let (key, hit) = insert(pixel, bits, &mut cache);
+            let [b, g, r, a] = pixel.to_le_bytes().map(usize::from);
+            has_alpha |= a != 255;
+            // Increment literal or cache counts without branching on hits.
+            let literal = u32::from(!hit);
+            green[select_unpredictable(hit, CACHE_START + key, g)] += 1;
+            red[r] += literal;
+            blue[b] += literal;
+            if has_alpha {
+                alpha[a] += literal;
+            }
+            if RECORD && log.len() + 2 <= capacity {
+                // The upper byte holds the cache flag and copy count. If
+                // needed, alpha is read from the original run's first pixel.
+                let color = if hit { HIT | key as u32 } else { pixel & 0xffffff };
+                if copies < SHORT {
+                    log.push(color | ((copies as u32) << 24));
+                } else {
+                    log.push(color | ((SHORT as u32) << 24));
+                    log.push(copies as u32);
+                }
+            }
             if copies < SHORT {
-                log.push(color | ((copies as u32) << 24));
+                short[copies] += 1;
             } else {
-                log.push(color | ((SHORT as u32) << 24));
-                log.push(copies as u32);
+                while copies > MAX_COPY {
+                    green[CACHE_START - 1] += 1;
+                    copies -= MAX_COPY;
+                }
+                green[256 + length(copies).0] += 1;
             }
-        }
-        if copies < SHORT {
-            short[copies] += 1;
-        } else {
-            while copies > MAX_COPY {
-                green[CACHE_START - 1] += 1;
-                copies -= MAX_COPY;
-            }
-            green[256 + length(copies).0] += 1;
-        }
-    });
+        },
+    );
     for n in 1..SHORT {
         green[256 + length(n).0] += short[n];
     }
@@ -274,7 +307,7 @@ fn encode<const RECORD: bool>(
     if literals_only {
         out.data(|mut data| {
             for &pixel in pixels {
-                data.write(codes.literal(subtract_green(pixel)));
+                data.write(codes.literal(transform(pixel)));
             }
             data
         });
@@ -294,16 +327,20 @@ fn encode<const RECORD: bool>(
     } else {
         cache.fill(0);
         out.data(|mut data| {
-            runs(pixels, |pixel, copies| {
-                let pixel = subtract_green(pixel);
-                let (key, hit) = insert(pixel, bits, &mut cache);
-                let color = select_unpredictable(hit, codes.green[CACHE_START + key], codes.literal(pixel));
-                if copies < SHORT {
-                    data.pair(color, short[copies]);
-                } else {
-                    codes.long_run(&mut data, color, copies);
-                }
-            });
+            runs(
+                pixels,
+                #[inline(always)]
+                |pixel, copies| {
+                    let pixel = transform(pixel);
+                    let (key, hit) = insert(pixel, bits, &mut cache);
+                    let color = select_unpredictable(hit, codes.green[CACHE_START + key], codes.literal(pixel));
+                    if copies < SHORT {
+                        data.pair(color, short[copies]);
+                    } else {
+                        codes.long_run(&mut data, color, copies);
+                    }
+                },
+            );
             data
         });
     }
@@ -326,7 +363,8 @@ struct Codes {
 
 impl Codes {
     #[inline]
-    fn literal(&self, [r, g, b, a]: Pixel) -> Bits {
+    fn literal(&self, color: u32) -> Bits {
+        let [b, g, r, a] = color.to_le_bytes();
         self.green[g as usize].then(self.red[r as usize]).then(self.blue[b as usize].then(self.alpha[a as usize]))
     }
 
@@ -356,12 +394,21 @@ impl Codes {
         let mut pos = 0;
         let mut words = log.iter();
         while let Some(&word) = words.next() {
-            let [r, g, b, tag] = word.to_le_bytes().map(usize::from);
-            let rgb = self.green[g].then(self.red[r]).then(self.blue[b]);
-            let literal = if ALPHA { rgb.then(self.alpha[pixels[pos][3] as usize]) } else { rgb };
+            let [b, g, r, tag] = word.to_le_bytes().map(usize::from);
             // A cache hit stores its slot in the low bits in place of the color.
             let cached = self.green[CACHE_START + (word as usize) % CACHE_SIZE];
-            let color = select_unpredictable(word & HIT != 0, cached, literal);
+            // Transparent overlays reuse a small set of colors. Avoid a
+            // second read of the input image for each cached run.
+            let color = if ALPHA && word & HIT != 0 {
+                cached
+            } else {
+                let rgb = self.green[g].then(self.red[r]).then(self.blue[b]);
+                if ALPHA {
+                    rgb.then(self.alpha[pixels[pos][3] as usize])
+                } else {
+                    select_unpredictable(word & HIT != 0, cached, rgb)
+                }
+            };
             let n = tag & 127;
             if n < SHORT {
                 if ALPHA {
@@ -415,9 +462,10 @@ mod tests {
             let start = (i * 397) % 1008;
             block[start..start + 17].fill([10, 20, 30, 255]);
         }
-        assert!((1..image.len() / 2).contains(&run_capacity(&image)));
+        let cap = run_capacity(&image);
+        assert!((1..image.len() / 2).contains(&cap));
         let expected = encode::<false>(&image, 256, 128, Vec::new(), 0).unwrap();
-        assert_eq!(encode_rgba8(image.as_flattened(), 256, 128).unwrap(), expected);
+        assert_eq!(encode::<true>(&image, 256, 128, Vec::with_capacity(cap), cap).unwrap(), expected);
     }
 
     #[test]

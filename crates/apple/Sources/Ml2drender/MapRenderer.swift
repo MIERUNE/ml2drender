@@ -248,6 +248,8 @@ public enum ImageFormat: Sendable {
     case png
     /// Lossless WebP.
     case webp
+    /// Lossy WebP with lossless alpha. Quality is rounded and clamped to 0–100.
+    case lossyWebp(quality: Double)
     /// Quality is rounded and clamped to 1–100. Transparency is flattened over black.
     case jpeg(quality: Double)
 
@@ -255,6 +257,7 @@ public enum ImageFormat: Sendable {
         switch self {
         case .png: return try await image.pngData()
         case .webp: return try await image.webpData()
+        case .lossyWebp(let quality): return try await image.webpData(quality: quality)
         case .jpeg(let quality): return try await image.jpegData(quality: quality)
         }
     }
@@ -269,7 +272,7 @@ public struct RenderedImage: Sendable, Hashable {
     /// One credit per attributed source in first visible layer order, independent of pixel coverage.
     public let attributions: [Attribution]
 
-    /// Lossless RGBA8 PNG.
+    /// Lossless PNG. Opaque images use RGB.
     public func pngData() async throws -> Data {
         try encode { ml2d_encode_png($0, $1, $2, $3) }
     }
@@ -277,6 +280,13 @@ public struct RenderedImage: Sendable, Hashable {
     /// Lossless WebP.
     public func webpData() async throws -> Data {
         try encode { ml2d_encode_webp($0, $1, $2, $3) }
+    }
+
+    /// Lossy WebP at `quality` (0–100, rounded and clamped) with lossless alpha.
+    public func webpData(quality: Double) async throws -> Data {
+        guard quality.isFinite else { throw Ml2drenderError.invalidArgument("quality must be finite") }
+        let q = UInt8(min(100, max(0, jsRound(quality))))
+        return try encode { ml2d_encode_webp_lossy($0, $1, $2, $3, q) }
     }
 
     /// JPEG of `quality` (1–100, rounded and clamped), flattened over black.

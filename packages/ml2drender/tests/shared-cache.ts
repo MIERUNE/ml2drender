@@ -26,9 +26,9 @@ const label = (text: string): StyleSpecification => ({
 });
 let requests: string[] = [];
 const loadResource = async (url: string) => { requests.push(url); return files.get(url) ?? null; };
-async function draw(text: string, cache: InitOptions['cache'], load: InitOptions['loadResource'] = loadResource) {
+async function draw(text: string, cache: InitOptions['cache'], load: InitOptions['loadResource'] = loadResource, memoryLimit?: number) {
   requests = [];
-  const r = await MapRenderer.init(label(text), { wasm, loadResource: load, cache: { ttlMs: 0, ...cache } });
+  const r = await MapRenderer.init(label(text), { wasm, memoryLimit, loadResource: load, cache: { ttlMs: 0, ...cache } });
   const { data } = await r.renderView({ center: [0, 0], zoom: 0, width: 128, height: 64 });
   r.dispose();
   return data;
@@ -200,8 +200,8 @@ const instantiate = WebAssembly.instantiate;
 const isolated = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 const frees: string[] = [];
 try {
-  WebAssembly.instantiate = (async (m: WebAssembly.Module) => {
-    const {exports} = await instantiate(m);
+  WebAssembly.instantiate = (async (m: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+    const {exports} = await instantiate(m, imports);
     const api = exports as Record<string, (id: number) => void>;
     return {exports: {
       ...exports,
@@ -267,6 +267,11 @@ console.log('ok: sprite sheets per density, budget and opt-out');
 const ahead = createCache();
 const template = '{fontstack}/{range}.pbf', letters = files.get('font/0-255.pbf')!;
 const latin = { font: 'font', codepoints: [65, 66] };
+assert.equal(await ahead.preloadGlyphs(template, latin, letters, wasm, 32 << 20), true);
+await draw('AB', { shared: ahead }, loadResource, 32 << 20);
+assert.deepEqual(requests, [], 'preloaded glyphs use the specified memory limit');
+await draw('AB', { shared: ahead }, loadResource, 48 << 20);
+assert.deepEqual(requests, ['font/0-255.pbf'], 'handles never cross memory limits');
 assert.equal(await ahead.preloadGlyphs(template, latin, letters, wasm), true);
 assert.deepEqual(await draw('ABあ', { shared: ahead }), plain);
 assert.deepEqual(requests, ['font/12288-12543.pbf']);

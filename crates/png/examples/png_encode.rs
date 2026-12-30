@@ -4,9 +4,9 @@ use std::{hint::black_box, time::Instant};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     for path in std::env::args().skip(1) {
         let img = decode_rgba8(&std::fs::read(&path)?, 64 * 1024 * 1024)?;
-        let encode = || encode_rgba8(black_box(img.pixels.as_flattened()), img.width, img.height);
+        let encode = || encode_rgba8(black_box(&img.rgba), img.width, img.height);
         let png = encode()?;
-        assert_eq!(decode_rgba8(&png, img.pixels.len())?.pixels, img.pixels);
+        assert_eq!(decode_rgba8(&png, img.rgba.len() / 4)?.rgba, img.rgba);
         for _ in 0..6 {
             black_box(encode()?);
         }

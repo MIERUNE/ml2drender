@@ -1,22 +1,13 @@
-//! Single-chunk lossless WebP tiles (RFC 9649 §3).
+//! Still WebP containers and lossless bitstreams (RFC 9649).
+mod container;
+pub use container::decode_rgba8;
+pub(crate) const MAX_PIXELS: usize = 1 << 22;
 mod huffman;
 mod transform;
 
-use super::Pixel;
+use super::{Pixel, filled, reserved};
 use huffman::{Reader, Table};
 use transform::{Transform, add_green};
-
-fn reserved<T>(len: usize) -> Option<Vec<T>> {
-    let mut values = Vec::new();
-    values.try_reserve_exact(len).ok()?;
-    Some(values)
-}
-
-fn filled<T: Clone>(len: usize, value: T) -> Option<Vec<T>> {
-    let mut values = reserved(len)?;
-    values.resize(len, value);
-    Some(values)
-}
 
 /// Straight RGBA8 in row-major order, including RGB beneath transparent pixels.
 #[derive(Debug)]
@@ -26,33 +17,7 @@ pub struct DecodedImage {
     pub pixels: Vec<[u8; 4]>,
 }
 
-/// Decode a single VP8L chunk. Returns `None` for invalid or unsupported data,
-/// including lossy and extended containers. This tile path limits output to
-/// 4,194,304 pixels, with at most 256 prefix groups per image and a shared
-/// budget of 1,048,576 lookup slots for full prefix tables.
-pub fn decode_rgba8(bytes: &[u8]) -> Option<DecodedImage> {
-    let header = bytes.first_chunk::<25>()?;
-    let word = |i| u32::from_le_bytes(header[i..i + 4].try_into().unwrap()) as usize;
-    let size = word(16);
-    if &header[..4] != b"RIFF"
-        || &header[8..16] != b"WEBPVP8L"
-        || header[20] != 0x2f
-        || word(4) != bytes.len() - 8
-        || size < 5
-        || size > bytes.len() - 20
-        || size + size % 2 != bytes.len() - 20
-    {
-        return None;
-    }
-    let dimensions = word(21);
-    let width = 1 + (dimensions & 0x3fff);
-    let height = 1 + ((dimensions >> 14) & 0x3fff);
-    if dimensions >> 29 != 0 || width * height > 1 << 22 {
-        return None;
-    }
-    lossless(&bytes[25..20 + size], width, height)
-}
-
+// The ALPH chunk also uses this stream, without the VP8L dimensions.
 fn lossless(bytes: &[u8], width: usize, height: usize) -> Option<DecodedImage> {
     let mut input = Reader::new(bytes)?;
     let mut transforms = reserved(4)?;
@@ -298,7 +263,7 @@ fn expand(input: &mut Reader<'_>, symbol: usize) -> Option<usize> {
 
 #[inline]
 fn cache_index([r, g, b, a]: Pixel, bits: usize) -> usize {
-    (u32::from_be_bytes([a, r, g, b]).wrapping_mul(0x1e35a7bd) >> (32 - bits)) as usize
+    super::cache_key(u32::from_be_bytes([a, r, g, b]), bits as u32)
 }
 
 // Reading an occupied slot re-inserts the same pixel into that slot.
@@ -568,6 +533,42 @@ mod tests {
                 assert_eq!(row, [a, a, b, a, a]);
             }
         }
+    }
+
+    #[test]
+    fn single_cache_codes_keep_the_next_literal_and_stop_at_image_end() {
+        // Alternate a cache code with a literal, then finish with three
+        // references so the last lookup has room for exactly one pixel.
+        let mut out = Writer::new(4098, 1, false).unwrap();
+        out.put(Bits::new(0, 1)); // no transform
+        out.put(Bits::new(3, 5)); // two cache slots
+        out.put(Bits::new(0, 1)); // no meta image
+        // These two colors replace one another in the same slot.
+        let a = [0, 4, 0, 255];
+        let b = [0, 5, 0, 255];
+        assert_eq!(cache_index(a, 1), cache_index(b, 1));
+        let index = 280 + cache_index(a, 1);
+        let mut counts = [0; 282];
+        counts[4] = 1024;
+        counts[5] = 1024;
+        counts[index] = 2050;
+        let codes = tree(&mut out, &counts);
+        for value in [0, 0, 255, 0] {
+            single(&mut out, value);
+        }
+        out.allocate(0).unwrap();
+        for _ in 0..1024 {
+            out.put(codes[4]);
+            out.put(codes[index]);
+            out.put(codes[5]);
+            out.put(codes[index]);
+        }
+        out.put(codes[index]);
+        out.put(codes[index]);
+        let decoded = decode_rgba8(&out.finish()).unwrap();
+        let mut expected = [a, a, b, b].repeat(1024);
+        expected.extend([b, b]);
+        assert_eq!(decoded.pixels, expected);
     }
 
     #[test]

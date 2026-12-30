@@ -20,8 +20,34 @@ fn load<const N: usize>(p: &[u8; N]) -> u32 {
 
 #[inline(always)]
 pub(super) fn is_zero(bytes: &[u8]) -> bool {
-    let (words, tail) = bytes.as_chunks::<8>();
-    words.iter().fold(0, |v, b| v | u64::from_le_bytes(*b)) == 0 && tail.iter().all(|&b| b == 0)
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        return simd::is_zero(fearless_simd::Level::baseline().as_neon().unwrap(), bytes);
+        #[cfg(target_arch = "wasm32")]
+        return simd::is_zero(fearless_simd::WasmSimd128::assume_supported(), bytes);
+        #[cfg(target_arch = "x86_64")]
+        return fearless_simd::dispatch!(fearless_simd::Level::new(), simd => simd::is_zero(simd, bytes));
+    }
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    )))]
+    {
+        let (words, tail) = bytes.as_chunks::<8>();
+        words.iter().fold(0, |v, b| v | u64::from_le_bytes(*b)) == 0 && tail.iter().all(|&b| b == 0)
+    }
 }
 
 // Paeth: the nearest of a (left), b (above) and c (above left) to a + b - c,
@@ -82,26 +108,23 @@ pub(super) fn in_place<const N: usize>(filter: u8, src: &[u8], line: &mut [u8]) 
 /// above the first one is all zeros. None means an unknown filter.
 #[inline]
 pub(super) fn row<const N: usize>(filter: u8, src: &[u8], above: &[u8], out: &mut [u8]) -> Option<()> {
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
-    let simd = fearless_simd::Level::baseline().as_neon().unwrap();
-    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-    let simd = fearless_simd::WasmSimd128::assume_supported();
     #[cfg(all(
         feature = "simd",
         any(
             all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+            target_arch = "x86_64"
         )
     ))]
-    if filter == 4 {
-        simd::single_paeth::<_, N>(simd, src, above, out);
-        return Some(());
-    } else if N == 3 && matches!(filter, 0 | 2) || filter == 1 {
-        match filter {
-            0 => simd::vectors::<_, N, 0>(simd, src, above, out),
-            1 => simd::vectors::<_, N, 1>(simd, src, above, out),
-            _ => simd::vectors::<_, N, 2>(simd, src, above, out),
-        }
+    if matches!(filter, 1 | 2 | 4) || (N == 3 && filter == 0) {
+        #[cfg(target_arch = "aarch64")]
+        simd::row::<_, N>(fearless_simd::Level::baseline().as_neon().unwrap(), filter, src, above, out);
+        #[cfg(target_arch = "wasm32")]
+        simd::row::<_, N>(fearless_simd::WasmSimd128::assume_supported(), filter, src, above, out);
+        #[cfg(target_arch = "x86_64")]
+        fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
+            simd::row::<_, N>(simd, filter, src, above, out)
+        });
         return Some(());
     }
     let pixels = src.as_chunks::<N>().0;
@@ -195,6 +218,8 @@ pub(super) fn avg<const N: usize>(src: &[u8], above: &[u8], out: &mut [u8]) -> b
     return simd::avg::<_, N>(fearless_simd::Level::baseline().as_neon().unwrap(), src, above, out);
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     return simd::avg::<_, N>(fearless_simd::WasmSimd128::assume_supported(), src, above, out);
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    return fearless_simd::dispatch!(fearless_simd::Level::new(), simd => simd::avg::<_, N>(simd, src, above, out));
     #[allow(unreachable_code)]
     {
         let _ = (src, above, out);
@@ -213,6 +238,8 @@ pub(super) fn paeth<const N: usize>(src: &[u8], above: &[u8], out: &mut [u8]) ->
     return simd::paeth::<_, N>(fearless_simd::Level::baseline().as_neon().unwrap(), src, above, out);
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     return simd::paeth::<_, N>(fearless_simd::WasmSimd128::assume_supported(), src, above, out);
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    return fearless_simd::dispatch!(fearless_simd::Level::new(), simd => simd::paeth::<_, N>(simd, src, above, out));
     #[allow(unreachable_code)]
     {
         let _ = (src, above, out);
@@ -224,20 +251,75 @@ pub(super) fn paeth<const N: usize>(src: &[u8], above: &[u8], out: &mut [u8]) ->
     feature = "simd",
     any(
         all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
     )
 ))]
 mod simd {
-    use super::{GROUP, is_zero, opaque};
+    use super::{GROUP, opaque};
     use fearless_simd::{i16x8, prelude::*, u8x16, u16x8, u32x4};
 
-    // None, Sub and Up, four pixels at a time.
+    #[inline(always)]
+    pub fn is_zero<S: Simd>(simd: S, bytes: &[u8]) -> bool {
+        let (chunks, tail) = bytes.as_chunks::<16>();
+        if !chunks.is_empty() {
+            let mut acc = u8x16::splat(simd, 0);
+            for c in chunks {
+                acc |= u8x16::from_slice(simd, c);
+            }
+            #[cfg(target_arch = "wasm32")]
+            let nonzero = core::arch::wasm32::v128_any_true(acc.into());
+            #[cfg(not(target_arch = "wasm32"))]
+            let nonzero = acc.reduce_max() != 0;
+            if nonzero {
+                return false;
+            }
+        }
+        let (words, rest) = tail.as_chunks::<8>();
+        words.iter().fold(0, |v, b| v | u64::from_le_bytes(*b)) == 0 && rest.iter().all(|&b| b == 0)
+    }
+
+    #[inline(always)]
+    pub fn row<S: Simd, const N: usize>(simd: S, filter: u8, src: &[u8], above: &[u8], out: &mut [u8]) {
+        match filter {
+            0 => vectors::<_, N, 0>(simd, src, above, out),
+            1 => vectors::<_, N, 1>(simd, src, above, out),
+            2 => vectors::<_, N, 2>(simd, src, above, out),
+            _ => single_paeth::<_, N>(simd, src, above, out),
+        }
+    }
+
+    // None, Sub and Up, four pixels per vector.
     #[inline(always)]
     pub fn vectors<S: Simd, const N: usize, const FILTER: u8>(simd: S, src: &[u8], above: &[u8], out: &mut [u8]) {
         // Spread RGB to RGBA. An index past the end gives zero.
         let spread = u8x16::from_slice(simd, &[0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255]);
         let alpha = u8x16::from_bytes(u32x4::splat(simd, opaque::<N>()).to_bytes());
         let zero = u8x16::splat(simd, 0);
+        // Up dominates on map tiles. The four vectors have no carry
+        // dependency. Keep all loads within the row, including RGB's last
+        // 12-byte group which shares four bytes with the preceding load.
+        let (src, above, out) = if FILTER == 2 {
+            let n = out.len() / 64;
+            let (input, src) = src.split_at(n * 16 * N);
+            let (up, above) = above.split_at(n * 64);
+            let (dst, out) = out.split_at_mut(n * 64);
+            let last = u8x16::from_slice(simd, &[4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255]);
+            for ((p, a), d) in input.chunks_exact(16 * N).zip(up.as_chunks::<64>().0).zip(dst.as_chunks_mut::<64>().0) {
+                for j in 0..4 {
+                    let off = (j * 4 * N).min(16 * N - 16);
+                    let mut v = u8x16::from_slice(simd, &p[off..off + 16]);
+                    if N == 3 {
+                        v = v.swizzle_dyn_precise(if j == 3 { last } else { spread });
+                    }
+                    v += u8x16::from_slice(simd, &a[j * 16..j * 16 + 16]);
+                    (v | alpha).store_slice(&mut d[j * 16..j * 16 + 16]);
+                }
+            }
+            (src, above, out)
+        } else {
+            (src, above, out)
+        };
         let mut left = zero;
         let mut step = |bytes: &[u8; 16], up: &[u8; 16], out: &mut [u8; 16]| {
             let mut v = u8x16::from_slice(simd, bytes);
@@ -332,7 +414,7 @@ mod simd {
         let mut left = i16x8::splat(simd, 0);
         let mut corner = left;
         for ((out, src), up) in out.chunks_mut(32).zip(src.chunks(8 * N)).zip(above.chunks(32)) {
-            if out.len() == 32 && is_zero(src) && (pack(left) ^ pack(corner)) & !opaque::<N>() == 0 {
+            if out.len() == 32 && is_zero(simd, src) && (pack(left) ^ pack(corner)) & !opaque::<N>() == 0 {
                 left = expand(u32::from_le_bytes(super::copy_above::<N>(up, out)));
                 corner = left;
                 continue;
@@ -417,7 +499,7 @@ mod simd {
             if t % 8 == 0
                 && t >= 8
                 && t + 8 <= width
-                && (0..GROUP).all(|k| is_zero(&rows[k][(t - k) * N..(t - k + 8) * N]))
+                && (0..GROUP).all(|k| is_zero(simd, &rows[k][(t - k) * N..(t - k + 8) * N]))
                 && narrow(left).map(|p| p & mask) == narrow(corner).map(|p| p & mask)
             {
                 let mut last = [0; 4];
@@ -487,6 +569,26 @@ mod simd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_matches_wrapping_add_across_vector_boundaries() {
+        fn check<const N: usize>() {
+            for width in 1..=65 {
+                let src: Vec<_> = (0..width * N).map(|i| (i * 137 + 49) as u8).collect();
+                let above: Vec<_> = (0..width * 4).map(|i| (i * 19 + 237) as u8).collect();
+                let mut out = vec![0; width * 4];
+                row::<N>(2, &src, &above, &mut out).unwrap();
+                for x in 0..width {
+                    for c in 0..4 {
+                        let expected = if c < N { above[x * 4 + c].wrapping_add(src[x * N + c]) } else { 255 };
+                        assert_eq!(out[x * 4 + c], expected, "N={N} width={width} x={x} c={c}");
+                    }
+                }
+            }
+        }
+        check::<3>();
+        check::<4>();
+    }
 
     #[test]
     fn single_and_grouped_paeth_match_scalar() {

@@ -24,7 +24,7 @@ const style = await (await fetch('https://demotiles.maplibre.org/style.json')).j
 const renderer = await MapRenderer.init(style);
 
 const image = await renderer.renderView({ center: [139.767, 35.681], zoom: 5, width: 512, height: 512 });
-const png = await image.toPng(); // or image.toWebp(), image.toJpeg(80); raw RGBA in image.data
+const png = await image.toPng(); // or image.toWebp(), image.toWebp(80), image.toJpeg(80)
 ```
 
 The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2drender/wasm/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2drender/wasm/renderer.wasm'` in Cloudflare Workers (Wrangler). See the [Workers example](https://github.com/MIERUNE/ml2drender/tree/main/examples/cloudflare-workers) for an offline test and a deployment configuration.
@@ -142,18 +142,23 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `sourceFilters` | none | Filters of vector and GeoJSON sources by source ID, evaluated independently of each layer's filter. See [Filtering a source](#filtering-a-source). |
 | `lineBreaking` | `'unicode'` | Where labels may break into lines. `'unicode'` follows the Unicode line breaking algorithm (UAX #14), so a line does not start with a small kana, a long vowel mark or a closing bracket. It also keeps a number with the ideograph after it, as in 3丁目. `'gl-js'` breaks labels where MapLibre GL JS does. Labels can break, and collide, differently between the two. |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
+| `memoryLimit` | `128 * 1024 * 1024` | Wasm only. Maximum linear memory per instance in bytes. Choose an integer from 8 MiB through 2 GiB. The limit rounds down to a multiple of 64 KiB. |
 | `imageDecoder` | `'auto'` | `@ml2drender/wasm` only. Who decodes WebP and JPEG raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG raster tiles and image sources, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, non-RGB `VideoFrame` formats, and images the browser rejects use WASM in every mode. Other elevation tiles (PNG, JPEG, lossy or extended WebP) and sprites always do. |
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
 | `cache.clock` | `performance.now` | Current time in milliseconds, for resource ages and retry delays. It is separate from the `nowMs` of a render. Inject one to test expiration. |
 | `cache.reuseStyle` | `false` without an explicit cache | Wasm only. Reuse up to four compiled styles per instance within an estimated 32 MiB, including exact JSON keys and inline GeoJSON indexes. An explicit cache enables this within its own budget. Set `false` to opt out for a particular renderer. |
 | `cache.shared` | none | Wasm only, with `ttlMs: 0`. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. |
-| `shared.preloadGlyphs(glyphs, { font, codepoints }, pbf)` | | Add characters to a cache from `createCache()` before text needs them. Choose the set yourself, such as those that earlier draws of the area used. Those absent from the PBF count as missing from the font. |
+| `shared.preloadGlyphs(glyphs, { font, codepoints }, pbf, wasm?, memoryLimit?)` | | Add characters to a cache from `createCache()` before text needs them. Pass the same module and memory limit as the renderer. Characters absent from the PBF count as missing from the font. |
 | `cache.reuseSprites` | `true` | Wasm only, with `cache.shared`. Set `false` when the loader serves request-specific images under a fixed sprite URL. |
 | `overlapGlyphs` | `false` | Wasm only. In blocking draws, start glyph requests while slower sources are loading. The browser demo enables this. Progressive `MapSession` views do this automatically. |
 | `localIdeographFontFamily` | `false` (sessions: `'sans-serif'`) | Wasm only. A CSS font family to draw Chinese, Japanese and Korean characters with the device's fonts, as GL JS does by default. Sessions with `loadGlyphs` default to `false`. Pass `false` to always use the style's glyphs. It avoids most glyph requests on such maps, but the picture depends on the device. Hosts without `OffscreenCanvas` keep downloading. |
 | `localIdeographLang` | page or browser language | Language tag for regional shapes of those characters, such as `'ja'`. |
 | `loadGlyphs` | none | Wasm only. `(requests, signal)` receives the missing characters of a draw as `{ font, codepoints }[]` and returns one glyph PBF (or `null`) for each, in the same order. Without it, glyphs come from `loadResource` in ranges of 256 characters. |
 | `cache.tiles` | `'lru'` | After overlapping draws finish, keep the tile cache (`'lru'`), retain at most one overzoom parent per vector source (`'parent'`), or release all tiles (`'none'`). The last two modes release buckets and keep TileJSON, sprites and glyphs until expiration. At zero TTL, only explicitly shared glyphs and sprite sheets can survive the last render among downloaded resources. |
+
+The Rust decoders for [PNG](crates/png/docs/README.md#decoding-and-limits) and [WebP](crates/webp/README.md) accept still images up to 4,194,304 pixels each (for example, 2048 × 2048). This limit also applies to sprite sheets. Browser decoding follows the `imageDecoder` option above.
+
+Set the limit at initialization, for example `MapRenderer.init(style, { wasm, memoryLimit: 96 * 1024 * 1024 })`. The same option works with `createMapSession`. Live input buffers together can use up to half the limit. A single RGBA frame including margins must also fit in half the limit. Styles, caches and simultaneous renders share the instance's memory. Leave additional room for JavaScript, downloaded resources and other instances. See [Wasm memory limits](crates/wasm/README.md) for the host API and error handling.
 
 Create one cache per group of short-lived renderers that can safely reuse the same base styles and receive identical glyph and sprite bytes for a URL. Separate groups when credentials, data versions or virtual resources differ. The loader still owns I/O and response caching.
 
@@ -188,7 +193,7 @@ Concurrent requests for the same URL on one renderer share a download. Pass the 
 
 Try `overlapGlyphs: true` if a vector tile often arrives before a slower source such as hillshade. A custom `loadGlyphs` runs once all tiles with labels have arrived. While that batch is in flight, a TileJSON response can [start dependent tile requests](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#tilejson-arriving-during-a-custom-glyph-batch). It has no effect when the host returns all tiles in one response. For range URLs, a draw temporarily retains up to 32 MiB of early glyph responses (1 MiB with zero TTL) for additional characters in the same ranges. It releases them before drawing. For reuse across draws rely on the browser's HTTP cache or cache inside `loadResource`.
 
-Renderers with `cache.ttlMs: 0` share one WASM instance per module, and WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. With `overlapGlyphs`, a tile drawing alone on its renderer can paint layers below labels while it waits for glyph ranges or a custom glyph batch. This also works with a positive TTL. [One tile per instance](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#one-waiting-output-per-wasm-instance) can hold up to 4 MiB of painted pixels. `renderTile` still returns one complete image. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
+Renderers with `cache.ttlMs: 0` share one WASM instance per module and effective memory limit. WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. With `overlapGlyphs`, a tile drawing alone on its renderer can paint layers below labels while it waits for glyph ranges or a custom glyph batch. This also works with a positive TTL. [One tile per instance](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#one-waiting-output-per-wasm-instance) can hold up to 4 MiB of painted pixels. `renderTile` still returns one complete image. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
 
 ```ts
 import pLimit from 'p-limit';
@@ -826,20 +831,22 @@ For a static file, `renderEncoded(target, format, options?)` accepts the same ti
 
 ```ts
 const png = await renderer.renderEncoded({ z: 5, x: 28, y: 12 }, 'png');
+const webp = await renderer.renderEncoded({ z: 5, x: 28, y: 12 }, { webp: 80 });
 const jpeg = await renderer.renderEncoded({ bbox: [139, 35, 140, 36], size: 1024 }, { jpeg: 85 });
 ```
 
-The available formats are `'png'`, `'webp'` and `{ jpeg: quality }`. Use the image methods below when you need attribution entries, editable pixels or multiple formats from a single draw.
+The available formats are `'png'`, `'webp'`, `{ webp: 80 }` and `{ jpeg: quality }`. Use the image methods below when you need attribution entries, editable pixels or multiple formats from a single draw.
 
 A `RenderedImage` has:
 
 - `width` and `height`.
 - `data`: row-major RGBA pixels in a `Uint8ClampedArray`.
 - `attributions` holds individual `{ source, html }` entries for this image. A session overlay also supplies its `scope`.
-- `toPng()` and `toWebp()`: a promise of a lossless PNG or WebP, encoded inside WASM (on the thread pool in `@ml2drender/node`). For vector maps WebP is about half the size of PNG.
+- `toPng()` and `toWebp()` return a lossless PNG or WebP (VP8L). Both preserve RGB values even in fully transparent pixels. Opaque PNGs use RGB.
+- `toWebp(quality)` returns a lossy WebP (VP8) with exact alpha. The encoder rounds and clamps finite quality values to 0–100. Even `toWebp(100)` subsamples color, so use `toWebp()` or `toPng()` for elevation data.
 - `toJpeg(quality)`: a promise of a JPEG. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
 
-Don't modify `data` until an encoder's promise resolves.
+Encoding runs inside WASM or on the thread pool in `@ml2drender/node`. Don't modify `data` until an encoder's promise resolves.
 
 ### Source attribution
 
@@ -1171,8 +1178,8 @@ The renderer uses the Cargo package name `ml2drender`. Its CLI and host bindings
 ```text
 crates/core/               rendering engine (sans-IO)
 crates/projection/         PROJJSON parsing and coordinate transforms (ml2d-projection)
-crates/png/                PNG codec for RGBA8 images (ml2d-png)
-crates/webp/               lossless WebP codec for RGBA8 images (ml2d-webp)
+crates/png/                PNG codec for RGBA8 maps (ml2d-png)
+crates/webp/               lossy and lossless WebP codec for RGBA8 maps (ml2d-webp)
 crates/wasm/               C ABI for WebAssembly
 crates/napi/               Node-API addon
 crates/python/             Python extension

@@ -61,9 +61,9 @@ const download = (url: string, file: string) => new Promise<void>((resolve, reje
 
 // Time spent in Wasm, stretched by the CPU factor.
 let cpuFactor = 1, wasmMs = 0, nested = false;
-const instantiate = WebAssembly.instantiate.bind(WebAssembly) as (m: WebAssembly.Module) => Promise<WebAssembly.Instance>;
-(WebAssembly as { instantiate: unknown }).instantiate = async (module: WebAssembly.Module) => {
-  const { exports } = await instantiate(module);
+const instantiate = WebAssembly.instantiate.bind(WebAssembly) as (m: WebAssembly.Module, imports?: WebAssembly.Imports) => Promise<WebAssembly.Instance>;
+(WebAssembly as { instantiate: unknown }).instantiate = async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+  const { exports } = await instantiate(module, imports);
   return { exports: Object.fromEntries(Object.entries(exports).map(([name, value]) => [name, typeof value !== 'function' ? value : (...args: unknown[]) => {
     if (nested) return value(...args);
     nested = true;

@@ -273,8 +273,8 @@ console.log('ok: overlapping zero TTL renders share a core');
   let trapped = false;
   const cleanup: string[] = [];
   try {
-    WebAssembly.instantiate = (async (module: WebAssembly.Module) => {
-      const { exports } = await instantiate(module);
+    WebAssembly.instantiate = (async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+      const { exports } = await instantiate(module, imports);
       const api = exports as Record<string, (...args: number[]) => number>;
       return { exports: {
         ...exports,
@@ -307,8 +307,8 @@ console.log('ok: overlapping zero TTL renders share a core');
   const keepCalls: Record<string, number[]> = {};
   let current = '';
   try {
-    WebAssembly.instantiate = (async (module: WebAssembly.Module) => {
-      const { exports } = await instantiate(module);
+    WebAssembly.instantiate = (async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+      const { exports } = await instantiate(module, imports);
       const api = exports as Record<string, (...args: number[]) => number>;
       return { exports: {
         ...exports,

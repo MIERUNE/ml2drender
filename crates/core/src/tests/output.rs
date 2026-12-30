@@ -285,6 +285,41 @@ fn webp_roundtrip_is_lossless() {
 }
 
 #[test]
+fn map_codecs_preserve_elevation_bytes_and_alpha() {
+    for alpha in [0, 83, 255] {
+        let rgba = [[128, 7, 255, alpha], [127, 255, 1, 255]].repeat(33).into_flattened();
+        let png = encode_png(&rgba, 33, 2).unwrap();
+        let webp = encode_webp(&rgba, 33, 2).unwrap();
+        assert_eq!(png[25], if alpha == 255 { 2 } else { 6 });
+        assert_eq!(&webp[12..16], b"VP8L");
+        for bytes in [png, webp] {
+            let decoded = image::Image::decode(&bytes).unwrap();
+            assert_eq!((decoded.w, decoded.h), (33, 2));
+            assert_eq!(decoded.data, rgba);
+            assert!(image::Texture::decode_tile(&bytes).is_some());
+        }
+    }
+}
+
+#[test]
+fn lossy_webp_quality_and_exact_alpha() {
+    let rgba: Vec<_> = (0..33 * 17).flat_map(|i| [i as u8, (i / 2) as u8, 17, (i * 7) as u8]).collect();
+    let coarse = encode_webp_lossy(&rgba, 33, 17, 0).unwrap();
+    let fine = encode_webp_lossy(&rgba, 33, 17, 100).unwrap();
+    assert_ne!(coarse, fine);
+    for bytes in [coarse, fine] {
+        assert_eq!(&bytes[12..16], b"VP8X");
+        let decoded = image::Image::decode(&bytes).unwrap();
+        assert_eq!((decoded.w, decoded.h), (33, 17));
+        assert!(decoded.data.iter().skip(3).step_by(4).eq(rgba.iter().skip(3).step_by(4)));
+        assert!(image::Texture::decode_tile(&bytes).is_some());
+    }
+    assert!(matches!(encode_webp_lossy(&rgba, 33, 17, 101), Err(Error::ImageEncoding(_))));
+    assert!(matches!(encode_webp_lossy(&[], u32::MAX, u32::MAX, 50), Err(Error::ImageEncoding(_))));
+    assert!(matches!(encode_webp(&[], u32::MAX, u32::MAX), Err(Error::ImageEncoding(_))));
+}
+
+#[test]
 fn jpeg_flattens_over_black() {
     // Opaque white beside transparent white: the second decodes as black.
     let rgba = [[255u8, 255, 255, 255]; 8].into_iter().chain([[255, 255, 255, 0]; 8]).flatten().collect::<Vec<_>>();

@@ -1,4 +1,5 @@
 // Compare the JSON returned by two detached feature indexes before the host parses it.
+import { createWasmMemory } from '../../packages/ml2drender/src/wasm-memory.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { median } from '../../scripts/bench-report.ts';
@@ -17,12 +18,14 @@ const style = {
 function input(w, json) {
   const bytes = Buffer.from(JSON.stringify(json));
   const ptr = w.alloc(bytes.length);
+  if (!ptr) throw new RangeError('Cannot allocate Wasm input');
   new Uint8Array(w.memory.buffer, ptr, bytes.length).set(bytes);
   return [ptr, bytes.length];
 }
 
 const indexes = paths.map(path => {
-  const w = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path))).exports;
+  const module = new WebAssembly.Module(readFileSync(path));
+  const w = new WebAssembly.Instance(module, { env: { memory: createWasmMemory(module) } }).exports;
   const data = input(w, style);
   const renderer = w.renderer_new(...data, 0, 0, 0, 0, 512, 512, 1, 0, 0);
   w.dealloc(...data);

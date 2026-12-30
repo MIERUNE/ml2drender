@@ -14,11 +14,11 @@ impl Image {
     pub fn decode(bytes: &[u8]) -> Option<Image> {
         if bytes.starts_with(b"\x89PNG") {
             let image = decode_png(bytes)?;
-            Some(Image { w: image.width as usize, h: image.height as usize, data: image.pixels.into_flattened() })
+            Some(Image { w: image.width as usize, h: image.height as usize, data: image.rgba.into_flattened() })
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             decode_jpeg(bytes)
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            let image = decode_webp(bytes)?;
+            let image = ml2d_webp::decode_rgba8(bytes)?;
             Some(Image { w: image.width, h: image.height, data: image.pixels.into_flattened() })
         } else {
             None
@@ -89,47 +89,10 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Image> {
     Some(Image { w, h, data })
 }
 
-// DEMs need the original channel values. Only the texture path below
-// premultiplies, after both decoders have produced straight RGBA.
-fn decode_webp(bytes: &[u8]) -> Option<ml2d_webp::DecodedImage> {
-    if let Some(image) = ml2d_webp::decode_rgba8(bytes) {
-        return Some(image);
-    }
-    // Retain support for lossy and extended WebP and larger images.
-    let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    let (w, h) = dec.dimensions();
-    let (width, height) = (w as usize, h as usize);
-    let n = width.checked_mul(height)?;
-    let len = dec.output_buffer_size()?;
-    if n == 0 || len != n.checked_mul(if dec.has_alpha() { 4 } else { 3 })? {
-        return None;
-    }
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(n).ok()?;
-    pixels.resize(n, [0; 4]);
-    dec.read_image(&mut pixels.as_flattened_mut()[..len]).ok()?;
-    if !dec.has_alpha() {
-        for i in (0..n).rev() {
-            let rgb = &pixels.as_flattened()[3 * i..][..3];
-            pixels[i] = [rgb[0], rgb[1], rgb[2], 255];
-        }
-    }
-    Some(ml2d_webp::DecodedImage { width, height, pixels })
-}
-
-fn decode_png(bytes: &[u8]) -> Option<ml2d_png::Image> {
-    // DEFLATE shrinks data to 1/1032 at best and a pixel takes at least one bit.
-    // A header that claims more pixels than that is damaged.
-    // The host decides which images to load. Limit only the pixels and the
-    // time spent on empty blocks.
-    let limits = ml2d_png::DecodeLimits {
-        max_pixels: bytes.len().saturating_mul(1032 * 8),
-        max_input_bytes: usize::MAX,
-        max_idat_chunks: usize::MAX,
-        max_memory_bytes: usize::MAX,
-        ..Default::default()
-    };
-    ml2d_png::decode_rgba8_with_limits(bytes, limits).ok()
+// DEMs need straight RGBA, including RGB beneath zero alpha. Premultiply only
+// when uploading the decoded pixels to a texture.
+fn decode_png(bytes: &[u8]) -> Option<ml2d_png::Image<[u8; 4]>> {
+    ml2d_png::decode_pixels(bytes, ml2d_png::DecodeLimits::default()).ok()
 }
 
 /// Straight RGBA8 decoded by the host, borrowed while a resource is delivered.
@@ -181,7 +144,7 @@ impl Texture {
     /// Decode a raster tile directly into its first mip level when possible.
     pub(crate) fn decode_tile(bytes: &[u8]) -> Option<Self> {
         let img = if bytes.starts_with(b"\x89PNG") {
-            let ml2d_png::Image { width, height, pixels: mut px } = decode_png(bytes)?;
+            let ml2d_png::Image { width, height, rgba: mut px } = decode_png(bytes)?;
             let opaque = premultiply_in_place(&mut px);
             return Some(Self::from_level_opaque(Level { w: width as usize, h: height as usize, px }, true, opaque));
         } else if bytes.starts_with(&[0xff, 0xd8]) {
@@ -202,7 +165,7 @@ impl Texture {
             dec.decode_into(px.as_flattened_mut()).ok()?;
             return Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, true, true));
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            let ml2d_webp::DecodedImage { width: w, height: h, pixels: mut px } = decode_webp(bytes)?;
+            let ml2d_webp::DecodedImage { width: w, height: h, pixels: mut px } = ml2d_webp::decode_rgba8(bytes)?;
             let opaque = premultiply_in_place(&mut px);
             return Some(Self::from_level_opaque(Level { w, h, px }, true, opaque));
         } else {
@@ -492,7 +455,9 @@ mod tests {
         let mut rgba_alpha = rgba.clone();
         rgba_alpha[3] = 128;
         let webp_alpha = crate::encode_webp(&rgba_alpha, 5, 3).unwrap();
-        for bytes in [jpg, webp_opaque, webp_alpha] {
+        let lossy = crate::encode_webp_lossy(&rgba, 5, 3, 75).unwrap();
+        let lossy_alpha = crate::encode_webp_lossy(&rgba_alpha, 5, 3, 75).unwrap();
+        for bytes in [jpg, webp_opaque, webp_alpha, lossy, lossy_alpha] {
             let expected = Texture::new(&Image::decode(&bytes).unwrap(), true);
             let actual = Texture::decode_tile(&bytes).unwrap();
             assert_eq!(expected.is_opaque(), actual.is_opaque());
@@ -561,10 +526,10 @@ mod tests {
     }
 
     #[test]
-    fn lossy_webp_falls_back_to_the_general_decoder() {
+    fn lossy_webp_decodes_directly_into_a_tile() {
         // Solid 4x4 RGB (127, 0, 0) encoded with cwebp in lossy mode.
         let bytes = include_bytes!("../tests/solid-lossy.webp");
-        assert!(ml2d_webp::decode_rgba8(bytes).is_none());
+        assert!(ml2d_webp::decode_rgba8(bytes).is_some());
         let img = Image::decode(bytes).unwrap();
         assert_eq!((img.w, img.h), (4, 4));
         let tex = Texture::decode_tile(bytes).unwrap();

@@ -13,7 +13,7 @@ fn baseline(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn decode(bytes: &[u8]) -> Vec<u8> {
-    ml2d_webp::decode_rgba8(bytes).expect("expected a supported VP8L tile").pixels.into_flattened()
+    ml2d_webp::decode_rgba8(bytes).expect("expected a supported WebP tile").pixels.into_flattened()
 }
 
 fn main() -> std::io::Result<()> {

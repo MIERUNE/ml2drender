@@ -36,7 +36,7 @@ pub(super) fn read(
             total = bytes.and_then(|n| total.checked_add(n)).ok_or(Error::TooLarge)?;
         }
     }
-    if total > isize::MAX as usize - SLACK - 1 {
+    if total > budget.scanlines || total > isize::MAX as usize - SLACK - 1 {
         return Err(Error::TooLarge);
     }
     let mut buf = budget.buffer(total + 1 + SLACK)?;
