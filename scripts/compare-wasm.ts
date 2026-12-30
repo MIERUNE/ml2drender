@@ -150,10 +150,19 @@ function projected(renderers: MapRenderer[], label: string): Camera[] {
   return renderers.map((r) => r.projected({projjson, tileMatrixSet}));
 }
 
+// This compares output, not memory use. Some of the added views need more than the default limit
+// after others. Builds from before `memoryLimit` own their memory and reject the option.
+const memoryLimit = (wasm: WebAssembly.Module) =>
+  WebAssembly.Module.imports(wasm).some((i) => i.kind === 'memory') ? 512 << 20 : undefined;
+
+// A trap is a bug even when both builds have it. The renderer then rejects later frames with the trap as the cause.
+const trapped = (r: PromiseSettledResult<unknown>) =>
+  r.status === 'rejected' && [r.reason, r.reason?.cause].some((e) => e instanceof WebAssembly.RuntimeError);
+
 async function compare({modules, fixtures, allowDiff}: Setup, id: string): Promise<Result> {
   const result = noResult();
   const withRenderers = async (style: object, use: (renderers: MapRenderer[]) => Promise<void>) => {
-    const renderers = await Promise.all(modules.map((wasm) => MapRenderer.init(structuredClone(style) as never, {wasm})));
+    const renderers = await Promise.all(modules.map((wasm) => MapRenderer.init(structuredClone(style) as never, {wasm, memoryLimit: memoryLimit(wasm)})));
     try {
       await use(renderers);
     } finally {
@@ -168,7 +177,7 @@ async function compare({modules, fixtures, allowDiff}: Setup, id: string): Promi
       const [a, b] = await Promise.allSettled(cameras.map((c) => c.renderView(view, options)));
       if (a.status === 'rejected' || b.status === 'rejected') {
         const [x, y] = [a, b].map((r) => r.status === 'rejected' ? String(r.reason?.message ?? r.reason) : 'drawn');
-        if (optional && x === y) {
+        if (optional && x === y && !trapped(a) && !trapped(b)) {
           result.unsupported[x] = (result.unsupported[x] ?? 0) + 1;
         } else {
           result.failures++;
