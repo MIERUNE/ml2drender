@@ -1,4 +1,4 @@
-//! musl's `atanf`, `atan2f`, `sinf` and `cosf` (which wasm32's std compiles in from
+//! musl's `atanf`, `sinf` and `cosf` (which wasm32's std compiles in from
 //! compiler_builtins) for four lanes at once. Every branch is computed with the same
 //! operations in the same order as the scalar function, and each lane picks its own branch, so
 //! every lane is bit for bit what the scalar function returns. Lanes `sin_cos` does not reduce
@@ -24,8 +24,6 @@ use super::v128::*;
 const ATAN_HI: [f32; 4] = [4.6364760399e-01, 7.8539812565e-01, 9.8279368877e-01, 1.5707962513e+00];
 const ATAN_LO: [f32; 4] = [5.0121582440e-09, 3.7748947079e-08, 3.4473217170e-08, 7.5497894159e-08];
 const A_T: [f32; 5] = [3.3333328366e-01, -1.9999158382e-01, 1.4253635705e-01, -1.0648017377e-01, 6.1687607318e-02];
-const PI: f32 = 3.1415927410e+00;
-const PI_LO: f32 = -8.7422776573e-08;
 // k_sinf / k_cosf.
 const S: [f64; 4] =
     [-0.166666666416265235595, 0.0083333293858894631756, -0.000198393348360966317347, 0.0000027183114939898219064];
@@ -41,19 +39,13 @@ pub struct L4 {
     two: v128,
     three_halves: v128,
     minus_one: v128,
-    zero: v128,
     four: v128,
     far: v128,
     hi: [v128; 4],
     lo: [v128; 4],
     at: [v128; 5],
     atan_huge: v128,
-    pi: v128,
-    pi_lo: v128,
-    half_pi: v128,
-    quarter_pi: v128,
-    three_quarter_pi: v128,
-    u: [v128; 12],
+    u: [v128; 10],
     s: [v128; 4],
     c: [v128; 4],
     one64: v128,
@@ -79,18 +71,12 @@ impl L4 {
             two: f(2.0),
             three_halves: f(1.5),
             minus_one: f(-1.0),
-            zero: f(0.0),
             four: i32x4_splat(hoist(4)),
             far: u(0x40e2_31d5),
             hi: ATAN_HI.map(f),
             lo: ATAN_LO.map(f),
             at: A_T.map(f),
             atan_huge: f(ATAN_HI[3] + f32::from_bits(0x0380_0000)),
-            pi: f(PI),
-            pi_lo: f(PI_LO),
-            half_pi: f(PI / 2.),
-            quarter_pi: f(PI / 4.),
-            three_quarter_pi: f(3. * PI / 4.),
             u: [
                 0x3980_0000, // 0: 2^-12
                 0x3ee0_0000, // 1: 0.4375
@@ -98,12 +84,10 @@ impl L4 {
                 0x3f98_0000, // 3: 19/16
                 0x401c_0000, // 4: 2.4375
                 0x4c80_0000, // 5: 2^26
-                26 << 23,    // 6
-                0x7f80_0000, // 7: ∞
-                0x3f49_0fda, // 8: π/4
-                0x4016_cbe3, // 9: 3π/4
-                0x407b_53d1, // 10: 5π/4
-                0x40af_eddf, // 11: 7π/4
+                0x3f49_0fda, // 6: π/4
+                0x4016_cbe3, // 7: 3π/4
+                0x407b_53d1, // 8: 5π/4
+                0x40af_eddf, // 9: 7π/4
             ]
             .map(u),
             s: S.map(d),
@@ -159,31 +143,6 @@ impl L4 {
         v128_bitselect(v128_bitselect(x, v128_xor(self.atan_huge, sign), nan), r, huge)
     }
 
-    /// `atan2f(y, x)`.
-    #[inline]
-    pub fn atan2(&self, y: v128, x: v128) -> v128 {
-        let (ix, iy) = (v128_and(x, self.abs), v128_and(y, self.abs));
-        let (sx, sy) = (i32x4_shr(x, 31), i32x4_shr(y, 31));
-        let ysign = v128_and(y, self.sign);
-        let pm = |p: v128| v128_xor(p, ysign);
-        // The general case: z = atan(|y/x|), or 0 if |y/x| < 2^-26 and x < 0.
-        let q = self.atan(f32x4_abs(f32x4_div(y, x)));
-        let z = v128_bitselect(self.zero, q, v128_and(sx, u32x4_lt(i32x4_add(iy, self.u[6]), ix)));
-        let zl = f32x4_sub(z, self.pi_lo);
-        let r = v128_bitselect(v128_bitselect(f32x4_sub(zl, self.pi), f32x4_sub(self.pi, zl), sy), pm(z), sx);
-        // Earlier branches of the scalar function win: applied from the last to the first.
-        let yinf = i32x4_eq(iy, self.u[7]);
-        let r = v128_bitselect(pm(self.half_pi), r, v128_or(u32x4_lt(i32x4_add(ix, self.u[6]), iy), yinf));
-        let both = v128_bitselect(pm(self.three_quarter_pi), pm(self.quarter_pi), sx);
-        let xinf_only = v128_bitselect(pm(self.pi), pm(self.zero), sx);
-        let r = v128_bitselect(v128_bitselect(both, xinf_only, yinf), r, i32x4_eq(ix, self.u[7]));
-        let r = v128_bitselect(pm(self.half_pi), r, i32x4_eq(ix, self.zero));
-        let r = v128_bitselect(v128_bitselect(pm(self.pi), y, sx), r, i32x4_eq(iy, self.zero));
-        let x_one = i32x4_eq(x, self.one);
-        let r = if v128_any_true(x_one) { v128_bitselect(self.atan(y), r, x_one) } else { r };
-        v128_bitselect(f32x4_add(x, y), r, v128_or(f32x4_ne(x, x), f32x4_ne(y, y)))
-    }
-
     /// `(sinf(x), cosf(x))`. Both share musl's reduction: for |x| <= 9π/4 the reduced argument is
     /// y = x - copysign(k π/2, x) with k = 0..=4 (`S{k}_PIO2` / `C{k}_PIO2`); where the scalar
     /// functions negate y the kernel's parity turns that into a sign of the result
@@ -194,7 +153,7 @@ impl L4 {
         let neg = i32x4_shr(x, 31);
         // k = how many of π/4, 3π/4, 5π/4, 7π/4 |x| exceeds: 4 plus one -1 mask per bound not exceeded.
         let le = |b: usize| u32x4_le(ix, self.u[b]);
-        let k = i32x4_add(i32x4_add(i32x4_add(i32x4_add(self.four, le(8)), le(9)), le(10)), le(11));
+        let k = i32x4_add(i32x4_add(i32x4_add(i32x4_add(self.four, le(6)), le(7)), le(8)), le(9));
         let half = |lo: bool| {
             let x64 = if lo {
                 f64x2_promote_low_f32x4(x)

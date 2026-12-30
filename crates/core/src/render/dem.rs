@@ -499,6 +499,7 @@ mod simd {
         half: v128,
         two: v128,
         zero: v128,
+        sign: v128,
         dlat: v128,
         lat1: v128,
         rad: v128,
@@ -508,8 +509,11 @@ mod simd {
         q: v128,
         q2: v128,
         azimuth: v128,
+        pi: v128,
         inv_pi: v128,
         half_pi: v128,
+        /// Degree-15 Estrin minimax odd polynomial for `atan(t)` on `[0, 1]` (max error < 2e-7 rad).
+        atan_c: [v128; 8],
         k: v128,
         /// `((base^slope - 1) / base_max) * max` unless the exaggeration is 0.5.
         pow: Option<(f32, f32, f32)>,
@@ -536,6 +540,7 @@ mod simd {
                 half: f(0.5),
                 two: f(2.0),
                 zero: f(0.0),
+                sign: u32x4_splat(hoist(0x8000_0000)),
                 dlat: f(lat0 - lat1),
                 lat1: f(lat1),
                 rad: f(PI / 180.0),
@@ -545,8 +550,20 @@ mod simd {
                 q: f(0.625),
                 q2: f(0.625 * 0.625),
                 azimuth: f(p.azimuth),
+                pi: f(PI),
                 inv_pi: f(1.0 / PI),
                 half_pi: f(PI / 2.0),
+                atan_c: [
+                    9.999_999e-1,
+                    -3.333_181e-1,
+                    1.996_696_1e-1,
+                    -1.400_329e-1,
+                    9.868_865_5e-2,
+                    -5.882_975_5e-2,
+                    2.378_052e-2,
+                    -4.559_792e-3,
+                ]
+                .map(f),
                 k: f((intensity * 2.0).clamp(0.0, 1.0)),
                 pow: (intensity != 0.5).then_some((p.base, p.base_max, max)),
                 accent: p.accent.map(f),
@@ -554,6 +571,31 @@ mod simd {
                 diff: std::array::from_fn(|k| f(hi0[k] - sh0[k])),
                 cache: core::cell::Cell::new(None),
             }
+        }
+
+        /// Fast octant-reduced `atan2(y, x)` for finite `x != 0` (max error < 2e-7 rad).
+        #[inline]
+        fn fast_atan2(&self, y: v128, x: v128) -> v128 {
+            let ax = f32x4_abs(x);
+            let ay = f32x4_abs(y);
+            let swap = f32x4_gt(ay, ax);
+            let mn = v128_bitselect(ax, ay, swap);
+            let mx = v128_bitselect(ay, ax, swap);
+            let t = f32x4_div(mn, mx);
+            let t2 = f32x4_mul(t, t);
+            let t4 = f32x4_mul(t2, t2);
+            let t8 = f32x4_mul(t4, t4);
+            let c = &self.atan_c;
+            let p01 = f32x4_add(c[0], f32x4_mul(t2, c[1]));
+            let p23 = f32x4_add(c[2], f32x4_mul(t2, c[3]));
+            let p45 = f32x4_add(c[4], f32x4_mul(t2, c[5]));
+            let p67 = f32x4_add(c[6], f32x4_mul(t2, c[7]));
+            let p03 = f32x4_add(p01, f32x4_mul(t4, p23));
+            let p47 = f32x4_add(p45, f32x4_mul(t4, p67));
+            let mut a = f32x4_mul(t, f32x4_add(p03, f32x4_mul(t8, p47)));
+            a = v128_bitselect(f32x4_sub(self.half_pi, a), a, swap);
+            a = v128_bitselect(f32x4_sub(self.pi, a), a, f32x4_lt(x, self.zero));
+            v128_xor(a, v128_and(y, self.sign))
         }
 
         /// The pre-resolved slopes `level` at tile fractions `v`, shaded.
@@ -639,7 +681,7 @@ mod simd {
                 }
             };
             let aspect = v128_bitselect(
-                self.l.atan2(d[1], f32x4_neg(d[0])),
+                self.fast_atan2(d[1], f32x4_neg(d[0])),
                 v128_bitselect(self.half_pi, f32x4_neg(self.half_pi), f32x4_gt(d[1], self.zero)),
                 f32x4_ne(d[0], self.zero),
             );
@@ -817,13 +859,23 @@ pub fn draw_color_relief_tile(
         let op_over_255 = f(ramp.opacity / 255.0);
         let stops = &ramp.elevations;
         let n_stops = stops.len();
-        let n_f = f(n_stops as f32);
-        let inv_n = f(1.0 / n_stops as f32);
-        let half = f(0.5);
-        // Pre-splat each stop's premultiplied color in [0..255] so uniform-interval 4-pixel
-        // blocks stay completely in SIMD without scalar extraction or binary search.
-        let stop_colors: Vec<[v128; 4]> = ramp.colors.iter().map(|c| std::array::from_fn(|i| f(c[i] as f32))).collect();
-        let stop_scaled: Vec<[v128; 4]> = stop_colors.iter().map(|c| c.map(|v| f32x4_mul(v, op_over_255))).collect();
+        // Pre-splat each stop's scaled premultiplied color and per-interval bounds/reciprocals so
+        // uniform-interval 4-pixel blocks stay in SIMD without division or scalar extraction.
+        let stop_scaled: Vec<[v128; 4]> =
+            ramp.colors.iter().map(|c| std::array::from_fn(|i| f(c[i] as f32 * (ramp.opacity / 255.0)))).collect();
+        let stop_diffs: Vec<[v128; 4]> = (0..n_stops - 1)
+            .map(|idx| {
+                let a = ramp.colors[idx];
+                let b = ramp.colors[idx + 1];
+                std::array::from_fn(|i| f((b[i] as f32 - a[i] as f32) * (ramp.opacity / 255.0)))
+            })
+            .collect();
+        let stop_bounds: Vec<Option<(v128, v128, v128)>> = (0..n_stops - 1)
+            .map(|idx| {
+                let (a, b) = (stops[idx], stops[idx + 1]);
+                (a < b).then(|| (f(a), f(b), f(1.0 / (b - a))))
+            })
+            .collect();
         let stop_uniform: Vec<Option<[u8; 4]>> =
             ramp.colors.iter().map(|c| raster::opaque_pixel(c.map(|b| b as f32 / 255.0 * ramp.opacity))).collect();
         let lo0 = f(stops[0]);
@@ -850,12 +902,8 @@ pub fn draw_color_relief_tile(
             // `last` first, then lane 0's interval).
             let mut interval = last;
             let in_interval = |idx: usize| -> Option<(v128, v128)> {
-                let (a, b) = (stops[idx], stops[idx + 1]);
-                if !(a < b) {
-                    return None;
-                }
-                let (av, bv) = (f32x4_splat(a), f32x4_splat(b));
-                u32x4_all_true(v128_and(f32x4_ge(el, av), f32x4_lt(el, bv))).then_some((av, f32x4_splat(b - a)))
+                let (av, bv, inv_span) = stop_bounds[idx]?;
+                u32x4_all_true(v128_and(f32x4_ge(el, av), f32x4_lt(el, bv))).then_some((av, inv_span))
             };
             let hit = in_interval(interval).or_else(|| {
                 let e0 = f32x4_extract_lane::<0>(el);
@@ -871,19 +919,12 @@ pub fn draw_color_relief_tile(
                 interval = l;
                 in_interval(l)
             });
-            if let Some((el_l, span)) = hit {
+            if let Some((el_l, inv_span)) = hit {
                 last = interval;
-                // Match `ColorRamp::lookup` rounding: `t = ((l + (el - el_l) / span + 0.5) / n) * n - 0.5`.
-                let l_f = f32x4_splat(interval as f32);
-                let x = f32x4_mul(f32x4_add(f32x4_add(l_f, f32x4_div(f32x4_sub(el, el_l), span)), half), inv_n);
-                let t = f32x4_sub(f32x4_mul(x, n_f), half);
-                let frac = f32x4_pmax(k.zero, f32x4_sub(t, l_f));
-                let inv_f = f32x4_sub(k.one, frac);
-                let a = &stop_colors[interval];
-                let b = &stop_colors[interval + 1];
-                let c = std::array::from_fn(|i| {
-                    f32x4_mul(f32x4_add(f32x4_mul(a[i], inv_f), f32x4_mul(b[i], frac)), op_over_255)
-                });
+                let frac = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(el, el_l), inv_span), k.zero), k.one);
+                let a = &stop_scaled[interval];
+                let d = &stop_diffs[interval];
+                let c = std::array::from_fn(|i| f32x4_add(a[i], f32x4_mul(d[i], frac)));
                 return x4::Shaded { c, draw: k.all_ones, uniform: None };
             }
             // Mixed stops across the 4 lanes: fall back to per-lane lookup.

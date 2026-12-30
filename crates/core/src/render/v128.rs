@@ -104,6 +104,11 @@ mod imp {
         unsafe { from_u32(vld1q_u32(arr.as_ptr())) }
     }
     #[inline(always)]
+    pub(crate) fn u64x2(a: u64, b: u64) -> v128 {
+        let arr = [a, b];
+        unsafe { from_u32(vreinterpretq_u32_u64(vld1q_u64(arr.as_ptr()))) }
+    }
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn i16x8(a: i16, b: i16, c: i16, d: i16, e: i16, f: i16, g: i16, h: i16) -> v128 {
         let arr = [a, b, c, d, e, f, g, h];
@@ -243,27 +248,35 @@ mod imp {
         a: v128,
         b: v128,
     ) -> v128 {
-        let idx = [
-            (L0 * 4) as u8,
-            (L0 * 4 + 1) as u8,
-            (L0 * 4 + 2) as u8,
-            (L0 * 4 + 3) as u8,
-            (L1 * 4) as u8,
-            (L1 * 4 + 1) as u8,
-            (L1 * 4 + 2) as u8,
-            (L1 * 4 + 3) as u8,
-            (L2 * 4) as u8,
-            (L2 * 4 + 1) as u8,
-            (L2 * 4 + 2) as u8,
-            (L2 * 4 + 3) as u8,
-            (L3 * 4) as u8,
-            (L3 * 4 + 1) as u8,
-            (L3 * 4 + 2) as u8,
-            (L3 * 4 + 3) as u8,
-        ];
-        unsafe {
-            let pair = uint8x16x2_t(as_u8(a), as_u8(b));
-            from_u8(vqtbl2q_u8(pair, vld1q_u8(idx.as_ptr())))
+        match (L0, L1, L2, L3) {
+            (0, 1, 4, 5) => unsafe { from_u32(vcombine_u32(vget_low_u32(as_u32(a)), vget_low_u32(as_u32(b)))) },
+            (0, 2, 4, 6) => unsafe { from_u32(vuzp1q_u32(as_u32(a), as_u32(b))) },
+            (1, 3, 5, 7) => unsafe { from_u32(vuzp2q_u32(as_u32(a), as_u32(b))) },
+            (2, 3, 2, 3) => unsafe { from_u32(vcombine_u32(vget_high_u32(as_u32(a)), vget_high_u32(as_u32(a)))) },
+            _ => {
+                let idx = [
+                    (L0 * 4) as u8,
+                    (L0 * 4 + 1) as u8,
+                    (L0 * 4 + 2) as u8,
+                    (L0 * 4 + 3) as u8,
+                    (L1 * 4) as u8,
+                    (L1 * 4 + 1) as u8,
+                    (L1 * 4 + 2) as u8,
+                    (L1 * 4 + 3) as u8,
+                    (L2 * 4) as u8,
+                    (L2 * 4 + 1) as u8,
+                    (L2 * 4 + 2) as u8,
+                    (L2 * 4 + 3) as u8,
+                    (L3 * 4) as u8,
+                    (L3 * 4 + 1) as u8,
+                    (L3 * 4 + 2) as u8,
+                    (L3 * 4 + 3) as u8,
+                ];
+                unsafe {
+                    let pair = uint8x16x2_t(as_u8(a), as_u8(b));
+                    from_u8(vqtbl2q_u8(pair, vld1q_u8(idx.as_ptr())))
+                }
+            }
         }
     }
     #[inline(always)]
@@ -534,6 +547,10 @@ mod imp {
     #[inline(always)]
     pub(crate) fn u32x4(a: u32, b: u32, c: u32, d: u32) -> v128 {
         unsafe { v128(_mm_setr_epi32(a as i32, b as i32, c as i32, d as i32)) }
+    }
+    #[inline(always)]
+    pub(crate) fn u64x2(a: u64, b: u64) -> v128 {
+        unsafe { v128(_mm_set_epi64x(b as i64, a as i64)) }
     }
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -1105,5 +1122,10 @@ mod tests {
 
         assert_eq!(to_u32(v128_andnot(u32x4(0b1100, 0xFF, 0, 7), u32x4(0b1010, 0x0F, 1, 7))), [0b0100, 0xF0, 0, 0]);
         assert_eq!(to_u32(u32x4_shuffle::<0, 1, 4, 5>(u32x4(1, 2, 3, 4), u32x4(5, 6, 7, 8))), [1, 2, 5, 6]);
+        assert_eq!(to_u32(u32x4_shuffle::<0, 2, 4, 6>(u32x4(1, 2, 3, 4), u32x4(5, 6, 7, 8))), [1, 3, 5, 7]);
+        assert_eq!(to_u32(u32x4_shuffle::<1, 3, 5, 7>(u32x4(1, 2, 3, 4), u32x4(5, 6, 7, 8))), [2, 4, 6, 8]);
+        assert_eq!(to_u32(u32x4_shuffle::<2, 3, 2, 3>(u32x4(1, 2, 3, 4), u32x4(5, 6, 7, 8))), [3, 4, 3, 4]);
+        let packed = u64x2(0x0000_0002_0000_0001, 0x0000_0004_0000_0003);
+        assert_eq!(to_u32(packed), [1, 2, 3, 4]);
     }
 }
