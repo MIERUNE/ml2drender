@@ -242,6 +242,24 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
         self.projection.transform.world_to_screen((self.to_world)(p))
     }
 
+    /// Reserve whole polygons in bucket order. Both passes skip culled polygons,
+    /// so the outline pass can consume this prefix until it runs out of vertices.
+    /// Small clips rarely visit enough polygons to justify a tile-sized allocation.
+    pub(super) fn reserve_outline(&self, positions: &mut Vec<[f64; 2]>, remaining: &mut usize) -> usize {
+        let Some(([l, t, r, b], _)) = self.area else { return 0 };
+        let polygons = &self.bucket.polygons;
+        if *remaining == 0 || polygons.len() < 256 || (r - l) * (b - t) < (EXTENT as f32).powi(2) / 2. {
+            return 0;
+        }
+        let count = polygons.partition_point(|p| p.points.end <= *remaining);
+        if count > 0 {
+            let n = polygons[count - 1].points.end;
+            positions.reserve_exact(n);
+            *remaining -= n;
+        }
+        count
+    }
+
     /// For a small Mercator clip, scan a shared paint group once for both
     /// passes. Keep consecutive polygons together in the original draw order.
     /// Bound both the scratch list and the outline paints held until layer end.
@@ -392,7 +410,7 @@ mod tests {
     use crate::render::{Mask, dummy_tile};
 
     #[test]
-    fn shared_fill_clip_keeps_order_and_falls_back_for_fragmented_ranges() {
+    fn shared_fill_clip_and_outline_storage_preserve_polygon_order() {
         let style = crate::style::Style::parse(serde_json::json!({
             "version": 8, "sources": {"s": {"type": "vector"}},
             "layers": [{"id": "f", "type": "fill", "source": "s", "source-layer": "buildings"}]
@@ -432,5 +450,17 @@ mod tests {
         assert_eq!(fragmented.len(), 64);
         assert_eq!(fragmented[63], (0, 130..300));
         assert!(clipped(64).clipped_groups(0, &mut out).unwrap().is_empty());
+
+        // A small clip spends no space. Even if only the last point is over
+        // budget, the entire polygon must fall back to the scratch buffer.
+        let full = fill_tile(&ctx, &tf, bucket.clone(), [0.; 2], [0, 0, 512, 512], None, None);
+        let mut positions = Vec::new();
+        let budget = bucket.polygons[6].points.end - 1;
+        let mut remaining = budget;
+        assert_eq!(clipped(250).reserve_outline(&mut positions, &mut remaining), 0);
+        assert_eq!(remaining, budget);
+        assert_eq!(full.reserve_outline(&mut positions, &mut remaining), 6);
+        assert_eq!(remaining, budget - bucket.polygons[5].points.end);
+        assert_eq!(full.reserve_outline(&mut Vec::new(), &mut remaining), 0);
     }
 }

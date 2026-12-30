@@ -2438,6 +2438,42 @@ mod tests {
     }
 
     #[test]
+    fn shared_mercator_outlines_match_individually_projected_rings() {
+        use crate::{Renderer, View};
+        // Shared paint can retain the visible ring positions. A feature query
+        // keeps the per-feature draw order and projects the outlines separately.
+        let features: Vec<_> = (0..300)
+            .map(|i| {
+                let x = (i % 20) * 16 - 156;
+                let y = (i / 20) * 8 - 60;
+                serde_json::json!({"type": "Feature", "properties": {}, "geometry": {
+                    "type": "Polygon", "coordinates": [
+                        [[x,y],[x+9,y],[x+9,y+6],[x,y+6],[x,y]],
+                        [[x+2,y+2],[x+2,y+4],[x+6,y+4],[x+6,y+2],[x+2,y+2]]
+                    ]
+                }})
+            })
+            .collect();
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+            "layers": [{"id": "f", "source": "g", "type": "fill", "paint": {
+                "fill-color": "#3476af", "fill-opacity": 0.6, "fill-outline-color": "#261713", "fill-translate": [3, -2]
+            }}]
+        })
+        .to_string();
+        for bearing in [0., 27.] {
+            let view = View { bearing, tiled: false, ..View::tile(0, 0, 0, 512) };
+            let mut shared = Renderer::new(&style, view).unwrap();
+            let mut reference = Renderer::new(&style, view).unwrap();
+            reference.enable_feature_queries();
+            let pixels = shared.render().unwrap();
+            assert!(pixels.iter().any(|&v| v != 0));
+            assert!(pixels == reference.render().unwrap(), "bearing {bearing}");
+        }
+    }
+
+    #[test]
     fn circle_early_cull_matches_full_scan_and_queries() {
         use crate::{Renderer, View};
         let mut features = Vec::new();

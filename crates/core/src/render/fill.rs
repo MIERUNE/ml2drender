@@ -769,6 +769,8 @@ pub fn draw_fill(
         raster::BitSet::zeroed(if lp.outline_hidden && pass == Pass::All { target.w * target.h } else { 0 });
     // Holding all edges until the outline pass took more memory than the buckets.
     let mut prepared = Vec::new();
+    // Keep at most 1 MiB of Mercator positions across all tiles of this layer.
+    let mut remaining = 65_536;
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
@@ -793,7 +795,8 @@ pub fn draw_fill(
         let mut caches = tile.bucket.caches(ctx, tr);
         let mut outlines = Vec::new();
         let mut projected = Vec::new();
-        let reuse = is_projected && lp.antialias && pass == Pass::All;
+        let mut reuse_until =
+            if is_projected && lp.antialias && pass == Pass::All { tile.bucket.polygons.len() } else { 0 };
         if !lp.shared_paint && !lp.transitioning && fill_scan.is_none() {
             use ex::style::Paint;
             let keys: &[Paint] = if lp.has_outline_color {
@@ -820,6 +823,9 @@ pub fn draw_fill(
             let f = &tile.bucket.features[*i];
             let Some(fill) = lp.feature(layer, ctx, tf, f, &mut fill_scan, pass) else { continue };
             if lp.antialias && fill.visible {
+                if !is_projected && one_group && pass == Pass::All && groups.len() == 1 {
+                    reuse_until = tile.reserve_outline(&mut projected, &mut remaining);
+                }
                 outlines.push((polygons.clone(), fill.outline_color.map_or(fill.paint, FillPaint::Color)));
             }
             if !fill.draws_interior && !capturing {
@@ -845,7 +851,7 @@ pub fn draw_fill(
                 layer_index: layer.index,
             };
             for i in polygons.clone() {
-                let projected = reuse.then_some(&mut projected);
+                let projected = (i < reuse_until).then_some(&mut projected);
                 draw_polygon(&mut painter, ctx, &tile, &mut caches, i, projected, &mut screen, &mut scratch);
             }
             if let Some(index) = &mut index {
