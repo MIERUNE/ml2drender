@@ -3,18 +3,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
-<title>Building heights · ml2drender</title>
+<title>Terrain and buildings · ml2drender</title>
 <style>
   * { box-sizing: border-box }
   body { margin: 0; background: #f6f6f2; color: #173b40; font: 15px/1.5 system-ui,sans-serif }
-  main { width: min(924px, 95%); margin: 6vh auto; display:grid; grid-template-columns: minmax(0, 1.6fr) minmax(240px, 1fr); background:white; border:1px solid #dddeda }
+  main { width: min(924px, 95%); margin: 3vh auto; display:grid; grid-template-columns: minmax(0, 1.6fr) minmax(240px, 1fr); background:white; border:1px solid #dddeda }
   canvas { width:100%; display:block; align-self:center; cursor:crosshair; }
-  section { padding: 32px }
+  section { padding: 24px }
   small { color: #39776f; text-transform: uppercase; font-weight: 650; letter-spacing: .1em }
-  h1 { margin: 12px 0; font-size: 28px; letter-spacing: -.04em }
-  p { color:#546667; margin: 0 0 28px }
-  label { display:block; font-weight:600; margin: 16px 0 }
-  input { width:100%; margin:12px 0 0; accent-color: #137569 }
+  h1 { margin: 12px 0; font-size: 25px; letter-spacing: -.04em }
+  p { color:#546667; margin: 0 0 16px }
+  label { display:block; font-weight:600; margin: 12px 0 }
+  input { width:100%; margin:6px 0 0; accent-color: #137569 }
   output { float:right; font-variant-numeric: tabular-nums }
   #hit { font-size:14px; margin:24px 0 12px; border-top:1px solid #dededa; padding-top:16px }
   a { font-size:14px; color:#137569 }
@@ -24,8 +24,14 @@
   <canvas width="512" height="512" aria-label="Synthetic city blocks with extruded roofs and walls"></canvas>
   <section>
     <small>ml2drender · WebGPU</small>
-    <h1>Building heights</h1>
-    <p>Change the height of the orange tower. Move the pointer over a roof or wall to identify the building in front.</p>
+    <h1>Terrain and buildings</h1>
+    <p>Tilt the camera and raise the hills. Point to a roof or wall to identify the nearest building.</p>
+    <label>Camera pitch <output id="pitchValue" for="pitch"></output>
+      <input id="pitch" type="range" min="0" max="60" value="42">
+    </label>
+    <label>Hill height <output id="hillValue" for="hill"></output>
+      <input id="hill" type="range" min="0" max="150" value="60">
+    </label>
     <label>Tower height <output id="heightValue" for="height"></output>
       <input id="height" type="range" min="0" max="160" value="105">
     </label>

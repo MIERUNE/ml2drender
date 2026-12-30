@@ -9,6 +9,26 @@ pub(super) struct Building {
 }
 
 impl FeatureIndex {
+    pub(crate) fn terrain(&mut self, words: &[[u32; 4]]) {
+        self.terrain =
+            words.as_chunks::<3>().0.iter().map(|tri| tri.map(|v| [v[0], v[1], v[2]].map(f32::from_bits))).collect();
+    }
+
+    // Decide visibility before applying query filters. A hidden building never
+    // becomes clickable just because the caller excludes the nearer layer.
+    pub(super) fn visible_building(&self, bounds: Bounds) -> Option<(usize, usize)> {
+        let (layer, id, z) = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.info.kind == "fill-extrusion")
+            .filter_map(|(i, l)| l.front_building(bounds).map(|(id, z)| (i, id, z)))
+            .min_by(|a, b| a.2.total_cmp(&b.2))?;
+        if self.terrain.iter().any(|&tri| depth(tri, bounds[0], bounds[1]).is_some_and(|d| d < z)) {
+            return None;
+        }
+        Some((layer, id))
+    }
     pub(crate) fn extrusion(&mut self, words: &[[u32; 4]]) {
         let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         let triangles = words
@@ -64,7 +84,7 @@ impl Building {
 }
 
 impl LayerIndex {
-    pub(super) fn front_building(&self, bounds: Bounds) -> Option<usize> {
+    fn front_building(&self, bounds: Bounds) -> Option<(usize, f64)> {
         self.candidates(bounds)
             .filter_map(|id| {
                 let Shape::Building(building) = &self.shapes[self.records[id].shapes.start] else { return None };
@@ -76,6 +96,5 @@ impl LayerIndex {
                 Some((id, z))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(id, _)| id)
     }
 }

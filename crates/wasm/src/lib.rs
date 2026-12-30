@@ -987,6 +987,42 @@ pub extern "C" fn renderer_gpu_frame(r: u32) -> u32 {
     })
 }
 
+/// Prepare an interactive north-up frame at a pitch in degrees.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_frame_pitched(r: u32, pitch: f64) -> u32 {
+    with_renderer(r, |renderer| {
+        clear_out();
+        encoded(renderer.gpu_frame_at_pitch(pitch))
+    })
+}
+
+/// Set the WebGPU terrain grid from little-endian f32 meters, north row first.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_terrain(
+    r: u32,
+    w: f64,
+    s: f64,
+    e: f64,
+    n: f64,
+    cols: u32,
+    rows: u32,
+    ptr: *const u8,
+    len: usize,
+) -> u32 {
+    with_inputs([(ptr, len)], |[bytes]| {
+        with_renderer(r, |renderer| {
+            clear_out();
+            if cols > 257 || rows > 257 || len != cols as usize * rows as usize * 4 {
+                return fail(b"Invalid elevation grid dimensions");
+            }
+            let samples = bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
+            encoded(renderer.set_gpu_terrain([w, s, e, n], [cols as usize, rows as usize], samples).map(|_| Vec::new()))
+        })
+    })
+}
+
 /// Registers `width` x `height` straight-alpha RGBA pixels as an image, with the JSON options of a sprite
 /// index entry (see `Renderer::add_image_rgba`). Returns 1, or 0 with an error message in the output buffer.
 #[unsafe(no_mangle)]

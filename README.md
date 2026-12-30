@@ -13,7 +13,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> The CPU renderer draws 2D layers on flat maps and zero-pitch globes. It skips `fill-extrusion` layers. Use fills for building footprints on the CPU. The [WebGPU prototype](examples/webgpu-prototype/README.md#flat-roof-buildings) draws flat-roof buildings. Camera pitch, terrain meshes and fog remain open work. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> The CPU renderer draws 2D layers on flat maps and zero-pitch globes. It skips `fill-extrusion` layers. Use fills for building footprints on the CPU. The [WebGPU prototype](examples/webgpu-prototype/README.md#flat-roof-buildings) draws flat-roof buildings and a height grid with a tiltable camera. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 

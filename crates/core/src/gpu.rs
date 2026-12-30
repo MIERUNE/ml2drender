@@ -27,11 +27,14 @@ use std::{
     sync::{Arc, Weak},
 };
 
+pub(crate) mod camera;
+
 type Key = (usize, RenderTile);
 
 /// What the executor holds, so that a frame can send the difference.
 #[derive(Default)]
 pub(crate) struct Meshes {
+    grid: Option<camera::HeightField>,
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
     dashes: Vec<Dashes>,
@@ -254,6 +257,27 @@ impl Renderer {
     /// render. Supports solid backgrounds and fills, flat-roof extrusions, solid or dashed lines,
     /// circles and labels in a north-up Mercator view. CPU fallback skips extrusions.
     pub fn gpu_frame(&mut self) -> Result<Vec<u8>, Error> {
+        self.gpu_frame_at_pitch(0.)
+    }
+
+    /// Install a regular Mercator grid of elevations in meters for WebGPU.
+    /// Bounds are [west,south,east,north] in degrees at the outer sample centers.
+    /// Rows run from north to south. Pass [0,0] and no samples to remove it.
+    pub fn set_gpu_terrain(&mut self, bounds: [f64; 4], size: [usize; 2], samples: Vec<f32>) -> Result<(), Error> {
+        self.gpu.grid = if size == [0, 0] && samples.is_empty() {
+            None
+        } else {
+            Some(camera::HeightField::new(bounds, size, samples)?)
+        };
+        Ok(())
+    }
+
+    /// Tilt a north-up building scene towards the north by 0 to 60 degrees.
+    pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<Vec<u8>, Error> {
+        if !(0.0..=60.).contains(&pitch) {
+            return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
+        }
+
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -269,7 +293,7 @@ impl Renderer {
         let kept = meshes.sheet.wasteful().then(|| (std::mem::take(&mut meshes.sheet), meshes.sheet_room.take()));
         meshes.sheet.begin();
         let old_sheet = kept.as_ref().and_then(|(_, room)| *room).map(|(id, _)| id);
-        let result = self.build_gpu_frame(&mut meshes, old_sheet);
+        let result = self.build_gpu_frame(&mut meshes, old_sheet, pitch);
         if result.is_err() {
             meshes.sheet.roll_back();
             if let Some((sheet, room)) = kept {
@@ -288,6 +312,7 @@ impl Renderer {
         &self,
         meshes: &mut Meshes,
         old_sheet: Option<u32>,
+        pitch: f64,
     ) -> Result<(Vec<u8>, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
         let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what}")));
         let [w, h] = self.transform.pixel_size();
@@ -304,6 +329,24 @@ impl Renderer {
         let mut clear = [0u8; 4];
         let mut tiles = Vec::new();
         let mut hits = HashMap::default();
+        let camera = camera::Camera::new(&self.transform, pitch, meshes.grid.as_ref(), self.tiled());
+        if pitch != 0. || meshes.grid.is_some() {
+            if self.tiled() || self.transform.identity || self.transform.bearing_deg != 0. {
+                return unsupported("pitch and terrain require a north-up Mercator viewport");
+            }
+            if self.style.layers.iter().any(|l| {
+                !l.is_hidden(&eval) && !matches!(l.layer_type(), LayerType::Background | LayerType::FillExtrusion)
+            }) {
+                return unsupported("pitch and terrain currently support only backgrounds and fill-extrusion");
+            }
+            let ground = camera.ground_mesh();
+            if !ground.is_empty() {
+                if let Some(idx) = &mut index {
+                    idx.terrain(&ground);
+                }
+                tiles.push(((usize::MAX, render::dummy_tile()), Part::Buildings(ground)));
+            }
+        }
         // All labels compete for room, so they are placed before any layer is prepared.
         let symbols = |l: &Layer| *l.layer_type() == LayerType::Symbol && !l.is_hidden(&eval);
         let placed = self.style.layers.iter().any(symbols).then(|| self.place_symbols(&ctx, &mut frame));
@@ -339,7 +382,7 @@ impl Renderer {
                     let resolved = frame.get(self, name, src);
                     if *layer.layer_type() == LayerType::FillExtrusion {
                         let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                            render::gpu_extrusions(layer, &ctx, tiles, clip, self.tiled(), index.as_deref_mut())
+                            render::gpu_extrusions(layer, &ctx, tiles, clip, &camera, index.as_deref_mut())
                         })?;
                         if !rows.is_empty() {
                             tiles.push(((layer.index, render::dummy_tile()), Part::Buildings(rows)));
@@ -484,7 +527,8 @@ impl Renderer {
                         old_buildings.remove(&key.0),
                         &rows,
                     );
-                    draws.push(json!({"kind":"extrusion","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]}));
+                    let kind = if key.0 == usize::MAX { "terrain" } else { "extrusion" };
+                    draws.push(json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]}));
                     meshes.buildings.insert(key.0, (id, rows));
                     continue;
                 }

@@ -92,6 +92,26 @@ for (const [name, layout, paint] of [
   }
 });
 
+test('pitch, shared depth and a foreground ridge agree with visible building hits', async t => {
+  const states = await run('ridge');
+  for (const state of states) t.diagnostic(JSON.stringify(state));
+  for (const { stage, overlap, uploaded } of states) {
+    if (stage === 'ridge' || stage === 'repeat') {
+      assert.deepEqual(overlap.hits, []);
+      assert.ok(overlap.color[1]! > overlap.color[0]!);
+      if (stage === 'repeat') assert.equal(uploaded, 0);
+    } else {
+      assert.deepEqual(overlap.hits, [stage === 'swap' ? 2 : 1]);
+      if (stage === 'lower') assert.ok(overlap.color[0]! > overlap.color[1]!);
+      else {
+        const expected = stage === 'swap' ? [128,128,255,255] : [255,128,128,255];
+        expected.forEach((v,i) => assert.ok(Math.abs(overlap.color[i]! - v) <= 1));
+      }
+    }
+  }
+  assert.notDeepEqual(states[0]!.south.color, states[1]!.south.color);
+});
+
 test('extrusions use depth for drawing and picking and blend a translucent layer once', async t => {
   const white = { color: [255, 255, 255, 255], hits: [] };
   for (const f of await run('buildings')) {
@@ -178,9 +198,13 @@ test('the building demo changes height and opacity', async () => {
   await demo.goto(new URL('../buildings.html', page.url()).href);
   await demo.waitForFunction(() => document.querySelector('#heightValue')!.textContent === '105 m', null, { timeout: 10000 });
   const box = (await demo.locator('canvas').boundingBox())!;
-  await demo.mouse.move(box.x + box.width * 380 / 512, box.y + box.height * 120 / 512);
-  assert.equal(await demo.textContent('#hit'), 'Building 9 · 105 m');
+  await demo.mouse.move(box.x + box.width * 323 / 512, box.y + box.height * 96 / 512);
   if (process.env.BUILDING_SCREENSHOT) await demo.locator('main').screenshot({ path: process.env.BUILDING_SCREENSHOT });
+  assert.equal(await demo.textContent('#hit'), 'Building 9 · 105 m');
+  await demo.locator('#pitch').press('End');
+  assert.equal(await demo.textContent('#pitchValue'), '60°');
+  await demo.locator('#hill').press('Home');
+  assert.equal(await demo.textContent('#hillValue'), '0 m');
   await demo.locator('#height').press('End');
   assert.equal(await demo.textContent('#heightValue'), '160 m');
   await demo.locator('#opacity').press('Home');

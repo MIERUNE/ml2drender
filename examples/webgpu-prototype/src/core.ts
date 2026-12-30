@@ -15,6 +15,9 @@ interface Exports extends MemoryExports {
     data: number, length: number, found: number): void;
   renderer_add_image(handle: number, name: number, nameLength: number, rgba: number, length: number, width: number, height: number,
     options: number, optionsLength: number): number;
+  renderer_gpu_frame_pitched(handle: number, pitch: number): number;
+  renderer_gpu_terrain(handle: number, west: number, south: number, east: number, north: number,
+    columns: number, rows: number, ptr: number, len: number): number;
   renderer_gpu_frame(handle: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_take_feature_index(handle: number): number;
@@ -25,7 +28,7 @@ interface Exports extends MemoryExports {
 
 import { glyphs, images } from './labels.ts';
 
-export interface View { center: [number, number]; zoom: number; bearing?: number; width: number; height: number; pixelRatio?: number }
+export interface View { center: [number, number]; zoom: number; bearing?: number; pitch?: number; width: number; height: number; pixelRatio?: number }
 export interface Hit { id: number; layer: string }
 
 /** A prepared frame. Its hits belong to it alone, whatever happens to the renderer next. */
@@ -68,7 +71,18 @@ export async function loadCore(url: string, memoryLimit = 512 << 20): Promise<Ex
   return w;
 }
 
+/** Elevations in meters on a regular Mercator grid, first row at the north.
+ * Bounds are sample centers in degrees, west, south, east, north. */
+export interface Terrain {
+  bounds: [number, number, number, number];
+  columns: number;
+  rows: number;
+  elevations: Float32Array;
+}
+
 export class Core {
+  #pitch: number;
+  #terrain = false;
   readonly #w: Exports;
   readonly #handle: number;
   constructor(w: Exports, style: object, view: View, queries = true) {
@@ -76,6 +90,7 @@ export class Core {
     if (!handle) throw new Error(text(out));
     this.#w = w;
     this.#handle = handle;
+    this.#pitch = view.pitch ?? 0;
     if (queries) w.renderer_enable_feature_queries(handle);
   }
   /** Provide the glyphs and images of labels. Call again when an edit brings new characters. */
@@ -98,7 +113,22 @@ export class Core {
     }
     return this;
   }
-  setView(view: View) { this.#w.renderer_set_view(this.#handle, ...args(view)); }
+  setView(view: View) {
+    this.#w.renderer_set_view(this.#handle, ...args(view));
+    this.#pitch = view.pitch ?? 0;
+  }
+  setTerrain(grid?: Terrain) {
+    const { bounds, columns, rows, elevations } = grid ?? {
+      bounds: [0, 0, 0, 0] as const, columns: 0, rows: 0, elevations: new Float32Array(),
+    };
+    if (grid && ![columns, rows].every(n => Number.isInteger(n) && n >= 2 && n <= 257)
+        || elevations.length !== columns * rows) throw new Error('Invalid elevation grid dimensions');
+    const bytes = new Uint8Array(elevations.buffer, elevations.byteOffset, elevations.byteLength);
+    const send = (p: number, n: number) => this.#w.renderer_gpu_terrain(this.#handle,
+      bounds[0], bounds[1], bounds[2], bounds[3], columns, rows, p, n);
+    if (!(grid ? withBytes(this.#w, bytes, send) : send(0, 0))) throw new Error(text(output(this.#w)));
+    this.#terrain = !!grid;
+  }
   /** Apply every edit or none. */
   edit(edits: object[]) {
     const [ok, out] = call(this.#w, JSON.stringify(edits),
@@ -111,10 +141,15 @@ export class Core {
       (p, n) => this.#w.renderer_set_feature_states(this.#handle, p, n));
     if (!ok) throw new Error(text(out));
   }
-  /** Throws if the prototype cannot draw the scene. Use `render` then. */
-  gpuFrame(): Frame { return this.#frame(this.#w.renderer_gpu_frame(this.#handle)); }
+  gpuFrame(): Frame {
+    return this.#frame(this.#pitch === 0 ? this.#w.renderer_gpu_frame(this.#handle)
+      : this.#w.renderer_gpu_frame_pitched(this.#handle, this.#pitch));
+  }
   /** Straight-alpha RGBA from the CPU renderer. */
-  render(): Frame { return this.#frame(this.#w.renderer_render(this.#handle, 0)); }
+  render(): Frame {
+    if (this.#pitch !== 0 || this.#terrain) throw new Error('The CPU view cannot represent pitch or terrain');
+    return this.#frame(this.#w.renderer_render(this.#handle, 0));
+  }
   #frame(ok: number): Frame {
     const bytes = output(this.#w);
     if (!ok) throw new Error(text(bytes));

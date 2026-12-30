@@ -22,7 +22,7 @@ interface Header {
   writes: Write[];
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
-  draws: { mesh: number; kind: Kind | 'extrusion'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash; label?: Label }[];
+  draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash; label?: Label }[];
   drops: number[];
   /** New dash patterns: rows of 256 bytes. */
   dashes: { dash: number; start: number; length: number }[];
@@ -497,27 +497,43 @@ export class Executor {
       colorAttachments: [{ view: target, clearValue: { r, g, b, a }, loadOp, storeOp: 'store' }],
       depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
-    if (this.#depth && (this.#depth.width !== width || this.#depth.height !== height || !draws.some(d => d.kind === 'extrusion'))) {
+    if (this.#depth && (this.#depth.width !== width || this.#depth.height !== height || !draws.some(d => d.kind === 'extrusion' || d.kind === 'terrain'))) {
       this.#depth.destroy();
       this.#depth = undefined;
     }
     let pass = begin('clear');
+    let hasDepth = false, haveRoofs = false;
     draws.forEach(({ mesh: id, kind, mark, pieces, dash, label, clip: [x0, y0, x1, y1] }, i) => {
-      if (kind === 'extrusion') {
+      if (kind === 'extrusion' || kind === 'terrain') {
         pass.end();
         this.#depth ??= this.#device.createTexture({ size: [width, height], format: 'depth24plus-stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
-        const buildings = encoder.beginRenderPass({
+        // Keep the terrain color behind translucent buildings. Their depth
+        // prepass covers ALL extrusion layers before any building is blended.
+        const scene = encoder.beginRenderPass({
           colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }],
-          depthStencilAttachment: { view: this.#depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard',
-            stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
+          depthStencilAttachment: { view: this.#depth.createView(), depthClearValue: 1,
+            depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: 'store',
+            stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: 'store' },
         });
-        buildings.setVertexBuffer(0, this.#meshes.get(id)!.buffers.vertex!);
-        buildings.setBindGroup(0, views.bind, [i * 256]);
-        for (const pipeline of this.#building ??= this.#buildingPipelines()) {
-          buildings.setPipeline(pipeline);
-          buildings.draw(pieces[0]![1]);
+        const draw = (j: number) => {
+          const d = draws[j]!;
+          scene.setVertexBuffer(0, this.#meshes.get(d.mesh)!.buffers.vertex!);
+          scene.setBindGroup(0, views.bind, [j * 256]);
+          scene.draw(d.pieces[0]![1]);
+        };
+        const [depth, color] = this.#building ??= this.#buildingPipelines();
+        if (!haveRoofs) {
+          scene.setPipeline(depth);
+          if (kind === 'terrain') draw(i);
+          else {
+            draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j); });
+            haveRoofs = true;
+          }
+          hasDepth = true;
         }
-        buildings.end();
+        scene.setPipeline(color);
+        draw(i);
+        scene.end();
         pass = begin('load');
         return;
       }

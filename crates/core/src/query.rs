@@ -378,6 +378,8 @@ impl LayerIndex {
 /// Only matching attributes cross the host boundary.
 #[derive(Default)]
 pub struct FeatureIndex {
+    #[cfg(feature = "gpu-prototype")]
+    terrain: Vec<[[f32; 3]; 3]>,
     css: [f64; 2],
     identity: bool,
     clip: Bounds,
@@ -592,7 +594,10 @@ impl FeatureIndex {
         let mut output = Vec::new();
         let mut serializer = serde_json::Serializer::new(&mut output);
         let mut hits = serializer.serialize_seq(None).map_err(json_error)?;
-        for layer in self.layers.iter().rev() {
+        #[cfg(feature = "gpu-prototype")]
+        let nearest =
+            (bounds[0] == bounds[2] && bounds[1] == bounds[3]).then(|| self.visible_building(bounds)).flatten();
+        for (_i, layer) in self.layers.iter().enumerate().rev() {
             if layer.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
                 continue;
             }
@@ -675,7 +680,7 @@ impl FeatureIndex {
             } else {
                 #[cfg(feature = "gpu-prototype")]
                 if layer.info.kind == "fill-extrusion" && bounds[0] == bounds[2] && bounds[1] == bounds[3] {
-                    if let Some(id) = layer.front_building(bounds) {
+                    if let Some((_, id)) = nearest.filter(|&(i, _)| i == _i) {
                         emit(layer, id)?;
                     }
                     continue;

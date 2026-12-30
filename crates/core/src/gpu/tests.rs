@@ -91,7 +91,7 @@ impl Gpu {
                 _ => (3, 1),
             };
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
-            if d["kind"] == "circle" || d["kind"] == "extrusion" {
+            if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" {
                 assert_eq!(pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 }, mesh["vertex"].len());
                 return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
             }
@@ -1121,4 +1121,44 @@ fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_quer
             assert_eq!(screen, old);
         }
     }
+}
+
+#[test]
+fn terrain_changes_are_atomic_and_pitch_does_not_leak_to_the_next_frame() {
+    let layer = json!({"id":"towers","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":220}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let flat = gpu.scene();
+    let bounds = [-0.02, -0.02, 0.1, 0.1];
+    r.set_gpu_terrain(bounds, [2, 2], vec![400., 0., 0., 300.]).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(60.).unwrap());
+    let hills = gpu.scene();
+    assert_ne!(hills, flat);
+    for p in [f64::NAN, -0.1, 60.1] {
+        assert!(r.gpu_frame_at_pitch(p).is_err());
+    }
+    assert!(r.set_gpu_terrain(bounds, [2, 2], vec![1.; 3]).is_err());
+    assert!(r.set_gpu_terrain(bounds, [2, 2], vec![f32::NAN; 4]).is_err());
+    assert!(r.set_gpu_terrain([0.; 4], [2, 2], vec![0.; 4]).is_err());
+    gpu.apply(&r.gpu_frame_at_pitch(60.).unwrap());
+    assert_eq!(gpu.scene(), hills);
+    assert_eq!(gpu.written, 0);
+    r.set_gpu_terrain([0.; 4], [0, 0], vec![]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.scene(), flat);
+}
+
+#[test]
+fn query_layer_filters_do_not_reveal_an_occluded_roof() {
+    let layer =
+        |id: &str, z: usize| json!({"id":id,"source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":z}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer("tall", 220), layer("low", 20)], view());
+    r.enable_feature_queries();
+    r.gpu_frame_at_pitch(30.).unwrap();
+    let frame = r.take_feature_index().unwrap();
+    let query =
+        |layer: &str| frame.query_json(&json!({"bounds":[256,256,256,256],"layers":[layer]}).to_string()).unwrap();
+    assert_eq!(query("low"), "[]");
+    assert_ne!(query("tall"), "[]");
 }

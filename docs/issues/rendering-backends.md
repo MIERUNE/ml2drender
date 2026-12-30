@@ -128,7 +128,7 @@ To check a first version, open an area with buildings across a tile edge in Blen
 
 ## Height and occlusion
 
-The first WebGPU implementation resolves depth within one extrusion layer. Point queries use the projected triangles from the presented frame. Test shared depth across layers, label visibility and pitched views separately before extending this contract.
+The [WebGPU experiment](../../examples/webgpu-prototype/README.md#visibility-and-limits) shares depth across building layers and a host-supplied height grid. Point queries use the presented triangles to exclude buildings hidden by a ridge or another building. The pitched camera still needs tile coverage for the visible ground, DEM tile stitching, draped map content and label visibility. Measure mesh preparation and uploads separately from GPU time when the camera moves.
 
 - Define height and occlusion rules at the interface. Keep the depth buffer private to each backend.
 - Backends resolve pixel visibility. Shared placement and picking need a point visibility query so that a hidden label cannot block another candidate or receive a click. Terrain and building occlusion need separate tests.

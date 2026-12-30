@@ -230,6 +230,44 @@ const tests = {
     return out;
   },
 
+  async ridge() {
+    const features = [1, 2].map(id => ({ type: 'Feature', id, properties: {},
+      geometry: { type: 'Polygon', coordinates: [[toLngLat(160,178), toLngLat(280,178),
+        toLngLat(280,260), toLngLat(160,260), toLngLat(160,178)]] } }));
+    const layer = (id: number, color: string, height: number) => ({
+      id: String(id), type: 'fill-extrusion', source: 'city', filter: ['==', ['id'], id],
+      paint: { 'fill-extrusion-height': height, 'fill-extrusion-opacity': 0.5, 'fill-extrusion-color': color },
+    });
+    const core = new Core(wasm, { version: 8, sources: { city: { type: 'geojson',
+      data: { type: 'FeatureCollection', features } } }, layers: [
+        { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        layer(1, '#f00', 1000), layer(2, '#00f', 400)] }, view());
+    const executor = await gpu();
+    const [west, north] = toLngLat(0,0), [east, south] = toLngLat(512,512);
+    const out = [];
+    for (const stage of ['flat', 'pitch', 'ridge', 'repeat', 'lower', 'clear', 'swap']) {
+      executor.change(core, () => {
+        if (stage === 'pitch') core.setView({ ...view(), pitch: 45 });
+        if (stage === 'ridge' || stage === 'lower') {
+          const h = stage === 'ridge' ? 4100 : 0;
+          core.setTerrain({ columns: 2, rows: 5, bounds: [west, south, east, north],
+            elevations: new Float32Array([0,0, 0,0, 0,0, h,h, 0,0]) });
+        }
+        if (stage === 'clear') core.setTerrain();
+        if (stage === 'swap') core.edit([{ type: 'paint', id: '1', property: 'fill-extrusion-height', value: 100 }]);
+      });
+      const rgba = await executor.pixels();
+      const at = (x: number, y: number) => {
+        const pos = (512 * y + x) * 4;
+        return { color: [...rgba.slice(pos, pos + 4)], hits: executor.hits(x+0.5, y+0.5) };
+      };
+      out.push({ stage, overlap: at(230,200), south: at(230,254), uploaded: executor.uploaded });
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
   async buildings() {
     const rect = (l: number, t: number, r: number, b: number) =>
       [toLngLat(l,t), toLngLat(r,t), toLngLat(r,b), toLngLat(l,b), toLngLat(l,t)];

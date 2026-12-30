@@ -32,7 +32,7 @@ This is the single workflow inventory for the TypeScript sessions. Update the af
 | P1 | Mount an interactive React or Svelte map with packaged controls | Partial | Framework-neutral building blocks ship in `@ml2drender/wasm`: `DisplaySession`/`presentFrame` (#475), `OverlayCollector` (#480), `createCanvasPresenter`/`attachMapCanvas` supporting `DisplaySession`, `WorkerMapSession`, globe projection and `pixelPan` (#482, #496, #507, #533, #535, #538), and `createWorkerSession`/`serveWorkerSession` (#520, #541). Thin prototype adapters exist in `examples/react` and `examples/svelte` (#543), while separately published React/Svelte packages have not been extracted yet. | Validate focus, reduced motion and touch behavior across real devices before deciding whether to publish separate framework packages. |
 | P2 | Use arbitrary projected views in a session | Missing | `ProjectedRenderer` provides separate CRS outputs. | Check camera and picking together before adding session support. |
 
-Interactive maps should support `fill-extrusion`. The [WebGPU prototype](../../examples/webgpu-prototype/README.md#flat-roof-buildings) draws flat roofs and walls at zero pitch. The CPU renderer still skips these layers. Terrain, pitch, fog and custom GPU layers require separate decisions.
+Interactive maps should support `fill-extrusion`. The [WebGPU prototype](../../examples/webgpu-prototype/README.md#flat-roof-buildings) draws flat roofs and walls on a height grid at up to 60 degrees of pitch. The CPU renderer still skips these layers. Extend pitched tile coverage, terrain input and label occlusion before general use.
 
 ## Inline GeoJSON patches
 

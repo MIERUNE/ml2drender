@@ -13,15 +13,48 @@ pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 
 ## Flat-roof buildings
 
-With the dev server running, open [the building demo](buildings.html) at `/buildings.html`. Drag the height slider for the orange tower or change the layer opacity. Point at a roof or wall to see the building ID. The scene uses synthetic GeoJSON.
+With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Tilt the camera, raise the hills and change the height or opacity of the buildings. Point at a roof or wall to identify the nearest building. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and a synthetic elevation grid.
 
-The prototype evaluates `fill-extrusion-height`, base, color, optional roof color, opacity, translation and vertical gradient. It reuses the footprint triangles for roofs and builds walls along exterior and courtyard rings. The interactive view looks straight down in north-up Mercator with perspective and a single meter scale at the view center. Tile output uses an orthographic view of roofs so each tile does not introduce its own perspective.
+The prototype evaluates `fill-extrusion-height`, base, color, optional roof color, opacity, translation and vertical gradient. It reuses the footprint triangles for roofs and builds walls along exterior and courtyard rings. Interactive frames use perspective with a single meter scale at the view center. Tile output uses an orthographic view of roofs so each tile does not introduce its own perspective.
 
-WebGPU allocates depth storage only for frames with extrusions. For each extrusion layer, one pass finds the nearest surface and a second uses depth and stencil to blend that surface once per pixel. Separate layers still compose in style order. Point queries use the presented triangles to return the nearest building in that layer. Box queries report intersecting geometry, including hidden surfaces.
+### Camera and elevation input
 
-The CPU renderer skips extrusions. The prototype uses fixed wall lighting and has no pitched camera, terrain or label occlusion. Patterns, shaped roofs, rounded corners and ambient occlusion are unsupported. It projects and packs the mesh on the CPU every frame, even when no vertex bytes change. The 2D editing timings below do not measure this work.
+Set `View.pitch` in degrees from 0 (straight down) to 60. The camera looks north at the center of the viewport, at the sampled ground elevation. The prototype clips triangles at the near plane before perspective division. It uses the existing flat tile cover, so distant buildings beyond those tiles can be missing at high pitch.
 
-Run `node --test --test-name-pattern='extrusions|building demo' tests/drag.test.ts` after building Wasm. The Chrome tests check expected colors and IDs for overlapping translucent buildings, changes to height and base, a courtyard, a tile seam and a hidden layer.
+```ts
+core.setTerrain({
+  bounds: [west, south, east, north],
+  columns: 129, rows: 129,
+  elevations, // Float32Array of 129 × 129 meters, northern row first
+});
+core.setView({ ...view, pitch: 45 });
+```
+
+The host provides one decoded grid at a time. Bounds in degrees locate the outer sample centers. Samples are regularly spaced in Web Mercator. Each dimension accepts 2 to 257 samples. Call `core.setTerrain()` to remove the grid. The surface ends at the grid boundary and height lookups clamp to its edges. The renderer does not fetch or stitch DEM tiles for this mesh.
+
+The two triangles in each cell and the elevation sampler share the same diagonal. A flat roof stands above the highest sampled footprint vertex. Grounded walls reach the lowest sampled vertex. Long edges over valleys and footprints clipped differently in neighboring tiles can still leave gaps or steps.
+
+### Visibility and limits
+
+WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use projected triangles from the presented frame, including terrain occlusion, before applying layer filters. Box queries report intersecting geometry including hidden surfaces.
+
+Pitch and terrain currently require a north-up Mercator viewport with only background and extrusion layers visible. The CPU renderer skips extrusions. The prototype uses fixed lighting and has no label occlusion. Patterns, shaped roofs, rounded corners and ambient occlusion are unsupported. It projects and packs the mesh on the CPU every frame, even when no vertex bytes change. The 2D editing timings below do not measure this work.
+
+Run `node --test --test-name-pattern='extrusions|building demo|foreground ridge' tests/drag.test.ts` after building Wasm. The Chrome tests probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer.
+
+### Cost of moving the camera
+
+Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. It excludes GPU completion and display latency.
+
+One local run with 25 buildings, a 129 × 129 synthetic grid and a 1024 × 1024 output gave these medians over 31 updates after 10 warm-ups per control. The controls run in table order and keep their last value between measurements.
+
+| Control | Handler time | Bytes written |
+| --- | ---: | ---: |
+| Camera pitch | 1.3 ms | 150,240 |
+| One tower height | 1.3 ms | 1,248 |
+| Hill height | 2.0 ms | 121,488 |
+
+The screen-space mesh changes with the camera. A future world-space mesh could keep positions on the GPU and send a camera transform. Compare hit accuracy and CPU picking cost before making that change.
 
 ## How it works
 
