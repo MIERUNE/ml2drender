@@ -76,7 +76,7 @@ enum Fast {
     // The final pixel, and the cache slot of the coded one.
     Literal { pixel: Pixel, slot: u16, bits: u8 },
     // Keep the first length too. The next block can use different codes.
-    Cached { first: u16, second: u16, single_bits: u8, pair_bits: u8, has_pair: bool },
+    Cached { first: u16, second: u16, single_bits: u8, total_bits: u8, has_pair: bool },
     // A copy of the previous pixel.
     Run { copies: u16, bits: u8 },
     Slow,
@@ -142,11 +142,14 @@ impl Group {
         if g >= 280 && ng <= FAST_BITS {
             let (next, n) = self.green.lookup(bits >> ng);
             let has_pair = next >= 280 && ng + n <= FAST_BITS;
+            // A single code repeats the first slot so the speculative
+            // second read cannot change the cache, even for an empty slot.
+            let first = (g - 280) as u16;
             return Fast::Cached {
-                first: (g - 280) as u16,
-                second: next.saturating_sub(280) as u16,
+                first,
+                second: if has_pair { (next - 280) as u16 } else { first },
                 single_bits: ng as u8,
-                pair_bits: (ng + n) as u8,
+                total_bits: if has_pair { (ng + n) as u8 } else { ng as u8 },
                 has_pair,
             };
         }
@@ -188,17 +191,21 @@ impl Group {
                     pixels.push(pixel);
                     bits
                 }
-                Fast::Cached { first, second, single_bits, pair_bits, has_pair } => {
-                    // A fixed two-pixel write avoids an unpredictable
-                    // branch on code length. For a single code, repeat
-                    // the same lookup so the spare read has no side effects.
-                    let pair = has_pair & (pixels.len() + 1 < end);
+                Fast::Cached { first, second, single_bits, total_bits, has_pair } => {
                     let a = cached(cache, first as usize);
-                    let b = cached(cache, if pair { second } else { first } as usize);
-                    let new_len = pixels.len() + 1 + usize::from(pair);
-                    pixels.extend([a, b]);
-                    pixels.truncate(new_len);
-                    if pair { pair_bits } else { single_bits }
+                    // A pair cannot cross a group boundary. Everywhere
+                    // else we have space for both writes, even when
+                    // only the first code fits in the lookup window.
+                    if pixels.len() + 1 == end {
+                        pixels.push(a);
+                        single_bits
+                    } else {
+                        let b = cached(cache, second as usize);
+                        let new_len = pixels.len() + 1 + usize::from(has_pair);
+                        pixels.extend([a, b]);
+                        pixels.truncate(new_len);
+                        total_bits
+                    }
                 }
                 Fast::Run { copies, bits } if RUNS => {
                     let copies = copies as usize;
@@ -310,8 +317,7 @@ fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool, green: bool) ->
         cache_bits = 0;
     }
     let total = w * h;
-    // Fast cache lookups and short copies write a fixed number of pixels
-    // and cut off the rest, even at the very end. Reserve room for it.
+    // Short copies can write a full span even at the end of the image.
     let mut pixels = reserved(total + SPAN)?;
     while pixels.len() < total {
         let (group, end) = if let Some(grid) = &meta {

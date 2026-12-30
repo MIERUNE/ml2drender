@@ -20,6 +20,12 @@ cargo run --locked -p ml2d-webp --profile native --example webp_decode -- crates
 
 ### Precomputed cache pairs and predictor 11
 
+The integrated decoder keeps the short-copy and subtract-green paths from `9a97fb4b`. Predictor 11 still skips the distance calculation when a neighbor matches the top-left pixel. Against that revision, precomputing cache pairs and using signed 32-bit distances reduced the sum of the six terrain medians from 9.148 to 8.752 ms in Wasm (−4.3%) and from 8.019 to 7.803 ms on native (−2.7%). The native result for 12/3638/1612 rose by 2.3%.
+
+Across the 29 map and synthetic inputs, time fell 0.6% in Wasm and 2.7% on native. Wasm noise decoding took 5.2% longer. All 188 inputs matched the baseline byte for byte on both platforms. These runs used the same timing method and pair counts as the standalone experiment below.
+
+### Standalone experiment
+
 The decoder precomputes the second cache slot and combined code length, handles the last pixel in each group separately and compares predictor 11 distances with signed 32-bit arithmetic. The baseline was the local decoder immediately before these changes.
 
 Using the six tiles listed below, the sum of per-tile medians fell from 9.236 to 8.727 ms in Wasm (−5.5%). Reversing the starting order gave 9.179 to 8.646 ms (−5.8%). Native went from 8.048 to 7.718 ms (−4.1%). Both measurements used thread CPU time on Apple Silicon, Rust 1.100.1 with LTO and six warmup pairs. Wasm ran 48 alternating pairs in Node 26.13.0 with SIMD128 and `--no-liftoff`. Native ran 64 pairs.

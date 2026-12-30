@@ -34,7 +34,9 @@ The VP8 decoder implements [RFC 6386](https://www.rfc-editor.org/rfc/rfc6386.htm
 
 The VP8L decoder handles all four transforms, spatial prefix groups, overlapping copies and the color cache. Predictor modes 12 and 13 operate on four 16-bit lanes in one word. The decoder skips color transforms with zero coefficients, both for whole images and for individual blocks. It reverses the subtract-green transform by adding green to red and blue in two 16-bit lanes of the same word. Masking off both carries preserves green and alpha and lets the compiler vectorize consecutive pixels.
 
-A 10-bit lookup decodes a complete literal, a short run or up to two color cache references. For a single cache reference or at a block boundary the decoder repeats the first lookup and discards the extra pixel. A short copy can write a full 16-pixel block and truncate it to the decoded length. The output buffer reserves space for these extra writes. When subtract-green is the first transform to undo, the decoder undoes it as it emits each literal and indexes the cache by the original coded value.
+A 10-bit lookup decodes a complete literal, a short run or up to two color cache references. The table stores both cache slots and the combined code length. If only one reference fits, the second slot repeats the first and the decoder discards the duplicate pixel. At the last pixel of each block it reads and writes just one pixel because the next block can use different codes.
+
+A short copy can write a full 16-pixel block and truncate it to the decoded length. The output buffer reserves space for these extra writes. When subtract-green is the first transform to undo, the decoder undoes it as it emits each literal and indexes the cache by the original coded value.
 
 Reading an occupied cache slot leaves it unchanged. Copying an entire previous period also leaves the cache unchanged, so only the final partial period needs to update the cache. The decoder builds prefix tables by doubling the populated range for each additional bit.
 

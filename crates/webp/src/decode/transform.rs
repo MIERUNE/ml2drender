@@ -139,7 +139,7 @@ fn clamped<const HALF: bool>(row: &mut [Pixel], top: &[Pixel], x: usize, end: us
 // left + top - top-left. Its choice is often clear without any distances.
 #[inline(always)]
 fn select(row: &mut [Pixel], top: &[Pixel], x: usize, end: usize) {
-    let distance = |a: Pixel, b: Pixel| (0..4).map(|i| a[i].abs_diff(b[i]) as u16).sum::<u16>();
+    let distance = |a: Pixel, b: Pixel| (0..4).map(|i| (i32::from(a[i]) - i32::from(b[i])).abs()).sum::<i32>();
     let mut left = row[x - 1];
     let mut corner = top[x - 1];
     for (p, &above) in row[x..end].iter_mut().zip(&top[x..end]) {
@@ -151,7 +151,7 @@ fn select(row: &mut [Pixel], top: &[Pixel], x: usize, end: usize) {
         } else {
             distance(above, corner) < distance(left, corner)
         };
-        left = add(*p, if use_left { left } else { above });
+        left = add(*p, std::hint::select_unpredictable(use_left, left, above));
         *p = left;
         corner = above;
     }
