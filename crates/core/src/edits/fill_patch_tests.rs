@@ -229,3 +229,23 @@ fn a_long_drag_keeps_the_bucket_small() {
     assert!(builds < 10, "{builds} builds");
     assert!(most < 400_000, "{most} bytes");
 }
+
+#[test]
+fn a_small_neighbor_does_not_rebuild_a_large_tile() {
+    // Only the northeastern tile has enough features to be patched. The first one lies in all four.
+    let grid = |i: usize| square(5. + (i % 20) as f64 * 3., 5. + (i / 20) as f64 * 3., 2.);
+    let mut features: Vec<J> = (0..300).map(|i| feature(i, json!([grid(i)]))).collect();
+    features[0] = feature(0, json!([square(-20., -20., 40.)]));
+    let view = View { center: [0., 0.], zoom: 1., width: 256, height: 256, tiled: false, ..view() };
+    let mut r = open(&features, &doc(), view);
+    r.update_geojson("s", &features[..1], &[]).unwrap();
+    draw(&mut r);
+    for size in [30., 44., 36., 50.] {
+        features[0] = feature(0, json!([square(-20., -20., size)]));
+        r.update_geojson("s", &features[..1], &[]).unwrap();
+        WORK.take();
+        let drawn = draw(&mut r);
+        assert_eq!(WORK.take().patches, 1);
+        assert!(drawn == draw(&mut open(&features, &doc(), view)));
+    }
+}
