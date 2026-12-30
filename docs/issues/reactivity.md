@@ -1,29 +1,23 @@
 ---
 type: Issue
 title: Adoption questions for ADR 0004
-status: draft
+status: deprecated
 ---
 
 # Adoption questions for ADR 0004
 
-The [workflow roadmap](interactive-map-roadmap.md) owns implementation status for both bindings. This issue asks what must be settled before accepting [ADR 0004](../decisions/0004-reactivity.md). The [draft contract](interactive-map-api.md) describes observable behavior.
+This issue is closed. [ADR 0004](../decisions/0004-reactivity.md) was accepted on 2026-12-30. The text below keeps the evidence and the reasoning. Current status is in the [workflow roadmap](interactive-map-roadmap.md) and the [draft contract](interactive-map-api.md).
 
-## Proposed acceptance criteria
+## Outcome
 
-Resolve each question by checking the promised behavior or narrowing the ADR explicitly. Acceptance does not require every roadmap item to ship.
-
-1. **API boundary.** Preserve independent rendering and interactive continuity. For each proposed breaking change, map existing callers to the replacement and run the [migration scenarios](interactive-map-api.md#migration-scenarios). The exact set of methods to move remains open.
-2. **Atomic updates.** Replay initial load, incremental edits and replacement with the same invalid declarations. Agree on the scope of strict validation. A rejected candidate must preserve both the last applied state and any valid fallback.
-3. **Visual continuity and identity.** Define which layers and sources survive replacement. Demonstrate compatible symbol fades or document the reset boundary. Compare settled pixels and picking against a fresh session. During a failed presentation, clicks must still target the previous frame.
-4. **Resource lifecycle.** Specify which URLs are immutable, what may be refreshed in place and how a stale response is discarded. Confirm the [host-owned retry and cancellation boundary](#retry-after-a-failed-download) so a stationary map can recover from transient failure without a fixed library schedule or unrelated state changes. A superseded request must never wake a disposed session.
-
-## Open decisions
-
-- **`MapRenderer` slimming scope and migration**: `MapRenderer` deprecates its imperative edits (`setStyle`, `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter`, `setLayerZoomRange`) and continuous-frame hooks (`onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading`, `isFading`), to be removed in 2.0. `globalState` covers variants of paint, layout and filters. The Python and Swift renderers have neither the edits nor the hooks. Before removal, move the browser demo to an internal API, because it draws projected views as they load and [sessions do not support them](interactive-map-roadmap.md), then migrate the tests and benchmarks that use these members.
-- **Source replacement and `feature-state` identity**: when a source is replaced with unchanged ID, type, and options, `MapSession` currently reapplies declared `featureState` by feature ID, matching a fresh session ([session-reconciliation.md](session-reconciliation.md)). With `generateId: true` or a URL-backed GeoJSON whose records reorder, the same textual ID can refer to a different feature. Alternatives: keep fresh-session equivalence and recommend stable IDs / `promoteId`, or introduce explicit source generations / reset semantics. Next check: test ID-reassignment cases against [complete replacement](../measurements/structural-edits/geojson-submit.md) and scoped queries.
-- **Sprite and glyph freshness (`#348` remainder)**: stale-while-revalidate refreshes expired tiles, images, TileJSON, and GeoJSON in place, but sprites and glyphs never expire and do not reflect updated contents served at an unchanged URL. Alternatives: extend stale-while-revalidate to sprites and glyphs (invalidating dependent symbol/pattern buckets on byte change) or document sprites and glyphs as immutable per URL. Next check: measure the memory and redraw cost of revalidating sprite JSON/PNG and glyph ranges vs. URL versioning.
-- **Explicit cross-scope source references and named layer slots**: `#479` added opt-in named overlay `slots` (coexisting with `beforeId`) and explicit read-only `baseSources` bindings while preserving default scope isolation. The [application trial](#trial-in-an-application) covered highlights and slots across basemap switches with delayed tiles.
-- **Fault isolation for an invalid overlay fragment**: whole-snapshot atomic rejection remains the default so the displayed map stays consistent, and `#490` added opt-in `overlayErrorPolicy: 'retain-last-valid'` to keep valid sibling overlays and camera updates moving while quarantining an invalid scope with diagnostics. The [application trial](#trial-in-an-application) led the framework packages to default to `retain-last-valid`, because separate components own the overlays. Still open: whether valid `featureState` should still apply while the layers of its scope are invalid.
+| Question | Decision |
+| --- | --- |
+| What leaves `MapRenderer`? | Its edits and continuous-frame hooks, in 2.0. See [the remaining work](map-renderer-slimming.md). |
+| What keeps feature state after a source is replaced? | The feature ID, as in a fresh session. Use stable IDs or `promoteId` for selections. |
+| Do sprites and glyphs refresh at an unchanged URL? | No. They are immutable per URL within a session. |
+| How do overlays refer to the base style? | Through `slots` or `beforeId` for order and `baseSources` for data (#479). Scopes stay isolated otherwise. |
+| What does one invalid overlay stop? | The whole submission by default. With `retain-last-valid` (#490), the default of the framework packages, only its own scope, including new selections in it. |
+| Who retries a failed download? | Later draws after a growing delay by default, or only the host with `retryPolicy: 'manual'`. `retryFailed()` works in both. |
 
 ## Trial in an application
 
@@ -38,7 +32,7 @@ Resolve each question by checking the promised behavior or narrowing the ADR exp
 
 **What `<Map>` lacked.** Each version first needed the same 94 lines around the component: a second motion helper for flights, clicks and hover with their timing, and a way to keep the session. `<Map>` now offers `flyTo` and `easeTo`, `onClick` and `onHover`, and `getSession()`, and the lines are gone. The shared parts are `attachMapPicking` and `flyTo`/`easeTo` of `attachMapCanvas` in `@ml2drender/wasm`. The framework packages also default to `retain-last-valid`. Sessions created directly still default to `reject`.
 
-**Limits to decide on.**
+**Limits, now part of the decision.**
 
 - An invalid layer holds back its whole scope. While the expression was broken, a new selection in the same overlay did not appear either. With the default `reject`, the basemap did not switch either.
 - With `generateId`, removing the first point moved the selection to the next one. The state follows the ID, as declared.
@@ -48,7 +42,7 @@ Resolve each question by checking the promised behavior or narrowing the ADR exp
 - Both JavaScript bindings accept `sourceVersions` on the base snapshot and each overlay. A matching token for the same source and scope reuses the previous capture. When a submission is pending, it alone supplies the tokens. Removing a source or omitting the token breaks reuse. Other sources keep their normal capture behavior. With `immutable: true`, callers must still replace each changed ancestor.
 - The session reports `unsupported` for ignored 2D declarations, including nonzero runtime `view.pitch`, terrain, fill extrusions and unsupported source types that pass validation. An applied or unchanged declaration can carry diagnostics. Missing overlay sources produce `missing-source`. Invalid declarations still reject with `invalid`. The [shared tests](../../packages/ml2drender/tests/versions-diagnostics.ts) exercise both bindings.
 
-## Checks before acceptance
+## Checks from before acceptance
 
 - **Symbol fade continuity across `setStyle` (`#345` remainder — implemented in `#547`)**: `set_compiled_style` now preserves compatible `symbol::fade::Fades` via `Fades::remap` when sprite, glyph, projection, source and symbol layout compatibility hold, retiring fades on incompatible changes and always calling `invalidate_frame()` so stale placement boxes never leak into `FeatureIndex` (`set_style_preserves_compatible_symbol_fades_without_stale_queries`).
 - **Session validation (#347).** Keep root extensions such as `id` admissible. Check the [scope-specific policy](renderer-cooperation-and-roadmap.md#decide-which-findings-block-publication) for nested fields and unsupported source types in both bindings.
@@ -75,12 +69,14 @@ The [Sans-IO principle](../decisions/0001-pure-rust-sans-io-core.md) leaves retr
 
 ### Proposed recovery contract
 
+The implementation differs in one point: by default, later draws retry after a delay. `retryPolicy: 'manual'` follows the proposal.
+
 1. **While loading**, let a custom loader keep its promise pending across attempts. Keep sharing the request while consumers still need it. Success invalidates the current view if the result is relevant.
 2. **After rejection**, report the failure and keep it distinct from a missing resource (`null`). Preserve usable stale data. A pan, fade or unrelated redraw must not retry a continuously needed failed resource on its own.
 3. **On host request**, allow immediate recovery without a camera or style change. One option is `session.retryFailed()`, which would request a redraw. At draw time, retry only failures still needed by the current source generation. Coalesce repeated triggers and skip pending requests. Decide whether leaving and re-entering the viewport resets a failure.
 4. **When demand ends**, detach each obsolete consumer. Cancel the underlying operation and any loader retry delay only when the last consumer leaves. Ignore late success and failure even if the same URL is requested again. Cancellation must not report a download failure.
 
-The current `WasmBackend.follow` calls `fetch` without a consumer signal. The loader receives the shared request’s `AbortSignal`, but panning away does not detach that progressive consumer. Resolve this before moving automatic retries into a replaceable default loader.
+Replacing or disposing a session detaches its consumers (#558). Panning away keeps the download, so that a return trip can use it.
 
 **Migration.** A custom loader that relies on retries during later draws would need to retry within its promise or use the host recovery trigger after rejection. A loader may also choose to stop after the first failure. Decide separately whether the default loader retries, how it bounds attempts and when it reports errors. A complete render must still be able to fail promptly.
 
@@ -105,11 +101,3 @@ Start with the existing submission outcomes, frame flags and error callback. Tes
 Before choosing an adapter, check the [workflow limits](interactive-map-roadmap.md#workflow-support) for browser controls, projection and concurrency. A working component probe still leaves canvas upload, resizing, focus, input, teardown, and collecting/ordering fragments contributed by scattered UI components to the application. Compare a main-thread session with a worker-owned session using the same Svelte map, base switch and Places overlay. Measure input latency, frame times and the cost of transferring data and pixels. Tie asynchronous queries to the displayed revision and sequence. Use those results to decide where to collect fragments and how to isolate failures before committing to a shared adapter API.
 
 A camera-only submission can scan an entire mutable GeoJSON collection: a synthetic 50,000-point collection measures ~15.4 ms median in `capture()` under default mutable capture versus ~0.0013 ms with `immutable: true`. Test a mutable Svelte 5 camera alongside stable large GeoJSON using per-source `sourceVersions` (or global `immutable: true` only when callers replace every changed ancestor). The [equal submission measurements](../measurements/map-session/README.md#equal-submissions) cover smaller inputs.
-
-## Follow-up experiments after adoption
-
-These experiments can proceed independently of the ADR. Measure memory and frame time before adding cache controls or changing backend concurrency.
-
-- **Memory budget granularity**: `TileRetention` (`'lru' | 'parent' | 'none'`) expresses coarse policies, whereas dense urban tiles vary widely in decoded memory. Alternatives: keep `TileRetention` plus `MAX_CACHED_TILES` as-is, or pass an explicit byte-budget LRU limit into the Rust core for memory-rich static servers and constrained Edge Workers. Next check: measure peak Wasm and native memory across dense z14 tiles under `lru`, `parent`, and a byte-capped LRU.
-- **Native backend concurrency during I/O**: Wasm shares one backend across overlapping view/state draws, whereas the Node native backend draws one frame at a time and stages a replacement handle when an update arrives during slow I/O ([map-session/README.md](../measurements/map-session/README.md#camera-updates-during-a-draw)). Next check: evaluate whether the native backend should share downloads across view changes like Wasm or keep single-draw simplicity.
-- **[Background reuse during hover](hover-background-reuse.md)**. Measure queryable frames before considering a new cache.
