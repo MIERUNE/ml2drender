@@ -229,7 +229,7 @@ impl Renderer {
                 });
                 if let Some((k, x, y)) = found {
                     last = k;
-                    let dem = &dems[order[k]].as_ref().unwrap().dem;
+                    let dem = dems[order[k]].as_ref().unwrap().elevations();
                     let d = dem.dim() as f64;
                     elevation = dem.elevation_at(x * d, y * d);
                 }
