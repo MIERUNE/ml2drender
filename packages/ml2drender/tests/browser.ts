@@ -1073,18 +1073,18 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
   // Panning never lowers it, and neither does one slow draw.
   for (const x of [1, 2, 3]) assert.equal(await step({ center: [x, 10] }), undefined);
   for (const bearing of [1, 2]) assert.equal(await step({ bearing }), undefined);
-  assert.equal(await step({ bearing: 3 }), 1.25);
+  assert.equal(await step({ bearing: 3 }), 1.5);
   // It stays low when draws get faster, and for tiles that arrive in between.
   cost = 5;
-  assert.equal(await step({ zoom: 5.1 }), 1.25);
-  assert.equal(await step({}), 1.25);
+  assert.equal(await step({ zoom: 5.1 }), 1.5);
+  assert.equal(await step({}), 1.5);
   clock += 200;
-  assert.equal(await step({}), 1.25);
+  assert.equal(await step({}), 1.5);
   await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(drawn.at(-1), undefined, 'a pause draws sharply without a new submission');
 
   // A little too slow takes a smaller step, and an exception among fast draws does nothing.
-  cost = 20.5;
+  cost = 34;
   for (const bearing of [4, 5]) assert.equal(await step({ bearing }), undefined);
   assert.equal(await step({ bearing: 6 }), 1.75);
   clock += 200;
@@ -1095,6 +1095,10 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
     assert.equal(await step({ bearing }), undefined);
   }
 
+  // 30 frames per second is enough to stay sharp.
+  cost = 33;
+  for (const bearing of [12, 13, 14, 15]) assert.equal(await step({ bearing }), undefined);
+
   // The end of a gesture does not wait for a pause.
   cost = 60;
   const pointer = { pointerId: 1, button: 2, clientX: 55, clientY: 55 };
@@ -1103,13 +1107,24 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
     canvas.dispatch('pointermove', { ...pointer, clientX: x });
     await step({});
   }
-  assert.equal(drawn.at(-1), 1.25);
+  assert.equal(drawn.at(-1), 1.5);
   drawn.length = 0;
   canvas.dispatch('pointerup', pointer);
   await settle();
   assert.deepEqual(drawn, [undefined]);
   host.dispose();
   invalidations.length = 0;
+
+  // At least three quarters of the ratio of the view remain, and never less than 1.25.
+  for (const [pixelRatio, lowest] of [[3, 2.25], [2, 1.5], [1.5, 1.25], [1.25, undefined]] as const) {
+    cost = 1000;
+    host = attach();
+    for (const bearing of [16, 17, 18, 19, 20]) await step({ bearing, pixelRatio });
+    assert.equal(drawn.at(-1), lowest);
+    host.dispose();
+    invalidations.length = 0;
+  }
+  view = { ...view, pixelRatio: 2 };
 
   // Off, or without room below the ratio of the view.
   host = attach(false);

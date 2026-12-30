@@ -91,8 +91,8 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
   /** Snap north-up Mercator drags and their inertia to whole output pixels, so that most pixels can be reused.
    * The final draw uses the exact requested center. Default true. */
   pixelPan?: boolean;
-  /** Lower the pixel ratio, to 1.25 at the least, while the zoom or bearing changes and drawing cannot keep up.
-   * The map is drawn sharply again when the motion ends or pauses. Default true. */
+  /** Lower the pixel ratio by up to a quarter, but not below 1.25, while the zoom or bearing changes and drawing
+   * cannot reach about 30 frames per second. The map is drawn sharply again when the motion ends or pauses. Default true. */
   adaptivePixelRatio?: boolean;
   /** Enable double-click zoom. Default true. */
   doubleClickZoom?: boolean;
@@ -277,9 +277,11 @@ function measureCanvas(canvas: HTMLCanvasElement, getRatio: () => number, conten
   return { width, height, pixelRatio };
 }
 
-// Lower the pixel ratio when draws take longer than SLOW_DRAW, aiming at TARGET_DRAW (milliseconds).
-const SLOW_DRAW = 20;
-const TARGET_DRAW = 16;
+// Lower the pixel ratio only when draws take longer than this many milliseconds, about 30 frames per second.
+// A sharp map matters more than reaching the frame rate of a GPU.
+const SLOW_DRAW = 1000 / 30;
+// Keep at least this part of the ratio of the view, even if that leaves fewer frames.
+const MIN_MOTION_SCALE = 0.75;
 // Sprites and raster tiles have another density at a ratio of 1 and would have to be loaded again.
 const MIN_MOTION_RATIO = 1.25;
 // Draw sharply again when the zoom and bearing have not changed for this long.
@@ -404,9 +406,10 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       lastTurnMs = ended - started;
       turnedAt = ended;
       const ratio = Math.min(view.pixelRatio, maxPixelRatio ?? Infinity);
-      if (ms > SLOW_DRAW && ratio > MIN_MOTION_RATIO) {
+      const lowest = Math.max(MIN_MOTION_RATIO, view.pixelRatio * MIN_MOTION_SCALE);
+      if (ms > SLOW_DRAW && ratio > lowest) {
         // Steps of a quarter, always at least one step down.
-        maxPixelRatio = Math.max(MIN_MOTION_RATIO, Math.floor(ratio * Math.sqrt(TARGET_DRAW / ms) * 4) / 4);
+        maxPixelRatio = Math.max(lowest, Math.floor(ratio * Math.sqrt(SLOW_DRAW / ms) * 4) / 4);
         lastTurnMs = 0;
       }
     }
