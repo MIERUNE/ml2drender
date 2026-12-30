@@ -75,13 +75,14 @@ impl TileJson {
 }
 
 /// The source `filter`: features of a FeatureCollection are kept where it evaluates to true
-/// (at zoom 0, against the GeoJSON properties and id).
-fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str) -> bool + Sync)) {
-    if data["type"] != "FeatureCollection" {
-        return;
-    }
-    let mut scan = e.scan();
-    let keep = |f: &J| {
+/// (at zoom 0, against the GeoJSON properties and id). Without a filter all are.
+fn geojson_filter<'a>(
+    filter: Option<&'a expression::Expression>,
+    check: &'a (dyn Fn(&str) -> bool + Sync),
+) -> impl FnMut(&J) -> bool + 'a {
+    let mut scan = filter.map(|e| e.scan());
+    move |f| {
+        let Some(scan) = &mut scan else { return true };
         let properties = match expression::Value::from_json(&f["properties"]) {
             expression::Value::Object(o) => expression::Properties::Object(o),
             _ => Default::default(),
@@ -90,10 +91,6 @@ fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str
         feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
         let ctx = expression::EvalContext::new(&feature).with_supported_script(check);
         matches!(scan.evaluate(&ctx), expression::Value::Bool(true))
-    };
-    // Preserve source order. Indexing assigns generateId from the filtered positions.
-    if let Some(features) = data.get_mut("features").and_then(J::as_array_mut) {
-        features.retain(keep);
     }
 }
 
@@ -132,14 +129,28 @@ impl GeoJsonConfig {
         }
     }
 
+    /// Like `build` with a downloaded document. Also whether it has a GeoJSON type.
+    pub(crate) fn read(
+        &self,
+        bytes: &[u8],
+        check: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Option<(geojson::GeoJsonIndex, bool)> {
+        let mut keep = geojson_filter(self.filter.as_deref(), check);
+        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut keep)
+    }
+
     pub(crate) fn build(
         &self,
         mut data: J,
         check: &(dyn Fn(&str) -> bool + Sync),
         inline: bool,
     ) -> geojson::GeoJsonIndex {
-        if let Some(filter) = self.filter.as_deref() {
-            filter_geojson(&mut data, filter, check);
+        // Preserve source order. Indexing assigns generateId from the filtered positions.
+        if self.filter.is_some()
+            && data["type"] == "FeatureCollection"
+            && let Some(features) = data.get_mut("features").and_then(J::as_array_mut)
+        {
+            features.retain(geojson_filter(self.filter.as_deref(), check));
         }
         let mut index = geojson::GeoJsonIndex::new(&data, self.options.clone());
         if inline && self.filter.is_none() {
@@ -179,20 +190,20 @@ impl PendingConfig {
         check: &(dyn Fn(&str) -> bool + Sync),
         attribution: &mut Option<Rc<str>>,
     ) -> (Data, Option<&'static str>) {
-        let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else {
-            if let Self::TileJson(overrides) = self {
-                *attribution = overrides.tile_json(None).attribution.map(Rc::from);
-            }
-            return (Data::Failed, bytes.map(|_| "it is not valid JSON"));
-        };
+        let invalid = bytes.map(|_| "it is not valid JSON");
         match self {
             Self::GeoJson(config) => {
+                let Some((index, known)) = bytes.and_then(|b| config.read(b, check)) else {
+                    return (Data::Failed, invalid);
+                };
                 // An API can answer with a JSON error message. It has no features.
-                let known = doc["type"].as_str().is_some_and(geojson::is_type);
-                let index = Rc::new(config.build(doc, check, false));
-                (Data::GeoJson { index, inline: None }, (!known).then_some("it has no GeoJSON type"))
+                (Data::GeoJson { index: Rc::new(index), inline: None }, (!known).then_some("it has no GeoJSON type"))
             }
             Self::TileJson(overrides) => {
+                let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else {
+                    *attribution = overrides.tile_json(None).attribution.map(Rc::from);
+                    return (Data::Failed, invalid);
+                };
                 let (tiles, resolved) = TileJson::resolve(overrides, Some(&doc));
                 // Metadata may change without invalidating any decoded tiles.
                 *attribution = resolved;
