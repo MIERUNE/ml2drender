@@ -37,8 +37,9 @@ function same(d: { pixels: number; max: number; hits: boolean }, edge = 40) {
   assert.ok(d.pixels <= edge, `${d.pixels} pixels differ, by up to ${d.max}`);
 }
 
-test('a drag uploads one parcel and matches the CPU', async t => {
-  const [first, ...edits] = await run('drag', 2000);
+// Enough parcels for tiles to be patched, in source order. Sorted ones are always built again.
+for (const [count, sorted] of [[8000, false], [8000, true], [500, false]] as const) test(`a drag among ${count}${sorted ? ' sorted' : ''} parcels uploads one and matches the CPU`, async t => {
+  const [first, ...edits] = await run('drag', count, sorted);
   t.diagnostic(await run('adapter'));
   t.diagnostic(JSON.stringify([first, ...edits]));
   same(first!);
@@ -86,15 +87,18 @@ test('the demo drags a corner with the pointer', async () => {
   await demo.mouse.down();
   await demo.mouse.move(box.x + 355, box.y + 235, { steps: 5 });
   await demo.mouse.up();
-  await demo.waitForFunction(() => document.querySelector('output')!.value.includes(' 240 bytes'));
+  await demo.waitForFunction(() => document.querySelector('output')!.value.includes(' 336 bytes'));
   if (process.env.SCREENSHOT) await demo.screenshot({ path: process.env.SCREENSHOT });
   await demo.close();
 });
 
-test('stages of an edit', async t => {
+test('stages of a change', async t => {
   for (const count of [1_000, 10_000, 100_000]) {
-    for (const queries of [true, false]) {
-      t.diagnostic(`${count}${queries ? '' : ' without hits'}: ${JSON.stringify(await run('stages', count, 21, queries))}`);
+    for (const kind of ['move', 'vertex', 'pan', 'recolor'] as const) {
+      for (const queries of [true, false]) {
+        const stages = await run('stages', count, kind, kind === 'recolor' ? 21 : 101, queries);
+        t.diagnostic(`${count} ${kind}${queries ? '' : ' without hits'}: ${JSON.stringify(stages)}`);
+      }
     }
   }
 });

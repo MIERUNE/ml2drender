@@ -7,15 +7,19 @@
 use crate::{
     Error, FeatureIndex, HashMap, Renderer,
     expression::style::LayerType,
+    query::LayerIndex,
     render::{
         self,
-        gpu::{TileMesh, gpu_fills},
+        gpu::{Colors, Geometry, HeldTile, TileFill, Vertex, gpu_fills},
         raster::LayerBlend,
     },
+    retained::MAX_QUERY_DELTA,
+    style::Layer,
     tile::RenderTile,
     tile_resolution::FrameTiles,
 };
 use serde_json::{Value as J, json};
+use std::sync::Arc;
 
 type Key = (usize, RenderTile);
 
@@ -23,7 +27,16 @@ type Key = (usize, RenderTile);
 #[derive(Default)]
 pub(crate) struct Meshes {
     next: u32,
-    live: HashMap<Key, (u32, TileMesh)>,
+    live: HashMap<Key, (u32, HeldTile)>,
+    /// The hits of the last frame, by `Layer::index`.
+    hits: HashMap<usize, LayerHits>,
+}
+
+/// A layer's hits in output pixels, and where they are valid.
+struct LayerHits {
+    layer: String,
+    tiles: Vec<(RenderTile, [usize; 4], [f64; 4])>,
+    index: Arc<LayerIndex>,
 }
 
 const VERTEX: usize = 12;
@@ -43,7 +56,7 @@ impl Writer {
         self.writes.push(json!({"mesh":mesh,"buffer":buffer,"offset":offset,"start":start,"length":length}));
     }
 
-    fn vertices(&mut self, mesh: u32, at: usize, v: &[([f32; 2], u32)]) {
+    fn vertices(&mut self, mesh: u32, at: usize, v: &[Vertex]) {
         let words = v.iter().flat_map(|(p, slot)| [p[0].to_le_bytes(), p[1].to_le_bytes(), slot.to_le_bytes()]);
         self.write(mesh, "vertex", at * VERTEX, words);
     }
@@ -81,9 +94,11 @@ impl Renderer {
         if self.active_warp().is_some() || self.view.margin != 0 {
             return unsupported("a projected view or a margin");
         }
+        // Like `render`, show the values that paint transitions lead to.
+        self.step_paint_transitions(None);
         let mut meshes = std::mem::take(&mut self.gpu);
+        // A failed frame leaves what the executor holds as it was.
         let result = self.build_gpu_frame(&mut meshes);
-        // A failed frame leaves the executor's buffers as they were.
         self.gpu = meshes;
         let (bytes, index) = result?;
         self.feature_index = index;
@@ -101,6 +116,7 @@ impl Renderer {
         let mut frame = FrameTiles::default();
         let mut clear = [0u8; 4];
         let mut tiles = Vec::new();
+        let mut hits = HashMap::default();
         for (i, layer) in self.style.layers.iter().enumerate() {
             if layer.is_hidden(&eval) {
                 continue;
@@ -120,13 +136,17 @@ impl Renderer {
                         continue;
                     };
                     let resolved = frame.get(self, name, src);
+                    let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
+                    let state = self.feature_state.revision();
                     let fills = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                        gpu_fills(layer, &ctx, tiles, clip)
+                        let fills = gpu_fills(layer, &ctx, tiles, clip, state, held)?;
+                        if let Some(index) = &mut index {
+                            let old = meshes.hits.get(&layer.index);
+                            hits.insert(layer.index, layer_hits(index, layer, &ctx, tiles, clip, &fills, old));
+                        }
+                        Ok::<_, Error>(fills)
                     })?;
                     tiles.extend(fills.into_iter().map(|fill| ((layer.index, fill.tile), fill)));
-                    if let Some(index) = &mut index {
-                        self.index_vector_layer(index, layer, &ctx, src, resolved, (w, h));
-                    }
                 }
                 _ => return unsupported("a layer that is not a fill"),
             }
@@ -136,49 +156,64 @@ impl Renderer {
         }
 
         // Everything is supported. Only now change what the executor is told to hold.
+        meshes.hits = hits;
         let mut out = Writer::default();
         let (mut creates, mut draws) = (Vec::new(), Vec::new());
         let mut old = std::mem::take(&mut meshes.live);
         for (key, fill) in tiles {
-            let mesh = fill.mesh;
-            let id = match old.remove(&key) {
-                Some((id, before)) if before.slots == mesh.slots => {
-                    for run in runs(mesh.slots.len(), |i| {
-                        let range = mesh.slots[i].vertices.clone();
-                        mesh.vertices[range.clone()] != before.vertices[range]
-                    }) {
-                        let range = mesh.slots[run.start].vertices.start..mesh.slots[run.end - 1].vertices.end;
-                        out.vertices(id, range.start, &mesh.vertices[range]);
+            let before = old.remove(&key);
+            let (id, held) = match fill.geometry {
+                Geometry::Slots(slots) => {
+                    let (id, mut held) = before.expect("slots change in a held tile");
+                    for (slot, mesh, hash) in slots {
+                        let [vertices, indices] = held.starts[slot].map(|v| v as usize);
+                        out.vertices(id, vertices, &mesh.vertices);
+                        out.indices(id, indices, &mesh.indices);
+                        held.hashes[slot] = hash;
                     }
-                    for run in runs(mesh.slots.len(), |i| {
-                        let range = mesh.slots[i].indices.clone();
-                        mesh.indices[range.clone()] != before.indices[range]
-                    }) {
-                        let range = mesh.slots[run.start].indices.start..mesh.slots[run.end - 1].indices.end;
-                        out.indices(id, range.start, &mesh.indices[range]);
+                    match fill.colors {
+                        Colors::Slots(colors) => {
+                            for (slot, color) in colors {
+                                if std::mem::replace(&mut held.colors[slot], color) != color {
+                                    out.colors(id, slot, &[color]);
+                                }
+                            }
+                        }
+                        Colors::All(colors) => {
+                            for run in runs(colors.len(), |i| colors[i] != held.colors[i]) {
+                                out.colors(id, run.start, &colors[run]);
+                            }
+                            held.colors = colors;
+                        }
                     }
-                    for run in runs(mesh.slots.len(), |i| mesh.colors[i] != before.colors[i]) {
-                        out.colors(id, run.start, &mesh.colors[run]);
-                    }
-                    id
+                    (id, HeldTile { revision: fill.revision, paint: fill.paint, ..held })
                 }
-                before => {
-                    // Ranges moved. A new mesh leaves frames that still use the old one alone.
+                Geometry::All(starts, mesh, hashes) => {
+                    let colors = match fill.colors {
+                        Colors::All(colors) => colors,
+                        Colors::Slots(changed) => {
+                            let mut colors = before.as_ref().expect("some colors are held").1.colors.clone();
+                            changed.into_iter().for_each(|(slot, color)| colors[slot] = color);
+                            colors
+                        }
+                    };
+                    // A new mesh leaves frames that still use the old one alone.
                     if let Some(before) = before {
                         old.insert(key, before);
                     }
                     meshes.next += 1;
                     let id = meshes.next;
                     creates.push(json!({"mesh":id,"vertex":mesh.vertices.len() * VERTEX,
-                        "index":mesh.indices.len() * 4,"color":mesh.colors.len() * 16}));
+                        "index":mesh.indices.len() * 4,"color":colors.len() * 16}));
                     out.vertices(id, 0, &mesh.vertices);
                     out.indices(id, 0, &mesh.indices);
-                    out.colors(id, 0, &mesh.colors);
-                    id
+                    out.colors(id, 0, &colors);
+                    (id, HeldTile { revision: fill.revision, paint: fill.paint, starts, hashes, colors })
                 }
             };
-            draws.push(json!({"mesh":id,"count":mesh.indices.len(),"clip":fill.clip,"toScreen":fill.to_screen}));
-            meshes.live.insert(key, (id, mesh));
+            let count = held.starts.last().map_or(0, |end| end[1]);
+            draws.push(json!({"mesh":id,"count":count,"clip":fill.clip,"toScreen":fill.to_screen}));
+            meshes.live.insert(key, (id, held));
         }
         let mut drops: Vec<u32> = old.into_values().map(|(id, _)| id).collect();
         drops.sort_unstable();
@@ -194,117 +229,46 @@ impl Renderer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::View;
-    use std::collections::BTreeMap;
-
-    /// Stands in for the executor: buffers by mesh, and the last header.
-    #[derive(Default)]
-    struct Gpu {
-        meshes: BTreeMap<u64, BTreeMap<String, Vec<u8>>>,
-        header: J,
-        written: usize,
-    }
-
-    impl Gpu {
-        fn apply(&mut self, frame: &[u8]) {
-            let n = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
-            let header: J = serde_json::from_slice(&frame[4..4 + n]).unwrap();
-            let payload = &frame[4 + n..];
-            for c in header["creates"].as_array().unwrap() {
-                let sizes = ["vertex", "index", "color"].map(|k| (k.into(), vec![0; c[k].as_u64().unwrap() as usize]));
-                assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), sizes.into()).is_none());
+/// Index the hits of a layer. The changes that updated its triangles also say which hits to replace.
+fn layer_hits(
+    index: &mut FeatureIndex,
+    layer: &Layer,
+    ctx: &render::Ctx,
+    tiles: &[render::TileFeatures],
+    clip: [usize; 4],
+    fills: &[TileFill],
+    old: Option<&LayerHits>,
+) -> LayerHits {
+    index.set_clip(clip);
+    let place: Vec<_> = fills.iter().map(|f| (f.tile, f.clip, f.to_screen)).collect();
+    let changed: Option<Vec<(RenderTile, usize)>> = fills
+        .iter()
+        .map(|f| Some(f.features.as_ref()?.iter().map(|&i| (f.tile, i))))
+        .collect::<Option<Vec<_>>>()
+        .map(|c| c.into_iter().flatten().collect());
+    let finish = |index| LayerHits { layer: layer.id().to_owned(), tiles: place.clone(), index };
+    if let (Some(old), Some(changed)) = (old.filter(|o| o.layer == layer.id() && o.tiles == place), changed) {
+        if changed.is_empty() {
+            index.push_layer(old.index.clone());
+            return finish(old.index.clone());
+        }
+        let order: Vec<RenderTile> = tiles.iter().map(|tf| tf.tile).collect();
+        if let Some((base, replaced)) = old.index.delta_base(&order) {
+            let mut replaced = replaced.cloned().unwrap_or_default();
+            replaced.extend(changed);
+            if replaced.len() <= MAX_QUERY_DELTA {
+                let mut subset: Vec<_> = replaced.iter().copied().collect();
+                subset.sort_unstable_by_key(|(tile, i)| (order.iter().position(|t| t == tile), *i));
+                index.begin_delta_layer(layer, clip, base, order, replaced);
+                render::query_vector_layer(layer, ctx, tiles, clip, Some(&subset), index);
+                return finish(index.finish_layer().expect("a layer was begun"));
             }
-            for w in header["writes"].as_array().unwrap() {
-                let [offset, start, length] = ["offset", "start", "length"].map(|k| w[k].as_u64().unwrap() as usize);
-                let mesh = self.meshes.get_mut(&w["mesh"].as_u64().unwrap()).unwrap();
-                mesh.get_mut(w["buffer"].as_str().unwrap()).unwrap()[offset..offset + length]
-                    .copy_from_slice(&payload[start..start + length]);
-            }
-            for id in header["drops"].as_array().unwrap() {
-                self.meshes.remove(&id.as_u64().unwrap()).unwrap();
-            }
-            self.written = payload.len();
-            self.header = header;
-        }
-
-        /// What it would draw, independent of mesh names.
-        fn scene(&self) -> Vec<(J, J, &BTreeMap<String, Vec<u8>>)> {
-            let draws = self.header["draws"].as_array().unwrap();
-            assert_eq!(draws.len(), self.meshes.len(), "no mesh leaks");
-            draws
-                .iter()
-                .map(|d| (d["clip"].clone(), d["toScreen"].clone(), &self.meshes[&d["mesh"].as_u64().unwrap()]))
-                .collect()
         }
     }
-
-    fn parcel(id: usize, x: f64, corner: f64) -> J {
-        json!({"type":"Feature","id":id,"properties":{"key":id},"geometry":{"type":"Polygon",
-            "coordinates":[[[x,0.],[x+0.02,0.],[x+corner,0.02],[x,0.02],[x,0.]]]}})
-    }
-
-    fn style(features: &[J], opacity: f64) -> String {
-        json!({"version":8,"sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
-            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#fff"}},
-                {"id":"parcels","type":"fill","source":"s","layout":{"fill-sort-key":["get","key"]},
-                "paint":{"fill-antialias":false,"fill-opacity":opacity,
-                    "fill-color":["match",["id"],1,"#f00",2,"#0f0","#00f"]}}]})
-        .to_string()
-    }
-
-    fn view() -> View {
-        View {
-            center: [0.05, 0.01],
-            zoom: 12.,
-            bearing: 0.,
-            width: 256,
-            height: 256,
-            pixel_ratio: 1.,
-            margin: 0,
-            tiled: false,
-        }
-    }
-
-    #[test]
-    fn frames_send_the_edited_feature_and_reproduce_a_fresh_one() {
-        let mut features: Vec<J> = (0..50).map(|i| parcel(i, i as f64 * 0.002, 0.02)).collect();
-        let mut r = Renderer::new(&style(&features, 0.5), view()).unwrap();
-        let mut gpu = Gpu::default();
-        gpu.apply(&r.gpu_frame().unwrap());
-        let all = gpu.written;
-        gpu.apply(&r.gpu_frame().unwrap());
-        assert_eq!(gpu.written, 0, "an unchanged frame uploads nothing");
-        for corner in [0.03, 0.025, 0.02] {
-            features[20] = parcel(20, 0.04, corner);
-            r.update_geojson("s", &features[20..21], &[]).unwrap();
-            gpu.apply(&r.gpu_frame().unwrap());
-            assert!(gpu.written > 0 && gpu.written < all / 20, "{} of {all}", gpu.written);
-            let mut fresh = Gpu::default();
-            fresh.apply(&Renderer::new(&style(&features, 0.5), view()).unwrap().gpu_frame().unwrap());
-            assert!(gpu.scene() == fresh.scene());
-        }
-        // The ordinary renderer still sees every edit.
-        let cpu = r.render().unwrap();
-        assert!(cpu == Renderer::new(&style(&features, 0.5), view()).unwrap().render().unwrap());
-    }
-
-    #[test]
-    fn an_unsupported_frame_leaves_the_buffers_in_step() {
-        let mut features: Vec<J> = (0..5).map(|i| parcel(i, i as f64 * 0.01, 0.02)).collect();
-        let mut r = Renderer::new(&style(&features, 0.5), view()).unwrap();
-        let mut gpu = Gpu::default();
-        gpu.apply(&r.gpu_frame().unwrap());
-        r.set_view(View { bearing: 30., ..view() });
-        assert!(matches!(r.gpu_frame(), Err(Error::Unsupported(_))));
-        features[2] = parcel(2, 0.02, 0.03);
-        r.update_geojson("s", &features[2..3], &[]).unwrap();
-        r.set_view(view());
-        gpu.apply(&r.gpu_frame().unwrap());
-        let mut fresh = Gpu::default();
-        fresh.apply(&Renderer::new(&style(&features, 0.5), view()).unwrap().gpu_frame().unwrap());
-        assert!(gpu.scene() == fresh.scene());
-    }
+    index.begin_layer(layer, clip);
+    render::query_vector_layer(layer, ctx, tiles, clip, None, index);
+    finish(index.finish_layer().expect("a layer was begun"))
 }
+
+#[cfg(test)]
+mod tests;

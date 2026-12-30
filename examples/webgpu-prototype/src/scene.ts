@@ -41,13 +41,15 @@ export function features(count: number): Parcel[] {
   ];
 }
 
-export const style = (features: Parcel[]) => ({
+/** The parcels are drawn in source order, or by a sort key that gives the same order. */
+export const style = (features: Parcel[], sorted = false) => ({
   version: 8,
   sources: { parcels: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
   layers: [
     { id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } },
     {
-      id: 'parcels', type: 'fill', source: 'parcels', layout: { 'fill-sort-key': ['get', 'key'] },
+      id: 'parcels', type: 'fill', source: 'parcels',
+      layout: sorted ? { 'fill-sort-key': ['get', 'key'] } : {},
       paint: {
         'fill-antialias': false, 'fill-opacity': 0.5,
         'fill-color': ['match', ['id'], 1, '#e41a1c', 2, '#377eb8', 3, '#4daf4a', '#999'],

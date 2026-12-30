@@ -20,6 +20,8 @@ pub(super) struct Edits {
     /// Elements that no polygon refers to any more: points and ring lengths, and lazy meshes.
     unused: usize,
     unused_mesh: usize,
+    #[cfg(feature = "gpu-prototype")]
+    pub(super) log: super::changes::ChangeLog,
 }
 
 impl Edits {
@@ -75,6 +77,8 @@ impl FillBucket {
     pub(super) fn patched(mut self, layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Self> {
         let loader = BucketPaths::loader(ctx, tf, Granularity::Fill);
         let mut rings = BucketPaths::default();
+        #[cfg(feature = "gpu-prototype")]
+        let mut changed = Vec::new();
         for index in self.edits.stale.take() {
             let position = self.features.binary_search_by_key(&index, |f| f.index).ok();
             let (i, feature) = match (position, ctx.prepare_bucket_feature(layer, tf, index)) {
@@ -88,6 +92,8 @@ impl FillBucket {
             }
             self.features[i] = feature;
             let Some(group) = group else { continue };
+            #[cfg(feature = "gpu-prototype")]
+            changed.push(group);
             let mut polygons = self.groups[group].1.clone();
             rings.load_with_loader(tf, index, None, &loader);
             let mut fits = true;
@@ -103,6 +109,8 @@ impl FillBucket {
             return None;
         }
         self.trim_mesh();
+        #[cfg(feature = "gpu-prototype")]
+        self.edits.log.record(&changed);
         Some(self)
     }
 

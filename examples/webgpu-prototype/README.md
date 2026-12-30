@@ -13,34 +13,46 @@ pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 
 ## How it works
 
-`Renderer::gpu_frame` (Cargo feature `gpu-prototype`) prepares tiles, evaluates paint, triangulates and compares the result with the meshes it sent before. It returns draws, the changed bytes and a hit index. [The executor](src/executor.ts) queues prepared frames. Presenting applies their writes in order, draws the newest one and switches the hits in the same synchronous step.
+`Renderer::gpu_frame` (Cargo feature `gpu-prototype`) returns draws, the bytes that changed and a hit index. [The executor](src/executor.ts) queues prepared frames. Presenting applies their writes in order, draws the newest one and switches the hits in the same synchronous step.
+
+Each fill bucket has a revision and logs which features changed. The frame asks for the changes since the revision it last used, and reads only those features to update triangles, colors and hits. Asking does not clear the log, so a frame that fails loses nothing and several consumers can follow one bucket. A bucket that was built again has a new generation. The frame then compares a 64-bit hash for each feature and uploads those that differ.
+
+The core keeps no copy of the geometry it sent, only each feature's place, hash and color. A feature that outgrows its place moves the tile to a new mesh, with twice the room for that feature.
 
 It accepts an opaque background and solid fills with `fill-antialias: false` in a north-up Mercator view. Anything else returns the reason, and the host renders on the CPU.
 
 ## Result
 
-[The test](tests/drag.test.ts) drags the middle of three overlapping translucent parcels where four tiles meet. Each presented state was compared with a fresh CPU render. On an Apple M4 Pro no channel differed by more than one step of 255, and ordered hits matched at ten points. A comparison with the previous scene found 1,055 to 32,015 different pixels, so the check can fail. Moving a corner uploaded 240 bytes, five vertices in each of four tiles, out of 129,984. A pan across the same tiles uploaded no geometry. Cancelling, a rejected batch and a frame that was prepared but never shown also matched.
+[The test](tests/drag.test.ts) drags the middle of three overlapping translucent parcels where four tiles meet. Each presented state was compared with a fresh CPU render. On an Apple M4 Pro no channel differed by more than one step of 255, and ordered hits matched at ten points. A comparison with the previous scene found 1,055 to 32,015 different pixels, so the check can fail. Moving a corner among 8,000 parcels uploaded 336 bytes, one parcel in each of four tiles, out of 478,932. Sorted parcels, whose buckets are always built again, uploaded as little. A pan across the same tiles uploaded no geometry. Cancelling, a rejected batch and a frame that was prepared but never shown also matched. [Core tests](../../crates/core/src/gpu/tests.rs) compare triangles, colors and hits with a new renderer after 150 random steps of edits, insertions, removals, paint changes, pans and failed frames.
 
-Medians of 21 edits in milliseconds, with hits:
+Milliseconds to apply a change and prepare its frame in Chrome, with hits. Each cell is the mean of 101 changes, in two alternating runs of each version. Before is commit `8eb13e43`, which built the edited tiles again and compared every feature.
 
-| Features | Apply edit | Prepare | Upload and submit | Until the GPU is idle |
-| ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 0.1 | 0.3 | 0.1 | 0.4 |
-| 10,000 | 0.1 | 1.7 | 0.1 | 0.6 |
-| 100,000 | 0.8 | 16.6 | 0.4 | 1.0 |
+| Change | Features | Before | After |
+| --- | ---: | ---: | ---: |
+| Move a corner | 10,000 | 1.46–1.48 | 0.05 |
+| | 100,000 | 14.1–14.5 | 0.03 |
+| Add or remove a corner | 10,000 | 1.47–1.49 | 0.04–0.05 |
+| | 100,000 | 15.3 | 0.03–0.04 |
+| Pan by a pixel | 10,000 | 0.84–0.85 | 0.19–0.20 |
+| | 100,000 | 7.8–8.1 | 1.5–1.7 |
 
-The features spread over sixteen times the area of the view. The browser clock is coarse, so treat values near 0.1 as an upper bound. Without hits, 100,000 features took 14.8 ms to prepare. This is one run on one machine and measures neither input latency nor presentation.
+The features spread over sixteen times the area of the view. After such an edit, upload and submission took less than the 0.1 ms steps of the browser clock, and the GPU was idle within about 0.6 ms. Adding a corner uploaded 5.8 MB before and 576 bytes after. The rest of a pan is the hit index: without hits it took 0.03 ms or less.
+
+Two cases do not improve. With 1,000 features a tile has too few to be patched, and an edit still takes 0.3 ms. A paint edit takes 18 to 21 ms with 100,000 features, because the core discards the geometry.
+
+This is one machine. The numbers include neither the session, which looks for the change in the whole collection when it is not told, nor input latency and presentation. To repeat them, run the test. For the old version, check out that commit elsewhere, copy its Wasm into `public` and leave out `recolor`, which it rejects during a paint transition.
 
 ## Mismatches
 
 | Core today | What the prototype did | Suggested next step |
 | --- | --- | --- |
-| **An edit discards the tile's bucket.** Nothing says which features changed. | Rebuilds the tile, then compares every feature with a copy of the last upload. The upload is small but preparation grows with the tile, and the copy doubles mesh memory. | [Replace geometry by feature](../../docs/issues/spatial-invalidation.md) and report the changed ranges. The CPU renderer benefits too. |
-| **Hits are patched only through the retained CPU frame.** | Rebuilds the hit index of the view for every frame. | Separate the hit index and its patches from retained pixels. |
+| **An edit discarded the tile's bucket.** Nothing said which features changed. | Solved for fills in source order: buckets are patched and report changes by revision. | Do the same for lines, and for sorted fills. |
+| **A paint edit discards geometry** when colors vary by feature. | Hashes keep the upload to the colors, but the tile is triangulated again. | Keep the bucket unless the edit needs other properties or changes its shape. |
+| **Hits belong to a camera.** They are stored in output pixels. | An edit replaces only its own hits. A pan indexes the view again. | Index hits when they are first asked for, as the CPU path does, or store them by tile. |
 | **A frame assumes that its predecessor was consumed.** Skipping one is harmless when pixels are complete, but not when a frame is a difference. | The executor keeps every prepared frame and applies skipped ones before the next. | Put a revision on uploads and let the consumer acknowledge it, so that a lost device or a long queue leads to a full upload. |
 | **Retained buffers and prepared frames conflict.** Uploading early would redraw the old frame with new geometry while its hits stayed old. | Uploads wait until presentation. | Keep this rule in the session contract. Measure the cost of a large first upload. |
-| **Triangles are built on demand behind `RefCell`, with `usize` indices and `f64` points relative to each polygon.** | Copies to `f32` positions and `u32` indices for each mesh. | Leave the CPU format alone. Convert only changed features once ranges are known. |
-| **Paint is evaluated while drawing,** and constant paint merges features into one group. | Evaluates every feature again for each frame. A color per feature keeps vertices untouched when paint changes. | Reuse evaluated paint while its inputs are unchanged. |
+| **Triangles are built on demand behind `RefCell`, with `usize` indices and `f64` points relative to each polygon.** | Converts the changed features to `f32` positions and `u32` indices. | Leave the CPU format alone. |
+| **Paint is evaluated while drawing.** | Keeps evaluated colors until the paint plan, or a zoom or state that it reads, changes. | Share this rule with the other layer types. |
 | **Tile clipping is a pixel mask.** | Uses scissor rectangles, so a rotated view is unsupported. | Add a stencil or clip in the shader. |
 | **Fill antialiasing is a one-pixel outline drawn after the interior,** on by default. | Unsupported. | Draw outlines as lines, or accept a tolerance with multisampling. Needed before most real styles work. |
 | **Old tiles are evicted while rendering.** | Never evicts them, so a long session keeps growing. | Move eviction to frame preparation. |

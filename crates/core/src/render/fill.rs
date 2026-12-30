@@ -9,6 +9,8 @@ use super::{
 
 mod build;
 #[cfg(feature = "gpu-prototype")]
+mod changes;
+#[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
 mod interior;
 mod paint;

@@ -84,7 +84,7 @@ const MAX_QUERY_ROWS: usize = 128;
 
 /// Rebuild a layer's picking index once this many rows differ from its shared base.
 /// Every update evaluates all of them again.
-const MAX_QUERY_DELTA: usize = 256;
+pub(crate) const MAX_QUERY_DELTA: usize = 256;
 
 /// Lazy feature-state ID → `(tile_index, feature_index)` lookup over raw resolved tiles for one
 /// `(source, source_layer, promote_id)` on a settled fixed-camera frame.

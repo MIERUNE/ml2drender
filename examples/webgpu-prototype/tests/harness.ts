@@ -42,9 +42,9 @@ const tests = {
     return `${vendor} ${architecture}`;
   },
 
-  async drag(count: number) {
+  async drag(count: number, sorted: boolean) {
     const scene = features(count);
-    const core = new Core(wasm, style(scene), view());
+    const core = new Core(wasm, style(scene, sorted), view());
     const executor = await gpu();
     const steps: (Difference & { uploaded: number; stale: Difference; top: number[] })[] = [];
     let last = scene.slice(0, -3);
@@ -126,17 +126,28 @@ const tests = {
     return { uploaded, panned, message, fallback, returned: await compare(executor, scene, view(37)) };
   },
 
-  /** Median milliseconds of each stage of an edit, in one tile cover with everything loaded. */
-  async stages(count: number, edits: number, queries: boolean) {
+  /** Median milliseconds of each stage of a change, and the mean of the first two, in one tile cover with everything loaded. */
+  async stages(count: number, kind: 'move' | 'vertex' | 'pan' | 'recolor', repeats: number, queries: boolean) {
     const core = new Core(wasm, style(features(count)), view(), queries);
     const executor = await gpu();
     executor.prepare(core.gpuFrame());
     executor.present();
+    const change = {
+      move: (i: number) => core.edit([replace(middle(330 + (i % 2) * 5, 300))]),
+      // A corner more on every other edit.
+      vertex(i: number) {
+        const parcel = middle(330 + i % 5, 300);
+        if (i % 2) parcel.geometry.coordinates[0]!.splice(1, 0, toLngLat(260, 190));
+        core.edit([replace(parcel)]);
+      },
+      pan: (i: number) => core.setView(view(1 + i % 2)),
+      recolor: (i: number) => core.edit([{ type: 'paint', id: 'parcels', property: 'fill-opacity', value: 0.5 + (i % 2) * 0.1 }]),
+    }[kind];
     const rows: number[][] = [];
-    for (let i = 0; i < edits + 3; i++) {
+    for (let i = 0; i < repeats + 3; i++) {
       const t = [performance.now()];
       const mark = () => t.push(performance.now());
-      core.edit([replace(middle(330 + (i % 2) * 5, 300))]);
+      change(i);
       mark();
       const frame = core.gpuFrame();
       mark();
@@ -147,8 +158,11 @@ const tests = {
       mark();
       if (i >= 3) rows.push(t.slice(1).map((v, k) => v - t[k]!));
     }
-    const median = (k: number) => rows.map(r => r[k]!).sort((a, b) => a - b)[rows.length >> 1]!;
-    return { edit: median(0), prepare: median(1), submit: median(2), gpu: median(3), uploaded: executor.uploaded };
+    core.free();
+    const median = (k: number) => +rows.map(r => r[k]!).sort((a, b) => a - b)[rows.length >> 1]!.toFixed(2);
+    // The clock ticks in steps of 0.1 ms, which a mean sees through.
+    const mean = +(rows.reduce((sum, r) => sum + r[0]! + r[1]!, 0) / rows.length).toFixed(3);
+    return { mean, edit: median(0), prepare: median(1), submit: median(2), gpu: median(3), uploaded: executor.uploaded };
   },
 };
 
