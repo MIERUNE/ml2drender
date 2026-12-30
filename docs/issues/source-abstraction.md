@@ -55,6 +55,8 @@ Let the source interpret its detail metric. For example, a 3D Tiles source can p
 
 Drawing can use the same hierarchy for a different question. The source decides what to fetch and at what detail. Drawing decides which of the resident data to visit and in what order. Pass conservative bounds, their coordinate space and any existing parent links. Distinguish the bounds of a single payload from bounds that cover a whole subtree. Only the latter can exclude all descendants. Drawing may subdivide a coarse batch further but should not have to. [Rendering backends](rendering-backends.md#spatial-indexes-for-drawing) covers that side.
 
+See [Spatial indexes for 2D and 3D](spatial-indexes.md) for when to reuse a source hierarchy, scan a batch or build a local index.
+
 These experiments leave [3D rendering](rendering-backends.md) and the existing 2D fast path unchanged.
 
 ## Traps to test
