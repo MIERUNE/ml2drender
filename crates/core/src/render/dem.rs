@@ -12,6 +12,7 @@ use crate::style::Layer;
 use crate::tile::{RenderTile, TileId};
 use std::cell::OnceCell;
 use std::f32::consts::PI;
+use std::rc::Rc;
 
 /// Decoded DEM tile: RGB texels with a 2px border (edge-replicated until backfilled).
 #[derive(Clone)]
@@ -181,20 +182,41 @@ impl Dem {
     }
 }
 
-/// A drawn tile's DEM after `backfillDEM`, shared by its source's layers in one render; the
-/// hillshade slopes are prepared on first use (`needsHillshadePrepare`).
+/// A drawn tile's DEM, shared by its source's layers in one render. `backfillDEM` changes only its
+/// border, but needs a copy of the whole tile. Hillshades only need that to prepare their slopes, so
+/// it is kept only for layers that read elevations.
 pub struct DemTile {
-    pub dem: Dem,
+    raw: Rc<Dem>,
+    neighbors: Vec<(Rc<Dem>, isize, isize)>,
+    filled: OnceCell<Dem>,
     slopes: OnceCell<Texture>,
 }
 
 impl DemTile {
-    pub fn new(dem: Dem) -> DemTile {
-        DemTile { dem, slopes: OnceCell::new() }
+    /// `neighbors` with their `dx` and `dy` in -1..=1.
+    pub fn new(raw: Rc<Dem>, neighbors: Vec<(Rc<Dem>, isize, isize)>) -> DemTile {
+        DemTile { raw, neighbors, filled: OnceCell::new(), slopes: OnceCell::new() }
     }
 
+    fn fill(&self) -> Dem {
+        let mut dem = (*self.raw).clone();
+        for (neighbor, dx, dy) in &self.neighbors {
+            dem.backfill(neighbor, *dx, *dy);
+        }
+        dem
+    }
+
+    /// The elevations, with the border from the neighbors.
+    pub fn elevations(&self) -> &Dem {
+        self.filled.get_or_init(|| self.fill())
+    }
+
+    /// The hillshade slopes, prepared on first use (`needsHillshadePrepare`).
     pub fn slopes(&self, zoom: f64, identity: bool) -> &Texture {
-        self.slopes.get_or_init(|| self.dem.prepare(zoom, identity))
+        self.slopes.get_or_init(|| match self.filled.get() {
+            Some(dem) => dem.prepare(zoom, identity),
+            None => self.fill().prepare(zoom, identity),
+        })
     }
 }
 
@@ -416,7 +438,7 @@ pub fn draw_hillshade_tile(
     // low zooms. Take it from the Mercator position, as projected views do.
     let row_scale = (!identity).then(|| RowScale::new(tile.canonical));
     // The slopes texture is `dim + 2` texels square.
-    let (sw, sh) = ((dem.dem.dim + 2) as f32, (dem.dem.dim + 2) as f32);
+    let (sw, sh) = ((dem.raw.dim + 2) as f32, (dem.raw.dim + 2) as f32);
     // Raster sources are not reparsed when overzoomed: their tiles keep `overscaledZ` = the
     // canonical zoom.
     let zoom = tile.canonical.z as f64;
@@ -1019,7 +1041,7 @@ pub fn draw_direct_hillshade<'a>(
     let mut cursor = TileCursor::<(&'a Texture, f32, f32)>::new();
     let load_slope = |id: TileId, dem: &'a DemTile| -> (&'a Texture, f32, f32) {
         let tex = dem.slopes(id.z as f64, false);
-        let sw = (dem.dem.dim + 2) as f32;
+        let sw = (dem.raw.dim + 2) as f32;
         (tex, (sw - 2.0) / sw, 1.0 / sw)
     };
     #[cfg(simd)]
@@ -1184,7 +1206,7 @@ pub fn draw_direct_color_relief<'a>(
     let Some((inner_w, inner_h, m)) = inner_dims(warp) else {
         return false;
     };
-    let grid = DirectTiles::build(tiles, |&dem| &dem.dem);
+    let grid = DirectTiles::build(tiles, |&dem| dem.elevations());
     let globe = warp.is_globe();
     let mut row_world: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut cursor = TileCursor::<&'a Dem>::new();
