@@ -228,6 +228,31 @@ fn projected_masks(
             ((t.canonical.z, t.wrap as i64 * (1i64 << t.canonical.z) + t.canonical.x as i64, t.canonical.y as i64), i)
         })
         .collect();
+    if let &[z] = zooms.as_slice() {
+        let n = (1u64 << z) as f64;
+        let mut last: Option<((i64, i64), u32)> = None;
+        return Mask::from_owner_runs(w, h, tiles.len(), |emit| {
+            world.for_each_owner_run(
+                z,
+                |m| {
+                    if m[0].is_nan() {
+                        return u32::MAX;
+                    }
+                    let x = central_x.map_or(m[0], |c| m[0] - (m[0] - c).round());
+                    let key = ((x * n).floor() as i64, (m[1] * n).floor() as i64);
+                    match last {
+                        Some((k, id)) if k == key => id,
+                        _ => {
+                            let id = index.get(&(z, key.0, key.1)).map_or(u32::MAX, |&i| i as u32);
+                            last = Some((key, id));
+                            id
+                        }
+                    }
+                },
+                emit,
+            );
+        });
+    }
     // Neighboring pixels mostly fall in the same tiles: the last lookup per zoom.
     type Lookup = ((i64, i64), Option<usize>);
     let mut last: Vec<Option<Lookup>> = vec![None; zooms.len()];
