@@ -147,6 +147,22 @@ The first question afterwards still builds all hits. The rest of a `match` is th
 
 This is one machine. The numbers include neither the session, which looks for the change in the whole collection when it is not told, nor input latency and presentation. To repeat them, run the test. For the old version, check out that commit elsewhere, copy its Wasm into `public` and leave out `recolor`, which it rejects during a paint transition.
 
+## Coverage of real styles
+
+`node coverage.mjs style.json...` counts the visible layers that the prototype can draw, and what the others need. It reads only the declarations, so it neither notices a rotated view nor a value that is refused later. On 2026-12-31 it read 13 public styles: OpenFreeMap Liberty, Bright, Positron, Dark and Fiord, VersaTiles Colorful, Americana, the standard and pale vector styles of GSI, swisstopo, basemap.de, Carto Voyager and the MapLibre demo tiles.
+
+| Missing | Layers of 3,316 | Styles of 13 |
+| --- | ---: | ---: |
+| `symbol` | 1,030 | 13 |
+| `line-dasharray` | 475 | 13 |
+| `fill-pattern` | 13 | 5 |
+| `circle` | 10 | 1 |
+| `background` above other layers | 4 | 1 |
+| `fill-extrusion` | 2 | 2 |
+| `raster` | 1 | 1 |
+
+The other 1,781 layers (54%) could be drawn. In 11 of the styles, fills, lines or other layers lie above the first symbol layer, so labels drawn on the CPU cannot simply go on top.
+
 ## Mismatches
 
 | Core today | What the prototype did | Suggested next step |
