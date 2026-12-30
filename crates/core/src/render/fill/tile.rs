@@ -520,7 +520,7 @@ mod tests {
 
         // A small clip spends no space. Even if only the last point is over
         // budget, the entire polygon must fall back to the scratch buffer.
-        let full = fill_tile(&ctx, &tf, bucket.clone(), [0.; 2], [0, 0, 512, 512], None, None);
+        let full = fill_tile(&ctx, &tf, |_| bucket.clone(), [0.; 2], [0, 0, 512, 512], None, None);
         let mut positions = Vec::new();
         let budget = bucket.polygons[6].points.end - 1;
         let mut remaining = budget;
