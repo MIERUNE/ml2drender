@@ -101,6 +101,18 @@ Milliseconds in Chrome among 100,000 parcels, each change presented at once, wit
 | A color of an `interpolate` | 5.0, 1.0 | 5.1, 1.7 | 921,792 bytes |
 | Hover by `feature-state` | 0.25, 0.8 | 0.40, 2.6 | 128 bytes |
 
+### Interpolated colors with ml-style-vm 0.2.4
+
+Version 0.2.4 writes a single color ramp directly. Milliseconds to change a color of an `interpolate` among 100,000 features and prepare the frame, presented at once. Each range covers the means of four runs of 41 changes, which alternated between the versions while other programs kept the machine busy.
+
+| Change | 0.2.3 | 0.2.4 |
+| --- | ---: | ---: |
+| A color of an `interpolate`, fills with an outline | 3.4–3.6 | 1.5 |
+| A color of an `interpolate`, lines | 3.6–3.7 | 1.5–1.9 |
+| A color of a `match`, fills with an outline | 0.13–0.20 | 0.12–0.13 |
+| Hover by `feature-state` | 0.21–0.23 | 0.21–0.28 |
+| A width of a `match`, lines | 3.5 | 3.2–3.3 |
+
 ### Later hits
 
 Before is commit `ee588f9c`, which built the hits with the frame. Milliseconds in Chrome among 100,000 features, as the means of 51 changes (21 for the widths) in two alternating runs of each version.
