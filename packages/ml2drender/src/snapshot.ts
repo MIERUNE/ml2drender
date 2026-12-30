@@ -253,6 +253,8 @@ export function stringifyCapturedStyle(style: StyleSpecification): string {
   return withFields(style, new Map([['sources', withFields(style.sources, sources)]]));
 }
 
+/** @internal Whether this is the `data` of a FeatureSet, which never changes. Compare it by reference:
+ * reading its `features` builds the whole array. */
 export function isIndexedCollection(data: unknown): boolean {
   return data !== null && typeof data === 'object' && indexedCollections.has(data);
 }

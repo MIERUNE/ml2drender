@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { FeatureSet } from '../src/index.ts';
+import { FeatureSet, isIndexedCollection } from '../src/index.ts';
 import { diffFeatures, receiveFeatures, transferFeatures } from '../src/feature-set.ts';
 import { indexedCollections, stringifyCapturedStyle } from '../src/snapshot.ts';
 
@@ -384,4 +384,17 @@ test('an update reads a reactive top-level ID only once', () => {
   assert.deepEqual(list(b), [point(1, 3), point(2)]);
   assert.throws(() => a.insert(point(null)), /Invalid/);
   assert.throws(() => a.update(1, point(null)), /Invalid/);
+});
+
+test('the data keeps its identity in frameworks that proxy plain objects', () => {
+  const { data } = FeatureSet.from([point(1)]);
+  // Svelte's $state wraps a value only if its prototype is one of these.
+  assert.ok(![Object.prototype, Array.prototype].includes(Object.getPrototypeOf(data)));
+  assert.ok(data instanceof Object);
+  assert.equal(String(data), '[object Object]');
+  assert.deepEqual(Object.keys(data), ['type', 'features']);
+  assert.deepEqual(plain(data), { type: 'FeatureCollection', features: [point(1)] });
+  assert.ok(isIndexedCollection(data));
+  // A copy is ordinary GeoJSON, which its owner can edit.
+  assert.ok(!isIndexedCollection({ ...data }) && !isIndexedCollection(structuredClone(data)));
 });

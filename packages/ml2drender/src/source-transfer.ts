@@ -1,10 +1,10 @@
-// Sends the sources of immutable snapshots to a worker. Both ends keep the last source sent under each
-// scope and ID. Messages arrive in order, so the next one only has to say what differs from it, whether
+// Sends the sources of immutable snapshots, and any FeatureSet, to a worker. Both ends keep the last
+// source sent under each scope and ID. Messages arrive in order, so the next one only has to say what differs from it, whether
 // or not the worker accepted the declaration in between.
 
 import { receiveFeatures, transferFeatures, type FeatureSet, type FeatureTransfer } from './feature-set.ts';
 import { diffRows, joinRows, type Rows } from './row-runs.ts';
-import { indexedCollections } from './snapshot.ts';
+import { indexedCollections, sameValue } from './snapshot.ts';
 
 type Fields = Record<string, unknown>;
 
@@ -44,15 +44,29 @@ function* fragments(snapshot: Snapshot): Generator<[number, Fragment]> {
   }
 }
 
-/** Replace each source of the snapshot with `null`, which keeps the order of the IDs. */
-export function detachSources<T extends Snapshot>(snapshot: T): { snapshot: T; detached: DetachedSource[] } {
+/** Replace each source of the snapshot with `null`, which keeps the order of the IDs.
+ * If the caller may edit the snapshot later, pass `copy`. Only the sources of a FeatureSet are
+ * detached then, with a copy of their other fields. */
+export function detachSources<T extends Snapshot>(snapshot: T, copy?: (fields: Fields) => Fields): { snapshot: T; detached: DetachedSource[] } {
   const detached: DetachedSource[] = [];
   const strip = <F extends Fragment>(fragment: F, overlay: number): F => {
     const sources = fragment.style?.sources;
     if (!isRecord(sources)) return fragment;
     let rest: Fields | undefined;
-    for (const [id, source] of Object.entries(sources)) {
-      if (!isRecord(source)) continue;
+    for (const [id, value] of Object.entries(sources)) {
+      if (!isRecord(value)) continue;
+      let source = value;
+      if (copy) {
+        if (source.type !== 'geojson') continue;
+        // Read each field once, as a getter can return something else next time.
+        const owned: Fields = { ...source };
+        if (!indexedSource(owned)) {
+          (rest ??= { ...sources })[id] = owned;
+          continue;
+        }
+        const { data, ...fields } = owned;
+        source = { ...copy(fields), data };
+      }
       detached.push({ overlay, scope: overlay < 0 ? null : fragment.scope!, id, source });
       (rest ??= { ...sources })[id] = null;
     }
@@ -74,7 +88,8 @@ export function detachSources<T extends Snapshot>(snapshot: T): { snapshot: T; d
 
 export function sameSources(a: readonly DetachedSource[] = [], b: readonly DetachedSource[] = []): boolean {
   return a.length === b.length && a.every((x, i) =>
-    x.source === b[i].source && x.id === b[i].id && x.scope === b[i].scope && x.overlay === b[i].overlay);
+    (x.source === b[i].source || (!!indexedSource(x.source) && sameValue(x.source, b[i].source)))
+    && x.id === b[i].id && x.scope === b[i].scope && x.overlay === b[i].overlay);
 }
 
 function indexedSource(source?: Fields): FeatureSet | undefined {
@@ -89,7 +104,7 @@ function features(source: Fields): unknown[] | undefined {
 const withFeatures = (source: Fields, rows: unknown[]): Fields =>
   ({ ...source, data: { ...source.data as Fields, features: rows } });
 
-/** Drop what the snapshot no longer has. Both ends do this for each message, so they stay alike. */
+/** Drop what the snapshot no longer has or holds itself. Both ends do this for each message, so they stay alike. */
 function forget(known: KnownSources, snapshot: Snapshot, reuse: readonly string[] = []) {
   const live = new Map<string | null, Fields>();
   for (const [i, fragment] of fragments(snapshot)) {
@@ -99,7 +114,7 @@ function forget(known: KnownSources, snapshot: Snapshot, reuse: readonly string[
   for (const [scope, sources] of known) {
     if (reuse.includes(scope === null ? 'style' : 'overlays')) continue;
     const left = live.get(scope);
-    for (const id of sources.keys()) if (!left || !Object.hasOwn(left, id)) sources.delete(id);
+    for (const id of sources.keys()) if (!left || !Object.hasOwn(left, id) || isRecord(left[id])) sources.delete(id);
     if (!sources.size) known.delete(scope);
   }
 }
@@ -146,15 +161,19 @@ export function encodeSources(
 export function attachSources(
   known: KnownSources, snapshot: Snapshot, sources: readonly SentSource[], reuse?: readonly string[],
 ): void {
-  for (const { overlay, scope, id, source, rows, indexed } of sources) {
+  const restored = sources.map(({ overlay, scope, id, source, rows, indexed }) => {
     const previous = known.get(scope)?.get(id);
     let next = source ?? previous!;
     if (indexed) {
       next = { ...next, data: receiveFeatures(indexed, indexedSource(previous)) };
     } else if (rows) next = withFeatures(next, joinRows(features(previous!)!, rows));
     remember(known, scope, id, next);
+    return { overlay, id, next };
+  });
+  // As on the sending side, while `null` still marks the detached sources.
+  forget(known, snapshot, reuse);
+  for (const { overlay, id, next } of restored) {
     const fragment = overlay < 0 ? snapshot : (snapshot.overlays as unknown[])[overlay];
     ((fragment as Fragment).style!.sources as Fields)[id] = next;
   }
-  forget(known, snapshot, reuse);
 }

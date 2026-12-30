@@ -38,6 +38,9 @@ type Lineage = { next: number; readonly key?: Key };
 const MAX_ROWS = 256;
 const SHARD_BITS = 13;
 const SHARDS = 1 << SHARD_BITS;
+// Svelte's `$state` proxies objects whose prototype is Object.prototype, even frozen
+// ones, which hides their identity. One more level keeps the data as it is.
+const dataPrototype = Object.freeze(Object.create(Object.prototype));
 
 // Rust and featureState alias 7 and "7", but not "07".
 function key(id: Id | undefined): Id {
@@ -208,10 +211,11 @@ export class FeatureSet {
   get data(): Collection {
     if (this.#data) return this.#data;
     const set = this;
-    const data = Object.freeze({
-      type: 'FeatureCollection' as const,
+    const data: Collection = {
+      type: 'FeatureCollection',
       get features() { return Array.from(set.features()); },
-    });
+    };
+    Object.freeze(Object.setPrototypeOf(data, dataPrototype));
     indexedCollections.set(data, this);
     return this.#data = data;
   }

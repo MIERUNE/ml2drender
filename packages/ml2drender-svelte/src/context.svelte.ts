@@ -2,6 +2,7 @@ import type {
   MapCanvasProjection, MapOverlay, MapPickingOptions, MapPointerEvent, MapSnapshot, MercatorMotionOptions, OverlayCollector, PresentedMap, RevisionToken,
   StyleSpecification, SubmitOutcome, View, WorkerPresentedMap,
 } from '@ml2drender/wasm';
+import { isIndexedCollection } from '@ml2drender/wasm';
 import type { BrowserSession, BrowserSessionOptions } from '@ml2drender/wasm/browser';
 import { getContext, setContext, type Snippet } from 'svelte';
 
@@ -126,6 +127,8 @@ export function createInvalidLog(): (outcome: SubmitOutcome) => void {
 export function trackReactive(value: unknown): void {
   if (!value || typeof value !== 'object') return;
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return;
+  // The data of a FeatureSet is replaced, never edited, and reading it builds every feature.
+  if (isIndexedCollection(value)) return;
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) trackReactive(value[i]);
     return;

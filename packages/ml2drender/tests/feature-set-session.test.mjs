@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { createMapSession as createWasm, createWorkerSession, FeatureSet, serveWorkerSession } from '../src/index.ts';
+import { createMapSession as createWasm, createWorkerSession, FeatureSet, isIndexedCollection, serveWorkerSession } from '../src/index.ts';
 import { createMapSession as createNative, FeatureSet as NativeFeatureSet } from '../../ml2drender-node/src/index.ts';
 import { StyleSnapshot } from '../src/api.ts';
 
@@ -251,7 +251,7 @@ for (const [name, create] of [['Wasm', options => createWasm({ wasm, ...options 
 
 const openWasm = () => createWasm({ wasm, immutable: true, queryable: true, cache: { ttlMs: Infinity } });
 
-function openWorker(t, session = openWasm()) {
+function openWorker(t, session = openWasm(), immutable = true) {
   const { port1, port2 } = new MessageChannel();
   const messages = [];
   port2.on('message', message => {
@@ -259,13 +259,14 @@ function openWorker(t, session = openWasm()) {
     if (payload?.sources) messages.push(payload.sources[0]);
   });
   const stop = serveWorkerSession(port2, session);
-  const worker = createWorkerSession(port1, { immutable: true });
+  const worker = createWorkerSession(port1, { immutable });
   t.after(() => { worker.dispose(); stop(); port1.close(); port2.close(); });
   return { worker, messages };
 }
 
-for (const scoped of [false, true]) test('Worker sparse edits and undo, scoped=' + scoped, async t => {
-  const { worker, messages } = openWorker(t);
+for (const scoped of [false, true]) for (const immutable of [false, true])
+test('Worker sparse edits and undo, scoped=' + scoped + ', immutable=' + immutable, async t => {
+  const { worker, messages } = openWorker(t, openWasm(), immutable);
   const a = start(), b = a.update(point(7, 12)), c = b.remove('b').insert(point('new', 13));
   const options = { scoped };
   const show = set => submit(worker, snapshot(set.data, options));
@@ -291,11 +292,39 @@ for (const scoped of [false, true]) test('Worker sparse edits and undo, scoped='
   assert.equal(messages[3].indexed.kind, 'patch');
   assert.deepEqual(messages[3].indexed.edits[0].rows.added, [point(7, 9), point('b', 11)]);
   await compare(openWasm, worker, a, options);
+  // Without `immutable`, the worker receives ordinary GeoJSON inside the style again.
   await submit(worker, snapshot(plain(b), options));
   await compare(openWasm, worker, b, options);
   await show(a);
   assert.equal(messages.at(-1).indexed.kind, 'replace');
   await compare(openWasm, worker, a, options);
+});
+
+test('Worker takes a FeatureSet from a style that is edited in place', async t => {
+  const { worker, messages } = openWorker(t, createWasm({ wasm, queryable: true, cache: { ttlMs: Infinity } }), false);
+  const a = start(), b = a.update(point(7, 12)), c = b.update(point(7, 14));
+  const next = snapshot(plain(a));
+  // Proxies as in Svelte's $state, which structured clone refuses. Like it, leave the data itself alone.
+  const reactive = value => !value || typeof value !== 'object' || isIndexedCollection(value) ? value
+    : new Proxy(value, { get: (target, name) => reactive(Reflect.get(target, name)) });
+  const live = reactive(next), source = next.style.sources.points;
+  const trace = observe(t);
+  for (const set of [a, b, c, a]) {
+    source.data = set.data;
+    trace.reset();
+    await submit(worker, live);
+    assert.equal(trace.reads(), 0);
+    await compare(openWasm, worker, set);
+  }
+  assert.deepEqual(messages.map(m => m.indexed.kind), ['replace', 'patch', 'patch', 'patch']);
+  // Edits after submit() returns belong to the next declaration, even while a draw holds this one back.
+  source.data = b.data;
+  const drawing = worker.render();
+  const first = worker.submit(live);
+  source.data = c.data;
+  source.type = 'broken';
+  await Promise.all([drawing, first]);
+  await compare(openWasm, worker, b);
 });
 
 test('Worker advances the wire base after rejection and patches Rust from the applied value', async t => {
