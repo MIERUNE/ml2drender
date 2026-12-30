@@ -19,8 +19,13 @@ impl Gpu {
         let header: J = serde_json::from_slice(&frame[4..4 + n]).unwrap();
         let payload = &frame[4 + n..];
         for c in header["creates"].as_array().unwrap() {
-            let sizes = ["vertex", "index", "color"].map(|k| (k.into(), vec![0; c[k].as_u64().unwrap() as usize]));
+            let sizes =
+                ["vertex", "index", "class", "color"].map(|k| (k.into(), vec![0; c[k].as_u64().unwrap() as usize]));
             assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), sizes.into()).is_none());
+        }
+        for r in header["resizes"].as_array().unwrap() {
+            let mesh = self.meshes.get_mut(&r["mesh"].as_u64().unwrap()).unwrap();
+            *mesh.get_mut("color").unwrap() = vec![0; r["color"].as_u64().unwrap() as usize];
         }
         for w in header["writes"].as_array().unwrap() {
             let [offset, start, length] = ["offset", "start", "length"].map(|k| w[k].as_u64().unwrap() as usize);
@@ -42,7 +47,7 @@ impl Gpu {
         let word = |b: &[u8], i: usize| -> [u8; 4] { b[i * 4..i * 4 + 4].try_into().unwrap() };
         let draw = |d: &J| {
             let mesh = &self.meshes[&d["mesh"].as_u64().unwrap()];
-            let (vertex, index, color) = (&mesh["vertex"], &mesh["index"], &mesh["color"]);
+            let [vertex, index, class, color] = ["vertex", "index", "class", "color"].map(|k| &mesh[k]);
             assert_eq!(d["count"].as_u64().unwrap() as usize, index.len() / 4);
             let corner = |i: usize| {
                 let v = u32::from_le_bytes(word(index, i)) as usize * 3;
@@ -52,8 +57,12 @@ impl Gpu {
             let triangles = (0..index.len() / 12).filter_map(|t| {
                 let c = [0, 1, 2].map(|k| corner(t * 3 + k));
                 assert!(c.iter().all(|(_, slot)| *slot == c[0].1), "a triangle stays within its slot");
-                (c[0].0 != c[1].0 || c[1].0 != c[2].0)
-                    .then(|| (c.map(|c| c.0), color[c[0].1 * 16..][..16].try_into().unwrap()))
+                (c[0].0 != c[1].0 || c[1].0 != c[2].0).then(|| {
+                    (
+                        c.map(|c| c.0),
+                        color[u32::from_le_bytes(word(class, c[0].1)) as usize * 16..][..16].try_into().unwrap(),
+                    )
+                })
             });
             (d["clip"].clone(), d["toScreen"].clone(), triangles.collect())
         };
@@ -102,6 +111,7 @@ struct Scene {
     features: Vec<J>,
     paint: J,
     layout: J,
+    states: J,
     view: View,
     r: Renderer,
     gpu: Gpu,
@@ -111,7 +121,7 @@ impl Scene {
     fn new(layout: J) -> Self {
         let (features, paint) = (parcels(), paint());
         let r = Renderer::new(&style(&features, &paint, &layout), view()).unwrap();
-        let mut scene = Self { features, paint, layout, view: view(), r, gpu: Gpu::default() };
+        let mut scene = Self { features, paint, layout, states: json!([]), view: view(), r, gpu: Gpu::default() };
         scene.r.enable_feature_queries();
         // Tiles record where their features come from once a source has been edited.
         scene.edit(scene.features[0].clone());
@@ -126,6 +136,12 @@ impl Scene {
             Some(old) => *old = feature,
             None => self.features.push(feature),
         }
+    }
+
+    /// Turn on exactly these features.
+    fn select(&mut self, ids: &[usize]) {
+        self.states = ids.iter().map(|id| json!({"source":"s","id":id,"state":{"on":true}})).collect();
+        self.r.set_feature_states_json(Some(&self.states.to_string())).unwrap();
     }
 
     fn set_view(&mut self, view: View) {
@@ -156,6 +172,7 @@ impl Scene {
         self.gpu.apply(&self.r.gpu_frame().unwrap());
         let mut fresh = Renderer::new(&style(&self.features, &self.paint, &self.layout), self.view).unwrap();
         fresh.enable_feature_queries();
+        fresh.set_feature_states_json(Some(&self.states.to_string())).unwrap();
         let mut expected = Gpu::default();
         expected.apply(&fresh.gpu_frame().unwrap());
         assert!(self.gpu.scene() == expected.scene(), "triangles or colors differ");
@@ -207,22 +224,29 @@ fn a_feature_that_outgrows_its_place_gets_room_for_the_next_edit() {
 #[test]
 fn colors_are_evaluated_again_only_when_their_inputs_change() {
     let mut scene = Scene::new(json!({}));
-    // A third of the parcels change color.
+    // A third of the parcels share the color that changes.
     scene.set_paint("fill-color", json!(["match", ["get", "kind"], 0, "#f00", 1, "#ff0", "#00f"]));
-    assert_eq!(scene.show(), 133 * 16);
+    assert_eq!(scene.show(), 16);
     let mut changed = scene.features[210].clone();
     changed["properties"]["kind"] = json!(1);
     scene.edit(changed);
-    assert_eq!(scene.show(), 16, "the geometry is the same");
+    assert_eq!(scene.show(), 4, "the geometry is the same, but not the class");
     scene.set_view(View { zoom: 12.5, ..view() });
     assert_eq!(scene.show(), 0);
     scene.set_paint("fill-opacity", json!(["interpolate", ["linear"], ["zoom"], 12, 0.2, 13, 0.4]));
-    assert_eq!(scene.show(), 400 * 16);
+    assert_eq!(scene.show(), 3 * 16);
     scene.set_view(View { zoom: 12.25, ..view() });
-    assert_eq!(scene.show(), 400 * 16, "the opacity depends on the zoom");
+    assert_eq!(scene.show(), 3 * 16, "the opacity depends on the zoom");
+    scene.set_paint("fill-color", json!(["interpolate", ["linear"], ["get", "key"], 0, "#f00", 400, "#00f"]));
+    // Each parcel has its own color, and then a class again. Some indices stay the same.
+    assert_eq!(scene.show(), 400 * 16 + 397 * 4);
+    scene.set_paint("fill-color", json!(["step", ["get", "key"], "#f00", 200, "#00f"]));
+    assert_eq!(scene.show(), 3 * 16 + 399 * 4);
     scene.set_paint("fill-color", json!("#123"));
     scene.set_paint("fill-opacity", json!(0.5));
-    assert_eq!(scene.show(), 400 * 16);
+    assert_eq!(scene.show(), 16 + 200 * 4, "one color and one class for all");
+    scene.set_paint("fill-opacity", json!(0.6));
+    assert_eq!(scene.show(), 16);
     assert_eq!(scene.show(), 0);
 }
 
@@ -246,6 +270,58 @@ fn feature_and_global_state_change_colors() {
     assert_eq!(frame(&mut r), 0);
     r.clear_feature_states();
     assert_eq!(frame(&mut r), 16);
+}
+
+#[test]
+fn state_keys_find_their_features() {
+    let mut features = parcels();
+    for (i, id) in [json!("7"), json!("07"), json!(1.5), json!(-3), json!(9007199254740993u64)].into_iter().enumerate()
+    {
+        features[20 + i]["id"] = id;
+    }
+    let paint =
+        json!({"fill-antialias":false,"fill-color":["case",["boolean",["feature-state","on"],false],"#f00","#eee"]});
+    let mut r = Renderer::new(&style(&features, &paint, &json!({})), view()).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let on = json!({"on":true});
+    // The number and the string 7 have the same key.
+    for (id, slots) in
+        [(json!(7), 2), (json!("07"), 1), (json!(1.5), 1), (json!(-3), 1), (json!(12), 1), (json!(5000), 0)]
+    {
+        for state in [json!([{"source":"s","id":id,"state":on}]), json!([])] {
+            r.set_feature_states_json(Some(&state.to_string())).unwrap();
+            gpu.apply(&r.gpu_frame().unwrap());
+            assert_eq!(gpu.written, slots * 16, "{id}");
+            let mut fresh = Renderer::new(&style(&features, &paint, &json!({})), view()).unwrap();
+            fresh.set_feature_states_json(Some(&state.to_string())).unwrap();
+            let mut expected = Gpu::default();
+            expected.apply(&fresh.gpu_frame().unwrap());
+            assert!(gpu.scene() == expected.scene());
+        }
+    }
+}
+
+#[test]
+fn a_theme_changes_the_palette_only() {
+    let ink = json!(["match", ["get", "kind"], 0, ["global-state", "ink"], "#999"]);
+    let mut doc: J =
+        serde_json::from_str(&style(&parcels(), &json!({"fill-antialias":false,"fill-color":ink}), &json!({})))
+            .unwrap();
+    doc["state"] = json!({"ink":{"default":"#f00"}});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    for (state, default, bytes) in [("#0f0", "#0f0", 16), ("null", "#f00", 16), ("null", "#f00", 0)] {
+        let state = if state == "null" { J::Null } else { json!(state) };
+        r.set_global_state_json(Some(&json!({"ink":state}).to_string())).unwrap();
+        gpu.apply(&r.gpu_frame().unwrap());
+        assert_eq!(gpu.written, bytes);
+        doc["state"]["ink"]["default"] = json!(default);
+        let mut expected = Gpu::default();
+        expected.apply(&Renderer::new(&doc.to_string(), view()).unwrap().gpu_frame().unwrap());
+        assert!(gpu.scene() == expected.scene());
+    }
 }
 
 #[test]
@@ -282,7 +358,7 @@ fn any_sequence_of_changes_matches_a_new_renderer() {
     for step in 0..150 {
         let mut structural = false;
         for _ in 0..1 + random(3) {
-            match random(20) {
+            match random(26) {
                 0 => scene.set_paint("fill-opacity", json!([0.3, 0.5, 1.][random(3)])),
                 1 => scene.set_paint("fill-translate", json!([random(3) * 5, 0])),
                 2 => {
@@ -297,6 +373,30 @@ fn any_sequence_of_changes_matches_a_new_renderer() {
                     let gone = scene.features.remove(random(scene.features.len()));
                     scene.r.update_geojson("s", &[], &[gone["id"].clone()]).unwrap();
                     structural = true;
+                }
+                22..=25 => {
+                    let ids: Vec<usize> = (0..[1, 1, 3, 30][random(4)]).map(|_| random(400)).collect();
+                    scene.select(&ids);
+                }
+                20 | 21 => {
+                    let colors = [
+                        paint()["fill-color"].clone(),
+                        json!(["match", ["get", "kind"], 0, "#ff0", 1, "#0f0", "#00f"]),
+                        json!(["match", ["get", "kind"], 1, "#f00", 0, "#0f0", "#00f"]),
+                        json!(["step", ["get", "key"], "#f00", 200, "#00f"]),
+                        json!(["interpolate", ["linear"], ["get", "key"], 0, "#f00", 400, "#00f"]),
+                        json!("#0ff"),
+                        json!(["case", ["boolean", ["feature-state", "on"], false], "#fff", "#00f"]),
+                        json!([
+                            "case",
+                            ["boolean", ["feature-state", "on"], false],
+                            "#fff",
+                            ["==", ["get", "kind"], 1],
+                            "#f00",
+                            "#00f"
+                        ]),
+                    ];
+                    scene.set_paint("fill-color", colors[random(8)].clone());
                 }
                 5 => {
                     let kept = scene.view;

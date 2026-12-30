@@ -127,11 +127,17 @@ const tests = {
   },
 
   /** Median milliseconds of each stage of a change, and the mean of the first two, in one tile cover with everything loaded. */
-  async stages(count: number, kind: 'move' | 'vertex' | 'pan' | 'recolor', repeats: number, queries: boolean) {
+  async stages(count: number, kind: 'move' | 'vertex' | 'pan' | 'recolor' | 'palette' | 'ramp' | 'plain' | 'hover', repeats: number, queries: boolean) {
     const core = new Core(wasm, style(features(count)), view(), queries);
     const executor = await gpu();
+    // One color for all parcels, or a second one for the hovered parcel.
+    const color = { plain: '#377eb8', hover: ['case', ['boolean', ['feature-state', 'hover'], false], '#e41a1c', '#999'] };
+    if (kind === 'plain' || kind === 'hover') {
+      core.edit([{ type: 'paint', id: 'parcels', property: 'fill-color', value: color[kind] }]);
+    }
     executor.prepare(core.gpuFrame());
     executor.present();
+    const first = executor.uploaded;
     const change = {
       move: (i: number) => core.edit([replace(middle(330 + (i % 2) * 5, 300))]),
       // A corner more on every other edit.
@@ -142,6 +148,12 @@ const tests = {
       },
       pan: (i: number) => core.setView(view(1 + i % 2)),
       recolor: (i: number) => core.edit([{ type: 'paint', id: 'parcels', property: 'fill-opacity', value: 0.5 + (i % 2) * 0.1 }]),
+      palette: (i: number) => core.edit([{ type: 'paint', id: 'parcels', property: 'fill-color',
+        value: ['match', ['id'], 1, '#e41a1c', 2, '#377eb8', 3, '#4daf4a', i % 2 ? '#aaa' : '#999'] }]),
+      ramp: (i: number) => core.edit([{ type: 'paint', id: 'parcels', property: 'fill-color',
+        value: ['interpolate', ['linear'], ['id'], 0, i % 2 ? '#e41a1c' : '#ff7f00', 100_000, '#377eb8'] }]),
+      plain: (i: number) => core.edit([{ type: 'paint', id: 'parcels', property: 'fill-opacity', value: 0.5 + (i % 2) * 0.1 }]),
+      hover: (i: number) => core.setStates([{ source: 'parcels', id: 1 + i % 3, state: { hover: true } }]),
     }[kind];
     const rows: number[][] = [];
     for (let i = 0; i < repeats + 3; i++) {
@@ -162,7 +174,7 @@ const tests = {
     const median = (k: number) => +rows.map(r => r[k]!).sort((a, b) => a - b)[rows.length >> 1]!.toFixed(2);
     // The clock ticks in steps of 0.1 ms, which a mean sees through.
     const mean = +(rows.reduce((sum, r) => sum + r[0]! + r[1]!, 0) / rows.length).toFixed(3);
-    return { mean, edit: median(0), prepare: median(1), submit: median(2), gpu: median(3), uploaded: executor.uploaded };
+    return { mean, first, edit: median(0), prepare: median(1), submit: median(2), gpu: median(3), uploaded: executor.uploaded };
   },
 };
 

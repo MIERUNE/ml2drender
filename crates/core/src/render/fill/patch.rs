@@ -21,7 +21,7 @@ pub(super) struct Edits {
     unused: usize,
     unused_mesh: usize,
     #[cfg(feature = "gpu-prototype")]
-    pub(super) log: super::changes::ChangeLog,
+    pub(super) log: super::changes::ChangeLog<usize>,
 }
 
 impl Edits {

@@ -300,7 +300,7 @@ impl Renderer {
             // On failure this drops the retained frame, and the second pass falls back.
             let _ = self.record_feature_state_dirty(changed);
         }
-        self.feature_state.edit(edit);
+        self.feature_state.edit(changed, edit);
         self.after_interactive_edit(|r| changed.is_some_and(|keys| r.record_feature_state_dirty(keys)));
     }
 

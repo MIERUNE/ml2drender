@@ -1,25 +1,28 @@
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
 import type { Frame, Hits } from './core.ts';
 
-interface Write { mesh: number; buffer: 'vertex' | 'index' | 'color'; offset: number; start: number; length: number }
+interface Write { mesh: number; buffer: 'vertex' | 'index' | 'class' | 'color'; offset: number; start: number; length: number }
 interface Header {
   width: number;
   height: number;
   clear: [number, number, number, number];
-  creates: { mesh: number; vertex: number; index: number; color: number }[];
+  creates: { mesh: number; vertex: number; index: number; class: number; color: number }[];
+  /** New color buffers, whose contents follow in the writes. */
+  resizes: { mesh: number; color: number }[];
   writes: Write[];
   draws: { mesh: number; count: number; clip: [number, number, number, number]; toScreen: [number, number, number, number] }[];
   drops: number[];
 }
-interface Mesh { vertex: GPUBuffer; index: GPUBuffer; color: GPUBuffer; bind: GPUBindGroup }
+interface Mesh { vertex: GPUBuffer; index: GPUBuffer; class: GPUBuffer; color: GPUBuffer; bind: GPUBindGroup }
 
 const SHADER = `
 struct View { scale: vec2f, shift: vec2f }
 @group(0) @binding(0) var<uniform> view: View;
-@group(1) @binding(0) var<storage, read> colors: array<vec4f>;
+@group(1) @binding(0) var<storage, read> classes: array<u32>;
+@group(1) @binding(1) var<storage, read> colors: array<vec4f>;
 struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat) color: vec4f }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) slot: u32) -> Out {
-  return Out(vec4f(p * view.scale + view.shift, 0, 1), colors[slot]);
+  return Out(vec4f(p * view.scale + view.shift, 0, 1), colors[classes[slot]]);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f { return in.color; }`;
 
@@ -47,13 +50,14 @@ export class Executor {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
     });
     const module = device.createShaderModule({ code: SHADER });
-    const layout = (visibility: number, buffer: GPUBufferBindingLayout) =>
-      device.createBindGroupLayout({ entries: [{ binding: 0, visibility, buffer }] });
+    const layout = (...buffers: GPUBufferBindingLayout[]) => device.createBindGroupLayout({
+      entries: buffers.map((buffer, binding) => ({ binding, visibility: GPUShaderStage.VERTEX, buffer })),
+    });
     this.#pipeline = device.createRenderPipeline({
       layout: device.createPipelineLayout({
         bindGroupLayouts: [
-          layout(GPUShaderStage.VERTEX, { type: 'uniform', hasDynamicOffset: true }),
-          layout(GPUShaderStage.VERTEX, { type: 'read-only-storage' }),
+          layout({ type: 'uniform', hasDynamicOffset: true }),
+          layout({ type: 'read-only-storage' }, { type: 'read-only-storage' }),
         ],
       }),
       vertex: {
@@ -99,6 +103,12 @@ export class Executor {
     for (const { bytes, hits } of this.#pending) {
       const [header, payload] = parse(bytes);
       for (const c of header.creates) this.#create(c);
+      for (const { mesh: id, color } of header.resizes) {
+        const mesh = this.#meshes.get(id)!;
+        mesh.color.destroy();
+        mesh.color = this.#buffer(color, GPUBufferUsage.STORAGE);
+        mesh.bind = this.#bind(mesh.class, mesh.color);
+      }
       for (const w of header.writes) {
         this.#device.queue.writeBuffer(this.#meshes.get(w.mesh)![w.buffer], w.offset, payload, w.start, w.length);
       }
@@ -111,7 +121,7 @@ export class Executor {
     this.redraw();
     for (const id of drops) {
       const mesh = this.#meshes.get(id)!;
-      for (const buffer of [mesh.vertex, mesh.index, mesh.color]) buffer.destroy();
+      for (const buffer of [mesh.vertex, mesh.index, mesh.class, mesh.color]) buffer.destroy();
       this.#meshes.delete(id);
     }
   }
@@ -172,18 +182,24 @@ export class Executor {
 
   idle() { return this.#device.queue.onSubmittedWorkDone(); }
 
-  #create({ mesh, vertex, index, color }: Header['creates'][number]) {
-    const make = (size: number, usage: number) =>
-      this.#device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
-    const colors = make(color, GPUBufferUsage.STORAGE);
-    this.#meshes.set(mesh, {
-      vertex: make(vertex, GPUBufferUsage.VERTEX),
-      index: make(index, GPUBufferUsage.INDEX),
-      color: colors,
-      bind: this.#device.createBindGroup({
-        layout: this.#pipeline.getBindGroupLayout(1),
-        entries: [{ binding: 0, resource: { buffer: colors } }],
-      }),
+  #buffer(size: number, usage: number) {
+    return this.#device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
+  }
+
+  #bind(...buffers: GPUBuffer[]) {
+    return this.#device.createBindGroup({
+      layout: this.#pipeline.getBindGroupLayout(1),
+      entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+    });
+  }
+
+  #create(c: Header['creates'][number]) {
+    const classes = this.#buffer(c.class, GPUBufferUsage.STORAGE);
+    const color = this.#buffer(c.color, GPUBufferUsage.STORAGE);
+    this.#meshes.set(c.mesh, {
+      vertex: this.#buffer(c.vertex, GPUBufferUsage.VERTEX),
+      index: this.#buffer(c.index, GPUBufferUsage.INDEX),
+      class: classes, color, bind: this.#bind(classes, color),
     });
   }
 

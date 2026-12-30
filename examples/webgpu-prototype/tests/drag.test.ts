@@ -94,9 +94,9 @@ test('the demo drags a corner with the pointer', async () => {
 
 test('stages of a change', async t => {
   for (const count of [1_000, 10_000, 100_000]) {
-    for (const kind of ['move', 'vertex', 'pan', 'recolor'] as const) {
+    for (const kind of ['move', 'vertex', 'pan', 'recolor', 'palette', 'ramp', 'plain', 'hover'] as const) {
       for (const queries of [true, false]) {
-        const stages = await run('stages', count, kind, kind === 'recolor' ? 21 : 101, queries);
+        const stages = await run('stages', count, kind, ['recolor', 'palette', 'ramp', 'plain', 'hover'].includes(kind) ? 21 : 101, queries);
         t.diagnostic(`${count} ${kind}${queries ? '' : ' without hits'}: ${JSON.stringify(stages)}`);
       }
     }

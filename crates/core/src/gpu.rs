@@ -10,7 +10,7 @@ use crate::{
     query::LayerIndex,
     render::{
         self,
-        gpu::{Colors, Geometry, HeldTile, TileFill, Vertex, gpu_fills},
+        gpu::{Classes, Colors, Geometry, HeldTile, Rule, TileFill, Vertex, gpu_fills},
         raster::LayerBlend,
     },
     retained::MAX_QUERY_DELTA,
@@ -39,6 +39,12 @@ struct LayerHits {
     index: Arc<LayerIndex>,
 }
 
+impl Meshes {
+    pub(crate) fn holds_any(&self) -> bool {
+        !self.live.is_empty()
+    }
+}
+
 const VERTEX: usize = 12;
 
 #[derive(Default)]
@@ -65,9 +71,18 @@ impl Writer {
         self.write(mesh, "index", at * 4, v.iter().map(|i| i.to_le_bytes()));
     }
 
+    fn classes(&mut self, mesh: u32, at: usize, v: impl Iterator<Item = u32>) {
+        self.write(mesh, "class", at * 4, v.map(u32::to_le_bytes));
+    }
+
     fn colors(&mut self, mesh: u32, at: usize, v: &[[f32; 4]]) {
         self.write(mesh, "color", at * 16, v.iter().flatten().map(|c| c.to_le_bytes()));
     }
+}
+
+/// Which color each slot has: that of its class, or its own.
+fn class_of(classes: &Option<(Rule, Vec<u32>)>, slot: usize) -> u32 {
+    classes.as_ref().map_or(slot as u32, |(_, of)| of[slot])
 }
 
 /// Runs of slots for which `changed` holds.
@@ -137,7 +152,7 @@ impl Renderer {
                     };
                     let resolved = frame.get(self, name, src);
                     let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
-                    let state = self.feature_state.revision();
+                    let state = &self.feature_state.log;
                     let fills = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                         let fills = gpu_fills(layer, &ctx, tiles, clip, state, held)?;
                         if let Some(index) = &mut index {
@@ -158,7 +173,7 @@ impl Renderer {
         // Everything is supported. Only now change what the executor is told to hold.
         meshes.hits = hits;
         let mut out = Writer::default();
-        let (mut creates, mut draws) = (Vec::new(), Vec::new());
+        let (mut creates, mut resizes, mut draws) = (Vec::new(), Vec::new(), Vec::new());
         let mut old = std::mem::take(&mut meshes.live);
         for (key, fill) in tiles {
             let before = old.remove(&key);
@@ -179,22 +194,59 @@ impl Renderer {
                                 }
                             }
                         }
-                        Colors::All(colors) => {
+                        Colors::Palette(rule, colors, Classes::Slots(changed)) => {
+                            let of = &mut held.classes.as_mut().expect("some classes are held").1;
+                            for (slot, class) in changed {
+                                if std::mem::replace(&mut of[slot], class) != class {
+                                    out.classes(id, slot, [class].into_iter());
+                                }
+                            }
+                            held.classes.as_mut().unwrap().0 = rule;
                             for run in runs(colors.len(), |i| colors[i] != held.colors[i]) {
                                 out.colors(id, run.start, &colors[run]);
                             }
                             held.colors = colors;
                         }
+                        all => {
+                            let (classes, colors) = match all {
+                                Colors::Palette(rule, colors, Classes::All(of)) => (Some((rule, of)), colors),
+                                Colors::All(colors) => (None, colors),
+                                _ => unreachable!(),
+                            };
+                            let differs = |i| class_of(&classes, i) != class_of(&held.classes, i);
+                            if classes.is_some() || held.classes.is_some() {
+                                for run in runs(held.hashes.len(), differs) {
+                                    out.classes(id, run.start, run.map(|i| class_of(&classes, i)));
+                                }
+                            }
+                            if colors.len() == held.colors.len() {
+                                for run in runs(colors.len(), |i| colors[i] != held.colors[i]) {
+                                    out.colors(id, run.start, &colors[run]);
+                                }
+                            } else {
+                                resizes.push(json!({"mesh":id,"color":colors.len() * 16}));
+                                out.colors(id, 0, &colors);
+                            }
+                            held.colors = colors;
+                            held.classes = classes;
+                        }
                     }
                     (id, HeldTile { revision: fill.revision, paint: fill.paint, ..held })
                 }
                 Geometry::All(starts, mesh, hashes) => {
-                    let colors = match fill.colors {
-                        Colors::All(colors) => colors,
+                    let (colors, classes) = match fill.colors {
+                        Colors::All(colors) => (colors, None),
+                        Colors::Palette(rule, colors, Classes::All(of)) => (colors, Some((rule, of))),
+                        Colors::Palette(rule, colors, Classes::Slots(changed)) => {
+                            let held = before.as_ref().and_then(|b| b.1.classes.as_ref());
+                            let mut of = held.expect("some classes are held").1.clone();
+                            changed.into_iter().for_each(|(slot, class)| of[slot] = class);
+                            (colors, Some((rule, of)))
+                        }
                         Colors::Slots(changed) => {
                             let mut colors = before.as_ref().expect("some colors are held").1.colors.clone();
                             changed.into_iter().for_each(|(slot, color)| colors[slot] = color);
-                            colors
+                            (colors, None)
                         }
                     };
                     // A new mesh leaves frames that still use the old one alone.
@@ -204,11 +256,12 @@ impl Renderer {
                     meshes.next += 1;
                     let id = meshes.next;
                     creates.push(json!({"mesh":id,"vertex":mesh.vertices.len() * VERTEX,
-                        "index":mesh.indices.len() * 4,"color":colors.len() * 16}));
+                        "index":mesh.indices.len() * 4,"class":hashes.len() * 4,"color":colors.len() * 16}));
                     out.vertices(id, 0, &mesh.vertices);
                     out.indices(id, 0, &mesh.indices);
+                    out.classes(id, 0, (0..hashes.len()).map(|i| class_of(&classes, i)));
                     out.colors(id, 0, &colors);
-                    (id, HeldTile { revision: fill.revision, paint: fill.paint, starts, hashes, colors })
+                    (id, HeldTile { revision: fill.revision, paint: fill.paint, starts, hashes, colors, classes })
                 }
             };
             let count = held.starts.last().map_or(0, |end| end[1]);
@@ -217,10 +270,11 @@ impl Renderer {
         }
         let mut drops: Vec<u32> = old.into_values().map(|(id, _)| id).collect();
         drops.sort_unstable();
-        let mut header = json!({"width":w,"height":h,"clear":clear,"creates":creates,"writes":out.writes,
+        let mut header =
+            json!({"width":w,"height":h,"clear":clear,"creates":creates,"resizes":resizes,"writes":out.writes,
             "draws":draws,"drops":drops})
-        .to_string()
-        .into_bytes();
+            .to_string()
+            .into_bytes();
         header.resize(header.len().next_multiple_of(4), b' ');
         let mut bytes = (header.len() as u32).to_le_bytes().to_vec();
         bytes.append(&mut header);

@@ -4,6 +4,7 @@ interface Exports extends MemoryExports {
   init_memory_limit(bytes: number): number;
   renderer_new(ptr: number, len: number, lng: number, lat: number, zoom: number, bearing: number,
     width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
+  renderer_set_feature_states(handle: number, ptr: number, len: number): number;
   renderer_set_view(handle: number, lng: number, lat: number, zoom: number, bearing: number,
     width: number, height: number, pixelRatio: number, margin: number, tiled: number): void;
   renderer_enable_feature_queries(handle: number): void;
@@ -73,6 +74,12 @@ export class Core {
   edit(edits: object[]) {
     const [ok, out] = call(this.#w, JSON.stringify(edits),
       (p, n) => this.#w.renderer_apply_layer_edits(this.#handle, p, n));
+    if (!ok) throw new Error(text(out));
+  }
+  /** Replace all feature states. */
+  setStates(states: { source: string; id: number; state: object }[]) {
+    const [ok, out] = call(this.#w, JSON.stringify(states),
+      (p, n) => this.#w.renderer_set_feature_states(this.#handle, p, n));
     if (!ok) throw new Error(text(out));
   }
   /** Throws if the prototype cannot draw the scene. Use `render` then. */
