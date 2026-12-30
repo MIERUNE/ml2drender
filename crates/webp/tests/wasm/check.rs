@@ -1,0 +1,78 @@
+//! Built for wasm32 with overflow checks and an 8 MiB memory by run.ts.
+use ml2d_webp as webp;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dimensions() {
+    assert_eq!(webp::encode_rgba8(&[], 65536, 65536), Err(webp::Error::Dimensions));
+    assert_eq!(webp::encode_lossy_rgba8(&[], 65536, 65536, 75), Err(webp::Error::Dimensions));
+    let mut bytes = webp::encode_rgba8(&[0; 4], 1, 1).unwrap();
+    // Maximum VP8L dimensions exceed the tile pixel limit.
+    bytes[21..25].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+    assert!(webp::decode_rgba8(&bytes).is_none());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lossy() {
+    let file = include_bytes!("../data/lossy-alpha.webp");
+    let image = webp::decode_rgba8(file).unwrap();
+    assert_eq!(image.pixels.as_flattened(), include_bytes!("../data/lossy-alpha.rgba"));
+    let encoded = webp::encode_lossy_rgba8(image.pixels.as_flattened(), 37, 49, 80).unwrap();
+    let decoded = webp::decode_rgba8(&encoded).unwrap();
+    assert_eq!((decoded.width, decoded.height), (37, 49));
+    for (a, b) in image.pixels.iter().zip(decoded.pixels) {
+        assert_eq!(a[3], b[3]);
+    }
+    let rgba = vec![255; 4 << 20];
+    let file = webp::encode_lossy_rgba8(&rgba, 1024, 1024, 75).unwrap();
+    assert!(webp::decode_rgba8(&file).is_none());
+    drop(rgba);
+    assert_eq!(webp::decode_rgba8(&file).unwrap().pixels.len(), 1 << 20);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lossy_parity() {
+    // Exercise every eight-pixel tail, padded macroblocks, saturated
+    // colors, and sharp changes across predictor boundaries.
+    for w in 29u32..=36 {
+        let h = 65 - w;
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let r = if x & 16 == 0 { 255 } else { 0 };
+                let g = if y & 8 == 0 { 0 } else { 255 };
+                rgba.extend_from_slice(&[r, g, (x * 73 + y * 199) as u8, 255]);
+            }
+        }
+        for q in 0..=100 {
+            let expected = webp_reference::encode_lossy_rgba8(&rgba, w, h, q).unwrap();
+            let actual = webp::encode_lossy_rgba8(&rgba, w, h, q).unwrap();
+            assert_eq!(actual, expected, "{w}x{h} at quality {q}");
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn decode() {
+    let rgba = vec![17; 4 << 20];
+    let webp = webp::encode_rgba8(&rgba, 1024, 1024).unwrap();
+    // Two 4 MiB pixel buffers plus the stack cannot fit. The same
+    // image must decode successfully after releasing the original.
+    assert!(webp::decode_rgba8(&webp).is_none());
+    drop(rgba);
+    let image = webp::decode_rgba8(&webp).unwrap();
+    assert_eq!(image.pixels.len(), 1 << 20);
+    assert!(image.pixels.iter().all(|&p| p == [17; 4]));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn encode() {
+    // Noise needs nearly another 4 MiB of output.
+    let mut rgba = vec![0; 4 << 20];
+    let mut x = 1u32;
+    for v in &mut rgba {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        *v = (x >> 24) as u8;
+    }
+    assert_eq!(webp::encode_rgba8(&rgba, 1024, 1024), Err(webp::Error::TooLarge));
+    assert!(webp::encode_rgba8(&rgba[..4], 1, 1).is_ok());
+}

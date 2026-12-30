@@ -1,0 +1,34 @@
+[package]
+name = "ml2d-png"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Lossless PNG codec for RGBA8 map renderings"
+
+[features]
+default = ["decode", "simd"]
+decode = []
+simd = ["dep:fearless_simd"]
+
+[dependencies]
+crc32fast = "1.5"
+
+[target.'cfg(any(all(target_arch = "wasm32", target_feature = "simd128"), all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"), target_arch = "x86_64"))'.dependencies]
+fearless_simd = { version = "=1.3.0", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+png = "0.18.1"
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[[example]]
+name = "png_encode"
+required-features = ["decode"]
+
+[[example]]
+name = "png_decode"
+required-features = ["decode"]
+
+[lints]
+workspace = true

@@ -402,6 +402,22 @@ pub unsafe extern "C" fn ml2d_encode_webp(rgba: *const u8, len: usize, width: u3
     bytes_result(|| ml2drender::encode_webp(rgba, width, height))
 }
 
+/// Lossy WebP of RGBA8 pixels at `quality` (0–100), preserving alpha.
+///
+/// # Safety
+/// `rgba`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_encode_webp_lossy(
+    rgba: *const u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Ml2dBytes {
+    let rgba = unsafe { bytes(rgba, len) };
+    bytes_result(|| ml2drender::encode_webp_lossy(rgba, width, height, quality))
+}
+
 /// JPEG of RGBA8 pixels at `quality` (1–100), flattened over black.
 ///
 /// # Safety

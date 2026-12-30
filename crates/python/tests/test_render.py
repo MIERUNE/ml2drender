@@ -146,6 +146,9 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await renderer.render_encoded(tile, "png"), await (await renderer.render_tile(tile)).to_png())
         image = await renderer.render_view(view)
         self.assertEqual(await renderer.render_encoded(view, {"jpeg": 79.5}), await image.to_jpeg(80))
+        self.assertEqual(await renderer.render_encoded(view, {"webp": 79.5}), await image.to_webp(80))
+        with self.assertRaises(ValueError):
+            await renderer.render_encoded(tile, {"webp": math.nan})
         ellipsoid = {"semi_major_axis": 6378137, "inverse_flattening": 298.257223563}
         crs = renderer.projected(ml2drender.Crs({"type": "GeographicCRS", "datum": {"ellipsoid": ellipsoid}}))
         box = ml2drender.ProjectedBox((130, 32, 150, 42), 64)
@@ -161,7 +164,11 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(bytes([255, 255, 255, 255]), pixels)  # background
         self.assertIn(bytes([255, 0, 0, 255]), pixels)  # the circle
         self.assertEqual((await image.to_png())[:4], b"\x89PNG")
-        self.assertEqual((await image.to_webp())[8:12], b"WEBP")
+        self.assertEqual((await image.to_webp())[12:16], b"VP8L")
+        self.assertEqual((await image.to_webp(0))[12:16], b"VP8 ")
+        self.assertEqual(await image.to_webp(101), await image.to_webp(100))
+        with self.assertRaises(ValueError):
+            await image.to_webp(math.nan)
         self.assertEqual((await image.to_jpeg(90))[:2], b"\xff\xd8")
         self.assertEqual(await image.to_jpeg(1000), await image.to_jpeg(100))
         with self.assertRaises(ValueError):

@@ -1,4 +1,4 @@
-// Coverage-guided fuzzing with libFuzzer on the pinned toolchain. Only the renderer is instrumented.
+// Coverage-guided fuzzing with libFuzzer on the pinned toolchain. Instrument the crate under test.
 // Run: FUZZ_TARGET=resource LIBFUZZER=<LLVM libclang_rt.fuzzer archive> node scripts/fuzz.ts -max_total_time=60
 // Pass a file instead of options to replay one input.
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -6,7 +6,12 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const target = process.env.FUZZ_TARGET ?? 'resource';
-if (target !== 'resource' && target !== 'style') throw new Error('FUZZ_TARGET must be resource or style.');
+if (target !== 'resource' && target !== 'style' && target !== 'webp') {
+  throw new Error('FUZZ_TARGET must be resource, style or webp.');
+}
+const { pkg, externs, overflow, source } = target === 'webp'
+  ? { pkg: 'ml2d-webp', externs: ['ml2d_webp'], overflow: 'on', source: 'crates/webp/tests/fuzz/webp.rs' }
+  : { pkg: 'ml2drender', externs: ['ml2drender', 'serde_json'], overflow: 'off', source: `fuzz/${target}.rs` };
 const runtime = process.env.LIBFUZZER;
 if (!runtime) throw new Error('Set LIBFUZZER to the LLVM libclang_rt.fuzzer archive.');
 const root = join(process.env.CARGO_TARGET_DIR ?? 'target', 'fuzz');
@@ -17,8 +22,8 @@ mkdirSync(corpus, { recursive: true });
 mkdirSync(seeds, { recursive: true });
 
 const messages = execFileSync('cargo', [
-  'rustc', '--locked', '--release', '--target-dir', root, '-p', 'ml2drender', '--lib',
-  '--message-format=json-render-diagnostics', '--', '-Cdebug-assertions=on', '-Coverflow-checks=off', '-Cpasses=sancov-module',
+  'rustc', '--locked', '--release', '--target-dir', root, '-p', pkg, '--lib',
+  '--message-format=json-render-diagnostics', '--', '-Cdebug-assertions=on', `-Coverflow-checks=${overflow}`, '-Cpasses=sancov-module',
   '-Cllvm-args=-sanitizer-coverage-level=3', '-Cllvm-args=-sanitizer-coverage-inline-8bit-counters',
   '-Cllvm-args=-sanitizer-coverage-pc-table', '-Cllvm-args=-sanitizer-coverage-trace-compares',
 ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 1 << 28 });
@@ -30,14 +35,14 @@ for (const line of messages.trim().split('\n')) {
     // Dependencies include procedural macros, which are dynamic libraries.
     flags.add(`-Ldependency=${dirname(path)}`);
     // Cargo may keep the metadata outside the .rlib, so rustc needs both files.
-    if (['ml2drender', 'serde_json'].includes(message.target.name) && /\.(rlib|rmeta)$/.test(path)) flags.add(`--extern=${message.target.name}=${path}`);
+    if (externs.includes(message.target.name) && /\.(rlib|rmeta)$/.test(path)) flags.add(`--extern=${message.target.name}=${path}`);
   }
 }
 const binary = join(out, target);
 execFileSync('rustc', [
   '--edition=2024', '-O', '-Cpanic=abort', `-Clink-arg=${runtime}`,
   process.platform === 'darwin' ? '-Clink-arg=-lc++' : '-Clink-arg=-lstdc++',
-  ...flags, `fuzz/${target}.rs`, '-o', binary,
+  ...flags, source, '-o', binary,
 ], { stdio: 'inherit' });
 
 const files = (dir: string, pattern: RegExp) => {
@@ -48,7 +53,14 @@ const files = (dir: string, pattern: RegExp) => {
   }
 };
 const seed = (name: string, data: Uint8Array) => writeFileSync(join(seeds, name), data);
-if (target === 'style') {
+if (target === 'webp') {
+  const data = 'crates/webp/tests/data';
+  for (const name of readdirSync(data).filter(name => name.endsWith('.webp')).sort()) {
+    seed(name, readFileSync(join(data, name)));
+  }
+  seed('rgba', Buffer.from([0, 1, 2, 3, 0, 1, 2, 3, 255]));
+  seed('runs', Buffer.from([1, 64, 1, 2, 3, 255, 0, 0, 0, 0, 0]));
+} else if (target === 'style') {
   // A subset keeps the first pass short. Every seed must fit in -max_len.
   const styles = files('fixtures/render/tests', /style\.json$/).filter(path => readFileSync(path).length < 4096);
   for (const [i, path] of styles.filter((_, i) => i % 8 === 0).entries()) seed(`fixture-${i}`, readFileSync(path));

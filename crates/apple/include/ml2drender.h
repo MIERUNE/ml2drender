@@ -75,5 +75,7 @@ bool ml2d_project(const uint8_t *projjson, size_t len, double lng, double lat, d
 
 Ml2dBytes ml2d_encode_png(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height);
 Ml2dBytes ml2d_encode_webp(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height);
+// Lossy color at quality 0-100 with lossless alpha.
+Ml2dBytes ml2d_encode_webp_lossy(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height, uint8_t quality);
 // quality 1-100; flattened over black.
 Ml2dBytes ml2d_encode_jpeg(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height, uint8_t quality);

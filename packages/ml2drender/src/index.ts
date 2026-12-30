@@ -12,7 +12,7 @@ import { type SessionSettings, WasmBackend } from './wasm-backend.ts';
 import {
   isLocalStyle, loadWasm, packCodepoints, packGlyphs, type PixelPan, sharedWasm,
 } from './wasm-bridge.ts';
-import { encoder, withBytes } from './wasm-memory.ts';
+import { encoder, wasmLimit, withBytes } from './wasm-memory.ts';
 
 export { getFrameUpdate, type FrameUpdate } from './frame-update.ts';
 export type { MapImage } from './images.ts';
@@ -127,6 +127,10 @@ export interface InitOptions extends CommonInitOptions {
   overlapGlyphs?: boolean;
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
   wasm?: WebAssembly.Module;
+  /** Maximum linear memory per Wasm instance, in bytes. Defaults to 128 MiB.
+   * Accepts 8 MiB through 2 GiB, rounded down to whole 64 KiB pages.
+   * Zero-TTL renderers share an instance only with the same module and limit. */
+  memoryLimit?: number;
   /** Who decodes WebP and JPEG raster tiles, image sources and simple lossless WebP elevation tiles.
    * `'auto'` (default) lets the host decode WebP off the calling thread where it has `createImageBitmap`
    * and WebCodecs' `VideoFrame`, as browsers do. `'host'` also uses it for JPEG raster/image tiles, whose
@@ -158,9 +162,9 @@ export interface InitOptions extends CommonInitOptions {
 /** Create a cache for renderers with `cache.ttlMs: 0`. Share one only when loaders return the same
  * glyph and sprite bytes for the same URL. Use separate caches for different resource scopes. */
 export function createCache(options?: CacheOptions): SharedCache {
-  return new WasmCache(options, async (cache, glyphs, { font, codepoints }, pbf, module) => {
+  return new WasmCache(options, async (cache, glyphs, { font, codepoints }, pbf, module, memoryLimit) => {
     cache.assertOpen();
-    const w = await sharedWasm(module);
+    const w = await sharedWasm(module, wasmLimit(module, memoryLimit));
     const contents = cache.acquire(w, performance.now());
     if (!contents.glyphs) return false;
     return withBytes(w, encoder.encode(glyphs), (urlPtr, urlLen) => withBytes(w, encoder.encode(font), (fontPtr, fontLen) =>
@@ -243,13 +247,15 @@ async function createBackend(
   // Renderers that keep resources have a WASM instance of their own.
   if (shared && ttlMs) throw new RangeError('cache.shared requires cache.ttlMs: 0');
   const glJsBreaks = glJsLineBreaks(options);
+  const module = options.wasm;
+  const limit = wasmLimit(module, options.memoryLimit);
   const sourceFilters = sourceFiltersJson(options);
   const [prepared, snapshot] = prepareStyle(style, sourceFilters);
   const reuseStyle = shared ? shared.reuseStyle && options.cache?.reuseStyle !== false : !!options.cache?.reuseStyle;
   const input = options.localGlyphs?.length
     ? {json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol()}
     : reuseStyle ? prepared : encoder.encode(prepared);
-  const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
+  const instance = ttlMs === 0 ? sharedWasm(module, limit) : loadWasm(module, limit);
   const wasm = await instance;
   shared?.assertOpen();
   if (queryable && !wasm.renderer_enable_feature_queries) {
@@ -271,7 +277,7 @@ async function createBackend(
     ? { font: { family, lang: options.localIdeographLang ?? defaultLang() }, glyphs: await loadIdeographs() }
     : undefined;
   return new WasmBackend({
-    module: options.wasm,
+    module,
     instance,
     loadResource,
     loadGlyphs: options.loadGlyphs,

@@ -67,10 +67,6 @@ mod imp {
         unsafe { vreinterpretq_s16_u32(v.0) }
     }
     #[inline(always)]
-    fn from_i16(v: int16x8_t) -> v128 {
-        unsafe { v128(vreinterpretq_u32_s16(v)) }
-    }
-    #[inline(always)]
     fn as_u16(v: v128) -> uint16x8_t {
         unsafe { vreinterpretq_u16_u32(v.0) }
     }
@@ -107,12 +103,6 @@ mod imp {
     pub(crate) fn u64x2(a: u64, b: u64) -> v128 {
         let arr = [a, b];
         unsafe { from_u32(vreinterpretq_u32_u64(vld1q_u64(arr.as_ptr()))) }
-    }
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn i16x8(a: i16, b: i16, c: i16, d: i16, e: i16, f: i16, g: i16, h: i16) -> v128 {
-        let arr = [a, b, c, d, e, f, g, h];
-        unsafe { from_i16(vld1q_s16(arr.as_ptr())) }
     }
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -208,8 +198,8 @@ mod imp {
         unsafe { from_u32(vreinterpretq_u32_u64(vdupq_n_u64(x))) }
     }
     #[inline(always)]
-    pub(crate) fn i16x8_splat(x: i16) -> v128 {
-        unsafe { from_i16(vdupq_n_s16(x)) }
+    pub(crate) fn u8x16_splat(x: u8) -> v128 {
+        unsafe { from_u8(vdupq_n_u8(x)) }
     }
 
     // Lane extract
@@ -469,30 +459,10 @@ mod imp {
         unsafe { from_u32(vshlq_u32(as_u32(a), vdupq_n_s32(-((s & 31) as i32)))) }
     }
 
-    // i16x8 / u16x8 / u8x16 narrowing, extending, fixed-point ops
-    #[inline(always)]
-    pub(crate) fn i16x8_shl(a: v128, s: u32) -> v128 {
-        unsafe { from_i16(vshlq_s16(as_i16(a), vdupq_n_s16((s & 15) as i16))) }
-    }
-    #[inline(always)]
-    pub(crate) fn u16x8_shr(a: v128, s: u32) -> v128 {
-        unsafe { from_u16(vshlq_u16(as_u16(a), vdupq_n_s16(-((s & 15) as i16)))) }
-    }
-    #[inline(always)]
-    pub(crate) fn i16x8_add_sat(a: v128, b: v128) -> v128 {
-        unsafe { from_i16(vqaddq_s16(as_i16(a), as_i16(b))) }
-    }
-    #[inline(always)]
-    pub(crate) fn i16x8_q15mulr_sat(a: v128, b: v128) -> v128 {
-        unsafe { from_i16(vqrdmulhq_s16(as_i16(a), as_i16(b))) }
-    }
+    // i16x8 / u16x8 / u8x16 narrowing, extending
     #[inline(always)]
     pub(crate) fn u16x8_extend_low_u8x16(a: v128) -> v128 {
         unsafe { from_u16(vmovl_u8(vget_low_u8(as_u8(a)))) }
-    }
-    #[inline(always)]
-    pub(crate) fn u16x8_extend_high_u8x16(a: v128) -> v128 {
-        unsafe { from_u16(vmovl_high_u8(as_u8(a))) }
     }
     #[inline(always)]
     pub(crate) fn u32x4_extend_low_u16x8(a: v128) -> v128 {
@@ -505,6 +475,10 @@ mod imp {
     #[inline(always)]
     pub(crate) fn u8x16_narrow_i16x8(a: v128, b: v128) -> v128 {
         unsafe { from_u8(vcombine_u8(vqmovun_s16(as_i16(a)), vqmovun_s16(as_i16(b)))) }
+    }
+    #[inline(always)]
+    pub(crate) fn u8x16_sub_sat(a: v128, b: v128) -> v128 {
+        unsafe { from_u8(vqsubq_u8(as_u8(a), as_u8(b))) }
     }
 }
 
@@ -551,11 +525,6 @@ mod imp {
     #[inline(always)]
     pub(crate) fn u64x2(a: u64, b: u64) -> v128 {
         unsafe { v128(_mm_set_epi64x(b as i64, a as i64)) }
-    }
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn i16x8(a: i16, b: i16, c: i16, d: i16, e: i16, f: i16, g: i16, h: i16) -> v128 {
-        unsafe { v128(_mm_setr_epi16(a, b, c, d, e, f, g, h)) }
     }
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -656,8 +625,8 @@ mod imp {
         unsafe { v128(_mm_set1_epi64x(x as i64)) }
     }
     #[inline(always)]
-    pub(crate) fn i16x8_splat(x: i16) -> v128 {
-        unsafe { v128(_mm_set1_epi16(x)) }
+    pub(crate) fn u8x16_splat(x: u8) -> v128 {
+        unsafe { v128(_mm_set1_epi8(x as i8)) }
     }
 
     // Lane extract
@@ -977,44 +946,10 @@ mod imp {
         unsafe { v128(_mm_srl_epi32(a.0, _mm_cvtsi32_si128((s & 31) as i32))) }
     }
 
-    // i16x8 / u16x8 / u8x16 narrowing, extending, fixed-point ops
-    #[inline(always)]
-    pub(crate) fn i16x8_shl(a: v128, s: u32) -> v128 {
-        unsafe { v128(_mm_sll_epi16(a.0, _mm_cvtsi32_si128((s & 15) as i32))) }
-    }
-    #[inline(always)]
-    pub(crate) fn u16x8_shr(a: v128, s: u32) -> v128 {
-        unsafe { v128(_mm_srl_epi16(a.0, _mm_cvtsi32_si128((s & 15) as i32))) }
-    }
-    #[inline(always)]
-    pub(crate) fn i16x8_add_sat(a: v128, b: v128) -> v128 {
-        unsafe { v128(_mm_adds_epi16(a.0, b.0)) }
-    }
-    #[inline(always)]
-    pub(crate) fn i16x8_q15mulr_sat(a: v128, b: v128) -> v128 {
-        #[cfg(target_feature = "ssse3")]
-        unsafe {
-            let r = _mm_mulhrs_epi16(a.0, b.0);
-            // Only (-32768) * (-32768) produces -32768 in pmulhrsw; Wasm saturates it to 32767.
-            let min = _mm_set1_epi16(i16::MIN);
-            let sat = _mm_and_si128(_mm_cmpeq_epi16(a.0, min), _mm_cmpeq_epi16(b.0, min));
-            v128(_mm_xor_si128(r, sat))
-        }
-        #[cfg(not(target_feature = "ssse3"))]
-        unsafe {
-            let lo = _mm_mullo_epi16(a.0, b.0);
-            let hi = _mm_mulhi_epi16(a.0, b.0);
-            let carry = _mm_srli_epi16::<1>(_mm_add_epi16(_mm_srli_epi16::<14>(lo), _mm_set1_epi16(1)));
-            v128(_mm_adds_epi16(_mm_adds_epi16(hi, hi), carry))
-        }
-    }
+    // i16x8 / u16x8 / u8x16 narrowing, extending
     #[inline(always)]
     pub(crate) fn u16x8_extend_low_u8x16(a: v128) -> v128 {
         unsafe { v128(_mm_unpacklo_epi8(a.0, _mm_setzero_si128())) }
-    }
-    #[inline(always)]
-    pub(crate) fn u16x8_extend_high_u8x16(a: v128) -> v128 {
-        unsafe { v128(_mm_unpackhi_epi8(a.0, _mm_setzero_si128())) }
     }
     #[inline(always)]
     pub(crate) fn u32x4_extend_low_u16x8(a: v128) -> v128 {
@@ -1039,6 +974,10 @@ mod imp {
     #[inline(always)]
     pub(crate) fn u8x16_narrow_i16x8(a: v128, b: v128) -> v128 {
         unsafe { v128(_mm_packus_epi16(a.0, b.0)) }
+    }
+    #[inline(always)]
+    pub(crate) fn u8x16_sub_sat(a: v128, b: v128) -> v128 {
+        unsafe { v128(_mm_subs_epu8(a.0, b.0)) }
     }
 }
 
@@ -1072,21 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn q15mulr_sat_and_swizzle_and_narrow_match_wasm() {
-        let a = i16x8(i16::MIN, i16::MAX, -1, 16384, 12345, -20000, 0, 32767);
-        let b = i16x8(i16::MIN, i16::MAX, 1, 16384, 20000, 15000, 32767, -32768);
-        let got: [i16; 8] = unsafe { core::mem::transmute(i16x8_q15mulr_sat(a, b)) };
-        let expected: [i16; 8] = [i16::MIN, i16::MAX, -1, 16384, 12345, -20000, 0, 32767]
-            .into_iter()
-            .zip([i16::MIN, i16::MAX, 1, 16384, 20000, 15000, 32767, -32768])
-            .map(|(x, y)| {
-                (((i32::from(x) * i32::from(y)) + 0x4000) >> 15).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
-            })
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
-        assert_eq!(got, expected);
-
+    fn swizzle_and_narrow_match_wasm() {
         let src = u8x16(10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25);
         let idx = u8x16(0, 255, 255, 255, 4, 255, 16, 128, 15, 1, 2, 3, 200, 12, 13, 14);
         let sw: [u8; 16] = unsafe { core::mem::transmute(u8x16_swizzle(src, idx)) };
@@ -1127,5 +1052,12 @@ mod tests {
         assert_eq!(to_u32(u32x4_shuffle::<2, 3, 2, 3>(u32x4(1, 2, 3, 4), u32x4(5, 6, 7, 8))), [3, 4, 3, 4]);
         let packed = u64x2(0x0000_0002_0000_0001, 0x0000_0004_0000_0003);
         assert_eq!(to_u32(packed), [1, 2, 3, 4]);
+        let sat: [u8; 16] = unsafe {
+            core::mem::transmute(u8x16_sub_sat(
+                u8x16(0, 10, 170, 171, 255, 169, 170, 200, 0, 1, 2, 3, 170, 171, 254, 255),
+                u8x16_splat(170),
+            ))
+        };
+        assert_eq!(sat, [0, 0, 0, 1, 85, 0, 0, 30, 0, 0, 0, 0, 0, 1, 84, 85]);
     }
 }

@@ -13,8 +13,8 @@ async function measure(input: MapSnapshot, checked: boolean) {
   // the compatibility path even when comparing a build against itself.
   let memory: WebAssembly.Memory | undefined;
   let calls = 0;
-  (WebAssembly as { instantiate: unknown }).instantiate = async (module: WebAssembly.Module) => {
-    const { exports } = await instantiate(module);
+  (WebAssembly as { instantiate: unknown }).instantiate = async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+    const { exports } = await instantiate(module, imports);
     memory = exports.memory as WebAssembly.Memory;
     const create = exports.renderer_new_checked as CallableFunction;
     return { exports: { ...exports, renderer_new_checked: checked ? (...args: number[]) => {

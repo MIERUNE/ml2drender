@@ -220,10 +220,19 @@ fn encode_png<'py>(py: Python<'py>, rgba: &[u8], width: u32, height: u32) -> PyR
     encode(py, || ml2drender::encode_png(rgba, width, height))
 }
 
-/// Lossless WebP of RGBA8 pixels.
-#[pyfunction]
-fn encode_webp<'py>(py: Python<'py>, rgba: &[u8], width: u32, height: u32) -> PyResult<Bound<'py, PyBytes>> {
-    encode(py, || ml2drender::encode_webp(rgba, width, height))
+/// WebP of RGBA8 pixels. Omit quality for lossless encoding.
+#[pyfunction(signature = (rgba, width, height, quality=None))]
+fn encode_webp<'py>(
+    py: Python<'py>,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: Option<u8>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    encode(py, || match quality {
+        Some(q) => ml2drender::encode_webp_lossy(rgba, width, height, q),
+        None => ml2drender::encode_webp(rgba, width, height),
+    })
 }
 
 /// JPEG of RGBA8 pixels at `quality` (1–100), flattened over black.
