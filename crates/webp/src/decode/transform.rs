@@ -40,24 +40,18 @@ impl Transform {
                 if grid.pixels.iter().all(|p| p[..3] == [0; 3]) {
                     return Some(());
                 }
-                let delta = |k: u8, v: u8| ((k as i8 as i16 * v as i8 as i16) >> 5) as u8;
                 for (y, row) in pixels.chunks_exact_mut(*w).enumerate() {
                     for (i, block) in row.chunks_mut(1 << grid.shift).enumerate() {
                         let [rb, gb, gr, _] = grid.at(i << grid.shift, y);
                         if [rb, gb, gr] == [0; 3] {
                             continue;
                         }
-                        for [r, g, b, _] in block {
-                            *r = r.wrapping_add(delta(gr, *g));
-                            *b = b.wrapping_add(delta(gb, *g)).wrapping_add(delta(rb, *r));
-                        }
+                        color_block(block, rb as i8, gb as i8, gr as i8);
                     }
                 }
             }
             Self::Green => {
-                for pixel in pixels {
-                    *pixel = add_green(*pixel);
-                }
+                add_green_slice(pixels);
             }
             Self::Palette { width, bits, colors } => {
                 // Expand in reverse so the packed source survives until read.
@@ -86,6 +80,96 @@ pub(super) fn add_green(pixel: Pixel) -> Pixel {
     let g = (v >> 8) & 0xff;
     let rb = ((v & 0xff00ff) + (g | (g << 16))) & 0xff00ff;
     ((v & 0xff00ff00) | rb).to_le_bytes()
+}
+
+fn color_block(block: &mut [Pixel], rb: i8, gb: i8, gr: i8) {
+    #[inline(always)]
+    fn delta(k: i8, v: u8) -> u8 {
+        ((i16::from(k) * i16::from(v as i8)) >> 5) as u8
+    }
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
+    {
+        use fearless_simd::{i16x8, i32x4, prelude::*, u8x16, u32x4};
+        let (chunks, tail) = block.as_chunks_mut::<4>();
+        if !chunks.is_empty() {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                let k_gr = i16x8::splat(simd, i16::from(gr));
+                let k_gb = i16x8::splat(simd, i16::from(gb));
+                let k_rb = i16x8::splat(simd, i16::from(rb));
+                let mask_ff = u32x4::splat(simd, 0xff);
+                let mask_b = u32x4::splat(simd, 0x00ff_0000);
+                let sign_ext8 = |x: u32x4<_>| -> i16x8<_> {
+                    // Sign-extend low 8 bits of each u32 lane into the even i16 lanes.
+                    let s = (i32x4::from_bytes(x.to_bytes()) << 24) >> 24;
+                    i16x8::from_bytes(s.to_bytes())
+                };
+                for chunk in chunks {
+                    let bytes = chunk.as_flattened_mut();
+                    let v = u32x4::from_bytes(u8x16::from_slice(simd, bytes).to_bytes());
+                    let g_s = sign_ext8(v >> 8);
+                    let dr = u32x4::from_bytes(((g_s * k_gr) >> 5).to_bytes()) & mask_ff;
+                    let r_new = (v + dr) & mask_ff;
+                    let r_s = sign_ext8(r_new);
+                    let db = (u32x4::from_bytes(((g_s * k_gb) >> 5).to_bytes())
+                        + u32x4::from_bytes(((r_s * k_rb) >> 5).to_bytes()))
+                        & mask_ff;
+                    let b_new = (v + (db << 16)) & mask_b;
+                    let out = (v & u32x4::splat(simd, 0xff00_ff00)) | r_new | b_new;
+                    u8x16::from_bytes(out.to_bytes()).store_slice(bytes);
+                }
+            });
+        }
+        for [r, g, b, _] in tail {
+            *r = r.wrapping_add(delta(gr, *g));
+            *b = b.wrapping_add(delta(gb, *g)).wrapping_add(delta(rb, *r));
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for [r, g, b, _] in block {
+        *r = r.wrapping_add(delta(gr, *g));
+        *b = b.wrapping_add(delta(gb, *g)).wrapping_add(delta(rb, *r));
+    }
+}
+
+fn add_green_slice(pixels: &mut [Pixel]) {
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
+    {
+        use fearless_simd::{prelude::*, u8x16, u32x4};
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            let mask = u32x4::splat(simd, 0xff);
+            let (chunks, tail) = pixels.as_chunks_mut::<4>();
+            for chunk in chunks {
+                let bytes = chunk.as_flattened_mut();
+                let v = u8x16::from_slice(simd, bytes);
+                let g = (u32x4::from_bytes(v.to_bytes()) >> 8) & mask;
+                let add = u8x16::from_bytes((g | (g << 16)).to_bytes());
+                (v + add).store_slice(bytes);
+            }
+            for pixel in tail {
+                *pixel = add_green(*pixel);
+            }
+        });
+        return;
+    }
+    #[allow(unreachable_code)]
+    for pixel in pixels {
+        *pixel = add_green(*pixel);
+    }
 }
 
 // Keep byte lanes independent even when the next prediction immediately
@@ -179,6 +263,58 @@ fn prediction(mode: u8, l: Pixel, tl: Pixel, t: Pixel, tr: Pixel) -> Pixel {
 
 #[inline(always)]
 fn block<const MODE: u8>(row: &mut [Pixel], top: &[Pixel], x: usize, end: usize) {
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
+    if matches!(MODE, 0 | 2 | 3 | 4 | 8 | 9) {
+        use fearless_simd::{prelude::*, u8x16, u32x4};
+        let simd_end = if matches!(MODE, 3 | 9) { end.min(top.len().saturating_sub(1)) } else { end };
+        let mut i = x;
+        if simd_end.saturating_sub(i) >= 4 {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                let half_mask = u32x4::splat(simd, 0x7f7f_7f7f);
+                let black = u8x16::from_slice(simd, &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+                let avg4 = |a: u8x16<_>, b: u8x16<_>| {
+                    let xor = u32x4::from_bytes((a ^ b).to_bytes());
+                    (a & b) + u8x16::from_bytes(((xor >> 1) & half_mask).to_bytes())
+                };
+                while i + 4 <= simd_end {
+                    let cur = u8x16::from_slice(simd, row[i..i + 4].as_flattened());
+                    let pred = match MODE {
+                        0 => black,
+                        2 => u8x16::from_slice(simd, top[i..i + 4].as_flattened()),
+                        3 => u8x16::from_slice(simd, top[i + 1..i + 5].as_flattened()),
+                        4 => u8x16::from_slice(simd, top[i - 1..i + 3].as_flattened()),
+                        8 => avg4(
+                            u8x16::from_slice(simd, top[i - 1..i + 3].as_flattened()),
+                            u8x16::from_slice(simd, top[i..i + 4].as_flattened()),
+                        ),
+                        9 => avg4(
+                            u8x16::from_slice(simd, top[i..i + 4].as_flattened()),
+                            u8x16::from_slice(simd, top[i + 1..i + 5].as_flattened()),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    (cur + pred).store_slice(row[i..i + 4].as_flattened_mut());
+                    i += 4;
+                }
+            });
+        }
+        let mut left = row[i - 1];
+        let first = row[0];
+        for j in i..end {
+            let tr = top.get(j + 1).copied().unwrap_or(first);
+            let pred = prediction(MODE, left, top[j - 1], top[j], tr);
+            left = add(row[j], pred);
+            row[j] = left;
+        }
+        return;
+    }
     let mut left = row[x - 1];
     let first = row[0];
     for i in x..end {
@@ -296,6 +432,53 @@ mod tests {
                 assert_eq!(half[1][i], delta(mid + (mid - tl[i] as i16) / 2));
                 assert_eq!(avg(l, t)[i], mid as u8);
                 assert_eq!(add(l, t)[i], sum as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn simd_color_and_top_predictors_match_scalar_across_tails() {
+        let mut seed = 12345u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed.to_le_bytes()
+        };
+        for len in [1usize, 3, 4, 7, 11, 17] {
+            let orig: Vec<Pixel> = (0..len).map(|_| next()).collect();
+            for (rb, gb, gr) in [(0i8, 0i8, 0i8), (127, -128, 37), (-55, 91, -17)] {
+                let mut actual = orig.clone();
+                color_block(&mut actual, rb, gb, gr);
+                let delta = |k: i8, v: u8| ((i16::from(k) * i16::from(v as i8)) >> 5) as u8;
+                for (a, [mut r, g, mut b, al]) in actual.into_iter().zip(orig.iter().copied()) {
+                    r = r.wrapping_add(delta(gr, g));
+                    b = b.wrapping_add(delta(gb, g)).wrapping_add(delta(rb, r));
+                    assert_eq!(a, [r, g, b, al], "color_block len={len} ({rb},{gb},{gr})");
+                }
+            }
+        }
+        // Test every SIMD-vectorized predictor mode (0, 2, 3, 4, 8, 9) across odd widths with right-edge wrap.
+        for w in [2usize, 5, 13, 17] {
+            let top: Vec<Pixel> = (0..w).map(|_| next()).collect();
+            let base_row: Vec<Pixel> = (0..w).map(|_| next()).collect();
+            for mode in [0u8, 2, 3, 4, 8, 9] {
+                let mut actual = base_row.clone();
+                match mode {
+                    0 => block::<0>(&mut actual, &top, 1, w),
+                    2 => block::<2>(&mut actual, &top, 1, w),
+                    3 => block::<3>(&mut actual, &top, 1, w),
+                    4 => block::<4>(&mut actual, &top, 1, w),
+                    8 => block::<8>(&mut actual, &top, 1, w),
+                    9 => block::<9>(&mut actual, &top, 1, w),
+                    _ => unreachable!(),
+                }
+                let mut expected = base_row.clone();
+                let first = expected[0];
+                for i in 1..w {
+                    let tr = top.get(i + 1).copied().unwrap_or(first);
+                    let pred = prediction(mode, expected[i - 1], top[i - 1], top[i], tr);
+                    expected[i] = add(expected[i], pred);
+                }
+                assert_eq!(actual, expected, "mode={mode} w={w}");
             }
         }
     }
