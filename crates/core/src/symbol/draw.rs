@@ -2,6 +2,7 @@
 //! `symbol_text_and_icon` shaders): glyph and icon quads rasterized with the GL rules.
 
 mod debug;
+mod icon;
 mod sdf;
 
 pub use debug::draw_collision_debug;
@@ -388,6 +389,9 @@ fn collect_pass_items(
                     owner[s] = if p.icon && !use_horizontal { ii + 1 } else { 0 };
                 }
             }
+        }
+        if !along_line {
+            items.reserve(owner.iter().filter(|&&o| o != 0).count());
         }
         // `updateLineLabels`: in symbol order, a horizontal label too steep for its line hands
         // over to the vertical one that follows it.
@@ -1067,6 +1071,15 @@ fn draw_symbol(
             false
         };
         let rect = patch.rect;
+        // Fast direct blit for axis-aligned non-SDF color icons (no triangle split, hoisted UV).
+        if !crossfade
+            && globe_pitched.is_none()
+            && let Tex::Image(img) = &q.tex
+            && !img.sdf
+            && icon::draw_axis_aligned_icon(target, img, &pts, rect, m.filter, paint.opacity * item.opacity)
+        {
+            continue;
+        }
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
         // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
         if !crossfade
