@@ -1,0 +1,102 @@
+// Edits one of three overlapping translucent parcels in Chrome with WebGPU and compares every
+// presented state with a fresh CPU render. Set CHROME to use another executable.
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { chromium, type Browser, type Page } from 'playwright-core';
+import { createServer, type ViteDevServer } from 'vite';
+import type { Tests } from './harness.ts';
+
+let server: ViteDevServer, browser: Browser, page: Page;
+const errors: string[] = [];
+
+before(async () => {
+  server = await createServer({ root: new URL('..', import.meta.url).pathname, logLevel: 'error', server: { port: 0 } });
+  await server.listen();
+  const { CHROME } = process.env;
+  browser = await chromium.launch({
+    ...(CHROME ? { executablePath: CHROME } : { channel: 'chrome' }), args: ['--enable-unsafe-webgpu'],
+  });
+  page = await browser.newPage();
+  page.on('pageerror', error => errors.push(String(error)));
+  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+  await page.goto(new URL('tests/harness.html', server.resolvedUrls!.local[0]).href);
+  await page.waitForFunction(() => window.tests);
+});
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+function run<K extends keyof Tests>(name: K, ...args: Parameters<Tests[K]>): Promise<Awaited<ReturnType<Tests[K]>>> {
+  return page.evaluate(([name, args]) => (window.tests[name as K] as (...a: unknown[]) => Promise<never>)(...args as unknown[]),
+    [name, args] as const);
+}
+/** Triangle edges can round differently on a GPU. Interiors may differ by one step of a channel. */
+function same(d: { pixels: number; max: number; hits: boolean }, edge = 40) {
+  assert.ok(d.hits, 'ordered hits differ');
+  assert.ok(d.pixels <= edge, `${d.pixels} pixels differ, by up to ${d.max}`);
+}
+
+test('a drag uploads one parcel and matches the CPU', async t => {
+  const [first, ...edits] = await run('drag', 2000);
+  t.diagnostic(await run('adapter'));
+  t.diagnostic(JSON.stringify([first, ...edits]));
+  same(first!);
+  assert.deepEqual([first!, ...edits].map(e => e.top.filter(id => id <= 3)), [[3, 2], [3, 2], [3], [3], [3, 2]]);
+  for (const edit of edits) {
+    same(edit);
+    assert.ok(edit.stale.pixels > 500, 'the edit shows');
+    assert.ok(edit.uploaded > 0 && edit.uploaded < 1000, `${edit.uploaded} of ${first!.uploaded} bytes`);
+  }
+});
+
+test('a prepared frame changes nothing until it is presented', async t => {
+  const { held, shown } = await run('delayed');
+  t.diagnostic(JSON.stringify({ held, shown }));
+  same(held);
+  same(shown);
+});
+
+test('cancelling keeps an unrelated edit, and a rejected batch leaks nothing', async t => {
+  const result = await run('cancelAndReject');
+  t.diagnostic(JSON.stringify(result));
+  same(result.cancelled);
+  assert.match(result.message, /missing/);
+  assert.equal(result.uploaded, 0);
+  same(result.rejected);
+});
+
+test('a pan uploads no geometry, and an unsupported view falls back', async t => {
+  const result = await run('panAndFallback');
+  t.diagnostic(JSON.stringify(result));
+  assert.equal(result.uploaded, 0);
+  same(result.panned);
+  assert.match(result.message, /rotated tile/);
+  assert.ok(result.fallback);
+  same(result.returned);
+});
+
+test('the demo drags a corner with the pointer', async () => {
+  const demo = await browser.newPage();
+  demo.on('pageerror', error => errors.push(String(error)));
+  await demo.goto(new URL('.', page.url().replace('tests/', '')).href);
+  await demo.waitForFunction(() => document.querySelector('output')!.value);
+  const box = (await demo.locator('canvas').boundingBox())!;
+  await demo.mouse.move(box.x + 327, box.y + 297);
+  await demo.mouse.down();
+  await demo.mouse.move(box.x + 355, box.y + 235, { steps: 5 });
+  await demo.mouse.up();
+  await demo.waitForFunction(() => document.querySelector('output')!.value.includes(' 240 bytes'));
+  if (process.env.SCREENSHOT) await demo.screenshot({ path: process.env.SCREENSHOT });
+  await demo.close();
+});
+
+test('stages of an edit', async t => {
+  for (const count of [1_000, 10_000, 100_000]) {
+    for (const queries of [true, false]) {
+      t.diagnostic(`${count}${queries ? '' : ' without hits'}: ${JSON.stringify(await run('stages', count, 21, queries))}`);
+    }
+  }
+});
+
+test('no errors were reported', () => assert.deepEqual(errors, []));

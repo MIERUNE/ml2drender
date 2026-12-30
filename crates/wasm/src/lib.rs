@@ -976,6 +976,21 @@ pub extern "C" fn renderer_apply_layer_edits(r: u32, ptr: *const u8, len: usize)
     })
 }
 
+/// Prepare a frame for the WebGPU prototype (see `Renderer::gpu_frame`). Take its hits with
+/// `renderer_take_feature_index`. Returns 1, or 0 with the reason in the output buffer.
+///
+/// # Safety
+/// `r` must be a live handle.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renderer_gpu_frame(r: *mut Renderer) -> u32 {
+    clear_out();
+    let result = unsafe { &mut *r }.gpu_frame();
+    let ok = result.is_ok();
+    set_out(result.unwrap_or_else(|e| e.to_string().into_bytes()));
+    ok as u32
+}
+
 /// Registers `width` x `height` straight-alpha RGBA pixels as an image, with the JSON options of a sprite
 /// index entry (see `Renderer::add_image_rgba`). Returns 1, or 0 with an error message in the output buffer.
 #[unsafe(no_mangle)]

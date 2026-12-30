@@ -9,6 +9,8 @@ pub mod dem;
 mod densify;
 mod direct;
 mod fill;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use fill::gpu;
 pub mod heatmap;
 #[cfg(all(simd, not(target_arch = "wasm32")))]
 mod kernel;

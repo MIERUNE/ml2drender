@@ -37,6 +37,8 @@ mod frame_cache;
 mod layer_draw;
 use layer_draw::LayerPass;
 pub(crate) mod geojson;
+#[cfg(feature = "gpu-prototype")]
+mod gpu;
 mod hash;
 mod image;
 #[cfg(not(target_arch = "wasm32"))]
@@ -586,6 +588,8 @@ pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
     defer_hits: bool,
+    #[cfg(feature = "gpu-prototype")]
+    gpu: gpu::Meshes,
     hit_inputs: Vec<query::deferred::Inputs>,
     /// Whether the camera changed since the last frame.
     camera_moved: bool,
@@ -787,6 +791,8 @@ impl Renderer {
             bucket_inputs,
             queries_enabled: false,
             feature_index: None,
+            #[cfg(feature = "gpu-prototype")]
+            gpu: Default::default(),
             defer_hits: false,
             hit_inputs: Vec::new(),
             camera_moved: false,

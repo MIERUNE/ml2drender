@@ -8,11 +8,15 @@ use super::{
 };
 
 mod build;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
 mod interior;
 mod paint;
 mod tile;
 
 use interior::{BucketCaches, FillPainter, draw_polygon};
+#[cfg(feature = "gpu-prototype")]
+use paint::FeatureFill;
 use paint::{FillLayerPaint, FillPaint};
 use tile::{EdgeCache, FillTile, fill_tile};
 
