@@ -55,9 +55,11 @@ impl Transform {
                 }
             }
             Self::Green => {
-                for [r, g, b, _] in pixels {
-                    *r = r.wrapping_add(*g);
-                    *b = b.wrapping_add(*g);
+                for pixel in pixels {
+                    let v = u32::from_le_bytes(*pixel);
+                    let g = (v >> 8) & 0xff;
+                    let rb = ((v & 0xff00ff) + (g | (g << 16))) & 0xff00ff;
+                    *pixel = ((v & 0xff00ff00) | rb).to_le_bytes();
                 }
             }
             Self::Palette { width, bits, colors } => {

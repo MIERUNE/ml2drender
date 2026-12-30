@@ -56,6 +56,11 @@ impl Table {
         self.entries.iter().any(|&entry| entry >> 4 >= 280)
     }
 
+    /// The only symbol, if reading it takes no bits.
+    pub fn constant(&self) -> Option<usize> {
+        (self.mask == 0).then(|| (self.entries[0] >> 4) as usize)
+    }
+
     #[inline]
     pub fn lookup(&self, window: u64) -> (usize, usize) {
         let entry = self.entries[window as usize & self.mask] as usize;

@@ -105,11 +105,19 @@ enum Fast {
     Literal(Pixel, u8),
     // Keep the first length too. The next block can use different codes.
     Cached { first: u16, second: u16, single_bits: u8, pair_bits: u8, has_pair: bool },
+    // A copy of the previous pixel.
+    Run { copies: u16, bits: u8 },
     Slow,
 }
 
+// Short copies write this many pixels and cut off the rest. The fixed
+// length avoids a call and an unpredictable branch.
+const SPAN: usize = 16;
+
 struct Group {
     fast: Vec<Fast>,
+    // Every copy repeats the previous pixel: distance code 2, without any bits.
+    runs: bool,
     green: Table,
     red: Table,
     blue: Table,
@@ -121,6 +129,7 @@ impl Group {
     fn parse(input: &mut Reader<'_>, cache_size: usize, fast: bool) -> Option<Self> {
         let mut group = Self {
             fast: Vec::new(),
+            runs: false,
             green: Table::parse(input, 280 + cache_size)?,
             red: Table::parse(input, 256)?,
             blue: Table::parse(input, 256)?,
@@ -128,6 +137,7 @@ impl Group {
             distance: Table::parse(input, 40)?,
         };
         if fast {
+            group.runs = group.distance.constant() == Some(1);
             group.fast = reserved(1 << FAST_BITS)?;
             for bits in 0..1 << FAST_BITS {
                 group.fast.push(group.short_code(bits));
@@ -139,7 +149,23 @@ impl Group {
         Some(group)
     }
 
+    // A copy of the previous pixel in the low FAST_BITS, if the distance takes no bits.
+    fn run(&self, bits: u64) -> Option<(usize, usize)> {
+        let (g, n) = self.green.lookup(bits);
+        if !(256..280).contains(&g) || !self.runs {
+            return None;
+        }
+        let symbol = g - 256;
+        let extra = if symbol < 4 { 0 } else { symbol / 2 - 1 };
+        let base = if symbol < 4 { symbol } else { (2 + (symbol & 1)) << extra };
+        let used = n + extra;
+        (used <= FAST_BITS).then_some((1 + base + ((bits >> n) as usize & ((1 << extra) - 1)), used))
+    }
+
     fn short_code(&self, bits: u64) -> Fast {
+        if let Some((copies, bits)) = self.run(bits) {
+            return Fast::Run { copies: copies as u16, bits: bits as u8 };
+        }
         let (g, ng) = self.green.lookup(bits);
         if g >= 280 && ng <= FAST_BITS {
             let (next, n) = self.green.lookup(bits >> ng);
@@ -160,6 +186,66 @@ impl Group {
         let (a, na) = self.alpha.lookup(bits >> (ng + nr + nb));
         let total = ng + nr + nb + na;
         if total <= FAST_BITS { Fast::Literal([r as u8, g as u8, b as u8, a as u8], total as u8) } else { Fast::Slow }
+    }
+
+    // Decode the codes in one window. False if the next code needs the full tables.
+    // RUNS is constant so that images without such copies skip their branch.
+    #[inline(always)]
+    fn short_codes<const RUNS: bool>(
+        &self,
+        input: &mut Reader<'_>,
+        cache: &mut [Pixel],
+        cache_bits: usize,
+        pixels: &mut Vec<Pixel>,
+        end: usize,
+        total: usize,
+    ) -> Option<bool> {
+        let mut window = input.window();
+        let mut used = 0;
+        while pixels.len() < end && used <= 57 - FAST_BITS {
+            let len = match self.fast[window as usize & ((1 << FAST_BITS) - 1)] {
+                Fast::Literal(p, len) => {
+                    if cache_bits != 0 {
+                        cache[cache_index(p, cache_bits)] = p;
+                    }
+                    pixels.push(p);
+                    len
+                }
+                Fast::Cached { first, second, single_bits, pair_bits, has_pair } => {
+                    // A fixed two-pixel write avoids an unpredictable
+                    // branch on code length. For a single code, repeat
+                    // the same lookup so the spare read has no side effects.
+                    let pair = has_pair & (pixels.len() + 1 < end);
+                    let a = cached(cache, first as usize);
+                    let b = cached(cache, if pair { second } else { first } as usize);
+                    let new_len = pixels.len() + 1 + usize::from(pair);
+                    pixels.extend([a, b]);
+                    pixels.truncate(new_len);
+                    if pair { pair_bits } else { single_bits }
+                }
+                Fast::Run { copies, bits } if RUNS => {
+                    let copies = copies as usize;
+                    let value = *pixels.last()?;
+                    let stop = pixels.len() + copies;
+                    // A copy may pass the end of this block, but not of the image.
+                    if stop > total {
+                        return None;
+                    }
+                    if copies <= SPAN {
+                        pixels.extend([value; SPAN]);
+                        pixels.truncate(stop);
+                    } else {
+                        pixels.resize(stop, value);
+                    }
+                    bits
+                }
+                _ => break,
+            };
+            used += len as usize;
+            window >>= len;
+        }
+        input.advance(used)?;
+        Some(pixels.len() >= end || used > 57 - FAST_BITS)
     }
 
     // Read one window for all four channels on typical tiles.
@@ -245,9 +331,9 @@ fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool) -> Option<Vec<P
         cache_bits = 0;
     }
     let total = w * h;
-    // A fast cache lookup writes two pixels together, even for a single
-    // code at the very end. Reserve the extra four bytes up front.
-    let mut pixels = reserved(total + usize::from(cache_bits != 0))?;
+    // Fast cache lookups and short copies write a fixed number of pixels
+    // and cut off the rest, even at the very end. Reserve room for it.
+    let mut pixels = reserved(total + SPAN)?;
     while pixels.len() < total {
         let (group, end) = if let Some(grid) = &meta {
             let x = pixels.len() % w;
@@ -260,36 +346,12 @@ fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool) -> Option<Vec<P
         // from the destination position after the entire copy.
         while pixels.len() < end {
             if !group.fast.is_empty() {
-                let mut window = input.window();
-                let mut used = 0;
-                while pixels.len() < end && used <= 57 - FAST_BITS {
-                    let len = match group.fast[window as usize & ((1 << FAST_BITS) - 1)] {
-                        Fast::Literal(p, len) => {
-                            if cache_bits != 0 {
-                                cache[cache_index(p, cache_bits)] = p;
-                            }
-                            pixels.push(p);
-                            len
-                        }
-                        Fast::Cached { first, second, single_bits, pair_bits, has_pair } => {
-                            // A fixed two-pixel write avoids an unpredictable
-                            // branch on code length. For a single code, repeat
-                            // the same lookup so the spare read has no side effects.
-                            let pair = has_pair & (pixels.len() + 1 < end);
-                            let a = cached(&mut cache, first as usize);
-                            let b = cached(&mut cache, if pair { second } else { first } as usize);
-                            let new_len = pixels.len() + 1 + usize::from(pair);
-                            pixels.extend([a, b]);
-                            pixels.truncate(new_len);
-                            if pair { pair_bits } else { single_bits }
-                        }
-                        Fast::Slow => break,
-                    };
-                    used += len as usize;
-                    window >>= len;
-                }
-                input.advance(used)?;
-                if pixels.len() >= end || used > 57 - FAST_BITS {
+                let more = if group.runs {
+                    group.short_codes::<true>(input, &mut cache, cache_bits, &mut pixels, end, total)?
+                } else {
+                    group.short_codes::<false>(input, &mut cache, cache_bits, &mut pixels, end, total)?
+                };
+                if more {
                     continue;
                 }
             }
@@ -395,6 +457,59 @@ mod tests {
         let one = [0, 1, 0, 255];
         for &row in decoded.pixels.as_chunks::<8>().0 {
             assert_eq!(row, [pixel, pixel, pixel, pixel, one, [0, 0, 0, 255], one, one]);
+        }
+    }
+
+    // One literal, then copies of the given lengths, all at distance 1.
+    fn copies(width: u32, height: u32, lengths: &[usize]) -> Vec<u8> {
+        let mut out = Writer::new(width, height, false).unwrap();
+        out.put(Bits::new(0, 1)); // no transform
+        out.put(Bits::new(0, 1)); // no cache
+        out.put(Bits::new(0, 1)); // no meta image
+        let split = |length: usize| {
+            let v = length - 1;
+            if v < 4 {
+                return (256 + v, 0, 0);
+            }
+            let top = v.ilog2() as usize;
+            let bits = top - 1;
+            (256 + 2 * top + ((v >> bits) & 1), v & ((1 << bits) - 1), bits)
+        };
+        let mut counts = [0; 280];
+        counts[5] = 1;
+        for &length in lengths {
+            counts[split(length).0] += 1;
+        }
+        let codes = tree(&mut out, &counts);
+        for value in [7, 9, 255, 1] {
+            single(&mut out, value);
+        }
+        out.allocate(lengths.iter().map(|&length| split(length).2 as u64).sum()).unwrap();
+        out.put(codes[5]);
+        for &length in lengths {
+            let (symbol, extra, bits) = split(length);
+            out.put(codes[symbol]);
+            out.put(Bits::new(extra as u64, bits as _));
+        }
+        out.finish()
+    }
+
+    #[test]
+    fn short_copies_fill_the_image_exactly_or_fail() {
+        // At least 4,096 pixels, so that the fast lookup is in use.
+        let total = 64 * 64;
+        for last in [1, 2, 4, 5, SPAN - 1, SPAN, SPAN + 1, 2 * SPAN, 100] {
+            let mut lengths = vec![last; (total - 1) / last];
+            let rest = (total - 1) % last;
+            if rest != 0 {
+                lengths.insert(0, rest);
+            }
+            let decoded = decode_rgba8(&copies(64, 64, &lengths)).unwrap();
+            assert_eq!(decoded.pixels, vec![[7, 5, 9, 255]; total], "{last}");
+
+            // One pixel too many, which still fits in the reserved memory.
+            *lengths.last_mut().unwrap() += 1;
+            assert!(decode_rgba8(&copies(64, 64, &lengths)).is_none(), "{last}");
         }
     }
 

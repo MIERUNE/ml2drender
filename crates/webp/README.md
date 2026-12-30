@@ -41,8 +41,10 @@ images and for individual blocks.
 
 A 10-bit lookup can decode one literal or up to two color cache references.
 At a block boundary it consumes only the first reference, since the next
-block may use a different code. The output buffer reserves one spare pixel
-when the cache is active. Reading an occupied cache slot leaves it unchanged.
+block may use a different code. When every copy repeats the previous pixel,
+as in files from this encoder, the same lookup also decodes the copy length.
+Copies of up to 16 pixels are written with a fixed length and then cut off,
+so the output buffer reserves 16 spare pixels. Reading an occupied cache slot leaves it unchanged.
 Copying an entire previous period also leaves the cache unchanged, so only
 the final partial period needs to update the cache. The decoder builds
 prefix tables by doubling the populated range for each additional bit.
