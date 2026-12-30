@@ -667,9 +667,19 @@ pub fn sample_const_row_raw<const C: usize>(
     })
 }
 
-#[inline]
-fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO: bool>(
-    (px, w, h, filter): (&[[u8; 4]], usize, usize, crate::image::Filter),
+/// Bilinearly sample the first `C` channels (`0..=255.0` float scale) of an RGBA8 buffer.
+#[inline(always)]
+pub fn sample_linear_raw<const C: usize>(px: &[[u8; 4]], w: usize, h: usize, u: v128, v: v128, k: &K) -> [v128; C] {
+    let tx = f32x4_mul(u, f32x4_splat(w as f32));
+    let ty = f32x4_mul(v, f32x4_splat(h as f32));
+    sample_linear_texels::<C, false, false>(px, w, h, tx, ty, k).unwrap()
+}
+
+#[inline(always)]
+fn sample_linear_texels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO: bool>(
+    px: &[[u8; 4]],
+    w: usize,
+    h: usize,
     tx: v128,
     ty: v128,
     k: &K,
@@ -690,72 +700,91 @@ fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO
             at(u32x4_extract_lane::<3>(idx)),
         )
     };
+    let (x, y) = (f32x4_sub(tx, k.half), f32x4_sub(ty, k.half));
+    let (x0, y0) = (f32x4_floor(x), f32x4_floor(y));
+    let (fx, fy) = (f32x4_sub(x, x0), f32x4_sub(y, y0));
+    let (xi, yi) = (i32x4_trunc_sat_f32x4(x0), i32x4_trunc_sat_f32x4(y0));
+    let (g00, g10, g01, g11) =
+        if w >= 2 && h >= 2 && px.len() >= w * h && u32x4_all_true(v128_and(u32x4_lt(xi, wmax), u32x4_lt(yi, hmax))) {
+            let top = i32x4_add(i32x4_mul(yi, wi), xi);
+            let ptr = px.as_ptr() as *const u8;
+            // SAFETY: Every lane has 0 <= xi < w - 1 and 0 <= yi < h - 1, and px.len() >= w * h,
+            // so both `(xi, yi)..=(xi+1, yi)` and `(xi, yi+1)..=(xi+1, yi+1)` are in-bounds 8-byte pairs.
+            let ptr_bot = unsafe { ptr.add(w * 4) };
+            let pair64 =
+                |base: *const u8, idx: u32| unsafe { (base.add(idx as usize * 4) as *const u64).read_unaligned() };
+            let (i0, i1, i2, i3) = (
+                u32x4_extract_lane::<0>(top),
+                u32x4_extract_lane::<1>(top),
+                u32x4_extract_lane::<2>(top),
+                u32x4_extract_lane::<3>(top),
+            );
+            let ab01 = u64x2(pair64(ptr, i0), pair64(ptr, i1));
+            let ab23 = u64x2(pair64(ptr, i2), pair64(ptr, i3));
+            let cd01 = u64x2(pair64(ptr_bot, i0), pair64(ptr_bot, i1));
+            let cd23 = u64x2(pair64(ptr_bot, i2), pair64(ptr_bot, i3));
+            (
+                u32x4_shuffle::<0, 2, 4, 6>(ab01, ab23),
+                u32x4_shuffle::<1, 3, 5, 7>(ab01, ab23),
+                u32x4_shuffle::<0, 2, 4, 6>(cd01, cd23),
+                u32x4_shuffle::<1, 3, 5, 7>(cd01, cd23),
+            )
+        } else {
+            let xi = i32x4_max(i32x4_min(xi, wi), k.neg_one_i);
+            let yi = i32x4_max(i32x4_min(yi, hi), k.neg_one_i);
+            let (cxi, cxj) = (cl(xi, wmax), cl(i32x4_add(xi, k.one_i), wmax));
+            let (ryi, ryj) = (i32x4_mul(cl(yi, hmax), wi), i32x4_mul(cl(i32x4_add(yi, k.one_i), hmax), wi));
+            (
+                gather_idx(i32x4_add(ryi, cxi)),
+                gather_idx(i32x4_add(ryi, cxj)),
+                gather_idx(i32x4_add(ryj, cxi)),
+                gather_idx(i32x4_add(ryj, cxj)),
+            )
+        };
+    if SKIP_ZERO && !v128_any_true(v128_or(v128_or(g00, g10), v128_or(g01, g11))) {
+        return None;
+    }
+    let (t00, t10, t01, t11) = (unpack(g00), unpack(g10), unpack(g01), unpack(g11));
+    let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
+    Some(std::array::from_fn(|c| {
+        let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
+        let bottom = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
+        f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
+    }))
+}
+
+#[inline]
+fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO: bool>(
+    (px, w, h, filter): (&[[u8; 4]], usize, usize, crate::image::Filter),
+    tx: v128,
+    ty: v128,
+    k: &K,
+) -> Option<[v128; C]> {
     match filter {
         crate::image::Filter::Nearest => {
+            let unpack = |pixel| {
+                let raw = k.channels_raw::<C>(pixel);
+                if NORMALIZE { raw.map(|c| f32x4_div(c, k.f255)) } else { raw }
+            };
+            let (wmax, hmax) = (i32x4_splat(w as i32 - 1), i32x4_splat(h as i32 - 1));
+            let wi = i32x4_splat(w as i32);
+            let cl = |i: v128, max: v128| i32x4_max(i32x4_min(i, max), k.zero);
             let cxi = cl(i32x4_trunc_sat_f32x4(f32x4_floor(tx)), wmax);
             let ryi = i32x4_mul(cl(i32x4_trunc_sat_f32x4(f32x4_floor(ty)), hmax), wi);
-            let g = gather_idx(i32x4_add(ryi, cxi));
+            let idx = i32x4_add(ryi, cxi);
+            let at = |i: u32| u32::from_ne_bytes(px[i as usize]);
+            let g = u32x4(
+                at(u32x4_extract_lane::<0>(idx)),
+                at(u32x4_extract_lane::<1>(idx)),
+                at(u32x4_extract_lane::<2>(idx)),
+                at(u32x4_extract_lane::<3>(idx)),
+            );
             if SKIP_ZERO && !v128_any_true(g) {
                 return None;
             }
             Some(unpack(g))
         }
-        crate::image::Filter::Linear => {
-            let (x, y) = (f32x4_sub(tx, k.half), f32x4_sub(ty, k.half));
-            let (x0, y0) = (f32x4_floor(x), f32x4_floor(y));
-            let (fx, fy) = (f32x4_sub(x, x0), f32x4_sub(y, y0));
-            let (xi, yi) = (i32x4_trunc_sat_f32x4(x0), i32x4_trunc_sat_f32x4(y0));
-            let (g00, g10, g01, g11) = if w >= 2
-                && h >= 2
-                && px.len() >= w * h
-                && u32x4_all_true(v128_and(u32x4_lt(xi, wmax), u32x4_lt(yi, hmax)))
-            {
-                let top = i32x4_add(i32x4_mul(yi, wi), xi);
-                let ptr = px.as_ptr() as *const u8;
-                // SAFETY: Every lane has 0 <= xi < w - 1 and 0 <= yi < h - 1, and px.len() >= w * h,
-                // so both `(xi, yi)..=(xi+1, yi)` and `(xi, yi+1)..=(xi+1, yi+1)` are in-bounds 8-byte pairs.
-                let ptr_bot = unsafe { ptr.add(w * 4) };
-                let pair64 =
-                    |base: *const u8, idx: u32| unsafe { (base.add(idx as usize * 4) as *const u64).read_unaligned() };
-                let (i0, i1, i2, i3) = (
-                    u32x4_extract_lane::<0>(top),
-                    u32x4_extract_lane::<1>(top),
-                    u32x4_extract_lane::<2>(top),
-                    u32x4_extract_lane::<3>(top),
-                );
-                let ab01 = u64x2(pair64(ptr, i0), pair64(ptr, i1));
-                let ab23 = u64x2(pair64(ptr, i2), pair64(ptr, i3));
-                let cd01 = u64x2(pair64(ptr_bot, i0), pair64(ptr_bot, i1));
-                let cd23 = u64x2(pair64(ptr_bot, i2), pair64(ptr_bot, i3));
-                (
-                    u32x4_shuffle::<0, 2, 4, 6>(ab01, ab23),
-                    u32x4_shuffle::<1, 3, 5, 7>(ab01, ab23),
-                    u32x4_shuffle::<0, 2, 4, 6>(cd01, cd23),
-                    u32x4_shuffle::<1, 3, 5, 7>(cd01, cd23),
-                )
-            } else {
-                let xi = i32x4_max(i32x4_min(xi, wi), k.neg_one_i);
-                let yi = i32x4_max(i32x4_min(yi, hi), k.neg_one_i);
-                let (cxi, cxj) = (cl(xi, wmax), cl(i32x4_add(xi, k.one_i), wmax));
-                let (ryi, ryj) = (i32x4_mul(cl(yi, hmax), wi), i32x4_mul(cl(i32x4_add(yi, k.one_i), hmax), wi));
-                (
-                    gather_idx(i32x4_add(ryi, cxi)),
-                    gather_idx(i32x4_add(ryi, cxj)),
-                    gather_idx(i32x4_add(ryj, cxi)),
-                    gather_idx(i32x4_add(ryj, cxj)),
-                )
-            };
-            if SKIP_ZERO && !v128_any_true(v128_or(v128_or(g00, g10), v128_or(g01, g11))) {
-                return None;
-            }
-            let (t00, t10, t01, t11) = (unpack(g00), unpack(g10), unpack(g01), unpack(g11));
-            let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
-            Some(std::array::from_fn(|c| {
-                let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
-                let bottom = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
-                f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
-            }))
-        }
+        crate::image::Filter::Linear => sample_linear_texels::<C, NORMALIZE, SKIP_ZERO>(px, w, h, tx, ty, k),
     }
 }
 
