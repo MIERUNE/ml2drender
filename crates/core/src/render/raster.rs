@@ -9,7 +9,7 @@ mod scan;
 
 use std::ops::Range;
 
-#[cfg(test)]
+#[cfg(any(test, not(simd)))]
 pub use blend::round;
 pub(super) use blend::unpremultiply;
 use blend::unpremultiply_slice;
