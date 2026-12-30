@@ -3,7 +3,7 @@ import {
   validateState,
 } from './api.ts';
 import type { MapSnapshot, RevisionToken, SessionDiagnostic } from './session.ts';
-import { capture } from './snapshot.ts';
+import { capture, indexedDiff, stringifyCapturedStyle } from './snapshot.ts';
 
 /** An independently owned Style Spec fragment. All IDs and state keys are local. */
 export interface MapOverlay {
@@ -394,10 +394,18 @@ export function composeState(
 // Inline data can be large. Leave out what a published revision already checked.
 function checkable(style: StyleSpecification, previous?: Pick<StyleSpecification, 'sources'>): string {
   const checked = new Set<unknown>(Object.values(previous?.sources ?? {}));
-  const sources = style.sources && Object.fromEntries(Object.entries(style.sources).map(([id, source]) =>
-    [id, checked.has(source) && source.type === 'geojson' && typeof source.data !== 'string'
-      ? { ...source, data: { type: 'FeatureCollection', features: [] } } : source]));
-  return JSON.stringify({ ...style, sources });
+  const sources = style.sources && Object.fromEntries(Object.entries(style.sources).map(([id, source]) => {
+    if (source?.type === 'geojson' && typeof source.data === 'object') {
+      // The validator checks each feature independently. Keep all source options
+      // and send every new or changed row, including malformed geometry.
+      const old = previous?.sources?.[id];
+      const features = checked.has(source) ? []
+        : old?.type === 'geojson' && typeof old.data === 'object' ? indexedDiff(old.data, source.data)?.upsert : undefined;
+      if (features) return [id, { ...source, data: { type: 'FeatureCollection', features } }];
+    }
+    return [id, source];
+  }));
+  return stringifyCapturedStyle({ ...style, sources });
 }
 
 /** Check the base in its own namespace, so that a diagnostic names the caller's IDs. */

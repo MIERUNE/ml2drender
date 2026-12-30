@@ -409,6 +409,49 @@ await session.submit({ style: edited, overlays, view }); // after any other chan
 Edits made in place to the style, sources or state stay unseen until the next `submit`. The
 [Svelte package](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-svelte) tracks the camera separately and picks the right call by itself.
 
+#### Edit GeoJSON by ID
+
+Use the experimental `FeatureSet` from `@ml2drender/wasm` or `@ml2drender/node` when
+a few features change at a time. Pass `sites.data` directly to a GeoJSON source in
+the base style or an overlay. Keep the previous set for undo.
+
+```ts
+import { FeatureSet } from '@ml2drender/wasm';
+
+const sites = FeatureSet.from([
+  { type: 'Feature', properties: { line: 'A', code: 7 },
+    geometry: { type: 'Point', coordinates: [139.7, 35.6] } },
+], { key: ['line', 'code'] });
+
+const id = sites.idOf({ line: 'A', code: 7 }); // Or use the ID from a map click.
+const site = sites.get(id);
+if (site) {
+  const moved = sites.update(id, {
+    ...site, geometry: { type: 'Point', coordinates: [139.8, 35.6] },
+  });
+  const source = { type: 'geojson', data: moved.data } as const;
+  // Submit the new source. Submit sites.data again to undo.
+}
+```
+
+`FeatureSet.from(features)` copies the rows and requires unique top-level IDs.
+With `key`, a single property name or a list of names supplies the IDs, replacing
+any input IDs. Choose stable fields to keep selection across reordered responses.
+Each ID or key part must be a string or safe integer. `7` and `"7"` match each other,
+while `"07"` is distinct. Use the resulting ID for feature state. Source options
+such as `generateId` and `promoteId` can override it.
+
+`get(id)` returns a frozen feature or `undefined`. Use `insert(feature, beforeId?)`,
+`update(id, feature)` and `remove(id)` to produce new sets. Changing a key requires
+removing the old row and inserting the new one. Read `size` or iterate over
+`features()` to avoid building the full array that `data.features` returns.
+
+Sessions can send sparse changes to a worker and apply small edits by ID.
+Reordering rows, changing many features or using clustering, filtering or an ID
+override can require a full source replacement. Allow memory for both versions
+during a reload. Omit `sourceVersions` for this source unless you also change its
+token on every edit.
+
 #### Skip unchanged sources
 
 Pass `sourceVersions: { points: version }` on a snapshot or an individual overlay to skip

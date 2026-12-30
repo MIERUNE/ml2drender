@@ -14,6 +14,7 @@ import {
 } from './wasm-bridge.ts';
 import { encoder, wasmLimit, withBytes } from './wasm-memory.ts';
 
+export { FeatureSet } from './feature-set.ts';
 export { getFrameUpdate, type FrameUpdate } from './frame-update.ts';
 export type { MapImage } from './images.ts';
 export type { CacheOptions, SharedCache } from './shared-cache.ts';
@@ -222,8 +223,9 @@ export class MapRenderer extends BaseMapRenderer {
 
 async function createBackend(
   style: StyleSpecification, options: InitOptions,
-  { queryable = false, reusePixelBuffer = false, retryPolicy = 'backoff', onArrival }: SessionSettings = {},
+  session?: SessionSettings,
 ): Promise<WasmBackend> {
+  const { queryable = false, reusePixelBuffer = false, retryPolicy = 'backoff', onArrival } = session ?? {};
   const ttlMs = cacheTtl(options);
   const tiles = cacheTiles(options);
   if (options.onInvalidate && (!ttlMs || tiles !== 'lru')) {
@@ -253,7 +255,7 @@ async function createBackend(
   const module = options.wasm;
   const limit = wasmLimit(module, options.memoryLimit);
   const sourceFilters = sourceFiltersJson(options);
-  const [prepared, snapshot] = prepareStyle(style, sourceFilters);
+  const [prepared, snapshot] = prepareStyle(style, sourceFilters, session ? 'session' : undefined);
   const reuseStyle = shared ? shared.reuseStyle && options.cache?.reuseStyle !== false : !!options.cache?.reuseStyle;
   const input = options.localGlyphs?.length
     ? {json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol()}

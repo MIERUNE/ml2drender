@@ -2,6 +2,10 @@
 // scope and ID. Messages arrive in order, so the next one only has to say what differs from it, whether
 // or not the worker accepted the declaration in between.
 
+import { receiveFeatures, transferFeatures, type FeatureSet, type FeatureTransfer } from './feature-set.ts';
+import { diffRows, joinRows, type Rows } from './row-runs.ts';
+import { indexedCollections } from './snapshot.ts';
+
 type Fields = Record<string, unknown>;
 
 /** A source taken out of a snapshot. `overlay` is its index there, or -1 for the base style. */
@@ -12,12 +16,6 @@ export interface DetachedSource {
   readonly source: Fields;
 }
 
-interface Rows {
-  /** Pairs of a position in the previous array, or -1 for `added`, and a number of rows. */
-  readonly runs: number[];
-  readonly added: unknown[];
-}
-
 export interface SentSource {
   readonly overlay: number;
   readonly scope: string | null;
@@ -25,6 +23,8 @@ export interface SentSource {
   /** Omitted if the source is the one sent before. With `rows`, its feature array is left out. */
   readonly source?: Fields;
   readonly rows?: Rows;
+  /** The receiver reconstructs source.data from chunks, without a second ID index. */
+  readonly indexed?: FeatureTransfer;
 }
 
 /** The sources last sent, by scope (`null` for the base style) and ID. */
@@ -77,60 +77,13 @@ export function sameSources(a: readonly DetachedSource[] = [], b: readonly Detac
     x.source === b[i].source && x.id === b[i].id && x.scope === b[i].scope && x.overlay === b[i].overlay);
 }
 
+function indexedSource(source?: Fields): FeatureSet | undefined {
+  if (source?.type === 'geojson' && isRecord(source.data)) return indexedCollections.get(source.data);
+}
+
 function features(source: Fields): unknown[] | undefined {
   const data = source.type === 'geojson' ? source.data : undefined;
   return isRecord(data) && Array.isArray(data.features) ? data.features : undefined;
-}
-
-/** Describe `next` by the rows it shares with `previous`. Any two arrays give a correct result. */
-function diffRows(previous: readonly unknown[], next: readonly unknown[]): Rows {
-  const runs: number[] = [];
-  const added: unknown[] = [];
-  const push = (at: number) => {
-    const last = runs.length - 2;
-    if (last >= 0 && (at < 0 ? runs[last] < 0 : runs[last] >= 0 && runs[last] + runs[last + 1] === at)) runs[last + 1]++;
-    else runs.push(at, 1);
-  };
-  let at = 0;
-  let searches = 0;
-  let positions: Map<unknown, number> | undefined;
-  for (let i = 0; i < next.length; i++) {
-    const row = next[i];
-    if (at < previous.length && previous[at] === row) {
-      push(at++);
-      continue;
-    }
-    // Search unless the next rows line up, as when this one was replaced in place.
-    // A few searches cost less than a table of all rows.
-    let found = -1;
-    if (previous.length && (i + 1 >= next.length || previous[at + 1] !== next[i + 1])) {
-      if (searches++ < 4) found = previous.indexOf(row);
-      else found = (positions ??= new Map(previous.map((r, j) => [r, j]))).get(row) ?? -1;
-    }
-    if (found >= 0) {
-      push(found);
-      at = found + 1;
-    } else {
-      push(-1);
-      added.push(row);
-      // Replaced, unless the next row shows that this one was inserted.
-      if (i + 1 >= next.length || previous[at] !== next[i + 1]) at++;
-    }
-  }
-  return { runs, added };
-}
-
-function joinRows(previous: readonly unknown[], { runs, added }: Rows): unknown[] {
-  const out: unknown[] = [];
-  let next = 0;
-  for (let r = 0; r < runs.length; r += 2) {
-    const from = runs[r] < 0 ? added : previous;
-    let at = runs[r] < 0 ? next : runs[r];
-    const end = at + runs[r + 1];
-    if (runs[r] < 0) next = end;
-    while (at < end) out.push(from[at++]);
-  }
-  return out;
 }
 
 const withFeatures = (source: Fields, rows: unknown[]): Fields =>
@@ -168,6 +121,13 @@ export function encodeSources(
     const previous = latest.get(key) ?? known.get(scope)?.get(id);
     latest.set(key, source);
     if (previous === source) return { overlay, scope, id };
+    const current = indexedSource(source);
+    const prior = indexedSource(previous);
+    if (current) {
+      const { data, ...settings } = source;
+      return { overlay, scope, id, source: settings, indexed: transferFeatures(current, prior) };
+    }
+    if (prior) return { overlay, scope, id, source };
     const before = previous && features(previous);
     const after = features(source);
     if (!before || !after) return { overlay, scope, id, source };
@@ -186,10 +146,12 @@ export function encodeSources(
 export function attachSources(
   known: KnownSources, snapshot: Snapshot, sources: readonly SentSource[], reuse?: readonly string[],
 ): void {
-  for (const { overlay, scope, id, source, rows } of sources) {
+  for (const { overlay, scope, id, source, rows, indexed } of sources) {
     const previous = known.get(scope)?.get(id);
     let next = source ?? previous!;
-    if (rows) next = withFeatures(next, joinRows(features(previous!)!, rows));
+    if (indexed) {
+      next = { ...next, data: receiveFeatures(indexed, indexedSource(previous)) };
+    } else if (rows) next = withFeatures(next, joinRows(features(previous!)!, rows));
     remember(known, scope, id, next);
     const fragment = overlay < 0 ? snapshot : (snapshot.overlays as unknown[])[overlay];
     ((fragment as Fragment).style!.sources as Fields)[id] = next;

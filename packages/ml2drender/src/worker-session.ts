@@ -3,7 +3,7 @@ import {
 } from './api.ts';
 import { projectPoint, unprojectPoint } from './camera.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
-import { capture } from './snapshot.ts';
+import { capture, sameValue } from './snapshot.ts';
 import {
   attachSources, detachSources, encodeSources, sameSources, type DetachedSource, type KnownSources, type SentSource,
 } from './source-transfer.ts';
@@ -13,7 +13,7 @@ import type {
   SourceQueryOptions, SourceQueryResult, SourceTarget,
 } from './query.ts';
 import {
-  frameCamera, interruptFlag, notifyAll, rejected, sameValue, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints, type WorkerHints,
+  frameCamera, interruptFlag, notifyAll, rejected, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints, type WorkerHints,
   type RevisionToken, type SubmitOutcome,
 } from './session.ts';
 
