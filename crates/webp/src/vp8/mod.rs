@@ -46,12 +46,19 @@ impl Plane {
         self.data[y * self.stride + x].into()
     }
 
-    // Return whether the block has any nonzero coefficients for loop filtering.
-    fn add(&mut self, x: usize, y: usize, coeff: Block) -> bool {
-        if coeff == [0; 16] {
-            return false;
+    fn add_dc(&mut self, x: usize, y: usize, dc: i32) {
+        let delta = (dc + 4) >> 3;
+        for j in 0..4 {
+            let start = (y + j) * self.stride + x;
+            let dst = self.data[start..].first_chunk_mut::<4>().unwrap();
+            for v in dst {
+                *v = clip(i32::from(*v) + delta);
+            }
         }
-        let residual = if coeff[1..] == [0; 15] { [(coeff[0] + 4) >> 3; 16] } else { inverse(coeff, false) };
+    }
+
+    fn add_ac(&mut self, x: usize, y: usize, coeff: Block) {
+        let residual = inverse(coeff, false);
         for (j, row) in residual.as_chunks::<4>().0.iter().enumerate() {
             let start = (y + j) * self.stride + x;
             let dst = self.data[start..].first_chunk_mut::<4>().unwrap();
@@ -59,7 +66,6 @@ impl Plane {
                 dst[i] = clip(i32::from(dst[i]) + row[i]);
             }
         }
-        true
     }
 }
 
@@ -75,30 +81,49 @@ struct Context {
     nonzero: [u8; 9],
 }
 
+#[inline(always)]
+fn transpose4x4(m: [[i32; 4]; 4]) -> [[i32; 4]; 4] {
+    [
+        [m[0][0], m[1][0], m[2][0], m[3][0]],
+        [m[0][1], m[1][1], m[2][1], m[3][1]],
+        [m[0][2], m[1][2], m[2][2], m[3][2]],
+        [m[0][3], m[1][3], m[2][3], m[3][3]],
+    ]
+}
+
 fn walsh([a, b, c, d]: [i32; 4]) -> [i32; 4] {
     [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d]
+}
+
+fn inverse_walsh(mut coeff: Block) -> Block {
+    for _ in 0..2 {
+        let mut next = [0; 16];
+        for i in 0..4 {
+            let line = std::array::from_fn(|j| coeff[i + 4 * j]);
+            next[4 * i..4 * i + 4].copy_from_slice(&walsh(line));
+        }
+        coeff = next;
+    }
+    coeff.map(|n| (n + 3) >> 3)
 }
 
 // The inverse transform goes down columns first. Each pass also transposes.
 // Widen the fixed-point products for the largest legal coefficient magnitudes.
 fn inverse(mut coeff: Block, y2: bool) -> Block {
+    if y2 {
+        return inverse_walsh(coeff);
+    }
     for _ in 0..2 {
         let mut next = [0; 16];
         for i in 0..4 {
-            let line = std::array::from_fn(|j| coeff[i + 4 * j]);
-            let values = if y2 {
-                walsh(line)
-            } else {
-                let [a, b, c, d] = line;
-                let sin = |n: i32| ((i64::from(n) * 35468) >> 16) as i32;
-                let cos = |n: i32| n + ((i64::from(n) * 20091) >> 16) as i32;
-                let p = cos(b) + sin(d);
-                let q = sin(b) - cos(d);
-                [a + c + p, a - c + q, a - c - q, a + c - p]
-            };
-            next[4 * i..4 * i + 4].copy_from_slice(&values);
+            let [a, b, c, d] = std::array::from_fn(|j| coeff[i + 4 * j]);
+            let sin = |n: i32| ((i64::from(n) * 35468) >> 16) as i32;
+            let cos = |n: i32| n + ((i64::from(n) * 20091) >> 16) as i32;
+            let p = cos(b) + sin(d);
+            let q = sin(b) - cos(d);
+            next[4 * i..4 * i + 4].copy_from_slice(&[a + c + p, a - c + q, a - c - q, a + c - p]);
         }
         coeff = next;
     }
-    coeff.map(|n| (n + 4 - i32::from(y2)) >> 3)
+    coeff.map(|n| (n + 4) >> 3)
 }
