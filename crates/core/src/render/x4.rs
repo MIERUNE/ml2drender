@@ -234,26 +234,41 @@ pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
         let f255 = f32x4_splat(255.0);
         let bias = f32x4_splat(0.5_f32.next_down());
         let max255 = i32x4_splat(255);
-        let c = c.map(|v| {
+        let clamp = |v: v128| {
             let v = v128_bitselect(zero, v, f32x4_lt(v, zero));
             v128_bitselect(one, v, f32x4_gt(v, one))
-        });
-        let orig = unsafe { v128_load(t.px[i..i + 4].as_ptr() as *const v128) };
-        let inv = f32x4_sub(one, c[3]);
-        let all_opaque = u32x4_all_true(v128_or(f32x4_ge(c[3], one), v128_not(draw)));
-        let mask255 = u32x4_splat(255);
-        let mut out = u32x4_splat(0);
-        for (ch, src) in c.into_iter().enumerate() {
-            let shift = (ch * 8) as u32;
-            let val = if all_opaque {
-                f32x4_mul(src, f255)
+        };
+        let to_u8 = |val: v128| i32x4_min(i32x4_trunc_sat_f32x4(f32x4_add(val, bias)), max255);
+        let a = clamp(c[3]);
+        let r = clamp(c[0]);
+        let g = clamp(c[1]);
+        let b = clamp(c[2]);
+        if u32x4_all_true(v128_or(f32x4_ge(a, one), v128_not(draw))) {
+            let out = v128_or(
+                v128_or(to_u8(f32x4_mul(r, f255)), u32x4_shl(to_u8(f32x4_mul(g, f255)), 8)),
+                v128_or(u32x4_shl(to_u8(f32x4_mul(b, f255)), 16), u32x4_splat(0xff00_0000)),
+            );
+            let final_px = if u32x4_all_true(draw) {
+                out
             } else {
-                let dst = f32x4_convert_u32x4(v128_and(u32x4_shr(orig, shift), mask255));
-                f32x4_add(f32x4_mul(src, f255), f32x4_mul(dst, inv))
+                let orig = unsafe { v128_load(t.px[i..i + 4].as_ptr() as *const v128) };
+                v128_bitselect(out, orig, draw)
             };
-            let bytes = i32x4_min(i32x4_trunc_sat_f32x4(f32x4_add(val, bias)), max255);
-            out = v128_or(out, if shift == 0 { bytes } else { u32x4_shl(bytes, shift) });
+            unsafe { v128_store(t.px[i..i + 4].as_mut_ptr() as *mut v128, final_px) };
+            return;
         }
+        let orig = unsafe { v128_load(t.px[i..i + 4].as_ptr() as *const v128) };
+        let inv = f32x4_sub(one, a);
+        let mask255 = u32x4_splat(255);
+        let ch = |src: v128, dst_bits: v128| {
+            let dst = f32x4_convert_u32x4(dst_bits);
+            to_u8(f32x4_add(f32x4_mul(src, f255), f32x4_mul(dst, inv)))
+        };
+        let b0 = ch(r, v128_and(orig, mask255));
+        let b1 = ch(g, v128_and(u32x4_shr(orig, 8), mask255));
+        let b2 = ch(b, v128_and(u32x4_shr(orig, 16), mask255));
+        let b3 = ch(a, u32x4_shr(orig, 24));
+        let out = v128_or(v128_or(b0, u32x4_shl(b1, 8)), v128_or(u32x4_shl(b2, 16), u32x4_shl(b3, 24)));
         unsafe { v128_store(t.px[i..i + 4].as_mut_ptr() as *mut v128, v128_bitselect(out, orig, draw)) };
     }
 }
@@ -548,27 +563,24 @@ fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO
                 let ptr = px.as_ptr() as *const u8;
                 // SAFETY: Every lane has 0 <= xi < w - 1 and 0 <= yi < h - 1, and px.len() >= w * h,
                 // so both `(xi, yi)..=(xi+1, yi)` and `(xi, yi+1)..=(xi+1, yi+1)` are in-bounds 8-byte pairs.
-                let pair = |idx: u32| unsafe {
-                    let p = ptr.add(idx as usize * 4) as *const u64;
-                    let v = p.read_unaligned();
-                    (v as u32, (v >> 32) as u32)
-                };
+                let pair64 = |idx: u32| unsafe { (ptr.add(idx as usize * 4) as *const u64).read_unaligned() };
                 let (i0, i1, i2, i3) = (
                     u32x4_extract_lane::<0>(top),
                     u32x4_extract_lane::<1>(top),
                     u32x4_extract_lane::<2>(top),
                     u32x4_extract_lane::<3>(top),
                 );
-                let (a0, b0) = pair(i0);
-                let (a1, b1) = pair(i1);
-                let (a2, b2) = pair(i2);
-                let (a3, b3) = pair(i3);
+                let ab01 = u64x2(pair64(i0), pair64(i1));
+                let ab23 = u64x2(pair64(i2), pair64(i3));
                 let wu = w as u32;
-                let (c0, d0) = pair(i0 + wu);
-                let (c1, d1) = pair(i1 + wu);
-                let (c2, d2) = pair(i2 + wu);
-                let (c3, d3) = pair(i3 + wu);
-                (u32x4(a0, a1, a2, a3), u32x4(b0, b1, b2, b3), u32x4(c0, c1, c2, c3), u32x4(d0, d1, d2, d3))
+                let cd01 = u64x2(pair64(i0 + wu), pair64(i1 + wu));
+                let cd23 = u64x2(pair64(i2 + wu), pair64(i3 + wu));
+                (
+                    u32x4_shuffle::<0, 2, 4, 6>(ab01, ab23),
+                    u32x4_shuffle::<1, 3, 5, 7>(ab01, ab23),
+                    u32x4_shuffle::<0, 2, 4, 6>(cd01, cd23),
+                    u32x4_shuffle::<1, 3, 5, 7>(cd01, cd23),
+                )
             } else {
                 let (cxi, cxj) = (cl(xi, wmax), cl(i32x4_add(xi, k.one_i), wmax));
                 let (ryi, ryj) = (i32x4_mul(cl(yi, hmax), wi), i32x4_mul(cl(i32x4_add(yi, k.one_i), hmax), wi));
