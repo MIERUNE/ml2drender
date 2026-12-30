@@ -78,6 +78,17 @@ test('cancelling keeps an unrelated edit, and a rejected batch leaks nothing', a
   same(result.rejected);
 });
 
+for (const layers of ['line', 'both'] as const) test(`changes that are shown at once need no old hits (${layers})`, async t => {
+  const { steps, rejected, uploaded, turned, asked } = await run('atOnce', layers);
+  t.diagnostic(JSON.stringify(steps));
+  for (const step of Object.values(steps)) same(step);
+  assert.equal(Object.keys(steps).length, 4);
+  assert.match(rejected, /missing/);
+  assert.equal(uploaded, 0);
+  assert.match(turned, /rotated tile/);
+  assert.match(asked, /given up/);
+});
+
 test('a pan uploads no geometry, and an unsupported view falls back', async t => {
   const result = await run('panAndFallback');
   t.diagnostic(JSON.stringify(result));
@@ -120,6 +131,9 @@ for (const layers of ['line', 'both'] as const) test(`stages of a change of line
     const repeats = ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21;
     const stages = await run('stages', 100_000, kind, repeats, true, layers);
     t.diagnostic(`100000 ${kind}: ${JSON.stringify(stages)}`);
+  }
+  for (const kind of ['move', 'grab', 'width', 'widths'] as const) {
+    t.diagnostic(`100000 ${kind} at once: ${JSON.stringify(await run('stages', 100_000, kind, 21, true, layers, true))}`);
   }
   for (const kind of ['width', 'widths'] as const) {
     t.diagnostic(`100000 ${kind} without hits: ${JSON.stringify(await run('stages', 100_000, kind, 21, false, layers))}`);

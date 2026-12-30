@@ -101,7 +101,20 @@ Before is commit `ee588f9c`, which built the hits with the frame. Milliseconds i
 | A width of a `match`, repeatedly | before | | 10.8–11.2 | 11.5 |
 | | after | | 11.0–11.1 | 11.1–11.2 |
 
-A pan no longer depends on the number of features, and the first question or edit after it pays once. Repeated new widths gain nothing: the frame on screen can still be asked, so the next edit builds its hits first. A host that edits, prepares and presents without returning to the event loop could free the hits on screen before the edit, because nobody can ask in between. This was not tried. The times of other edits did not change.
+A pan no longer depends on the number of features, and the first question or edit after it pays once. Repeated new widths gain nothing by this alone: the frame on screen can still be asked, so the next edit builds its hits first. The times of other edits did not change.
+
+`Executor.change` edits, prepares and presents without returning to the event loop. Nobody can ask in between, so it gives up the hits on screen before the edit, and they are never built. The demo applies its edits this way, once per animation frame. Milliseconds with the same build, as the means of 51 changes in three runs of each, which alternated:
+
+| Change among 100,000 features | | Fills | Lines | Parcels and boundaries |
+| --- | --- | ---: | ---: | ---: |
+| First edit after a pan | apart | 1.5 | 3.2–3.4 | 5.1–5.3 |
+| | at once | 0.05 | 0.06–0.07 | 0.07–0.09 |
+| One width for all, repeatedly | apart | | 3.2–3.7 | 3.7–3.8 |
+| | at once | | 0.03–0.16 | 0.05–0.06 |
+| A width of a `match`, repeatedly | apart | | 10.6–11.2 | 11.1–11.6 |
+| | at once | | 3.3–3.4 | 3.2–3.3 |
+
+The first question afterwards still builds all hits. The rest of a `match` is the evaluation of every width. If the edit is rejected, `change` presents the current state again, which uploads nothing when the screen was up to date, and gets its hits back. If the frame cannot be prepared, for example for a rotated view, the old picture stays on screen without hits, and asking for them throws until the host shows another frame. An edit made in advance of its frame, or a frame that waits before it is shown, cannot use this.
 
 This is one machine. The numbers include neither the session, which looks for the change in the whole collection when it is not told, nor input latency and presentation. To repeat them, run the test. For the old version, check out that commit elsewhere, copy its Wasm into `public` and leave out `recolor`, which it rejects during a paint transition.
 
@@ -111,7 +124,7 @@ This is one machine. The numbers include neither the session, which looks for th
 | --- | --- | --- |
 | **An edit discarded the tile's bucket.** Nothing said which features changed. | Solved for fills and lines in source order: buckets are patched and report changes by revision. | Do the same for sorted layers, and for features that join or leave. |
 | **A paint edit discarded geometry** when colors vary by feature. | Solved for fills and lines: the bucket stays unless the edit needs other data or changes its shape. Classes avoid evaluating discrete colors again, and the stroke of a line is apart from its color. | Classify numbers like colors, so that a `match` of widths uploads a few values. Keep the opacity apart from the colors, so that it does not evaluate an `interpolate`. |
-| **Hits belong to a camera.** They are stored in output pixels. | An edit replaces only its own hits. A pan and a new width leave the hits for later, with the mechanism of the CPU path. | Let the host give up the hits on screen before an edit that it presents at once. Store hits by tile if the first question after a pan is too slow. |
+| **Hits belong to a camera.** They are stored in output pixels. | An edit replaces only its own hits. A pan and a new width leave the hits for later, with the mechanism of the CPU path. | Offer `change` in the session as the usual way to edit, with the CPU as its fallback. Store hits by tile if the first question after a pan is too slow. |
 | **A frame assumes that its predecessor was consumed.** Skipping one is harmless when pixels are complete, but not when a frame is a difference. | The executor keeps every prepared frame and applies skipped ones before the next. | Put a revision on uploads and let the consumer acknowledge it, so that a lost device or a long queue leads to a full upload. |
 | **Retained buffers and prepared frames conflict.** Uploading early would redraw the old frame with new geometry while its hits stayed old. | Uploads wait until presentation. | Keep this rule in the session contract. Measure the cost of a large first upload. |
 | **Triangles are built on demand behind `RefCell`, with `usize` indices and `f64` points relative to each polygon.** | Converts the changed features to `f32` positions and `u32` indices. | Leave the CPU format alone. |

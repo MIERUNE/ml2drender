@@ -28,6 +28,7 @@ export class Hits {
   #index: number;
   constructor(w: Exports, index: number) { this.#w = w; this.#index = index; }
   at(x: number, y: number): number[] {
+    if (!this.#index) throw new Error('These hits were given up. Show another frame first.');
     const json = JSON.stringify({ bounds: [x, y, x, y] });
     const [ok, out] = call(this.#w, json, (p, n) => this.#w.feature_index_query(this.#index, p, n));
     if (!ok) throw new Error(text(out));

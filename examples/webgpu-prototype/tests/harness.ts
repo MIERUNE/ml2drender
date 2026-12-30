@@ -123,6 +123,59 @@ const tests = {
     return { cancelled, rejected: await compare(executor, all(scene, kept), view()), message, uploaded };
   },
 
+  /** Give up the hits on screen before each change. */
+  async atOnce(layers: Layers) {
+    const scene = features(2000, layers);
+    const doc = style(scene, false, layers);
+    const core = new Core(wasm, doc, view());
+    const executor = await gpu();
+    executor.change(core, () => {});
+    const paint = doc.layers.at(-1)!.paint as Record<string, unknown>;
+    const width = (value: unknown) => core.edit([{ type: 'paint', id: 'lines', property: 'line-width', value }]);
+    const steps: Record<string, Difference> = {};
+    let camera = view();
+    const check = async (name: string) => {
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera);
+      steps[name] = difference(actual, executor, fresh.render());
+      fresh.free();
+    };
+    const fails = (edit: () => void) => {
+      try { executor.change(core, edit); } catch (error) { return String(error); }
+      return '';
+    };
+    // Only the last hits are asked for.
+    for (const value of [2, 20, 6, 14]) executor.change(core, () => width(value));
+    paint['line-width'] = 14;
+    await check('widths');
+    executor.change(core, () => width(9));
+    paint['line-width'] = 9;
+    const rejected = fails(() => core.edit([{ type: 'paint', id: 'missing', property: 'line-width', value: 1 }]));
+    const uploaded = executor.uploaded;
+    await check('rejected');
+    // The rejected edit comes after one that has no frame yet, and one whose frame waits.
+    width(3);
+    executor.prepare(core.gpuFrame());
+    width(5);
+    paint['line-width'] = 5;
+    fails(() => core.edit([{ type: 'paint', id: 'missing', property: 'line-width', value: 1 }]));
+    await check('rejected late');
+    const turned = fails(() => core.setView({ ...view(), bearing: 20 }));
+    let asked = '';
+    try { executor.hits(330, 300); } catch (error) { asked = String(error); }
+    camera = view(37);
+    executor.change(core, () => core.setView(camera));
+    const moved = middle(355, 235, layers);
+    executor.change(core, () => core.edit([replace(moved)]));
+    const source = doc.sources.parcels.data as { features: Shape[] };
+    source.features = all(scene, moved);
+    await check('moved');
+    core.free();
+    executor.destroy();
+    return { steps, rejected, uploaded, turned, asked };
+  },
+
   async panAndFallback() {
     const scene = features(2000);
     const core = new Core(wasm, style(scene), view());
@@ -174,7 +227,7 @@ const tests = {
   },
 
   /** Median milliseconds of each stage of a change, and the mean of the first two, in one tile cover with everything loaded. */
-  async stages(count: number, kind: Kind, repeats: number, queries: boolean, layers: Layers) {
+  async stages(count: number, kind: Kind, repeats: number, queries: boolean, layers: Layers, atOnce = false) {
     const core = new Core(wasm, style(features(count, layers), false, layers), view(), queries);
     const executor = await gpu();
     const edit = (property: string, value: unknown) =>
@@ -225,12 +278,14 @@ const tests = {
       if (kind === 'grab') { pan(i); show(); }
       const t = [performance.now()];
       const mark = () => t.push(performance.now());
-      change(i);
-      mark();
-      const frame = core.gpuFrame();
-      mark();
-      executor.prepare(frame);
-      executor.present();
+      const edit = () => { change(i); mark(); };
+      const gpuFrame = () => { const frame = core.gpuFrame(); mark(); return frame; };
+      if (atOnce) executor.change({ gpuFrame }, edit);
+      else {
+        edit();
+        executor.prepare(gpuFrame());
+        executor.present();
+      }
       mark();
       await executor.idle();
       mark();

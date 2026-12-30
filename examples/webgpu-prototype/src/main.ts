@@ -14,12 +14,10 @@ let queued = false;
 function draw() {
   queued = false;
   const start = performance.now();
-  gpu.prepare(core.gpuFrame());
-  gpu.present();
+  gpu.change(core, () => core.edit([replace(shape)]));
   status.value = `${(performance.now() - start).toFixed(1)} ms, ${gpu.uploaded} bytes uploaded`;
 }
 function submit() {
-  core.edit([replace(shape)]);
   if (!queued) { queued = true; requestAnimationFrame(draw); }
 }
 canvas.addEventListener('pointerdown', event => {

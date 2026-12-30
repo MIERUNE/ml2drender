@@ -156,6 +156,25 @@ export class Executor {
     }
   }
 
+  /**
+   * Edit, prepare and present without returning to the event loop. Nobody can ask for the hits of
+   * the old frame in between, so they are given up first instead of being built for nothing.
+   *
+   * If the edit is rejected, this presents the current state again and throws. If the frame cannot
+   * be prepared, the old picture stays without hits, and the host must show another, such as one
+   * from the CPU.
+   */
+  change(core: { gpuFrame(): Frame }, edit: () => void) {
+    for (const { hits } of this.#pending) hits.free();
+    this.#shown?.hits.free();
+    try {
+      edit();
+    } finally {
+      this.prepare(core.gpuFrame());
+      this.present();
+    }
+  }
+
   /** Draw the presented frame again, for example after the canvas was cleared. */
   redraw() {
     const { width, height, pixelRatio, clear, draws } = this.#shown!.header;
