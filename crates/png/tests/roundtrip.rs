@@ -2,6 +2,34 @@
 use ml2d_png::decode_rgba8;
 use ml2d_png::{Error, encode_rgba8};
 
+#[cfg(feature = "decode")]
+proptest::proptest! {
+    #[test]
+    fn proptests_png(
+        w in 1u32..=129, h in 1u32..=65,
+        colors in proptest::collection::vec(proptest::prelude::any::<[u8; 4]>(), 1..=64),
+        span in 1usize..=32, opaque in proptest::bool::ANY,
+        filter in 0usize..6, cut in proptest::prelude::any::<usize>(),
+    ) {
+        use png::Filter::*;
+        let n = (w * h) as usize;
+        let pixels: Vec<_> = (0..n).map(|i| {
+            let [r, g, b, a] = colors[(i / span) % colors.len()];
+            [r, g, b, if opaque { 255 } else { a }]
+        }).collect();
+        roundtrip(pixels.as_flattened(), w, h);
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_filter([NoFilter, Sub, Up, Avg, Paeth, Adaptive][filter]);
+        encoder.write_header().unwrap().write_image_data(pixels.as_flattened()).unwrap();
+        let image = decode_rgba8(&file, n).unwrap();
+        proptest::prop_assert_eq!((image.width, image.height), (w, h));
+        proptest::prop_assert_eq!(image.pixels, pixels);
+        proptest::prop_assert!(decode_rgba8(&file[..cut % file.len()], n).is_err());
+    }
+}
+
 fn roundtrip(data: &[u8], w: u32, h: u32) -> Vec<u8> {
     let bytes = encode_rgba8(data, w, h).unwrap();
     let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes));

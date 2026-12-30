@@ -206,11 +206,13 @@ pub struct View {
 
 /// Lossless WebP of row-major RGBA8 pixels, e.g. the output of [`Renderer::render`].
 pub fn encode_webp(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
-    ml2d_webp::encode_rgba8(rgba, width, height).map_err(|_| {
-        Error::ImageEncoding(if rgba.len() as u64 != width as u64 * height as u64 * 4 {
-            format!("{} bytes is not {width}x{height} RGBA", rgba.len())
-        } else {
-            format!("{width}x{height} is outside WebP's 1 to 16384 px range")
+    ml2d_webp::encode_rgba8(rgba, width, height).map_err(|err| {
+        Error::ImageEncoding(match err {
+            ml2d_webp::Error::Dimensions if rgba.len() as u64 != width as u64 * height as u64 * 4 => {
+                format!("{} bytes is not {width}x{height} RGBA", rgba.len())
+            }
+            ml2d_webp::Error::Dimensions => format!("{width}x{height} is outside WebP's 1 to 16384 px range"),
+            err => err.to_string(),
         })
     })
 }

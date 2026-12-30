@@ -9,6 +9,7 @@ description = "Lossless WebP codec for RGBA8 map images"
 
 [dev-dependencies]
 image-webp = "0.2"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

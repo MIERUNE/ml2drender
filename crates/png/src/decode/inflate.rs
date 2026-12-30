@@ -1,4 +1,6 @@
 //! Resumable DEFLATE decoder writing into a caller-managed sliding buffer.
+use super::DEFLATE;
+use crate::Error;
 
 /// Largest match distance. The caller keeps this much history in the buffer.
 pub(super) const WINDOW: usize = 32768;
@@ -7,6 +9,13 @@ pub(super) const SLACK: usize = 6 + 258 + 32;
 
 const LIT_BITS: u32 = 12;
 const DIST_BITS: u32 = 9;
+
+// Each subtable has at least one symbol and at most 15 - root_bits
+// additional bits. Include the temporary subtable before the append.
+const LIT_SUB: usize = LITERAL.len() << (15 - LIT_BITS);
+const DIST_SUB: usize = DISTANCE.len() << (15 - DIST_BITS);
+pub(super) const TABLE_BYTES: usize = size_of::<u32>()
+    * ((1 << LIT_BITS) + (1 << DIST_BITS) + LIT_SUB + DIST_SUB + if LIT_SUB > DIST_SUB { LIT_SUB } else { DIST_SUB });
 
 // Table entry layout. The low five bits always count the bits to consume,
 // including extra bits.
@@ -67,13 +76,14 @@ pub(super) struct Inflate<'a> {
     // Zero bytes supplied past the end of the input.
     missing: u32,
     last: bool,
+    blocks_left: usize,
     state: State,
     lit: Vec<u32>,
     dist: Vec<u32>,
 }
 
 impl<'a> Inflate<'a> {
-    pub fn new(input: &'a [u8]) -> Self {
+    pub fn new(input: &'a [u8], blocks_left: usize) -> Self {
         Self {
             input,
             at: 0,
@@ -81,6 +91,7 @@ impl<'a> Inflate<'a> {
             count: 0,
             missing: 0,
             last: false,
+            blocks_left,
             state: State::Header,
             lit: Vec::new(),
             dist: Vec::new(),
@@ -127,34 +138,39 @@ impl<'a> Inflate<'a> {
 
     /// Decode until `pos` reaches `limit` or the stream ends. May overshoot
     /// the limit by up to six literals and a match, within SLACK.
-    /// None means the stream is invalid.
-    pub fn run(&mut self, out: &mut [u8], mut pos: usize, limit: usize) -> Option<usize> {
+    pub fn run(&mut self, out: &mut [u8], mut pos: usize, limit: usize) -> Result<usize, Error> {
         while pos < limit {
             match self.state {
                 State::Done => break,
-                State::Header => self.header()?,
+                State::Header => {
+                    // Empty blocks can rebuild tables without producing any pixels.
+                    self.blocks_left = self.blocks_left.checked_sub(1).ok_or(Error::TooLarge)?;
+                    self.header()?;
+                }
                 State::Stored(left) => {
                     let n = left.min(limit - pos);
-                    out.get_mut(pos..pos + n)?.copy_from_slice(self.input.get(self.at..self.at + n)?);
+                    out.get_mut(pos..pos + n)
+                        .ok_or(DEFLATE)?
+                        .copy_from_slice(self.input.get(self.at..self.at + n).ok_or(DEFLATE)?);
                     self.at += n;
                     pos += n;
                     self.state = if left == n { self.next() } else { State::Stored(left - n) };
                 }
-                State::Codes { runs_only: true } => pos = self.codes::<true>(out, pos, limit)?,
-                State::Codes { runs_only: false } => pos = self.codes::<false>(out, pos, limit)?,
+                State::Codes { runs_only: true } => pos = self.codes::<true>(out, pos, limit).ok_or(DEFLATE)?,
+                State::Codes { runs_only: false } => pos = self.codes::<false>(out, pos, limit).ok_or(DEFLATE)?,
             }
             if self.missing > 8 {
-                return None;
+                return Err(DEFLATE);
             }
         }
-        Some(pos)
+        Ok(pos)
     }
 
     fn next(&self) -> State {
         if self.last { State::Done } else { State::Header }
     }
 
-    fn header(&mut self) -> Option<()> {
+    fn header(&mut self) -> Result<(), Error> {
         self.refill();
         self.last = self.take(1) != 0;
         match self.take(2) {
@@ -163,10 +179,10 @@ impl<'a> Inflate<'a> {
                 self.refill();
                 let len = self.take(16);
                 if len ^ self.take(16) != 0xffff {
-                    return None;
+                    return Err(DEFLATE);
                 }
                 // Hand the buffered whole bytes back to the input.
-                self.at = self.input.len() - self.rest()?.len();
+                self.at = self.input.len() - self.rest().ok_or(DEFLATE)?.len();
                 (self.bits, self.count, self.missing) = (0, 0, 0);
                 self.state = if len == 0 { self.next() } else { State::Stored(len as usize) };
             }
@@ -181,7 +197,7 @@ impl<'a> Inflate<'a> {
                 let dists = self.take(5) as usize + 1;
                 let codes = self.take(4) as usize + 4;
                 if lits > 286 || dists > 30 {
-                    return None;
+                    return Err(DEFLATE);
                 }
                 let mut lens = [0; 19];
                 for &i in &[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15][..codes] {
@@ -196,7 +212,7 @@ impl<'a> Inflate<'a> {
                     *s = (i as u32) << 16;
                 }
                 if !build(&lens, &symbols, 7, &mut table, None, false)? {
-                    return None;
+                    return Err(DEFLATE);
                 }
                 let mut all = [0u8; 286 + 30];
                 let mut i = 0;
@@ -207,32 +223,34 @@ impl<'a> Inflate<'a> {
                     let e = table[self.bits as usize & 127];
                     self.skip(e & 31);
                     let (value, n) = match e >> 16 {
-                        16 => (*all.get(i.wrapping_sub(1))?, 3 + self.take(2)),
+                        16 => (*all.get(i.wrapping_sub(1)).ok_or(DEFLATE)?, 3 + self.take(2)),
                         17 => (0, 3 + self.take(3)),
                         18 => (0, 11 + self.take(7)),
                         v => (v as u8, 1),
                     };
                     let n = n as usize;
                     if i + n > lits + dists {
-                        return None;
+                        return Err(DEFLATE);
                     }
                     all[i..i + n].fill(value);
                     i += n;
                 }
                 if all[256] == 0 {
-                    return None;
+                    return Err(DEFLATE);
                 }
                 self.tables(&all[..lits], &all[lits..lits + dists])?;
             }
-            _ => return None,
+            _ => return Err(DEFLATE),
         }
-        Some(())
+        Ok(())
     }
 
-    fn tables(&mut self, lits: &[u8], dists: &[u8]) -> Option<()> {
+    fn tables(&mut self, lits: &[u8], dists: &[u8]) -> Result<(), Error> {
         // A single one-bit code for distance one is common in fast PNG
         // encoders. Every match repeats the previous byte in this block.
         let runs_only = dists == [1];
+        self.lit.clear();
+        self.lit.try_reserve_exact((1 << LIT_BITS) + LIT_SUB)?;
         self.lit.resize(1 << LIT_BITS, 0);
         {
             let mut sub = Vec::new();
@@ -241,13 +259,15 @@ impl<'a> Inflate<'a> {
             self.lit.append(&mut sub);
         }
         if !runs_only {
+            self.dist.clear();
+            self.dist.try_reserve_exact((1 << DIST_BITS) + DIST_SUB)?;
             self.dist.resize(1 << DIST_BITS, 0);
             let mut sub = Vec::new();
             build(dists, &DISTANCE, DIST_BITS, &mut self.dist, Some(&mut sub), true)?;
             self.dist.append(&mut sub);
         }
         self.state = State::Codes { runs_only };
-        Some(())
+        Ok(())
     }
 
     fn codes<const RUNS_ONLY: bool>(&mut self, out: &mut [u8], mut pos: usize, limit: usize) -> Option<usize> {
@@ -489,7 +509,7 @@ fn pack(table: &mut [u32]) {
 // Fill a decoding table for canonical codes. Codes longer than `bits` go to
 // `sub`, whose offsets count from the end of the main table. Returns whether
 // the code is complete. Only a single one-bit code, or no code at all, may
-// be incomplete, as in zlib. None means the lengths are invalid.
+// be incomplete, as in zlib. Reject invalid lengths before filling the tables.
 fn build(
     lens: &[u8],
     symbols: &[u32],
@@ -497,10 +517,10 @@ fn build(
     main: &mut [u32],
     mut sub: Option<&mut Vec<u32>>,
     allow_empty: bool,
-) -> Option<bool> {
+) -> Result<bool, Error> {
     let mut counts = [0u32; 16];
     for &l in lens {
-        counts[l as usize] += 1;
+        *counts.get_mut(l as usize).ok_or(DEFLATE)? += 1;
     }
     let used = lens.len() as u32 - counts[0];
     counts[0] = 0;
@@ -509,12 +529,12 @@ fn build(
     for l in 1..16 {
         left = left * 2 - counts[l] as i32;
         if left < 0 {
-            return None;
+            return Err(DEFLATE);
         }
         offsets[l + 1] = offsets[l] + counts[l] as usize;
     }
     if left > 0 && !(used == 1 && counts[1] == 1 || used == 0 && allow_empty) {
-        return None;
+        return Err(DEFLATE);
     }
     let mut sorted = [0u16; 320];
     for (i, &l) in lens.iter().enumerate() {
@@ -546,7 +566,10 @@ fn build(
             i += 1;
         }
     }
-    let Some(sub) = sub.as_mut() else { return Some(left == 0) };
+    let Some(sub) = sub.as_mut() else { return Ok(left == 0) };
+    if i < used as usize {
+        sub.try_reserve_exact((used as usize - i) << (15 - bits))?;
+    }
     let mut prefix = usize::MAX;
     let (mut start, mut width) = (0, 0);
     for len in bits + 1..16 {
@@ -577,12 +600,26 @@ fn build(
             i += 1;
         }
     }
-    Some(left == 0)
+    Ok(left == 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_and_maximum_depth_codes() {
+        let mut stream = Inflate::new(&[], 1);
+        for invalid in [&[1, 1, 1][..], &[2, 2], &[16], &[0, 0]] {
+            assert!(stream.tables(invalid, &[1]).is_err());
+        }
+        let lengths = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15];
+        stream.tables(&lengths, &lengths).unwrap();
+        assert!(stream.lit.len() > 1 << LIT_BITS);
+        assert!(stream.dist.len() > 1 << DIST_BITS);
+        assert!(stream.lit.len() <= (1 << LIT_BITS) + LIT_SUB);
+        assert!(stream.dist.len() <= (1 << DIST_BITS) + DIST_SUB);
+    }
 
     #[test]
     fn distance_one_checks_the_code_and_history() {
@@ -595,12 +632,12 @@ mod tests {
         const RUN: u8 = 2 | (3 << 2) | (1 << 5);
         let mut out = [0; 260 + SLACK];
         for dists in [&[1][..], &[1, 1]] {
-            let mut stream = Inflate::new(&[RUN]);
+            let mut stream = Inflate::new(&[RUN], 1);
             stream.last = true;
             stream.tables(&lens, dists).unwrap();
             let pos = stream.run(&mut out, 0, 2).unwrap();
             assert_eq!(pos, 259);
-            assert_eq!(stream.run(&mut out, pos, 260), Some(259));
+            assert_eq!(stream.run(&mut out, pos, 260).unwrap(), 259);
             assert!(stream.done());
             assert_eq!(stream.rest(), Some(&[][..]));
             assert_eq!(&out[..259], &[b'A'; 259]);
@@ -609,9 +646,9 @@ mod tests {
         // A one-symbol tree still requires a zero bit. A match cannot
         // precede the first literal, even when its distance is implicit.
         for input in [[RUN | (1 << 4)], [3]] {
-            let mut stream = Inflate::new(&input);
+            let mut stream = Inflate::new(&input, 1);
             stream.tables(&lens, &[1]).unwrap();
-            assert_eq!(stream.run(&mut out, 0, 260), None);
+            assert!(stream.run(&mut out, 0, 260).is_err());
         }
     }
 }

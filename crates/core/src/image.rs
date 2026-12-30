@@ -120,7 +120,16 @@ fn decode_webp(bytes: &[u8]) -> Option<ml2d_webp::DecodedImage> {
 fn decode_png(bytes: &[u8]) -> Option<ml2d_png::Image> {
     // DEFLATE shrinks data to 1/1032 at best and a pixel takes at least one bit.
     // A header that claims more pixels than that is damaged.
-    ml2d_png::decode_rgba8(bytes, bytes.len().saturating_mul(1032 * 8)).ok()
+    // The host decides which images to load. Limit only the pixels and the
+    // time spent on empty blocks.
+    let limits = ml2d_png::DecodeLimits {
+        max_pixels: bytes.len().saturating_mul(1032 * 8),
+        max_input_bytes: usize::MAX,
+        max_idat_chunks: usize::MAX,
+        max_memory_bytes: usize::MAX,
+        ..Default::default()
+    };
+    ml2d_png::decode_rgba8_with_limits(bytes, limits).ok()
 }
 
 /// Straight RGBA8 decoded by the host, borrowed while a resource is delivered.

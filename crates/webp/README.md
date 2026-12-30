@@ -13,8 +13,17 @@ assert_eq!(image.pixels.as_flattened(), rgba);
 
 Input is tightly packed, unpremultiplied RGBA8 in row order. RGB values under
 zero alpha survive a round trip. Each dimension must be between 1 and 16,384.
-A length mismatch or invalid dimension returns `Error::Dimensions`. The output
+A length mismatch or invalid dimension returns `Error::Dimensions`. A failed
+output reservation returns `Error::TooLarge`. The output
 contains one VP8L chunk. The encoder writes no metadata, animation or lossy data.
+
+## Tests
+
+From this directory, run `cargo test --locked` for the native suite and
+`node tests/wasm/run.ts` for dimension checks and recovery after allocation
+failures. The latter needs Node.js with TypeScript support and Rust's
+`wasm32-unknown-unknown` target. It enables overflow checks and limits
+WebAssembly memory to 8 MiB.
 
 ## Decoding map tiles
 
@@ -38,7 +47,8 @@ Copying an entire previous period also leaves the cache unchanged, so only
 the final partial period needs to update the cache. The decoder builds
 prefix tables by doubling the populated range for each additional bit.
 
-The tile decoder returns `None` for unsupported or invalid inputs. It
+The tile decoder returns `None` for unsupported or invalid inputs and when
+a buffer reservation fails. It
 limits the output to 4,194,304 pixels, each image to 256 prefix groups
 and the full prefix tables to 1,048,576 entries in total. These limits
 apply only to this fast path. The renderer retains its general WebP

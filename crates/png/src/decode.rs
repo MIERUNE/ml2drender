@@ -15,6 +15,50 @@ pub struct Image {
     pub pixels: Vec<[u8; 4]>,
 }
 
+/// Limits for one PNG. The input slice is owned by the caller.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeLimits {
+    pub max_pixels: usize,
+    pub max_input_bytes: usize,
+    pub max_idat_chunks: usize,
+    pub max_deflate_blocks: usize,
+    /// Requested heap storage, including the returned RGBA, scratch buffers,
+    /// IDAT bookkeeping and an allowance for DEFLATE tables.
+    pub max_memory_bytes: usize,
+}
+
+impl Default for DecodeLimits {
+    fn default() -> Self {
+        Self {
+            max_pixels: 2048 * 2048,
+            max_input_bytes: 32 << 20,
+            max_idat_chunks: 4096,
+            max_deflate_blocks: 65536,
+            max_memory_bytes: 64 << 20,
+        }
+    }
+}
+
+struct Budget {
+    bytes: usize,
+    blocks: usize,
+}
+
+impl Budget {
+    fn charge(&mut self, bytes: usize) -> Result<(), Error> {
+        self.bytes = self.bytes.checked_sub(bytes).ok_or(Error::TooLarge)?;
+        Ok(())
+    }
+
+    fn buffer<T: Default + Clone>(&mut self, len: usize) -> Result<Vec<T>, Error> {
+        self.charge(len.checked_mul(size_of::<T>()).ok_or(Error::TooLarge)?)?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)?;
+        buf.resize(len, T::default());
+        Ok(buf)
+    }
+}
+
 const TRUNCATED: Error = Error::Decode("unexpected end of file");
 const DEFLATE: Error = Error::Decode("corrupt compressed data");
 const FILTER: Error = Error::Decode("unknown row filter");
@@ -33,7 +77,7 @@ impl Header {
             return Err(Error::Decode("wrong IHDR length"));
         };
         let (width, height) = (u32::from_be_bytes([w0, w1, w2, w3]), u32::from_be_bytes([h0, h1, h2, h3]));
-        if width == 0 || height == 0 {
+        if !(1..=i32::MAX as u32).contains(&width) || !(1..=i32::MAX as u32).contains(&height) {
             return Err(Error::Dimensions);
         }
         match (color, depth) {
@@ -66,11 +110,22 @@ impl Header {
 /// Decode a PNG, expanding palettes and stripping 16-bit samples to
 /// their high bytes. No gamma correction or color conversion is applied.
 ///
+/// Uses the default [`DecodeLimits`] with the supplied pixel limit.
 /// Like most decoders, this ignores damaged ancillary chunks, and accepts
 /// missing or surplus compressed data behind the last pixel. An animated PNG
 /// decodes to its static image.
 pub fn decode_rgba8(bytes: &[u8], max_pixels: usize) -> Result<Image, Error> {
+    decode_rgba8_with_limits(bytes, DecodeLimits { max_pixels, ..Default::default() })
+}
+
+/// Decode with explicit resource limits. A limit violation returns [`Error::TooLarge`].
+pub fn decode_rgba8_with_limits(bytes: &[u8], limits: DecodeLimits) -> Result<Image, Error> {
+    if bytes.len() > limits.max_input_bytes {
+        return Err(Error::TooLarge);
+    }
     let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").ok_or(Error::Decode("not a PNG file"))?;
+    let mut budget = Budget { bytes: limits.max_memory_bytes, blocks: limits.max_deflate_blocks };
+    budget.charge(inflate::TABLE_BYTES)?;
     let mut header: Option<Header> = None;
     let mut palette: Option<([[u8; 4]; 256], usize)> = None;
     let mut transparent: Option<&[u8]> = None;
@@ -94,7 +149,7 @@ pub fn decode_rgba8(bytes: &[u8], max_pixels: usize) -> Result<Image, Error> {
             if kind != b"IHDR" {
                 return Err(Error::Decode("the first chunk is not IHDR"));
             }
-            header = Some(Header::parse(data, max_pixels)?);
+            header = Some(Header::parse(data, limits.max_pixels)?);
             continue;
         };
         match kind {
@@ -111,7 +166,17 @@ pub fn decode_rgba8(bytes: &[u8], max_pixels: usize) -> Result<Image, Error> {
             }
             b"PLTE" => {}
             b"IDAT" if ended_data => return Err(Error::Decode("IDAT chunks are not consecutive")),
-            b"IDAT" => parts.push(data),
+            b"IDAT" => {
+                if parts.len() >= limits.max_idat_chunks {
+                    return Err(Error::TooLarge);
+                }
+                if parts.len() == parts.capacity() {
+                    let extra = parts.len().max(1).min(limits.max_idat_chunks - parts.len());
+                    budget.charge(extra.checked_mul(size_of::<&[u8]>()).ok_or(Error::TooLarge)?)?;
+                    parts.try_reserve_exact(extra)?;
+                }
+                parts.push(data);
+            }
             b"IEND" => break,
             _ if critical => return Err(Error::Decode("unknown critical chunk")),
             _ if !intact || !parts.is_empty() => {}
@@ -128,12 +193,18 @@ pub fn decode_rgba8(bytes: &[u8], max_pixels: usize) -> Result<Image, Error> {
         }
     }
     let header = header.ok_or(TRUNCATED)?;
-    let joined;
+    let mut joined = Vec::new();
     let stream = match parts[..] {
         [] => return Err(Error::Decode("no image data")),
         [one] => one,
         _ => {
-            joined = parts.concat();
+            // Disjoint slices of the input, so their sum fits in usize.
+            let len = parts.iter().map(|part| part.len()).sum();
+            budget.charge(len)?;
+            joined.try_reserve_exact(len)?;
+            for part in parts {
+                joined.extend_from_slice(part);
+            }
             &joined
         }
     };
@@ -151,20 +222,18 @@ pub fn decode_rgba8(bytes: &[u8], max_pixels: usize) -> Result<Image, Error> {
         _ => None,
     };
     let (w, h) = (header.width as usize, header.height as usize);
-    // A damaged header can ask for more memory than there is.
-    Vec::<[u8; 4]>::new().try_reserve_exact(w * h).map_err(|_| Error::TooLarge)?;
-    let mut pixels = vec![[0; 4]; w * h];
+    let mut pixels = budget.buffer(w * h)?;
     let rgba = pixels.as_flattened_mut();
     if header.interlaced || header.depth != 8 {
-        general::read(&header, stream, table.as_ref(), transparent, rgba)?;
+        general::read(&header, stream, table.as_ref(), transparent, rgba, &mut budget)?;
     } else {
-        let mut rows = Rows { rgba, w, zero: vec![0; w * 4], line: Vec::new(), palette: table };
+        let mut rows = Rows { rgba, w, zero: budget.buffer(w * 4)?, line: Vec::new(), palette: table };
         match header.color {
-            0 if table.is_none() => rows.read::<1, false>(stream, h)?,
-            0 | 3 => rows.read::<1, true>(stream, h)?,
-            2 => rows.read::<3, false>(stream, h)?,
-            4 => rows.read::<2, false>(stream, h)?,
-            _ => rows.read::<4, false>(stream, h)?,
+            0 if table.is_none() => rows.read::<1, false>(stream, h, &mut budget)?,
+            0 | 3 => rows.read::<1, true>(stream, h, &mut budget)?,
+            2 => rows.read::<3, false>(stream, h, &mut budget)?,
+            4 => rows.read::<2, false>(stream, h, &mut budget)?,
+            _ => rows.read::<4, false>(stream, h, &mut budget)?,
         }
     }
     if let (2, 8, Some(&[_, r, _, g, _, b, ..])) = (header.color, header.depth, transparent) {
@@ -198,8 +267,12 @@ fn body(stream: &[u8]) -> Result<&[u8], Error> {
 // more data. There is nothing to compare then.
 fn verify(mut inflate: Inflate, buf: &mut [u8], pos: usize, adler: &Adler) -> Result<(), Error> {
     // Only empty blocks or an end code may follow the last byte.
-    if !inflate.done() && (inflate.run(buf, pos, pos + 1) != Some(pos) || !inflate.done()) {
-        return Ok(());
+    if !inflate.done() {
+        match inflate.run(buf, pos, pos + 1) {
+            Err(Error::TooLarge) => return Err(Error::TooLarge),
+            Ok(end) if end == pos && inflate.done() => {}
+            _ => return Ok(()),
+        }
     }
     match inflate.rest().and_then(|rest| rest.first_chunk::<4>()) {
         Some(sum) if u32::from_be_bytes(*sum) != adler.finish() => Err(Error::Decode("image checksum mismatch")),
@@ -221,21 +294,26 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    fn read<const N: usize, const PALETTE: bool>(&mut self, stream: &[u8], h: usize) -> Result<(), Error> {
+    fn read<const N: usize, const PALETTE: bool>(
+        &mut self,
+        stream: &[u8],
+        h: usize,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
         let row = self.w * N + 1;
         let total = row.checked_mul(h).ok_or(Error::TooLarge)?;
-        self.line = vec![0; if N < 3 { row - 1 } else { 0 }];
-        let size = total.min(WINDOW + GROUP * row + STEP);
+        self.line = budget.buffer(if N < 3 { row - 1 } else { 0 })?;
+        let size = total.min(GROUP.saturating_mul(row).saturating_add(WINDOW + STEP));
         // One more byte lets the final call look for the end code.
-        let mut buf = vec![0; size + 1 + SLACK];
-        let mut inflate = Inflate::new(body(stream)?);
+        let mut buf = budget.buffer(size + 1 + SLACK)?;
+        let mut inflate = Inflate::new(body(stream)?, budget.blocks);
         let mut adler = Adler::new();
         // Rows before `read` are finished, bytes before `pos` are inflated,
         // and `before` bytes have left the buffer.
         let (mut read, mut pos, mut before, mut y) = (0, 0, 0, 0);
         loop {
             let limit = size.min(total - before);
-            let end = inflate.run(&mut buf, pos, limit).ok_or(DEFLATE)?;
+            let end = inflate.run(&mut buf, pos, limit)?;
             let excess = before + end > total;
             let end = end.min(total - before);
             adler.update(&buf[pos..end]);
@@ -567,6 +645,47 @@ mod tests {
             }
         }
         assert!(lenient * 100 < total, "{lenient} of {total}");
+    }
+
+    #[test]
+    fn resource_limits_include_split_data_and_scratch() {
+        for (depth, interlace, line, scratch) in [(8, 0, 4, 4), (16, 1, 8, 12)] {
+            let data = stored(&vec![0; line + 1]);
+            let bytes = file(&[
+                ihdr(1, 1, depth, 6, interlace),
+                chunk(b"IDAT", &data[..2]),
+                chunk(b"IDAT", &[]),
+                chunk(b"IDAT", &data[2..]),
+                chunk(b"IEND", &[]),
+            ]);
+            // Three IDAT slices, a joined stream, RGBA, row scratch and the
+            // inflater's input to the filters (including the filter byte).
+            let memory = inflate::TABLE_BYTES + 3 * size_of::<&[u8]>() + data.len() + 4 + scratch + line + 2 + SLACK;
+            let limits = DecodeLimits {
+                max_pixels: 1,
+                max_input_bytes: bytes.len(),
+                max_idat_chunks: 3,
+                max_memory_bytes: memory,
+                max_deflate_blocks: 2,
+            };
+            assert_eq!(decode_rgba8_with_limits(&bytes, limits).unwrap().pixels, [[0; 4]]);
+            for lower in [
+                DecodeLimits { max_pixels: 0, ..limits },
+                DecodeLimits { max_input_bytes: bytes.len() - 1, ..limits },
+                DecodeLimits { max_idat_chunks: 2, ..limits },
+                DecodeLimits { max_memory_bytes: memory - 1, ..limits },
+                DecodeLimits { max_deflate_blocks: 1, ..limits },
+                DecodeLimits { max_deflate_blocks: 0, ..limits },
+            ] {
+                assert!(matches!(decode_rgba8_with_limits(&bytes, lower), Err(Error::TooLarge)), "{lower:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pixel_limit_alone_cannot_disable_the_heap_limit() {
+        let bytes = file(&[ihdr(65536, 65536, 8, 6, 0), chunk(b"IDAT", &[]), chunk(b"IEND", &[])]);
+        assert!(matches!(decode_rgba8(&bytes, usize::MAX), Err(Error::TooLarge)));
     }
 
     #[test]

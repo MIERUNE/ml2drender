@@ -3,7 +3,7 @@
 
 use super::adler::Adler;
 use super::inflate::{Inflate, SLACK};
-use super::{DEFLATE, FILTER, Header, body, filter, verify};
+use super::{FILTER, Header, body, filter, verify};
 use crate::Error;
 
 // The first column and row of each Adam7 pass, and the steps between pixels.
@@ -18,6 +18,7 @@ pub(super) fn read(
     table: Option<&[[u8; 4]; 256]>,
     key: Option<&[u8]>,
     rgba: &mut [u8],
+    budget: &mut super::Budget,
 ) -> Result<(), Error> {
     let (w, h) = (header.width as usize, header.height as usize);
     let channels = [1, 0, 3, 1, 2, 0, 4][header.color as usize];
@@ -38,9 +39,9 @@ pub(super) fn read(
     if total > isize::MAX as usize - SLACK - 1 {
         return Err(Error::TooLarge);
     }
-    let mut buf = vec![0; total + 1 + SLACK];
-    let mut inflate = Inflate::new(body(stream)?);
-    let end = inflate.run(&mut buf, 0, total).ok_or(DEFLATE)?;
+    let mut buf = budget.buffer(total + 1 + SLACK)?;
+    let mut inflate = Inflate::new(body(stream)?, budget.blocks);
+    let end = inflate.run(&mut buf, 0, total)?;
     if end < total {
         return Err(Error::Decode("not enough image data"));
     }
@@ -51,34 +52,36 @@ pub(super) fn read(
     }
 
     let mut data = &buf[..total];
-    let mut pixels = vec![[0; 4]; if header.interlaced { w } else { 0 }];
+    let mut pixels = budget.buffer(if header.interlaced { w } else { 0 })?;
+    let mut scratch = budget.buffer(row(w).ok_or(Error::TooLarge)?)?;
     for pass in passes {
         let (columns, rows) = size(pass);
         if columns == 0 {
             continue;
         }
         let &[x, y, dx, dy] = pass;
-        let mut line = vec![0; row(columns).ok_or(Error::TooLarge)?];
+        let line = &mut scratch[..row(columns).ok_or(Error::TooLarge)?];
+        line.fill(0);
         for i in 0..rows {
             let (src, rest) = data.split_at(line.len() + 1);
             data = rest;
             match bits.div_ceil(8) {
-                1 => filter::in_place::<1>(src[0], &src[1..], &mut line),
-                2 => filter::in_place::<2>(src[0], &src[1..], &mut line),
-                3 => filter::in_place::<3>(src[0], &src[1..], &mut line),
-                4 => filter::in_place::<4>(src[0], &src[1..], &mut line),
-                6 => filter::in_place::<6>(src[0], &src[1..], &mut line),
-                _ => filter::in_place::<8>(src[0], &src[1..], &mut line),
+                1 => filter::in_place::<1>(src[0], &src[1..], line),
+                2 => filter::in_place::<2>(src[0], &src[1..], line),
+                3 => filter::in_place::<3>(src[0], &src[1..], line),
+                4 => filter::in_place::<4>(src[0], &src[1..], line),
+                6 => filter::in_place::<6>(src[0], &src[1..], line),
+                _ => filter::in_place::<8>(src[0], &src[1..], line),
             }
             .ok_or(FILTER)?;
             let out = &mut rgba.as_chunks_mut::<4>().0[(y + i * dy) * w..][..w];
             if header.interlaced {
-                expand(header, &line, table, key, &mut pixels[..columns]);
+                expand(header, line, table, key, &mut pixels[..columns]);
                 for (o, p) in out[x..].iter_mut().step_by(dx).zip(&pixels) {
                     *o = *p;
                 }
             } else {
-                expand(header, &line, table, key, out);
+                expand(header, line, table, key, out);
             }
         }
     }

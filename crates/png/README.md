@@ -26,6 +26,14 @@ fn main() -> Result<(), ml2d_png::Error> {
 }
 ```
 
+## Tests
+
+From this directory, run `cargo test --locked` for the native suite and
+`node tests/wasm/run.ts` for dimension checks and recovery after allocation
+failures. The latter needs Node.js with TypeScript support and Rust's
+`wasm32-unknown-unknown` target. It enables overflow checks and limits
+WebAssembly memory to 8 MiB.
+
 ## Encoding
 
 * Input is tightly packed, row-major RGBA8 with straight alpha. All four bytes
@@ -244,6 +252,35 @@ processes per platform. Input RGBA bytes were already in memory.
 or not. It expands palettes, grayscale and transparency, and keeps the high byte
 of 16-bit samples. Its second argument bounds the number of output pixels.
 An animated PNG decodes to its static image.
+
+The default limits for a single decode are 32 MiB of input, 4,096 IDAT chunks
+(including empty chunks), 65,536 DEFLATE blocks and 64 MiB of requested heap
+storage. `decode_rgba8(bytes, max_pixels)` uses the supplied pixel count with
+these limits. `decode_rgba8_with_limits` accepts a `DecodeLimits` value whose
+default pixel count is 4,194,304. Large images may require raising more than
+one limit.
+
+```rust
+# #[cfg(feature = "decode")]
+# fn example(bytes: &[u8]) -> Result<ml2d_png::Image, ml2d_png::Error> {
+use ml2d_png::{DecodeLimits, decode_rgba8_with_limits};
+let limits = DecodeLimits {
+    max_pixels: 512 * 512,
+    max_input_bytes: 2 << 20,
+    max_memory_bytes: 8 << 20,
+    ..Default::default()
+};
+decode_rgba8_with_limits(bytes, limits)
+# }
+# fn main() {}
+```
+
+The heap budget counts the RGBA result, row and inflation buffers, IDAT
+references, a joined copy for multi-chunk files and a conservative allowance
+for Huffman tables. It excludes the caller's input, the stack and allocator
+overhead. The host still needs to bound downloads and concurrent work.
+Exceeding a limit or failing a buffer reservation returns `Error::TooLarge`.
+The encoder also returns `Error::TooLarge` on allocation failure.
 
 The decoder is written in safe Rust. The `png` crate is only a development
 dependency, which the tests use as the reference for valid and damaged files.

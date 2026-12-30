@@ -1,4 +1,5 @@
 //! LSB-first VP8L reader and canonical prefix tables (RFC 9649 §3.7.2).
+use super::filled;
 
 pub(super) struct Reader<'a> {
     data: &'a [u8],
@@ -71,11 +72,11 @@ impl Table {
     fn build(input: &mut Reader<'_>, lengths: &[u8]) -> Option<Self> {
         let mut counts = [0usize; 16];
         for &len in lengths {
-            counts[len as usize] += 1;
+            *counts.get_mut(len as usize)? += 1;
         }
         if lengths.len() - counts[0] == 1 {
             let only = lengths.iter().position(|&n| n != 0)?;
-            return Some(Self { mask: 0, entries: vec![(only as u16) << 4] });
+            return Some(Self { mask: 0, entries: filled(1, (only as u16) << 4)? });
         }
         let depth = counts.iter().rposition(|&n| n != 0)?;
         let mut next = [0usize; 16];
@@ -94,7 +95,7 @@ impl Table {
         for i in 2..=depth {
             starts[i] = starts[i - 1] + counts[i - 1];
         }
-        let mut symbols = vec![0u16; lengths.len() - counts[0]];
+        let mut symbols = filled(lengths.len() - counts[0], 0u16)?;
         for (symbol, &len) in lengths.iter().enumerate() {
             if len != 0 {
                 symbols[starts[len as usize]] = (symbol as u16) << 4 | u16::from(len);
@@ -103,7 +104,7 @@ impl Table {
         }
         // Each extra lookahead bit doubles the span covered by shorter
         // codes. Duplicate that half contiguously, then add the new codes.
-        let mut entries = vec![0; size];
+        let mut entries = filled(size, 0)?;
         let mut used = 0;
         for n in 1..=depth {
             let half = 1 << (n - 1);
@@ -127,10 +128,11 @@ impl Table {
                 return None;
             }
             if a == b {
-                return Some(Self { mask: 0, entries: vec![(a as u16) << 4] });
+                return Some(Self { mask: 0, entries: filled(1, (a as u16) << 4)? });
             }
-            let entries = [a.min(b), a.max(b)].map(|s| (s as u16) << 4 | 1);
-            return Some(Self { mask: 1, entries: entries.to_vec() });
+            let mut entries = super::reserved(2)?;
+            entries.extend([a.min(b), a.max(b)].map(|s| (s as u16) << 4 | 1));
+            return Some(Self { mask: 1, entries });
         }
 
         const ORDER: [usize; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -148,7 +150,7 @@ impl Table {
         if limit > alphabet {
             return None;
         }
-        let mut lengths = vec![0; alphabet];
+        let mut lengths = filled(alphabet, 0)?;
         let mut at = 0;
         let mut previous = 8;
         for _ in 0..limit {
@@ -170,5 +172,35 @@ impl Table {
             at += count;
         }
         Self::build(input, &lengths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_invalid_lengths_before_spending_slots() {
+        let mut input = Reader::new(&[]).unwrap();
+        for lengths in [&[0, 0][..], &[1, 1, 1], &[2, 2], &[16], &[255]] {
+            assert!(Table::build(&mut input, lengths).is_none());
+            assert_eq!(input.slots, 1 << 20);
+        }
+    }
+
+    #[test]
+    fn maximum_depth_tables_share_one_budget() {
+        let mut input = Reader::new(&[]).unwrap();
+        let lengths = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15];
+        for _ in 0..32 {
+            let table = Table::build(&mut input, &lengths).unwrap();
+            assert_eq!(table.entries.len(), 1 << 15);
+            assert_eq!(table.lookup(u64::MAX), (15, 15));
+        }
+        assert_eq!(input.slots, 0);
+        assert!(Table::build(&mut input, &[1, 1]).is_none());
+        assert_eq!(input.slots, 0);
+        // A constant symbol needs no full lookup table.
+        assert_eq!(Table::build(&mut input, &[0, 1]).unwrap().lookup(0), (1, 0));
     }
 }

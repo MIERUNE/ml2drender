@@ -5,6 +5,30 @@ use ml2d_webp::{decode_rgba8, encode_rgba8};
 const TERRAIN: &[u8] = include_bytes!("data/dem.webp");
 const PALETTE: &[u8] = include_bytes!("data/palette.webp");
 
+proptest::proptest! {
+    #[test]
+    fn proptests_webp(
+        w in 1u32..=129, h in 1u32..=65,
+        colors in proptest::collection::vec(proptest::prelude::any::<[u8; 4]>(), 1..=64),
+        span in 1usize..=32, predictor in proptest::bool::ANY,
+        cut in proptest::prelude::any::<usize>(),
+    ) {
+        let pixels: Vec<_> = (0..(w * h) as usize).map(|i| colors[(i / span) % colors.len()]).collect();
+        let mut file = Vec::new();
+        let mut params = image_webp::EncoderParams::default();
+        params.use_predictor_transform = predictor;
+        let mut encoder = image_webp::WebPEncoder::new(&mut file);
+        encoder.set_params(params);
+        encoder.encode(pixels.as_flattened(), w, h, image_webp::ColorType::Rgba8).unwrap();
+        for bytes in [file, encode_rgba8(pixels.as_flattened(), w, h).unwrap()] {
+            let image = decode_rgba8(&bytes).unwrap();
+            proptest::prop_assert_eq!((image.width, image.height), (w as usize, h as usize));
+            proptest::prop_assert_eq!(&image.pixels, &pixels);
+            proptest::prop_assert!(decode_rgba8(&bytes[..cut % bytes.len()]).is_none());
+        }
+    }
+}
+
 #[test]
 fn independent_lossless_streams() {
     let tile = decode_rgba8(TERRAIN).unwrap();

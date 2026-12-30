@@ -46,7 +46,7 @@ impl Adler32 {
 #[cfg(feature = "decode")]
 mod decode;
 #[cfg(feature = "decode")]
-pub use decode::{Image, decode_rgba8};
+pub use decode::{DecodeLimits, Image, decode_rgba8, decode_rgba8_with_limits};
 
 #[derive(Debug)]
 pub enum Error {
@@ -67,6 +67,12 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+impl From<std::collections::TryReserveError> for Error {
+    fn from(_: std::collections::TryReserveError) -> Self {
+        Self::TooLarge
+    }
+}
 
 // One complete prefix tree for Up-filtered map pixels. Small positive and
 // negative differences are frequent, as are full 258-byte matches.
@@ -783,7 +789,7 @@ fn row_opaque(row: &[u8]) -> bool {
 /// Encode row-major, straight-alpha RGBA8 including RGB under zero alpha.
 /// Writes an RGB PNG when every pixel is opaque and an RGBA PNG otherwise.
 /// Returns TooLarge when the compressed image does not fit a single IDAT of
-/// 2 GiB.
+/// 2 GiB or allocation fails.
 pub fn encode_rgba8(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
     if !(1..=0x7fffffff).contains(&width)
         || !(1..=0x7fffffff).contains(&height)
@@ -796,11 +802,11 @@ pub fn encode_rgba8(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, E
     let stride = width as usize * 4;
     if row_opaque(&pixels[..stride])
         && (height == 1 || row_opaque(&pixels[pixels.len() - stride..]))
-        && let Some(png) = encode::<3>(pixels, width, height)
+        && let Some(png) = encode::<3>(pixels, width, height)?
     {
         return fits(png);
     }
-    fits(encode::<4>(pixels, width, height).unwrap())
+    fits(encode::<4>(pixels, width, height)?.ok_or(Error::Dimensions)?)
 }
 
 // Chunk lengths have 31 bits. Counting the other chunks too is close enough.
@@ -809,10 +815,11 @@ fn fits(png: Vec<u8>) -> Result<Vec<u8>, Error> {
 }
 
 // None if CH = 3 and a pixel is not opaque.
-fn encode<const CH: usize>(pixels: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+fn encode<const CH: usize>(pixels: &[u8], width: u32, height: u32) -> Result<Option<Vec<u8>>, Error> {
     let w = width as usize;
     let stride = w * 4;
-    let mut png = Vec::with_capacity(pixels.len() / 3 + 1024);
+    let mut png = Vec::new();
+    png.try_reserve_exact(pixels.len() / 3 + 1024)?;
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\0IHDR");
     png.extend_from_slice(&width.to_be_bytes());
     png.extend_from_slice(&height.to_be_bytes());
@@ -824,8 +831,11 @@ fn encode<const CH: usize>(pixels: &[u8], width: u32, height: u32) -> Option<Vec
     let mut s = Sink { out: &mut png, at: deflate_start, carry: 0, shift: 0 };
     s.header();
     let mut cursor = (s.at, s.carry, s.shift);
+    let mut line = Vec::new();
+    line.try_reserve_exact(stride)?;
+    line.resize(stride, 0);
     let mut scratch = Scratch {
-        line: vec![0; stride],
+        line,
         masks: [0; PART / 256],
         #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
         stage: [0; STAGE_MASK + 1 + 16],
@@ -837,11 +847,13 @@ fn encode<const CH: usize>(pixels: &[u8], width: u32, height: u32) -> Option<Vec
         let (at, carry, shift) = cursor;
         let need = at + 6 * w + 32;
         if png.len() < need {
-            png.resize(need + pixels.len().min(16384), 0);
+            let len = need + pixels.len().min(16384);
+            png.try_reserve(len - png.len())?;
+            png.resize(len, 0);
         }
         let mut s = Sink { out: &mut png, at, carry, shift };
         if !s.scanline::<CH>(row, above, &mut scratch, &mut adler, previous_size) {
-            return None;
+            return Ok(None);
         }
         previous_size = s.at - at;
         above = Some(row);
@@ -857,8 +869,10 @@ fn encode<const CH: usize>(pixels: &[u8], width: u32, height: u32) -> Option<Vec
         png.truncate(deflate_start);
         store_rows::<CH>(&mut png, pixels, &mut scratch.line, filtered);
     }
+    // Adler-32, IDAT CRC and IEND.
+    png.try_reserve_exact(20)?;
     png.extend_from_slice(&adler.finish().to_be_bytes());
     finish_chunk(&mut png, 33);
     png.extend_from_slice(b"\0\0\0\0IEND\xaeB\x60\x82");
-    Some(png)
+    Ok(Some(png))
 }

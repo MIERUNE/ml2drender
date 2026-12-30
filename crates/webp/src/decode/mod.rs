@@ -6,6 +6,18 @@ use super::Pixel;
 use huffman::{Reader, Table};
 use transform::Transform;
 
+fn reserved<T>(len: usize) -> Option<Vec<T>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).ok()?;
+    Some(values)
+}
+
+fn filled<T: Clone>(len: usize, value: T) -> Option<Vec<T>> {
+    let mut values = reserved(len)?;
+    values.resize(len, value);
+    Some(values)
+}
+
 /// Straight RGBA8 in row-major order, including RGB beneath transparent pixels.
 #[derive(Debug)]
 pub struct DecodedImage {
@@ -38,8 +50,12 @@ pub fn decode_rgba8(bytes: &[u8]) -> Option<DecodedImage> {
     if dimensions >> 29 != 0 || width * height > 1 << 22 {
         return None;
     }
-    let mut input = Reader::new(&bytes[25..20 + size])?;
-    let mut transforms = Vec::new();
+    lossless(&bytes[25..20 + size], width, height)
+}
+
+fn lossless(bytes: &[u8], width: usize, height: usize) -> Option<DecodedImage> {
+    let mut input = Reader::new(bytes)?;
+    let mut transforms = reserved(4)?;
     let mut seen = 0;
     let mut w = width;
     while input.read(1)? != 0 {
@@ -112,7 +128,10 @@ impl Group {
             distance: Table::parse(input, 40)?,
         };
         if fast {
-            group.fast = (0..1 << FAST_BITS).map(|bits| group.short_code(bits)).collect();
+            group.fast = reserved(1 << FAST_BITS)?;
+            for bits in 0..1 << FAST_BITS {
+                group.fast.push(group.short_code(bits));
+            }
             if group.fast.iter().all(|entry| matches!(entry, Fast::Slow)) {
                 group.fast.clear();
             }
@@ -203,7 +222,7 @@ fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool) -> Option<Vec<P
         if !(1..=11).contains(&cache_bits) {
             return None;
         }
-        cache.resize(1 << cache_bits, [0; 4]);
+        cache = filled(1 << cache_bits, [0; 4])?;
     }
     let group_id = |[r, g, _, _]: Pixel| u16::from_be_bytes([r, g]) as usize;
     let mut count = 1;
@@ -217,17 +236,18 @@ fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool) -> Option<Vec<P
     } else {
         None
     };
-    let groups =
-        (0..count).map(|_| Group::parse(input, cache.len(), w * h >= 4096 * count)).collect::<Option<Vec<_>>>()?;
+    let mut groups = reserved(count)?;
+    for _ in 0..count {
+        groups.push(Group::parse(input, cache.len(), w * h >= 4096 * count)?);
+    }
     // A declared cache may be unused, particularly on noisy images.
     if cache_bits != 0 && !groups.iter().any(|group| group.green.has_cache_codes()) {
         cache_bits = 0;
     }
     let total = w * h;
-    let mut pixels = Vec::new();
     // A fast cache lookup writes two pixels together, even for a single
     // code at the very end. Reserve the extra four bytes up front.
-    pixels.try_reserve_exact(total + usize::from(cache_bits != 0)).ok()?;
+    let mut pixels = reserved(total + usize::from(cache_bits != 0))?;
     while pixels.len() < total {
         let (group, end) = if let Some(grid) = &meta {
             let x = pixels.len() % w;
@@ -339,7 +359,7 @@ mod tests {
         // Two four-pixel blocks per row, large enough to enable fast lookup.
         // The last code of group 0 and first code of group 1 both use bit 1,
         // but only the first is a cache reference.
-        let mut out = Writer::new(8, 1024, false);
+        let mut out = Writer::new(8, 1024, false).unwrap();
         out.put(Bits::new(0, 1)); // no transform
         out.put(Bits::new(3, 5)); // two cache slots
         out.put(Bits::new(1, 4)); // meta image with 4x4 blocks
@@ -365,7 +385,7 @@ mod tests {
         other_channels(&mut out);
         let right = tree(&mut out, &[1024, 3072]);
         other_channels(&mut out);
-        out.allocate(0);
+        out.allocate(0).unwrap();
         for _ in 0..1024 {
             for code in [left[5], left[index], left[index], left[index], right[1], right[0], right[1], right[1]] {
                 out.put(code);

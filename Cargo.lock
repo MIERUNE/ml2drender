@@ -631,6 +631,7 @@ dependencies = [
  "crc32fast",
  "fearless_simd",
  "png",
+ "proptest",
 ]
 
 [[package]]
@@ -646,6 +647,7 @@ name = "ml2d-webp"
 version = "0.0.0"
 dependencies = [
  "image-webp",
+ "proptest",
 ]
 
 [[package]]

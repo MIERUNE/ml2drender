@@ -10,16 +10,21 @@ use bits::{Bits, Data, Writer};
 use prefix::tree;
 use std::hint::select_unpredictable;
 
-/// Errors detected before encoding.
+/// Errors detected during encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// Width or height outside 1..=16384, or a mismatched RGBA8 byte length.
+    /// Invalid width, height or RGBA8 byte length.
     Dimensions,
+    /// An allocation failed or the image exceeds a codec limit.
+    TooLarge,
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("invalid WebP dimensions or RGBA8 length")
+        f.write_str(match self {
+            Self::Dimensions => "invalid WebP dimensions or RGBA8 length",
+            Self::TooLarge => "WebP image exceeds a size or allocation limit",
+        })
     }
 }
 impl std::error::Error for Error {}
@@ -140,12 +145,11 @@ pub fn encode_rgba8(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Err
     let pixels = rgba.as_chunks::<4>().0;
     let capacity = run_capacity(pixels);
     let mut log = Vec::new();
-    let bytes = if capacity != 0 && log.try_reserve_exact(capacity).is_ok() {
+    if capacity != 0 && log.try_reserve_exact(capacity).is_ok() {
         encode::<true>(pixels, width, height, log, capacity)
     } else {
         encode::<false>(pixels, width, height, log, 0)
-    };
-    Ok(bytes)
+    }
 }
 
 // Each saved run takes one word plus a second word for long copies. Bound
@@ -186,7 +190,7 @@ fn encode<const RECORD: bool>(
     height: u32,
     mut log: Vec<u32>,
     capacity: usize,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Error> {
     let bits = cache_bits(pixels.len());
     let mut cache = [0; CACHE_SIZE];
     let mut has_alpha = false;
@@ -244,7 +248,7 @@ fn encode<const RECORD: bool>(
         log = Vec::new();
     }
 
-    let mut out = Writer::new(width, height, has_alpha);
+    let mut out = Writer::new(width, height, has_alpha)?;
     out.put(Bits::new(0b0101, 4)); // Subtract green (type 2), then end of transforms.
     out.put(Bits::new(1 | (u64::from(bits) << 1), 5));
     out.put(Bits::new(0, 1)); // One prefix-code group.
@@ -265,7 +269,7 @@ fn encode<const RECORD: bool>(
     let alpha = tree(&mut out, &alpha);
     // The only distance prefix is 1 (previous pixel). Its tree consumes no data bits.
     prefix::single(&mut out, 1);
-    out.allocate(extra_bits);
+    out.allocate(extra_bits)?;
     let codes = Codes { green, red, blue, alpha };
     if literals_only {
         out.data(|mut data| {
@@ -274,7 +278,7 @@ fn encode<const RECORD: bool>(
             }
             data
         });
-        return out.finish();
+        return Ok(out.finish());
     }
 
     let mut short = [Bits::default(); SHORT];
@@ -303,7 +307,7 @@ fn encode<const RECORD: bool>(
             data
         });
     }
-    out.finish()
+    Ok(out.finish())
 }
 
 // Only the slots in use are part of the alphabet.
@@ -394,9 +398,9 @@ mod tests {
             }
             pixels.resize(pixels.len().next_multiple_of(256), [11, 17, 30, 255]);
             let height = (pixels.len() / 256) as u32;
-            let expected = encode::<false>(&pixels, 256, height, Vec::new(), 0);
+            let expected = encode::<false>(&pixels, 256, height, Vec::new(), 0).unwrap();
             for capacity in 0..=24 {
-                let bytes = encode::<true>(&pixels, 256, height, Vec::with_capacity(capacity), capacity);
+                let bytes = encode::<true>(&pixels, 256, height, Vec::with_capacity(capacity), capacity).unwrap();
                 assert_eq!(expected, bytes, "alpha {alpha}, capacity {capacity}");
             }
         }
@@ -412,7 +416,7 @@ mod tests {
             block[start..start + 17].fill([10, 20, 30, 255]);
         }
         assert!((1..image.len() / 2).contains(&run_capacity(&image)));
-        let expected = encode::<false>(&image, 256, 128, Vec::new(), 0);
+        let expected = encode::<false>(&image, 256, 128, Vec::new(), 0).unwrap();
         assert_eq!(encode_rgba8(image.as_flattened(), 256, 128).unwrap(), expected);
     }
 
