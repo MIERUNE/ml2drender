@@ -136,11 +136,12 @@ pub(crate) fn collect_dirty_rects(
     let order: Vec<usize> = (0..buckets.len()).collect();
     let t = ctx.transform;
     let ss = screen_scale(t, w, h);
+    let which = include.map_or(Which::All, Which::If);
     for is_text in [false, true] {
         if buckets.iter().all(|b| (if is_text { &b.text } else { &b.icon }).is_empty()) {
             continue;
         }
-        let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, include);
+        let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, which);
         for item in &items {
             let bucket = &buckets[item.bucket];
             let symbols = if is_text { &bucket.text } else { &bucket.icon };
@@ -290,6 +291,17 @@ fn sort_items(items: &mut [Item]) {
     items.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
 }
 
+/// Which instances to look at.
+#[derive(Clone, Copy)]
+enum Which<'a> {
+    All,
+    /// Those of a bucket for which this holds.
+    If(&'a dyn Fn(usize, usize) -> bool),
+    /// All that show anything, by bucket and in ascending order.
+    #[cfg(feature = "gpu-prototype")]
+    Listed(&'a [Vec<u32>]),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_pass_items(
     layer: &Layer,
@@ -300,7 +312,7 @@ fn collect_pass_items(
     placements: &[Vec<InstancePlacement>],
     order: &[usize],
     is_text: bool,
-    include: Option<&dyn Fn(usize, usize) -> bool>,
+    which: Which,
 ) -> (Vec<Item>, bool) {
     let t = ctx.transform;
     let prefix = if is_text { "text" } else { "icon" };
@@ -354,13 +366,18 @@ fn collect_pass_items(
         let text_size = &bucket.text_size;
         // Keep only visible owners. One-based indices leave zero for a hidden symbol.
         let mut owner = vec![0usize; symbols.len()];
-        for (ii, inst) in bucket.instances.iter().enumerate() {
-            if let Some(include) = include
+        let (listed, all) = match which {
+            #[cfg(feature = "gpu-prototype")]
+            Which::Listed(shown) => (Some(shown[bi].iter().map(|&i| i as usize).collect::<Vec<_>>()), 0..0),
+            _ => (None, 0..bucket.instances.len()),
+        };
+        for ii in listed.iter().flatten().copied().chain(all) {
+            if let Which::If(include) = which
                 && !include(bi, ii)
             {
                 continue;
             }
-            let p = &placements[bi][ii];
+            let (inst, p) = (&bucket.instances[ii], &placements[bi][ii]);
             let horizontal_hidden = p.orientation == Some(WritingMode::Vertical);
             let vertical_hidden = matches!(p.orientation, Some(WritingMode::Horizontal | WritingMode::HorizontalOnly));
             if is_text {
@@ -393,8 +410,22 @@ fn collect_pass_items(
                 }
             }
         }
+        // In the order of the symbols, those of the listed instances.
+        let listed: Option<Vec<usize>> = listed.map(|instances: Vec<usize>| {
+            let symbols = |ii: usize| {
+                let inst = &bucket.instances[ii];
+                let [a, b, c] = if is_text { inst.text } else { [inst.icon, None, None] };
+                [a, b, c, if is_text { inst.vertical_text } else { inst.vertical_icon }].into_iter().flatten()
+            };
+            let mut listed: Vec<usize> = instances.into_iter().flat_map(symbols).collect();
+            listed.sort_unstable();
+            listed.dedup();
+            listed
+        });
+        let all = if listed.is_some() { 0..0 } else { 0..symbols.len() };
+        let in_order = || listed.iter().flatten().copied().chain(all.clone());
         if !along_line {
-            items.reserve(owner.iter().filter(|&&o| o != 0).count());
+            items.reserve(in_order().filter(|&si| owner[si] != 0).count());
         }
         // `updateLineLabels`: in symbol order, a horizontal label too steep for its line hands
         // over to the vertical one that follows it.
@@ -405,7 +436,8 @@ fn collect_pass_items(
             // Cull anchors against the placement view, even when the framebuffer
             // omits its margin. A long label can still reach into the output.
             let buf = 256.0 / t.pixel_ratio + placement_margin;
-            for (si, sym) in symbols.iter().enumerate() {
+            for si in in_order() {
+                let sym = &symbols[si];
                 let visible = owner[si] != 0;
                 if !visible || (sym.writing_mode == WritingMode::Vertical && !use_vertical) {
                     continue;
@@ -432,7 +464,7 @@ fn collect_pass_items(
             }
         }
         let sorted = bucket.sort_features_by_y.then(|| super::placement::sorted_symbol_indexes(bucket, map_angle));
-        let natural = if sorted.is_some() { 0..0 } else { 0..symbols.len() };
+        let natural = sorted.is_none().then(in_order).into_iter().flatten();
         let ordered = sorted.iter().flat_map(|order| order.iter()).flat_map(|&ii| {
             let inst = &bucket.instances[ii];
             let indices = if is_text {
@@ -692,7 +724,7 @@ fn draw_pass(
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
     let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
     let (items, sort_by_key) =
-        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, None);
+        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, Which::All);
 
     #[cfg(feature = "scene-capture")]
     if is_text && let Some(scene) = scene {

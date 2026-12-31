@@ -436,10 +436,11 @@ const tests = {
   },
 
   /** Milliseconds of each stage of a change of labels, and what it uploads. Means of all changes. */
-  async labelStages(count: number, kind: LabelKind, repeats: number) {
+  async labelStages(count: number, kind: LabelKind, repeats: number, wide = false) {
+    const at = (dx = 0) => ({ ...view(dx), ...(wide ? { width: 1440, height: 900 } : {}) });
     // The label that changes comes first, so that it always finds room.
     const layout = kind === 'move' || kind === 'rename' ? { 'symbol-sort-key': ['min', ['id'], 2] } : {};
-    const core = new Core(wasm, labelStyle(points(count), layout), view()).supply();
+    const core = new Core(wasm, labelStyle(points(count), layout), at()).supply();
     const executor = await gpu();
     const start = performance.now();
     executor.change(core, () => {});
@@ -450,9 +451,9 @@ const tests = {
       core.edit([{ type: 'update-geojson', id: 'points', upsert: [label(1, 250 + i % 2 * 3, 260, name)], remove: [] }]);
     const change = {
       still: () => {},
-      pan: (i: number) => core.setView(view(i)),
-      drag: (i: number) => core.setView(view(i * 7)),
-      zoom: (i: number) => core.setView({ ...view(), zoom: 12 + i * 0.01 }),
+      pan: (i: number) => core.setView(at(i)),
+      drag: (i: number) => core.setView(at(i * 7)),
+      zoom: (i: number) => core.setView({ ...at(), zoom: 12 + i * 0.01 }),
       move: (i: number) => point(i),
       rename: (i: number) => point(0, `No ${i % 9 + 1}`),
       color: (i: number) => paint('text-color', ['match', ['get', 'kind'], 0, i % 2 ? '#a00' : '#b00', 1, '#070', '#00a']),

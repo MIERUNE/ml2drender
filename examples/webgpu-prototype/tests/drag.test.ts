@@ -265,6 +265,9 @@ test('stages of a change of labels', async t => {
       t.diagnostic(`${count} ${kind}: ${JSON.stringify(stages)}`);
     }
   }
+  for (const kind of ['still', 'drag', 'zoom', 'move'] as const) {
+    t.diagnostic(`100000 ${kind} in 1440 × 900: ${JSON.stringify(await run('labelStages', 100_000, kind, 21, true))}`);
+  }
 });
 
 test('stages of a change of circles', async t => {

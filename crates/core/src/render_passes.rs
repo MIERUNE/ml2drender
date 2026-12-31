@@ -19,6 +19,14 @@ pub(crate) struct LastPlacement {
     inputs: symbol::placement::Inputs,
     placements: Rc<Vec<Vec<Vec<symbol::placement::InstancePlacement>>>>,
     queries: Option<Rc<Vec<Vec<symbol::placement::QueryBoxes>>>>,
+    shown: Rc<Vec<symbol::placement::Shown>>,
+}
+
+#[cfg(all(test, feature = "gpu-prototype"))]
+impl LastPlacement {
+    pub(crate) fn instances(&self) -> usize {
+        self.placements.iter().flatten().map(Vec::len).sum()
+    }
 }
 
 impl Renderer {
@@ -250,19 +258,43 @@ impl Renderer {
         {
             #[cfg(test)]
             crate::cache_profile::record(|c| c.reused_placements += 1);
-            let (placements, queries) = (Rc::clone(&last.placements), last.queries.clone());
+            let (placements, queries, shown) =
+                (Rc::clone(&last.placements), last.queries.clone(), Rc::clone(&last.shown));
             if remember {
                 self.last_placement.replace(Some(last));
             }
-            return symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug: Vec::new(), queries };
+            return symbol::fade::Placed {
+                layers: symbol_layers,
+                leaders,
+                placements,
+                debug: Vec::new(),
+                queries,
+                shown,
+            };
         }
         let mut queries: Vec<_> = if self.queries_enabled {
             symbol_layers.iter().map(|(_, b)| vec![Vec::new(); b.len()]).collect()
         } else {
             Vec::new()
         };
-        let (placements, debug) =
-            symbol::placement::place(ctx, &placement_input, &inputs, &mut self.collision.borrow_mut(), &mut queries);
+        let symbol::placement::Outcome { placements, debug, shown } = symbol::placement::place(
+            ctx,
+            &placement_input,
+            &inputs,
+            &mut self.collision.borrow_mut(),
+            &mut queries,
+            plain && self.keep_buckets,
+        );
+        #[cfg(test)]
+        if plain && self.keep_buckets {
+            // Leaving labels out must not change anything.
+            let work = crate::cache_profile::WORK.get();
+            let mut all: Vec<_> = queries.iter().map(|b| vec![Vec::new(); b.len()]).collect();
+            let complete = symbol::placement::place(ctx, &placement_input, &inputs, &mut None, &mut all, false);
+            crate::cache_profile::WORK.set(work);
+            assert!(complete.placements == placements && complete.shown == shown && all == queries);
+        }
+        let shown = Rc::new(shown);
         #[cfg(feature = "label-reports")]
         self.report_labels(ctx, frame, &symbol_layers, &leaders, &placements);
         // The draw pass only reads the placements. In low-memory mode let
@@ -273,10 +305,10 @@ impl Renderer {
         let queries = self.queries_enabled.then(|| Rc::new(queries));
         let placements = Rc::new(placements);
         if remember && plain && self.keep_buckets {
-            let (placements, queries) = (Rc::clone(&placements), queries.clone());
-            self.last_placement.replace(Some(LastPlacement { inputs, placements, queries }));
+            let (placements, queries, shown) = (Rc::clone(&placements), queries.clone(), Rc::clone(&shown));
+            self.last_placement.replace(Some(LastPlacement { inputs, placements, queries, shown }));
         }
-        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries }
+        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries, shown }
     }
 
     /// Whether the glyphs of all labels were looked up since the last change of their text.

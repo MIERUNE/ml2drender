@@ -423,7 +423,8 @@ impl Renderer {
                     if placed.debug.get(group).is_some_and(|debug| debug.iter().any(|d| !d.is_empty())) {
                         return unsupported("collision boxes");
                     }
-                    let (buckets, places) = (&placed.layers[group].1, &placed.placements[group]);
+                    let buckets = &placed.layers[group].1;
+                    let places = (&placed.placements[group][..], &placed.shown[group]);
                     let labels = gpu_labels(layer, &ctx, (w, h), buckets, places, &mut meshes.sheet)?;
                     tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l))));
                     if let (Some(index), Some((name, src))) =

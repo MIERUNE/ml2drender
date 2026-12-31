@@ -62,7 +62,7 @@ impl SymbolBucket {
             }
         }
         let mut moved = false;
-        for (old, mut new) in self.instances[instances].iter_mut().zip(part.instances) {
+        for (old, mut new) in self.instances[instances.clone()].iter_mut().zip(part.instances) {
             let shift = |index: &mut Option<usize>, by: usize| *index = index.map(|i| i + by);
             new.text.iter_mut().for_each(|i| shift(i, text.start));
             shift(&mut new.vertical_text, text.start);
@@ -74,6 +74,9 @@ impl SymbolBucket {
         }
         if moved {
             self.viewport_order.take();
+        }
+        if let Some(spots) = self.spots.get_mut() {
+            spots.update(instances.start, &self.instances[instances]);
         }
         self.features[fi] = feature;
         self.demands[fi] = new;

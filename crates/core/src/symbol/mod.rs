@@ -11,6 +11,7 @@ pub mod glyphs;
 mod ideographs;
 pub mod layout;
 mod line_breaks;
+mod nearby;
 #[cfg(feature = "font-faces")]
 pub(crate) mod opentype;
 pub mod placement;

@@ -228,7 +228,24 @@ A frame now uses the last placement again if nothing that placement reads has ch
 | Pan by a pixel | before | 2.3–2.7 | 2.8–3.3 |
 | | after | 2.3–2.7 | 2.8–3.2 |
 
-Among 2,000 points, a color took 0.19–0.20 ms before and 0.16–0.17 ms after. Listing the visible glyphs still reads every label of the tiles.
+Among 2,000 points, a color took 0.19–0.20 ms before and 0.16–0.17 ms after. At that commit, listing the visible glyphs still read every label of the tiles.
+
+### Labels far from the view
+
+The tiles of a view hold many labels that cannot show. A label finds room only if one of its boxes reaches within 100 pixels of the view, and one that finds none takes no room from others. Each tile therefore keeps a small table with the anchors of its labels and the greatest distance of a box from its anchor, and placement leaves out what lies farther away. An edited point updates its entry. Labels that always show, follow a line or lie on a globe are still placed one by one, and so are those of single renders and tile images. Placement also lists the labels that show, so that preparing their glyphs reads only those. Tests repeat every such placement with all labels and compare the results.
+
+Milliseconds in Chrome to apply a change among 100,000 points and prepare its frame, before (`3dffae29`) and after, in two alternating runs of 31 changes each. The larger view has about twice as many labels in its tiles. To repeat it, build the Wasm module of each commit and run `node --test --test-name-pattern='stages of a change of labels' tests/drag.test.ts` with each.
+
+| Change | 512 × 512, before | after | 1440 × 900, before | after |
+| --- | ---: | ---: | ---: | ---: |
+| Nothing | 0.5 | 0.3 | 1.5–1.8 | 0.7–0.8 |
+| A color of a `match` | 0.5–0.6 | 0.3 | 2.1–2.2 | 0.6–0.8 |
+| Move a point | 2.2–2.4 | 1.5–1.6 | 5.9–6.3 | 4.3–4.4 |
+| Pan by a pixel | 2.1–2.3 | 1.6–1.8 | 5.9–6.4 | 4.6–4.8 |
+| Pan by 7 pixels | 2.3–2.4 | 1.6 | 5.8–6.2 | 4.7–4.8 |
+| Zoom | 2.1–2.5 | 1.4 | 5.8–6.2 | 4.4 |
+
+The uploads are the same. With 2,000 points the difference is within the noise, at 0.2–0.3 ms. Drawing on the CPU differs little, because it still searches all labels for those that show. In the smaller view, 43% of the labels in the tiles are near enough to be placed, and in one like the larger view 52%. Most of them collide with others, and testing them is what remains.
 
 ### Interpolated colors with ml-style-vm 0.2.4
 
@@ -331,7 +348,7 @@ Part of the gain after a pan, a zoom or a new radius is that the hits now [wait 
 | **Retained buffers and prepared frames conflict.** Uploading early would redraw the old frame with new geometry while its hits stayed old. | Uploads wait until presentation. | Keep this rule in the session contract. Measure the cost of a large first upload. |
 | **Triangles are built on demand behind `RefCell`, with `usize` indices and `f64` points relative to each polygon.** | Converts the changed features to `f32` positions and `u32` indices. | Leave the CPU format alone. |
 | **Paint is evaluated while drawing.** | Keeps evaluated colors until the paint plan, or a zoom or state that it reads, changes. | Share this rule with the other layer types. |
-| **A pan, a zoom or a moved label places all labels again.** | Uses the last placement again when nothing that it reads changed, and compares the labels that found room with those of the last frame, so that little is sent. A paint edit keeps the layout, and an edited point replaces only its own labels. | Leave out labels far from the view, or place again only around what moved. |
+| **A pan, a zoom or a moved label places all labels again.** | Uses the last placement again when nothing that it reads changed, and compares the labels that found room with those of the last frame, so that little is sent. A paint edit keeps the layout, and an edited point replaces only its own labels. Labels far from the view are left out. | Place again only around what moved. |
 | **Glyphs and icons have no identity beyond their address.** | Holds each one that it sent, and shares quads by their content. | Give the glyph store and the sprite a number for each image. |
 | **Thin lines have their own method on the CPU,** which differs from their triangles at some pixels of translucent open lines. | Compared with the triangles of the CPU. | Find the cause before comparing real styles. |
 | **Tile clipping is a pixel mask.** | Uses scissor rectangles, so a rotated view is unsupported. | Add a stencil or clip in the shader. |

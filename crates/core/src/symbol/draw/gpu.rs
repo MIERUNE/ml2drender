@@ -157,7 +157,7 @@ pub(crate) fn gpu_labels(
     ctx: &Ctx,
     (w, h): (usize, usize),
     buckets: &[Rc<SymbolBucket>],
-    placements: &[Vec<InstancePlacement>],
+    (placements, shown): (&[Vec<InstancePlacement>], &crate::symbol::placement::Shown),
     sheet: &mut Sheet,
 ) -> Result<Vec<TileLabels>, Error> {
     let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what}")));
@@ -176,7 +176,14 @@ pub(crate) fn gpu_labels(
             continue;
         }
         let pitch = if is_text { &res.text_pitch_alignment } else { &res.icon_pitch_alignment };
-        let (items, sorted) = collect_pass_items(layer, ctx, 0., &res, buckets, placements, &order, is_text, None);
+        let which = Which::Listed(shown);
+        let (items, sorted) = collect_pass_items(layer, ctx, 0., &res, buckets, placements, &order, is_text, which);
+        #[cfg(test)]
+        {
+            let (all, _) = collect_pass_items(layer, ctx, 0., &res, buckets, placements, &order, is_text, Which::All);
+            let which = |items: &[Item]| items.iter().map(|i| (i.bucket, i.symbol)).collect::<Vec<_>>();
+            assert_eq!(which(&items), which(&all), "the list of labels that show");
+        }
         if items.is_empty() {
             continue;
         }

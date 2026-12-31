@@ -573,13 +573,15 @@ impl Renderer {
                 Vec::new()
             };
             let inputs = symbol::placement::Inputs::new(&ctx, &placement_input, tiled);
-            let (mut new_placements, _) = symbol::placement::place(
+            let mut new_placements = symbol::placement::place(
                 &ctx,
                 &placement_input,
                 &inputs,
                 &mut self.collision.borrow_mut(),
                 &mut queries,
-            );
+                false,
+            )
+            .placements;
             for (k, &si) in dirty_groups.iter().enumerate() {
                 Rc::make_mut(&mut rf.placed.placements)[si] = std::mem::take(&mut new_placements[k]);
                 if self.queries_enabled
@@ -612,13 +614,15 @@ impl Renderer {
                 Vec::new()
             };
             let inputs = symbol::placement::Inputs::new(&ctx, &placement_input, tiled);
-            let (new_placements, _) = symbol::placement::place(
+            let new_placements = symbol::placement::place(
                 &ctx,
                 &placement_input,
                 &inputs,
                 &mut self.collision.borrow_mut(),
                 &mut new_queries,
-            );
+                false,
+            )
+            .placements;
             for &si in &dirty_groups {
                 let layer = &self.style.layers[rf.placed.layers[si].0];
                 if !symbol::draw::collect_dirty_rects(

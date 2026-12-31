@@ -397,6 +397,8 @@ pub struct SymbolBucket {
     // Anchors and feature indices are immutable after layout. Retain just the
     // last bearing, shared by placement, both draw passes and hit testing.
     pub(in crate::symbol) viewport_order: std::cell::RefCell<Option<(u64, Rc<[usize]>)>>,
+    /// Made by the first placement that can skip labels.
+    pub(crate) spots: std::cell::OnceCell<crate::symbol::nearby::Spots>,
     /// `text-writing-mode` (point placement) includes vertical.
     pub allow_vertical_placement: bool,
     /// `text-writing-mode` in order (point placement).

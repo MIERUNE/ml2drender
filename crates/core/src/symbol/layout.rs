@@ -390,6 +390,7 @@ impl ZoomLayout<'_> {
             tile_pixel_ratio: EXTENT / (512.0 * overscaling(&tile)),
             can_overlap: self.can_overlap,
             viewport_order: Default::default(),
+            spots: Default::default(),
             sort_features_by_y: by_y && self.can_overlap,
             allow_vertical_placement: self.vertical,
             writing_modes: self.writing_modes,

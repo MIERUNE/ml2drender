@@ -580,22 +580,35 @@ type OwnedTiles = crate::hash::HashSet<(u8, i32, u32, u32)>;
 /// Accepted collision geometry in CSS pixels relative to the camera center.
 pub type QueryBoxes = Vec<(usize, QueryBox)>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QueryBox {
     pub bounds: [f64; 4],
     pub circle: bool,
 }
 
-/// Place all symbol layers (top-most first). Returns, per layer and bucket, the placement of
-/// each instance and (when any layer enables `debug`) its collision debug geometry.
-#[allow(clippy::type_complexity)]
+/// What placement decided, by layer and bucket.
+pub(crate) struct Outcome {
+    /// Of each instance.
+    pub(crate) placements: Vec<Vec<Vec<InstancePlacement>>>,
+    /// Of each instance, when any layer enables `debug`.
+    pub(crate) debug: Vec<Vec<Vec<Option<CollisionDebug>>>>,
+    pub(crate) shown: Vec<Shown>,
+}
+
+/// By bucket, the instances that show their text or icon, in ascending order.
+pub(crate) type Shown = Vec<Vec<u32>>;
+
+/// Place all symbol layers (top-most first). `near_only` leaves out labels that are too far from the
+/// view to find room or to take it from others. The outcome is the same, but a table of their
+/// places stays with each bucket, and neither debug geometry nor reports mention them.
 pub(crate) fn place(
     ctx: &Ctx,
     layers: &[LayerBuckets],
     inputs: &Inputs,
     scratch: &mut Option<CollisionIndex>,
     queries: &mut [Vec<QueryBoxes>],
-) -> (Vec<Vec<Vec<InstancePlacement>>>, Vec<Vec<Vec<Option<CollisionDebug>>>>) {
+    near_only: bool,
+) -> Outcome {
     let t = ctx.transform;
     let tiled = inputs.tiled;
     let padding = viewport_padding(tiled);
@@ -605,6 +618,7 @@ pub(crate) fn place(
         .iter()
         .map(|l| l.buckets.iter().map(|b| vec![InstancePlacement::default(); b.instances.len()]).collect())
         .collect();
+    let mut shown: Vec<Shown> = layers.iter().map(|l| vec![Vec::new(); l.buckets.len()]).collect();
     let mut debug_out: Vec<Vec<Vec<Option<CollisionDebug>>>> =
         if layers.iter().any(|l| l.debug) {
             layers
@@ -758,6 +772,9 @@ pub(crate) fn place(
                 continue;
             }
             done[li][bi][i] = true;
+            if placed {
+                shown[li][bi].push(i as u32);
+            }
         }
         ts.populate = false;
     }
@@ -765,13 +782,19 @@ pub(crate) fn place(
         let Some((_, parts)) = &plans[li] else { continue };
         for &(_, bi, start, end) in parts {
             let p = placers.entry((li, bi)).or_insert_with(|| placer(li, bi));
+            let near = if near_only { p.near() } else { None };
             for i in p.order(start, end) {
+                if near.is_some_and(|(spots, area)| spots.outside(i, area)) {
+                    continue;
+                }
                 if !tiled || !done[li][bi][i] {
                     let debug_slot = debug_out.get_mut(li).and_then(|l| l.get_mut(bi)).map(|b| &mut b[i]);
                     let query = queries.get_mut(li).map(|b| &mut b[bi]);
                     #[cfg(feature = "label-reports")]
                     index.begin((li, bi, i));
-                    p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, query, tile.as_ref());
+                    if p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, query, tile.as_ref()) {
+                        shown[li][bi].push(i as u32);
+                    }
                 }
             }
         }
@@ -779,9 +802,11 @@ pub(crate) fn place(
     for (li, bi, i) in hidden {
         let placed = &mut out[li][bi][i];
         (placed.text, placed.icon) = (false, false);
+        shown[li][bi].retain(|&s| s as usize != i);
     }
+    shown.iter_mut().flatten().for_each(|s| s.sort_unstable());
     *scratch = Some(index);
-    (out, debug_out)
+    Outcome { placements: out, debug: debug_out, shown }
 }
 
 /// A point label in a tile view, in the order of the second pass.
@@ -983,8 +1008,33 @@ impl<'a> BucketPlacer<'a> {
             tiled,
             viewport_y: (res.z_order == "viewport-y").then(std::cell::OnceCell::new),
             proj: TileProjection::new(ctx, &bucket.tile, viewport_padding(tiled)),
-            has_variable_anchors: bucket.instances.iter().any(|i| !i.anchor_offsets.is_empty()),
+            // Only read in these cases.
+            has_variable_anchors: (tiled || settings.debug)
+                && bucket.instances.iter().any(|i| !i.anchor_offsets.is_empty()),
         }
+    }
+
+    /// Where an anchor must be, in tile units, for its label to reach the collision grid. `None` if
+    /// labels outside it matter too.
+    fn near(&self) -> Option<(&'a super::nearby::Spots, [f32; 4])> {
+        let (t, set) = (self.ctx.transform, self.settings);
+        // A label that always shows is drawn wherever it is.
+        if self.tiled || set.debug || set.always_show_text || set.always_show_icon || t.warp().is_some() {
+            return None;
+        }
+        let (proj, spots) = (&self.proj, self.bucket.spots());
+        let ([x1, y1], [x2, y2]) = ([-proj.padding; 2], [t.width + proj.padding, t.height + proj.padding]);
+        let corners = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]].map(|p| {
+            let w = t.screen_to_world(p.map(|v| v * t.pixel_ratio));
+            [0, 1].map(|k| (w[k] - proj.origin[k]) / proj.scale)
+        });
+        let b = bounds(corners);
+        // Two pixels more than needed, for rounding.
+        let reach = (spots.reach() * set.text_params.text_pixel_ratio + 2.) / proj.scale;
+        let [a, c] = [set.text_params.translation, set.icon_params.translation];
+        let low = [0, 1].map(|k| (b[k] - reach - a[k].max(c[k])) as f32);
+        let high = [0, 1].map(|k| (b[k + 2] + reach - a[k].min(c[k])) as f32);
+        Some((spots, [low[0], low[1], high[0], high[1]]))
     }
 
     /// Instances of the part `start..end` in placement order.
@@ -1693,6 +1743,7 @@ mod tests {
             tile_pixel_ratio: 1.,
             can_overlap: false,
             viewport_order: Default::default(),
+            spots: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: &[],
@@ -1786,7 +1837,8 @@ mod tests {
         let mut queries = [vec![vec![]]];
         let debug_lb = [debug_lb];
         let inputs = Inputs::new(&ctx, &debug_lb, false);
-        let (placements, debug_out) = place(&ctx, &debug_lb, &inputs, &mut None, &mut queries);
+        let Outcome { placements, debug: debug_out, .. } =
+            place(&ctx, &debug_lb, &inputs, &mut None, &mut queries, false);
         assert!(queries[0][0].is_empty());
         assert!(!placements[0][0][0].text && !placements[0][0][0].icon);
         let debug = debug_out[0][0][0].as_ref().expect("debug entry recorded");
@@ -1824,6 +1876,7 @@ mod tests {
             tile_pixel_ratio: EXTENT / 512.0,
             can_overlap: false,
             viewport_order: Default::default(),
+            spots: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: &[],

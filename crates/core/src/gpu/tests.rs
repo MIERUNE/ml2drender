@@ -931,6 +931,53 @@ fn an_unchanged_placement_is_used_again() {
     assert!(!reused(&mut scene), "a new layout");
 }
 
+/// Tests compare each placement with one of all labels, and each list of shown labels with a search.
+#[test]
+fn labels_far_from_the_view_are_left_out() {
+    let layout = [
+        json!({}),
+        json!({"text-offset":[0,14],"text-padding":9}),
+        json!({"text-variable-anchor":["top","left","bottom"],"text-radial-offset":12}),
+        json!({"text-rotation-alignment":"map","text-rotate":["*",10,["get","kind"]],"icon-rotation-alignment":"map"}),
+        json!({"text-writing-mode":["vertical","horizontal"],"symbol-z-order":"viewport-y"}),
+        json!({"symbol-sort-key":["%",["get","key"],7],"text-size":30}),
+    ];
+    for (layout, all) in layout.into_iter().map(|l| (l, false)).chain([
+        // Labels that always show keep their place in the buffers.
+        (json!({"text-allow-overlap":true}), true),
+        (json!({"icon-allow-overlap":true,"text-optional":true}), true),
+    ]) {
+        let mut layers = vec![labels().remove(1)];
+        layers[0]["filter"] = json!(["==", ["geometry-type"], "Point"]);
+        layers[0]["layout"].as_object_mut().unwrap().extend(layout.as_object().unwrap().clone());
+        layers[0]["paint"]["text-translate"] = json!([40, -30]);
+        let points: Vec<J> =
+            (0..2500).map(|i| point(i, [(i % 50) as f64 * 0.002 - 0.01, (i / 50) as f64 * 0.002 - 0.01])).collect();
+        // Most of a tile of the source lies outside the view.
+        let close = View { zoom: 12.9, width: 200, height: 160, ..view() };
+        let mut r = renderer(&points, &layers, close);
+        r.enable_feature_queries();
+        r.gpu_frame().unwrap();
+        let mut replaced = 0;
+        for step in 0..12 {
+            let x = 0.044 + step as f64 * 0.0041;
+            let bearing = if step % 3 == 2 { 35. } else { 0. };
+            r.set_view(View { center: [x, 0.044], zoom: 12.9 - step as f64 * 0.05, bearing, ..close });
+            // A label moves into the view from the far corner of its tile.
+            r.update_geojson("s", &[point(357 + step, [x.min(0.08), 0.0443])], &[]).unwrap();
+            crate::cache_profile::WORK.take();
+            r.gpu_frame().unwrap();
+            let work = crate::cache_profile::WORK.take();
+            let attempts = work.placement_attempts;
+            replaced += work.patches;
+            let placed = r.last_placement.borrow();
+            let total: usize = placed.as_ref().unwrap().instances();
+            assert!(attempts > 0 && (attempts < total || all), "{attempts} of {total} for {layout}");
+        }
+        assert!(replaced > 0, "no label was replaced in its tile for {layout}");
+    }
+}
+
 #[test]
 fn labels_of_all_kinds_match_a_new_renderer() {
     for (layout, paint) in [
