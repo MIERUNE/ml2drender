@@ -625,7 +625,9 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     }
 
     // Pad the height/AO buffer so buildings just outside the tile/clip cast AO and shadows seamlessly in.
-    let ao_pad = ao_radius_px.ceil() as usize;
+    // Cap the border before adding it to window coordinates. The radius
+    // itself still controls the falloff, even when it exceeds usize::MAX.
+    let ao_pad = (ao_radius_px.ceil() as usize).min(MAX_PAD_PX);
     let shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4 && max_height_m > 0.0;
     let shadow_reach =
         if shadows { ((f64::from(max_height_m) / m_per_px) * light.tan_polar).ceil() as usize } else { 0 };
@@ -643,21 +645,29 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let origin_x = cx0 as f64 - pad_l as f64;
     let origin_y = cy0 as f64 - pad_t as f64;
 
-    // Heights and AO emitters outside the view can affect the image. Materials,
-    // normals and subpixel masks only need one extra pixel for silhouette sampling.
+    // Heights outside the view can cast shadows in. AO emitters only matter
+    // within `ao_pad` of `window`, while materials, normals and subpixel masks
+    // only need the one-pixel silhouette border around the clip.
     let window = RoofWindow {
         x0: pad_l.saturating_sub(1),
         y0: pad_t.saturating_sub(1),
         x1: (pad_l + cw + 1).min(bw),
         y1: (pad_t + ch + 1).min(bh),
     };
+    let ao_win = RoofWindow {
+        x0: window.x0.saturating_sub(ao_pad),
+        y0: window.y0.saturating_sub(ao_pad),
+        x1: (window.x1 + ao_pad).min(bw),
+        y1: (window.y1 + ao_pad).min(bh),
+    };
     let visible = window.width() * (window.y1 - window.y0);
+    let ao_n = ao_win.width() * (ao_win.y1 - ao_win.y0);
     let n = bw * bh;
     let mut height_buf = vec![-1.0f32; n];
     let mut columns = (shadows && any_elevated).then(|| ShadowColumns::new(n));
     // Keep the strongest ground occlusion per pixel. Short walls and raised bases
     // contribute less as the clearance approaches the occlusion radius.
-    let mut ao_emitter = if ao_radius_px > 0.0 { vec![0.0f32; n] } else { Vec::new() };
+    let mut ao_emitter = if ao_radius_px > 0.0 { vec![0.0f32; ao_n] } else { Vec::new() };
     let flat = shapes.iter().all(|s| s.height <= s.eaves + 1e-4);
     let mut normal_buf = if flat { Vec::new() } else { vec![[0.0f32, 0.0, 1.0]; visible] };
     let mut roof_ids = vec![0u32; visible];
@@ -689,6 +699,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             &shapes,
             &faces[shape.faces.clone()],
             window,
+            ao_win,
             ao_strength,
             m_per_px,
             (origin_x, origin_y, bw, bh),
@@ -703,10 +714,14 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     }
 
     // 2. Release the roof geometry before computing ground ambient occlusion.
+    // Solve AO only on `ao_win` and crop to `window` before allocating shadow buffers.
     drop(shapes);
     drop(faces);
     let ao_buf = if strengths.peak > 0.0 {
-        compute_ground_ao(ao_emitter, bw, bh, ao_radius_px, strengths)
+        let ao_w = ao_win.width();
+        let ao_h = ao_win.y1 - ao_win.y0;
+        let full = compute_ground_ao(ao_emitter, ao_w, ao_h, ao_radius_px, strengths);
+        crop_window(full, ao_win, window)
     } else {
         drop(ao_emitter);
         Vec::new()
@@ -723,6 +738,8 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     } else {
         Vec::new()
     };
+    // Stage 4 only checks whether a pixel center hit a roof (`coverage & 0x10 != 0`).
+    drop(height_buf);
 
     // 4. Composite ground shadows/AO and shaded roofs once onto target.px inside `target.clip`.
     #[cfg(simd)]
@@ -731,7 +748,6 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         target,
         &light,
         &paints,
-        &height_buf,
         &coverage,
         &roof_ids,
         &normal_buf,
@@ -749,7 +765,6 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         target,
         &light,
         &paints,
-        &height_buf,
         &coverage,
         &roof_ids,
         &normal_buf,
@@ -771,7 +786,6 @@ fn composite_rows<S: fearless_simd::Simd>(
     target: &mut Target,
     light: &LightParams,
     paints: &[RoofPaint],
-    height_buf: &[f32],
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
@@ -804,7 +818,7 @@ fn composite_rows<S: fearless_simd::Simd>(
                 if masks == [0; 4] && visible() {
                     let dst = &mut target.px[t_idx..t_idx + 4];
                     let shadows = shadow_buf.get(b_idx..b_idx + 4);
-                    let ao = ao_buf.get(b_idx..b_idx + 4);
+                    let ao = ao_buf.get(v_idx..v_idx + 4);
                     shade_ground4(simd, light, dst, shadows, ao);
                     x += 4;
                     continue;
@@ -826,8 +840,8 @@ fn composite_rows<S: fearless_simd::Simd>(
                 continue;
             }
             composite_one(
-                target, t_idx, b_idx, v_idx, bw, window, light, paints, height_buf, coverage, roof_ids, normal_buf,
-                shadow_buf, ao_buf, opacity, flat,
+                target, t_idx, b_idx, v_idx, bw, window, light, paints, coverage, roof_ids, normal_buf, shadow_buf,
+                ao_buf, opacity, flat,
             );
         }
     }
@@ -839,7 +853,6 @@ fn composite_rows_scalar(
     target: &mut Target,
     light: &LightParams,
     paints: &[RoofPaint],
-    height_buf: &[f32],
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
@@ -869,8 +882,8 @@ fn composite_rows_scalar(
             let b_idx = row_b + (x - cx0) + pad_l;
             let v_idx = row_v + (x - cx0);
             composite_one(
-                target, t_idx, b_idx, v_idx, bw, window, light, paints, height_buf, coverage, roof_ids, normal_buf,
-                shadow_buf, ao_buf, opacity, flat,
+                target, t_idx, b_idx, v_idx, bw, window, light, paints, coverage, roof_ids, normal_buf, shadow_buf,
+                ao_buf, opacity, flat,
             );
         }
     }
@@ -886,7 +899,6 @@ fn composite_one(
     window: RoofWindow,
     light: &LightParams,
     paints: &[RoofPaint],
-    height_buf: &[f32],
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
@@ -895,23 +907,23 @@ fn composite_one(
     opacity: f32,
     flat: bool,
 ) {
-    let h = height_buf[b_idx];
     let mask = coverage[v_idx];
+    let center_roof = (mask & 0x10) != 0;
     let mut lighting = (b_idx, v_idx);
     if mask != 0x1ff {
         // Sample the missing surface across a silhouette. Using the
         // roof's shadow for the exposed ground leaves a bright seam.
-        let mut ground = b_idx;
+        let mut ground = (b_idx, v_idx);
         if mask != 0 {
-            let peer = window.edge_neighbor(b_idx, v_idx, bw, height_buf, roof_ids);
-            if h < 0.0 {
+            let peer = window.edge_neighbor(b_idx, v_idx, bw, coverage, roof_ids);
+            if !center_roof {
                 lighting = peer;
             } else {
-                ground = peer.0;
+                ground = peer;
             }
         }
-        let ground_shadow = shadow_buf.get(ground).copied().unwrap_or(0.0);
-        let ao = ao_buf.get(ground).copied().unwrap_or(1.0);
+        let ground_shadow = shadow_buf.get(ground.0).copied().unwrap_or(0.0);
+        let ao = ao_buf.get(ground.1).copied().unwrap_or(1.0);
         if ground_shadow > 0.0 || ao < 1.0 {
             let factor = light.ground_factor(ground_shadow, ao);
             let dst = &mut target.px[t_idx];
@@ -1047,8 +1059,10 @@ impl RoofWindow {
 
     // Return the paired height and material indices. The one-pixel border
     // includes every neighbor of a visible pixel inside the padded image.
-    fn edge_neighbor(self, i: usize, v: usize, stride: usize, heights: &[f32], ids: &[u32]) -> (usize, usize) {
-        let roof = heights[i] >= 0.0;
+    // Bit 4 (0x10) of the 3x3 coverage mask is the pixel center sample, which
+    // is set iff `height_buf >= 0.0`.
+    fn edge_neighbor(self, i: usize, v: usize, stride: usize, coverage: &[u16], ids: &[u32]) -> (usize, usize) {
+        let roof = (coverage[v] & 0x10) != 0;
         let w = self.width();
         let x = v % w;
         for (valid, j, u) in [
@@ -1057,12 +1071,26 @@ impl RoofWindow {
             (v >= w, i.wrapping_sub(stride), v.wrapping_sub(w)),
             (v + w < ids.len(), i + stride, v + w),
         ] {
-            if valid && (heights[j] < 0.0) == roof && (roof || ids[u] == ids[v]) {
+            if valid && ((coverage[u] & 0x10) == 0) == roof && (roof || ids[u] == ids[v]) {
                 return (j, u);
             }
         }
         (i, v)
     }
+}
+
+fn crop_window(src: Vec<f32>, src_win: RoofWindow, dst_win: RoofWindow) -> Vec<f32> {
+    if src_win.x0 == dst_win.x0 && src_win.y0 == dst_win.y0 && src_win.x1 == dst_win.x1 && src_win.y1 == dst_win.y1 {
+        return src;
+    }
+    let w = dst_win.width();
+    let h = dst_win.y1 - dst_win.y0;
+    let mut out = Vec::with_capacity(w * h);
+    for y in dst_win.y0..dst_win.y1 {
+        let start = src_win.index(dst_win.x0, y);
+        out.extend_from_slice(&src[start..start + w]);
+    }
+    out
 }
 
 // Each run is one of three subrows. The two ends can cover part of
@@ -1215,6 +1243,7 @@ fn rasterize_roof(
     shapes: &[FeatureShape],
     faces: &[RoofFace],
     window: RoofWindow,
+    ao_win: RoofWindow,
     ao_strength: f32,
     m_per_px: f64,
     (origin_x, origin_y, bw, bh): (f64, f64, usize, usize),
@@ -1243,10 +1272,14 @@ fn rasterize_roof(
         let mut run = |y: usize, left: usize, right: usize| {
             let (x0, x1) = (bw - right, bw - left);
             let row = y * bw;
+            let ao_y = track_ao && (ao_win.y0..ao_win.y1).contains(&y);
             for x in x0..x1 {
                 let idx = row + x;
-                if track_ao && ao_strength > ao_emitter[idx] {
-                    ao_emitter[idx] = ao_strength;
+                if ao_y && (ao_win.x0..ao_win.x1).contains(&x) {
+                    let ai = ao_win.index(x, y);
+                    if ao_strength > ao_emitter[ai] {
+                        ao_emitter[ai] = ao_strength;
+                    }
                 }
                 let z = if flat {
                     shape.height
@@ -1293,6 +1326,7 @@ fn rasterize_roof(
         shapes,
         faces,
         window,
+        ao_win,
         ao_strength,
         m_per_px,
         (origin_x, origin_y, bw, bh),
@@ -1309,6 +1343,7 @@ fn rasterize_roof(
         shapes,
         faces,
         window,
+        ao_win,
         ao_strength,
         m_per_px,
         (origin_x, origin_y, bw, bh),
@@ -1329,6 +1364,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
     shapes: &[FeatureShape],
     faces: &[RoofFace],
     window: RoofWindow,
+    ao_win: RoofWindow,
     ao_strength: f32,
     m_per_px: f64,
     (origin_x, origin_y, bw, bh): (f64, f64, usize, usize),
@@ -1422,16 +1458,25 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
             let heights = &mut height_buf[i..i + count];
             let vi = window.index(centers.start, y);
             let owners = &mut roof_ids[vi..vi + count];
-            let emitters = if track_ao { &mut ao_emitter[i..i + count] } else { &mut [][..] };
+            let emitters = if track_ao {
+                let ai = ao_win.index(centers.start, y);
+                &mut ao_emitter[ai..ai + count]
+            } else {
+                &mut [][..]
+            };
             flat_centers(simd, heights, owners, emitters, shape.height, id, ao_strength);
             centers.start + count..centers.end
         } else {
             centers
         };
+        let ao_y = track_ao && (ao_win.y0..ao_win.y1).contains(&y);
         for x in centers {
             let idx = row + x;
-            if track_ao && ao_strength > ao_emitter[idx] {
-                ao_emitter[idx] = ao_strength;
+            if ao_y && (ao_win.x0..ao_win.x1).contains(&x) {
+                let ai = ao_win.index(x, y);
+                if ao_strength > ao_emitter[ai] {
+                    ao_emitter[ai] = ao_strength;
+                }
             }
             let (z, normal) = if flat {
                 (shape.height, [0.0f32, 0.0, 1.0])
@@ -1484,6 +1529,7 @@ fn rasterize_roof_scalar(
     shapes: &[FeatureShape],
     faces: &[RoofFace],
     window: RoofWindow,
+    ao_win: RoofWindow,
     ao_strength: f32,
     m_per_px: f64,
     (origin_x, origin_y, bw, bh): (f64, f64, usize, usize),
@@ -1542,10 +1588,14 @@ fn rasterize_roof_scalar(
             return;
         }
         let centers = (start + 1) / 3..(end + 1) / 3;
+        let ao_y = track_ao && (ao_win.y0..ao_win.y1).contains(&y);
         for x in centers {
             let idx = row + x;
-            if track_ao && ao_strength > ao_emitter[idx] {
-                ao_emitter[idx] = ao_strength;
+            if ao_y && (ao_win.x0..ao_win.x1).contains(&x) {
+                let ai = ao_win.index(x, y);
+                if ao_strength > ao_emitter[ai] {
+                    ao_emitter[ai] = ao_strength;
+                }
             }
             let (z, normal) = if flat {
                 (shape.height, [0.0f32, 0.0, 1.0])
@@ -2144,21 +2194,20 @@ impl ShadowSweep {
 
     // Advance a full row of rays at once. Entries in the two height rows
     // include a halo for the two splat taps and the DDA corner sample.
-    fn run(&self, heights: &[f32], shadow: &mut [f32], mask: Option<&[bool]>) {
+    fn run(&self, heights: &[f32], mask: Option<&[bool]>) -> Vec<f32> {
         #[cfg(simd)]
-        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => self.run_simd(simd, heights, shadow, mask));
+        return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => self.run_simd(simd, heights, mask));
         #[cfg(not(simd))]
-        self.run_scalar(heights, shadow, mask);
+        self.run_scalar(heights, mask)
     }
 
     #[cfg(simd)]
-    fn run_simd<S: fearless_simd::Simd>(&self, simd: S, heights: &[f32], shadow: &mut [f32], mask: Option<&[bool]>) {
+    fn run_simd<S: fearless_simd::Simd>(&self, simd: S, heights: &[f32], mask: Option<&[bool]>) -> Vec<f32> {
         use fearless_simd::{f32x4, prelude::*};
         let w = self.width;
         let transposed_h = self.across.then(|| transpose_f32_simd(simd, heights, w, self.rows));
         let src_h = transposed_h.as_deref().unwrap_or(heights);
-        let mut transposed_sh = self.across.then(|| vec![0.0f32; w * self.rows]);
-        let dst_sh = transposed_sh.as_deref_mut().unwrap_or(shadow);
+        let mut dst_sh = vec![0.0f32; w * self.rows];
 
         let mut horizon = vec![f32::NEG_INFINITY; self.ray_count()];
         let mut prev = vec![f32::NEG_INFINITY; w + 6];
@@ -2292,13 +2341,14 @@ impl ShadowSweep {
             std::mem::swap(&mut prev, &mut curr);
             last = x;
         }
-        if let Some(sh_t) = transposed_sh {
-            transpose_f32_simd_into(simd, &sh_t, self.rows, w, shadow);
-        }
+        // Release the transposed height buffer before allocating the final shadow buffer.
+        drop(transposed_h);
+        if self.across { transpose_f32_simd(simd, &dst_sh, self.rows, w) } else { dst_sh }
     }
 
     #[cfg(not(simd))]
-    fn run_scalar(&self, heights: &[f32], shadow: &mut [f32], mask: Option<&[bool]>) {
+    fn run_scalar(&self, heights: &[f32], mask: Option<&[bool]>) -> Vec<f32> {
+        let mut shadow = vec![0.; heights.len()];
         let w = self.width;
         let mut horizon = vec![f32::NEG_INFINITY; self.ray_count()];
         let mut prev = vec![f32::NEG_INFINITY; w + 6];
@@ -2374,6 +2424,7 @@ impl ShadowSweep {
             std::mem::swap(&mut prev, &mut curr);
             last = x;
         }
+        shadow
     }
 
     fn elevated_rays(&self, columns: &ShadowColumns) -> Vec<bool> {
@@ -2412,7 +2463,6 @@ impl ShadowSweep {
     }
 
     fn shadows(&self, heights: &[f32], columns: Option<&ShadowColumns>) -> Vec<f32> {
-        let mut shadow = vec![0.; heights.len()];
         if let Some(columns) = columns {
             // Only rays that touch an elevated solid need an interval list.
             // Avoid a second pass if most rays would need one anyway.
@@ -2422,18 +2472,21 @@ impl ShadowSweep {
                 let mask = self.elevated_rays(columns);
                 let rays = self.width + (self.rows as f64 * self.slope.abs()).ceil() as usize;
                 if mask.iter().filter(|&&e| e).count() * 2 < rays {
-                    self.run(heights, &mut shadow, Some(&mask));
+                    let mut shadow = self.run(heights, Some(&mask));
                     self.interval_rays(heights, columns, &mut shadow, Some(&mask));
                     return shadow;
                 }
             }
+            let mut shadow = vec![0.; heights.len()];
             self.interval_rays(heights, columns, &mut shadow, None);
+            shadow
         } else if self.shared_steps() {
-            self.run(heights, &mut shadow, None);
+            self.run(heights, None)
         } else {
+            let mut shadow = vec![0.; heights.len()];
             self.horizon_rays(heights, &mut shadow);
+            shadow
         }
-        shadow
     }
 
     /// Per-ray DDA for grounded geometry at ambiguous crossings.
@@ -3299,6 +3352,7 @@ mod tests {
                 &shapes,
                 faces,
                 RoofWindow { x0: 0, y0: 0, x1: 19, y1: 7 },
+                RoofWindow { x0: 0, y0: 0, x1: 19, y1: 7 },
                 0.6,
                 1.,
                 (0., 0., 19, 7),
@@ -3378,6 +3432,7 @@ mod tests {
                 &shapes,
                 &faces[shapes[i].faces.clone()],
                 super::RoofWindow { x0: 0, y0: 0, x1: 3, y1: 3 },
+                super::RoofWindow { x0: 0, y0: 0, x1: 3, y1: 3 },
                 0.,
                 1.,
                 (0., 0., 3, 3),
@@ -3424,6 +3479,7 @@ mod tests {
                 &shapes,
                 &triangles,
                 window,
+                super::RoofWindow { x0: 0, y0: 0, x1: 19, y1: 4 },
                 0.4,
                 1.,
                 (0., 0., 19, 4),
@@ -3523,6 +3579,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ground_ao_window_handles_radius_beyond_addressable_pixels() {
+        let style = json!({
+            "version": 8,
+            "sources": {"b": {"type": "geojson", "data":
+                rect_feature(-0.00005, -0.00005, 0.00005, 0.00005, json!({}))
+            }},
+            "layers": [{"id": "b", "source": "b", "type": "fill-extrusion", "paint": {
+                "fill-extrusion-height": 10,
+                "fill-extrusion-ambient-occlusion-ground-intensity": 0.5,
+                "fill-extrusion-ambient-occlusion-ground-radius": 1e25
+            }}]
+        });
+        let img = render_geojson(style, ortho_view([0., 0.], 16., 17, 17));
+        assert_eq!(img[(8 * 17 + 8) * 4 + 3], 255);
     }
 
     #[test]
