@@ -29,7 +29,8 @@ type FillGroup = (usize, std::ops::Range<usize>);
 
 /// A fill layer's polygons in one tile, triangulated (lazily on Mercator).
 pub(super) struct FillBucket {
-    bounds: [f64; 4],
+    // Only a bucket shared between globe views needs the bounds of all vertices.
+    bounds: std::cell::OnceCell<[f64; 4]>,
     features: Vec<BucketFeature>,
     groups: Vec<FillGroup>,
     pub(super) polygons: Vec<FillPolygon>,
@@ -429,7 +430,7 @@ impl FillPolygon {
 
 impl GeometryBucket for FillBucket {
     fn bounds(&self) -> [f64; 4] {
-        self.bounds
+        *self.bounds.get_or_init(|| super::point_bounds(self.points.iter()))
     }
 }
 
@@ -630,9 +631,10 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
     let occ = if outline_hidden && pass == Pass::Translucent { std::mem::take(&mut target.occ) } else { Vec::new() };
     let cull = target.cull;
     target.cull = cull && occ.is_empty();
+    let below = |i: usize| occ[i] < layer_index || !cull && occ[i] != layer_index;
     let visible = |i: usize| match (outline_hidden, pass) {
         (true, Pass::All) => !covered.get(i),
-        (true, _) => occ[i] < layer_index || !cull && occ[i] != layer_index,
+        (true, _) => below(i),
         _ => true,
     };
     let scroll = ctx.transform.pan.map_or([0; 2], |pan| pan.offset);
@@ -640,6 +642,7 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
         let (mask, projection) = (tile.tf.mask, &tile.projection);
         let clip_rect = tile.rect.unwrap_or(tile.clip);
         let outline_mask = tile.rect.is_none().then_some(mask);
+        let simple_clip = outline_mask.is_none() && scroll == [0; 2];
         let mut cache = projected.as_slice();
         let to_screen = |p: [f64; 2]| tile.to_screen(p);
         let clip_z0 = projection.clip_z0;
@@ -691,20 +694,16 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
                         if let (Some(scene), Some(color)) = (scene.as_deref_mut(), stroke) {
                             scene.push_fill([0; 4], Some(color), ring, &[len], clip_rect);
                         }
-                        for &[a, b] in ring.array_windows::<2>() {
-                            raster::line_solid(target, clip_rect, outline_mask, &visible, a, b, scroll, blender);
-                        }
-                        if open {
-                            raster::line_solid(
-                                target,
-                                clip_rect,
-                                outline_mask,
-                                &visible,
-                                ring[len - 1],
-                                ring[0],
-                                scroll,
-                                blender,
-                            );
+                        // Rectangular tiles have no per-pixel mask. Pick the depth test
+                        // outside the edge loop, keeping the general path for pans and masks.
+                        if simple_clip && !outline_hidden && !target.cull {
+                            raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |_, _, _, _| true);
+                        } else if simple_clip && !occ.is_empty() {
+                            raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |_, i, _, _| below(i));
+                        } else {
+                            raster::solid_ring(target, clip_rect, ring, open, scroll, blender, |t, i, x, y| {
+                                t.visible(i) && visible(i) && outline_mask.is_none_or(|m| m.get(x, y))
+                            });
                         }
                         start += len;
                         continue;
@@ -820,20 +819,41 @@ pub fn draw_fill(
     let mut clipped = Vec::new();
     let mut screen = Vec::new();
     let mut scratch = FillScratch::default();
+    // Only discard geometry when this layer is its sole consumer. A constant
+    // opaque fill can reuse its interior bucket in the separate outline pass.
+    let one_shot = !ctx.keep_buckets
+        && !capturing
+        && !ctx.queryable
+        && !is_projected
+        && !lp.constant_opaque
+        && lp.rounding.is_none()
+        && lp.shared_paint
+        && ctx.bucket_inputs.and_then(|groups| groups.get(&layer.bucket_id)).is_some_and(|g| g.single_layer());
     for tf in tiles {
         let rect = tf.mask.rectangle_clip(target.clip);
         let clip = if capturing { target.clip } else { rect.unwrap_or_else(|| tf.mask.bounding_clip(target.clip)) };
         if !capturing && (clip[0] >= clip[2] || clip[1] >= clip[3]) {
             continue;
         }
-        let bucket = fill_bucket_for_tile(layer, ctx, tf, lp.rounding);
-        let Some(&(first, _)) = bucket.groups.first() else { continue };
+        let tr = ctx.translate(layer, "fill", &tf.tile);
+        let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
+        let build = |area: Option<[f32; 4]>| {
+            // A partial mesh belongs only to this draw. Never store it in
+            // the tile cache: another world copy may need different polygons.
+            // On nearly complete tiles the normal shared path suffices.
+            if one_shot
+                && let Some(a) = area
+                && (a[2] - a[0]) * (a[3] - a[1]) < (EXTENT as f32).powi(2) / 3.
+            {
+                return Rc::new(FillBucket::build(layer, ctx, tf, 0., Some(a)));
+            }
+            fill_bucket_for_tile(layer, ctx, tf, lp.rounding)
+        };
+        let tile = fill_tile(ctx, tf, build, tr, clip, rect, pattern);
+        let Some(&(first, _)) = tile.bucket.groups.first() else { continue };
         if let Some(index) = &mut index {
             index.begin_tile(tf.mask);
         }
-        let tr = ctx.translate(layer, "fill", &tf.tile);
-        let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
-        let tile = fill_tile(ctx, tf, bucket, tr, clip, rect, pattern);
         let mut caches = tile.bucket.caches(ctx, tr);
         let mut outlines = Vec::new();
         let mut projected = Vec::new();

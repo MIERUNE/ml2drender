@@ -2,7 +2,7 @@
 
 use super::bucket::{QuadArena, QuadSlice};
 use super::glyphs::prepare_labels;
-use super::{BucketBuilder, BucketSymbol, LayoutInputs, ShapingCache, SymbolBucket, SymbolFeature, unicode};
+use super::{BucketBuilder, BucketSymbol, LayoutInputs, ShapingCache, SymbolBucket, SymbolFeature};
 use crate::hash::HashMap;
 use crate::render::TileFeatures;
 use crate::symbol::shaping::Tex;
@@ -18,7 +18,7 @@ impl SymbolBucket {
     pub(super) fn note_demands(&mut self, feature: &SymbolFeature, layout: impl FnOnce(&mut Self)) {
         let before = (std::mem::take(&mut self.icons_in_text), std::mem::take(&mut self.icons_need_linear));
         layout(self);
-        let has_icon = feature.icon.as_ref().is_some_and(|icon| icon.image.is_some());
+        let has_icon = feature.icon_image().is_some();
         let flag = |on: bool, bit: u8| if on { bit } else { 0 };
         self.demands.push(
             flag(self.has_cursive_text && is_cursive(feature), CURSIVE)
@@ -34,7 +34,7 @@ impl SymbolBucket {
     /// the bucket could depend on the difference.
     fn replace(&mut self, fi: usize, feature: BucketSymbol, part: Self) -> Option<()> {
         let (old, new) = (self.demands[fi], part.demands[0]);
-        let key = |f: &BucketSymbol| f.sort_key.map(f64::to_bits);
+        let key = |f: &BucketSymbol| f.sort_key().map(f64::to_bits);
         // The first icon decides how all of them are drawn.
         let first_icon = (old | new) & ICON != 0 && !self.demands[..fi].iter().any(|d| d & ICON != 0);
         if old & !new & !ICON != 0
@@ -126,6 +126,8 @@ impl BucketBuilder<'_> {
                     0,
                     res,
                     inputs,
+                    None,
+                    &mut [const { std::mem::MaybeUninit::uninit() }; super::DIRECT_LINE_LIMIT],
                     &mut ShapingCache::new(false, false),
                     &mut HashMap::default(),
                     &mut sdf_icons,
@@ -150,7 +152,7 @@ fn range_of<T>(all: &[T], fi: usize, feature: impl Fn(&T) -> usize) -> std::ops:
 
 fn is_cursive(feature: &SymbolFeature) -> bool {
     let text = feature.text.as_ref();
-    text.is_some_and(|t| t.formatted.sections.iter().any(|s| !unicode::allows_letter_spacing(&s.text)))
+    text.is_some_and(|t| !t.content.allows_letter_spacing())
 }
 
 impl QuadArena {

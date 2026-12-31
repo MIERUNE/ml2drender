@@ -196,25 +196,25 @@ impl Dash {
         let x0 = f32x4_floor(tx);
         let fx = f32x4_sub(tx, x0);
         let idx = v128_and(i32x4_trunc_sat_f32x4(x0), u32x4_splat((LINE_ATLAS_WIDTH - 1) as u32));
-        let a0 = u32x4_extract_lane::<0>(idx) as usize;
-        let a1 = u32x4_extract_lane::<1>(idx) as usize;
-        let a2 = u32x4_extract_lane::<2>(idx) as usize;
-        let a3 = u32x4_extract_lane::<3>(idx) as usize;
-        let row = &self.rows[0];
+        let row = self.rows[0].as_ptr();
+        // SAFETY: `self.rows[0]` has length `LINE_ATLAS_WIDTH + 1` (257) and `a <= 255`,
+        // so `a..a + 2` is strictly in-bounds.
+        let read = |a: u32| unsafe { (row.add(a as usize) as *const u16).read_unaligned().to_le() as u32 };
         let pairs = u32x4(
-            u16::from_le_bytes([row[a0], row[a0 + 1]]) as u32,
-            u16::from_le_bytes([row[a1], row[a1 + 1]]) as u32,
-            u16::from_le_bytes([row[a2], row[a2 + 1]]) as u32,
-            u16::from_le_bytes([row[a3], row[a3 + 1]]) as u32,
+            read(u32x4_extract_lane::<0>(idx)),
+            read(u32x4_extract_lane::<1>(idx)),
+            read(u32x4_extract_lane::<2>(idx)),
+            read(u32x4_extract_lane::<3>(idx)),
         );
         let va = f32x4_convert_u32x4(v128_and(pairs, u32x4_splat(0xff)));
         let vb = f32x4_convert_u32x4(u32x4_shr(pairs, 8));
         let sdf255 = f32x4_add(va, f32x4_mul(f32x4_sub(vb, va), fx));
-        let t = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(sdf255, e0_255), inv_span_255), zero), one);
+        let t = f32x4_clamp01(f32x4_mul(f32x4_sub(sdf255, e0_255), inv_span_255), zero, one);
         f32x4_mul(f32x4_mul(t, t), f32x4_sub(f32x4_splat(3.0), f32x4_mul(f32x4_splat(2.0), t)))
     }
 
     /// Four-lane round-cap (`n > 0`) coverage for `|phase| < 4e6`.
+    /// Returns `None` when every sampled atlas byte is guaranteed below `e0_255` (dash gap).
     #[cfg(simd)]
     #[inline]
     pub(super) fn coverage_round4(
@@ -223,7 +223,9 @@ impl Dash {
         across: crate::render::v128::v128,
         e0_255: crate::render::v128::v128,
         inv_span_255: crate::render::v128::v128,
-    ) -> crate::render::v128::v128 {
+        cutoff_positive: bool,
+        cutoff_u8: crate::render::v128::v128,
+    ) -> Option<crate::render::v128::v128> {
         use crate::render::v128::*;
         let zero = f32x4_splat(0.0);
         let one = f32x4_splat(1.0);
@@ -254,13 +256,21 @@ impl Dash {
         let mut packed = [0u32; 4];
         for k in 0..4 {
             let ak = a[k];
-            let r0 = &rows[y0[k]];
-            let r1 = &rows[(y0[k] + 1).min(max_y)];
-            let top = u16::from_le_bytes([r0[ak], r0[ak + 1]]) as u32;
-            let bot = u16::from_le_bytes([r1[ak], r1[ak + 1]]) as u32;
+            let r0 = rows[y0[k]].as_ptr();
+            let r1 = rows[(y0[k] + 1).min(max_y)].as_ptr();
+            // SAFETY: Every row has length `LINE_ATLAS_WIDTH + 1` (257) and `ak <= 255`.
+            let (top, bot) = unsafe {
+                (
+                    (r0.add(ak) as *const u16).read_unaligned().to_le() as u32,
+                    (r1.add(ak) as *const u16).read_unaligned().to_le() as u32,
+                )
+            };
             packed[k] = top | (bot << 16);
         }
         let w = u32x4(packed[0], packed[1], packed[2], packed[3]);
+        if cutoff_positive && !v128_any_true(u8x16_sub_sat(w, cutoff_u8)) {
+            return None;
+        }
         let mask8 = u32x4_splat(0xff);
         let t0 = f32x4_convert_u32x4(v128_and(w, mask8));
         let t1 = f32x4_convert_u32x4(v128_and(u32x4_shr(w, 8), mask8));
@@ -269,8 +279,8 @@ impl Dash {
         let top = f32x4_add(t0, f32x4_mul(f32x4_sub(t1, t0), fx));
         let bot = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
         let sdf255 = f32x4_add(top, f32x4_mul(f32x4_sub(bot, top), fy));
-        let t = f32x4_pmin(f32x4_pmax(f32x4_mul(f32x4_sub(sdf255, e0_255), inv_span_255), zero), one);
-        f32x4_mul(f32x4_mul(t, t), f32x4_sub(f32x4_splat(3.0), f32x4_mul(f32x4_splat(2.0), t)))
+        let t = f32x4_clamp01(f32x4_mul(f32x4_sub(sdf255, e0_255), inv_span_255), zero, one);
+        Some(f32x4_mul(f32x4_mul(t, t), f32x4_sub(f32x4_splat(3.0), f32x4_mul(f32x4_splat(2.0), t))))
     }
 
     /// Bilinear `REPEAT` sample at texture x `u` (0..1 per period) and row offset `r` in

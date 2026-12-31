@@ -341,7 +341,7 @@ fn labels_follow_the_view_until_their_bucket_is_built() {
         assert_eq!(plan.labels.len(), 1);
         let labels = plan.labels.values().next().unwrap();
         assert_eq!(labels.len(), 1);
-        assert_eq!(labels[0].text.as_ref().unwrap().formatted.sections[0].text, "A");
+        assert_eq!(labels[0].text.as_ref().unwrap().first_text(), "A");
         assert!(labels[0].geometry.is_empty());
     }
     // The response belongs to the old view. Only the glyphs can survive the switch.
@@ -401,25 +401,32 @@ fn editing_a_label_discovers_new_glyphs_and_reuses_previous_ranges() {
 }
 
 #[test]
-fn glyph_ranges_are_requested_again_for_code_points_not_kept() {
-    // A range file with glyphs "A" and "B" (1x1 px).
-    let field = |n: u8, bytes: &[u8]| [&[n << 3 | 2, bytes.len() as u8][..], bytes].concat();
-    let glyph = |c: u8| field(3, &[&[1 << 3, c][..], &field(2, &[0; 49]), &[3 << 3, 1, 4 << 3, 1, 7 << 3, 2]].concat());
-    let range = field(1, &[glyph(b'A'), glyph(b'B')].concat());
-    let style = r#"{"version":8,"glyphs":"/glyphs/{fontstack}/{range}","sources":{"a":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},"layers":[{"id":"a","type":"symbol","source":"a","layout":{"text-field":["step",["zoom"],"A",1,"B"],"text-font":["Test Font"]}}]}"#;
-    let mut renderer = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+fn new_letters_of_a_provided_range_are_drawn_without_a_request() {
+    let range = synthetic_glyph_range(&['A', 'B'], 16, 16, 16, 18);
+    let style = r#"{"version":8,"glyphs":"/glyphs/{fontstack}/{range}","sources":{"a":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},"layers":[{"id":"a","type":"symbol","source":"a","layout":{"text-field":["step",["zoom"],"A",1,"BA"],"text-font":["Test Font"]}}]}"#;
+    let url = "/glyphs/Test Font/0-255";
     let urls = |r: &Renderer| r.needs().into_iter().map(|n| n.url).collect::<Vec<_>>();
-    assert_eq!(urls(&renderer), ["/glyphs/Test Font/0-255"]);
-    renderer.provide("/glyphs/Test Font/0-255", Some(&range));
-    assert!(renderer.needs().is_empty());
-    assert!(renderer.glyphs.store.get("Test Font", 'A').is_some());
-    assert!(renderer.glyphs.store.get("Test Font", 'B').is_none());
-    renderer.render().unwrap();
-    renderer.set_view(View::tile(2, 1, 1, 512));
-    assert_eq!(urls(&renderer), ["/glyphs/Test Font/0-255"]);
-    renderer.provide("/glyphs/Test Font/0-255", Some(&range));
-    assert!(renderer.needs().is_empty());
-    assert!(renderer.glyphs.store.get("Test Font", 'B').is_some());
+    let [first, second] = [View::tile(0, 0, 0, 512), View { zoom: 2., ..View::tile(0, 0, 0, 512) }];
+    let mut fresh = Renderer::new(style, second).unwrap();
+    assert_eq!(urls(&fresh), [url]);
+    fresh.provide(url, Some(&range));
+    let expected = fresh.render().unwrap();
+    for keep in [true, false] {
+        let mut renderer = Renderer::new(style, first).unwrap();
+        renderer.set_keep_buckets(keep);
+        assert_eq!(urls(&renderer), [url]);
+        renderer.provide(url, Some(&range));
+        assert!(renderer.needs().is_empty());
+        assert!(renderer.glyphs.store.get("Test Font", 'B').is_none());
+        renderer.render().unwrap();
+        renderer.set_view(second);
+        if !keep {
+            assert_eq!(urls(&renderer), [url]);
+            renderer.provide(url, Some(&range));
+        }
+        assert!(renderer.needs().is_empty());
+        assert!(renderer.render().unwrap() == expected);
+    }
 }
 
 #[test]

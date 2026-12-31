@@ -58,9 +58,10 @@ impl FillBucket {
         let mesh = |cell: &std::cell::OnceCell<std::ops::Range<usize>>| cell.get().map_or(0, |r| r.len());
         self.edits.unused += unused_points + unused_lens;
         self.unused_mesh += mesh(&old.triangles) + mesh(&old.outline);
-        let [l, t, r, b] = point_bounds(self.points[points.clone()].iter());
-        let all = self.bounds;
-        self.bounds = [all[0].min(l), all[1].min(t), all[2].max(r), all[3].max(b)];
+        if let Some(all) = self.bounds.get_mut() {
+            let [l, t, r, b] = point_bounds(self.points[points.clone()].iter());
+            *all = [all[0].min(l), all[1].min(t), all[2].max(r), all[3].max(b)];
+        }
         *old = FillPolygon::lazy(&self.points, points, ring_lens);
     }
 

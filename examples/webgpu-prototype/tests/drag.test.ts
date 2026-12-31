@@ -211,6 +211,20 @@ test('draped roads and fills follow the nearest visible ground through edits and
   }
 });
 
+test('layer opacity survives a move between flat, draped and multisampled ground', async () => {
+  for (const { stage, road, north, tower } of await run('drape', true)) {
+    if (stage === 'ridge') {
+      assert.deepEqual(tower.hits, []);
+      continue;
+    }
+    const street = ['flat', 'slope', 'still', 'reset'].includes(stage) ? north : road;
+    assert.deepEqual(street.hits, [2, 1]);
+    const blue = ['paint', 'retina', 'reset'].includes(stage) ? 128 : 0;
+    [128, 128, blue, 255].forEach((channel, i) => assert.ok(Math.abs(street.color[i]! - channel) <= 1,
+      JSON.stringify({ stage, street })));
+  }
+});
+
 test('pitch, shared depth and a foreground ridge agree with visible building hits', async t => {
   const states = await run('ridge');
   for (const state of states) t.diagnostic(JSON.stringify(state));
@@ -251,9 +265,8 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   assert.equal(at('repeat').bytes, 0);
   assert.ok(at('contact').near < 255);
   assert.equal(at('contact').far, 255);
-  // Four edges with 4 strip triangles and 12 cap triangles each. The
-  // buffered copies of this block in adjacent tiles must not be uploaded.
-  assert.ok(at('contact').bytes <= 4 * (4 + 12) * 3 * 16);
+  // Four wall instances, with no copies from neighboring tiles.
+  assert.equal(at('contact').bytes, 4 * 32);
   const roofs = frames.slice(6, 16);
   assert.equal(new Set(roofs.map(f => f.hash)).size, 10);
   for (const roof of roofs) assert.deepEqual(roof.center, [42]);
@@ -291,12 +304,14 @@ test('extrusions use depth for drawing and picking and blend a translucent layer
   for (const f of await run('buildings')) {
     t.diagnostic(JSON.stringify(f));
     if (f.stage === 'hid') {
+      assert.deepEqual(f.cpuRoof, [255, 255, 255]);
       for (const p of [f.overlap, f.roof, f.wall, f.hole, f.seam, f.outer]) assert.deepEqual(p, white);
       continue;
     }
     const front = ['shorter', 'restore'].includes(f.stage) ? 2 : 1;
     const tint = (rgb: number[], expected: number[]) => expected.forEach((v,i) => assert.ok(Math.abs(rgb[i]! - v) <= 1));
     assert.deepEqual(f.overlap.hits, [front]);
+    assert.ok(front === 1 ? f.cpuRoof[0]! > f.cpuRoof[2]! : f.cpuRoof[2]! > f.cpuRoof[0]!);
     tint(f.overlap.color, front === 1 ? [255,128,128,255] : [128,128,255,255]);
     assert.deepEqual(f.roof.hits, [3]);
     tint(f.roof.color, [128,255,128,255]);

@@ -627,7 +627,7 @@ impl Renderer {
                                         image::Image::decode(b)
                                             .and_then(|i| render::dem::Dem::new(&i, encoding.as_str(), factors))
                                     })
-                                    .map(|d| TileData::Dem(Rc::new(d)))
+                                    .map(|d| TileData::Dem(Rc::new(render::dem::SharedDem::new(d))))
                             }
                             (SourceKind::Vector, None) if sparse => None,
                             _ if raster => None,

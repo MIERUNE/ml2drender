@@ -203,6 +203,11 @@ pub fn is_symbol_or_punctuation(c: char) -> bool {
     !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control() && !unicode_normalization::char::is_combining_mark(c)
 }
 
+/// Marks written on or after a letter as part of it, and the Thai and Lao vowel sign am.
+pub fn joins_previous(c: char) -> bool {
+    !c.is_ascii() && (unicode_normalization::char::is_combining_mark(c) || matches!(c, '\u{e33}' | '\u{eb3}'))
+}
+
 /// `\p{Nd}` (approximated by numeric characters with a decimal value or in digit blocks).
 pub fn is_decimal_digit(c: char) -> bool {
     c.is_ascii_digit()

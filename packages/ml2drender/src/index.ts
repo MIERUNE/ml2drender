@@ -36,6 +36,9 @@ export {
   type MapCanvasController, type MapCanvasOptions, type MapCanvasProjection, type MapCanvasSession,
   type CanvasPresenter, type DisplayPresenter, type ViewportSize,
 } from './browser.ts';
+export {
+  attachMapPicking, type MapPickingFrame, type MapPickingOptions, type MapPickingSession, type MapPointerEvent,
+} from './picking.ts';
 export type { MapOverlay } from './overlays.ts';
 export {
   createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,

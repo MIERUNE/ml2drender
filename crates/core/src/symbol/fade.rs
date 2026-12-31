@@ -60,12 +60,12 @@ fn key(bucket: &SymbolBucket, index: usize, scale: f64) -> (i64, i64, u64) {
     let mut hash = FxHasher::default();
     let feature = &bucket.features[inst.feature];
     if (inst.text.iter().any(Option::is_some) || inst.vertical_text.is_some())
-        && let Some(text_hash) = feature.text_hash
+        && let Some(text_hash) = feature.text_hash()
     {
         text_hash.hash(&mut hash);
     }
     if inst.icon.or(inst.vertical_icon).is_some() {
-        feature.icon_hash.hash(&mut hash);
+        feature.icon_hash().hash(&mut hash);
     }
     (x.round() as i64, y.round() as i64, hash.finish())
 }

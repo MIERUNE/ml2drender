@@ -38,8 +38,9 @@ export interface MapSnapshot {
 
 /** How a session captures input and displayed frames. */
 export interface SnapshotOptions {
-  /** Skip a previously captured branch when its reference is reused. Only enable
-   * this when every input is immutable, including nested arrays and state. */
+  /** Reusing references lets the session skip previously captured branches.
+   * It may still read small children of a replaced feature. Only enable this
+   * when every input is immutable, including nested arrays and state. */
   immutable?: boolean;
   /** By default any invalid overlay rejects the submission. For a scoped style or state
    * validation error, opt in to retain the last applied overlay or omit a new one.

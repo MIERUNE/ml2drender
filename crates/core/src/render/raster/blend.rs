@@ -50,17 +50,23 @@ pub(in crate::render) fn unpremultiply(pixels: &mut [[u8; 4]]) {
         if p[3] == 255 || p[3] == 0 {
             continue;
         }
-        let scale = SCALE[p[3] as usize];
-        if scale != 0 {
-            for c in &mut p[..3] {
-                *c = ((u32::from(*c) * scale) >> 16) as u8;
-            }
-            continue;
-        }
-        let a = p[3] as f64 / 255.0;
+        unpremultiply_pixel(p);
+    }
+}
+
+#[inline(always)]
+pub(in crate::render) fn unpremultiply_pixel(p: &mut [u8; 4]) {
+    debug_assert!((1..255).contains(&p[3]));
+    let scale = SCALE[p[3] as usize];
+    if scale != 0 {
         for c in &mut p[..3] {
-            *c = (*c as f64 / a) as u32 as u8;
+            *c = ((u32::from(*c) * scale) >> 16) as u8;
         }
+        return;
+    }
+    let a = p[3] as f64 / 255.0;
+    for c in &mut p[..3] {
+        *c = (*c as f64 / a) as u32 as u8;
     }
 }
 

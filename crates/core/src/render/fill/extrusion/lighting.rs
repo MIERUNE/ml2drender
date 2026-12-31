@@ -87,11 +87,15 @@ impl ExtrusionLight {
 // North-up device offsets on the flat map, before rotation and draping. The GPU takes
 // the maximum darkness so overlaps and shared edges never stack.
 #[derive(Default)]
-pub(crate) struct Effects(pub(crate) Vec<[u32; 4]>);
+pub(crate) struct Effects {
+    pub(crate) shadows: Vec<[u32; 4]>,
+    pub(crate) contacts: Vec<[u32; 4]>,
+}
 
 impl Effects {
     fn triangle(&mut self, points: [Vertex; 3]) {
-        self.0.extend(points.map(|[x, y, a]| [(x as f32).to_bits(), (y as f32).to_bits(), (a as f32).to_bits(), 0]));
+        self.shadows
+            .extend(points.map(|[x, y, a]| [(x as f32).to_bits(), (y as f32).to_bits(), (a as f32).to_bits(), 0]));
     }
 
     pub(super) fn contact(&mut self, a: [f64; 2], b: [f64; 2], radius: f64, alpha: f64) {
@@ -100,22 +104,11 @@ impl Effects {
         if len < 1e-9 {
             return;
         }
-        let p = [a[0], a[1], alpha];
-        let q = [b[0], b[1], alpha];
-        for side in [-1., 1.] {
-            let k = side * radius / len;
-            let r = [a[0] - y * k, a[1] + x * k, 0.];
-            let s = [b[0] - y * k, b[1] + x * k, 0.];
-            self.triangle([p, q, r]);
-            self.triangle([r, s, q]);
-        }
-        // Close the gap between strips at a corner.
-        let mut last = [a[0] + radius, a[1], 0.];
-        for i in 1..=12 {
-            let (s, c) = (std::f64::consts::TAU * i as f64 / 12.).sin_cos();
-            let next = [a[0] + radius * c, a[1] + radius * s, 0.];
-            self.triangle([p, last, next]);
-            last = next;
-        }
+        // Two 16-byte records per wall. The vertex shader expands both strips
+        // and the twelve sectors at the first endpoint in the same mask pass.
+        let k = radius / len;
+        let pack = |row: [f64; 4]| row.map(|v| (v as f32).to_bits());
+        self.contacts.push(pack([a[0], a[1], b[0], b[1]]));
+        self.contacts.push(pack([-y * k, x * k, radius, alpha]));
     }
 }

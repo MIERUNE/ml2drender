@@ -1,11 +1,16 @@
-// Replay the same city with an earlier core and the current one. Both use
-// the current executor, which still accepts CPU-projected terrain.
+// Keep each private frame format paired with the executor that understands it.
 import { chromium } from 'playwright-core';
-import { createServer } from 'vite';
+import { build, createServer } from 'vite';
 import { resolve } from 'node:path';
 
-if (!process.argv[2]) throw new Error('Pass the previous ml2drender_wasm.wasm as the first argument');
-const baseline = resolve(process.argv[2]);
+if (!process.argv[2]) throw new Error('Pass the previous examples/webgpu-prototype directory as the first argument');
+const root = resolve(process.argv[2]);
+const baseline = resolve(root, 'public/ml2drender_wasm.wasm');
+const previous = await build({
+  root, configFile: false, envFile: false, logLevel: 'error',
+  build: { write: false, target: 'esnext', lib: { entry: resolve(root, 'src/executor.ts'), formats: ['es'] } },
+});
+const executor = (Array.isArray(previous) ? previous[0] : previous).output[0].code;
 const server = await createServer({ root: import.meta.dirname, logLevel: 'error', server: { port: 0 } });
 await server.listen();
 let browser;
@@ -15,6 +20,10 @@ try {
     args: ['--enable-unsafe-webgpu'],
   });
   const page = await browser.newPage();
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+  await page.route('**/before.js', route => route.fulfill({ body: executor, contentType: 'text/javascript' }));
   await page.route('**/before.wasm', route => route.fulfill({ path: baseline, contentType: 'application/wasm' }));
   await page.goto(new URL('buildings.html', server.resolvedUrls.local[0]).href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
@@ -24,15 +33,15 @@ try {
     const { style, landscape } = await import('/src/buildings.ts');
     const { view } = await import('/src/scene.ts');
     const grid = landscape(60);
-    const init = async url => {
+    const init = async (url, Renderer) => {
       const core = new Core(await loadCore(url), style, view());
-      const gpu = await Executor.create(document.createElement('canvas'));
+      const gpu = await Renderer.create(document.createElement('canvas'));
       core.setTerrain(grid);
       gpu.setGroundLighting(0.7);
       return { core, gpu };
     };
-    const before = await init('/before.wasm');
-    const after = await init('/ml2drender_wasm.wasm');
+    const before = await init('/before.wasm', (await import('/before.js')).Executor);
+    const after = await init('/ml2drender_wasm.wasm', Executor);
     const rows = [];
     const sample = async ({ core, gpu }, camera) => {
       core.setView(camera);
@@ -77,6 +86,7 @@ try {
     }
     return rows;
   });
+  if (errors.length) throw new Error(errors.join('\n'));
   console.table(results);
 } finally {
   await browser?.close();

@@ -662,12 +662,19 @@ impl Renderer {
             }
         }
         // A single max mask for all casters, including layers above the first.
-        if !effects.0.is_empty() {
+        let contact_count = effects.contacts.len() / 2;
+        let effects = if effects.shadows.is_empty() {
+            effects.contacts
+        } else {
+            effects.shadows.append(&mut effects.contacts);
+            effects.shadows
+        };
+        if !effects.is_empty() {
             let first = tiles
                 .iter()
                 .position(|((id, _), p)| *id != TERRAIN && matches!(p, Part::Buildings(_)))
                 .unwrap_or(tiles.len());
-            tiles.insert(first, ((GROUND_EFFECTS, render::dummy_tile()), Part::Buildings(effects.0)));
+            tiles.insert(first, ((GROUND_EFFECTS, render::dummy_tile()), Part::Buildings(effects)));
         }
         let inputs = index.as_mut().and_then(|index| {
             index.finish();
@@ -857,7 +864,9 @@ impl Renderer {
                     let mut draw = json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]});
                     if key.0 == GROUND_EFFECTS || (key.0 != TERRAIN && !camera.tiled) {
                         draw["rotation"] = json!(camera.rotation());
-                        if key.0 != GROUND_EFFECTS {
+                        if key.0 == GROUND_EFFECTS {
+                            draw["contacts"] = json!(contact_count);
+                        } else {
                             draw["perspective"] = json!(camera.drape().0);
                         }
                     }

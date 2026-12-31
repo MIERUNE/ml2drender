@@ -10,7 +10,7 @@ This issue tracks the cost and correctness of using style evaluation in ml2drend
 
 ## Session validation
 
-[ADR 0004](../decisions/0004-reactivity.md) proposes the same acceptance decision for a fresh session, an edit and a replacement. Keep lenient loading for independent renders.
+[ADR 0004](../decisions/0004-reactivity.md) requires the same acceptance decision for a fresh session, an edit and a replacement. Keep lenient loading for independent renders.
 
 ### Decide which findings block publication
 

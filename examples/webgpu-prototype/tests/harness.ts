@@ -571,7 +571,7 @@ const tests = {
     return out;
   },
 
-  async drape() {
+  async drape(composite = false) {
     const area = (id: number, x: number, y: number, w: number, h: number) => ({
       type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[
         toLngLat(x,y), toLngLat(x+w,y), toLngLat(x+w,y+h), toLngLat(x,y+h), toLngLat(x,y)]] },
@@ -585,11 +585,12 @@ const tests = {
     }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
       { id: 'park', type: 'fill', source: 'park', paint: { 'fill-color': '#00ff00' } },
-      { id: 'road', type: 'line', source: 'road', paint: { 'line-color': '#ff0000', 'line-width': 14 } },
+      { id: 'road', type: 'line', source: 'road', paint: { 'line-color': '#ff0000', 'line-width': 14, 'line-layer-opacity': composite ? 0.5 : 1 } },
       { id: 'tower', type: 'fill-extrusion', source: 'tower',
         paint: { 'fill-extrusion-color': '#0000ff', 'fill-extrusion-height': 1000 } },
     ] }, view());
     const executor = await gpu();
+    if (composite) executor.setSceneSamples(4);
     const [w,n] = toLngLat(0,0), [e,s] = toLngLat(512,512);
     const out = [];
     for (const stage of ['flat', 'tilt', 'slope', 'still', 'ridge', 'clear', 'paint', 'retina', 'reset']) {
@@ -815,7 +816,13 @@ const tests = {
         const offset = (512 * y + x) * 4;
         return { color: [...rgba.slice(offset, offset + 4)], hits: executor.hits(x + 0.5, y + 0.5) };
       };
-      out.push({ stage, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
+      // The same Wasm instance can switch back to orthographic rendering
+      // between GPU frames. Lighting differs, but roof order must survive edits.
+      const cpu = core.render();
+      const offset = (512 * 250 + 140) * 4;
+      const cpuRoof = [...cpu.bytes.slice(offset, offset + 3)];
+      cpu.hits.free();
+      out.push({ stage, cpuRoof, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
         hole: at(410, 250), seam: at(385, 256), outer: at(470, 250) });
     }
     executor.destroy();

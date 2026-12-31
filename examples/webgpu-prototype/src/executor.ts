@@ -31,6 +31,7 @@ interface Header {
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
   draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
     /** Rotate north-up geometry, then shift it by the pixel-pan offset. */
+    contacts?: number;
     rotation?: [number, number, number, number];
     perspective?: [number, number, number, number];
     /** View-relative Mercator origin and sample offsets in device pixels. */
@@ -544,7 +545,7 @@ export class Executor {
       let result = terrain.get(key);
       if (!result) {
         result = pipeline(draped ? DRAPE : BUILDING, 0, formats,
-          grid ? {} : { compare: 'equal', passOp: 'increment-clamp' }, { mode: grid ? 'opaque' : { count }: samples });
+          grid ? {} : { compare: 'equal', passOp: 'increment-clamp' }, { mode: grid ? 'opaque' : 'shade', count: samples });
         terrain.set(key, result);
       }
       return result;
@@ -744,7 +745,7 @@ export class Executor {
       const d = draws[effectIndex]!;
       this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
       this.#effects.draw(encoder, view, width, height, views.bind, effectIndex * 256,
-        this.#meshes.get(d.mesh)!.buffers.vertex!, d.pieces[0]![1]);
+        this.#meshes.get(d.mesh)!.buffers.vertex!, d.pieces[0]![1], d.contacts ?? 0);
     };
     const flat = (pass: GPURenderPassEncoder, i: number) => {
       const { mesh: id, kind, mark, pieces, label, sheet, picture, owner, clip: [x0, y0, x1, y1] } = draws[i]!;

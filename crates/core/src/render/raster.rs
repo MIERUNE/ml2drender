@@ -13,12 +13,14 @@ use std::ops::Range;
 pub use blend::round;
 #[cfg(any(test, simd))]
 pub(super) use blend::unpremultiply;
+#[cfg(simd)]
+pub(super) use blend::unpremultiply_pixel;
 use blend::unpremultiply_slice;
 pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
 pub use mask::{BitSet, Mask};
 #[cfg(test)]
 pub use scan::for_each_run;
-pub(super) use scan::{QuadSetup, RowPlane, Setup, line_solid, triangle_setup};
+pub(super) use scan::{QuadSetup, RowPlane, Setup, solid_ring, triangle_setup};
 pub use scan::{Scan, convex_quad, for_each_pixel, line, smoothstep, triangle, varying_gradients};
 pub(crate) use scan::{edge_cut, triangle_with_blend};
 
@@ -512,13 +514,44 @@ mod tests {
                     let mut t = Target::new(12, 12);
                     let mut reference = Target::new(12, 12);
                     reference.clip = clip;
-                    line_solid(&mut t, clip, None, &|_| true, a, b, scroll, &outline);
+                    super::scan::line_solid(&mut t, clip, &|_, _, _, _| true, a, b, scroll, &outline);
                     line(&mut reference, &|_, _| true, a, b, scroll, &mut |dist, _| {
                         let alpha = 1.0 - smoothstep(0.0, 1.0, dist as f32);
                         Some(color.map(|c| c * alpha))
                     });
                     assert_eq!(t.px, reference.px, "segment {a:?} to {b:?}, scroll {scroll:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn solid_ring_closes_once_and_checks_visibility_on_every_edge() {
+        let color = [1., 0., 1., 1.];
+        let blender = super::super::line_segment::Blender::new(color);
+        let ring = [[1., 1.], [9., 5.], [5., 9.], [1., 1.]];
+        let clip = [0, 0, 10, 10];
+        let accepted = |x: usize, y: usize| x != 4 && y != 6;
+        for scroll in [[0, 0], [-5, 7]] {
+            let make_target = || {
+                let mut t = Target::new(10, 10);
+                t.occ = (0..100).map(|i| u8::from(i % 3 == 0)).collect();
+                t.cull = true;
+                t
+            };
+            let mut reference = make_target();
+            for &[a, b] in ring.array_windows::<2>() {
+                line(&mut reference, &accepted, a, b, scroll, &mut |dist, _| {
+                    let alpha = 1.0 - smoothstep(0.0, 1.0, dist as f32);
+                    Some(color.map(|c| c * alpha))
+                });
+            }
+            for (points, open) in [(&ring[..3], true), (&ring[..], false)] {
+                let mut actual = make_target();
+                solid_ring(&mut actual, clip, points, open, scroll, &blender, |t, i, x, y| {
+                    t.visible(i) && accepted(x, y)
+                });
+                assert_eq!(actual.px, reference.px, "open {open}, scroll {scroll:?}");
             }
         }
     }
@@ -535,7 +568,7 @@ mod tests {
                 let scroll = [0, dy];
                 if solid {
                     let blender = super::super::line_segment::Blender::new([1.; 4]);
-                    line_solid(&mut t, [0, 0, 80, 112], None, &|_| true, a, b, scroll, &blender);
+                    super::scan::line_solid(&mut t, [0, 0, 80, 112], &|_, _, _, _| true, a, b, scroll, &blender);
                 } else {
                     line(&mut t, &|_, _| true, a, b, scroll, &mut |_, _| Some([1.; 4]));
                 }
@@ -635,6 +668,40 @@ mod tests {
             let mut expected = t.px.clone();
             unpremultiply(&mut expected);
             assert_eq!(t.into_unpremultiplied(), expected.into_flattened());
+        }
+    }
+
+    #[test]
+    fn unpremultiply_uniform_blocks_preserve_single_channel_differences() {
+        for a in 1..255 {
+            let mut pixels = [[11, 23, 31, a]; 16 * 5];
+            for channel in 0..4 {
+                pixels[16 * (channel + 1) + 15 - channel][channel] ^= 1;
+            }
+            let mut expected = pixels;
+            unpremultiply(&mut expected);
+            unpremultiply_slice(&mut pixels);
+            assert_eq!(pixels, expected, "alpha {a}");
+        }
+    }
+
+    #[test]
+    fn unpremultiply_matches_scalar_for_every_partial_alpha_mask() {
+        for mask in 0..=u16::MAX {
+            let mut pixels = std::array::from_fn::<_, 16, _>(|i| {
+                let a = if mask & (1 << i) != 0 {
+                    33 + i as u8 * 13
+                } else if i & 1 == 0 {
+                    0
+                } else {
+                    255
+                };
+                [i as u8, 80, 175, a]
+            });
+            let mut expected = pixels;
+            unpremultiply(&mut expected);
+            unpremultiply_slice(&mut pixels);
+            assert_eq!(pixels, expected, "mask {mask:#06x}");
         }
     }
 

@@ -5,7 +5,7 @@ use crate::render::densify::{CheckedEdges, OrthoBend, subdivide};
 use crate::render::patch::Edits;
 use crate::render::{
     BucketPaths, CrsOffsets, Ctx, EXTENT, GeomType, Granularity, Layer, RefCell, RenderTile, Rounding, SMOOTH_BUFFER,
-    Split, TileFeatures, UNPROJECTED, bent, classify_paths, point_bounds, rounded,
+    Split, TileFeatures, UNPROJECTED, bent, bounds_overlap, classify_paths, rounded,
 };
 use crate::reproject::Warp;
 use std::cell::OnceCell;
@@ -13,18 +13,19 @@ use std::ops::Range;
 
 impl FillBucket {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
+        Self::build(layer, ctx, tf, meters, None)
+    }
+
+    /// For uncached Mercator fills, use the same padded tile-space bounds
+    /// as FillTile::shape before copying single rings into the mesh. Keep
+    /// multi-ring features intact for hole classification.
+    pub(super) fn build(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64, area: Option<[f32; 4]>) -> Self {
         let mut rounding = (meters > 0.)
             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
-        // If all peers paint every feature alike, we only need one feature
-        // for paint. Without filtering or sorting, read geometry in tile order
-        // and avoid cloning properties and IDs for the whole tile.
-        let per_feature = ctx.keeps_bucket_features(layer);
-        // Extrusions reuse the polygon mesh, but have no fill-sort-key.
-        let sort = (layer.layer_type() == &crate::LayerType::Fill).then_some("fill-sort-key");
-        let unsorted = sort.is_none_or(|name| layer.layout(name).is_constant());
-        let direct = !per_feature && layer.source_filter.is_none() && layer.filter().is_none() && unsorted;
-        let mut features = if direct { Vec::new() } else { ctx.bucket_features(layer, tf, sort) };
-        let count = if direct { tf.layer.features.len() } else { features.len() };
+        let unsorted = layer.layer_type() != &crate::LayerType::Fill || layer.layout("fill-sort-key").is_constant();
+        let selection = ctx.geometry_selection(layer, tf, "fill-sort-key");
+        let per_feature = selection.per_feature();
+        let count = selection.len();
         let projection = if count == 0 { None } else { MeshProjection::new(ctx, &tf.tile) };
         let loader = (count > 0).then(|| BucketPaths::loader(ctx, tf, Granularity::Fill));
         let mut rings = BucketPaths::default();
@@ -32,14 +33,39 @@ impl FillBucket {
         let mut groups = Vec::new();
         let mut representative = None;
         for i in 0..count {
-            let index = if direct { i } else { features[i].index };
+            let index = selection.index(i);
             if tf.layer.features[index].ty == GeomType::Point {
                 continue;
             }
             representative.get_or_insert(i);
             rings.load_with_loader(tf, index, rounding.as_mut(), loader.as_ref().unwrap());
             let first = mesh.polygons.len();
-            each_polygon(&rings, |polygon| mesh.add(&rings, polygon, projection.as_ref()));
+            // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
+            if rings.iter().len() == 1 && projection.is_none() {
+                let ring = rings.path(0);
+                let bounds = FillPolygon::bounds_of(ring);
+                if area.is_some_and(|a| !bounds_overlap(bounds, a)) {
+                    continue;
+                }
+                let start = mesh.points.len();
+                let ring_start = mesh.ring_lens.len();
+                mesh.ring_lens.push(ring.len());
+                mesh.points.extend_from_slice(ring);
+                mesh.polygons.push(mesh.polygon_with_bounds(start, ring_start, bounds));
+            } else if rings.iter().len() == 1 {
+                mesh.add(&rings, std::iter::once(0), projection.as_ref());
+            } else {
+                // A single feature can hold thousands of disjoint buildings.
+                // Grow the mesh once for the incoming rings. Degenerate rings
+                // and excess holes may leave some of this capacity unused.
+                if projection.is_none() {
+                    mesh.points.reserve(rings.points.len());
+                    mesh.ring_lens.reserve(rings.iter().len());
+                }
+                classify_paths(rings.iter(), 500, |polygon| {
+                    mesh.add(&rings, polygon.iter().map(|&(_, i)| i), projection.as_ref());
+                });
+            }
             if per_feature {
                 groups.push((i, first..mesh.polygons.len()));
             }
@@ -47,16 +73,10 @@ impl FillBucket {
         // Buckets outlive the build, often for many renders. Drop the growth slack, and the
         // features themselves when drawing reads only constants from the first one.
         let MeshBuilder { mut polygons, mut points, mut ring_lens, mut crs, mut triangles, mut outline, .. } = mesh;
-        if !per_feature && let Some(first) = representative {
-            if direct {
-                features.push(ctx.prepare_feature(layer, tf, first, false).unwrap());
-            } else {
-                features.swap(0, first);
-                features.truncate(1);
-            }
+        let features = selection.finish(ctx, layer, tf, representative);
+        if !per_feature && !features.is_empty() {
             groups = vec![(0, 0..polygons.len())];
         }
-        features.shrink_to_fit();
         groups.shrink_to_fit();
         polygons.shrink_to_fit();
         points.shrink_to_fit();
@@ -68,7 +88,7 @@ impl FillBucket {
             features,
             groups,
             polygons,
-            bounds: point_bounds(points.iter()),
+            bounds: Default::default(),
             points,
             crs,
             ring_lens,
@@ -87,9 +107,12 @@ pub(super) fn each_polygon(rings: &BucketPaths, mut f: impl FnMut(&[usize])) {
     if rings.iter().len() == 1 {
         return f(&[0]);
     }
-    for polygon in classify_paths(rings.iter(), 500) {
-        f(&polygon);
-    }
+    let mut indices = Vec::new();
+    classify_paths(rings.iter(), 500, |polygon| {
+        indices.clear();
+        indices.extend(polygon.iter().map(|&(_, i)| i));
+        f(&indices);
+    });
 }
 
 /// How a projected output shapes the polygons of one tile.
@@ -297,14 +320,14 @@ impl MeshBuilder {
     fn add<P: Fn([f64; 2]) -> [f64; 2]>(
         &mut self,
         rings: &BucketPaths,
-        polygon: &[usize],
+        polygon: impl Iterator<Item = usize>,
         projection: Option<&MeshProjection<P>>,
     ) {
         let (start, ring_start) = (self.points.len(), self.ring_lens.len());
         self.holes.clear();
         // Rings bring the points projected to test their bends.
         self.projected.clear();
-        for (k, &j) in polygon.iter().enumerate() {
+        for (k, j) in polygon.enumerate() {
             if k != 0 {
                 self.holes.push(self.points.len() - start);
             }
@@ -323,7 +346,21 @@ impl MeshBuilder {
 
     /// The polygon from the points and rings added last, without a mesh.
     fn polygon(&self, start: usize, ring_start: usize) -> FillPolygon {
-        FillPolygon::lazy(&self.points, start..self.points.len(), ring_start..self.ring_lens.len())
+        self.polygon_with_bounds(start, ring_start, FillPolygon::bounds_of(&self.points[start..]))
+    }
+
+    fn polygon_with_bounds(&self, start: usize, ring_start: usize, bounds: [f32; 4]) -> FillPolygon {
+        FillPolygon {
+            crs: 0,
+            bounds,
+            outline: Default::default(),
+            points: start..self.points.len(),
+            ring_lens: ring_start..self.ring_lens.len(),
+            triangles: Default::default(),
+            edge: false,
+            ring_outline: false,
+            rings: false,
+        }
     }
 
     fn project<P: Fn([f64; 2]) -> [f64; 2]>(

@@ -170,7 +170,7 @@ impl Renderer {
                     self.draw_raster(main, &params, lctx, src, i, raster_animation);
                 }
             }
-            LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Heatmap => {
+            LayerType::Fill | LayerType::FillExtrusion | LayerType::Line | LayerType::Circle | LayerType::Heatmap => {
                 let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { return };
                 // `*-layer-opacity` and `*-layer-blend`: the layer is drawn offscreen, then composited.
                 let layer_opacity = self.layer_opacity(layer).unwrap_or(1.0);
@@ -276,6 +276,9 @@ impl Renderer {
                     #[cfg(feature = "scene-capture")]
                     scene,
                 );
+            }
+            LayerType::FillExtrusion => {
+                render::draw_fill_extrusion(target, layer, ctx, tiles);
             }
             LayerType::Line => {
                 let source_maxzoom = match &src.data {

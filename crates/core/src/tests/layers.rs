@@ -440,3 +440,99 @@ fn strict_validation_covers_what_compilation_tolerates() {
         CompiledStyle::compile(&json).unwrap();
     }
 }
+
+#[test]
+fn hillshade_does_not_stretch_the_last_dem_row_over_a_polar_cap() {
+    // A 4,000 m plateau (terrarium) that ends in a cliff to 0 m at both of Mercator's edges.
+    let rgba: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| if (1..63).contains(&(i / 64)) { [143, 160, 0, 255] } else { [128, 0, 0, 255] })
+        .collect();
+    let dem = ml2d_png::encode_rgba8(&rgba, 64, 64).unwrap();
+    for method in ["standard", "igor", "combined"] {
+        let style = serde_json::json!({"version":8, "projection":{"type":"globe"},
+            "sources":{"dem":{"type":"raster-dem","tiles":["/dem/{z}/{x}/{y}.png"],"tileSize":64,"maxzoom":0,"encoding":"terrarium"}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"white"}},
+                {"id":"shade","type":"hillshade","source":"dem","paint":{"hillshade-method":method,"hillshade-shadow-color":"black"}}]});
+        for lat in [89., -89.] {
+            let view = View { center: [0., lat], zoom: 0., width: 256, height: 256, ..View::tile(0, 0, 0, 256) };
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            for need in r.needs() {
+                r.provide(&need.url, Some(&dem));
+            }
+            let out = r.render().unwrap();
+            let pixel = |x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * 256 + x) * 4..][..4]).unwrap();
+            assert_eq!(pixel(128, 128), [255; 4], "{method} {lat}");
+            // The cliff itself still shades a ring around the cap.
+            assert!((128..256).any(|x| pixel(x, 128)[0] < 230), "{method} {lat}");
+        }
+    }
+}
+
+#[test]
+fn dem_layers_share_tiles_in_any_order() {
+    // Heights that differ at every edge, so that a border not filled from the neighbors shows.
+    let tile = |x: u32, y: u32| {
+        let rgba: Vec<u8> = (0..64 * 64u32)
+            .flat_map(|i| [128 + (x + y) as u8, ((i % 64 + x * 64) * 3) as u8, ((i / 64 + y * 64) * 5) as u8, 255])
+            .collect();
+        ml2d_png::encode_rgba8(&rgba, 64, 64).unwrap()
+    };
+    let relief = serde_json::json!({"id":"relief","type":"color-relief","source":"dem","paint":{"color-relief-opacity":0.5,
+        "color-relief-color":["interpolate",["linear"],["elevation"],0,"blue",300,"lime",800,"red"]}});
+    let shade = serde_json::json!({"id":"shade","type":"hillshade","source":"dem"});
+    let draw = |layers: serde_json::Value, cached: bool| {
+        let style = serde_json::json!({"version":8,"sources":{"dem":{"type":"raster-dem","tiles":["{z}/{x}/{y}"],
+            "tileSize":64,"maxzoom":2,"encoding":"terrarium"}},"layers":layers});
+        let view = View { center: [0., 0.], zoom: 0., width: 256, height: 256, ..View::tile(0, 0, 0, 256) };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.set_keep_buckets(cached);
+        for need in r.needs() {
+            let id: Vec<u32> = need.url.split('/').map(|n| n.parse().unwrap()).collect();
+            r.provide(&need.url, Some(&tile(id[1], id[2])));
+        }
+        let first = r.render().unwrap();
+        assert_eq!(first, r.render().unwrap());
+        first
+    };
+    let both = |cached| draw(serde_json::json!([relief, shade]), cached);
+    // Slopes made from the shared elevations, or from a copy that is dropped.
+    let alone = draw(serde_json::json!([shade]), true);
+    let mut hidden = relief.clone();
+    hidden["paint"]["color-relief-opacity"] = 0.into();
+    assert_eq!(alone, draw(serde_json::json!([hidden, shade]), true));
+    assert_ne!(alone, both(true));
+    assert_eq!(both(true), both(false));
+}
+
+#[test]
+fn dem_borders_follow_the_drawn_neighbors() {
+    // Every view has other neighbors at the edges, and the world copies of one tile differ too.
+    let style = serde_json::json!({"version":8,"sources":{"dem":{"type":"raster-dem","tiles":["{z}/{x}/{y}"],
+            "tileSize":64,"encoding":"terrarium"}},
+        "layers":[{"id":"relief","type":"color-relief","source":"dem","paint":{"color-relief-opacity":0.5,
+            "color-relief-color":["interpolate",["linear"],["elevation"],0,"blue",300,"lime",800,"red"]}},
+            {"id":"shade","type":"hillshade","source":"dem"}]})
+    .to_string();
+    let load = |r: &mut Renderer| {
+        for need in r.needs() {
+            let id: Vec<u32> = need.url.split('/').map(|n| n.parse().unwrap()).collect();
+            let rgba: Vec<u8> = (0..64 * 64u32)
+                .flat_map(|i| [128 + (id[1] + id[2]) as u8, ((i % 64 + id[1] * 64) * 3) as u8, (i / 64 * 5) as u8, 255])
+                .collect();
+            r.provide(&need.url, Some(&ml2d_png::encode_rgba8(&rgba, 64, 64).unwrap()));
+        }
+    };
+    let views = [(0., 0., 0.), (60., 20., 1.), (175., 0., 1.), (0., 0., -3.), (-60., -20., 1.), (0., 0., 0.)]
+        .map(|(lng, lat, zoom)| View { center: [lng, lat], zoom, width: 160, height: 96, ..View::tile(0, 0, 0, 256) });
+    for keep in [true, false] {
+        let mut reused = Renderer::new(&style, views[0]).unwrap();
+        reused.set_keep_buckets(keep);
+        for view in views {
+            reused.set_view(view);
+            load(&mut reused);
+            let mut fresh = Renderer::new(&style, view).unwrap();
+            load(&mut fresh);
+            assert_eq!(reused.render().unwrap(), fresh.render().unwrap(), "{keep} {view:?}");
+        }
+    }
+}

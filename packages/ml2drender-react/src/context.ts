@@ -1,4 +1,4 @@
-import type { OverlayCollector, PresentedMap, WorkerPresentedMap } from '@ml2drender/wasm';
+import type { MercatorMotionOptions, OverlayCollector, PresentedMap, WorkerPresentedMap } from '@ml2drender/wasm';
 import type { BrowserSession } from '@ml2drender/wasm/browser';
 import { createContext, use, useSyncExternalStore } from 'react';
 
@@ -37,7 +37,18 @@ export function createPresentedStore(): PresentedStore {
   };
 }
 
+/** What an application can do with a mounted map. Before the map mounts and after it unmounts, nothing happens. */
+export interface MapHandle {
+  /** Fly to a target through `onViewChange`. The next gesture or motion interrupts it. */
+  flyTo(target: MercatorMotionOptions): void;
+  /** Move to a target at an even pace through `onViewChange`. */
+  easeTo(target: MercatorMotionOptions): void;
+  /** The session while the map is mounted, for `retryFailed()` and queries of `presented`. */
+  getSession(): BrowserSession | undefined;
+}
+
 export interface MapContextValue {
+  readonly handle: MapHandle;
   readonly collector: OverlayCollector;
   readonly presented: PresentedStore;
 }
@@ -48,6 +59,11 @@ export function useMapContext(): MapContextValue {
   const context = use(MapContext);
   if (!context) throw new Error('This component must be inside <Map>');
   return context;
+}
+
+/** The map around the calling component. Never re-renders it. */
+export function useMap(): MapHandle {
+  return useMapContext().handle;
 }
 
 /** The frame on screen, not the latest requested view. Re-renders the caller on every displayed frame. */

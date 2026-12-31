@@ -330,42 +330,62 @@ impl LineBucket {
         *geom = LineGeom::Tessellated(TessellatedLines::from_builder(b, lines));
     }
 
+    fn empty(tile: &crate::tile::RenderTile) -> Self {
+        Self {
+            features: Vec::new(),
+            geom: std::cell::RefCell::new(LineGeom::Raw(RawLines::default())),
+            overscaling: overscaling(tile),
+            edits: super::patch::Edits::new(false),
+            bounds: super::point_bounds(std::iter::empty()),
+        }
+    }
+
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, prefer_raw: bool) -> Self {
-        let mut features = ctx.bucket_features(layer, tf, Some("line-sort-key"));
+        let selection = ctx.geometry_selection(layer, tf, "line-sort-key");
+        if selection.len() == 0 {
+            return Self::empty(&tf.tile);
+        }
+        let per_feature = selection.per_feature();
+        let selected_lines = || {
+            (0..selection.len()).filter_map(|i| {
+                let index = selection.index(i);
+                let f = &tf.layer.features[index];
+                matches!(f.ty, GeomType::LineString | GeomType::Polygon).then_some((i, index, f))
+            })
+        };
+        let mut first = None;
         let mut paths = super::BucketPaths::default();
         let loader = super::BucketPaths::loader(ctx, tf, super::Granularity::Line);
         let overscaling = overscaling(&tf.tile);
         let shared = Joints::shared(layer, ctx, &tf.tile);
-        let keeps_features = ctx.keeps_bucket_features(layer);
         let edits = super::patch::Edits::new(
-            keeps_features && ctx.transform.warp().is_none() && layer.layout("line-sort-key").is_constant(),
+            per_feature && ctx.transform.warp().is_none() && layer.layout("line-sort-key").is_constant(),
         );
 
         // Raw polylines avoid `Builder::add_line` and store ~10× less memory when no feature
         // carries `lineMetrics` clips (which `line-gradient` needs during tessellation).
-        let can_raw = prefer_raw
-            && shared.is_some()
-            && !features
-                .iter()
-                .filter(|f| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
-                .any(|f| f.feature.properties.contains_key(crate::geojson::CLIP_START));
+        let raw_count = if prefer_raw && shared.is_some() {
+            selected_lines().try_fold(0, |count, (_, _, f)| {
+                (!f.properties.contains_key(crate::geojson::CLIP_START)).then_some(count + 1)
+            })
+        } else {
+            None
+        };
 
-        if can_raw {
+        if let Some(count) = raw_count {
             let mut points = Vec::new();
-            let mut path_starts = Vec::new();
-            let mut lines = Vec::new();
+            let mut path_starts = Vec::with_capacity(count);
+            let mut lines = Vec::with_capacity(count);
             // Densifying has projected most points. Keep them for the first draw, unless a cubic
             // stood in for the projection.
             let warp = ctx.transform.warp().filter(|w| !w.is_globe() && ctx.tile_cubic(w, &tf.tile).is_none());
             let project = warp.map(|w| Ctx::tile_projector(w, &tf.tile));
             let mut crs = super::CrsOffsets::default();
-            for (i, f) in
-                features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
-            {
+            for (i, index, f) in selected_lines() {
                 let is_polygon = f.ty == GeomType::Polygon;
                 let points_start = points.len();
                 let paths_start = path_starts.len();
-                paths.load_with_loader(tf, f.index, None, &loader);
+                paths.load_with_loader(tf, index, None, &loader);
                 for (k, line) in paths.iter().enumerate() {
                     if let Some(range) = trim_path(line, is_polygon) {
                         if let Some(project) = &project {
@@ -380,8 +400,9 @@ impl LineBucket {
                 }
                 if points.len() > points_start {
                     let bounds = pack_tile_bounds(points[points_start..].iter().copied());
+                    first.get_or_insert(i);
                     lines.push(FeatureLines::new(
-                        i,
+                        if per_feature { i } else { 0 },
                         is_polygon,
                         points_start..points.len(),
                         paths_start..path_starts.len(),
@@ -389,7 +410,7 @@ impl LineBucket {
                     ));
                 }
             }
-            compact_features(&mut features, &mut lines, keeps_features);
+            let features = selection.finish(ctx, layer, tf, first);
             let bounds = super::point_bounds(points.iter());
             path_starts.shrink_to_fit();
             lines.shrink_to_fit();
@@ -399,34 +420,36 @@ impl LineBucket {
 
         let mut b = Builder::default();
         let mut lines = Vec::new();
-        for (i, f) in
-            features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
-        {
-            let props = &f.feature.properties;
+        for (i, index, f) in selected_lines() {
+            let props = &f.properties;
             b.clip = match (props.get(crate::geojson::CLIP_START), props.get(crate::geojson::CLIP_END)) {
                 (Some(s), Some(e)) => Some((num(&s.to_value()), num(&e.to_value()))),
                 _ => None,
             };
-            b.line_length = tf.layer.features[f.index].geometry.line_length();
+            b.line_length = f.geometry.line_length();
             let local;
             let joints = match &shared {
                 Some(joints) => joints,
                 None => {
-                    local = Joints::new(layer, ctx, Some(f), &tf.tile);
+                    let super::bucket::GeometrySelection::Prepared { features, .. } = &selection else {
+                        unreachable!("feature-dependent line layout requires prepared features");
+                    };
+                    local = Joints::new(layer, ctx, Some(&features[i]), &tf.tile);
                     &local
                 }
             };
             let vertices_start = b.vertices.len();
             let lines_start = b.line_starts.len();
             b.vertex_base = vertices_start;
-            paths.load_with_loader(tf, f.index, None, &loader);
+            paths.load_with_loader(tf, index, None, &loader);
             for line in paths.iter() {
                 joints.add_line(&mut b, line, f.ty == GeomType::Polygon, overscaling);
             }
             if b.vertices.len() > vertices_start {
                 let bounds = pack_tile_bounds(b.vertices[vertices_start..].iter().map(|v| v.pos));
+                first.get_or_insert(i);
                 lines.push(FeatureLines::new(
-                    i,
+                    if per_feature { i } else { 0 },
                     f.ty == GeomType::Polygon,
                     vertices_start..b.vertices.len(),
                     lines_start..b.line_starts.len(),
@@ -434,7 +457,7 @@ impl LineBucket {
                 ));
             }
         }
-        compact_features(&mut features, &mut lines, keeps_features);
+        let features = selection.finish(ctx, layer, tf, first);
         Self {
             features,
             bounds: super::point_bounds(b.vertices.iter().map(|v| &v.pos)),
@@ -621,21 +644,6 @@ impl LineBucket {
     }
 }
 
-// Feature-independent paint reads only one feature for the whole layout group.
-fn compact_features(features: &mut Vec<BucketFeature>, lines: &mut [FeatureLines], keep_all: bool) {
-    if lines.is_empty() {
-        features.clear();
-    } else if !keep_all {
-        let first = lines[0];
-        features.swap(0, first.feature_index());
-        features.truncate(1);
-        for fl in lines {
-            fl.feature &= POLYGON_FLAG;
-        }
-    }
-    features.shrink_to_fit();
-}
-
 impl LineGeom {
     fn lines(&self) -> &[FeatureLines] {
         match self {
@@ -686,7 +694,7 @@ pub(super) fn query_line(
             continue;
         }
         if cached.is_none() && ctx.known_empty(layer, tf.tile) {
-            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, true));
+            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::empty(&tf.tile));
             continue;
         }
         let bucket = match cached {
@@ -743,7 +751,7 @@ pub fn draw_line(
         // The group's filter pass may already show that no feature matches. Do not start one here:
         // a transparent layer below never needs it.
         if cached.is_none() && ctx.known_empty(layer, tf.tile) {
-            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, true));
+            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::empty(&tf.tile));
             continue;
         }
         let shared = if style.shared_paint { style.paint(None, &tf.tile) } else { None };
@@ -1414,6 +1422,58 @@ mod tests {
     fn projected_thin_lines_draw_the_same_from_kept_coordinates() {
         let line = vec![vec![[3000, 2500], [5000, 3500], [4500, 5500], [8000, 5000]]];
         assert!(draw_world(line.clone(), GeomType::LineString, 1) == draw_world(line, GeomType::LineString, 3));
+    }
+
+    #[test]
+    fn filtered_lines_keep_the_first_drawable_row_and_each_paths_clip() {
+        use crate::{expression as ex, mvt};
+        use serde_json::json;
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"l","type":"line","source":"s","filter":["has","road"]}
+        ]}));
+        let layer = &style.layers[0];
+        let groups = super::super::bucket_inputs(&style.layers);
+        let images = crate::sprite::ImageMap::default();
+        let transform = crate::tile::Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let ctx = Ctx::new(&transform, &images).with_bucket_inputs(&groups, false);
+        for clipped in [false, true] {
+            let features = (0..4)
+                .map(|i| {
+                    let mut props = if i == 0 { json!({}) } else { json!({"road":true}) };
+                    // A rejected clip must not prevent raw storage. A later selected
+                    // clip must survive even when the first drawn path has none.
+                    if i == 0 || (clipped && i == 3) {
+                        props[crate::geojson::CLIP_START] = json!(0.25);
+                        props[crate::geojson::CLIP_END] = json!(0.75);
+                    }
+                    let ex::Value::Object(props) = ex::Value::from_json(&props) else { unreachable!() };
+                    let path = if i == 1 { vec![[0, 0]] } else { vec![[0, i], [1000, i]] };
+                    mvt::Feature {
+                        id: None,
+                        ty: GeomType::LineString,
+                        properties: ex::Properties::Object(props),
+                        geometry: mvt::Geometry::from_paths(vec![path]),
+                    }
+                })
+                .collect();
+            let roads = mvt::Layer { name: "roads".into(), extent: 4096, features };
+            let mut tile = super::super::dummy_tile();
+            tile.wrap = i32::from(clipped);
+            let tf = TileFeatures { tile, layer: &roads, mask: &raster::Mask::empty(), buckets: None };
+            for raw in [true, false] {
+                let bucket = LineBucket::new(layer, &ctx, &tf, raw);
+                assert_eq!(bucket.features.len(), 1);
+                assert_eq!(bucket.features[0].index, 2);
+                let geom = bucket.geom.borrow();
+                assert_eq!(geom.lines().len(), 2);
+                assert!(geom.lines().iter().all(|line| line.feature_index() == 0));
+                assert_eq!(matches!(&*geom, LineGeom::Raw(_)), raw && !clipped);
+                if clipped {
+                    let LineGeom::Tessellated(tess) = &*geom else { unreachable!() };
+                    assert_eq!(tess.clips, [(0.25, 0.75)]);
+                }
+            }
+        }
     }
 
     #[test]

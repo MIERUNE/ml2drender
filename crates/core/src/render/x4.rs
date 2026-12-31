@@ -26,15 +26,15 @@ pub struct K {
     pub(crate) zero: v128,
     pub(crate) one: v128,
     pub(crate) inv255: v128,
-    f255: v128,
+    pub(crate) f255: v128,
     half: v128,
-    neg_one: v128,
     dx_lo: v128,
     dx_hi: v128,
     pub(crate) all_ones: v128,
     pub(crate) lanes: v128,
     pub(crate) channel: [v128; 4],
     one_i: v128,
+    neg_one_i: v128,
 }
 
 impl K {
@@ -52,6 +52,7 @@ impl K {
         });
         let lanes = u32x4(0, 1, 2, hoist(3));
         let one_i = i32x4_splat(hoist(1));
+        let neg_one_i = i32x4_splat(hoist(-1));
         let all_ones = u32x4_splat(hoist(u32::MAX));
         let dx_lo = f64x2(0.5, hoist(1.5));
         let dx_hi = f64x2(2.5, hoist(3.5));
@@ -61,13 +62,13 @@ impl K {
             inv255: f(1.0 / 255.0),
             f255: f(255.0),
             half: f(0.5),
-            neg_one: f(-1.0),
             dx_lo,
             dx_hi,
             all_ones,
             lanes,
             channel,
             one_i,
+            neg_one_i,
         }
     }
 }
@@ -112,29 +113,63 @@ pub fn quad<const N: usize>(
 }
 
 struct RowPlaneVec<const N: usize> {
-    p0x: v128,
-    row: [v128; N],
-    gx: [v128; N],
+    lo: [v128; N],
+    hi: [v128; N],
+    step4: [v128; N],
 }
 
 impl<const N: usize> RowPlaneVec<N> {
     #[inline(always)]
-    #[allow(clippy::redundant_closure)]
-    fn new(p: &raster::RowPlane<N>) -> Self {
-        Self { p0x: f64x2_splat(p.p0x), row: p.row.map(|v| f64x2_splat(v)), gx: p.gx.map(|v| f64x2_splat(v)) }
+    fn new(p: &raster::RowPlane<N>, x: usize, k: &K) -> Self {
+        let left = f64x2_splat(x as f64);
+        let p0x = f64x2_splat(p.p0x);
+        let dx_lo = f64x2_sub(f64x2_add(left, k.dx_lo), p0x);
+        let dx_hi = f64x2_sub(f64x2_add(left, k.dx_hi), p0x);
+        let mut lo = [k.zero; N];
+        let mut hi = [k.zero; N];
+        let mut step4 = [k.zero; N];
+        for i in 0..N {
+            let row = f64x2_splat(p.row[i]);
+            let gx = f64x2_splat(p.gx[i]);
+            lo[i] = f64x2_add(row, f64x2_mul(gx, dx_lo));
+            hi[i] = f64x2_add(row, f64x2_mul(gx, dx_hi));
+            step4[i] = f64x2_splat(p.gx[i] * 4.0);
+        }
+        Self { lo, hi, step4 }
     }
 
     #[inline(always)]
-    fn eval(&self, x: usize, k: &K) -> [v128; N] {
-        let left = f64x2_splat(x as f64);
-        let dx_lo = f64x2_sub(f64x2_add(left, k.dx_lo), self.p0x);
-        let dx_hi = f64x2_sub(f64x2_add(left, k.dx_hi), self.p0x);
+    fn load(&self) -> [v128; N] {
         std::array::from_fn(|i| {
-            let lo = f32x4_demote_f64x2_zero(f64x2_add(self.row[i], f64x2_mul(self.gx[i], dx_lo)));
-            let hi = f32x4_demote_f64x2_zero(f64x2_add(self.row[i], f64x2_mul(self.gx[i], dx_hi)));
-            u32x4_shuffle::<0, 1, 4, 5>(lo, hi)
+            u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(self.lo[i]), f32x4_demote_f64x2_zero(self.hi[i]))
         })
     }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        for i in 0..N {
+            self.lo[i] = f64x2_add(self.lo[i], self.step4[i]);
+            self.hi[i] = f64x2_add(self.hi[i], self.step4[i]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn row_pub<const N: usize>(
+    t: &mut Target,
+    mask: Option<&Mask>,
+    k: &K,
+    y: usize,
+    x0: usize,
+    x1: usize,
+    cut: usize,
+    l: raster::RowPlane<N>,
+    r: raster::RowPlane<N>,
+    shade: &mut impl FnMut(&[f32; N]) -> Option<Rgba>,
+    shade4: &mut impl FnMut(&[v128; N], &K) -> Shaded,
+) {
+    row(t, mask, k, y, x0, x1, cut, l, r, shade, shade4);
 }
 
 /// Pixels `x0..x1` of row `y`, with the varyings of `l` before `cut` and of `r` from it on.
@@ -160,8 +195,8 @@ fn row<const N: usize>(
         Some(r) => (r.start, r.end, None),
         None => (x0, x1, mask),
     };
-    let rv = RowPlaneVec::new(&r);
-    let lv = (x0 < cut).then(|| RowPlaneVec::new(&l));
+    let mut on_left = x0 < cut;
+    let mut cur = RowPlaneVec::new(if on_left { &l } else { &r }, x0, k);
     let layer_v = u32x4_splat(t.layer as u32);
     let row_base = y * w;
     let mut x = x0;
@@ -179,18 +214,22 @@ fn row<const N: usize>(
             let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
             keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
         }
+        let left_vary = if on_left && x + 4 > cut {
+            let a = cur.load();
+            cur = RowPlaneVec::new(&r, x, k);
+            on_left = false;
+            Some(a)
+        } else {
+            None
+        };
         if v128_any_true(keep) {
-            let vary = match &lv {
-                Some(lv) if x < cut => {
-                    if x + 4 <= cut {
-                        lv.eval(x, k)
-                    } else {
-                        let left = u32x4_lt(k.lanes, u32x4_splat((cut - x) as u32));
-                        let (a, b) = (lv.eval(x, k), rv.eval(x, k));
-                        std::array::from_fn(|j| v128_bitselect(a[j], b[j], left))
-                    }
+            let vary = match left_vary {
+                Some(a) => {
+                    let left = u32x4_lt(k.lanes, u32x4_splat((cut - x) as u32));
+                    let b = cur.load();
+                    std::array::from_fn(|j| v128_bitselect(a[j], b[j], left))
                 }
-                _ => rv.eval(x, k),
+                None => cur.load(),
             };
             let s = shade4(&vary, k);
             let draw = v128_and(s.draw, keep);
@@ -200,6 +239,7 @@ fn row<const N: usize>(
                 _ => {}
             }
         }
+        cur.advance();
         x += 4;
     }
     for x in x..x1 {
@@ -217,6 +257,7 @@ fn row<const N: usize>(
 
 /// `Target::blend` of the four pixels from `i` where `draw` is set (`raster::blend_pixel`'s
 /// operations, with the lanes holding pixels instead of channels).
+#[cfg_attr(not(all(target_arch = "wasm32", target_feature = "simd128")), inline(never))]
 pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -224,7 +265,8 @@ pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
 
         let simd = WasmSimd128::assume_supported();
         let pixels = (&mut t.px[i..i + 4]).try_into().unwrap();
-        let color = c.map(|v| super::simd::clamp01(simd, v.simd_into(simd)));
+        let (zero, one) = (f32x4_splat(0.0), f32x4_splat(1.0));
+        let color = c.map(|v| f32x4_clamp01(v, zero, one).simd_into(simd));
         super::simd::blend(simd, pixels, color, draw.simd_into(simd));
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -233,17 +275,13 @@ pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
         let one = f32x4_splat(1.0);
         let f255 = f32x4_splat(255.0);
         let bias = f32x4_splat(0.5_f32.next_down());
-        let max255 = i32x4_splat(255);
-        let clamp = |v: v128| {
-            let v = v128_bitselect(zero, v, f32x4_lt(v, zero));
-            v128_bitselect(one, v, f32x4_gt(v, one))
-        };
-        let to_u8 = |val: v128| i32x4_min(i32x4_trunc_sat_f32x4(f32x4_add(val, bias)), max255);
-        let a = clamp(c[3]);
-        let r = clamp(c[0]);
-        let g = clamp(c[1]);
-        let b = clamp(c[2]);
+        let dst = t.px[i..i + 4].as_mut_ptr() as *mut v128;
+        let a = f32x4_clamp01(c[3], zero, one);
+        let r = f32x4_clamp01(c[0], zero, one);
+        let g = f32x4_clamp01(c[1], zero, one);
+        let b = f32x4_clamp01(c[2], zero, one);
         if u32x4_all_true(v128_or(f32x4_ge(a, one), v128_not(draw))) {
+            let to_u8 = |val: v128| i32x4_trunc_sat_f32x4(f32x4_add(val, bias));
             let out = v128_or(
                 v128_or(to_u8(f32x4_mul(r, f255)), u32x4_shl(to_u8(f32x4_mul(g, f255)), 8)),
                 v128_or(u32x4_shl(to_u8(f32x4_mul(b, f255)), 16), u32x4_splat(0xff00_0000)),
@@ -251,25 +289,29 @@ pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
             let final_px = if u32x4_all_true(draw) {
                 out
             } else {
-                let orig = unsafe { v128_load(t.px[i..i + 4].as_ptr() as *const v128) };
+                let orig = unsafe { v128_load(dst as *const v128) };
                 v128_bitselect(out, orig, draw)
             };
-            unsafe { v128_store(t.px[i..i + 4].as_mut_ptr() as *mut v128, final_px) };
+            unsafe { v128_store(dst, final_px) };
             return;
         }
-        let orig = unsafe { v128_load(t.px[i..i + 4].as_ptr() as *const v128) };
-        let inv = f32x4_sub(one, a);
+        let max255 = i32x4_splat(255);
         let mask255 = u32x4_splat(255);
+        let orig = unsafe { v128_load(dst as *const v128) };
+        let inv = f32x4_sub(one, a);
         let ch = |src: v128, dst_bits: v128| {
             let dst = f32x4_convert_u32x4(dst_bits);
-            to_u8(f32x4_add(f32x4_mul(src, f255), f32x4_mul(dst, inv)))
+            i32x4_min(
+                i32x4_trunc_sat_f32x4(f32x4_add(f32x4_add(f32x4_mul(src, f255), f32x4_mul(dst, inv)), bias)),
+                max255,
+            )
         };
         let b0 = ch(r, v128_and(orig, mask255));
         let b1 = ch(g, v128_and(u32x4_shr(orig, 8), mask255));
         let b2 = ch(b, v128_and(u32x4_shr(orig, 16), mask255));
         let b3 = ch(a, u32x4_shr(orig, 24));
         let out = v128_or(v128_or(b0, u32x4_shl(b1, 8)), v128_or(u32x4_shl(b2, 16), u32x4_shl(b3, 24)));
-        unsafe { v128_store(t.px[i..i + 4].as_mut_ptr() as *mut v128, v128_bitselect(out, orig, draw)) };
+        unsafe { v128_store(dst, v128_bitselect(out, orig, draw)) };
     }
 }
 
@@ -285,6 +327,49 @@ pub(crate) fn blend_row4(t: &mut Target, i: usize, c: [v128; 4]) {
     if v128_any_true(draw) {
         blend(t, i, c, draw);
     }
+}
+
+/// Store four opaque pixels whose RGB channels are already in `[0, 1]`.
+#[inline(always)]
+pub(crate) fn store_opaque_unit4(t: &mut Target, i: usize, c: [v128; 4], f255: v128, bias: v128, max255: v128) {
+    let to_u8 = |val: v128| i32x4_min(i32x4_trunc_sat_f32x4(f32x4_add(f32x4_mul(val, f255), bias)), max255);
+    let out = v128_or(
+        v128_or(to_u8(c[0]), u32x4_shl(to_u8(c[1]), 8)),
+        v128_or(u32x4_shl(to_u8(c[2]), 16), u32x4_splat(0xff00_0000)),
+    );
+    unsafe { v128_store(t.px[i..i + 4].as_mut_ptr() as *mut v128, out) };
+}
+
+/// Compact inline SrcOver blend for premultiplied `[0, 1]` colors (omitting clamping and
+/// the separate opaque branch when the caller already fast-paths opaque runs).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn blend_unit4(
+    t: &mut Target,
+    i: usize,
+    c: [v128; 4],
+    draw: v128,
+    one: v128,
+    f255: v128,
+    bias: v128,
+    mask255: v128,
+) {
+    let dst = t.px[i..i + 4].as_mut_ptr() as *mut v128;
+    let orig = unsafe { v128_load(dst as *const v128) };
+    let inv = f32x4_sub(one, c[3]);
+    let ch = |src: v128, dst_bits: v128| {
+        let dst_f = f32x4_convert_u32x4(dst_bits);
+        i32x4_min(
+            i32x4_trunc_sat_f32x4(f32x4_add(f32x4_add(f32x4_mul(src, f255), f32x4_mul(dst_f, inv)), bias)),
+            mask255,
+        )
+    };
+    let b0 = ch(c[0], v128_and(orig, mask255));
+    let b1 = ch(c[1], v128_and(u32x4_shr(orig, 8), mask255));
+    let b2 = ch(c[2], v128_and(u32x4_shr(orig, 16), mask255));
+    let b3 = ch(c[3], u32x4_shr(orig, 24));
+    let out = v128_or(v128_or(b0, u32x4_shl(b1, 8)), v128_or(u32x4_shl(b2, 16), u32x4_shl(b3, 24)));
+    unsafe { v128_store(dst, v128_bitselect(out, orig, draw)) };
 }
 
 /// `f32::clamp(x, 0, 1)` per lane (NaN stays NaN, -0 stays -0).
@@ -512,9 +597,89 @@ pub fn sample_pixels_raw<const C: usize>(
     sample_texels_channels::<C, false, false>((px, w, h, filter), tx, ty, k).unwrap()
 }
 
-#[inline]
-fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO: bool>(
-    (px, w, h, filter): (&[[u8; 4]], usize, usize, crate::image::Filter),
+#[cold]
+#[inline(never)]
+fn gather_clamped_row(row0: &[[u8; 4]], row1: &[[u8; 4]], xi: v128, wmax: v128, k: &K) -> [v128; 4] {
+    let cl = |i: v128| i32x4_max(i32x4_min(i, wmax), k.zero);
+    let cxi = cl(xi);
+    let cxj = cl(i32x4_add(xi, k.one_i));
+    let gather = |row: &[[u8; 4]], idx: v128| {
+        let at = |i: u32| u32::from_ne_bytes(row[i as usize]);
+        u32x4(
+            at(u32x4_extract_lane::<0>(idx)),
+            at(u32x4_extract_lane::<1>(idx)),
+            at(u32x4_extract_lane::<2>(idx)),
+            at(u32x4_extract_lane::<3>(idx)),
+        )
+    };
+    [gather(row0, cxi), gather(row0, cxj), gather(row1, cxi), gather(row1, cxj)]
+}
+
+/// Bilinearly sample the first `C` channels (`0..=255.0` float scale) from two pre-resolved
+/// scanline rows `row0` and `row1` (both of length `>= 2`) with constant vertical blend weights
+/// `fy` and `gy = 1 - fy`.
+#[inline(always)]
+pub fn sample_const_row_raw<const C: usize>(
+    row0: &[[u8; 4]],
+    row1: &[[u8; 4]],
+    wmax: v128,
+    tx: v128,
+    fy: v128,
+    gy: v128,
+    k: &K,
+) -> [v128; C] {
+    let x = f32x4_sub(tx, k.half);
+    let x0 = f32x4_floor(x);
+    let fx = f32x4_sub(x, x0);
+    let xi = i32x4_trunc_sat_f32x4(x0);
+    let [g00, g10, g01, g11] = if u32x4_all_true(u32x4_lt(xi, wmax)) {
+        let ptr0 = row0.as_ptr() as *const u8;
+        let ptr1 = row1.as_ptr() as *const u8;
+        // SAFETY: Every lane has 0 <= xi < row0.len() - 1 and row1.len() == row0.len(),
+        // so reading an unaligned 8-byte pair at `xi * 4` from either row is in bounds.
+        let pair64 = |base: *const u8, idx: u32| unsafe { (base.add(idx as usize * 4) as *const u64).read_unaligned() };
+        let (i0, i1, i2, i3) = (
+            u32x4_extract_lane::<0>(xi),
+            u32x4_extract_lane::<1>(xi),
+            u32x4_extract_lane::<2>(xi),
+            u32x4_extract_lane::<3>(xi),
+        );
+        let ab01 = u64x2(pair64(ptr0, i0), pair64(ptr0, i1));
+        let ab23 = u64x2(pair64(ptr0, i2), pair64(ptr0, i3));
+        let cd01 = u64x2(pair64(ptr1, i0), pair64(ptr1, i1));
+        let cd23 = u64x2(pair64(ptr1, i2), pair64(ptr1, i3));
+        [
+            u32x4_shuffle::<0, 2, 4, 6>(ab01, ab23),
+            u32x4_shuffle::<1, 3, 5, 7>(ab01, ab23),
+            u32x4_shuffle::<0, 2, 4, 6>(cd01, cd23),
+            u32x4_shuffle::<1, 3, 5, 7>(cd01, cd23),
+        ]
+    } else {
+        gather_clamped_row(row0, row1, xi, wmax, k)
+    };
+    let (t00, t10, t01, t11) =
+        (k.channels_raw::<C>(g00), k.channels_raw::<C>(g10), k.channels_raw::<C>(g01), k.channels_raw::<C>(g11));
+    let gx = f32x4_sub(k.one, fx);
+    std::array::from_fn(|c| {
+        let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
+        let bottom = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
+        f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
+    })
+}
+
+/// Bilinearly sample the first `C` channels (`0..=255.0` float scale) of an RGBA8 buffer.
+#[inline(always)]
+pub fn sample_linear_raw<const C: usize>(px: &[[u8; 4]], w: usize, h: usize, u: v128, v: v128, k: &K) -> [v128; C] {
+    let tx = f32x4_mul(u, f32x4_splat(w as f32));
+    let ty = f32x4_mul(v, f32x4_splat(h as f32));
+    sample_linear_texels::<C, false, false>(px, w, h, tx, ty, k).unwrap()
+}
+
+#[inline(always)]
+fn sample_linear_texels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO: bool>(
+    px: &[[u8; 4]],
+    w: usize,
+    h: usize,
     tx: v128,
     ty: v128,
     k: &K,
@@ -523,10 +688,8 @@ fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO
         let raw = k.channels_raw::<C>(pixel);
         if NORMALIZE { raw.map(|c| f32x4_div(c, k.f255)) } else { raw }
     };
-    let (wf, hf) = (f32x4_splat(w as f32), f32x4_splat(h as f32));
-    let int = |t: v128, size: v128| i32x4_trunc_sat_f32x4(f32x4_pmin(f32x4_pmax(t, k.neg_one), size));
     let (wmax, hmax) = (i32x4_splat(w as i32 - 1), i32x4_splat(h as i32 - 1));
-    let wi = i32x4_splat(w as i32);
+    let (wi, hi) = (i32x4_splat(w as i32), i32x4_splat(h as i32));
     let cl = |i: v128, max: v128| i32x4_max(i32x4_min(i, max), k.zero);
     let gather_idx = |idx: v128| {
         let at = |i: u32| u32::from_ne_bytes(px[i as usize]);
@@ -537,71 +700,91 @@ fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO
             at(u32x4_extract_lane::<3>(idx)),
         )
     };
+    let (x, y) = (f32x4_sub(tx, k.half), f32x4_sub(ty, k.half));
+    let (x0, y0) = (f32x4_floor(x), f32x4_floor(y));
+    let (fx, fy) = (f32x4_sub(x, x0), f32x4_sub(y, y0));
+    let (xi, yi) = (i32x4_trunc_sat_f32x4(x0), i32x4_trunc_sat_f32x4(y0));
+    let (g00, g10, g01, g11) =
+        if w >= 2 && h >= 2 && px.len() >= w * h && u32x4_all_true(v128_and(u32x4_lt(xi, wmax), u32x4_lt(yi, hmax))) {
+            let top = i32x4_add(i32x4_mul(yi, wi), xi);
+            let ptr = px.as_ptr() as *const u8;
+            // SAFETY: Every lane has 0 <= xi < w - 1 and 0 <= yi < h - 1, and px.len() >= w * h,
+            // so both `(xi, yi)..=(xi+1, yi)` and `(xi, yi+1)..=(xi+1, yi+1)` are in-bounds 8-byte pairs.
+            let ptr_bot = unsafe { ptr.add(w * 4) };
+            let pair64 =
+                |base: *const u8, idx: u32| unsafe { (base.add(idx as usize * 4) as *const u64).read_unaligned() };
+            let (i0, i1, i2, i3) = (
+                u32x4_extract_lane::<0>(top),
+                u32x4_extract_lane::<1>(top),
+                u32x4_extract_lane::<2>(top),
+                u32x4_extract_lane::<3>(top),
+            );
+            let ab01 = u64x2(pair64(ptr, i0), pair64(ptr, i1));
+            let ab23 = u64x2(pair64(ptr, i2), pair64(ptr, i3));
+            let cd01 = u64x2(pair64(ptr_bot, i0), pair64(ptr_bot, i1));
+            let cd23 = u64x2(pair64(ptr_bot, i2), pair64(ptr_bot, i3));
+            (
+                u32x4_shuffle::<0, 2, 4, 6>(ab01, ab23),
+                u32x4_shuffle::<1, 3, 5, 7>(ab01, ab23),
+                u32x4_shuffle::<0, 2, 4, 6>(cd01, cd23),
+                u32x4_shuffle::<1, 3, 5, 7>(cd01, cd23),
+            )
+        } else {
+            let xi = i32x4_max(i32x4_min(xi, wi), k.neg_one_i);
+            let yi = i32x4_max(i32x4_min(yi, hi), k.neg_one_i);
+            let (cxi, cxj) = (cl(xi, wmax), cl(i32x4_add(xi, k.one_i), wmax));
+            let (ryi, ryj) = (i32x4_mul(cl(yi, hmax), wi), i32x4_mul(cl(i32x4_add(yi, k.one_i), hmax), wi));
+            (
+                gather_idx(i32x4_add(ryi, cxi)),
+                gather_idx(i32x4_add(ryi, cxj)),
+                gather_idx(i32x4_add(ryj, cxi)),
+                gather_idx(i32x4_add(ryj, cxj)),
+            )
+        };
+    if SKIP_ZERO && !v128_any_true(v128_or(v128_or(g00, g10), v128_or(g01, g11))) {
+        return None;
+    }
+    let (t00, t10, t01, t11) = (unpack(g00), unpack(g10), unpack(g01), unpack(g11));
+    let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
+    Some(std::array::from_fn(|c| {
+        let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
+        let bottom = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
+        f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
+    }))
+}
+
+#[inline]
+fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO: bool>(
+    (px, w, h, filter): (&[[u8; 4]], usize, usize, crate::image::Filter),
+    tx: v128,
+    ty: v128,
+    k: &K,
+) -> Option<[v128; C]> {
     match filter {
         crate::image::Filter::Nearest => {
-            let cxi = cl(int(f32x4_floor(tx), wf), wmax);
-            let ryi = i32x4_mul(cl(int(f32x4_floor(ty), hf), hmax), wi);
-            let g = gather_idx(i32x4_add(ryi, cxi));
+            let unpack = |pixel| {
+                let raw = k.channels_raw::<C>(pixel);
+                if NORMALIZE { raw.map(|c| f32x4_div(c, k.f255)) } else { raw }
+            };
+            let (wmax, hmax) = (i32x4_splat(w as i32 - 1), i32x4_splat(h as i32 - 1));
+            let wi = i32x4_splat(w as i32);
+            let cl = |i: v128, max: v128| i32x4_max(i32x4_min(i, max), k.zero);
+            let cxi = cl(i32x4_trunc_sat_f32x4(f32x4_floor(tx)), wmax);
+            let ryi = i32x4_mul(cl(i32x4_trunc_sat_f32x4(f32x4_floor(ty)), hmax), wi);
+            let idx = i32x4_add(ryi, cxi);
+            let at = |i: u32| u32::from_ne_bytes(px[i as usize]);
+            let g = u32x4(
+                at(u32x4_extract_lane::<0>(idx)),
+                at(u32x4_extract_lane::<1>(idx)),
+                at(u32x4_extract_lane::<2>(idx)),
+                at(u32x4_extract_lane::<3>(idx)),
+            );
             if SKIP_ZERO && !v128_any_true(g) {
                 return None;
             }
             Some(unpack(g))
         }
-        crate::image::Filter::Linear => {
-            let (x, y) = (f32x4_sub(tx, k.half), f32x4_sub(ty, k.half));
-            let (x0, y0) = (f32x4_floor(x), f32x4_floor(y));
-            let (fx, fy) = (f32x4_sub(x, x0), f32x4_sub(y, y0));
-            let (xi, yi) = (int(x0, wf), int(y0, hf));
-            let (g00, g10, g01, g11) = if w >= 2
-                && h >= 2
-                && px.len() >= w * h
-                && u32x4_all_true(v128_and(
-                    v128_and(i32x4_ge(xi, k.zero), i32x4_lt(xi, wmax)),
-                    v128_and(i32x4_ge(yi, k.zero), i32x4_lt(yi, hmax)),
-                )) {
-                let top = i32x4_add(i32x4_mul(yi, wi), xi);
-                let ptr = px.as_ptr() as *const u8;
-                // SAFETY: Every lane has 0 <= xi < w - 1 and 0 <= yi < h - 1, and px.len() >= w * h,
-                // so both `(xi, yi)..=(xi+1, yi)` and `(xi, yi+1)..=(xi+1, yi+1)` are in-bounds 8-byte pairs.
-                let pair64 = |idx: u32| unsafe { (ptr.add(idx as usize * 4) as *const u64).read_unaligned() };
-                let (i0, i1, i2, i3) = (
-                    u32x4_extract_lane::<0>(top),
-                    u32x4_extract_lane::<1>(top),
-                    u32x4_extract_lane::<2>(top),
-                    u32x4_extract_lane::<3>(top),
-                );
-                let ab01 = u64x2(pair64(i0), pair64(i1));
-                let ab23 = u64x2(pair64(i2), pair64(i3));
-                let wu = w as u32;
-                let cd01 = u64x2(pair64(i0 + wu), pair64(i1 + wu));
-                let cd23 = u64x2(pair64(i2 + wu), pair64(i3 + wu));
-                (
-                    u32x4_shuffle::<0, 2, 4, 6>(ab01, ab23),
-                    u32x4_shuffle::<1, 3, 5, 7>(ab01, ab23),
-                    u32x4_shuffle::<0, 2, 4, 6>(cd01, cd23),
-                    u32x4_shuffle::<1, 3, 5, 7>(cd01, cd23),
-                )
-            } else {
-                let (cxi, cxj) = (cl(xi, wmax), cl(i32x4_add(xi, k.one_i), wmax));
-                let (ryi, ryj) = (i32x4_mul(cl(yi, hmax), wi), i32x4_mul(cl(i32x4_add(yi, k.one_i), hmax), wi));
-                (
-                    gather_idx(i32x4_add(ryi, cxi)),
-                    gather_idx(i32x4_add(ryi, cxj)),
-                    gather_idx(i32x4_add(ryj, cxi)),
-                    gather_idx(i32x4_add(ryj, cxj)),
-                )
-            };
-            if SKIP_ZERO && !v128_any_true(v128_or(v128_or(g00, g10), v128_or(g01, g11))) {
-                return None;
-            }
-            let (t00, t10, t01, t11) = (unpack(g00), unpack(g10), unpack(g01), unpack(g11));
-            let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
-            Some(std::array::from_fn(|c| {
-                let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
-                let bottom = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
-                f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
-            }))
-        }
+        crate::image::Filter::Linear => sample_linear_texels::<C, NORMALIZE, SKIP_ZERO>(px, w, h, tx, ty, k),
     }
 }
 

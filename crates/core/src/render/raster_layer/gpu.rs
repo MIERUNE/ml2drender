@@ -29,7 +29,7 @@ impl Pixels {
         let level = match self {
             Self::Image(texture, level) => texture.mip_level(*level),
             Self::Slopes(dem, zoom, identity) => dem.slopes(*zoom, *identity).mip_level(0),
-            Self::Heights(dem) => return dem.dem.rows(),
+            Self::Heights(dem) => return dem.elevations().rows(),
         };
         (level.w, level.h, &level.px)
     }

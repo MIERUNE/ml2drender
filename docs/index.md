@@ -18,7 +18,7 @@ This bundle follows the latest published [Open Knowledge Format specification](h
 * [ADR 0001](decisions/0001-pure-rust-sans-io-core.md) - Accepted 2026-12-25 · Keep the rendering core portable with pure Rust and Sans-IO.
 * [ADR 0002](decisions/0002-gl-js-compatible-rendering.md) - Accepted 2026-12-22 · Keep GL JS-compatible rendering by default and add opt-in quality options.
 * [ADR 0003](decisions/0003-style-evaluation-boundary.md) - Accepted 2026-12-25 · Separate style evaluation from rendering.
-* [ADR 0004](decisions/0004-reactivity.md) - Draft · Reactive map sessions, two-layer API split, and cache lifecycle.
+* [ADR 0004](decisions/0004-reactivity.md) - Accepted 2026-12-30 · Reactive map sessions, two-layer API split, and cache lifecycle.
 * [ADR 0005](decisions/0005-projection-independent-rendering.md) - Accepted 2026-12-25 · Separate source tiles from the output projection.
 * [ADR 0006](decisions/0006-text-and-glyph-providers.md) - Accepted 2026-12-25 · Separate glyph supply from label placement.
 * [ADR 0007](decisions/0007-host-bindings.md) - Accepted 2026-12-25 · Keep rendering semantics consistent across host bindings.

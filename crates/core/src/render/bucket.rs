@@ -17,6 +17,74 @@ use crate::mvt::{self, GeomType};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::RenderTile;
 
+/// Fill and line geometry needs only source indices when every peer paints
+/// uniformly and the filter pass already selected the rows in drawing order.
+pub(super) enum GeometrySelection<'a> {
+    All(usize),
+    Matched(std::cell::Ref<'a, [usize]>),
+    Prepared { features: Vec<BucketFeature>, per_feature: bool },
+}
+
+impl Ctx<'_> {
+    pub(super) fn geometry_selection(&self, layer: &Layer, tf: &TileFeatures, sort_key: &str) -> GeometrySelection<'_> {
+        let per_feature = self.keeps_bucket_features(layer);
+        let sort = (layer.layer_type() != &crate::LayerType::FillExtrusion).then_some(sort_key);
+        if !per_feature && layer.source_filter.is_none() && sort.is_none_or(|key| layer.layout(key).is_constant()) {
+            if layer.filter().is_none() || tf.layer.features.is_empty() {
+                return GeometrySelection::All(tf.layer.features.len());
+            }
+            if let Some(indices) = self.filter_indices(layer, tf) {
+                return GeometrySelection::Matched(indices);
+            }
+        }
+        GeometrySelection::Prepared { features: self.bucket_features(layer, tf, sort), per_feature }
+    }
+}
+
+impl GeometrySelection<'_> {
+    pub(super) fn per_feature(&self) -> bool {
+        matches!(self, Self::Prepared { per_feature: true, .. })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::All(n) => *n,
+            Self::Matched(indices) => indices.len(),
+            Self::Prepared { features, .. } => features.len(),
+        }
+    }
+
+    pub(super) fn index(&self, i: usize) -> usize {
+        match self {
+            Self::All(_) => i,
+            Self::Matched(indices) => indices[i],
+            Self::Prepared { features, .. } => features[i].index,
+        }
+    }
+
+    /// The first usable row may follow points or degenerate paths. Translate
+    /// its selection position back to a source index before preparing paint.
+    pub(super) fn finish(
+        self,
+        ctx: &Ctx,
+        layer: &Layer,
+        tf: &TileFeatures,
+        first: Option<usize>,
+    ) -> Vec<BucketFeature> {
+        let Some(first) = first else { return Vec::new() };
+        if let Self::Prepared { mut features, per_feature } = self {
+            if !per_feature {
+                features.swap(0, first);
+                features.truncate(1);
+            }
+            features.shrink_to_fit();
+            features
+        } else {
+            vec![ctx.prepare_feature(layer, tf, self.index(first), false).unwrap()]
+        }
+    }
+}
+
 /// Reused across the sorted features of one line or fill bucket.
 #[derive(Default)]
 pub(super) struct BucketPaths {
@@ -108,9 +176,9 @@ impl BucketPaths {
     }
 
     #[cfg(test)]
-    pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, f: &BucketFeature) {
+    pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, index: usize) {
         let loader = Self::loader(ctx, tf, Granularity::Line);
-        self.load_with_loader(tf, f.index, None, &loader);
+        self.load_with_loader(tf, index, None, &loader);
     }
 
     pub(super) fn load_with_loader<P: Fn([f64; 2]) -> [f64; 2]>(
@@ -319,6 +387,10 @@ impl BucketInputs {
 
     pub(crate) fn compatible(&self, other: &Self) -> bool {
         self.per_feature() == other.per_feature() && (self.geometry_readers == 0) == (other.geometry_readers == 0)
+    }
+
+    pub(super) fn single_layer(&self) -> bool {
+        self.members == 1
     }
 
     pub(crate) fn per_feature(&self) -> bool {
@@ -650,38 +722,77 @@ pub fn classify_rings(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<Vec<
 
 /// `classify_rings` as indices into `rings`.
 pub fn classify_ring_indices(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<usize>> {
-    classify_paths(rings.iter().map(Vec::as_slice), max_rings)
+    let mut polygons = Vec::new();
+    classify_paths(rings.iter().map(Vec::as_slice), max_rings, |polygon| {
+        polygons.push(polygon.iter().map(|&(_, i)| i).collect());
+    });
+    polygons
 }
 
+/// Emit one outer ring and its holes at a time. Multipolygons in a single
+/// feature can contain thousands of disjoint buildings. Reuse the same
+/// (absolute area, ring index) buffer as each building goes into the mesh.
 pub(super) fn classify_paths<'a>(
     rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>,
     max_rings: usize,
-) -> Vec<Vec<usize>> {
+    mut emit: impl FnMut(&[(f64, usize)]),
+) {
     if rings.len() <= 1 {
-        return vec![(0..rings.len()).collect()];
+        emit(&[(0., 0)][..rings.len()]);
+        return;
     }
-    let mut polygons: Vec<Vec<(f64, usize)>> = Vec::new();
-    let mut ccw: Option<bool> = None;
+    let mut polygon = Vec::new();
+    let mut finish = |p: &mut Vec<(f64, usize)>| {
+        if max_rings > 1 && p.len() > max_rings {
+            crate::sort_cold_by(&mut p[1..], |a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            p.truncate(max_rings);
+        }
+        emit(p);
+        p.clear();
+    };
+    let mut ccw = None;
     for (i, ring) in rings.enumerate() {
         let area = signed_area(ring);
         if area == 0.0 {
             continue;
         }
-        let ccw = *ccw.get_or_insert(area < 0.0);
-        if ccw == (area < 0.0) || polygons.is_empty() {
-            polygons.push(vec![(area.abs(), i)]);
-        } else {
-            polygons.last_mut().unwrap().push((area.abs(), i));
+        if *ccw.get_or_insert(area < 0.0) == (area < 0.0) && !polygon.is_empty() {
+            finish(&mut polygon);
+        }
+        polygon.push((area.abs(), i));
+    }
+    if !polygon.is_empty() {
+        finish(&mut polygon);
+    }
+}
+
+#[test]
+fn classified_polygons_keep_holes_and_apply_limits_independently() {
+    let square = |x: f64, size: f64| vec![[x, x], [x + size, x], [x + size, x + size], [x, x + size]];
+    let hole = |x, size| square(x, size).into_iter().rev().collect::<Vec<_>>();
+    let mut rings = [
+        square(0., 0.),
+        square(0., 20.),
+        hole(1., 2.),
+        hole(4., 3.),
+        hole(8., 2.),
+        square(0., 0.),
+        square(30., 20.),
+        hole(31., 2.),
+        hole(34., 3.),
+        square(60., 20.),
+    ];
+    for _ in 0..2 {
+        // The first polygon exceeds the cap. Keep the first of two equally
+        // large holes. The second fits exactly and retains input order.
+        assert_eq!(classify_ring_indices(&rings, 3), [vec![1, 3, 2], vec![6, 7, 8], vec![9]]);
+        assert_eq!(classify_ring_indices(&rings, 0), [vec![1, 2, 3, 4], vec![6, 7, 8], vec![9]]);
+        for ring in &mut rings {
+            ring.reverse();
         }
     }
-    polygons
-        .into_iter()
-        .map(|mut p| {
-            if max_rings > 1 && p.len() > max_rings {
-                crate::sort_cold_by(&mut p[1..], |a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                p.truncate(max_rings);
-            }
-            p.into_iter().map(|(_, r)| r).collect()
-        })
-        .collect()
+    // Empty input and one degenerate ring retain the single-path behavior.
+    assert_eq!(classify_ring_indices(&[], 500), [Vec::<usize>::new()]);
+    assert_eq!(classify_ring_indices(&rings[..1], 500), [vec![0]]);
+    assert!(classify_ring_indices(&[vec![], vec![]], 500).is_empty());
 }

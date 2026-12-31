@@ -1,9 +1,10 @@
 import { chromium } from 'playwright-core';
 import { createServer } from 'vite';
-import { resolve } from 'node:path';
+
 
 // Time the synchronous input handler and count bytes passed to writeBuffer.
 // Neither number measures presentation or GPU completion.
+if (process.argv.includes('--wasm')) throw new Error('Run this script in each checkout with its own Wasm and executor');
 const server = await createServer({ root: import.meta.dirname, logLevel: 'error', server: { port: 0 } });
 await server.listen();
 let browser;
@@ -13,11 +14,9 @@ try {
     args: ['--enable-unsafe-webgpu'],
   });
   const page = await browser.newPage();
-  const wasm = process.argv.indexOf('--wasm');
-  if (wasm !== -1) {
-    const path = resolve(process.argv[wasm + 1]);
-    await page.route('**/ml2drender_wasm.wasm', route => route.fulfill({ path, contentType: 'application/wasm' }));
-  }
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
   await page.addInitScript(() => {
     const send = GPUQueue.prototype.writeBuffer;
     GPUQueue.prototype.writeBuffer = function (...args) {
@@ -72,6 +71,7 @@ try {
   } else {
     await measureSliders(page);
   }
+  if (errors.length) throw new Error(errors.join('\n'));
 } finally {
   await browser?.close();
   await server.close();

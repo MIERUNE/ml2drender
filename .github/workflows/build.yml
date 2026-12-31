@@ -133,8 +133,10 @@ jobs:
       - name: Test on Node.js
         run: pnpm --filter @ml2drender/wasm test
       # In the runner's Chrome, drawing in a worker and on the page's thread.
-      - name: Test the React and Svelte examples
-        run: pnpm --filter demo-react --filter demo-svelte --workspace-concurrency 1 test
+      - name: Test the React and Svelte packages
+        run: pnpm --filter @ml2drender/react --filter @ml2drender/svelte --filter demo-places --workspace-concurrency 1 test
+      - name: Build the React and Svelte packages and examples
+        run: pnpm --filter @ml2drender/react --filter @ml2drender/svelte --filter demo-react --filter demo-svelte --filter demo-places build
       - name: Test interruptible worker refreshes
         run: pnpm build:wasm:interruptible && node packages/ml2drender/tests/interruptible.ts
       - name: Test the Cloudflare Worker offline in workerd

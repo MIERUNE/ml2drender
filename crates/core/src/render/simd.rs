@@ -50,7 +50,7 @@ pub(super) fn blend<S: Simd>(simd: S, dest: &mut [[u8; 4]; 4], color: [f32x4<S>;
 
 /// Round nonnegative channels half up, saturating to the RGBA8 range.
 #[inline(always)]
-fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
+pub(super) fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
     // Adding 0.5 itself rounds its f32 predecessor up to 1. Instead add the
     // predecessor: at 0.5 the sum is a tie that rounds to 1 (even), at every
     // larger half-integer it rounds to the next integer too. The float just
@@ -250,20 +250,50 @@ pub(super) fn cover_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &mut [u
     }
 }
 
-/// Skip blocks of opaque or transparent pixels. Adding one to the high
-/// byte wraps 255 to zero, so only partial alpha sets one of its top seven bits.
+/// Select just the partially transparent pixels. A single antialiased edge
+/// should not force a scalar scan of its opaque or transparent neighbors.
 pub(super) fn unpremultiply<S: Simd>(simd: S, pixels: &mut [[u8; 4]]) {
     let increment = u32x4::splat(simd, 1 << 24);
-    let mask = u32x4::splat(simd, 0xfe00_0000);
+    let partial = u32x4::splat(simd, 0xfe00_0000);
     let zero = u32x4::splat(simd, 0);
     let (blocks, tail) = pixels.as_chunks_mut::<16>();
     for block in blocks {
-        let mut bits = zero;
-        for group in block.as_chunks::<4>().0 {
-            bits |= u32x4::from_slice(simd, &group.map(u32::from_le_bytes)) + increment;
+        // Adding one to alpha maps 255 and 0 to 0 and 1. Most blocks
+        // have no other alpha, so test them before collecting lane bits.
+        let (groups, _) = block.as_chunks::<4>();
+        let [a, b, c, d] =
+            [0, 1, 2, 3].map(|i| u32x4::from_slice(simd, &groups[i].map(u32::from_le_bytes)) + increment);
+        if ((a | b | c | d) & partial).simd_eq(zero).all_true() {
+            continue;
         }
-        if (bits & mask).simd_ne(zero).any_true() {
+        // Pack alpha bytes in the order 0,4,8,12,1,5,... using only shifts
+        // and masks.
+        let alpha = (a >> 24)
+            | ((b >> 16) & u32x4::splat(simd, 0xff00))
+            | ((c >> 8) & u32x4::splat(simd, 0xff_0000))
+            | (d & u32x4::splat(simd, 0xff00_0000));
+        let mut mask = alpha.bitcast::<u8x16<S>>().simd_gt(u8x16::splat(simd, 1)).to_bitmask() as u32;
+        if mask.count_ones() >= 8 {
+            // Solid translucent fills often cover the entire block. Compare
+            // the same incremented words used above, including RGB.
+            if mask == 0xffff {
+                let first = u32x4::splat(simd, u32::from_le_bytes(block[0])) + increment;
+                if ((a ^ first) | (b ^ first) | (c ^ first) | (d ^ first)).simd_eq(zero).all_true() {
+                    let mut pixel = block[0];
+                    super::raster::unpremultiply_pixel(&mut pixel);
+                    block.fill(pixel);
+                    continue;
+                }
+            }
+            // For dense coverage a linear pass costs less than enumerating bits.
             super::raster::unpremultiply(block);
+            continue;
+        }
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            let index = (bit & 3) * 4 + (bit >> 2);
+            super::raster::unpremultiply_pixel(&mut block[index]);
+            mask &= mask - 1;
         }
     }
     super::raster::unpremultiply(tail);

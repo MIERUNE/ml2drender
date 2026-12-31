@@ -31,10 +31,14 @@ beforeEach(async () => {
 const set = (state: Partial<HarnessState>) => page.evaluate(next => window.harness.set(next), state);
 const stats = () => page.evaluate(() => window.harness.stats);
 /** Wait until the pixel at an offset from the center has this color. */
-async function color(expected: string, dx = 0, dy = 0) {
-  await page.waitForFunction(([value, x, y]) => window.harness?.pixel(x, y) === value,
-    [expected, dx, dy] as const, { timeout: 5000 })
-    .catch(async () => assert.equal(await page.evaluate(([x, y]) => window.harness.pixel(x, y), [dx, dy]), expected));
+async function color(expected: string, dx = 0, dy = 0, withAlpha = false) {
+  await page.waitForFunction(
+    ([value, x, y, alpha]) => window.harness?.pixel(x, y, alpha) === value,
+    [expected, dx, dy, withAlpha] as const,
+    { timeout: 5000 },
+  ).catch(async () =>
+    assert.equal(await page.evaluate(([x, y, alpha]) => window.harness.pixel(x, y, alpha), [dx, dy, withAlpha] as const), expected),
+  );
 }
 /** Let pending submissions and draws finish. */
 const settle = () => page.evaluate(async () => {
@@ -196,4 +200,82 @@ test('a map at rest recovers from a failed download', async () => {
   const { requests } = await stats();
   await page.waitForTimeout(5500);
   assert.equal((await stats()).requests, requests, 'a complete map stops asking');
+});
+
+test('moving the camera does not submit the declaration again', async () => {
+  await set({ overlays: [{ id: 'green' }] });
+  await color('#00ff00', ...AREA);
+  await settle();
+  const before = await stats();
+  const camera = () => page.evaluate(() => window.harness.camera().zoom);
+  const zoom = await camera();
+  await page.evaluate(() => window.harness.wheel(-100, -100));
+  await settle();
+  assert.ok(await camera() > zoom);
+  const after = await stats();
+  assert.equal(after.submitted.length, before.submitted.length);
+  assert.ok(after.outcomes.length > before.outcomes.length);
+  // A later declaration still arrives in full.
+  await set({ overlays: [{ id: 'green' }, { id: 'red' }] });
+  await color('#ff0000', ...AREA);
+});
+
+test('dynamic globe mode renders sphere, hides far-side markers, and keeps gestures working', async () => {
+  await set({ base: 'globe', dot: true, markerLng: 0 });
+  await page.evaluate(() => window.harness.setView({ center: [0, 0], zoom: 0 }));
+  // Center is on the sphere (yellow/magenta), top-left corner is outside the globe disk (transparent).
+  await color('#00000000', -195, -145, true);
+  assert.equal(await page.evaluate(() => window.harness.hasMarker()), true);
+
+  // Moving marker to the far side of the Earth hides it automatically.
+  await set({ markerLng: 180 });
+  await settle();
+  assert.equal(await page.evaluate(() => window.harness.hasMarker()), false);
+
+  // Wheel zoom works in globe mode without remounting the session.
+  const beforeCreated = (await stats()).created;
+  await page.evaluate(() => window.harness.wheel(-150));
+  await settle();
+  assert.ok((await page.evaluate(() => window.harness.camera().zoom)) > 0);
+  assert.equal((await stats()).created, beforeCreated);
+  assert.deepEqual(errors, []);
+});
+
+test('a first declaration that fails is reported again until it is valid', async () => {
+  await set({ mounted: false });
+  await set({ mounted: true, overlays: [{ id: 'red', color: 'broken' }] });
+  await settle();
+  const before = await stats();
+  assert.equal(before.outcomes.at(-1)!.status, 'rejected');
+  await page.evaluate(() => window.harness.wheel(-100));
+  await settle();
+  assert.ok((await stats()).submitted.length > before.submitted.length);
+  await set({ overlays: [{ id: 'red' }] });
+  await color('#ff0000', ...AREA);
+});
+
+test('without onViewChange the page keeps its scrolling', async () => {
+  const canvas = () => page.evaluate(() => {
+    const takesWheel = window.harness.takesWheel();
+    const el = document.querySelector('canvas')!;
+    return { takesWheel, touchAction: getComputedStyle(el).touchAction, tabIndex: el.tabIndex };
+  });
+  assert.deepEqual(await canvas(), { takesWheel: true, touchAction: 'none', tabIndex: 0 });
+  await set({ mounted: false });
+  await set({ mounted: true, still: true });
+  await color('#ffff00');
+  assert.deepEqual(await canvas(), { takesWheel: false, touchAction: 'auto', tabIndex: -1 });
+});
+
+test('by default an invalid overlay is logged once and leaves the others alone', async () => {
+  await set({ mounted: false });
+  await set({ mounted: true, plain: true, overlays: [{ id: 'red', order: 1 }] });
+  await color('#ff0000', ...AREA);
+  await set({ base: 'black', overlays: [{ id: 'red', color: 'broken', order: 1 }, { id: 'blue', order: 0 }] });
+  await color('#000000', 190, 140);
+  await color('#ff0000', ...AREA);
+  await page.evaluate(() => window.harness.wheel(-10, -10));
+  await settle();
+  assert.equal(errors.length, 1, errors.join());
+  assert.match(errors[0], /invalid parts/);
 });

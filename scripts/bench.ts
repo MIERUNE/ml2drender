@@ -287,6 +287,7 @@ const cases: Case[] = tileGrids ? [
   {name: 'bright z14, cold start', style: 'bright', view: {center: berlin, zoom: 14, width: 512, height: 512}, cold: true},
   {name: 'bright z15', style: 'bright', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   {name: 'bright z16.5 bearing 17°', style: 'bright', view: {center: berlin, zoom: 16.5, bearing: 17, width: 1024, height: 1024}},
+  {name: 'basic z14', style: 'basic', view: {center: berlin, zoom: 14, width: 1024, height: 1024}},
   {name: 'basic z15', style: 'basic', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   // A zero TTL drops the whole renderer, including any retained parent.
   ...(zeroTtl ? [] : [

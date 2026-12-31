@@ -538,7 +538,7 @@ impl Renderer {
         drawn
     }
 
-    /// Fill each resolved DEM tile's 2px border from its neighbors (MapLibre's `backfillDEM`),
+    /// Pair each resolved DEM tile with the neighbors that fill its 2px border (`backfillDEM`),
     /// reusing cached `DemTile`s (and their lazily prepared hillshade slopes) across pans and
     /// zooms when the tile and its 8 neighbors are unchanged.
     pub(crate) fn backfilled_dems(
@@ -547,7 +547,7 @@ impl Renderer {
         resolved: &[(RenderTile, TileId)],
         direct: bool,
     ) -> Vec<Option<Rc<render::dem::DemTile>>> {
-        let raw: Vec<Option<&Rc<render::dem::Dem>>> = resolved
+        let raw: Vec<Option<&Rc<render::dem::SharedDem>>> = resolved
             .iter()
             .map(|(_, id)| match src.tile(id) {
                 Some(Some(TileData::Dem(d))) => Some(d),
@@ -586,13 +586,9 @@ impl Renderer {
                 {
                     return Some(Rc::clone(cached));
                 }
-                let mut dem = (**center).clone();
-                for (j, _, dx, dy) in neighbors.into_iter().flatten() {
-                    if let Some(b) = raw[j] {
-                        dem.backfill(b, dx, dy);
-                    }
-                }
-                let tile = Rc::new(render::dem::DemTile::new(dem));
+                let neighbors = neighbors.into_iter().flatten();
+                let neighbors = neighbors.filter_map(|(j, _, dx, dy)| Some((Rc::clone(raw[j]?), dx, dy))).collect();
+                let tile = Rc::new(render::dem::DemTile::new(Rc::clone(center), neighbors));
                 if self.keep_buckets
                     && let Some(dem_tiles) = src.dem_tiles()
                 {
@@ -632,7 +628,7 @@ impl Renderer {
         if let Some(params) = &hillshade {
             render::dem::draw_direct_hillshade(target, warp, &tiles, params)
         } else if layer.layer_type() == &LayerType::ColorRelief {
-            let ramp = render::dem::ColorRamp::new(layer, ctx, &tiles[0].1.dem);
+            let ramp = render::dem::ColorRamp::new(layer, ctx, tiles[0].1.elevations());
             render::dem::draw_direct_color_relief(target, warp, &tiles, &ramp)
         } else {
             false
@@ -668,8 +664,8 @@ impl Renderer {
             if let Some(params) = &hillshade {
                 render::dem::draw_hillshade_tile(target, ctx, t, dem, params, mask);
             } else if layer.layer_type() == &LayerType::ColorRelief {
-                let ramp = ramp.get_or_insert_with(|| render::dem::ColorRamp::new(layer, ctx, &dem.dem));
-                render::dem::draw_color_relief_tile(target, ctx, t, &dem.dem, ramp, mask);
+                let ramp = ramp.get_or_insert_with(|| render::dem::ColorRamp::new(layer, ctx, dem.elevations()));
+                render::dem::draw_color_relief_tile(target, ctx, t, dem.elevations(), ramp, mask);
             }
         }
         drawn
@@ -724,9 +720,9 @@ impl Renderer {
                 pictures.extend(tiles.iter().map(|(t, dem)| params.picture(ctx, t, dem, owner(t))));
                 params.numbers()
             } else {
-                let ramp = ColorRamp::new(layer, ctx, &first.dem);
+                let ramp = ColorRamp::new(layer, ctx, first.elevations());
                 pictures.extend(tiles.iter().map(|(t, dem)| ramp.picture(ctx, t, dem, owner(t))));
-                ramp.numbers(&first.dem)
+                ramp.numbers(first.elevations())
             }
         };
         pictures.retain(|p| p.shows(size));

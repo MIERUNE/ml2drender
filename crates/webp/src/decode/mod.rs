@@ -113,7 +113,13 @@ impl Group {
             for bits in 0..1 << FAST_BITS {
                 group.fast.push(group.short_code(bits, cache_size, green));
             }
-            if group.fast.iter().all(|entry| matches!(entry, Fast::Slow)) {
+            // An entry covers an equal share of the bit space, so the counts estimate how
+            // often a lookup resolves. Drop a table that mostly misses, as in streams with
+            // many colors. Keep it if literals or runs hit even occasionally, because they
+            // save more than the failed lookups cost.
+            let hits = group.fast.iter().filter(|entry| !matches!(entry, Fast::Slow)).count();
+            let pixels = group.fast.iter().filter(|entry| matches!(entry, Fast::Literal { .. } | Fast::Run { .. }));
+            if hits < (1 << FAST_BITS) / 2 && pixels.count() < (1 << FAST_BITS) / 16 {
                 group.fast.clear();
             }
         }
@@ -349,8 +355,22 @@ fn image(input: &mut Reader<'_>, w: usize, h: usize, main: bool, green: bool) ->
                 }
                 pixels.push(pixel);
             } else if symbol >= 280 {
-                input.advance(bits)?;
-                pixels.push(cached(&mut cache, symbol - 280));
+                // Consume consecutive cache codes from the same 57-bit window.
+                let mut used = bits;
+                let mut sym = symbol;
+                loop {
+                    pixels.push(cached(&mut cache, sym - 280));
+                    if pixels.len() >= end || used > 57 - 15 {
+                        break;
+                    }
+                    let (next_sym, next_bits) = group.green.lookup(window >> used);
+                    if next_sym < 280 {
+                        break;
+                    }
+                    sym = next_sym;
+                    used += next_bits;
+                }
+                input.advance(used)?;
             } else {
                 input.advance(bits)?;
                 let length = expand(input, symbol - 256)?;

@@ -1330,12 +1330,14 @@ impl Renderer {
     /// With `false`, a render drops each fill and line bucket once the last layer using it is
     /// drawn, instead of keeping it for later renders: a renderer that draws one view needs less
     /// memory (WASM memory never shrinks, so its peak is what a host must fit).
+    /// Nor does it keep glyph files, so text that needs other letters of one asks for it again.
     /// A one-shot render also bypasses the compiled sky's ray cache. It does not
     /// evict cached rays belonging to other renderers that share the style.
     pub fn set_keep_buckets(&mut self, keep: bool) {
         self.invalidate_frame();
         self.keep_buckets = keep;
         *self.last_placement.get_mut() = None;
+        self.glyphs.store.set_keep_files(keep);
         if keep {
             self.output_space.disarm();
         } else if self.view.tiled && !self.projection.is_active() {
@@ -1485,7 +1487,7 @@ impl Renderer {
             let Some(id) = layer.source() else { continue };
             let Some(html) = self.sources.get(id).and_then(|s| s.attribution.as_deref()) else { continue };
             if matches!(layer.layer_type(), LayerType::Background | LayerType::Unsupported(_))
-                || (!cfg!(feature = "gpu-prototype") && *layer.layer_type() == LayerType::FillExtrusion)
+                || (layer.layer_type() == &LayerType::FillExtrusion && self.active_warp().is_some())
                 || seen.contains(id)
                 || html.trim().is_empty()
                 || layer.is_hidden(&ctx)
@@ -1572,6 +1574,8 @@ impl Renderer {
         }
         ctx.text_quality = self.text_quality;
         ctx.line_breaking = self.line_breaking;
+        ctx.keep_buckets = self.keep_buckets;
+        ctx.light = self.style.light.as_deref();
         ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]
         {

@@ -564,7 +564,7 @@ fn collect_pass_items(
                     Positions::Uniform(point, glyph_angle)
                 }
             };
-            let sort_key = bucket.features[sym.feature].sort_key.unwrap_or(0.0);
+            let sort_key = bucket.features[sym.feature].sort_key().unwrap_or(0.0);
             if has_sort_key && bucket.can_overlap {
                 sort_by_key = true;
             }
@@ -699,7 +699,7 @@ fn capture_scene_labels(
                 label_layout(bucket, fi),
                 crate::scene::rgba8(fill),
                 halo,
-                feature.sort_key.unwrap_or(0.0),
+                feature.sort_key().unwrap_or(0.0),
             );
         }
     }

@@ -13,7 +13,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> The CPU renderer draws 2D layers on flat maps and zero-pitch globes. It skips `fill-extrusion` layers. Use fills for building footprints on the CPU. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) drapes fills and lines over a height grid and draws buildings with eleven roof profiles, shadows and ambient occlusion with a tiltable camera. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> The CPU renderer supports orthographic `fill-extrusion` on flat Mercator maps and tiles. Globe views have zero pitch. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) drapes fills and lines over a height grid and draws buildings with eleven roof profiles, shadows and ambient occlusion with a tiltable camera. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -160,6 +160,8 @@ The Rust decoders for [PNG](crates/png/docs/README.md#decoding-and-limits) and [
 
 Set the limit at initialization, for example `MapRenderer.init(style, { wasm, memoryLimit: 96 * 1024 * 1024 })`. The same option works with `createMapSession`. Live input buffers together can use up to half the limit. A single RGBA frame including margins must also fit in half the limit. Styles, caches and simultaneous renders share the instance's memory. Leave additional room for JavaScript, downloaded resources and other instances. See [Wasm memory limits](crates/wasm/README.md) for the host API and error handling.
 
+To draw many images of one style, keep a renderer and call it again. It reuses the style, sprites, glyphs and tiles until `cache.ttlMs`. If each request needs its own renderer, pass a shared cache. Without one, every renderer compiles the style and decodes the sprites and glyphs again. Sharing them cut the time for a 512 px tile by [23 to 54%](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/style-cache.md), depending on the style and not counting downloads.
+
 Create one cache per group of short-lived renderers that can safely reuse the same base styles and receive identical glyph and sprite bytes for a URL. Separate groups when credentials, data versions or virtual resources differ. The loader still owns I/O and response caching.
 
 ```ts
@@ -255,6 +257,10 @@ await update({ style, view, globalState: { selectedId } });
 - Keep passing the complete `featureState` array. On a warm renderer a session can send just
   the changed features. Omitting a property clears that override and omitting a feature clears
   its state.
+  State follows the feature ID when the data changes. Give features stable IDs or use `promoteId`. With
+  `generateId`, IDs follow the order of the features, so a selection can move to another feature.
+- A session keeps sprites and glyphs for as long as their URL stays the same. To change them, publish them under
+  a new URL and submit a style that names it. Expired tiles, images, TileJSON and GeoJSON are refreshed in place.
 - The base style must be valid. A submission with an unknown property, a value out of range, a missing source
   or malformed inline GeoJSON is `rejected`, whatever the session showed before. `MapRenderer` skips such
   declarations instead.
@@ -333,8 +339,9 @@ the displayed view. Styles with geometry above visible symbols keep the exact ce
 So do images larger than 16,777,216 output pixels, such as 3840 × 2160 CSS pixels at a pixel ratio of 2.
 
 On displays with a pixel ratio above 1.25, `attachMapCanvas` also lowers the pixel ratio while the zoom or bearing
-changes and drawing takes longer than 20 ms, so slow devices show more frames of a softer picture. The map is drawn
-sharply again as soon as the motion ends or pauses. Set `adaptivePixelRatio: false` to turn this off. A custom presenter
+changes and drawing takes longer than 33 ms (30 frames per second). It keeps at least three quarters of the ratio, such
+as 1.5 instead of 2, and never goes below 1.25. Slower devices show fewer frames. The map is drawn sharply again as soon
+as the motion ends or pauses. Set `adaptivePixelRatio: false` to turn this off. A custom presenter
 gets smaller frames meanwhile, and the canvas needs a CSS size.
 With your own draw loop, pass `maxPixelRatio` to `session.render()`.
 See the [canvas replay](docs/measurements/pan-regions.md) for timings and the equivalent `render` calls for direct and worker sessions.
@@ -366,6 +373,27 @@ If your framework owns the camera, use `createBrowserSession` with `attachMapCan
 `session.presented` gives coordinates at once and feature queries as promises, so `await` the queries in either case.
 `createMapSession` always draws on the calling thread.
 
+#### Clicks, hover and camera moves
+
+`attachMapPicking` reports clicks and what the pointer is over, next to `attachMapCanvas` or `createBrowserMap` on
+the same canvas. The session needs `queryable: true` to find features.
+
+```ts
+import { attachMapPicking } from '@ml2drender/wasm';
+
+const map = createBrowserMap({ canvas, style, center: [139.76, 35.68], zoom: 12, queryable: true });
+const detach = attachMapPicking(map.session, canvas, {
+  layers: ['shops'],
+  onClick: ({ features: [shop], lngLat }) => {
+    if (shop && lngLat) map.controller.flyTo({ center: lngLat, zoom: 16 });
+  },
+  onHover: event => { canvas.style.cursor = event?.features.length ? 'pointer' : ''; },
+});
+```
+
+A drag or pinch is not a click. Hover ends while a button is pressed, and is checked again when the map comes to rest
+under the pointer. `controller.flyTo` and `controller.easeTo` move the camera until a gesture takes over.
+
 #### Move only the camera
 
 When nothing but the camera changed, call `session.submitView(view)`. It keeps the rest of the latest valid
@@ -380,7 +408,7 @@ await session.submit({ style: edited, overlays, view }); // after any other chan
 ```
 
 Edits made in place to the style, sources or state stay unseen until the next `submit`. The
-[Svelte example](https://github.com/MIERUNE/ml2drender/tree/main/examples/svelte) tracks the camera separately and picks the right call by itself.
+[Svelte package](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-svelte) tracks the camera separately and picks the right call by itself.
 
 #### Skip unchanged sources
 
@@ -1189,7 +1217,11 @@ crates/cli/                test runner and native checks
 packages/ml2drender/       JavaScript API (WebAssembly)
 packages/ml2drender-node/  Node-API addon package
 examples/browser/          demo (Vite + MapLibre GL JS)
-examples/react/            React components over a map session (prototype)
+packages/ml2drender-react/   React components for interactive maps (not published yet)
+packages/ml2drender-svelte/  Svelte 5 components for interactive maps (not published yet)
+examples/react/            page using the React components
+examples/svelte/           page using the Svelte components
+examples/places/           one application in both, with browser tests
 ```
 
 You need Node.js (version in `.node-version`), pnpm (version in `packageManager`), Rust via rustup (version in `rust-toolchain.toml`), and uv for Python. CI (`.github/workflows/build.yml`) builds and tests every package on Linux, macOS and Windows. To release, bump the version, merge, and run the `Release` workflow (`release.yml`) on `main`: on Apple silicon macOS (the XCFramework is byte-identical to CI's only on the same host triple) it points `Package.swift` at the release's XCFramework and its checksum in a commit that only the tag `v<version>` holds, and makes a draft release. Publishing the draft runs `publish.yml`, which publishes to npm and PyPI and attaches CI's XCFramework to the release.
