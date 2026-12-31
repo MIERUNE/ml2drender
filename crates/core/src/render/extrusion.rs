@@ -314,6 +314,32 @@ enum RoofFace {
     Quad([[f64; 2]; 4]),
 }
 
+impl RoofFace {
+    /// Call `f(y, x0, x1)` for each run of covered samples, in thirds of a pixel of a buffer
+    /// with an origin and a size.
+    #[inline(always)]
+    fn runs(&self, (origin_x, origin_y, bw, bh): (f64, f64, usize, usize), mut f: impl FnMut(usize, usize, usize)) {
+        // Reflect X to preserve right/bottom inclusion. The odd grid keeps
+        // center samples for AO and shadows while unioning edge coverage.
+        let width = 3 * bw;
+        let clip = [0, 0, width, 3 * bh];
+        let project = |p: [f64; 2]| [(bw as f64 - (p[0] - origin_x)) * 3.0, (p[1] - origin_y) * 3.0];
+        let run = |y: usize, left: usize, right: usize| f(y, width - right, width - left);
+        match *self {
+            Self::Triangle(t) => {
+                if let Some(setup) = raster::Setup::new(clip, t.map(project)) {
+                    setup.runs(run);
+                }
+            }
+            Self::Quad(q) => {
+                if let Some(setup) = raster::Setup::quad(clip, q.map(project)) {
+                    setup.runs(run);
+                }
+            }
+        }
+    }
+}
+
 // A roof's height and normal depend on the sample position, not on which
 // triangle owns it. Joining convex pairs removes an internal edge and gives
 // the span kernels longer runs, even for narrow buildings.
@@ -551,12 +577,29 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let visible = window.width() * (window.y1 - window.y0);
     let ao_n = ao_win.width() * (ao_win.y1 - ao_win.y0);
     let n = bw * bh;
+    let flat = shapes.iter().all(|s| s.height <= s.eaves + 1e-4);
+    let unlit = flat && !shadows && ao_radius_px <= 0.0;
+    if unlit && shapes.iter().all(|s| s.color == shapes[0].color) {
+        // It does not matter which roof a pixel shows, only how much of it they cover.
+        // Without shadows and occlusion there is no padding either.
+        let mut coverage = vec![0u16; n];
+        for face in &faces {
+            face.runs((origin_x, origin_y, bw, bh), |sy, start, end| {
+                let row = sy / 3 * bw;
+                mark_run(start, end, 3 * (sy % 3), &mut coverage[row..row + bw]);
+            });
+        }
+        let paint = [RoofPaint::new(&light, shapes[0].color)];
+        for (y, masks) in (cy0..cy1).zip(coverage.chunks_exact(bw)) {
+            blend_roofs(target, y, masks, None, &paint, opacity);
+        }
+        return;
+    }
     let mut height_buf = vec![-1.0f32; n];
     let mut columns = (shadows && any_elevated).then(|| ShadowColumns::new(n));
     // Keep the strongest ground occlusion per pixel. Short walls and raised bases
     // contribute less as the clearance approaches the occlusion radius.
     let mut ao_emitter = if ao_radius_px > 0.0 { vec![0.0f32; ao_n] } else { Vec::new() };
-    let flat = shapes.iter().all(|s| s.height <= s.eaves + 1e-4);
     let mut normal_buf = if flat { Vec::new() } else { vec![[0.0f32, 0.0, 1.0]; visible] };
     let mut roof_ids = vec![0u32; visible];
     let mut coverage = vec![0u16; visible];
@@ -628,6 +671,12 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     drop(height_buf);
 
     // 4. Composite ground shadows/AO and shaded roofs once onto target.px inside `target.clip`.
+    if unlit {
+        for (y, (masks, ids)) in (cy0..cy1).zip(coverage.chunks_exact(bw).zip(roof_ids.chunks_exact(bw))) {
+            blend_roofs(target, y, masks, Some(ids), &paints, opacity);
+        }
+        return;
+    }
     #[cfg(simd)]
     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => composite_rows(
         simd,
@@ -892,6 +941,56 @@ fn shade_flat_roof4<S: fearless_simd::Simd>(
     *pixels = out.to_array().map(u32::to_le_bytes);
 }
 
+/// Blend a row of sunlit flat roofs from the left of the clip of `target`. `ids` are the indices in
+/// `paints` of the roofs that own the pixels, or `None` if they all have the first paint.
+fn blend_roofs(target: &mut Target, y: usize, masks: &[u16], ids: Option<&[u32]>, paints: &[RoofPaint], opacity: f32) {
+    let alphas: [f32; 10] =
+        std::array::from_fn(|samples| if samples == 9 { opacity } else { opacity * (samples as f32 / 9.0) });
+    let start = y * target.w + target.clip[0];
+    // The four-pixel groups leave a tail.
+    let tail = if cfg!(simd) { masks.len() / 4 * 4 } else { 0 };
+    #[cfg(simd)]
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        use fearless_simd::{f32x4, prelude::*, u32x4};
+        let channels = |ids: [u32; 4]| {
+            let colors = ids.map(|id| paints[id as usize].sunlit);
+            std::array::from_fn::<_, 3, _>(|c| {
+                f32x4::from_slice(simd, &colors.map(|rgb| f32::from(rgb[c]))) / f32x4::splat(simd, 255.0)
+            })
+        };
+        let mut owners = [0; 4];
+        let mut color = channels(owners);
+        let layer = u32x4::splat(simd, u32::from(target.layer));
+        for (group, mask) in masks.as_chunks::<4>().0.iter().enumerate() {
+            if *mask == [0; 4] {
+                continue;
+            }
+            let x = 4 * group;
+            if let Some(ids) = ids
+                && ids[x..x + 4] != owners
+            {
+                owners = ids.as_chunks::<4>().0[group];
+                color = channels(owners);
+            }
+            let i = start + x;
+            let depth = if target.cull { target.occ[i..i + 4].as_chunks::<4>().0[0] } else { [0; 4] };
+            let keep = u32x4::from_slice(simd, &depth.map(u32::from)).simd_le(layer);
+            let alpha = f32x4::from_slice(simd, &mask.map(|m| alphas[m.count_ones() as usize]));
+            let [r, g, b] = color.map(|c| c * alpha);
+            super::simd::blend(simd, &mut target.px[i..i + 4].as_chunks_mut::<4>().0[0], [r, g, b, alpha], keep);
+        }
+    });
+    for x in tail..masks.len() {
+        let i = start + x;
+        if masks[x] == 0 || target.cull && target.occ[i] > target.layer {
+            continue;
+        }
+        let alpha = alphas[masks[x].count_ones() as usize];
+        let [r, g, b] = paints[ids.map_or(0, |ids| ids[x]) as usize].sunlit.map(|c| f32::from(c) / 255.0 * alpha);
+        target.px[i] = raster::blend_pixel(target.px[i], [r, g, b, alpha]);
+    }
+}
+
 #[cfg(simd)]
 #[inline(always)]
 fn shade_ground4<S: fearless_simd::Simd>(
@@ -981,7 +1080,6 @@ fn crop_window(src: Vec<f32>, src_win: RoofWindow, dst_win: RoofWindow) -> Vec<f
 
 // Each run is one of three subrows. The two ends can cover part of
 // a pixel, all samples between them form a contiguous strip.
-#[cfg(any(test, not(simd)))]
 #[inline]
 fn mark_run(start: usize, end: usize, shift: usize, masks: &mut [u16]) {
     let first = start / 3;
@@ -1268,13 +1366,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
     let frame = shape.frame;
     let track_ao = !ao_emitter.is_empty() && ao_strength > 0.0;
 
-    // Reflect X to preserve right/bottom inclusion. The odd grid keeps
-    // center samples for AO and shadows while unioning edge coverage.
-    let width = 3 * bw;
-    let clip = [0, 0, width, 3 * bh];
-    let project = |p: [f64; 2]| [(bw as f64 - (p[0] - origin_x)) * 3.0, (p[1] - origin_y) * 3.0];
-    let mut run = |sy: usize, left: usize, right: usize| {
-        let (start, end) = (width - right, width - left);
+    let mut run = |sy: usize, start: usize, end: usize| {
         let y = sy / 3;
         let row = y * bw;
         let shift = 3 * (sy % 3);
@@ -1393,19 +1485,8 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
             }
         }
     };
-    for &face in faces {
-        match face {
-            RoofFace::Triangle(t) => {
-                if let Some(setup) = raster::Setup::new(clip, t.map(project)) {
-                    setup.runs(&mut run);
-                }
-            }
-            RoofFace::Quad(q) => {
-                if let Some(setup) = raster::Setup::quad(clip, q.map(project)) {
-                    setup.runs(&mut run);
-                }
-            }
-        }
+    for face in faces {
+        face.runs((origin_x, origin_y, bw, bh), &mut run);
     }
 }
 
@@ -3301,6 +3382,53 @@ mod tests {
                 for y in 0..5 {
                     let j = (y * 39 + i * 3) * 4;
                     assert_eq!(strip[y * 12..y * 12 + 12], full[j..j + 12], "strip {i} row {y} intensity {intensity}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unlit_flat_roofs_match_the_path_with_shadows() {
+        let dx = 360. / (512. * 65536.);
+        let mut features = Vec::new();
+        for i in 0..14 {
+            let (x, y) = (f64::from(i % 5) * 9.3 - 24.7, f64::from(i / 5) * 8.7 - 15.2);
+            // Neighbors overlap by a fraction of a pixel, at several heights.
+            let size = 5.1 + f64::from(i % 4) * 1.6;
+            features.push(rect_feature(
+                x * dx,
+                y * dx,
+                (x + size) * dx,
+                (y + size) * dx,
+                json!({"h": 5 + i * 7 % 11, "id": i}),
+            ));
+        }
+        let draw = |color: &serde_json::Value, opacity: f64, shadow: f64, bearing: f64| {
+            let style = json!({
+                "version": 8,
+                "light": {"shadow-intensity": shadow},
+                "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+                "layers": [
+                    {"id": "bg", "type": "background", "paint": {"background-color": "#7a9b6c"}},
+                    {"id": "e", "type": "fill-extrusion", "source": "s", "paint": {
+                        "fill-extrusion-height": ["get", "h"],
+                        "fill-extrusion-color": color,
+                        "fill-extrusion-opacity": opacity,
+                    }},
+                    // Occludes some roofs.
+                    {"id": "top", "type": "fill", "source": "s", "filter": ["==", ["get", "id"], 6],
+                        "paint": {"fill-color": "#123456"}},
+                ]
+            });
+            render_geojson(style, View { bearing, ..ortho_view([0., 0.], 16., 47, 31) })
+        };
+        for color in
+            [json!("#e08060"), json!(["match", ["%", ["get", "id"], 3], 0, "#e08060", 1, "#224466", "#99bbcc"])]
+        {
+            for opacity in [0.8, 1.] {
+                for bearing in [0., 23.] {
+                    // Too weak to change a color, but it takes the general path.
+                    assert_eq!(draw(&color, opacity, 0., bearing), draw(&color, opacity, 1e-9, bearing));
                 }
             }
         }
