@@ -616,11 +616,7 @@ fn screen<const N: usize>(pixel: &mut [u8; 4], scatter: [f32; N]) {
 #[inline]
 fn screen_span(pixels: &mut [[u8; 4]], a: [f32; 4], step: [f32; 4]) {
     let (start, tail) = cfg_select! {
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ) => {{
+        simd => {{
             let (chunks, tail) = pixels.as_chunks_mut::<4>();
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
                 super::simd::screen_atmosphere(simd, chunks, a, step);

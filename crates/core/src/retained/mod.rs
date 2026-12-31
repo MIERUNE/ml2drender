@@ -16,10 +16,16 @@ use crate::{
 // Pixels below a trailing run of symbols. Never use these as a complete
 // RetainedFrame: the symbols still need global placement and fresh drawing.
 pub(crate) struct PanBackground {
+    pub(crate) pan_hits: Option<Box<query::deferred::PanHits>>,
     pub(crate) stop: usize,
     pub(crate) pixels: Vec<[u8; 4]>,
     // A second view change before drawing must discard the pending shift.
     pub(crate) pending: Option<Scroll>,
+    // Vector tiles delivered since the pixels were drawn, by source.
+    pub(crate) arrived: Vec<(String, TileId)>,
+    // The snapped camera of these pixels while the map rests at its exact center.
+    // The next pan on the same pixel grid goes on from here.
+    pub(crate) resting: Option<Transform>,
 }
 
 // Physical pixels to repaint at each edge, including paint from tiles that
@@ -78,7 +84,7 @@ const MAX_QUERY_ROWS: usize = 128;
 
 /// Rebuild a layer's picking index once this many rows differ from its shared base.
 /// Every update evaluates all of them again.
-const MAX_QUERY_DELTA: usize = 256;
+pub(crate) const MAX_QUERY_DELTA: usize = 256;
 
 /// Lazy feature-state ID → `(tile_index, feature_index)` lookup over raw resolved tiles for one
 /// `(source, source_layer, promote_id)` on a settled fixed-camera frame.
@@ -104,6 +110,7 @@ pub(crate) enum DirtyFeatures {
 // Settled straight RGBA, ready to copy or scroll without another alpha conversion.
 // Never allocated on renderers that do not perform interactive edits or do not retain buckets.
 pub(crate) struct RetainedFrame {
+    pub(crate) pan_hits: Option<Box<query::deferred::PanHits>>,
     pixels: Rc<Vec<[u8; 4]>>,
     w: usize,
     h: usize,
@@ -139,6 +146,15 @@ pub(crate) struct RetainedFrame {
 }
 
 impl RetainedFrame {
+    /// Add hits built after the draw, by draw position.
+    pub(crate) fn set_hits(&mut self, built: &[(usize, std::sync::Arc<query::LayerIndex>)]) {
+        if let Some(layers) = &mut self.query_layers {
+            for (i, layer) in built {
+                layers[*i] = Some(std::sync::Arc::clone(layer));
+            }
+        }
+    }
+
     /// A static draw can follow any animated draw without advancing either clock.
     /// Never let it reuse an intermediate symbol or raster opacity.
     pub(crate) fn fades_settled(symbols: Option<&symbol::fade::Fades>, rasters: Option<&RasterFades>) -> bool {
@@ -160,6 +176,7 @@ impl RetainedFrame {
         dems: render::DemTiles,
     ) -> Box<Self> {
         Box::new(Self {
+            pan_hits: None,
             pixels,
             w,
             h,
@@ -180,7 +197,7 @@ impl RetainedFrame {
 /// Merge strictly overlapping physical-pixel rectangles `[x0, y0, x1, y1]`, as well as
 /// edge-adjacent rectangles that share an exact X or Y span (never merging disjoint L-shaped
 /// strips into their full bounding box).
-fn coalesce_dirty_rects(rects: &mut Vec<[usize; 4]>) {
+pub(crate) fn coalesce_dirty_rects(rects: &mut Vec<[usize; 4]>) {
     let mut changed = true;
     while changed {
         changed = false;
@@ -276,13 +293,14 @@ impl Renderer {
         changed: Option<&[FeatureStateKey]>,
         edit: impl FnOnce(&mut render::FeatureStates),
     ) {
+        self.settle_hits();
         if let Some(changed) = changed
             && self.has_feature_state_size_layer(changed)
         {
             // On failure this drops the retained frame, and the second pass falls back.
             let _ = self.record_feature_state_dirty(changed);
         }
-        self.feature_state.edit(edit);
+        self.feature_state.edit(changed, edit);
         self.after_interactive_edit(|r| changed.is_some_and(|keys| r.record_feature_state_dirty(keys)));
     }
 

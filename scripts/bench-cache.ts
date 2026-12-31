@@ -1,7 +1,7 @@
 // One workload on base and head. The test-only observer runs in a separate build.
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {appendFileSync, copyFileSync, mkdirSync, mkdtempDisposableSync, readFileSync, readdirSync, symlinkSync, writeFileSync} from 'node:fs';
+import {appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempDisposableSync, readFileSync, readdirSync, symlinkSync, writeFileSync} from 'node:fs';
 import {cpus, tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {gzipSync} from 'node:zlib';
@@ -16,6 +16,9 @@ function prepare(source: string, dir: string) {
   for (const file of ['Cargo.toml', 'Cargo.lock', 'crates/core/Cargo.toml']) {
     copyFileSync(join(source, file), join(dir, file));
   }
+  // Sets cfg(simd). A base from before it exists has none.
+  const script = 'crates/core/build.rs';
+  if (existsSync(join(source, script))) copyFileSync(join(source, script), join(dir, script));
   for (const crate of readdirSync(join(source, 'crates'))) {
     if (crate !== 'core') symlinkSync(join(source, 'crates', crate), join(dir, 'crates', crate), 'dir');
   }

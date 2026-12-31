@@ -2,6 +2,9 @@
 //! `symbol_text_and_icon` shaders): glyph and icon quads rasterized with the GL rules.
 
 mod debug;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
+mod icon;
 mod sdf;
 
 pub use debug::draw_collision_debug;
@@ -105,6 +108,15 @@ fn adjacent_tiles_follow_screen_order_at_both_bearings() {
     }
 }
 
+/// Whether the icons or the text of a layer can show. A constant opacity of zero hides them.
+fn pass_shows(layer: &Layer, ctx: &Ctx, tile: &RenderTile, is_text: bool) -> bool {
+    use crate::expression::style::Paint as K;
+    let name = if is_text { K::TextOpacity } else { K::IconOpacity };
+    ctx.has_paint_transition(layer.index)
+        || !layer.paint(name).is_feature_constant()
+        || num(&ctx.paint(layer, name, None, tile)) != 0.0
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Collect physical-pixel screen bounding boxes `[x0, y0, x1, y1]` for placed symbol instances
 /// in `buckets` matching `include(bucket_idx, instance_idx)`. Uses the exact quad projection of
@@ -124,11 +136,12 @@ pub(crate) fn collect_dirty_rects(
     let order: Vec<usize> = (0..buckets.len()).collect();
     let t = ctx.transform;
     let ss = screen_scale(t, w, h);
+    let which = include.map_or(Which::All, Which::If);
     for is_text in [false, true] {
         if buckets.iter().all(|b| (if is_text { &b.text } else { &b.icon }).is_empty()) {
             continue;
         }
-        let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, include);
+        let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, which);
         for item in &items {
             let bucket = &buckets[item.bucket];
             let symbols = if is_text { &bucket.text } else { &bucket.icon };
@@ -194,17 +207,9 @@ pub fn draw_symbol_layer(
 ) {
     let Some(first) = buckets.first() else { return };
     let res = Resolved::for_view(layer, ctx, &first.tile);
-    let constant_or = |name: crate::expression::style::Paint, default: f64| {
-        let p = layer.paint(name);
-        if !ctx.has_paint_transition(layer.index) && p.is_feature_constant() {
-            num(&ctx.paint(layer, name, None, &first.tile))
-        } else {
-            default
-        }
-    };
     let mut order: Vec<usize> = (0..buckets.len()).collect();
     sort_bucket_indices(&mut order, buckets, ctx.transform);
-    if constant_or(crate::expression::style::Paint::IconOpacity, 1.0) != 0.0 {
+    if pass_shows(layer, ctx, &first.tile, false) {
         draw_pass(
             target,
             layer,
@@ -226,7 +231,7 @@ pub fn draw_symbol_layer(
         }
         return;
     }
-    if constant_or(crate::expression::style::Paint::TextOpacity, 1.0) != 0.0 {
+    if pass_shows(layer, ctx, &first.tile, true) {
         draw_pass(
             target,
             layer,
@@ -286,6 +291,17 @@ fn sort_items(items: &mut [Item]) {
     items.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
 }
 
+/// Which instances to look at.
+#[derive(Clone, Copy)]
+enum Which<'a> {
+    All,
+    /// Those of a bucket for which this holds.
+    If(&'a dyn Fn(usize, usize) -> bool),
+    /// All that show anything, by bucket and in ascending order.
+    #[cfg(feature = "gpu-prototype")]
+    Listed(&'a [Vec<u32>]),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_pass_items(
     layer: &Layer,
@@ -296,7 +312,7 @@ fn collect_pass_items(
     placements: &[Vec<InstancePlacement>],
     order: &[usize],
     is_text: bool,
-    include: Option<&dyn Fn(usize, usize) -> bool>,
+    which: Which,
 ) -> (Vec<Item>, bool) {
     let t = ctx.transform;
     let prefix = if is_text { "text" } else { "icon" };
@@ -350,13 +366,18 @@ fn collect_pass_items(
         let text_size = &bucket.text_size;
         // Keep only visible owners. One-based indices leave zero for a hidden symbol.
         let mut owner = vec![0usize; symbols.len()];
-        for (ii, inst) in bucket.instances.iter().enumerate() {
-            if let Some(include) = include
+        let (listed, all) = match which {
+            #[cfg(feature = "gpu-prototype")]
+            Which::Listed(shown) => (Some(shown[bi].iter().map(|&i| i as usize).collect::<Vec<_>>()), 0..0),
+            _ => (None, 0..bucket.instances.len()),
+        };
+        for ii in listed.iter().flatten().copied().chain(all) {
+            if let Which::If(include) = which
                 && !include(bi, ii)
             {
                 continue;
             }
-            let p = &placements[bi][ii];
+            let (inst, p) = (&bucket.instances[ii], &placements[bi][ii]);
             let horizontal_hidden = p.orientation == Some(WritingMode::Vertical);
             let vertical_hidden = matches!(p.orientation, Some(WritingMode::Horizontal | WritingMode::HorizontalOnly));
             if is_text {
@@ -389,6 +410,23 @@ fn collect_pass_items(
                 }
             }
         }
+        // In the order of the symbols, those of the listed instances.
+        let listed: Option<Vec<usize>> = listed.map(|instances: Vec<usize>| {
+            let symbols = |ii: usize| {
+                let inst = &bucket.instances[ii];
+                let [a, b, c] = if is_text { inst.text } else { [inst.icon, None, None] };
+                [a, b, c, if is_text { inst.vertical_text } else { inst.vertical_icon }].into_iter().flatten()
+            };
+            let mut listed: Vec<usize> = instances.into_iter().flat_map(symbols).collect();
+            listed.sort_unstable();
+            listed.dedup();
+            listed
+        });
+        let all = if listed.is_some() { 0..0 } else { 0..symbols.len() };
+        let in_order = || listed.iter().flatten().copied().chain(all.clone());
+        if !along_line {
+            items.reserve(in_order().filter(|&si| owner[si] != 0).count());
+        }
         // `updateLineLabels`: in symbol order, a horizontal label too steep for its line hands
         // over to the vertical one that follows it.
         let mut line_positions: Vec<Option<Vec<(P, f64)>>> = vec![None; if along_line { symbols.len() } else { 0 }];
@@ -398,7 +436,8 @@ fn collect_pass_items(
             // Cull anchors against the placement view, even when the framebuffer
             // omits its margin. A long label can still reach into the output.
             let buf = 256.0 / t.pixel_ratio + placement_margin;
-            for (si, sym) in symbols.iter().enumerate() {
+            for si in in_order() {
+                let sym = &symbols[si];
                 let visible = owner[si] != 0;
                 if !visible || (sym.writing_mode == WritingMode::Vertical && !use_vertical) {
                     continue;
@@ -425,7 +464,7 @@ fn collect_pass_items(
             }
         }
         let sorted = bucket.sort_features_by_y.then(|| super::placement::sorted_symbol_indexes(bucket, map_angle));
-        let natural = if sorted.is_some() { 0..0 } else { 0..symbols.len() };
+        let natural = sorted.is_none().then(in_order).into_iter().flatten();
         let ordered = sorted.iter().flat_map(|order| order.iter()).flat_map(|&ii| {
             let inst = &bucket.instances[ii];
             let indices = if is_text {
@@ -525,7 +564,7 @@ fn collect_pass_items(
                     Positions::Uniform(point, glyph_angle)
                 }
             };
-            let sort_key = bucket.features[sym.feature].sort_key.unwrap_or(0.0);
+            let sort_key = bucket.features[sym.feature].sort_key().unwrap_or(0.0);
             if has_sort_key && bucket.can_overlap {
                 sort_by_key = true;
             }
@@ -660,7 +699,7 @@ fn capture_scene_labels(
                 label_layout(bucket, fi),
                 crate::scene::rgba8(fill),
                 halo,
-                feature.sort_key.unwrap_or(0.0),
+                feature.sort_key().unwrap_or(0.0),
             );
         }
     }
@@ -683,10 +722,9 @@ fn draw_pass(
     let rotation_alignment = if is_text { &res.text_rotation_alignment } else { &res.icon_rotation_alignment };
     let rotate_with_map = rotation_alignment == "map";
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
-    let lay_now = |n: crate::expression::style::Layout| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
     let (items, sort_by_key) =
-        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, None);
+        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, Which::All);
 
     #[cfg(feature = "scene-capture")]
     if is_text && let Some(scene) = scene {
@@ -707,19 +745,7 @@ fn draw_pass(
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
     let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
-    let halo_const = pass.halo_const;
-    let letter_spacing =
-        if is_text && layer.layout(crate::expression::style::Layout::TextLetterSpacing).is_feature_constant() {
-            num(&lay_now(crate::expression::style::Layout::TextLetterSpacing))
-        } else {
-            0.0
-        };
-    let glyph_overlap = letter_spacing * ONE_EM < 0.0 || halo_const.unwrap_or(f64::INFINITY) > 1.0;
-    let icon_size_const = if layer.layout(crate::expression::style::Layout::IconSize).is_feature_constant() {
-        num(&lay_now(crate::expression::style::Layout::IconSize))
-    } else {
-        0.0
-    };
+    let style = PassStyle::new(layer, ctx, is_text, pitch_with_map, pass.halo_const);
 
     // GL projects CSS coordinates into the integer drawing buffer. At
     // fractional DPR the effective x and y scales can differ. Keep the
@@ -728,7 +754,7 @@ fn draw_pass(
 
     // For animated symbols, find blocks touched by both directions
     // before shading. Most quads can still use the normal SIMD path.
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(simd)]
     let k = crate::render::x4::K::new();
     loop {
         let survey = fades.as_ref().is_some_and(|f| f.survey);
@@ -746,23 +772,8 @@ fn draw_pass(
                 }
             }
             let bucket = &buckets[items[i].bucket];
-            let is_sdf = is_text || bucket.sdf_icons;
-            let has_halo = is_sdf && halo_const.unwrap_or(1.0) != 0.0;
-            let icon_linear = is_sdf || icon_size_const != 1.0 || bucket.icons_need_linear || pitch_with_map;
             let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-            // Glyphs are always LINEAR; images inside text only when transformed or sized by zoom.
-            let zoom_sized =
-                matches!(size_data, super::layout::SizeData::Camera { .. } | super::layout::SizeData::Composite { .. });
-            let filter = if is_text {
-                if pitch_with_map || zoom_sized { Filter::Linear } else { Filter::Nearest }
-            } else if icon_linear {
-                Filter::Linear
-            } else {
-                Filter::Nearest
-            };
-
-            let mode = Mode { halo: has_halo, plain: true, is_text, filter };
-            for m in mode.passes(glyph_overlap || bucket.has_cursive_text) {
+            for m in style.modes(bucket) {
                 // The pass fixes paint, gamma and mode. Scale and fade opacity
                 // can still vary between adjacent symbols.
                 let mut fixed_params = None;
@@ -787,7 +798,7 @@ fn draw_pass(
                         is_offset,
                         screen_scale,
                         &m,
-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        #[cfg(simd)]
                         &k,
                     );
                 }
@@ -798,6 +809,46 @@ fn draw_pass(
             Some(f) if f.survey => f.finish_survey(),
             _ => break,
         }
+    }
+}
+
+/// What decides how the buckets of a pass are drawn.
+struct PassStyle {
+    is_text: bool,
+    pitch_with_map: bool,
+    halo_const: Option<f64>,
+    glyph_overlap: bool,
+    icon_size_const: f64,
+}
+
+impl PassStyle {
+    fn new(layer: &Layer, ctx: &Ctx, is_text: bool, pitch_with_map: bool, halo_const: Option<f64>) -> Self {
+        use crate::expression::style::Layout as K;
+        let constant = |n: K| {
+            let value = layer.layout(n);
+            if value.is_feature_constant() { num(&value.evaluate(&ctx.eval_context(ctx.transform.zoom))) } else { 0.0 }
+        };
+        let letter_spacing = if is_text { constant(K::TextLetterSpacing) } else { 0.0 };
+        let glyph_overlap = letter_spacing * ONE_EM < 0.0 || halo_const.unwrap_or(f64::INFINITY) > 1.0;
+        Self { is_text, pitch_with_map, halo_const, glyph_overlap, icon_size_const: constant(K::IconSize) }
+    }
+
+    fn modes(&self, bucket: &SymbolBucket) -> impl Iterator<Item = Mode> + use<> {
+        let is_text = self.is_text;
+        let is_sdf = is_text || bucket.sdf_icons;
+        let halo = is_sdf && self.halo_const.unwrap_or(1.0) != 0.0;
+        // Glyphs are always LINEAR; images inside text only when transformed or sized by zoom.
+        let linear = self.pitch_with_map
+            || if is_text {
+                matches!(
+                    bucket.text_size,
+                    super::layout::SizeData::Camera { .. } | super::layout::SizeData::Composite { .. }
+                )
+            } else {
+                is_sdf || self.icon_size_const != 1.0 || bucket.icons_need_linear
+            };
+        let filter = if linear { Filter::Linear } else { Filter::Nearest };
+        Mode { halo, plain: true, is_text, filter }.passes(self.glyph_overlap || bucket.has_cursive_text)
     }
 }
 
@@ -937,7 +988,7 @@ fn draw_symbol(
     is_offset: bool,
     screen_scale: P,
     m: &Mode,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] k: &crate::render::x4::K,
+    #[cfg(simd)] k: &crate::render::x4::K,
 ) {
     let t = ctx.transform;
     let dpr = t.pixel_ratio;
@@ -1054,6 +1105,15 @@ fn draw_symbol(
             false
         };
         let rect = patch.rect;
+        // Fast direct blit for axis-aligned non-SDF color icons (no triangle split, hoisted UV).
+        if !crossfade
+            && globe_pitched.is_none()
+            && let Tex::Image(img) = &q.tex
+            && !img.sdf
+            && icon::draw_axis_aligned_icon(target, img, &pts, rect, m.filter, paint.opacity * item.opacity)
+        {
+            continue;
+        }
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
         // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
         if !crossfade
@@ -1075,7 +1135,7 @@ fn draw_symbol(
                     rect,
                     params,
                     m,
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    #[cfg(simd)]
                     k,
                 );
                 continue;

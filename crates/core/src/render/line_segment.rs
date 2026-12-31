@@ -119,6 +119,27 @@ pub(super) struct DashPaint<'a> {
     pub scale: f64,
 }
 
+/// Dash coordinates can restart at a vertex. Each segment has its own
+/// distance range, even when the path shares a single atlas entry.
+#[derive(Clone, Copy)]
+struct DashSegment<'a> {
+    dash: DashPaint<'a>,
+    from: f64,
+    slope: f64,
+    length: f64,
+}
+
+impl DashSegment<'_> {
+    #[inline]
+    fn blend(self, paint: &SegPaint, px: &mut [u8; 4], along: f32, perp: f32, dist: f32) {
+        let phase = (self.from + self.slope * (along as f64).clamp(0.0, self.length)) * self.dash.scale;
+        let coverage = self.dash.texture.segment_coverage(phase as f32, perp, paint.outset_f, self.dash.gamma);
+        if coverage > 0.0 {
+            *px = paint.blender.blend(*px, coverage * ((paint.outset_f - dist) * paint.inv_blur).min(1.0));
+        }
+    }
+}
+
 impl Scratch {
     #[inline]
     pub(super) fn clear_pts(&mut self) {
@@ -341,11 +362,11 @@ impl Endpoint {
 
 /// Per-feature premultiplied alpha blender with constants hoisted outside the pixel loop.
 pub(super) struct Blender {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    c255: core::arch::wasm32::v128,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    bias: core::arch::wasm32::v128,
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(simd)]
+    c255: super::v128::v128,
+    #[cfg(simd)]
+    bias: super::v128::v128,
+    #[cfg(not(simd))]
     c255: [f32; 4],
     ca: f32,
 }
@@ -354,14 +375,14 @@ impl Blender {
     #[inline]
     pub(super) fn new(c: Rgba) -> Self {
         let c255 = c.map(|v| v * 255.0);
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(simd)]
         {
-            use core::arch::wasm32::*;
-            let bias = f32x4_splat(std::hint::black_box(0.5_f32.next_down()));
-            let c255 = f32x4(std::hint::black_box(c255[0]), c255[1], c255[2], c255[3]);
+            use super::v128::*;
+            let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+            let c255 = f32x4(hoist(c255[0]), c255[1], c255[2], c255[3]);
             Self { c255, bias, ca: c[3] }
         }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        #[cfg(not(simd))]
         {
             Self { c255, ca: c[3] }
         }
@@ -369,9 +390,9 @@ impl Blender {
 
     #[inline(always)]
     pub(super) fn blend(&self, dest: [u8; 4], alpha: f32) -> [u8; 4] {
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(simd)]
         {
-            use core::arch::wasm32::*;
+            use super::v128::*;
             let px = u32x4_splat(u32::from_ne_bytes(dest));
             let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)));
             let inv = 1.0 - self.ca * alpha;
@@ -382,30 +403,7 @@ impl Blender {
             let u8s = u8x16_narrow_i16x8(u16s, u16s);
             u32x4_extract_lane::<0>(u8s).to_ne_bytes()
         }
-        #[cfg(all(
-            not(all(target_arch = "wasm32", target_feature = "simd128")),
-            any(
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            )
-        ))]
-        {
-            use fearless_simd::prelude::*;
-            use fearless_simd::{Level, dispatch, f32x4, i32x4, u32x4};
-            dispatch!(Level::baseline(), simd => {
-                let dst = u32x4::from_slice(simd, &dest.map(u32::from)).to_float::<f32x4<_>>();
-                let c255 = f32x4::from_slice(simd, &self.c255);
-                let inv = f32x4::splat(simd, 1.0 - self.ca * alpha);
-                let val = c255 * f32x4::splat(simd, alpha) + dst * inv;
-                let biased = val + f32x4::splat(simd, 0.5_f32.next_down());
-                biased.to_int_precise::<i32x4<_>>().min(i32x4::splat(simd, 255)).to_array().map(|v| v as u8)
-            })
-        }
-        #[cfg(not(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        )))]
+        #[cfg(not(simd))]
         {
             let inv = 1.0 - self.ca * alpha;
             std::array::from_fn(|k| {
@@ -709,7 +707,7 @@ impl PathPainter {
                 let from = scratch.distances[k][1];
                 let to = scratch.distances[k + 1][0];
                 let length = (b[0] - a[0]) * u[0] + (b[1] - a[1]) * u[1];
-                (d, from, (to - from) / length, length)
+                DashSegment { dash: d, from, slope: (to - from) / length, length }
             });
             if shifted && let Some(corners) = twisted_quad(a, b, u, turns[k], start, end, r) {
                 draw_quad(target, mask, &self.paint, corners);
@@ -863,66 +861,50 @@ fn make_join(pt: [f64; 2], u_prev: [f64; 2], u_next: [f64; 2], layout: ThinLayou
     (cut(end_includes_zero), cut(!end_includes_zero))
 }
 
-/// Keep one bit per pixel center, starting at cx. Round caps have no linear cut.
-#[inline(always)]
-fn short_mask(cx: f64, cy: f64, clip: EndClip, is_end: bool) -> u32 {
-    let EndClip::HalfPlane { origin, dir, include_zero } = clip else {
-        return 0b1111;
-    };
-    // Orient the normal outwards for a strict cut and inwards for an inclusive
-    // cut. Complementing the latter selects s >= 0, including either signed zero.
-    // Adjacent segments therefore test the same four dots and take opposite bits.
-    let [dx, dy] = if is_end == include_zero { [-dir[0], -dir[1]] } else { dir };
-    let y_term = (cy - origin[1]) * dy;
-    let negative = |x: f64| u32::from((x - origin[0]) * dx + y_term < 0.0);
-    let bits = negative(cx) | negative(cx + 1.0) << 1 | negative(cx + 2.0) << 2 | negative(cx + 3.0) << 3;
-    bits ^ (0b1111 * u32::from(include_zero))
-}
-
-#[inline(always)]
-fn clip_short_span(x: i64, width: i64, cy: f64, start: EndClip, end: EndClip) -> Option<(i64, i64)> {
-    debug_assert!(x >= 0 && (1..=4).contains(&width));
-    let cx = x as usize as f64 + 0.5;
-    let bits = short_mask(cx, cy, start, false) & short_mask(cx, cy, end, true) & ((1u32 << width) - 1);
-    // A row intersected with two half-planes is still a single interval.
-    if bits == 0 {
-        return None;
-    }
-    Some((x + i64::from(bits.trailing_zeros()), x + i64::from(u32::BITS - bits.leading_zeros())))
-}
-
 /// Clip integer pixel interval `[rx0, rx1)` on row `cy` by a linear half-plane.
 /// Guaranteed bit-complementary for adjacent segments sharing `(origin, dir)` with
 /// opposite `is_end` and opposite `include_zero`.
 #[inline(always)]
 fn clip_half_plane(
-    rx0: i64,
-    rx1: i64,
+    rx0: usize,
+    rx1: usize,
     cy: f64,
     origin: [f64; 2],
     dir: [f64; 2],
     is_end: bool,
     include_zero: bool,
-) -> (i64, i64) {
+) -> (usize, usize) {
     // Face the normal into the segment. The signed distance is monotone
     // across a row, so testing its minimum usually accepts the whole span.
     let [dx, dy] = if is_end { [-dir[0], -dir[1]] } else { dir };
     let y_term = (cy - origin[1]) * dy;
-    let inside = |x: i64| {
+    let inside = |x: usize| {
         let s = (x as f64 + 0.5 - origin[0]) * dx + y_term;
         if include_zero { s >= 0.0 } else { s > 0.0 }
     };
     let keep_left = dx < 0.0;
-    if inside(if keep_left { rx1 - 1 } else { rx0 }) {
-        return (rx0, rx1);
-    }
-    if dx == 0.0 {
-        return (rx1, rx1);
+    // Most caps and joins remove only a few pixels. Walk from the outside
+    // until we find a pixel to keep. Stop after eight tests so a long,
+    // nearly horizontal segment still takes logarithmic time to clip.
+    const PROBES: usize = 8;
+    let (mut lo, mut hi) = (rx0, rx1);
+    if keep_left {
+        for _ in 0..PROBES {
+            if lo == hi || inside(hi - 1) {
+                return (lo, hi);
+            }
+            hi -= 1;
+        }
+    } else {
+        for _ in 0..PROBES {
+            if lo == hi || inside(lo) {
+                return (lo, hi);
+            }
+            lo += 1;
+        }
     }
 
-    // The tested pixel is outside. Find the first pixel on the right
-    // side of the cut using the same predicate, including ties.
-    let (mut lo, mut hi) = if keep_left { (rx0, rx1 - 1) } else { (rx0 + 1, rx1) };
+    // Search only the untested interval, using the same rule at ties.
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if inside(mid) == keep_left {
@@ -1007,7 +989,7 @@ fn rasterize_segment<const CULL: bool>(
     u: [f64; 2],
     start: Endpoint,
     end: Endpoint,
-    pattern: Option<(DashPaint<'_>, f64, f64, f64)>,
+    pattern: Option<DashSegment<'_>>,
 ) {
     let r = paint.outset;
     let ux = u[0];
@@ -1027,11 +1009,13 @@ fn rasterize_segment<const CULL: bool>(
     let max_y = (a[1] + pad_ay).max(b[1] + pad_by);
 
     let clip = paint.clip;
-    let y0 = ((min_y - 0.5).ceil() as i64).max(clip[1] as i64);
-    let y1 = ((max_y - 0.5).floor() as i64).min(clip[3] as i64 - 1);
-    let bx0 = ((min_x - 0.5).ceil() as i64).max(clip[0] as i64);
-    let bx1 = ((max_x - 0.5).floor() as i64 + 1).min(clip[2] as i64);
-    if y0 > y1 || bx0 >= bx1 {
+    // Clip in pixel indices. The saturating cast clamps negative bounds to
+    // zero, including an exclusive end just above the first pixel center.
+    let y0 = ((min_y - 0.5).ceil() as usize).max(clip[1]);
+    let y1 = (((max_y - 0.5).floor() + 1.0) as usize).min(clip[3]);
+    let bx0 = ((min_x - 0.5).ceil() as usize).max(clip[0]);
+    let bx1 = (((max_x - 0.5).floor() + 1.0) as usize).min(clip[2]);
+    if y0 >= y1 || bx0 >= bx1 {
         return;
     }
 
@@ -1052,7 +1036,7 @@ fn rasterize_segment<const CULL: bool>(
     let u_step = ux as f32;
     let flat_both = matches!(start.shape, EndShape::Flat) && matches!(end.shape, EndShape::Flat);
 
-    for y in y0..=y1 {
+    for y in y0..y1 {
         let cy = y as f64 + 0.5;
         let (mut rx0, mut rx1) = (bx0, bx1);
 
@@ -1060,8 +1044,8 @@ fn rasterize_segment<const CULL: bool>(
         if steep {
             let mid = cx_mid;
             cx_mid += slope_x;
-            let sx0 = (mid - half_x - 0.5).ceil() as i64;
-            let sx1 = (mid + half_x - 0.5).floor() as i64 + 1;
+            let sx0 = (mid - half_x - 0.5).ceil() as usize;
+            let sx1 = ((mid + half_x - 0.5).floor() + 1.0) as usize;
             if sx0 > rx0 {
                 rx0 = sx0;
             }
@@ -1076,37 +1060,28 @@ fn rasterize_segment<const CULL: bool>(
         }
 
         // Clip against start and end half-planes (caps and join bisectors).
-        let width = rx1 - rx0;
-        if width <= 4 {
-            let Some(span) = clip_short_span(rx0, width, cy, start.clip, end.clip) else {
+        if let EndClip::HalfPlane { origin, dir, include_zero } = start.clip {
+            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, false, include_zero);
+            if rx0 >= rx1 {
                 continue;
-            };
-            (rx0, rx1) = span;
-        } else {
-            if let EndClip::HalfPlane { origin, dir, include_zero } = start.clip {
-                (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, false, include_zero);
-                if rx0 >= rx1 {
-                    continue;
-                }
-            }
-            if let EndClip::HalfPlane { origin, dir, include_zero } = end.clip {
-                (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, true, include_zero);
-                if rx0 >= rx1 {
-                    continue;
-                }
             }
         }
-        let yu = y as usize;
+        if let EndClip::HalfPlane { origin, dir, include_zero } = end.clip {
+            (rx0, rx1) = clip_half_plane(rx0, rx1, cy, origin, dir, true, include_zero);
+            if rx0 >= rx1 {
+                continue;
+            }
+        }
         let (rx0, rx1, px_mask) = match mask {
-            None => (rx0 as usize, rx1 as usize, None),
-            Some(m) => match m.clip_run(yu, rx0 as usize, rx1 as usize) {
+            None => (rx0, rx1, None),
+            Some(m) => match m.clip_run(y, rx0, rx1) {
                 Some(run) if run.is_empty() => continue,
                 Some(run) => (run.start, run.end, None),
-                None => (rx0 as usize, rx1 as usize, Some(m)),
+                None => (rx0, rx1, Some(m)),
             },
         };
 
-        let row_base = yu * w;
+        let row_base = y * w;
         let start_idx = row_base + rx0;
         let end_idx = row_base + rx1;
         let row_px = &mut target.px[start_idx..end_idx];
@@ -1114,8 +1089,24 @@ fn rasterize_segment<const CULL: bool>(
         let cx0 = rx0 as f64 + 0.5;
         let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
 
-        if !paint.stable && flat_both && pattern.is_none() {
-            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
+        if !paint.stable && flat_both {
+            if let Some(segment) = pattern {
+                // The cuts already bound both ends. Only the dash phase needs
+                // the distance along the line, measured from the start.
+                let mut along = ((cx0 - a[0]) * ux + (cy - a[1]) * uy) as f32;
+                let mut perp = perp0;
+                for (k, px) in row_px.iter_mut().enumerate() {
+                    let (p, aa) = (perp, along);
+                    perp += p_step;
+                    along += u_step;
+                    let dist = p.abs();
+                    if dist < outset_f && (!CULL || row_occ[k] <= layer) && px_mask.is_none_or(|m| m.get(rx0 + k, y)) {
+                        segment.blend(paint, px, aa, p, dist);
+                    }
+                }
+            } else {
+                shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, y, perp0, p_step, paint);
+            }
             continue;
         }
 
@@ -1127,7 +1118,7 @@ fn rasterize_segment<const CULL: bool>(
         let need_end = !matches!(end.shape, EndShape::Flat) && (ab0 > 0.0 || ab0 + span_dx > 0.0);
 
         if !paint.stable && !need_start && !need_end && pattern.is_none() {
-            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, yu, perp0, p_step, paint);
+            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, y, perp0, p_step, paint);
             continue;
         }
 
@@ -1178,13 +1169,9 @@ fn rasterize_segment<const CULL: bool>(
             } else {
                 p.abs()
             };
-            if dist < outset_f && (!CULL || row_occ[k] <= layer) && px_mask.is_none_or(|m| m.get(rx0 + k, yu)) {
-                if let Some((dash, from, slope, length)) = pattern {
-                    let phase = (from + slope * (aa as f64).clamp(0.0, length)) * dash.scale;
-                    let coverage = dash.texture.coverage(phase as f32, (p / outset_f).clamp(-1.0, 1.0), dash.gamma);
-                    if coverage > 0.0 {
-                        *px = blender.blend(*px, coverage * ((outset_f - dist) * inv_blur).min(1.0));
-                    }
+            if dist < outset_f && (!CULL || row_occ[k] <= layer) && px_mask.is_none_or(|m| m.get(rx0 + k, y)) {
+                if let Some(segment) = pattern {
+                    segment.blend(paint, px, aa, p, dist);
                 } else if dist <= inner_r {
                     *px = match opaque_px {
                         Some(solid) => solid,
@@ -1368,10 +1355,10 @@ mod tests {
     }
 
     #[test]
-    fn short_spans_match_sequential_endpoint_clips() {
+    fn paired_endpoint_clips_match_pixel_centers() {
         let mut clips = vec![EndClip::None];
         for dir in [[1., 0.], [-1., 0.], [0., 1.], [-0., -1.], [0.3, -0.7], [-1e-14, 1.]] {
-            for x in [5.5_f64.next_down(), 5.5, 5.5_f64.next_up(), 6.5] {
+            for x in [5.5_f64.next_down(), 5.5, 5.5_f64.next_up(), 6.5, 12.5, 19.5] {
                 for include in [false, true] {
                     clips.push(EndClip::half_plane([x, 2.5], dir, include));
                 }
@@ -1380,7 +1367,7 @@ mod tests {
         for &start in &clips {
             for &end in &clips {
                 for cy in [1.5, 2.5, 3.5] {
-                    for width in 1..=4 {
+                    for width in [1, 2, 3, 4, 7, 8, 9, 16, 31] {
                         let (mut lo, mut hi) = (4, 4 + width);
                         for (clip, is_end) in [(start, false), (end, true)] {
                             if lo >= hi {
@@ -1390,7 +1377,20 @@ mod tests {
                                 (lo, hi) = clip_half_plane(lo, hi, cy, origin, dir, is_end, include_zero);
                             }
                         }
-                        assert_eq!(clip_short_span(4, width, cy, start, end), (lo < hi).then_some((lo, hi)));
+                        for x in 4..4 + width {
+                            let inside = |clip, is_end: bool| {
+                                let EndClip::HalfPlane { origin, dir, include_zero } = clip else { return true };
+                                let dot = (x as f64 + 0.5 - origin[0]) * dir[0] + (cy - origin[1]) * dir[1];
+                                if dot == 0.0 {
+                                    include_zero
+                                } else if is_end {
+                                    dot < 0.0
+                                } else {
+                                    dot > 0.0
+                                }
+                            };
+                            assert_eq!((lo..hi).contains(&x), inside(start, false) && inside(end, true));
+                        }
                     }
                 }
             }

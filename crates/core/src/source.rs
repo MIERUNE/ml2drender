@@ -12,7 +12,7 @@ use crate::mvt;
 use crate::render;
 use crate::supercluster;
 use crate::tile::{self, TileId};
-use crate::{J, VectorLayers};
+use crate::{J, PointBuffer, VectorLayers};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -75,25 +75,22 @@ impl TileJson {
 }
 
 /// The source `filter`: features of a FeatureCollection are kept where it evaluates to true
-/// (at zoom 0, against the GeoJSON properties and id).
-fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str) -> bool + Sync)) {
-    if data["type"] != "FeatureCollection" {
-        return;
-    }
-    let mut scan = e.scan();
-    let keep = |f: &J| {
-        let properties = match expression::Value::from_json(&f["properties"]) {
+/// (at zoom 0, against the GeoJSON properties and id). Without a filter all are.
+fn geojson_filter<'a>(
+    filter: Option<&'a expression::Expression>,
+    check: &'a (dyn Fn(&str) -> bool + Sync),
+) -> impl FnMut(&J, &J) -> bool + 'a {
+    let mut scan = filter.map(|e| e.scan());
+    move |id, props| {
+        let Some(scan) = &mut scan else { return true };
+        let properties = match expression::Value::from_json(props) {
             expression::Value::Object(o) => expression::Properties::Object(o),
             _ => Default::default(),
         };
         let mut feature = expression::Feature::new(properties);
-        feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
+        feature.id = (!id.is_null()).then(|| expression::Value::from_json(id));
         let ctx = expression::EvalContext::new(&feature).with_supported_script(check);
         matches!(scan.evaluate(&ctx), expression::Value::Bool(true))
-    };
-    // Preserve source order. Indexing assigns generateId from the filtered positions.
-    if let Some(features) = data.get_mut("features").and_then(J::as_array_mut) {
-        features.retain(keep);
     }
 }
 
@@ -104,6 +101,14 @@ pub(crate) struct GeoJsonConfig {
 }
 
 impl GeoJsonConfig {
+    pub(crate) fn builder(&self, count: usize) -> geojson::Builder {
+        geojson::Builder::new(self.options.clone(), count, self.filter.is_none())
+    }
+
+    pub(crate) fn filter<'a>(&'a self, check: &'a (dyn Fn(&str) -> bool + Sync)) -> impl FnMut(&J, &J) -> bool + 'a {
+        geojson_filter(self.filter.as_deref(), check)
+    }
+
     pub(crate) fn from_options(o: GeoJsonOptions, identity: bool) -> Self {
         let scale = geojson::EXTENT / 512.0;
         let cluster = o.cluster.map(|c| supercluster::Options {
@@ -132,14 +137,31 @@ impl GeoJsonConfig {
         }
     }
 
+    /// Like `build` with a downloaded document. Also whether it has a GeoJSON type.
+    pub(crate) fn read(
+        &self,
+        bytes: &[u8],
+        check: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Option<(geojson::GeoJsonIndex, bool)> {
+        let mut keep = self.filter(check);
+        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut |f| {
+            self.filter.is_none() || keep(&f["id"], &f["properties"])
+        })
+    }
+
     pub(crate) fn build(
         &self,
         mut data: J,
         check: &(dyn Fn(&str) -> bool + Sync),
         inline: bool,
     ) -> geojson::GeoJsonIndex {
-        if let Some(filter) = self.filter.as_deref() {
-            filter_geojson(&mut data, filter, check);
+        // Preserve source order. Indexing assigns generateId from the filtered positions.
+        if self.filter.is_some()
+            && data["type"] == "FeatureCollection"
+            && let Some(features) = data.get_mut("features").and_then(J::as_array_mut)
+        {
+            let mut keep = self.filter(check);
+            features.retain(|f| keep(&f["id"], &f["properties"]));
         }
         let mut index = geojson::GeoJsonIndex::new(&data, self.options.clone());
         if inline && self.filter.is_none() {
@@ -179,20 +201,20 @@ impl PendingConfig {
         check: &(dyn Fn(&str) -> bool + Sync),
         attribution: &mut Option<Rc<str>>,
     ) -> (Data, Option<&'static str>) {
-        let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else {
-            if let Self::TileJson(overrides) = self {
-                *attribution = overrides.tile_json(None).attribution.map(Rc::from);
-            }
-            return (Data::Failed, bytes.map(|_| "it is not valid JSON"));
-        };
+        let invalid = bytes.map(|_| "it is not valid JSON");
         match self {
             Self::GeoJson(config) => {
+                let Some((index, known)) = bytes.and_then(|b| config.read(b, check)) else {
+                    return (Data::Failed, invalid);
+                };
                 // An API can answer with a JSON error message. It has no features.
-                let known = doc["type"].as_str().is_some_and(geojson::is_type);
-                let index = Rc::new(config.build(doc, check, false));
-                (Data::GeoJson { index, inline: None }, (!known).then_some("it has no GeoJSON type"))
+                (Data::GeoJson { index: Rc::new(index), inline: None }, (!known).then_some("it has no GeoJSON type"))
             }
             Self::TileJson(overrides) => {
+                let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else {
+                    *attribution = overrides.tile_json(None).attribution.map(Rc::from);
+                    return (Data::Failed, invalid);
+                };
                 let (tiles, resolved) = TileJson::resolve(overrides, Some(&doc));
                 // Metadata may change without invalidating any decoded tiles.
                 *attribution = resolved;
@@ -227,7 +249,7 @@ pub(crate) enum Data {
 pub(crate) enum TileData {
     Vector(Arc<Vec<mvt::Layer>>),
     Raster(Rc<image::Texture>),
-    Dem(Rc<render::dem::Dem>),
+    Dem(Rc<render::dem::SharedDem>),
 }
 
 /// All style layers that consume this source layer share the decoded tile,
@@ -348,9 +370,9 @@ impl TileCache {
 #[derive(Default)]
 pub(crate) struct VectorCache {
     /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
-    /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
-    /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
-    pub(crate) vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>,
+    /// Include the data tile so fallback parents cannot share the wrong slice, and the buffer
+    /// of its points.
+    pub(crate) vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, PointBuffer), VectorLayers>>,
     /// Layer buckets by `(data tile, canonical tile, overscaled zoom)`, kept across views.
     pub(crate) buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
 }
@@ -532,7 +554,9 @@ impl Source {
     }
 
     #[inline]
-    pub(crate) fn vector_layers(&self) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>> {
+    pub(crate) fn vector_layers(
+        &self,
+    ) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId, PointBuffer), VectorLayers>>> {
         self.vector_cache().map(|v| &v.vector_layers)
     }
 
@@ -608,7 +632,7 @@ impl Source {
         vector
             .vector_layers
             .borrow_mut()
-            .entry((canonical, canonical, false))
+            .entry((canonical, canonical, PointBuffer::Geometry))
             .or_insert_with(|| {
                 let (layer, rows) = index.tile_with_rows(canonical.z, canonical.x, canonical.y);
                 if let Some(rows) = rows {
@@ -631,8 +655,12 @@ impl Source {
         let index = Rc::make_mut(index);
         let dirty = index.commit_update(update);
         let mut patched: Vec<(TileId, usize)> = Vec::new();
-        let mut all_dirty =
-            dirty.had_removals() || dirty.changed_rows().is_empty() || dirty.changed_rows().len() > max_dirty_changes;
+        // The edited features of each patched tile, as a range of `patched`.
+        let mut patched_tiles = HashMap::default();
+        let patchable = !dirty.had_removals()
+            && !dirty.changed_rows().is_empty()
+            && dirty.changed_rows().len() <= max_dirty_changes;
+        let mut all_dirty = !patchable;
         if let SourceStorage::GeoJson { vector, geojson_tile_rows, .. } = &mut self.storage {
             let vector_layers = vector.vector_layers.get_mut();
             let tile_rows = geojson_tile_rows.get_mut();
@@ -640,19 +668,34 @@ impl Source {
                 if !dirty.touches(t) {
                     return true;
                 }
-                if !all_dirty
+                let start = patched.len();
+                // A tile that is made again, such as one with few features, does not affect the others.
+                if patchable
                     && let Some(ordinals) = tile_rows.get(&t)
                     && let VectorLayers::Ready(arc) = layers
                     && let Some(layer) = Arc::make_mut(arc).first_mut()
                     && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
                 {
+                    patched_tiles.insert(t, start..patched.len());
                     return true;
                 }
                 tile_rows.remove(&t);
                 all_dirty = true;
                 false
             });
-            vector.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
+            vector.buckets.get_mut().retain(|&(_, t, _), buckets| {
+                if !dirty.touches(t) {
+                    return true;
+                }
+                // Drawing completes the kept buckets: only it knows the layers and their filters.
+                let (Some(range), Some(buckets)) = (patched_tiles.get(&t), Rc::get_mut(buckets)) else {
+                    return false;
+                };
+                let features: Vec<usize> = patched[range.clone()].iter().map(|&(_, i)| i).collect();
+                let buckets = buckets.get_mut();
+                buckets.retain(|_, bucket| crate::render::keep_edited(bucket.as_ref(), &features));
+                !buckets.is_empty()
+            });
         }
         (dirty, patched, all_dirty)
     }
@@ -1023,7 +1066,10 @@ mod tests {
         tiled.tiles.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
         tiled.other_density.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
         tiled.stale_tiles.insert(data);
-        vector.vector_layers.get_mut().insert((data, child, false), VectorLayers::Ready(Arc::new(Vec::new())));
+        vector
+            .vector_layers
+            .get_mut()
+            .insert((data, child, PointBuffer::Geometry), VectorLayers::Ready(Arc::new(Vec::new())));
         vector.buckets.get_mut().insert((data, child, child.z), Rc::new(std::cell::RefCell::new(HashMap::default())));
         stamp(tiled.last_used.get_mut(), data, clock);
         stamp(slice_last_used.get_mut(), (data, child), clock);
@@ -1041,8 +1087,8 @@ mod tests {
 
         src.invalidate_tile_derived(a);
         assert!(src.tiles().unwrap().contains_key(&a) && src.tiles().unwrap().contains_key(&b));
-        assert!(!src.vector_layers().unwrap().borrow().contains_key(&(a, a_child, false)));
-        assert!(src.vector_layers().unwrap().borrow().contains_key(&(b, b_child, false)));
+        assert!(!src.vector_layers().unwrap().borrow().contains_key(&(a, a_child, PointBuffer::Geometry)));
+        assert!(src.vector_layers().unwrap().borrow().contains_key(&(b, b_child, PointBuffer::Geometry)));
         assert!(!src.slice_last_used().unwrap().borrow().contains_key(&(a, a_child)));
         assert!(src.slice_last_used().unwrap().borrow().contains_key(&(b, b_child)));
         assert!(!src.buckets().unwrap().borrow().contains_key(&(a, a_child, a_child.z)));

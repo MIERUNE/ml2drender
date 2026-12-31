@@ -1,0 +1,31 @@
+// Counts visible layers without a known declaration-level blocker, and what the others need.
+// It reads declarations only: node coverage.mjs style.json...
+import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
+
+const NEEDS = {
+  background: [], fill: [], line: [], circle: [], heatmap: [], hillshade: [], 'color-relief': [], raster: [], symbol: [],
+  'fill-extrusion': ['fill-extrusion-pattern'],
+};
+const all = new Map();
+let layers = 0, drawn = 0;
+const files = process.argv.slice(2);
+for (const file of files) {
+  const visible = JSON.parse(readFileSync(file, 'utf8')).layers.filter(l => l.layout?.visibility !== 'none');
+  const own = new Map();
+  let count = 0;
+  visible.forEach(layer => {
+    const needs = NEEDS[layer.type]?.filter(key => layer.paint?.[key] != null) ?? [layer.type];
+    if (!needs.length) count++;
+    for (const need of needs) own.set(need, (own.get(need) ?? 0) + 1);
+  });
+  for (const [need, n] of own) {
+    const [sum, styles] = all.get(need) ?? [0, 0];
+    all.set(need, [sum + n, styles + 1]);
+  }
+  layers += visible.length;
+  drawn += count;
+  console.log(`${basename(file)}: ${count} of ${visible.length}`, Object.fromEntries(own));
+}
+console.log(`\n${drawn} of ${layers} layers`);
+for (const [need, [n, styles]] of [...all].sort((a, b) => b[1][0] - a[1][0])) console.log(`${need}: ${n} layers in ${styles} of ${files.length} styles`);

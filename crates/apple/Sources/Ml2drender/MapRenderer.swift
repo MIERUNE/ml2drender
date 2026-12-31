@@ -242,6 +242,27 @@ public struct ResourceFailure: Sendable, Hashable, Decodable {
     public let message: String
 }
 
+/// File format for a static map.
+public enum ImageFormat: Sendable {
+    /// Lossless RGBA8 PNG.
+    case png
+    /// Lossless WebP.
+    case webp
+    /// Lossy WebP with lossless alpha. Quality is rounded and clamped to 0–100.
+    case lossyWebp(quality: Double)
+    /// Quality is rounded and clamped to 1–100. Transparency is flattened over black.
+    case jpeg(quality: Double)
+
+    fileprivate func encode(_ image: RenderedImage) async throws -> Data {
+        switch self {
+        case .png: return try await image.pngData()
+        case .webp: return try await image.webpData()
+        case .lossyWebp(let quality): return try await image.webpData(quality: quality)
+        case .jpeg(let quality): return try await image.jpegData(quality: quality)
+        }
+    }
+}
+
 /// A rendered image: `width` x `height` pixels (CSS pixels times `pixelRatio`) of non-premultiplied RGBA8 `data`,
 /// row by row. The encoders run off the caller's actor.
 public struct RenderedImage: Sendable, Hashable {
@@ -251,7 +272,7 @@ public struct RenderedImage: Sendable, Hashable {
     /// One credit per attributed source in first visible layer order, independent of pixel coverage.
     public let attributions: [Attribution]
 
-    /// Lossless RGBA8 PNG.
+    /// Lossless PNG. Opaque images use RGB.
     public func pngData() async throws -> Data {
         try encode { ml2d_encode_png($0, $1, $2, $3) }
     }
@@ -259,6 +280,13 @@ public struct RenderedImage: Sendable, Hashable {
     /// Lossless WebP.
     public func webpData() async throws -> Data {
         try encode { ml2d_encode_webp($0, $1, $2, $3) }
+    }
+
+    /// Lossy WebP at `quality` (0–100, rounded and clamped) with lossless alpha.
+    public func webpData(quality: Double) async throws -> Data {
+        guard quality.isFinite else { throw Ml2drenderError.invalidArgument("quality must be finite") }
+        let q = UInt8(min(100, max(0, jsRound(quality))))
+        return try encode { ml2d_encode_webp_lossy($0, $1, $2, $3, q) }
     }
 
     /// JPEG of `quality` (1–100, rounded and clamped), flattened over black.
@@ -386,6 +414,7 @@ public actor MapRenderer {
     private let onResourceError: ResourceErrorHandler?
     private let ttl: TimeInterval
     private let tiles: TileRetention
+    private let lineBreaking: LineBreaking
     /// The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
     /// `overlapRenders` renders).
     private var current: Slot?
@@ -404,9 +433,11 @@ public actor MapRenderer {
     /// `onResourceError` is called on the renderer's actor for each downloaded resource that could not be read. The
     /// map is still drawn, as if the resource were empty or missing, unless it throws. It is not called for nil (HTTP
     /// 404) or for downloads that failed.
+    ///
+    /// `lineBreaking` is where labels may break into lines (see ``LineBreaking``).
     public init(
         style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300, cacheTiles: TileRetention = .lru,
-        sourceFilters: Data? = nil, onResourceError: ResourceErrorHandler? = nil
+        sourceFilters: Data? = nil, onResourceError: ResourceErrorHandler? = nil, lineBreaking: LineBreaking = .unicode
     ) throws {
         let json = try? JSONSerialization.jsonObject(with: style)
         guard let object = json as? [String: Any], object["layers"] is [Any] else {
@@ -430,6 +461,22 @@ public actor MapRenderer {
         self.onResourceError = onResourceError
         self.ttl = cacheTTL
         self.tiles = cacheTiles
+        self.lineBreaking = lineBreaking
+    }
+
+    /// Draw a tile and return the encoded file.
+    public func renderEncoded(_ tile: Tile, format: ImageFormat) async throws -> Data {
+        try await format.encode(renderTile(tile))
+    }
+
+    /// Draw a camera view and return the encoded file.
+    public func renderEncoded(_ view: View, format: ImageFormat) async throws -> Data {
+        try await format.encode(renderView(view))
+    }
+
+    /// Draw a bounding box and return the encoded file.
+    public func renderEncoded(_ box: LngLatBox, format: ImageFormat) async throws -> Data {
+        try await format.encode(render(box))
     }
 
     /// Fetch required resources and return a new RGBA image of a Web Mercator camera.
@@ -570,6 +617,7 @@ public actor MapRenderer {
             let core = try Core(style: String(decoding: coreStyle, as: UTF8.self))
             // A core that discards buckets after each render drops them as soon as they are drawn.
             if ttl == 0 || tiles != .lru { core.setKeepBuckets(false) }
+            if lineBreaking == .glJs { core.setGlJsLineBreaks(true) }
             slot = Slot(core: core, createdAt: now)
             current = slot
         }
@@ -599,6 +647,14 @@ public enum TileRetention: String, Sendable {
     case parent
     /// Drop all tiles.
     case none
+}
+
+/// Where labels may break into lines.
+public enum LineBreaking: String, Sendable {
+    /// The Unicode line breaking algorithm (UAX #14). A number also stays with the ideograph after it.
+    case unicode
+    /// Where MapLibre GL JS breaks them. A line can start with a small kana or a closing bracket.
+    case glJs
 }
 
 /// Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.
@@ -667,6 +723,21 @@ public struct ProjectedRenderer: Sendable {
             throw invalid("z, x and y must be non-negative integers")
         }
         return try tileMatrix(projjson: projjson, grid: grid, z: z, x: x, y: y)
+    }
+
+    /// Draw a tile and return the encoded file.
+    public func renderEncoded(_ tile: Tile, format: ImageFormat) async throws -> Data {
+        try await format.encode(renderTile(tile))
+    }
+
+    /// Draw a camera view and return the encoded file.
+    public func renderEncoded(_ view: View, format: ImageFormat) async throws -> Data {
+        try await format.encode(renderView(view))
+    }
+
+    /// Draw a bounding box and return the encoded file.
+    public func renderEncoded(_ box: ProjectedBox, format: ImageFormat) async throws -> Data {
+        try await format.encode(render(box))
     }
 
     /// Fetch required resources and return a new RGBA image of `box` (CRS units). Throws

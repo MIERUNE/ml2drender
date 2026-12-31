@@ -3,32 +3,40 @@
 pub(crate) mod atmosphere;
 mod background;
 mod bucket;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod changes;
 mod circle;
 mod coordinates;
 pub mod dem;
 mod densify;
 mod direct;
+pub mod extrusion;
 mod fill;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use fill::{ExtrusionLight, ExtrusionMesh, gpu_extrusions, gpu_fills};
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
 pub mod heatmap;
-#[cfg(any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64"))]
+#[cfg(all(simd, not(target_arch = "wasm32")))]
 mod kernel;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(simd)]
 mod libm4;
 mod line;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use line::{dash_rows, gpu_lines};
 mod line_segment;
 mod paint_extent;
+mod patch;
 mod pattern;
 pub mod raster;
 pub mod raster_layer;
 mod rounded;
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    target_arch = "x86_64",
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-))]
+#[cfg(simd)]
 mod simd;
 mod tile_warp;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(simd)]
+pub(crate) mod v128;
+#[cfg(simd)]
 pub(crate) mod x4;
 
 use crate::expression::{self as ex, CanonicalTileId, Value};
@@ -40,7 +48,7 @@ pub use background::{Pass, background_clear, draw_background};
 #[cfg(test)]
 pub(crate) use bucket::cache_bytes;
 pub use bucket::{BucketFeature, TileBuckets, TileFeatures, classify_ring_indices, classify_rings};
-pub(crate) use bucket::{BucketInputs, BucketKey, GeometryBucket, HostShape, StoredShape, bucket_inputs};
+pub(crate) use bucket::{BucketInputs, BucketKey, GeometryBucket, HostShape, StoredShape, bucket_inputs, keep_edited};
 use bucket::{BucketPaths, Rounding, classify_paths, geometry_type, point_bounds, signed_area};
 pub use circle::draw_circle;
 use circle::query_circle;
@@ -53,11 +61,12 @@ pub(crate) use densify::{BEND_PX, Cubic, EDGE_STEPS, SmoothGrids, densify_grid_b
 use densify::{CUBIC_HALF, CUBIC_PX, CheckedEdges, OrthoBend, OrthoChords, SMOOTH_GRID, densify_into, mid, subdivide};
 pub use densify::{Granularity, Split, densify};
 use densify::{PROJECTED_SEGMENT, SMOOTH_BUFFER, UNPROJECTED};
+pub use extrusion::draw_fill_extrusion;
 pub use fill::draw_fill;
 use fill::query_fill;
 #[cfg(test)]
 use fill::{
-    FillBucket, FillPolygon, bent_short_edge, clip_globe_rings, convex_ring_outline, projected_ring_outline,
+    FillBucket, FillPolygon, bent_short_edge, clip_globe_rings, projected_ring_outline, simple_ring_outline,
     triangle_outline,
 };
 pub use line::draw_line;
@@ -66,12 +75,19 @@ pub(crate) use paint_extent::{
     layer_paint_translate, layer_queries_depend_on_feature_state, layer_size_depends_on_feature_state,
     line_paint_pad_px,
 };
+pub(crate) use patch::Edits;
 use raster::{Mask, Rgba, Target};
 use std::cell::RefCell;
 use std::rc::Rc;
 pub(crate) use tile_warp::TileScreenQuad;
 pub use tile_warp::{BENT_MIN, RotationGrid};
 use tile_warp::{TileClipInv, TileSmooth, bent, bounds_overlap, outside_clip, outside_clip_padded};
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use {
+    background::{Sheeted, background_color, gpu_background},
+    circle::gpu::{gpu_points, needs_pixels},
+    circle::gpu_circles,
+};
 
 pub const EXTENT: f64 = 8192.0;
 
@@ -165,18 +181,37 @@ impl TextQuality {
     }
 }
 
+/// Where labels may break into lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LineBreaking {
+    /// The Unicode line breaking algorithm (UAX #14). Numbers also stay with the ideographs
+    /// that count them.
+    #[default]
+    Unicode,
+    /// GL JS's rules, for matching its pictures. A line can start with a small kana or a
+    /// closing bracket.
+    GlJs,
+}
+
+/// Returns the byte offsets in a label, in ascending order, where a word starts. It is asked only
+/// about labels too long for one line with text in Thai, Lao, Burmese or Khmer, which put no
+/// spaces between words, and must always answer the same for the same text.
+pub type WordBreaker = fn(&str) -> Vec<usize>;
+
 // Group by target dimensions (and clip) so cache hits can borrow the ordered tile slice.
 type TileCache<K, T> = RefCell<HashMap<K, HashMap<Vec<RenderTile>, Rc<Vec<T>>>>>;
 
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
     pub text_quality: TextQuality,
+    pub line_breaking: LineBreaking,
     /// Built symbol buckets keep the text of their labels.
     #[cfg(feature = "label-reports")]
     pub keep_label_text: bool,
     #[cfg(feature = "font-faces")]
     pub script_check: &'a (dyn Fn(&str) -> bool + Sync),
     pub images: &'a crate::sprite::ImageMap,
+    pub(crate) light: Option<&'a ex::style::RootProperties<ex::style::Light>>,
     global_state: Option<&'a ex::GlobalState>,
     pub(crate) source_state: Option<ex::GlobalState>,
     feature_states: Option<&'a FeatureStates>,
@@ -201,6 +236,7 @@ pub struct Ctx<'a> {
     /// Inputs required by all layers sharing each layout group's buckets.
     bucket_inputs: Option<&'a HashMap<usize, BucketInputs>>,
     queryable: bool,
+    pub(crate) keep_buckets: bool,
     /// Lay text out in the output's character cells instead of glyphs.
     #[cfg(feature = "scene-capture")]
     pub cells: Option<&'a crate::scene::TextCells>,
@@ -215,9 +251,11 @@ impl<'a> Ctx<'a> {
         Self {
             transform,
             text_quality: TextQuality::GlJs,
+            line_breaking: LineBreaking::default(),
             #[cfg(feature = "label-reports")]
             keep_label_text: false,
             images,
+            light: None,
             #[cfg(feature = "font-faces")]
             script_check: &crate::symbol::is_supported_script,
             global_state: None,
@@ -233,6 +271,7 @@ impl<'a> Ctx<'a> {
             cubics: RefCell::default(),
             bucket_inputs: None,
             queryable: false,
+            keep_buckets: true,
             #[cfg(feature = "scene-capture")]
             cells: None,
             paint_transitions: None,
@@ -259,6 +298,14 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn has_paint_transition_key(&self, layer_index: usize, key: ex::style::Paint) -> bool {
         self.paint_transitions.is_some_and(|pt| pt.get(layer_index, key).is_some())
+    }
+
+    /// Whether a transition of `key` comes from a value that depends on the feature.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn transitions_from_features(&self, layer_index: usize, key: ex::style::Paint) -> bool {
+        self.paint_transitions
+            .and_then(|pt| pt.get(layer_index, key))
+            .is_some_and(|active| active.starts_from_features())
     }
 
     pub(crate) fn is_paint_transition_unset(&self, layer_index: usize, key: ex::style::Paint) -> bool {
@@ -416,6 +463,17 @@ impl<'a> Ctx<'a> {
         Some(BucketFeature { feature, id, ty: f.ty, sort_key: 0.0, index, spatial })
     }
 
+    /// Borrow the tile-order row numbers selected by a shared filter pass.
+    fn filter_indices(&self, layer: &Layer, tf: &TileFeatures) -> Option<std::cell::Ref<'_, [usize]>> {
+        let batch = layer.filter_batch.as_ref()?;
+        let key = (layer.filter_id, tf.tile);
+        self.filter_matches.borrow_mut().entry(key).or_insert_with(|| {
+            let env = self.eval_environment(self.transform.zoom).with_filter_zoom(tf.tile.overscaled_z as f64);
+            batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
+        });
+        Some(std::cell::Ref::map(self.filter_matches.borrow(), |cache| cache[&key].features_for(batch)))
+    }
+
     /// Filter at the tile's zoom and sort by `sort_key_prop` if set.
     /// Each bucket reads the selected geometry in the form it needs.
     pub fn bucket_features(&self, layer: &Layer, tf: &TileFeatures, sort_key_prop: Option<&str>) -> Vec<BucketFeature> {
@@ -500,17 +558,8 @@ impl<'a> Ctx<'a> {
             }
             out.push(BucketFeature { feature, id, ty: f.ty, sort_key, index, spatial });
         };
-        let mut cache = self.filter_matches.borrow_mut();
-        let matched = layer.filter_batch.as_ref().map(|batch| {
-            let result = cache.entry((layer.filter_id, tf.tile)).or_insert_with(|| {
-                let display = self.transform.zoom;
-                let env = self.eval_environment(display).with_filter_zoom(zoom);
-                batch.evaluate_many(&env, &tf.layer.features, |f| (&f.properties, geometry_type(f.ty)))
-            });
-            result.features_for(batch)
-        });
-        if let Some(indices) = matched {
-            for &index in indices {
+        if let Some(indices) = self.filter_indices(layer, tf) {
+            for &index in indices.iter() {
                 if raw_bounds.is_none_or(|b| tf.layer.features[index].geometry.any_point_in(b)) {
                     prepare(index, true);
                 }
@@ -749,6 +798,26 @@ mod tests {
     }
 
     #[test]
+    fn tile_grid_scaling_matches_rounding_including_buffer_and_half_units() {
+        for extent in [1, 256, 4096, 8192, 10000, 16384, 65535] {
+            let scale = EXTENT / f64::from(extent);
+            for p in [[-4097, 8193], [-1, 1], [0, 0], [i32::MIN, i32::MAX]] {
+                let expected = p.map(|v| (f64::from(v) * scale).round().to_bits());
+                assert_eq!(bucket::scale_point(&p, scale).map(f64::to_bits), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn point_bounds_ignore_nan_one_axis_at_a_time() {
+        let points = [[f64::NAN, 3.0], [-1.0, 2.0], [5.0, f64::NAN]];
+        assert_eq!(point_bounds(points.iter()), [-1.0, 2.0, 5.0, 3.0]);
+        let empty = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        assert_eq!(point_bounds([].iter()), empty);
+        assert_eq!(point_bounds([[f64::NAN; 2]].iter()), empty);
+    }
+
+    #[test]
     fn fill_bounds_enclose_fractional_and_large_coordinates() {
         for x in [0.1, 8192.0001, 33554433.5] {
             let [l, t, r, b] = FillPolygon::bounds_of(&[[-x, -x], [x, x]]).map(f64::from);
@@ -789,9 +858,12 @@ mod tests {
             assert!(polygon.triangles.get().is_none());
             assert_eq!(triangles, [9, 10, 11]);
         }
-        let expected = indices.clone();
+        // A solid L needs no triangulation, even in scratch. A later pattern
+        // still gets the same indices as a fresh earcut of the ring.
+        assert!(earcut.is_none() && indices.is_empty() && edges.is_empty());
+        let mut expected: Vec<usize> = Vec::new();
+        earcut::Earcut::new().earcut_slice(&points, &[], &mut expected);
         assert_eq!(expected.len(), 12);
-        indices.clear();
         for _ in 0..2 {
             let actual =
                 polygon.ensure_triangles(&points, &rings, &mut triangles, &mut earcut, &mut holes, &mut indices);
@@ -829,13 +901,13 @@ mod tests {
     }
 
     #[test]
-    fn convex_ring_outline_matches_earcut_and_rejects_nonconvex_cases() {
+    fn simple_ring_outline_matches_earcut_and_rejects_ambiguous_cases() {
         let mut earcut = earcut::Earcut::new();
         let mut tris = Vec::new();
         let mut scratch = Vec::new();
         let mut check_matches = |pts: &[[f64; 2]]| {
             let mut fast = Vec::new();
-            assert!(convex_ring_outline(pts, &mut fast), "expected convex fast path for {pts:?}");
+            assert!(simple_ring_outline(pts, &mut fast), "expected simple ring fast path for {pts:?}");
             tris.clear();
             earcut.earcut_slice(pts, &[], &mut tris);
             let mut ref_out = Vec::new();
@@ -853,14 +925,54 @@ mod tests {
         // CW and CCW quads, closed and open, and convex octagons.
         check_matches(&[[0., 0.], [10., 0.], [10., 10.], [0., 10.], [0., 0.]]);
         check_matches(&[[0., 0.], [0., 10.], [10., 10.], [10., 0.], [0., 0.]]);
+        let mut concave_quad = [[0., 0.], [10., 0.], [2., 2.], [0., 10.]];
+        check_matches(&concave_quad);
+        concave_quad.reverse();
+        check_matches(&concave_quad);
         check_matches(&[[2., 0.], [6., 0.], [8., 2.], [8., 6.], [6., 8.], [2., 8.], [0., 6.], [0., 2.]]);
 
-        // Reject lone triangles (drawn directly by `Setup::runs`), concave L-shapes, collinear
+        let mut building = [[0., 0.], [10., 0.], [10., 4.], [4., 4.], [4., 10.], [0., 10.]];
+        check_matches(&building);
+        building.reverse();
+        check_matches(&building);
+        let far = building.map(|[x, y]| [x + 8_388_608., y]);
+        assert!(!simple_ring_outline(&far, &mut Vec::new()));
+        // Include both the closing vertex and a concave corner across the wrap.
+        check_matches(&[[4., 4.], [4., 10.], [0., 10.], [0., 0.], [10., 0.], [10., 4.], [4., 4.]]);
+        // Alternate long and short radii. At the 16-vertex limit the ring is
+        // simple, and an extra notch sends it back to triangulation.
+        let mut notches = [
+            [10., 0.],
+            [5., 2.],
+            [7., 7.],
+            [2., 5.],
+            [0., 10.],
+            [-2., 5.],
+            [-7., 7.],
+            [-5., 2.],
+            [-10., 0.],
+            [-5., -2.],
+            [-7., -7.],
+            [-2., -5.],
+            [0., -10.],
+            [2., -5.],
+            [7., -7.],
+            [5., -2.],
+        ]
+        .to_vec();
+        check_matches(&notches);
+        notches.push([8., -1.]);
+        assert!(!simple_ring_outline(&notches, &mut Vec::new()));
+        // Reject lone triangles (drawn directly by `Setup::runs`), collinear
         // vertices, 5-point self-intersecting stars, non-integer coordinates, and large coordinates.
         let mut out = Vec::new();
         let rejected: &[&[[f64; 2]]] = &[
             &[[1., 2.], [9., 3.], [5., 11.]],
-            &[[0., 0.], [10., 0.], [10., 4.], [4., 4.], [4., 10.], [0., 10.]],
+            // Crossings (including the closing edge), a non-adjacent touch and a reversal.
+            &[[0., 0.], [10., 0.], [0., 10.], [10., 10.]],
+            &[[0., 0.], [10., 10.], [0., 10.], [10., 0.]],
+            &[[0., 0.], [10., 0.], [10., 10.], [4., 0.], [0., 10.]],
+            &[[0., 0.], [10., 0.], [6., 0.], [6., 10.], [0., 10.]],
             &[[0., 0.], [5., 0.], [10., 0.], [10., 10.], [0., 10.]],
             // Pentagram: all turns same sign, winds twice (dx_flips == 4).
             &[[0., -100.], [59., 81.], [-95., -31.], [95., -31.], [-59., 81.]],
@@ -869,7 +981,7 @@ mod tests {
         ];
         for &pts in rejected {
             out.clear();
-            assert!(!convex_ring_outline(pts, &mut out), "expected rejection for {pts:?}");
+            assert!(!simple_ring_outline(pts, &mut out), "expected rejection for {pts:?}");
             assert!(out.is_empty());
         }
     }
@@ -936,7 +1048,9 @@ mod tests {
             let mut indices: Vec<usize> = Vec::new();
             earcut.earcut_slice(&points, &holes, &mut indices);
             let mut outline = Vec::new();
-            triangle_outline(&points, &indices, &mut outline, &mut edges);
+            if !holes.is_empty() || !simple_ring_outline(&points, &mut outline) {
+                triangle_outline(&points, &indices, &mut outline, &mut edges);
+            }
             // Screen transforms that put corners on pixel centers and rows, and rotated ones.
             let (scale, angle, shift) = match next(4) {
                 0 => (0.125, 0.0, 0.5),
@@ -1218,7 +1332,7 @@ mod tests {
                 };
                 let mut paths = BucketPaths::default();
                 for f in ctx.bucket_features(&style.layers[0], &tf, None) {
-                    paths.load(&ctx, &tf, &f);
+                    paths.load(&ctx, &tf, f.index);
                     if !paths.crs.is_empty() {
                         tests += same(&paths.crs, &paths.points);
                     }
@@ -1281,13 +1395,13 @@ mod tests {
         let selected = ctx.bucket_features(&style.layers[0], &tf, None);
         assert_eq!(selected.len(), 1);
         let mut paths = BucketPaths::default();
-        paths.load(&ctx, &tf, &selected[0]);
+        paths.load(&ctx, &tf, selected[0].index);
         assert_eq!(paths.points, [[4., 6.], [8., 10.]]);
         assert_eq!(paths.offsets, [0, 1, 2]);
         assert_eq!((cached(0), cached(1)), (None, None));
         assert!(tf.points_in_tile(selected[0].index).eq([[4., 6.], [8., 10.]]));
         let original = cached(0).unwrap();
-        paths.load(&ctx, &tf, &selected[0]);
+        paths.load(&ctx, &tf, selected[0].index);
         assert!(paths.iter().eq(tf.scaled_geometry(selected[0].index).iter().map(Vec::as_slice)));
         assert!(cached(1).is_none());
         let second = ctx.bucket_features(&style.layers[1], &tf, None);
@@ -1994,6 +2108,43 @@ mod tests {
     }
 
     #[test]
+    fn filtered_fills_borrow_rows_only_when_paint_and_order_allow_it() {
+        use bucket::GeometrySelection;
+        use serde_json::json;
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"plain","source":"s","type":"fill","filter":["has","order"]},
+            {"id":"sorted","source":"s","type":"fill","filter":["has","order"],
+             "layout":{"fill-sort-key":["get","order"]}}
+        ]}));
+        let groups = bucket_inputs(&style.layers);
+        let images = crate::sprite::ImageMap::default();
+        let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
+        let features = [json!({}), json!({"order":2}), json!({"order":1})].map(|props| {
+            let Value::Object(o) = Value::from_json(&props) else { unreachable!() };
+            mvt::Feature {
+                id: None,
+                ty: GeomType::Polygon,
+                properties: ex::Properties::Object(o),
+                geometry: mvt::Geometry::from_paths(vec![vec![[0, 0], [1, 0], [1, 1], [0, 0]]]),
+            }
+        });
+        let layer = mvt::Layer { name: "land".into(), extent: 4096, features: features.into_iter().collect() };
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &layer, buckets: None };
+        for query in [false, true] {
+            let ctx = Ctx::new(&transform, &images).with_bucket_inputs(&groups, query);
+            for (i, layer) in style.layers.iter().enumerate() {
+                let rows = ctx.geometry_selection(layer, &tf, "fill-sort-key");
+                assert_eq!(matches!(rows, GeometrySelection::Matched(_)), !query && i == 0);
+                let order = if i == 0 { [1, 2] } else { [2, 1] };
+                assert_eq!([rows.index(0), rows.index(1)], order);
+                let kept = rows.finish(&ctx, layer, &tf, Some(0));
+                assert_eq!(kept.len(), if query { 2 } else { 1 });
+                assert_eq!(kept[0].index, order[0]);
+            }
+        }
+    }
+
+    #[test]
     fn shared_classes_keep_each_features_sort_key_geometry_and_id() {
         use serde_json::json;
         let style = crate::style::Style::parse(json!({"layers":[
@@ -2341,6 +2492,42 @@ mod tests {
             assert!(rgba == reference.render().unwrap(), "zoom {zoom}");
             assert!(previous.as_ref() != Some(&rgba));
             previous = Some(rgba);
+        }
+    }
+
+    #[test]
+    fn shared_mercator_outlines_match_individually_projected_rings() {
+        use crate::{Renderer, View};
+        // Shared paint can retain the visible ring positions. A feature query
+        // keeps the per-feature draw order and projects the outlines separately.
+        let features: Vec<_> = (0..300)
+            .map(|i| {
+                let x = (i % 20) * 16 - 156;
+                let y = (i / 20) * 8 - 60;
+                serde_json::json!({"type": "Feature", "properties": {}, "geometry": {
+                    "type": "Polygon", "coordinates": [
+                        [[x,y],[x+9,y],[x+9,y+6],[x,y+6],[x,y]],
+                        [[x+2,y+2],[x+2,y+4],[x+6,y+4],[x+6,y+2],[x+2,y+2]]
+                    ]
+                }})
+            })
+            .collect();
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+            "layers": [{"id": "f", "source": "g", "type": "fill", "paint": {
+                "fill-color": "#3476af", "fill-opacity": 0.6, "fill-outline-color": "#261713", "fill-translate": [3, -2]
+            }}]
+        })
+        .to_string();
+        for bearing in [0., 27.] {
+            let view = View { bearing, tiled: false, ..View::tile(0, 0, 0, 512) };
+            let mut shared = Renderer::new(&style, view).unwrap();
+            let mut reference = Renderer::new(&style, view).unwrap();
+            reference.enable_feature_queries();
+            let pixels = shared.render().unwrap();
+            assert!(pixels.iter().any(|&v| v != 0));
+            assert!(pixels == reference.render().unwrap(), "bearing {bearing}");
         }
     }
 

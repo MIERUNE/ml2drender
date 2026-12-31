@@ -24,8 +24,8 @@ for (const id of Object.keys(cases)) {
   // The PNG comparison alone would also pass if the CJK file were copied whole.
   let parts = 0, expectedParts = 0;
   const instantiate = WebAssembly.instantiate;
-  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
-    const {exports} = await instantiate(module);
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+    const {exports} = await instantiate(module, imports);
     const providePart = exports.renderer_provide_part as (...args: number[]) => void;
     return {exports: {...exports, renderer_provide_part(...args: number[]) {
       parts++;

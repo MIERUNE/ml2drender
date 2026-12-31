@@ -45,8 +45,8 @@ export async function counted({open, initial}) {
     const counts = {calls: 0, batches: 0, replacements: 0, bytes: 0, rebuilds: 0};
     const reset = () => { for (const key in counts) counts[key] = 0; };
     const instantiate = WebAssembly.instantiate;
-    WebAssembly.instantiate = async module => {
-        const instance = await instantiate(module);
+    WebAssembly.instantiate = async (module, imports) => {
+        const instance = await instantiate(module, imports);
         const exports = {...instance.exports};
         for (const [name, fn] of Object.entries(exports)) {
             if (typeof fn !== 'function') continue;

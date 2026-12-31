@@ -8,9 +8,10 @@ import asyncio
 import copy
 import json
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from functools import partial
+from typing import Any, Literal, NamedTuple, TypedDict
 
 from . import _native
 from ._workers import Loader as Loader
@@ -21,6 +22,7 @@ __all__ = [
     "Attribution",
     "Crs",
     "FeatureState",
+    "ImageFormat",
     "LngLatBox",
     "MapRenderer",
     "ProjectedBox",
@@ -237,12 +239,16 @@ class RenderedImage:
     """One credit per attributed source in first visible layer order, independent of pixel coverage."""
 
     async def to_png(self) -> bytes:
-        """Lossless RGBA8 PNG."""
+        """Lossless PNG. Opaque images use RGB."""
         return await asyncio.to_thread(_native.encode_png, self.data, self.width, self.height)
 
-    async def to_webp(self) -> bytes:
-        """Lossless WebP."""
-        return await asyncio.to_thread(_native.encode_webp, self.data, self.width, self.height)
+    async def to_webp(self, quality: float | None = None) -> bytes:
+        """Lossless WebP by default. A quality (0–100) selects lossy color with lossless alpha."""
+        if quality is not None:
+            if not math.isfinite(quality):
+                raise ValueError("quality must be finite")
+            quality = min(100, max(0, _round(quality)))
+        return await asyncio.to_thread(_native.encode_webp, self.data, self.width, self.height, quality)
 
     async def to_jpeg(self, quality: float) -> bytes:
         """JPEG of ``quality`` (1–100, rounded and clamped), flattened over black."""
@@ -250,6 +256,57 @@ class RenderedImage:
             raise ValueError("quality must be finite")
         quality = min(100, max(1, _round(quality)))
         return await asyncio.to_thread(_native.encode_jpeg, self.data, self.width, self.height, quality)
+
+
+class _Jpeg(TypedDict):
+    jpeg: float
+
+
+class _Webp(TypedDict):
+    webp: float
+
+
+ImageFormat = Literal["png", "webp"] | _Jpeg | _Webp
+
+
+def _encoder(format: ImageFormat) -> Callable[[RenderedImage], Awaitable[bytes]]:
+    if format == "png":
+        return RenderedImage.to_png
+    if format == "webp":
+        return RenderedImage.to_webp
+    if not isinstance(format, dict) or ("webp" in format) == ("jpeg" in format):
+        raise TypeError("expected png, webp, {'webp': quality} or {'jpeg': quality}")
+    if "webp" in format:
+        quality = format["webp"]
+        encode = RenderedImage.to_webp
+    else:
+        quality = format["jpeg"]
+        encode = RenderedImage.to_jpeg
+    if not math.isfinite(quality):
+        raise ValueError("quality must be finite")
+    return partial(encode, quality=quality)
+
+
+async def _render_encoded(
+    renderer: "MapRenderer | ProjectedRenderer",
+    target: Tile | View | LngLatBox | ProjectedBox,
+    format: ImageFormat,
+    global_state: dict[str, Any] | None,
+    feature_state: Sequence[FeatureState] | None,
+) -> bytes:
+    encode = _encoder(format)
+    match target:
+        case Tile():
+            image = await renderer.render_tile(target, global_state=global_state, feature_state=feature_state)
+        case View():
+            image = await renderer.render_view(target, global_state=global_state, feature_state=feature_state)
+        case LngLatBox() if isinstance(renderer, MapRenderer):
+            image = await renderer.render(target, global_state=global_state, feature_state=feature_state)
+        case ProjectedBox() if isinstance(renderer, ProjectedRenderer):
+            image = await renderer.render(target, global_state=global_state, feature_state=feature_state)
+        case _:
+            raise TypeError("expected a tile, view or box in the renderer's CRS")
+    return await encode(image)
 
 
 def _core_state(
@@ -418,6 +475,9 @@ class MapRenderer:
     wait for it. It is not called for None (HTTP 404) or for downloads that failed. With ``max_workers`` above 1, each
     worker reads its resources and reports them itself.
 
+    ``line_breaking`` is where labels may break into lines. ``"unicode"`` (default) follows the Unicode line breaking
+    algorithm (UAX #14) and keeps a number with the ideograph after it. ``"gl-js"`` matches MapLibre GL JS.
+
     Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list. Renders of one
     renderer can overlap on the same asyncio event loop and share in-flight resource requests.
 
@@ -440,6 +500,7 @@ class MapRenderer:
         source_filters: Mapping[str, Any] | None = None,
         max_workers: int = 0,
         on_resource_error: OnResourceError | None = None,
+        line_breaking: Literal["unicode", "gl-js"] = "unicode",
     ) -> None:
         if not isinstance(style, dict) or not isinstance(style.get("layers"), list):
             raise TypeError("style must be a dict with a layers list")
@@ -447,13 +508,21 @@ class MapRenderer:
             _nonnegative(cache_ttl, "cache_ttl")
         if cache_tiles not in ("lru", "parent", "none"):
             raise TypeError("cache_tiles must be 'lru', 'parent' or 'none'")
+        if line_breaking not in ("unicode", "gl-js"):
+            raise TypeError("line_breaking must be 'unicode' or 'gl-js'")
         if not _int(max_workers) or max_workers < 0:
             raise ValueError("max_workers must be a non-negative integer")
         if source_filters is not None and not isinstance(source_filters, Mapping):
             raise TypeError("source_filters must be a mapping of filters by source ID")
         filters = {"ml2drender:source-filters": dict(source_filters)} if source_filters else {}
         self._pool = _RenderPool(
-            json.dumps(style | filters), load_resource, cache_ttl, cache_tiles, max_workers, on_resource_error
+            json.dumps(style | filters),
+            load_resource,
+            cache_ttl,
+            cache_tiles,
+            max_workers,
+            on_resource_error,
+            line_breaking == "gl-js",
         )
         self._style = copy.deepcopy(style)  # Snapshot for to_style, without renderer options.
 
@@ -486,6 +555,17 @@ class MapRenderer:
         JS does.
         """
         return await self._draw(_core_view(_tile_view(tile), True), _core_state(global_state, feature_state))
+
+    async def render_encoded(
+        self,
+        target: Tile | View | LngLatBox,
+        format: ImageFormat,
+        *,
+        global_state: dict[str, Any] | None = None,
+        feature_state: Sequence[FeatureState] | None = None,
+    ) -> bytes:
+        """Draw a tile, camera or box to PNG, WebP or JPEG bytes."""
+        return await _render_encoded(self, target, format, global_state, feature_state)
 
     async def render(
         self,
@@ -533,6 +613,17 @@ class ProjectedRenderer:
             return _native.tile_matrix(self._projjson, self._grid, z, x, y)
         except RuntimeError as error:
             raise ValueError(str(error)) from None
+
+    async def render_encoded(
+        self,
+        target: Tile | View | ProjectedBox,
+        format: ImageFormat,
+        *,
+        global_state: dict[str, Any] | None = None,
+        feature_state: Sequence[FeatureState] | None = None,
+    ) -> bytes:
+        """Draw a tile, camera or box to PNG, WebP or JPEG bytes."""
+        return await _render_encoded(self, target, format, global_state, feature_state)
 
     async def render(
         self,

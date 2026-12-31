@@ -5,11 +5,7 @@ use super::{Rgba, Target};
 /// Match readPixels in the render-test harness, including Uint8Array truncation.
 pub(super) fn unpremultiply_slice(pixels: &mut [[u8; 4]]) {
     cfg_select! {
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ) => {
+        simd => {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                 crate::render::simd::unpremultiply(simd, pixels));
         }
@@ -54,17 +50,23 @@ pub(in crate::render) fn unpremultiply(pixels: &mut [[u8; 4]]) {
         if p[3] == 255 || p[3] == 0 {
             continue;
         }
-        let scale = SCALE[p[3] as usize];
-        if scale != 0 {
-            for c in &mut p[..3] {
-                *c = ((u32::from(*c) * scale) >> 16) as u8;
-            }
-            continue;
-        }
-        let a = p[3] as f64 / 255.0;
+        unpremultiply_pixel(p);
+    }
+}
+
+#[inline(always)]
+pub(in crate::render) fn unpremultiply_pixel(p: &mut [u8; 4]) {
+    debug_assert!((1..255).contains(&p[3]));
+    let scale = SCALE[p[3] as usize];
+    if scale != 0 {
         for c in &mut p[..3] {
-            *c = (*c as f64 / a) as u32 as u8;
+            *c = ((u32::from(*c) * scale) >> 16) as u8;
         }
+        return;
+    }
+    let a = p[3] as f64 / 255.0;
+    for c in &mut p[..3] {
+        *c = (*c as f64 / a) as u32 as u8;
     }
 }
 
@@ -72,11 +74,7 @@ pub(in crate::render) fn unpremultiply(pixels: &mut [[u8; 4]]) {
 #[inline]
 pub fn blend_pixel(d: [u8; 4], c: Rgba) -> [u8; 4] {
     cfg_select! {
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            target_arch = "x86_64",
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-        ) => {
+        simd => {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => crate::render::simd::blend_pixel(simd, d, c))
         }
         _ => {
@@ -156,6 +154,31 @@ impl LayerBlend {
             "luminosity" => Luminosity,
             _ => return None,
         })
+    }
+
+    /// The name in styles.
+    #[cfg(feature = "gpu-prototype")]
+    pub fn name(self) -> &'static str {
+        use LayerBlend::*;
+        match self {
+            Normal => "normal",
+            PlusLighter => "plus-lighter",
+            Screen => "screen",
+            Multiply => "multiply",
+            Overlay => "overlay",
+            HardLight => "hard-light",
+            Difference => "difference",
+            Exclusion => "exclusion",
+            Darken => "darken",
+            Lighten => "lighten",
+            SoftLight => "soft-light",
+            ColorDodge => "color-dodge",
+            ColorBurn => "color-burn",
+            Hue => "hue",
+            Saturation => "saturation",
+            Color => "color",
+            Luminosity => "luminosity",
+        }
     }
 
     /// Whether the mode is evaluated in the shader from a copy of the backdrop (no fixed-function
@@ -275,14 +298,10 @@ impl Target {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
         if mode == LayerBlend::Normal && (0.0..=1.0).contains(&opacity) {
             cfg_select! {
-                any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ) => {
+                simd => {
+                    let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
                     if full {
                         let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
                         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>

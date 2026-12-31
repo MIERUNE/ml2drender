@@ -8,6 +8,9 @@ use super::{Ctx, EXTENT, TileFeatures, num};
 use crate::expression::style::Paint;
 use crate::style::Layer;
 
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
+
 const GAUSS_COEF: f32 = 0.398_942_3;
 const ZERO: f32 = 1.0 / 255.0 / 16.0;
 

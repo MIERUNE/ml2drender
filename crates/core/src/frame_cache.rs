@@ -94,10 +94,29 @@ impl KeptPixels {
     }
 
     pub(super) fn save_backgrounds(&mut self, pan: Option<Box<PanBackground>>, fade: Option<FadeBackground>) {
-        self.pan = pan;
+        if pan.is_some() || !self.pan.as_ref().is_some_and(|b| b.resting.is_some()) {
+            self.pan = pan;
+        }
         if let Some(background) = fade {
             self.fade = Some(Box::new(background));
         }
+    }
+
+    /// Temporarily detach the background while settling queries. This must
+    /// preserve resting pixels even if the current view is not a drag.
+    pub(super) fn take_pan(&mut self) -> Option<Box<PanBackground>> {
+        self.pan.take()
+    }
+
+    /// The background of a drag that is going on or resting. Other pans keep theirs only
+    /// until something changes.
+    pub(super) fn take_drag(&mut self, transform: &Transform) -> Option<Box<PanBackground>> {
+        self.take_pan().filter(|b| transform.pan.is_some() || b.resting.is_some())
+    }
+
+    /// Keep the background of a drag across a delivery that only changed the tiles it recorded.
+    pub(super) fn keep_pan(&mut self, pan: Box<PanBackground>) {
+        self.pan = Some(pan);
     }
 
     #[cfg(test)]
@@ -133,7 +152,8 @@ pub(super) enum Start<'a> {
     Clear,
     Prepare(usize, OutputReservation),
     Prepared(Box<PreparedBase>),
-    Scroll(Box<PanBackground>, Scroll),
+    /// The background, its shift, and more pixels to repaint after it.
+    Scroll(Box<PanBackground>, Scroll, Vec<[usize; 4]>),
     Fade(&'a FadeBackground),
 }
 
@@ -179,11 +199,18 @@ impl Candidates {
         let mut seed_pan = None;
         if let Some(mut base) = self.pan
             && animated
-            && (!renderer.preview || renderer.glyph_preview)
-            && let Some(shift) = base.pending.take()
+            && (!renderer.preview || renderer.glyph_preview || renderer.transform.pan.is_some())
+            // Without a shift the pixels already match this camera.
+            && let Some(shift) =
+                base.pending.take().or_else(|| renderer.transform.pan.is_some().then(|| Scroll::new((0, 0))))
         {
+            let arrived = std::mem::take(&mut base.arrived);
             if !base.pixels.is_empty() {
-                return FramePlan::Draw { start: Start::Scroll(base, shift), keep_frame: false, seed_pan: None };
+                if let Some(rects) = renderer.arrived_rects(&arrived, w, h) {
+                    let start = Start::Scroll(base, shift, rects);
+                    return FramePlan::Draw { start, keep_frame: false, seed_pan: None };
+                }
+                base.pixels.clear();
             }
             seed_pan = Some(base);
         }
@@ -204,7 +231,7 @@ impl Renderer {
     pub(super) fn take_frame_candidates(&mut self) -> Candidates {
         Candidates {
             prepared: self.kept.prepared.take(),
-            pan: self.kept.pan.take(),
+            pan: self.kept.pan.take_if(|b| b.resting.is_none()),
             retained: self.kept.retained.take(),
         }
     }
@@ -250,7 +277,40 @@ impl Renderer {
     }
 
     pub(super) fn restore_pan(&mut self, pan: PanCandidates, view: View) {
-        let PanCandidates { old_t, background, saved_rf } = pan;
+        let PanCandidates { mut old_t, mut background, mut saved_rf } = pan;
+        if self.pixel_pan.is_some() {
+            if let Some(resting) = background.as_mut().and_then(|b| b.resting.take()) {
+                old_t = resting;
+                // The settled frame shows the exact view instead.
+                saved_rf = None;
+                if old_t.pan == self.transform.pan {
+                    // The drag starts where the last one ended.
+                    let stop = self.scrollable_layers(view.zoom, true);
+                    self.kept.pan = background.filter(|b| Some(b.stop) == stop);
+                    return;
+                }
+            }
+        } else if let Some(b) = background.as_mut()
+            && b.pending.is_none()
+            && !b.pixels.is_empty()
+            && !self.projection.is_active()
+        {
+            if old_t.pan.is_some() {
+                b.resting = Some(old_t.clone());
+            }
+            // The last move of a fast drag may only be drawn at rest. From more than half a
+            // viewport away, the next drag could not use these pixels.
+            let t = &self.transform;
+            let near = |a: &Transform| (0..2).all(|i| (a.center[i] - t.center[i]).abs() <= [t.width, t.height][i] / 2.);
+            if b.resting.as_ref().is_some_and(near) {
+                self.kept.pan = background;
+                return;
+            }
+            // These pixels belong to the resting camera, not to `old_t`.
+            if b.resting.is_some() {
+                background = None;
+            }
+        }
         if !self.projection.is_active()
             && let Some(shift) = self.scroll_blit_shift(&old_t)
             && let Some(stop) = self.scrollable_layers(view.zoom, self.pixel_pan.is_some())
@@ -279,7 +339,14 @@ impl Renderer {
                         Some(b)
                     })
                     .unwrap_or_else(|| {
-                        Box::new(PanBackground { stop, pixels: Vec::new(), pending: Some(Scroll::new(shift)) })
+                        Box::new(PanBackground {
+                            pan_hits: None,
+                            stop,
+                            pixels: Vec::new(),
+                            pending: Some(Scroll::new(shift)),
+                            arrived: Vec::new(),
+                            resting: None,
+                        })
                     });
                 self.kept.pan = Some(base);
             }
@@ -307,14 +374,16 @@ impl Renderer {
                 }
             }
             Change::GlyphSource | Change::GlyphArrival => {
-                *kept = KeptPixels { prepared: kept.prepared.take(), ..Default::default() };
+                // Glyphs only change the labels above the background of a drag.
+                let pan = kept.take_drag(&self.transform);
+                *kept = KeptPixels { prepared: kept.prepared.take(), pan, ..Default::default() };
                 self.invalidate_placement();
             }
             Change::Preview { glyph_wait: true } if waiting() => {}
-            Change::Preview { glyph_wait } => {
-                // A new tile can introduce labels even if the geometry is ready.
-                let pan =
-                    kept.pan.take().filter(|b| glyph_wait && self.transform.pan.is_some() && !b.pixels.is_empty());
+            Change::Preview { .. } => {
+                // A missing tile shows resident data cut to its own area, so that a drag can go on
+                // shifting the background. `provide_resource` decides what an arrival changes.
+                let pan = kept.take_drag(&self.transform);
                 *kept = KeptPixels { pan, ..Default::default() };
                 self.invalidate_placement();
             }
@@ -406,7 +475,7 @@ impl Renderer {
         // Never allocate a second waiting output or queue behind the first one.
         let reservation = self.output_space.take_reservation().or_else(OutputReservation::acquire);
         let Some(reservation) = reservation else { return false };
-        self.render_inner(None, None, None, Some((stop, reservation))).is_ok() && self.kept.prepared.is_some()
+        self.render_inner(None, None, None, Some((stop, reservation)), None).is_some() && self.kept.prepared.is_some()
     }
 }
 
@@ -442,7 +511,14 @@ mod tests {
                 pixels: Vec::new(),
                 _reservation: OutputReservation::acquire().unwrap(),
             });
-            r.kept.pan = Some(Box::new(PanBackground { stop: 0, pixels: vec![[0; 4]], pending: None }));
+            r.kept.pan = Some(Box::new(PanBackground {
+                pan_hits: None,
+                stop: 0,
+                pixels: vec![[0; 4]],
+                pending: None,
+                arrived: Vec::new(),
+                resting: None,
+            }));
             r.kept.fade = Some(Box::new(FadeBackground { stop: 0, pixels: vec![[0; 4]], queries: Vec::new() }));
             r.kept.settle(frame());
             r.change_pixels(change);

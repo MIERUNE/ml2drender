@@ -1,10 +1,9 @@
-// The four-lane libm (crates/core/src/render/libm4.rs: musl's atanf, atan2f, sinf, cosf lane by
-// lane, used by the WASM hillshade) must return exactly what std's f32 functions return on wasm32,
+// The four-lane libm (crates/core/src/render/libm4.rs: musl's atanf, sinf, cosf lane by lane,
+// used by the SIMD hillshade) must return exactly what std's f32 functions return on wasm32,
 // which compile in compiler_builtins' libm: a toolchain update may change them. Builds
 // scripts/libm4-check with the repository's toolchain and SIMD flags and compares:
 //   atan: all 2^32 inputs; sin and cos: every |x| < 8 (libm4 reduces |x| <= 9π/4 itself and
-//   calls the scalar functions beyond); atan2: 2^29 pairs (random, slope-like, special values,
-//   |y/x| near 2^±26).
+//   calls the scalar functions beyond).
 // Usage: node scripts/check-libm4.ts
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
@@ -36,8 +35,4 @@ report('atan, all inputs', range('check_atan', 0, 2 ** 32), t);
 t = performance.now();
 // 0x41000000 = 8.0.
 report('sin and cos, |x| < 8', range('check_sin_cos', 0, 0x41000000) + range('check_sin_cos', 0x80000000, 0xc1000000), t);
-t = performance.now();
-let n = 0;
-for (let i = 0; i < 8; i++) n += e.check_atan2(BigInt(0x9e3779b97f4a7c15n) * BigInt(i + 1) & 0xffffffffffffffffn, 2 ** 24);
-report('atan2, 2^29 pairs', n, t);
 if (failed) process.exit(1);

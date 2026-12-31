@@ -1,7 +1,7 @@
 //! Whole-pixel flat-Mercator scroll-blit eligibility and border-strip planning.
 
-use super::{DirtyFeatures, RetainedFrame, Scroll};
-use crate::{Data, LayerType, Rc, Renderer, SourceKind, Transform, expression, query, render};
+use super::{DirtyFeatures, RetainedFrame, Scroll, coalesce_within_budget};
+use crate::{Data, LayerType, Rc, Renderer, SourceKind, TileId, Transform, expression, query, render};
 
 impl Renderer {
     /// How many layers can move with a whole-pixel pan. After the first
@@ -64,6 +64,59 @@ impl Renderer {
         (geometry || stop == self.style.layers.len()).then_some(stop)
     }
 
+    /// How far circles paint outside the tiles of a source, in physical pixels, if that is known.
+    fn circle_reach(&self, source: &str) -> Option<f64> {
+        let t = &self.transform;
+        let ctx = self.ctx_for(t);
+        let vis = self.eval_context(t.zoom);
+        let mut reach = 0_f64;
+        for (i, layer) in self.style.layers.iter().enumerate() {
+            if layer.layer_type() != &LayerType::Circle || layer.source() != Some(source) || layer.is_hidden(&vis) {
+                continue;
+            }
+            let (pad, tr) = render::constant_layer_paint_extent(
+                layer,
+                &ctx,
+                &render::dummy_tile(),
+                self.paint_transitions.has_layer(i),
+            )?;
+            reach = reach.max(pad + tr[0].abs().max(tr[1].abs()) * t.pixel_ratio);
+        }
+        Some(reach)
+    }
+
+    /// The pixels that tiles delivered during a drag can change below the symbols, or `None` to draw
+    /// everything. A tile replaces resident data that was cut to the same area.
+    pub(crate) fn arrived_rects(&self, arrived: &[(String, TileId)], w: usize, h: usize) -> Option<Vec<[usize; 4]>> {
+        let t = &self.transform;
+        let mut rects = Vec::new();
+        for (name, tile) in arrived {
+            let Data::Tiled(tj) = &self.sources.get(name.as_str())?.data else { return None };
+            let z = t.covering_zoom(tj.tile_size, false);
+            // Data of another zoom can stand in for several tiles.
+            if i32::from(tile.z) != z.min(i32::from(tj.maxzoom)) {
+                return None;
+            }
+            let pad = self.circle_reach(name)? + 1.;
+            let [x0, y0, x1, y1] = t.tile_bounds(tile.z.into(), Self::viewport_box(t, z), [0.; 2])?;
+            if !(y0..=y1).contains(&i64::from(tile.y)) {
+                continue;
+            }
+            let size = t.world_size / (1u64 << tile.z) as f64;
+            for x in (x0..=x1).filter(|x| x.rem_euclid(1 << tile.z) == i64::from(tile.x)) {
+                let [left, top] = t.world_to_screen([x as f64 * size, tile.y as f64 * size]);
+                let [right, bottom] = t.world_to_screen([(x + 1) as f64 * size, (tile.y + 1) as f64 * size]);
+                let low = |v: f64, max: usize| (v - pad).floor().clamp(0., max as f64) as usize;
+                let high = |v: f64, max: usize| (v + pad).ceil().clamp(0., max as f64) as usize;
+                let rect = [low(left, w), low(top, h), high(right, w), high(bottom, h)];
+                if rect[0] < rect[2] && rect[1] < rect[3] {
+                    rects.push(rect);
+                }
+            }
+        }
+        coalesce_within_budget(&mut rects, w, h).then_some(rects)
+    }
+
     pub(crate) fn pan_scroll(&self, old: &Transform, (sx, sy): (isize, isize)) -> Option<Scroll> {
         // Reprojecting a snapped camera from lon/lat can leave a few billionths
         // of a pixel. Even that can change rounding on the rim of a circle.
@@ -109,21 +162,7 @@ impl Renderer {
             // Fills and lines are clipped to their unshifted tile masks,
             // regardless of width or translation. Circle centers belong to
             // a tile but their paint can extend across its boundary.
-            let ctx = self.ctx_for(new);
-            let vis = self.eval_context(new.zoom);
-            let mut reach = 0_f64;
-            for (i, layer) in self.style.layers.iter().enumerate() {
-                if layer.layer_type() != &LayerType::Circle || layer.source() != Some(id) || layer.is_hidden(&vis) {
-                    continue;
-                }
-                let (pad, tr) = render::constant_layer_paint_extent(
-                    layer,
-                    &ctx,
-                    &render::dummy_tile(),
-                    self.paint_transitions.has_layer(i),
-                )?;
-                reach = reach.max(pad + tr[0].abs().max(tr[1].abs()) * new.pixel_ratio);
-            }
+            let reach = self.circle_reach(id)?;
             // A changing tile lies outside the old or new viewport on
             // this side. Include the cover epsilon and output size rounding.
             let pad = (reach + viewport[0] + 0.5).ceil() as usize;

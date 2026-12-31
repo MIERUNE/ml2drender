@@ -5,12 +5,14 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import type {ViewArgs, WasmExports} from '../packages/ml2drender/src/wasm-bridge.ts';
-import {outputText, withBytes, withText} from '../packages/ml2drender/src/wasm-memory.ts';
+import {createWasmMemory, outputText, withBytes, withText} from '../packages/ml2drender/src/wasm-memory.ts';
 import {shift} from './bench-labels.ts';
 
 const assets = new URL('../fixtures/render/assets/', import.meta.url);
-const builds = process.argv.slice(2).map(path =>
-  new WebAssembly.Instance(new WebAssembly.Module(readFileSync(path))).exports as unknown as WasmExports);
+const builds = process.argv.slice(2).map(path => {
+  const module = new WebAssembly.Module(readFileSync(path));
+  return new WebAssembly.Instance(module, { env: { memory: createWasmMemory(module) }, ml2drender: { word_starts: () => 0 } }).exports as unknown as WasmExports;
+});
 assert.equal(builds.length, 2, 'expected base.wasm and candidate.wasm');
 const cpu = () => {
   const {user, system} = process.threadCpuUsage();
@@ -41,7 +43,7 @@ function prepare(w: WasmExports, style: string, tiles: number) {
   }
   assert.equal(loaded, tiles);
   const scan = (view: ViewArgs) => {
-    w.renderer_set_view(r, ...view);
+    assert.notEqual(w.renderer_set_view(r, ...view), 0);
     return w.renderer_needs(r);
   };
   const requests = [views[1], views[0]].map(view => {

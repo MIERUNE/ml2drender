@@ -33,7 +33,7 @@ impl Source {
             return false;
         }
         let Some(requirements) = self.requirements_mut() else { return false };
-        let queryable = crate::query::supports_layer(layer.layer_type());
+        let queryable = crate::query::needs_properties(layer.layer_type());
         let mut extra = if queries && queryable { PropertyKeys::All } else { PropertyKeys::for_layers([&layer.spec]) };
         if let Some(filter) = &layer.source_filter {
             filter.include_properties(&mut extra);
@@ -73,7 +73,7 @@ impl Source {
     }
 }
 
-fn invalid_source(id: &str) -> Error {
+pub(crate) fn invalid_source(id: &str) -> Error {
     Error::Style(format!("invalid or unsupported source {id:?}"))
 }
 
@@ -266,10 +266,18 @@ fn sync_affected_layers(
         let edited = changes.edited().binary_search(&i).is_ok();
         if !inserted && (edited || old != new) {
             let inputs = bucket_inputs.get_mut(&old).unwrap();
-            let (before, force) = scratch.dirty.entry(old).or_insert((*inputs, false));
+            let (_, force) = scratch.dirty.entry(old).or_insert((*inputs, false));
+            // Extrusion paint changes the surface, not the footprint bucket.
+            // Rounded corners on extrusions are a layout property.
             *force |= !paint_only
-                || before.per_feature()
-                || !matches!(spec.layer_type(), LayerType::Fill | LayerType::Line)
+                || !matches!(
+                    spec.layer_type(),
+                    LayerType::Fill
+                        | LayerType::FillExtrusion
+                        | LayerType::Line
+                        | LayerType::Circle
+                        | LayerType::Symbol
+                )
                 || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
             inputs.remove(layer);
         }
@@ -291,9 +299,15 @@ fn sync_affected_layers(
                 None
             };
             let filter_id = layer.filter_id;
+            #[cfg(feature = "gpu-prototype")]
+            let plans = crate::render::gpu::unedited_plans(layer, changes.changed_paint_properties(i));
             *layer = style::Layer::prepare(layer.index, spec.clone(), filter_batch, &style.source_filters);
             layer.filter_id = filter_id;
             layer.promote_id = promote_id;
+            #[cfg(feature = "gpu-prototype")]
+            {
+                layer.gpu_plans = plans;
+            }
         } else {
             // Peers keep their compiled plans. Only the group indices changed.
             layer.spec = spec.clone();
@@ -375,7 +389,8 @@ fn invalidate_edited_sources(
     });
     for &i in changes.edited().iter().chain(changes.inserted()) {
         let layer = &style.layers[i];
-        if !changes.is_paint_only(i) {
+        // Labels that wait for glyphs may lack the coordinates that new paint reads.
+        if !changes.is_paint_only(i) || scratch.dirty.contains_key(&layer.bucket_id) {
             reset_symbols |= *layer.layer_type() == LayerType::Symbol;
         }
         if let Some(id) = layer.source()
@@ -474,6 +489,7 @@ impl Renderer {
                 .map(|_| ())
                 .ok_or_else(|| Error::Style("invalid layer declarations".into()));
         }
+        self.settle_hits();
         // A failed or empty batch must leave the shared style attached.
         let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
         let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
@@ -622,6 +638,8 @@ impl Renderer {
     }
 
     fn commit_geojson(&mut self, id: &str, update: super::geojson::Update) {
+        // The hits would stay correct, but this releases the tiles, which are then patched without a copy.
+        self.settle_hits();
         let source = self.sources.get_mut(id).unwrap();
         let (dirty, patched, all_dirty) = source.apply_geojson_update(update, super::MAX_DIRTY_CHANGES);
         if self.has_labels_from(|source| source == id) {
@@ -872,6 +890,8 @@ impl Renderer {
 }
 
 #[cfg(test)]
+mod fill_patch_tests;
+#[cfg(test)]
 mod source_tests;
 
 #[cfg(test)]
@@ -905,7 +925,8 @@ mod tests {
             r.set_view(view(x));
             r.render().unwrap();
         }
-        let unchanged = r.sources["s"].vector_layers().unwrap().borrow()[&(id(6), id(6), false)].clone();
+        let unchanged =
+            r.sources["s"].vector_layers().unwrap().borrow()[&(id(6), id(6), crate::PointBuffer::Geometry)].clone();
         let mesh =
             r.sources["s"].buckets().unwrap().borrow().iter().find(|((_, t, _), _)| *t == id(6)).unwrap().1.clone();
         r.set_feature_states_json(Some(r#"[{"source":"s","id":1,"state":{"visible":true}}]"#)).unwrap();
@@ -918,9 +939,12 @@ mod tests {
         assert!(Rc::ptr_eq(&r.style, &compiled.style));
         let src = &r.sources["s"];
         for x in [1, 3] {
-            assert!(!src.vector_layers().unwrap().borrow().contains_key(&(id(x), id(x), false)));
+            assert!(!src.vector_layers().unwrap().borrow().contains_key(&(id(x), id(x), crate::PointBuffer::Geometry)));
         }
-        assert!(unchanged.shares_storage(&src.vector_layers().unwrap().borrow()[&(id(6), id(6), false)]));
+        assert!(
+            unchanged
+                .shares_storage(&src.vector_layers().unwrap().borrow()[&(id(6), id(6), crate::PointBuffer::Geometry)])
+        );
         assert!(src.buckets().unwrap().borrow().values().any(|v| Rc::ptr_eq(&mesh, v)));
         for x in [1, 3, 6] {
             r.set_view(view(x));
@@ -1234,6 +1258,207 @@ mod tests {
         assert_eq!(r.style_revision, 0);
     }
 
+    /// Edits of single features against a new renderer, for layouts whose labels depend on each
+    /// other in different ways.
+    fn replace_labels(seed: u64, layout: J, selected: usize, replaces: bool) {
+        use crate::symbol::layout::SymbolBucket;
+        let point = |x: f64, y: f64| json!({"type":"Point","coordinates":[x, y]});
+        let feature = |id: usize, name: &str, icon: &str, key: usize, geometry: J| json!({"type":"Feature","id":id,"properties":{"n":name,"i":icon,"k":key},"geometry":geometry});
+        let place = |i: usize| [-170. + (i % 25) as f64 * 14., -70. + (i / 25) as f64 * 5.];
+        let glyphs = crate::camera::synthetic_glyph_range(&['A', 'B', '\u{628}', '\u{4e00}'], 10, 10, 10, 11);
+        let supply = |r: &mut Renderer| {
+            loop {
+                let needs = r.needs();
+                if needs.is_empty() {
+                    break;
+                }
+                needs.iter().for_each(|need| r.provide(&need.url, Some(&glyphs)));
+            }
+        };
+        let start = |doc: &J, view: View| {
+            let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+            r.add_image_rgba("dot", &[200; 8 * 8 * 4], [8, 8], r#"{"sdf":false}"#).unwrap();
+            r.add_image_rgba("mark", &[255; 8 * 8 * 4], [8, 8], r#"{"sdf":true}"#).unwrap();
+            r.add_image_rgba("fine", &[90; 8 * 8 * 4], [8, 8], r#"{"sdf":false,"pixelRatio":2}"#).unwrap();
+            supply(&mut r);
+            r
+        };
+        let summary = |r: &Renderer| {
+            let cache = r.sources["s"].buckets().unwrap().borrow();
+            let mut out = Vec::new();
+            for (tile, buckets) in cache.iter() {
+                for bucket in buckets.borrow().values().filter_map(|b| b.downcast_ref::<SymbolBucket>()) {
+                    let flags = [bucket.has_cursive_text, bucket.icons_in_text, bucket.icons_need_linear];
+                    let instances: Vec<_> =
+                        bucket.instances.iter().map(|i| (i.anchor, i.feature, i.text, i.icon)).collect();
+                    out.push(format!(
+                        "{tile:?} {flags:?} {} {:?} {:?} {instances:?}",
+                        bucket.sdf_icons, bucket.demands, bucket.sort_key_ranges
+                    ));
+                }
+            }
+            out.sort();
+            out
+        };
+        let mut state = seed;
+        let mut random = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        for tiled in [false, true] {
+            let mut layout = layout.clone();
+            layout["text-font"] = json!(["Test Font"]);
+            let mut features: Vec<J> = (0..700)
+                .map(|i| {
+                    feature(
+                        i,
+                        ["A", "AB", "B"][i % 3],
+                        ["dot", "dot", "mark"][i % 3],
+                        i % 4,
+                        point(place(i)[0], place(i)[1]),
+                    )
+                })
+                .collect();
+            let document = |features: &[J]| {
+                json!({"version":8,"glyphs":"/{fontstack}/{range}","transition":{"duration":0},
+                        "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
+                        "layers":[{"id":"l","type":"symbol","source":"s","filter":["all",["!=",["get","k"],9],["<",["id"],selected]],"layout":layout,
+                            "paint":{"text-halo-width":1,"text-halo-color":"#fff"}}]})
+            };
+            let view = View { tiled, ..View::tile(0, 0, 0, 256) };
+            let mut r = start(&document(&features), view);
+            r.render().unwrap();
+            let mut patched = 0;
+            for step in 0..20 {
+                for _ in 0..1 + random(2) {
+                    let id = random(selected);
+                    let at = [place(id), place(random(700))][usize::from(random(4) == 0)];
+                    let x = at[0] + random(3) as f64;
+                    let geometry = match random(12) {
+                        0 => json!({"type":"Polygon","coordinates":[[[x,0],[x+9.,0],[x+9.,9],[x,9],[x,0]]]}),
+                        1 => json!({"type":"MultiPoint","coordinates":[[x, 0], [x, 20]]}),
+                        _ => point(x, at[1]),
+                    };
+                    let names = ["A", "AB", "BA", "AAB", "BBBB", "", "\u{628}\u{628}", "\u{4e00}\u{4e00}"];
+                    let icon =
+                        *["mark", "fine", "", "missing"].get(random(24)).unwrap_or(&["dot", "dot", "mark"][id % 3]);
+                    let key = *[9, 0, 1, 2, 3].get(random(40)).unwrap_or(&(id % 4));
+                    let new = feature(id, names[random(8)], icon, key, geometry);
+                    r.update_geojson("s", std::slice::from_ref(&new), &[]).unwrap();
+                    features[id] = new;
+                }
+                supply(&mut r);
+                crate::cache_profile::WORK.take();
+                let shown = r.render().unwrap();
+                patched += crate::cache_profile::WORK.take().patches;
+                let mut fresh = start(&document(&features), view);
+                assert!(shown == fresh.render().unwrap(), "{layout} {tiled} {step}");
+                assert_eq!(summary(&r), summary(&fresh), "{layout} {tiled} {step}");
+            }
+            assert!(if replaces { patched > 3 } else { patched == 0 }, "{layout} {tiled}: {patched}");
+        }
+    }
+
+    macro_rules! edited_labels {
+        ($($name:ident: $layout:tt, $selected:expr, $replaces:expr;)*) => { mod edited_labels { use super::*; $(
+            #[test]
+            fn $name() { replace_labels(stringify!($name).bytes().fold(9_u64, |h, b| h.wrapping_mul(31).wrapping_add(b.into())), json!($layout), $selected, $replaces); }
+        )* } };
+    }
+    edited_labels! {
+        few_labels: {"text-field":["get","n"],"icon-image":["get","i"]}, 30, true;
+        text: {"text-field":["get","n"]}, 700, true;
+        text_and_icons: {"text-field":["get","n"],"icon-image":["get","i"],"text-offset":[0,1]}, 700, true;
+        sorted_labels: {"text-field":["get","n"],"icon-image":["get","i"],"symbol-sort-key":["get","k"]}, 700, true;
+        overlapping_labels: {"text-field":["get","n"],"text-allow-overlap":true,"icon-image":["get","i"],"icon-allow-overlap":true}, 700, true;
+        variable_anchors: {"text-field":["get","n"],"text-variable-anchor":["top","left"],"text-justify":"auto","text-radial-offset":1}, 700, true;
+        images_in_text: {"text-field":["format",["get","n"],{"text-color":"#f00"},["image",["get","i"]],{}]}, 700, true;
+        vertical_text: {"text-field":["get","n"],"text-writing-mode":["vertical","horizontal"]}, 700, true;
+        turned_text: {"text-field":["get","n"],"text-rotate":["*",["get","k"],30],"text-size":["+",8,["get","k"]]}, 700, true;
+        fitted_icons: {"text-field":["get","n"],"icon-image":"dot","icon-text-fit":"both"}, 700, true;
+        icons: {"icon-image":["get","i"]}, 700, true;
+        line_centers: {"text-field":["get","n"],"symbol-placement":"line-center"}, 700, false;
+    }
+
+    #[test]
+    fn paint_edits_keep_the_layout_of_labels() {
+        let doc = json!({"version":8,"glyphs":"/{fontstack}/{range}","transition":{"duration":0},
+            "state":{"ink":{"default":"#070"}},
+            "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+                {"type":"Feature","id":1,"properties":{"n":"A","k":0},"geometry":{"type":"Point","coordinates":[-60,40]}},
+                {"type":"Feature","id":2,"properties":{"n":"AA","k":1},"geometry":{"type":"Point","coordinates":[60,-40]}}]}}},
+            "layers":[
+                {"id":"a","type":"symbol","source":"s","layout":{"text-field":["get","n"],"text-font":["Test Font"],
+                    "icon-image":"dot","text-offset":[0,1]},"paint":{"text-color":"#123"}},
+                {"id":"b","type":"symbol","source":"s","layout":{"text-field":["get","n"],"text-font":["Test Font"],
+                    "icon-image":"dot","text-offset":[0,1]},"paint":{"text-color":"#800","text-translate":[5,5]}}]});
+        let glyphs = crate::camera::synthetic_glyph_range(&['A'], 16, 16, 16, 18);
+        let supply = |r: &mut Renderer| {
+            r.add_image_rgba("dot", &[255; 8 * 8 * 4], [8, 8], r#"{"sdf":true}"#).unwrap();
+            for need in r.needs() {
+                r.provide(&need.url, Some(&glyphs));
+            }
+        };
+        let states = r#"[{"source":"s","id":2,"state":{"on":true}}]"#;
+        let fresh = |doc: &J| {
+            let mut r = Renderer::new(&doc.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+            r.set_feature_states_json(Some(states)).unwrap();
+            supply(&mut r);
+            r.render().unwrap()
+        };
+        let labels = |r: &Renderer| -> Vec<Rc<dyn std::any::Any>> {
+            let cache = r.sources["s"].buckets().unwrap().borrow();
+            cache.values().flat_map(|b| b.borrow().values().cloned().collect::<Vec<_>>()).collect()
+        };
+        let same = |a: &[Rc<dyn std::any::Any>], b: &[Rc<dyn std::any::Any>]| {
+            a.len() == b.len() && a.iter().all(|a| b.iter().any(|b| Rc::ptr_eq(a, b)))
+        };
+        let area = json!({"type":"Polygon","coordinates":[[[-90,0],[0,0],[0,80],[-90,80],[-90,0]]]});
+        let inside = json!(["case", ["within", area], "#f00", "#00f"]);
+        let on = json!(["case", ["boolean", ["feature-state", "on"], false], 3, 0]);
+        let edits = [
+            ("a", "text-color", json!("#f0f"), true),
+            ("b", "text-color", json!(["match", ["get", "k"], 0, "#ff0", "#0ff"]), true),
+            ("a", "text-halo-color", json!(["global-state", "ink"]), true),
+            ("a", "text-halo-width", on, true),
+            ("b", "icon-opacity", json!(["interpolate", ["linear"], ["get", "k"], 0, 0.3, 1, 1]), true),
+            ("b", "text-translate", json!([-7, 3]), true),
+            // Only this needs the coordinates, and only as long as a peer does.
+            ("b", "icon-color", inside.clone(), false),
+            ("a", "text-color", inside, true),
+            ("b", "icon-color", J::Null, true),
+            ("a", "text-color", J::Null, false),
+            ("a", "text-opacity", json!(0), true),
+        ];
+        // With a frame between the edits, and with all edits before the first frame.
+        for warm in [true, false] {
+            let mut now = doc.clone();
+            let mut r = Renderer::new(&doc.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+            r.set_feature_states_json(Some(states)).unwrap();
+            supply(&mut r);
+            let mut last = if warm { r.render().unwrap() } else { Vec::new() };
+            for (id, name, value, kept) in &edits {
+                let before = labels(&r);
+                r.apply_layer_edits_json(&json!([{"type":"paint","id":id,"property":name,"value":value}]).to_string())
+                    .unwrap();
+                now["layers"][usize::from(*id == "b")]["paint"][name] = value.clone();
+                if warm || *name == "icon-color" {
+                    let shown = r.render().unwrap();
+                    assert!(shown == fresh(&now), "{id} {name}");
+                    // The halo has no width yet.
+                    assert!(!warm || shown != last || *name == "text-halo-color", "{id} {name} shows");
+                    last = shown;
+                }
+                if warm {
+                    assert_eq!(same(&before, &labels(&r)), *kept, "{id} {name}");
+                }
+            }
+            assert!(r.render().unwrap() == fresh(&now));
+        }
+    }
+
     #[test]
     fn edits_split_and_merge_layouts_without_discarding_other_buckets() {
         let view = View::tile(0, 0, 0, 128);
@@ -1355,6 +1580,50 @@ mod tests {
             assert!(Rc::ptr_eq(&line, &mesh(&r, 2)));
         }
         assert!(Renderer::from_style(&compiled, view).render().unwrap() == original);
+    }
+
+    #[test]
+    fn paint_edits_keep_the_geometry_of_data_driven_layers() {
+        let mut doc = example();
+        let square = |x: i32, tone: &str, size: i32| {
+            json!({"type":"Feature","properties":{"tone":tone,"size":size},"geometry":{"type":"Polygon",
+                "coordinates":[[[x,-25],[x + 40,-25],[x + 40,25],[x,25],[x,-25]]]}})
+        };
+        doc["sources"]["s"]["data"] =
+            json!({"type":"FeatureCollection","features":[square(-50, "red", 2), square(10, "lime", 6)]});
+        doc["layers"] = json!([
+            {"id":"a","type":"fill","source":"s","paint":{"fill-color":["get","tone"]}},
+            {"id":"border","type":"line","source":"s","paint":{"line-width":["get","size"]}}
+        ]);
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 128) };
+        let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+        let mut last = r.render().unwrap();
+        let buckets = |r: &Renderer| -> Vec<_> {
+            let cache = r.sources["s"].buckets().unwrap().borrow();
+            cache.values().flat_map(|b| b.borrow().values().cloned().collect::<Vec<_>>()).collect()
+        };
+        let kept = buckets(&r);
+        assert_eq!(kept.len(), 2);
+        // The edited paint can read other properties, and be the same for all features in part.
+        for (i, layer, property, value) in [
+            (0, "a", "fill-opacity", json!(0.5)),
+            (0, "a", "fill-color", json!(["match", ["get", "size"], 2, "blue", "yellow"])),
+            (0, "a", "fill-opacity", json!(["/", ["get", "size"], 8])),
+            (0, "a", "fill-color", json!("teal")),
+            (1, "border", "line-color", json!(["get", "tone"])),
+            (1, "border", "line-width", json!(["*", 3, ["get", "size"]])),
+            (1, "border", "line-offset", json!(["get", "size"])),
+            (1, "border", "line-dasharray", json!([1, 2])),
+        ] {
+            r.set_paint_property(layer, property, value.clone()).unwrap();
+            doc["layers"][i]["paint"][property] = value;
+            let pixels = r.render().unwrap();
+            assert!(pixels != last, "{property}");
+            assert!(pixels == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap(), "{property}");
+            let now = buckets(&r);
+            assert!(now.len() == 2 && now.iter().all(|b| kept.iter().any(|k| Rc::ptr_eq(b, k))), "{property}");
+            last = pixels;
+        }
     }
 
     #[test]

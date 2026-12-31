@@ -1,4 +1,4 @@
-import { coreView, mercatorLat, mercatorY, type ReadonlyView, type View } from './api.ts';
+import { type CameraState, coreView, mercatorLat, mercatorY, type ReadonlyView, type View } from './api.ts';
 
 type Point = readonly [x: number, y: number];
 
@@ -294,6 +294,52 @@ function worldOffset(x: number, y: number, bearing: number, world: number): Poin
   const angle = bearing * DEG;
   const c = Math.cos(angle), s = Math.sin(angle);
   return [(x * c - y * s) / world, (x * s + y * c) / world];
+}
+
+// The core clamps at a slightly higher latitude, which shows for poles at high zooms.
+function coreMercatorY(lat: number): number {
+  const phi = Math.max(-85.051129, Math.min(85.051129, lat)) * DEG;
+  return (1 - Math.log(Math.tan(Math.PI / 4 + phi / 2)) / Math.PI) / 2;
+}
+
+const finite = ([x, y]: [number, number]): [number, number] | null => Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+
+// ScreenCamera::project in crates/core/src/screen.rs, for hosts whose renderer lives in a worker.
+export function projectPoint(camera: CameraState, [lng, lat]: Point): [number, number] | null {
+  if (!Number.isFinite(lng) || !(lat >= -90 && lat <= 90)) return null;
+  const { zoom, bearing, width, height, pixelRatio, weight } = camera;
+  const sx = screenScale(width, pixelRatio), sy = screenScale(height, pixelRatio);
+  if (weight > 0) {
+    const point = globeForward(makeGlobeParams(camera.lng, camera.lat, zoom, height, weight), lng, lat);
+    if (!point) return null;
+    const [dx, dy] = rotateScreen(point[0], -point[1], -bearing, sx, sy);
+    return finite([width / 2 + dx, height / 2 + dy]);
+  }
+  const world = worldSize(zoom);
+  const [cx, cy] = flatCenter(camera, world);
+  const [px, py] = weight < 0 ? [(lng + 90) / 180, (90 - lat) / 180] : [(lng + 180) / 360, coreMercatorY(lat)];
+  const [x, y] = rotateScreen((px - cx) * world, (py - cy) * world, -bearing, 1, 1);
+  return finite([(x + width / 2) * pixelRatio / sx, (y + height / 2) * pixelRatio / sy]);
+}
+
+// ScreenCamera::unproject.
+export function unprojectPoint(camera: CameraState, [x, y]: Point): [number, number] | null {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const { zoom, bearing, width, height, pixelRatio, weight } = camera;
+  const sx = screenScale(width, pixelRatio), sy = screenScale(height, pixelRatio);
+  if (weight > 0) {
+    const [dx, dy] = rotateScreen(x - width / 2, y - height / 2, bearing, sx, sy);
+    return globeInverse(makeGlobeParams(camera.lng, camera.lat, zoom, height, weight), dx, -dy);
+  }
+  const world = worldSize(zoom);
+  const [cx, cy] = flatCenter(camera, world);
+  const [ox, oy] = worldOffset(x * sx / pixelRatio - width / 2, y * sy / pixelRatio - height / 2, bearing, world);
+  const u = cx + ox, v = cy + oy;
+  return finite(weight < 0 ? [u * 180 - 90, 90 - v * 180] : [u * 360 - 180, mercatorLat(v)]);
+}
+
+function flatCenter({ lng, lat, height, weight }: CameraState, world: number): Point {
+  return weight < 0 ? [(lng + 90) / 180, (90 - lat) / 180] : [(lng + 180) / 360, constrainY(mercatorY(lat), height, world)];
 }
 
 /** Propose a pan, zoom and/or rotation of a flat Web Mercator view.

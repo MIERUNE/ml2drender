@@ -1,0 +1,52 @@
+---
+type: Guide
+title: Why ml2drender
+---
+
+# Why ml2drender
+
+Suppose you move a road on a map in a browser. You want its casing, name and selection area to follow the new line. Later, a server needs to produce a high-resolution image of that same road network in a local coordinate system. With ml2drender, the application can use the same MapLibre style and edited data for both jobs. The server needs no GPU.
+
+Today the CPU renderer handles both interactive maps and independent images. The next goal is to edit directly in a projected view and use a GPU for interaction while preserving the map's meaning across outputs.
+
+## From an edit to an image
+
+1. **Update the map.** The application keeps the original coordinates and the undo history. It sends a [map session](../README.md#declarative-map-sessions) the state it wants. The session decides which geometry, pixels and hit records it can reuse. A click targets the frame on screen, even when a newer update is loading.
+2. **Choose the output grid.** The same Web Mercator source tiles can supply a map in a national grid or a regional projection. The renderer [projects vector geometry](decisions/0005-projection-independent-rendering.md) into the output view before applying pixel widths and placing labels. A road can curve in the new projection while its stroke keeps its width and its lettering stays legible.
+3. **Render independently.** The application supplies the style, data and relevant state to `MapRenderer`. The [pure Rust core](decisions/0001-pure-rust-sans-io-core.md) requests resources from the host, so a browser can fetch them over HTTP and a server can read a local archive. For XYZ tiles, neighboring workers can make the same placement decision for point labels that cross a border when the source tiles have enough buffer.
+
+The two [APIs](decisions/0004-reactivity.md) have different lifetimes. A session follows one viewport over time. Independent renders can overlap without sharing camera state. The application decides which edits to publish and which temporary effects, such as a hover highlight, belong in an export.
+
+## What works today
+
+| Output | Availability |
+| --- | --- |
+| CPU images and tiles, including [projected output](../README.md#projected-coordinate-reference-systems) | JavaScript, Python and Swift |
+| Interactive CPU maps | JavaScript sessions support Web Mercator and zero-pitch globe views. See [workflow support](issues/interactive-map-roadmap.md#workflow-support). |
+| Buildings viewed from above | CPU `fill-extrusion` on flat Web Mercator maps and tiles |
+| Terminal map | [Experimental example](../examples/terminal/README.md) |
+| Interactive WebGPU maps | [Prototype](../examples/webgpu-prototype/README.md) outside the public API |
+| Interactive editing in a projected CRS | A goal for JavaScript sessions. Today [MapLibre GL JS can display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
+| SVG export | [Design proposal](issues/rendering-backends.md#candidate-svg-export) |
+
+## What should agree across outputs
+
+The [MapLibre GL JS render tests](../README.md#conformance) provide a reference for supported styles. We document [intentional differences](decisions/0002-gl-js-compatible-rendering.md). For outputs without a reference image, the goal is to share the rules that determine the result and let each backend choose how to execute them.
+
+For example, a GPU can keep a road mesh between frames and evaluate a color expression in a shader. It should compute the same color, widen the road in the same direction and draw it above the same features as the CPU. Both backends should use the same label placement and agree on which feature a click selects. Small differences at antialiased edges are acceptable.
+
+For a fixed extent and CSS viewport, increasing pixel density should sharpen the map without moving labels. Changing the page shape or map extent can change which labels fit.
+
+## What to optimize
+
+- **One image.** Minimize startup time and peak memory. Keep GPU dependencies out of CPU deployments.
+- **A long-lived worker.** Reuse resources across compatible requests while bounding the memory held by overlapping draws. Measure [waiting for resources](measurements/glyph-waterfall.md) as well as CPU time.
+- **An interactive map.** Keep [edits](issues/spatial-invalidation.md) proportional to the affected features and screen area. Measure input latency and check that [picking stays in sync](measurements/map-session/README.md).
+
+The [draft on source access](decisions/0008-source-access.md) examines how to keep these costs independent. Buildings, terrain and tilted views should help users read the map without adding work to ordinary 2D rendering.
+
+## Where the application takes over
+
+A query can identify a road, but its returned geometry can be clipped or rounded during tiling. Use a stable source and feature ID to look up the original record for editing. The application owns snapping, topology, undo, storage, access control and page layout, including legends and PDF pages.
+
+The host supplies I/O, byte caching and scheduling. The renderer supports [specific projection methods](../README.md#projected-coordinate-reference-systems) and performs no datum transformation. The application must arrange any required datum conversion before rendering.

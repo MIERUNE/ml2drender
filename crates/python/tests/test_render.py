@@ -139,6 +139,23 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(near.attributions, (points, ml2drender.Attribution("other", html)))
         self.assertEqual(far.attributions, (points,))
 
+    async def test_render_encoded(self):
+        renderer = ml2drender.MapRenderer(STYLE, load)
+        tile = ml2drender.Tile(5, 28, 12, 32)
+        view = ml2drender.View((140, 37), 5, 32, 24)
+        self.assertEqual(await renderer.render_encoded(tile, "png"), await (await renderer.render_tile(tile)).to_png())
+        image = await renderer.render_view(view)
+        self.assertEqual(await renderer.render_encoded(view, {"jpeg": 79.5}), await image.to_jpeg(80))
+        self.assertEqual(await renderer.render_encoded(view, {"webp": 79.5}), await image.to_webp(80))
+        with self.assertRaises(ValueError):
+            await renderer.render_encoded(tile, {"webp": math.nan})
+        ellipsoid = {"semi_major_axis": 6378137, "inverse_flattening": 298.257223563}
+        crs = renderer.projected(ml2drender.Crs({"type": "GeographicCRS", "datum": {"ellipsoid": ellipsoid}}))
+        box = ml2drender.ProjectedBox((130, 32, 150, 42), 64)
+        self.assertEqual(await crs.render_encoded(box, "webp"), await (await crs.render(box)).to_webp())
+        with self.assertRaises(ValueError):
+            await renderer.render_encoded(tile, {"jpeg": math.nan})
+
     async def test_render_tile(self):
         renderer = ml2drender.MapRenderer(STYLE, load)
         image = await renderer.render_tile(ml2drender.Tile(5, 28, 12, pixel_ratio=2))
@@ -147,7 +164,11 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(bytes([255, 255, 255, 255]), pixels)  # background
         self.assertIn(bytes([255, 0, 0, 255]), pixels)  # the circle
         self.assertEqual((await image.to_png())[:4], b"\x89PNG")
-        self.assertEqual((await image.to_webp())[8:12], b"WEBP")
+        self.assertEqual((await image.to_webp())[12:16], b"VP8L")
+        self.assertEqual((await image.to_webp(0))[12:16], b"VP8 ")
+        self.assertEqual(await image.to_webp(101), await image.to_webp(100))
+        with self.assertRaises(ValueError):
+            await image.to_webp(math.nan)
         self.assertEqual((await image.to_jpeg(90))[:2], b"\xff\xd8")
         self.assertEqual(await image.to_jpeg(1000), await image.to_jpeg(100))
         with self.assertRaises(ValueError):
@@ -397,6 +418,50 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TypeError):
             ml2drender.MapRenderer(STYLE, cache_tiles="all")
 
+    async def test_line_breaking(self):
+        def field(tag, data):
+            length = len(data)
+            size = bytes([length]) if length < 128 else bytes([length & 127 | 128, length >> 7])
+            return bytes([tag]) + size + data
+
+        def glyph(c):
+            # A solid 12 px box.
+            return field(
+                26, bytes([8, ord(c)]) + field(18, b"\xff" * 324) + bytes([24, 12, 32, 12, 40, 0, 48, 0, 56, 14])
+            )
+
+        async def load(url):
+            stack = field(10, b"T") + field(18, b"0") + b"".join(map(glyph, "12/"))
+            size = len(stack)
+            return bytes([10, size & 127 | 128, size >> 7]) + stack
+
+        style = {
+            "version": 8,
+            "glyphs": "{fontstack}/{range}",
+            "sources": {"p": {"type": "geojson", "data": {"type": "Point", "coordinates": [0, 0]}}},
+            "layers": [
+                {
+                    "id": "l",
+                    "type": "symbol",
+                    "source": "p",
+                    "layout": {"text-field": "1111/2222", "text-font": ["T"], "text-max-width": 3},
+                }
+            ],
+        }
+
+        async def rows(**options):
+            renderer = ml2drender.MapRenderer(style, load, **options)
+            image = await renderer.render_view(ml2drender.View((0, 0), 0, 160, 80))
+            return sum(any(image.data[y * 640 : (y + 1) * 640]) for y in range(80))
+
+        # GL JS breaks after a slash. UAX #14 does not before a digit.
+        unicode = await rows()
+        self.assertGreater(unicode, 0)
+        self.assertEqual(unicode, await rows(line_breaking="unicode"))
+        self.assertGreater(await rows(line_breaking="gl-js"), unicode + 10)
+        with self.assertRaises(TypeError):
+            ml2drender.MapRenderer(STYLE, line_breaking="icu")
+
     async def test_unreadable_resources(self):
         async def html(url):
             return b"<!doctype html>"
@@ -603,7 +668,7 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TypeError):  # to_style needs the name GL JS knows the CRS by
             crs.to_style(lambda source: "")
 
-    async def test_unsupported_layers_skipped(self):
+    async def test_extrusion_drawn_and_unknown_layer_skipped(self):
         box = [[[130, 30], [150, 30], [150, 45], [130, 45], [130, 30]]]
         style = {
             "version": 8,
@@ -626,8 +691,8 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         }
         view = ml2drender.View((140.0, 37.0), 4.0, 64, 32)
         rgba = await render(style, view)
-        # fill-extrusion and unknown types are left out: only the background shows.
-        self.assertEqual(tuple(rgba[(16 * 64 + 32) * 4 :][:4]), (255, 255, 255, 255))
+        # The blue roof remains visible when an unknown layer follows it.
+        self.assertEqual(tuple(rgba[(16 * 64 + 32) * 4 :][:4]), (11, 11, 255, 255))
 
     async def test_custom_missing(self):
         view = ml2drender.View((140.0, 37.0), 4.0, 64, 32)

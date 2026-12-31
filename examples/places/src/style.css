@@ -1,0 +1,14 @@
+body { margin: 0; font: 14px system-ui; }
+.app { display: grid; grid-template-columns: 260px 1fr; height: 100vh; }
+.panel { display: flex; flex-direction: column; gap: 8px; padding: 12px; min-height: 0; }
+.panel label { margin-right: 8px; }
+.list { overflow: auto; margin: 0; padding: 0; list-style: none; flex: 1; }
+.list button { width: 100%; text-align: left; border: 0; background: none; padding: 6px; }
+.list button.hovered { background: #eef3fb; }
+.list button.selected { background: #cfe0fa; }
+.expression.invalid { outline: 2px solid #c22; }
+.message { color: #a00; margin: 0; }
+.map { height: 100%; }
+.bar { position: absolute; top: 8px; left: 8px; background: #fffd; padding: 4px 8px; border-radius: 4px; }
+.credits { position: absolute; right: 0; bottom: 0; background: #fffc; padding: 1px 6px; font-size: 11px; }
+.popup { margin-bottom: 72px; background: #fff; padding: 6px 10px; border-radius: 6px; box-shadow: 0 1px 6px #0005; pointer-events: auto; white-space: nowrap; }

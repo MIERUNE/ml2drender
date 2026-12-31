@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { gzipSync } from 'node:zlib';
+import { glyphServer } from './glyph-server.ts';
 
 const { values: opts, positionals: [recorded, pictures] } = parseArgs({
   allowPositionals: true, options: { runs: { type: 'string', default: '5' }, filter: { type: 'string', default: '' } },
@@ -47,52 +47,11 @@ const json = Buffer.from(JSON.stringify(header)), length = Buffer.alloc(4);
 length.writeUInt32LE(json.length);
 const bundle = Buffer.concat([length, json, ...bodies]);
 
-// A glyph server that returns just the requested characters, cut from the recorded ranges.
-type Field = { tag: number; value: Buffer | number; whole: Buffer };
-function* fields(bytes: Buffer): Generator<Field> {
-  let at = 0;
-  const varint = () => {
-    let value = 0, scale = 1, byte;
-    do {
-      byte = bytes[at++];
-      value += (byte & 127) * scale;
-      scale *= 128;
-    } while (byte & 128);
-    return value;
-  };
-  while (at < bytes.length) {
-    const start = at, key = varint(), size = varint();
-    if ((key & 7) === 2) at += size;
-    yield { tag: key >> 3, value: (key & 7) === 2 ? bytes.subarray(at - size, at) : size, whole: bytes.subarray(start, at) };
-  }
-}
-function message(tag: number, body: Buffer) {
-  const head = [tag * 8 + 2];
-  let size = body.length;
-  for (; size > 127; size = Math.floor(size / 128)) head.push(size & 127 | 128);
-  return Buffer.concat([Buffer.from([...head, size]), body]);
-}
-const ranges = new Map<string, Map<number, Buffer>>();
-function glyphRange(font: string, range: number) {
-  const url = `https://tiles.openfreemap.org/fonts/${font}/${range * 256}-${range * 256 + 255}.pbf`;
-  let glyphs = ranges.get(url);
-  if (glyphs) return glyphs;
-  ranges.set(url, glyphs = new Map());
+const glyphs = glyphServer(url => {
   const file = files.get(url);
   if (file === undefined) throw new Error(`Not recorded: ${url}`);
-  for (const stack of file ? fields(file) : []) for (const glyph of fields(stack.value as Buffer)) {
-    if (glyph.tag !== 3) continue;
-    for (const { tag, value } of fields(glyph.value as Buffer)) if (tag === 1) glyphs.set(value as number, glyph.whole);
-  }
-  return glyphs;
-}
-function glyphs(requests: { font: string; codepoints: number[] }[]) {
-  const pbfs = requests.map(({ font, codepoints }) => message(1, Buffer.concat([
-    message(1, Buffer.from(font)), message(2, Buffer.from('subset')),
-    ...codepoints.flatMap(cp => glyphRange(font, cp >> 8).get(cp) ?? []),
-  ])));
-  return JSON.stringify({ wire: gzipSync(Buffer.concat(pbfs)).length, pbfs: pbfs.map(pbf => pbf.toString('base64')) });
-}
+  return file;
+});
 
 let cpu = 1, picture: Buffer, finish: (result: Record<string, number>) => void;
 const body = async (request: IncomingMessage) => Buffer.concat(await request.toArray());
@@ -112,7 +71,10 @@ const server = createServer(async (request, response) => {
   } else if (pathname === '/ready') {
     await devtools('Emulation.setCPUThrottlingRate', { rate: cpu });
     response.end();
-  } else if (pathname === '/glyphs') response.end(glyphs(JSON.parse(String(await body(request)))));
+  } else if (pathname === '/glyphs') {
+    const { wire, pbfs } = glyphs(JSON.parse(String(await body(request))));
+    response.end(JSON.stringify({ wire, pbfs: pbfs.map(pbf => pbf.toString('base64')) }));
+  }
   else if (pathname === '/picture') {
     picture = await body(request);
     response.end();

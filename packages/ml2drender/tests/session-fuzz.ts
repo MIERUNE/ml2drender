@@ -39,7 +39,7 @@ function openWorker(queryable: boolean) {
   // A reused buffer must stay with the worker, so frames are copied then.
   const reusePixelBuffer = chance(2);
   const stop = serveWorkerSession(port2, () => open({ queryable, reusePixelBuffer }), { transfer: !reusePixelBuffer });
-  const session = createWorkerSession(port1, { onError: error => { throw error; } });
+  const session = createWorkerSession(port1, { immutable: chance(2), onError: error => { throw error; } });
   return { session, close() { session.dispose(); stop(); port1.close(); port2.close(); } };
 }
 
@@ -213,17 +213,37 @@ class Display {
 }
 
 /** Wait for `gaps[i]` turns of the event loop before submission `i`, so some outcomes arrive in between. */
-async function submitAll(session: Pick<MapSession, 'submit'>, declarations: Json[], gaps: number[]): Promise<SubmitOutcome[]> {
+const sameButView = (a: Json, b: Json) => JSON.stringify({ ...a, view: 0 }) === JSON.stringify({ ...b, view: 0 });
+/** Which declarations of a burst can be sent as a view alone. The one before must be valid to be kept. */
+async function movesOf(burst: Json[], current: Json): Promise<boolean[]> {
+  const moves: boolean[] = [];
+  for (const [i, next] of burst.entries()) {
+    const previous = i ? burst[i - 1] : current;
+    let move = !!previous && sameButView(previous, next) && !chance(3);
+    if (move && previous !== current) {
+      const probe = open();
+      move = accepted((await probe.submit(previous)).status);
+      probe.dispose();
+    }
+    if (move) moved++;
+    moves.push(move);
+  }
+  return moves;
+}
+
+async function submitAll(
+  session: Pick<MapSession, 'submit' | 'submitView'>, declarations: Json[], gaps: number[], moves: boolean[],
+): Promise<SubmitOutcome[]> {
   const outcomes: Promise<SubmitOutcome>[] = [];
   for (const [i, declaration] of declarations.entries()) {
     for (let n = i && gaps[i]!; n > 0; n--) await setImmediate();
-    outcomes.push(session.submit(declaration));
+    outcomes.push(moves[i] ? session.submitView(declaration.view) : session.submit(declaration));
   }
   return Promise.all(outcomes);
 }
 
 const accepted = (status: string) => status === 'applied' || status === 'unchanged';
-let drawn = 0, bursts = 0, patches = 0, shifts = 0;
+let drawn = 0, bursts = 0, patches = 0, shifts = 0, moved = 0;
 for (let step = 0; step < steps;) {
   const queryable = chance(2);
   const live = open({ queryable });
@@ -242,8 +262,9 @@ for (let step = 0; step < steps;) {
     try {
       const sent = burst.map(versioned);
       const gaps = burst.map(() => int(3));
+      const moves = await movesOf(burst, current);
       const [lives, workers, expected] = await Promise.all([
-        submitAll(live, sent, gaps), submitAll(worker, sent, gaps), fresh.submit(burst.at(-1)),
+        submitAll(live, sent, gaps, moves), submitAll(worker, sent, gaps, moves), fresh.submit(burst.at(-1)),
       ]);
       for (const [name, outcomes] of [['live', lives], ['worker', workers]] as const) {
         const { status } = outcomes.at(-1)!;
@@ -256,7 +277,8 @@ for (let step = 0; step < steps;) {
       if (accepted(expected.status)) {
         current = burst.at(-1);
         if (time !== undefined) time += int(3) * 16;
-        const frames = await Promise.all([live, worker, fresh].map(s => s.render(time, panOrigin && { panOrigin })));
+        const hints = { panOrigin, maxPixelRatio: chance(6) ? 0.75 : undefined };
+        const frames = await Promise.all([live, worker, fresh].map(s => s.render(time, hints)));
         const image = frames[2]!.image;
         for (const [n, name] of ['live', 'worker'].entries()) {
           deepEqual(frames[n]!.image.data, image.data, `${name} pixels differ from a new session`);
@@ -269,7 +291,10 @@ for (let step = 0; step < steps;) {
           const [a, b, c] = [live, worker, fresh].map(s => s.presented.getSnapshot()!) as [Json, Json, Json];
           const point = [int(48), int(32)];
           const position = c.unproject(point);
-          deepEqual([a.unproject(point), await b.unproject(point)], [position, position], 'positions differ');
+          deepEqual(a.unproject(point), position, 'positions differ');
+          // The host of a worker converts coordinates in TypeScript.
+          const remote = b.unproject(point);
+          ok(position ? remote && position.every((v: number, i: number) => Math.abs(v - remote[i]) < 1e-6) : !remote, 'worker positions differ');
           if (queryable) {
             const hits = c.queryRenderedFeatures().features;
             deepEqual(a.queryRenderedFeatures().features, hits, 'live hits differ from a new session');
@@ -298,5 +323,5 @@ for (let step = 0; step < steps;) {
 }
 // A generator that is always rejected would pass without checking anything.
 ok(drawn > steps / 10, `only ${drawn} of ${steps} declarations were drawn`);
-ok(steps < 1000 || (bursts && patches && shifts), 'no burst, patched display or shifted frame');
-console.log(`ok: ${steps} declarations (${drawn} drawn, ${bursts} bursts, ${patches} patched displays, ${shifts} shifted), seed ${seed}`);
+ok(steps < 1000 || (bursts && patches && shifts && moved), 'no burst, patched display, shifted frame or camera-only submission');
+console.log(`ok: ${steps} declarations (${drawn} drawn, ${bursts} bursts, ${patches} patched displays, ${shifts} shifted, ${moved} camera-only), seed ${seed}`);

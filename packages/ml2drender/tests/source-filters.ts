@@ -74,6 +74,26 @@ export async function checkSourceFilters({ init, createMapSession }: Entry): Pro
   plain.dispose();
   filtered.dispose();
 
+  // A vector style can keep its original JSON until the first edit or export.
+  // Neither caller mutations nor the renderer's filter member belong in toStyle.
+  const vector: StyleSpecification = {
+    version: 8, sources: { s: { type: 'vector', tiles: [tiles('s')] } },
+    layers: [{ id: 'dots', type: 'circle', source: 's', 'source-layer': 'points', paint: { 'circle-radius': 7 } }],
+  };
+  const lazy = await init(vector, { sourceFilters, cache: { ttlMs: 0 } });
+  const expected = structuredClone(vector.layers);
+  vector.layers[0].id = 'mutated';
+  vector.layers.length = 0;
+  delete vector.sources.s;
+  const project = () => lazy.projected(crs).toStyle({ tiles });
+  const first = project();
+  assert.deepEqual(first.layers, expected);
+  assert.ok(!Object.hasOwn(first, 'ml2drender:source-filters'));
+  first.layers.length = 0;
+  await lazy.setFilter('dots', ['has', 'start']);
+  assert.deepEqual(project().layers, [{ ...expected[0], filter: ['has', 'start'] }]);
+  lazy.dispose();
+
   const session = createMapSession({ sourceFilters });
   const frame = async (next: StyleSpecification, year: number) => {
     const outcome = await session.submit({ style: next, view, globalState: { year } });

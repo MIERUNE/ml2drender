@@ -7,9 +7,12 @@ mod crossfade;
 pub mod draw;
 pub mod fade;
 pub mod glyph_cache;
+mod glyph_files;
 pub mod glyphs;
 mod ideographs;
 pub mod layout;
+mod line_breaks;
+mod nearby;
 #[cfg(feature = "font-faces")]
 pub(crate) mod opentype;
 pub mod placement;

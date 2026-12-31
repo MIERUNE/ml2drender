@@ -29,7 +29,7 @@ An empty projection returns a transparent frame immediately. A static preparatio
 | --- | --- | --- |
 | 1 | `kept.retained` | An interactive edit was seen or `retain_for_view` is set, `can_retain_pixels` holds, no symbol fade is pending, no prepared base applies, and the size, query layers and edited symbol layers are compatible (`prepare_redraw`) |
 | 2 | `kept.prepared` | The ticket matches, neither clock runs and queries are off |
-| 3 | `kept.pan` | A shift is pending and a clock runs. Previews must wait only for glyphs. A direct pixel pan can create a background after an edit. Ordinary pans require disabled queries and no prior interactive edit. With queries, the renderer rebuilds hits across the entire viewport in layer order |
+| 3 | `kept.pan` | A clock runs and a shift is pending, or a direct pixel pan has not moved. Previews must belong to a direct pixel pan or wait only for glyphs. Tiles delivered since the last draw are repainted in their own area. A direct pixel pan can create a background after an edit. Ordinary pans require disabled queries and no prior interactive edit. With queries, the renderer rebuilds hits across the entire viewport in layer order |
 | 4 | `kept.fade` | The symbol clock runs, and queries and scene capture are off |
 | 5 | None | Clear and draw every layer |
 
@@ -53,9 +53,10 @@ An empty projection returns a transparent frame immediately. A static preparatio
 | Eligible pan below symbols | Drop | Shift or create | Drop | Drop |
 | Camera change, anything else | Drop | Drop | Drop | Drop |
 | Glyph arrival during a glyph-only preview | Keep | Keep | Keep, place again | Drop |
-| Other glyph arrival | Keep | Drop | Drop | Drop |
-| Glyph provider change | Keep | Drop | Drop | Drop |
-| Preview frame with resources outstanding | Drop | Drop, unless a direct pan only waits for glyphs | Drop, unless it repeats a wait for glyphs | Drop |
+| Vector tile arrival | Drop | Keep during a direct pan and repaint the area of the tile, otherwise drop | Drop | Drop |
+| Other glyph arrival | Keep | Keep during a direct pan, otherwise drop | Drop | Drop |
+| Glyph provider change | Keep | Keep during a direct pan, otherwise drop | Drop | Drop |
+| Preview frame with resources outstanding | Drop | Keep during a direct pan, otherwise drop | Drop, unless it repeats a wait for glyphs | Drop |
 | GeoJSON or feature-state edit with known bounds | Drop | Drop | Drop | Mark dirty |
 | Recolored layer with known bounds | Drop | Drop | Drop | Mark dirty |
 | Paint transition step, retained frame present | Drop | Drop | Drop | Mark dirty, or drop if unbounded |

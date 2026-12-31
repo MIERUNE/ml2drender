@@ -3,6 +3,7 @@
 node_modules
 dist
 .wrangler
+.svelte-kit
 /packages/ml2drender/wasm
 /packages/ml2drender-node/native
 .venv/

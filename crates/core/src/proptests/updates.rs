@@ -47,6 +47,33 @@ fn feature() -> impl Strategy<Value = J> {
     )
 }
 
+/// A feature of `edits_of_large_tiles_match_a_new_source` with another shape: any number of
+/// vertices, sometimes crossing itself, with a hole or in two parts.
+fn parcel() -> impl Strategy<Value = J> {
+    let ring = |x: f64, y: f64, radii: &[f64], scale: f64| {
+        let mut ring: Vec<_> = (0..radii.len())
+            .map(|i| {
+                let a = i as f64 / radii.len() as f64 * std::f64::consts::TAU;
+                [x + radii[i] * scale * a.cos(), y + radii[i] * scale * a.sin()]
+            })
+            .collect();
+        ring.push(ring[0]);
+        ring
+    };
+    let radii = prop::collection::vec(-5.0f64..30.0, 3..24);
+    // Few come near the edge of the world, where the tile's wide buffer repeats them.
+    let x = prop_oneof![9 => -60.0f64..60.0, 1 => -190.0f64..190.0];
+    (0..300, x, -50.0f64..50.0, radii, 0..3, 0..8).prop_map(move |(id, x, y, radii, k, shape)| {
+        let outer = ring(x, y, &radii, 1.);
+        let geometry = match shape {
+            0 => json!({"type": "MultiPolygon", "coordinates": [[outer], [ring(-x, y, &radii, 0.5)]]}),
+            1 | 2 => json!({"type": "Polygon", "coordinates": [outer, ring(x, y, &radii, 0.4)]}),
+            _ => json!({"type": "Polygon", "coordinates": [outer]}),
+        };
+        json!({"type": "Feature", "id": id, "properties": {"k": k}, "geometry": geometry})
+    })
+}
+
 /// Features with distinct keys, in input order.
 fn features(max: usize) -> impl Strategy<Value = Vec<J>> {
     prop::collection::vec(feature(), 0..max).prop_map(|mut list| {
@@ -144,6 +171,47 @@ proptest! {
                 fresh.set_feature_states_json(Some(&states)).unwrap();
                 let (actual, expected) = (draw(&mut edited), draw(&mut fresh));
                 prop_assert!(actual.0 == expected.0, "pixels differ from a new source: {}", json!(model));
+                prop_assert_eq!(actual.1, expected.1);
+            }
+        }
+    }
+
+    /// Tiles with many features are patched in place, with their fill buckets.
+    #[test]
+    fn edits_of_large_tiles_match_a_new_source(
+        first in view(),
+        steps in prop::collection::vec(
+            (prop::collection::vec(parcel(), 1..4), prop::option::weighted(0.3, view()), any::<bool>()),
+            3..8,
+        ),
+    ) {
+        let mut model: Vec<J> = (0..300)
+            .map(|i| {
+                let (x, y) = (f64::from(i % 20) * 7. - 75., f64::from(i / 20) * 8. - 60.);
+                let ring = [[x, y], [x + 12., y], [x + 12., y + 12.], [x, y + 12.], [x, y]];
+                json!({"type": "Feature", "id": i, "properties": {"k": i % 3},
+                    "geometry": {"type": "Polygon", "coordinates": [ring]}})
+            })
+            .collect();
+        // One tile with over 256 features covers the world.
+        let wide = |v: View| View { zoom: v.zoom / 4.1, ..v };
+        let mut view = wide(first);
+        let mut edited = open(&model, view);
+        edited.update_geojson("s", &model[..1], &[]).unwrap();
+        draw(&mut edited);
+        let last = steps.len() - 1;
+        for (i, (mut upsert, next_view, check)) in steps.into_iter().enumerate() {
+            let mut seen = std::collections::BTreeSet::new();
+            upsert.retain(|f| seen.insert(key(&f["id"])));
+            edited.update_geojson("s", &upsert, &[]).unwrap();
+            apply(&mut model, &upsert, &[]);
+            if let Some(next) = next_view {
+                view = wide(next);
+                edited.set_view(view);
+            }
+            if check || i == last {
+                let (actual, expected) = (draw(&mut edited), draw(&mut open(&model, view)));
+                prop_assert!(actual.0 == expected.0, "pixels differ from a new source: {}", json!(upsert));
                 prop_assert_eq!(actual.1, expected.1);
             }
         }

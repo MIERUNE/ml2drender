@@ -3,11 +3,6 @@
 use fearless_simd::prelude::*;
 use fearless_simd::{f32x4, i32x4, u8x16, u32x4};
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
 #[inline(always)]
 pub(super) fn line_alpha<S: Simd>(
     [round, up]: [f32x4<S>; 2],
@@ -27,11 +22,6 @@ pub(super) fn clamp01<S: Simd>(simd: S, x: f32x4<S>) -> f32x4<S> {
     x.simd_gt(one).select(one, x)
 }
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
 /// Blend four pixels whose source channels are already in 0..=1.
 #[inline(always)]
 pub(super) fn blend<S: Simd>(simd: S, dest: &mut [[u8; 4]; 4], color: [f32x4<S>; 4], keep: fearless_simd::mask32x4<S>) {
@@ -58,49 +48,9 @@ pub(super) fn blend<S: Simd>(simd: S, dest: &mut [[u8; 4]; 4], color: [f32x4<S>;
     *dest = res.to_array().map(u32::to_le_bytes);
 }
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
-/// Blend a row of a solid line from the distance across it, matching the scalar loop bit for bit:
-/// `across` advances by repeated addition. Channels of `c` must be in 0..=1.
-#[inline(always)]
-pub(super) fn thin_run<S: Simd>(
-    simd: S,
-    pixels: &mut [[u8; 4]],
-    [mut across, step, inv_k]: [f64; 3],
-    [inset, outset, blur]: [f32; 3],
-    c: [f32; 4],
-) {
-    let [inset, outset, blur] = [inset, outset, blur].map(|v| f32x4::splat(simd, v));
-    let color = c.map(|v| f32x4::splat(simd, v));
-    let all = f32x4::splat(simd, 0.0).simd_eq(f32x4::splat(simd, 0.0));
-    let mut group = |dest: &mut [[u8; 4]; 4]| {
-        let distance: [f32; 4] = std::array::from_fn(|_| {
-            let d = (across.abs() * inv_k) as f32;
-            across += step;
-            d
-        });
-        let d = f32x4::from_slice(simd, &distance);
-        let alpha = clamp01(simd, (d - inset).min_precise(outset - d) / blur);
-        blend(simd, dest, color.map(|v| v * alpha), all);
-    };
-    let (groups, tail) = pixels.as_chunks_mut::<4>();
-    for dest in groups {
-        group(dest);
-    }
-    if !tail.is_empty() {
-        let mut dest = [[0; 4]; 4];
-        dest[..tail.len()].copy_from_slice(tail);
-        group(&mut dest);
-        tail.copy_from_slice(&dest[..tail.len()]);
-    }
-}
-
 /// Round nonnegative channels half up, saturating to the RGBA8 range.
 #[inline(always)]
-fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
+pub(super) fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
     // Adding 0.5 itself rounds its f32 predecessor up to 1. Instead add the
     // predecessor: at 0.5 the sum is a tie that rounds to 1 (even), at every
     // larger half-integer it rounds to the next integer too. The float just
@@ -228,6 +178,7 @@ pub(super) fn replace_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &[u8]
 }
 
 /// Blend a constant color `count` times over an unmasked run, respecting optional occlusion.
+/// Every pixel gets the value of [`blend_pixel`], wherever the run starts.
 pub(super) fn blend_run<S: Simd>(
     simd: S,
     pixels: &mut [[u8; 4]],
@@ -299,30 +250,55 @@ pub(super) fn cover_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &mut [u
     }
 }
 
-/// Skip blocks of opaque or transparent pixels. Adding one to the high
-/// byte wraps 255 to zero, so only partial alpha sets one of its top seven bits.
+/// Select just the partially transparent pixels. A single antialiased edge
+/// should not force a scalar scan of its opaque or transparent neighbors.
 pub(super) fn unpremultiply<S: Simd>(simd: S, pixels: &mut [[u8; 4]]) {
     let increment = u32x4::splat(simd, 1 << 24);
-    let mask = u32x4::splat(simd, 0xfe00_0000);
+    let partial = u32x4::splat(simd, 0xfe00_0000);
     let zero = u32x4::splat(simd, 0);
     let (blocks, tail) = pixels.as_chunks_mut::<16>();
     for block in blocks {
-        let mut bits = zero;
-        for group in block.as_chunks::<4>().0 {
-            bits |= u32x4::from_slice(simd, &group.map(u32::from_le_bytes)) + increment;
+        // Adding one to alpha maps 255 and 0 to 0 and 1. Most blocks
+        // have no other alpha, so test them before collecting lane bits.
+        let (groups, _) = block.as_chunks::<4>();
+        let [a, b, c, d] =
+            [0, 1, 2, 3].map(|i| u32x4::from_slice(simd, &groups[i].map(u32::from_le_bytes)) + increment);
+        if ((a | b | c | d) & partial).simd_eq(zero).all_true() {
+            continue;
         }
-        if (bits & mask).simd_ne(zero).any_true() {
+        // Pack alpha bytes in the order 0,4,8,12,1,5,... using only shifts
+        // and masks.
+        let alpha = (a >> 24)
+            | ((b >> 16) & u32x4::splat(simd, 0xff00))
+            | ((c >> 8) & u32x4::splat(simd, 0xff_0000))
+            | (d & u32x4::splat(simd, 0xff00_0000));
+        let mut mask = alpha.bitcast::<u8x16<S>>().simd_gt(u8x16::splat(simd, 1)).to_bitmask() as u32;
+        if mask.count_ones() >= 8 {
+            // Solid translucent fills often cover the entire block. Compare
+            // the same incremented words used above, including RGB.
+            if mask == 0xffff {
+                let first = u32x4::splat(simd, u32::from_le_bytes(block[0])) + increment;
+                if ((a ^ first) | (b ^ first) | (c ^ first) | (d ^ first)).simd_eq(zero).all_true() {
+                    let mut pixel = block[0];
+                    super::raster::unpremultiply_pixel(&mut pixel);
+                    block.fill(pixel);
+                    continue;
+                }
+            }
+            // For dense coverage a linear pass costs less than enumerating bits.
             super::raster::unpremultiply(block);
+            continue;
+        }
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            let index = (bit & 3) * 4 + (bit >> 2);
+            super::raster::unpremultiply_pixel(&mut block[index]);
+            mask &= mask - 1;
         }
     }
     super::raster::unpremultiply(tail);
 }
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
 /// SIMD fast path for `Target::composite` with `LayerBlend::Normal` and `opacity` in `0.0..=1.0`.
 pub(super) fn composite_normal<S: Simd>(
     simd: S,
@@ -550,6 +526,26 @@ mod tests {
                         });
                         assert_eq!(actual, expected, "blend_run len={len} count={count} use_occ={use_occ}");
                     }
+                }
+            }
+        }
+    }
+
+    // A run can start anywhere, so its pixels must not depend on their position in it. A partial redraw
+    // starts runs where a full one does not.
+    #[test]
+    fn runs_blend_like_single_pixels() {
+        let base: Vec<[u8; 4]> = (0..=255u8).map(|v| [v, 255 - v, v ^ 85, v]).collect();
+        for alpha in (1..100).map(|a| a as f32 / 100.0) {
+            for tint in [0.0, 0.3, 0.75, 1.0] {
+                let color = [tint * alpha, (1.0 - tint) * alpha, 0.5 * alpha, alpha];
+                let expected: Vec<_> = base.iter().map(|&p| super::super::raster::blend_pixel(p, color)).collect();
+                for start in 0..4 {
+                    let mut actual = base.clone();
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        blend_run(simd, &mut actual[start..], None, color, 1);
+                    });
+                    assert_eq!(actual[start..], expected[start..], "alpha={alpha} tint={tint} start={start}");
                 }
             }
         }

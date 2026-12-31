@@ -24,7 +24,7 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSyn
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {change, legend, median, memoryChange, memoryRegressed, pairedChanges, retryRepeats, workload} from './bench-report.ts';
+import {change, legend, median, memoryChange, memoryRegressed, pairedChanges, repeatsFor, workload} from './bench-report.ts';
 import {shift, tokyoNames, tokyoView} from './bench-labels.ts';
 import {renderFixture, worldTile} from './render-fixtures.ts';
 import {rgbaDiff} from './rgba-diff.ts';
@@ -66,6 +66,9 @@ const samples = Number(option('samples', seriesOnly ? '3' : '15'));
 if (!Number.isSafeInteger(samples) || samples <= 0) throw new Error('--samples must be a positive integer');
 const retrySamples = Number(option('retry-samples', paired && !seriesOnly ? String(samples) : '0'));
 if (!Number.isSafeInteger(retrySamples) || retrySamples < 0) throw new Error('--retry-samples must be a nonnegative integer');
+// Repeat shorter samples up to about this time, also in a retry: CPU clocks can tick in whole milliseconds.
+const SAMPLE_MS = 20;
+const RETRY_SAMPLE_MS = 50;
 const threshold = Number(option('threshold', '0.1'));
 const memoryThreshold = Number(option('memory-threshold', '0.1'));
 const pngDir = option('png', '');
@@ -250,9 +253,11 @@ const pyramid = (maxZoom: number, options?: Partial<Pick<Tile, 'tileSize' | 'pix
 // buckets and labels again, while the compiled style, sprites and glyphs stay, as in a long-lived
 // renderer that moves to new tiles. `keepParent` also retains one decoded overzoom parent per
 // source, so the next draw can slice a tile during needs(). `cold` times a new renderer's first render.
-// With `then`, prime one renderer with `view` before timing. With `series`, include setup once and
-// render `tiles` XYZ tiles (--tiles N overrides it). `fresh` gives every tile a renderer of its own with a
-// zero TTL and, where the checkout has one, a shared cache: a tile service that keeps nothing else.
+// With `then`, prime one renderer with `view` before timing. Short samples repeat (`SAMPLE_MS`): the same
+// view on the same renderer, other `then` views and `cold` on a new renderer each time.
+// With `series`, include setup once and render `tiles` XYZ tiles (--tiles N overrides it). `fresh` gives
+// every tile a renderer of its own with a zero TTL and, where the checkout has one, a shared cache: a tile
+// service that keeps nothing else.
 type Case = {name: string; style: string; crs?: object; keepParent?: boolean} & (
   {view: View; then?: View[]; cold?: boolean; series?: never; tiles?: never; fresh?: never}
   | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never; cold?: never; fresh?: boolean}
@@ -283,6 +288,7 @@ const cases: Case[] = tileGrids ? [
   {name: 'bright z14, cold start', style: 'bright', view: {center: berlin, zoom: 14, width: 512, height: 512}, cold: true},
   {name: 'bright z15', style: 'bright', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   {name: 'bright z16.5 bearing 17°', style: 'bright', view: {center: berlin, zoom: 16.5, bearing: 17, width: 1024, height: 1024}},
+  {name: 'basic z14', style: 'basic', view: {center: berlin, zoom: 14, width: 1024, height: 1024}},
   {name: 'basic z15', style: 'basic', view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   // A zero TTL drops the whole renderer, including any retained parent.
   ...(zeroTtl ? [] : [
@@ -311,6 +317,8 @@ const cases: Case[] = tileGrids ? [
   {name: 'globe world pole z-0.5 (reuse)', style: 'globe', view: globePoleView, then: Array<View>(4).fill(globePoleView)},
   {name: 'globe translucent fills z1', style: 'globe-fill', view: globeFillView},
   {name: 'globe translucent fills z1 (reuse)', style: 'globe-fill', view: globeFillView, then: Array<View>(4).fill(globeFillView)},
+  {name: 'raster 1:1', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256}},
+  {name: 'raster 1:1, four clipped tiles', style: 'satellite', view: {center: terrain, zoom: 11, width: 384, height: 384}},
   // One raster tile; its margin reaches the other three.
   {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}},
   // The same in NAD83 Conus Albers: 128 px (3.7 km) inside the tile (7.9 km), and 3.7 km more each side.
@@ -496,7 +504,7 @@ for (const c of selected) {
     rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable)${' |'.repeat(against.length + 2)}`);
     continue;
   }
-  const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], first: [] as number[], peak: 0, peakTile: '-', hash: '',
+  const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], elapsed: 0, first: [] as number[], peak: 0, peakTile: '-', hash: '',
     changed: 0, maxRgba: 0, maxPremul: 0}));
   // Series in the default run take longer per sample: fewer samples and one warmup.
   const caseSamples = c.series && !seriesOnly ? Math.min(samples, 9) : samples;
@@ -505,6 +513,7 @@ for (const c of selected) {
   const tiles = countOf(c);
   // See `Case`. With --zero-ttl every draw starts fresh anyway.
   const warm = !c.series && !c.then && !c.cold && !zeroTtl;
+  const redraw = c.then?.every((view) => view === c.view);
   let repeats = 1;
   const runRound = async (i: number) => {
     // Alternate the order to spread warm-up, JIT and thermal effects.
@@ -570,21 +579,28 @@ for (const c of selected) {
         }
         if (i >= caseWarmups) for (const trial of trials) trial.run.times.push(trial.elapsed / tiles);
       } else {
-        const {run, renderer, hash} = trials[0];
-        if (c.then) {
-          const initial = await draw(renderer, c.view, c.crs);
-          hash?.update(initial.data);
-        }
-        const views = c.then ?? Array<View>(repeats).fill(c.view);
-        const start = now();
-        for (const view of views) {
-          const image = await draw(renderer, view, c.crs);
-          if (hash && ['japanese', 'akihabara', 'lineLabels', 'labels', 'uniqueLabels'].includes(c.style) && !image.data.some(Boolean)) {
-            throw new Error('Empty label image in ' + c.name);
+        const {run, renderer, hash, cache} = trials[0];
+        const once = c.then ?? [c.view];
+        const inPlace = warm || redraw;
+        const views = inPlace ? Array<View[]>(repeats).fill(once).flat() : once;
+        run.elapsed = 0;
+        for (let pass = 0; pass < (inPlace ? 1 : repeats); pass++) {
+          const target = pass ? await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.v.module, cache}) : renderer;
+          if (c.then) {
+            const initial = await draw(target, c.view, c.crs);
+            hash?.update(initial.data);
           }
-          hash?.update(image.data);
+          const start = now();
+          for (const view of views) {
+            const image = await draw(target, view, c.crs);
+            if (hash && ['japanese', 'akihabara', 'lineLabels', 'labels', 'uniqueLabels'].includes(c.style) && !image.data.some(Boolean)) {
+              throw new Error('Empty label image in ' + c.name);
+            }
+            hash?.update(image.data);
+          }
+          run.elapsed += now() - start;
         }
-        if (i >= caseWarmups) run.times.push((now() - start) / views.length);
+        if (i >= caseWarmups) run.times.push(run.elapsed / (once.length * repeats));
       }
       for (const {run, renderer, hash} of trials) {
         if (hash) run.hash = hash.digest('hex');
@@ -594,6 +610,7 @@ for (const c of selected) {
     }
   };
   for (let i = 0; i < caseSamples + caseWarmups; i++) {
+    if (i && i === caseWarmups && !c.series) repeats = repeatsFor(SAMPLE_MS, Math.max(...runs.map((r) => r.elapsed)));
     await runRound(i);
   }
   const summarize = () => {
@@ -604,9 +621,9 @@ for (const c of selected) {
     return {medians, pairs, ratios, spreadPercent};
   };
   let summary = summarize();
-  const retry = caseRetry > 0 && retryRepeats(summary.ratios[0], threshold, warm, summary.medians);
+  const retry = caseRetry > 0 && summary.ratios[0] > threshold;
   if (retry) {
-    repeats = retry;
+    if (!c.series) repeats = repeatsFor(RETRY_SAMPLE_MS, Math.max(...summary.medians) * (c.then?.length ?? 1));
     // Keep the initial RGBA hash and peak memory across both passes.
     for (const run of runs) {
       run.times.length = 0;
@@ -688,7 +705,7 @@ Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources 
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. Time per tile includes initialization and the first render.`
   : 'After two warmups, each run measures a render of new tiles on a renderer that has drawn the view once and drops its tiles after each render (compiled style, sprites and glyphs stay). Parent cases keep one overzoom parent per source. Cold start measures a new renderer\'s first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 9 runs after one warmup); their time per tile includes initialization.'}
 
-Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${retrySamples ? `Above ${(threshold * 100).toFixed(0)}%, only the ${retrySamples} fresh rounds count (up to 6 for XYZ). Retry ×N means N renders per timed sample for warm single views. ` : ''}Peak WASM memory gate: ${(memoryThreshold * 100).toFixed(0)}% (>= 1 MiB). ${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+Times are per render in ms. ${paired ? 'Changes use the median of paired time ratios (faster runs / total). XYZ runs alternate per tile. ' : ''}${retrySamples ? `Above ${(threshold * 100).toFixed(0)}%, only the ${retrySamples} fresh rounds count (up to 6 for XYZ). Retry ×N means each timed sample repeats N times. ` : ''}${seriesOnly ? '' : `Samples repeat up to about ${SAMPLE_MS} ms${retrySamples ? `, ${RETRY_SAMPLE_MS} ms in a retry` : ''}. `}Peak WASM memory gate: ${(memoryThreshold * 100).toFixed(0)}% (>= 1 MiB). ${legend} RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 if (caseMemoryRegressions.length) {
   console.log(`\nPer-case peak WASM memory increases (> ${(memoryThreshold * 100).toFixed(0)}% and >= 1 MiB):\n${caseMemoryRegressions.map((s) => `- ${s}`).join('\n')}`);
 }

@@ -201,11 +201,7 @@ impl Setup<4> {
 impl<const E: usize> Setup<E> {
     /// Calls `f(y, x0, x1)` for each run `x0..x1` of covered pixels in row `y`.
     pub(in crate::render) fn runs(&self, mut f: impl FnMut(usize, usize, usize)) {
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        ))]
+        #[cfg(simd)]
         if self.x1 - self.x0 < 8 {
             // Row by row, the runs of consecutive pixels inside all three edges, from the left.
             let mut masks = [0u8; narrow::ROWS];
@@ -297,11 +293,103 @@ impl<const E: usize> Setup<E> {
 pub struct Scan {
     /// (first row, last row, base, dx, dy, inv_dy, winding)
     edges: Vec<(i64, i64, [f64; 2], f64, f64, f64, i32)>,
-    active: Vec<usize>,
     cuts: Vec<(i64, i32)>,
 }
 
+const SCAN_LIMIT: f64 = (1 << 20) as f64;
+
+/// At integer zoom a Mercator tile often has a common subpixel translation
+/// from the latitude round trip. Even a vertex almost on a pixel center is
+/// safe when both products in every triangle edge test are exact.
+///
+/// Coordinates below 2^20 with at most 32 fractional bits subtract exactly.
+/// On a translated 1/16-pixel grid each edge delta has at most 4 fractional
+/// bits. Its product with a center offset inside the polygon bounds thus has
+/// at most 36 fractional bits and magnitude at most width * height. Keep it
+/// within the 53 bits of an f64 significand. Never snap a vertex to the grid.
+fn exact_edge_products(points: &[[f64; 2]]) -> bool {
+    const SCALE: f64 = (1u64 << 32) as f64;
+    const GRID: f64 = 16.0; // 8192 tile units per 512 pixels
+    const MAX_AREA: f64 = (1u64 << f64::MANTISSA_DIGITS) as f64 / (SCALE * GRID);
+    let [x0, y0] = points[0];
+    let (mut left, mut right, mut top, mut bottom) = (x0, x0, y0, y0);
+    let fits = |v: f64, origin: f64| {
+        v.abs() < SCAN_LIMIT && (v * SCALE).fract() == 0.0 && ((v - origin) * GRID).fract() == 0.0
+    };
+    for &[x, y] in points {
+        if !fits(x, x0) || !fits(y, y0) {
+            return false;
+        }
+        left = left.min(x);
+        right = right.max(x);
+        top = top.min(y);
+        bottom = bottom.max(y);
+    }
+    (right - left) * (bottom - top) <= MAX_AREA
+}
+
 impl Scan {
+    // A directed quad whose opposite vertices are top and bottom is two
+    // monotone chains. Each chain changes edge at most once. Keep the same
+    // pixel-center tests as the general sweep, even when the chains cross.
+    #[inline]
+    fn quad(
+        clip: [usize; 4],
+        p: &[[f64; 2]],
+        outline: &[[u32; 2]],
+        f: &mut impl FnMut(usize, usize, usize, usize),
+    ) -> bool {
+        let [a, b, c, d, ..] = p else { return false };
+        // simple_ring_outline emits either orientation in vertex order.
+        let (b, d) = match outline {
+            [[0, 1], [1, 2], [2, 3], [3, 0]] => (b, d),
+            [[1, 0], [2, 1], [3, 2], [0, 3]] => (d, b),
+            _ => return false,
+        };
+        // Rotate the directed cycle so that a and c bound both middle vertices in y.
+        let (a, b, c, d) = if a[1] <= c[1] { (a, b, c, d) } else { (c, d, a, b) };
+        let (a, b, c, d) = if b[1] <= a[1] && d[1] >= c[1] {
+            (b, c, d, a)
+        } else if d[1] <= a[1] && b[1] >= c[1] {
+            (d, a, b, c)
+        } else if (a[1]..=c[1]).contains(&b[1]) && (a[1]..=c[1]).contains(&d[1]) {
+            (a, b, c, d)
+        } else {
+            return false;
+        };
+        let [lo, top, hi, bottom] = clip.map(|x| x as i64);
+        let row = |p: &[f64; 2]| ((p[1] - 0.5).floor() as i64 + 1).max(top).min(bottom);
+        let mut y = row(a);
+        let end = row(c);
+        if y >= end {
+            return true;
+        }
+        let (r, l) = (row(b), row(d));
+        let mut left = edge_of(*d, *a);
+        let mut right = edge_of(*a, *b);
+        loop {
+            if y == l {
+                left = edge_of(*c, *d);
+            }
+            if y == r {
+                right = edge_of(*b, *c);
+            }
+            let stop = (if y < l { l } else { end }).min(if y < r { r } else { end });
+            while y < stop {
+                let cy = y as f64 + 0.5;
+                let x0 = edge_cut_inv(lo, hi, left.0[0], left.2, left.3, left.1 * (cy - left.0[1]));
+                let x1 = edge_cut_inv(lo, hi, right.0[0], right.2, right.3, right.1 * (cy - right.0[1]));
+                if x0 < x1 {
+                    f(y as usize, x0 as usize, x1 as usize, 1);
+                }
+                y += 1;
+            }
+            if y == end {
+                return true;
+            }
+        }
+    }
+
     /// Calls `f(y, x0, x1, count)` for the pixels of each row that the triangles behind `outline` cover:
     /// `Setup::runs` of each of them, with the number of covering triangles. `outline` is
     /// `triangle_outline` of triangles with corners `p`, which wind around their interior
@@ -311,8 +399,8 @@ impl Scan {
     /// share decide nothing: the two triangles of one get exactly negated values. A triangle
     /// also tests the lines of its edges beyond their ends, which only matters, through rounding,
     /// for a pixel center next to a corner. Returns false, having called nothing, if a corner is
-    /// that close to a center without being on it (where the tests are exact), or too far away
-    /// for this bound on the rounding to hold: draw the triangles then.
+    /// that close to a center without an exact edge test, or too far away for this bound on the
+    /// rounding to hold. The caller then draws the triangles.
     pub fn runs(
         &mut self,
         clip: [usize; 4],
@@ -320,17 +408,22 @@ impl Scan {
         outline: &[[u32; 2]],
         mut f: impl FnMut(usize, usize, usize, usize),
     ) -> bool {
-        const LIMIT: f64 = (1 << 20) as f64;
         const NEAR: f64 = 1e-6;
         for q in p {
             // Not NaN either.
-            if !(q[0].abs() < LIMIT && q[1].abs() < LIMIT) {
+            if !(q[0].abs() < SCAN_LIMIT && q[1].abs() < SCAN_LIMIT) {
                 return false;
             }
             let (dx, dy) = ((q[0] - q[0].floor() - 0.5).abs(), (q[1] - q[1].floor() - 0.5).abs());
             if dx < NEAR && dy < NEAR && (dx != 0.0 || dy != 0.0) {
-                return false;
+                if !exact_edge_products(p) {
+                    return false;
+                }
+                break;
             }
+        }
+        if outline.len() == 4 && Self::quad(clip, p, outline, &mut f) {
+            return true;
         }
         self.edges.clear();
         let (lo, hi) = (clip[0] as i64, clip[2] as i64);
@@ -356,30 +449,40 @@ impl Scan {
             self.edges.push((y0, y1, base, other[0] - base[0], dy, 1.0 / dy.abs(), winding));
         }
         self.edges.sort_unstable_by_key(|e| e.0);
-        self.active.clear();
-        let mut next = 0;
+        // In the sorted buffer, edges before first have expired and those
+        // from next onwards have yet to start. Group all active edges in between.
+        let (mut first, mut next) = (0, 0);
         let Some(mut y) = self.edges.first().map(|e| e.0) else { return true };
         loop {
+            let mut end = i64::MAX;
+            let previous_active = first..next;
+            for i in previous_active {
+                if self.edges[i].1 < y {
+                    self.edges.swap(first, i);
+                    first += 1;
+                } else {
+                    end = end.min(self.edges[i].1 + 1);
+                }
+            }
+            if first == next {
+                let Some(edge) = self.edges.get(next) else { return true };
+                y = edge.0;
+            }
             while next < self.edges.len() && self.edges[next].0 <= y {
-                self.active.push(next);
+                end = end.min(self.edges[next].1 + 1);
                 next += 1;
             }
-            let edges = &self.edges;
-            self.active.retain(|&i| edges[i].1 >= y);
-            if self.active.is_empty() {
-                match edges.get(next) {
-                    Some(e) => y = e.0,
-                    None => return true,
-                }
-                continue;
+            // The set stays fixed until an edge starts or ends. Its cuts
+            // can still change order on every row.
+            if let Some(edge) = self.edges.get(next) {
+                end = end.min(edge.0);
             }
-            // A pair of opposite edges bounds at most one run. Keep it until
-            // an edge ends or the next one starts, even if the two cross.
-            if let &[a, b] = self.active.as_slice()
-                && edges[a].6 != edges[b].6
+            let active = &self.edges[first..next];
+            // A pair of opposite edges bounds at most one run, even if they cross.
+            if let [a, b] = active
+                && a.6 != b.6
             {
-                let (left, right) = if edges[a].6 > 0 { (edges[a], edges[b]) } else { (edges[b], edges[a]) };
-                let end = (left.1.min(right.1) + 1).min(edges.get(next).map_or(i64::MAX, |e| e.0));
+                let (left, right) = if a.6 > 0 { (a, b) } else { (b, a) };
                 while y < end {
                     let cy = y as f64 + 0.5;
                     let x0 = edge_cut_inv(lo, hi, left.2[0], left.4, left.5, left.3 * (cy - left.2[1]));
@@ -391,45 +494,40 @@ impl Scan {
                 }
                 continue;
             }
-            let cy = y as f64 + 0.5;
-            // Few edges cross a row: insert each cut in order.
-            self.cuts.clear();
-            for &i in &self.active {
-                let (_, _, a, dx, dy, inv_dy, winding) = edges[i];
-                let x = edge_cut_inv(lo, hi, a[0], dy, inv_dy, dx * (cy - a[1]));
-                let at = self.cuts.iter().rposition(|c| c.0 <= x).map_or(0, |k| k + 1);
-                self.cuts.insert(at, (x, winding));
-            }
-            // Inside while more left edges than right ones lie to the left. Cuts that rounding
-            // put in the wrong order leave a negative count, which covers nothing, as the
-            // empty run of the triangle between them.
-            let (mut inside, mut previous) = (0, lo);
-            // All triangles were oriented alike before cancelling shared edges.
-            // The positive winding is the number of draws for a translucent fill.
-            for cuts in self.cuts.chunk_by(|a, b| a.0 == b.0) {
-                // Coincident opposite edges do not interrupt the run.
-                let w: i32 = cuts.iter().map(|c| c.1).sum();
-                if w == 0 {
-                    continue;
+            while y < end {
+                let cy = y as f64 + 0.5;
+                self.cuts.clear();
+                self.cuts.extend(active.iter().map(|&(_, _, a, dx, dy, inv_dy, winding)| {
+                    (edge_cut_inv(lo, hi, a[0], dy, inv_dy, dx * (cy - a[1])), winding)
+                }));
+                self.cuts.sort_unstable_by_key(|c| c.0);
+                // Inside while more left edges than right ones lie to the left. Cuts that rounding
+                // put in the wrong order leave a negative count, which covers nothing, as the
+                // empty run of the triangle between them.
+                let (mut inside, mut previous) = (0, lo);
+                // All triangles were oriented alike before cancelling shared edges.
+                // The positive winding is the number of draws for a translucent fill.
+                for cuts in self.cuts.chunk_by(|a, b| a.0 == b.0) {
+                    // Coincident opposite edges do not interrupt the run.
+                    let w: i32 = cuts.iter().map(|c| c.1).sum();
+                    if w == 0 {
+                        continue;
+                    }
+                    let x = cuts[0].0;
+                    if inside > 0 && x > previous {
+                        f(y as usize, previous as usize, x as usize, inside as usize);
+                    }
+                    inside += w;
+                    previous = x;
                 }
-                let x = cuts[0].0;
-                if inside > 0 && x > previous {
-                    f(y as usize, previous as usize, x as usize, inside as usize);
-                }
-                inside += w;
-                previous = x;
+                y += 1;
             }
-            y += 1;
         }
     }
 }
 
 /// `Setup::runs` of triangles up to 8 pixels wide, a pair of pixels at a time.
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-    target_arch = "x86_64"
-))]
+#[cfg(simd)]
 mod narrow {
     use super::Setup;
 
@@ -648,16 +746,31 @@ impl<const N: usize> QuadSetup<N> {
     }
 }
 
-/// Fast solid-color 1px AA GL line (`gl.LINES`) for fill outlines: pre-clips to `clip_rect`,
-/// steps `minor` incrementally without per-pixel division, skips `mask` lookups when `mask` is
-/// `None` (rectangle clip), and uses the hoisted SIMD single-pixel blender.
-#[allow(clippy::too_many_arguments)]
+/// Dispatch visibility once per ring, including the closing edge of an open ring.
+pub(in crate::render) fn solid_ring(
+    target: &mut Target,
+    clip: [usize; 4],
+    ring: &[[f64; 2]],
+    open: bool,
+    scroll: [i32; 2],
+    blender: &crate::render::line_segment::Blender,
+    visible: impl Fn(&Target, usize, usize, usize) -> bool,
+) {
+    let mut edge = |a, b| line_solid(target, clip, &visible, a, b, scroll, blender);
+    for &[a, b] in ring.array_windows::<2>() {
+        edge(a, b);
+    }
+    if open {
+        edge(ring[ring.len() - 1], ring[0]);
+    }
+}
+
+/// Solid 1px AA GL line for fill outlines, with one reciprocal per segment.
 #[inline]
-pub(in crate::render) fn line_solid(
+pub(super) fn line_solid(
     t: &mut Target,
     clip_rect: [usize; 4],
-    mask: Option<&Mask>,
-    visible: &impl Fn(usize) -> bool,
+    visible: &impl Fn(&Target, usize, usize, usize) -> bool,
     a: [f64; 2],
     b: [f64; 2],
     scroll: [i32; 2],
@@ -671,41 +784,44 @@ pub(in crate::render) fn line_solid(
     let (major_a, major_b, minor_a, minor_d) = if x_major { (a[0], b[0], a[1], dy) } else { (a[1], b[1], a[0], dx) };
     let (lo, hi) = if major_a <= major_b { (major_a, major_b) } else { (major_b, major_a) };
     let (maj_lo, maj_hi, min_lo, min_hi) = if x_major {
-        (clip_rect[0] as i64, clip_rect[2] as i64, clip_rect[1] as i64, clip_rect[3] as i64)
+        (clip_rect[0], clip_rect[2], clip_rect[1], clip_rect[3])
     } else {
-        (clip_rect[1] as i64, clip_rect[3] as i64, clip_rect[0] as i64, clip_rect[2] as i64)
+        (clip_rect[1], clip_rect[3], clip_rect[0], clip_rect[2])
     };
-    let start = ((lo - 0.5).ceil() as i64).max(maj_lo);
-    let end = ((hi - 0.5).ceil() as i64).min(maj_hi);
+    let start = ((lo - 0.5).ceil() as usize).max(maj_lo);
+    let end = ((hi - 0.5).ceil() as usize).min(maj_hi);
     if start >= end {
         return;
     }
-    let minor_b = minor_a + minor_d;
-    let (min_m, max_m) = if minor_a <= minor_b { (minor_a, minor_b) } else { (minor_b, minor_a) };
-    if min_m > min_hi as f64 || max_m <= min_lo as f64 {
-        return;
-    }
-    // Do the diamond-exit tie break in the gesture's original coordinates.
-    // Adding the interpolated fraction to a translated coordinate can round
-    // an exact pixel boundary to the other side after an integer pan.
+    // Clip and resolve diamond-exit ties in the gesture's original coordinates.
+    // Adding the integer offset can round an endpoint onto the last included
+    // boundary. Rejecting it in translated coordinates would lose that row.
     let shift = scroll[x_major as usize] as f64;
     let minor_a = minor_a + shift;
+    let minor_b = minor_a + minor_d;
+    let (min_m, max_m) = if minor_a <= minor_b { (minor_a, minor_b) } else { (minor_b, minor_a) };
+    if min_m > min_hi as f64 + shift || max_m <= min_lo as f64 + shift {
+        return;
+    }
     let inv_dm = 1.0 / (major_b - major_a);
     let w = t.w;
-    let cull = t.cull;
-    let layer = t.layer;
     for i in start..end {
         let cur = minor_a + minor_d * ((i as f64 + 0.5 - major_a) * inv_dm);
-        let j = (cur.ceil() - shift) as i64 - 1;
-        if j < min_lo || j >= min_hi {
+        let boundary = cur.ceil();
+        // The minor index is one less than the boundary. Reject zero
+        // before subtracting, including boundaries clamped from below.
+        let edge = (boundary - shift) as usize;
+        if edge <= min_lo || edge > min_hi {
             continue;
         }
-        let (x, y) = if x_major { (i as usize, j as usize) } else { (j as usize, i as usize) };
+        let j = edge - 1;
+        let (x, y) = if x_major { (i, j) } else { (j, i) };
         let index = y * w + x;
-        if (cull && t.occ[index] > layer) || !visible(index) || mask.is_some_and(|m| !m.get(x, y)) {
+        if !visible(t, index, x, y) {
             continue;
         }
-        let d = (j as f64 + shift + 0.5 - cur).abs() as f32;
+        // The selected pixel spans [boundary - 1, boundary] on the minor axis.
+        let d = (boundary - 0.5 - cur).abs() as f32;
         let alpha = 1.0 - d * d * (3.0 - 2.0 * d);
         t.px[index] = blender.blend(t.px[index], alpha);
     }

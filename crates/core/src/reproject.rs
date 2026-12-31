@@ -49,6 +49,9 @@ const GRID: usize = 8;
 /// Bound of the Mercator picture's area, in output areas.
 const MAX_PICTURE_AREA: f64 = 16.0;
 
+/// Above this area, also in output areas, source tiles are only as fine as shows (`Warp::tile_ratio`).
+const FULL_TILE_AREA: f64 = 4.0;
+
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
@@ -150,6 +153,9 @@ pub struct Warp {
     /// Device pixels per CSS pixel of the Mercator picture (rasters and DEMs): the output's, or
     /// less where the picture would otherwise exceed `MAX_PICTURE_AREA` times the output.
     pub picture_ratio: f64,
+    /// The resolution of the raster tiles to read: `picture_ratio`, or less where all of the
+    /// output shrinks them further, so that finer tiles would only be averaged away.
+    pub tile_ratio: f64,
     /// True for MapLibre GL JS's globe / vertical-perspective projection (with polar caps and
     /// style-native zoom), false for PROJJSON `ProjectedView`.
     globe: bool,
@@ -175,7 +181,7 @@ pub struct Warp {
 const POLE: f64 = 3.0;
 
 /// Whether `Warp::merc` clamped this y into a polar cap.
-fn in_cap(y: f64) -> bool {
+pub(crate) fn in_cap(y: f64) -> bool {
     y <= 1e-9 || y >= 1.0 - 2e-9
 }
 
@@ -545,6 +551,7 @@ impl Warp {
             inner: Default::default(),
             pixel_ratio,
             picture_ratio: pixel_ratio,
+            tile_ratio: pixel_ratio,
             globe,
             globeness,
             planet_scale: 1.0,
@@ -583,14 +590,18 @@ impl Warp {
             let area = w * h;
             let scale = if area > max_area { (max_area / area).sqrt() } else { 1.0 };
             let usable = w.is_finite() && h.is_finite() && scale > 0.0 && scale.is_finite();
-            usable.then_some(([w, h], [(x0 + x1) / 2.0, (y0 + y1) / 2.0], scale, all_valid))
+            // GL JS chooses a globe's tiles by its own rules.
+            let shrunk = !globe && area > FULL_TILE_AREA * css_size[0] * css_size[1];
+            let shows = if shrunk { (warp.least_shrinking() * px_per_world).max(1.0).recip() } else { 1.0 };
+            usable.then_some(([w, h], [(x0 + x1) / 2.0, (y0 + y1) / 2.0], (scale, scale.min(shows)), all_valid))
         });
-        let Some(([w, h], [rx, ry], scale, all_valid)) = picture else {
+        let Some(([w, h], [rx, ry], (scale, shows), all_valid)) = picture else {
             warp.nodes = Rc::new(Vec::new());
             return (warp, None);
         };
         warp.all_valid = all_valid;
         warp.picture_ratio = pixel_ratio * scale;
+        warp.tile_ratio = pixel_ratio * shows;
         // A pixel of padding on each side for bilinear sampling (at least one of the picture's).
         let pad = ((1.0 / scale).ceil() as u32).saturating_mul(2);
         let (mx, my) = (rx * cos + ry * sin, ry * cos - rx * sin);
@@ -605,6 +616,24 @@ impl Warp {
             tiled: false,
         };
         (warp, Some(mercator))
+    }
+
+    /// The Mercator distance (of a world 1 wide) that an output pixel spans, along the direction it
+    /// spans most, where that is least. Textures are sampled by that direction (`rho` in GL), so
+    /// tiles with a pixel per that distance have all the detail that shows.
+    fn least_shrinking(&self) -> f64 {
+        let known = |i: usize| self.nodes.get(i).filter(|n| n[0].is_finite() && !in_cap(n[1]));
+        let mut least = f64::INFINITY;
+        for i in 0..self.nodes.len() {
+            if (i + 1) % self.cols == 0 {
+                continue;
+            }
+            if let (Some(p), Some(right), Some(below)) = (known(i), known(i + 1), known(i + self.cols)) {
+                let span = |q: &[f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]);
+                least = least.min(span(right).max(span(below)));
+            }
+        }
+        if least.is_finite() { least / GRID as f64 } else { 0.0 }
     }
 
     /// An output-sized view of this warp with the margin stripped, sharing the projection and
@@ -640,6 +669,7 @@ impl Warp {
             boundary_aa: Rc::clone(&self.boundary_aa),
             pixel_ratio: self.pixel_ratio,
             picture_ratio: self.picture_ratio,
+            tile_ratio: self.tile_ratio,
             globe: self.globe,
             globeness: self.globeness,
             planet_scale: self.planet_scale,
@@ -920,11 +950,6 @@ impl Warp {
             // A strip of adjacent interior cells usually belongs to one tile.
             // Emit it once per row, keeping mixed cells on the exact path.
             let mut pending: Option<(usize, usize, u32)> = None;
-            let flush = |(left, right, id), emit: &mut dyn FnMut(usize, usize, usize, u32)| {
-                for j in 0..rows {
-                    emit(y + j, left, right, id);
-                }
-            };
             for i in o / GRID..(o + w).div_ceil(GRID) {
                 let k = row_cell * self.cols + i;
                 let x = (i * GRID).saturating_sub(o);
@@ -940,15 +965,35 @@ impl Warp {
                     }
                     let a = nodes[0];
                     let guard = 32.0 * f64::EPSILON * a[0].abs().max(a[1].abs()).max(1.0);
-                    let safe = nodes.iter().all(|p| {
-                        (p[0] - a[0]).abs() < 0.25 - guard
-                            && self.central_x.is_none_or(|c| (p[0] - c).abs() < 0.5 - guard)
-                            && (0..2).all(|q| {
-                                let delta = p[q] * n - (a[q] * n).floor();
-                                let eps = guard * n;
-                                delta > eps && delta < 1.0 - eps
+                    let eps = guard * n;
+                    let tx = (a[0] * n).floor();
+                    let ty = (a[1] * n).floor();
+                    let dx_lim = 0.25 - guard;
+                    let cx_lim = 0.5 - guard;
+                    let lo_x = tx + eps;
+                    let hi_x = tx + 1.0 - eps;
+                    let lo_y = ty + eps;
+                    let hi_y = ty + 1.0 - eps;
+                    let safe = self.central_x.is_none_or(|c| {
+                        (a[0] - c).abs() < cx_lim
+                            && (nodes[1][0] - c).abs() < cx_lim
+                            && (nodes[2][0] - c).abs() < cx_lim
+                            && (nodes[3][0] - c).abs() < cx_lim
+                    }) && {
+                        let ax = a[0] * n;
+                        let ay = a[1] * n;
+                        ax > lo_x
+                            && ax < hi_x
+                            && ay > lo_y
+                            && ay < hi_y
+                            && nodes[1..].iter().all(|p| {
+                                (p[0] - a[0]).abs() < dx_lim && {
+                                    let px = p[0] * n;
+                                    let py = p[1] * n;
+                                    px > lo_x && px < hi_x && py > lo_y && py < hi_y
+                                }
                             })
-                    });
+                    };
                     safe.then(|| lookup(a))
                 };
                 if let Some((_, end, id)) = &mut pending
@@ -958,8 +1003,10 @@ impl Warp {
                     *end = right;
                     continue;
                 }
-                if let Some(run) = pending.take() {
-                    flush(run, &mut emit);
+                if let Some((left, right, id)) = pending.take() {
+                    for j in 0..rows {
+                        emit(y + j, left, right, id);
+                    }
                 }
                 if let Some(id) = common {
                     if id != u32::MAX {
@@ -986,8 +1033,10 @@ impl Warp {
                     }
                 }
             }
-            if let Some(run) = pending {
-                flush(run, &mut emit);
+            if let Some((left, right, id)) = pending {
+                for j in 0..rows {
+                    emit(y + j, left, right, id);
+                }
             }
             y += rows;
         }

@@ -1,0 +1,882 @@
+//! Triangle strips of tessellated lines: the vertex shader for each kind of view, and the fragment shader.
+
+use super::atlas::{Dash, Gradient};
+use super::solid::{SolidStrip, solid_line_mask};
+use super::style::{LinePaint, LineStyle};
+use super::tessellate::{EXTRUDE_SCALE, LineSlice, P, Vertex, offset_distances_into};
+use super::tile::LineTile;
+use super::warped::edge_anchored_into;
+use crate::render::line_segment::Blender;
+use crate::render::raster::{self, Mask, Rgba, Target};
+use crate::render::{
+    BENT_MIN, BucketFeature, EXTENT, RotationGrid, SMOOTH_BUFFER, bent, dem, outside_clip_padded, pattern,
+};
+use crate::reproject::Warp;
+use crate::sprite::StyleImage;
+
+/// Buffers reused across the tessellated features of one layer.
+#[derive(Default)]
+pub(super) struct VertexScratch {
+    screen: Vec<P>,
+    /// Tile x of each vertex once extruded, for tiles cut at the antimeridian.
+    extruded_x: Vec<f32>,
+    // Tile position, projected position and distance along the projected line in device pixels.
+    points: Vec<(P, P, f64)>,
+    starts: Vec<usize>,
+    point_of: Vec<u32>,
+    broken: Vec<bool>,
+    turns: Vec<(f64, f64)>,
+    along: Vec<f64>,
+    along_anchors: Vec<f64>,
+    dash_shift: Vec<f64>,
+}
+
+/// The rotation (sin, cos) from tile to screen of a line at each of its `points` (tile and projected
+/// position). It follows the line itself: a projection that is not conformal turns every direction
+/// differently, and a line widened along the turned tile normal would be too thin.
+fn line_rotations(points: &[(P, P, f64)], fallback: &RotationGrid, out: &mut Vec<(f64, f64)>) {
+    // The directions of the segment from `a` to `b` in both spaces.
+    let step = |a: &(P, P, f64), b: &(P, P, f64)| {
+        let unit = |a: P, b: P| {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            (l > 0.0 && l.is_finite()).then(|| [d[0] / l, d[1] / l])
+        };
+        unit(a.0, b.0).zip(unit(a.1, b.1))
+    };
+    let segments = points.len().saturating_sub(1);
+    let closed = segments > 1 && points[0].0 == points[segments].0;
+    out.clear();
+    let mut before = if closed { step(&points[segments - 1], &points[segments]) } else { None };
+    for (i, p) in points.iter().enumerate() {
+        let after = match points.get(i + 1) {
+            Some(q) => step(p, q),
+            None if closed => step(&points[0], &points[1]),
+            None => None,
+        };
+        // Between both segments at a join, unless it turns back.
+        let both = before
+            .zip(after)
+            .map(|((t0, s0), (t1, s1))| ([t0[0] + t1[0], t0[1] + t1[1]], [s0[0] + s1[0], s0[1] + s1[1]]));
+        let long = |v: P| v[0] * v[0] + v[1] * v[1] > 0.01;
+        out.push(match both.filter(|&(t, s)| long(t) && long(s)).or(after).or(before) {
+            Some((t, s)) => {
+                let (sin, cos) = (t[0] * s[1] - t[1] * s[0], t[0] * s[0] + t[1] * s[1]);
+                let l = (sin * sin + cos * cos).sqrt();
+                (sin / l, cos / l)
+            }
+            None => fallback.at(p.0),
+        });
+        before = after;
+    }
+}
+
+/// The stroke of a feature, in pixels from its centre line.
+pub(super) struct Stroke {
+    pub(super) offset: f64,
+    pub(super) outset: f64,
+    pub(super) inset: f64,
+    /// The width of its soft edge.
+    pub(super) blur: f64,
+}
+
+impl Stroke {
+    pub(super) fn new(paint: &LinePaint, dpr: f64) -> Self {
+        let aa = 1.0 / dpr / 2.0;
+        let gapwidth = paint.gap / 2.0;
+        let halfwidth = paint.width / 2.0;
+        Self {
+            offset: -paint.offset,
+            outset: gapwidth
+                + halfwidth * if gapwidth > 0.0 { 2.0 } else { 1.0 }
+                + if halfwidth == 0.0 { 0.0 } else { aa },
+            inset: gapwidth + if gapwidth > 0.0 { aa } else { 0.0 },
+            blur: paint.blur + 1.0 / dpr,
+        }
+    }
+
+    /// Whether the shading can hold its size. Infinities turn into NaN coverage, which would erase
+    /// what lies below.
+    pub(super) fn fits_f32(&self) -> bool {
+        [self.outset, self.inset, self.blur].iter().all(|&v| (v as f32).is_finite())
+    }
+
+    /// How far a vertex is from the centre line.
+    #[inline(always)]
+    fn extrude(&self, v: &Vertex) -> P {
+        let normal_y = if v.up { 1.0 } else { -1.0 };
+        let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
+        let [nx, ny] = v.offset.map(|o| o as f64 / EXTRUDE_SCALE);
+        [self.offset * nx * normal_y + self.outset * ex, self.offset * ny * normal_y + self.outset * ey]
+    }
+}
+
+/// What repeats along a stroke.
+struct Texture<'a> {
+    pattern: Option<&'a StyleImage>,
+    /// A dash with gaps and the softness of its edges.
+    dash: Option<(&'a Dash, f32)>,
+    /// Repeats per tile unit, or 0 for a solid line.
+    scale_x: f64,
+}
+
+/// Whether a position is in the part of a tile that its smooth projection covers.
+#[inline]
+fn near_tile([x, y]: P) -> bool {
+    let near = -SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER;
+    near.contains(&x) && near.contains(&y)
+}
+
+/// Fast path for dashed triangle strips without patterns, gradients or antimeridian cuts:
+/// pairs consecutive straight triangles into `QuadSetup<2>` (`[up, tex_x]`), skips `sqrt`,
+/// skips `Dash::coverage` outside the stroke and skips blending inside dash gaps.
+struct DashStrip<'a> {
+    mask: Option<&'a Mask>,
+    dash: &'a Dash,
+    e0_255: f32,
+    inv_span_255: f32,
+    outset: f32,
+    inset_m_blur: f32,
+    inv_blur: f32,
+    #[cfg(simd)]
+    c4: [crate::render::v128::v128; 4],
+    #[cfg(simd)]
+    cutoff_u8: crate::render::v128::v128,
+    opaque: Option<[u8; 4]>,
+    blender: Blender,
+    pending: Option<([usize; 3], [P; 3], [[f32; 2]; 3])>,
+}
+
+impl<'a> DashStrip<'a> {
+    fn new(mask: Option<&'a Mask>, dash: &'a Dash, gamma: f32, c: Rgba, stroke: &Stroke) -> Option<Self> {
+        let [outset, inset, blur] = [stroke.outset, stroke.inset, stroke.blur].map(|v| v as f32);
+        if !c.iter().all(|v| (0.0..=1.0).contains(v)) || !blur.is_normal() || blur <= 0.0 {
+            return None;
+        }
+        let span = (0.5 + gamma) - (0.5 - gamma);
+        if !span.is_normal() || span <= 0.0 {
+            return None;
+        }
+        let e0_255 = (0.5 - gamma) * 255.0;
+        #[cfg(simd)]
+        let cutoff_u8 = {
+            let lo_u8 = if e0_255 > 0.0 { (e0_255.ceil() as i32 - 1).clamp(0, 255) as u8 } else { 0 };
+            crate::render::v128::u8x16_splat(crate::render::v128::hoist(lo_u8))
+        };
+        Some(Self {
+            mask,
+            dash,
+            e0_255,
+            inv_span_255: 1.0 / (span * 255.0),
+            outset,
+            inset_m_blur: inset - blur,
+            inv_blur: 1.0 / blur,
+            #[cfg(simd)]
+            c4: c.map(|v| crate::render::v128::f32x4_splat(crate::render::v128::hoist(v))),
+            #[cfg(simd)]
+            cutoff_u8,
+            opaque: raster::opaque_pixel(c),
+            blender: Blender::new(c),
+            pending: None,
+        })
+    }
+
+    fn draw_triangle(&self, target: &mut Target, tri: [P; 3], vary: [[f32; 2]; 3]) {
+        let Some((setup, gx, gy)) = raster::triangle_setup(target.clip, tri, vary) else { return };
+        let p0 = tri[0];
+        let v0 = vary[0];
+        setup.runs(|y, x0, x1| {
+            let dy = y as f64 + 0.5 - p0[1];
+            let plane =
+                raster::RowPlane { row: [v0[0] as f64 + gy[0] * dy, v0[1] as f64 + gy[1] * dy], gx, p0x: p0[0] };
+            self.span(target, y, x0..x1, plane);
+        });
+    }
+
+    fn draw_quad(&self, target: &mut Target, quad: [P; 4], a: ([P; 3], [[f32; 2]; 3]), b: ([P; 3], [[f32; 2]; 3])) {
+        if let Some(setup) = raster::QuadSetup::new(target.clip, quad, a, b) {
+            setup.setup.runs(|y, x0, x1| {
+                let (cut, l, r) = setup.row(y, x0, x1);
+                if x0 < cut {
+                    self.span(target, y, x0..cut, l);
+                }
+                if cut < x1 {
+                    self.span(target, y, cut..x1, r);
+                }
+            });
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, target: &mut Target, t: [usize; 3], tri: [P; 3], vary: [[f32; 2]; 3], screen: &[P]) {
+        // Pairing triangles into a `QuadSetup<2>` only pays off once strokes are wide enough that
+        // saved edge-cut work exceeds quad/diagonal setup cost (e.g., narrow globe dashed lines).
+        if self.outset < 3.0 {
+            self.draw_triangle(target, tri, vary);
+            return;
+        }
+        if let Some((before, first_tri, first_v)) = self.pending
+            && let Some(quad) = raster::convex_quad(before, t, screen)
+        {
+            self.pending = None;
+            self.draw_quad(target, quad, (first_tri, first_v), (tri, vary));
+            return;
+        }
+        self.flush(target);
+        self.pending = Some((t, tri, vary));
+    }
+
+    #[inline]
+    fn flush(&mut self, target: &mut Target) {
+        if let Some((_, tri, vary)) = self.pending.take() {
+            self.draw_triangle(target, tri, vary);
+        }
+    }
+
+    #[inline]
+    fn span(&self, target: &mut Target, y: usize, xs: std::ops::Range<usize>, plane: raster::RowPlane<2>) {
+        let (xs, mask) = match self.mask.and_then(|m| m.clip_run(y, xs.start, xs.end)) {
+            Some(r) => (r, None),
+            None => (xs, self.mask),
+        };
+        if xs.is_empty() {
+            return;
+        }
+        let row_base = y * target.w;
+        let cull = target.cull;
+        let layer = target.layer;
+        let outset = self.outset;
+        let inset_m_blur = self.inset_m_blur;
+        let inv_blur = self.inv_blur;
+        let dash = self.dash;
+        let flat = dash.is_flat();
+        let e0_255 = self.e0_255;
+        let inv_span_255 = self.inv_span_255;
+        let opaque = self.opaque;
+        let blender = &self.blender;
+        let (row0, row1) = (plane.row[0], plane.row[1]);
+        let (gx0, gx1) = (plane.gx[0], plane.gx[1]);
+        let p0x = plane.p0x;
+        let const_cov = (flat && gx1 == 0.0).then(|| dash.coverage_flat(row1 as f32, e0_255, inv_span_255));
+        if const_cov == Some(0.0) {
+            return;
+        }
+        let x = xs.start;
+        #[cfg(simd)]
+        let x = if mask.is_none() && xs.end - x >= 4 {
+            let safe_phase = const_cov.is_some() || {
+                let p_start = row1 + gx1 * (x as f64 + 0.5 - p0x);
+                let p_end = row1 + gx1 * ((xs.end - 1) as f64 + 0.5 - p0x);
+                p_start.abs() < 4_000_000.0 && p_end.abs() < 4_000_000.0
+            };
+            if safe_phase { self.span4(target, row_base, x, xs.end, plane, const_cov) } else { x }
+        } else {
+            x
+        };
+        for x in x..xs.end {
+            let i = row_base + x;
+            if (cull && target.occ[i] > layer) || mask.is_some_and(|m| !m.get(x, y)) {
+                continue;
+            }
+            let dx = x as f64 + 0.5 - p0x;
+            let up = (row0 + gx0 * dx) as f32;
+            let d = up.abs() * outset;
+            let edge_alpha = ((d - inset_m_blur).min(outset - d) * inv_blur).clamp(0.0, 1.0);
+            if edge_alpha <= 0.0 {
+                continue;
+            }
+            let cov = match const_cov {
+                Some(c) => c,
+                None => {
+                    let tex_x = (row1 + gx1 * dx) as f32;
+                    if flat {
+                        dash.coverage_flat(tex_x, e0_255, inv_span_255)
+                    } else {
+                        dash.coverage_round(tex_x, up, e0_255, inv_span_255)
+                    }
+                }
+            };
+            if cov <= 0.0 {
+                continue;
+            }
+            let alpha = edge_alpha * cov;
+            if alpha >= 1.0
+                && let Some(solid) = opaque
+            {
+                target.px[i] = solid;
+            } else {
+                target.px[i] = blender.blend(target.px[i], alpha);
+            }
+        }
+    }
+
+    #[cfg(simd)]
+    fn span4(
+        &self,
+        target: &mut Target,
+        row_base: usize,
+        mut x: usize,
+        end: usize,
+        plane: raster::RowPlane<2>,
+        const_cov: Option<f32>,
+    ) -> usize {
+        use crate::render::v128::*;
+        use crate::render::x4;
+        let cull = target.cull;
+        let layer_v = u32x4_splat(target.layer as u32);
+        let all_ones = u32x4_splat(hoist(u32::MAX));
+        let zero = f32x4_splat(hoist(0.0));
+        let one = f32x4_splat(hoist(1.0));
+        let f255 = f32x4_splat(hoist(255.0));
+        let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+        let mask255 = u32x4_splat(hoist(255));
+        let outset_v = f32x4_splat(self.outset);
+        let inset_m_blur_v = f32x4_splat(self.inset_m_blur);
+        let inv_blur_v = f32x4_splat(self.inv_blur);
+        let e0_v = f32x4_splat(self.e0_255);
+        let inv_span_v = f32x4_splat(self.inv_span_255);
+        let cutoff_positive = self.e0_255 > 0.0;
+        let cutoff_u8 = self.cutoff_u8;
+        #[allow(clippy::redundant_closure)]
+        let const_cov_v = const_cov.map(|v| f32x4_splat(v));
+        let dx0 = x as f64 + 0.5 - plane.p0x;
+        let (r0, g0) = (plane.row[0], plane.gx[0]);
+        let (r1, g1) = (plane.row[1], plane.gx[1]);
+        let mut up_lo = f64x2(r0 + g0 * dx0, r0 + g0 * (dx0 + 1.0));
+        let mut up_hi = f64x2(r0 + g0 * (dx0 + 2.0), r0 + g0 * (dx0 + 3.0));
+        let up_step = f64x2_splat(4.0 * g0);
+        let mut tx_lo = f64x2(r1 + g1 * dx0, r1 + g1 * (dx0 + 1.0));
+        let mut tx_hi = f64x2(r1 + g1 * (dx0 + 2.0), r1 + g1 * (dx0 + 3.0));
+        let tx_step = f64x2_splat(4.0 * g1);
+        let dash = self.dash;
+        let flat = dash.is_flat();
+        let opaque = self.opaque;
+        let c4 = self.c4;
+
+        while x + 4 <= end {
+            let i = row_base + x;
+            let cur_up_lo = up_lo;
+            let cur_up_hi = up_hi;
+            let cur_tx_lo = tx_lo;
+            let cur_tx_hi = tx_hi;
+            up_lo = f64x2_add(up_lo, up_step);
+            up_hi = f64x2_add(up_hi, up_step);
+            tx_lo = f64x2_add(tx_lo, tx_step);
+            tx_hi = f64x2_add(tx_hi, tx_step);
+            x += 4;
+            let keep = if cull {
+                let k = u32x4_le(x4::occlusion4(target, i), layer_v);
+                if !v128_any_true(k) {
+                    continue;
+                }
+                k
+            } else {
+                all_ones
+            };
+            let cur_up =
+                u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(cur_up_lo), f32x4_demote_f64x2_zero(cur_up_hi));
+            let d = f32x4_mul(f32x4_abs(cur_up), outset_v);
+            let edge_alpha = f32x4_clamp01(
+                f32x4_mul(f32x4_pmin(f32x4_sub(d, inset_m_blur_v), f32x4_sub(outset_v, d)), inv_blur_v),
+                zero,
+                one,
+            );
+            let draw = v128_and(keep, f32x4_gt(edge_alpha, zero));
+            if !v128_any_true(draw) {
+                continue;
+            }
+            let cov = match const_cov_v {
+                Some(cc) => cc,
+                None => {
+                    let tex_x = u32x4_shuffle::<0, 1, 4, 5>(
+                        f32x4_demote_f64x2_zero(cur_tx_lo),
+                        f32x4_demote_f64x2_zero(cur_tx_hi),
+                    );
+                    if flat {
+                        dash.coverage_flat4(tex_x, e0_v, inv_span_v)
+                    } else {
+                        let Some(c) = dash.coverage_round4(tex_x, cur_up, e0_v, inv_span_v, cutoff_positive, cutoff_u8)
+                        else {
+                            continue;
+                        };
+                        c
+                    }
+                }
+            };
+            let alpha = f32x4_mul(edge_alpha, cov);
+            let draw = v128_and(draw, f32x4_gt(alpha, zero));
+            if v128_any_true(draw) {
+                if let Some(solid) = opaque
+                    && u32x4_all_true(v128_and(draw, f32x4_ge(alpha, one)))
+                {
+                    target.px[i..i + 4].fill(solid);
+                } else {
+                    x4::blend_unit4(target, i, c4.map(|ch| f32x4_mul(ch, alpha)), draw, one, f255, bias, mask255);
+                }
+            }
+        }
+        x
+    }
+}
+
+/// Draws the triangle strips of a tile.
+pub(super) struct StripPainter<'a, W> {
+    style: &'a LineStyle<'a>,
+    tile: &'a LineTile<'a>,
+    to_world: W,
+    solid_mask: Option<&'a Mask>,
+    /// Pixels at the integer zoom per tile unit.
+    pub(super) tileratio: f64,
+    gradient: Option<Gradient>,
+    globe: Option<&'a Warp>,
+    /// The tile x inside the world, for tiles cut at the antimeridian.
+    world_x: Option<[f32; 2]>,
+}
+
+impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
+    pub(super) fn new(
+        style: &'a LineStyle<'a>,
+        tile: &'a LineTile<'a>,
+        clip: [usize; 4],
+        to_world: W,
+        gradient: Option<Gradient>,
+    ) -> Self {
+        let tf = tile.tf;
+        let warp = style.ctx.transform.warp();
+        Self {
+            style,
+            tile,
+            to_world,
+            solid_mask: solid_line_mask(tf.mask, clip),
+            tileratio: 512.0 * 2f64.powf(style.floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT,
+            gradient,
+            globe: warp.filter(|w| w.is_globe()),
+            world_x: warp.and_then(|w| w.world_range(&tf.tile)).map(|r| r.map(|x| x as f32)),
+        }
+    }
+
+    /// Draw a feature. `warped` is set in projected views: the rotation of the tile, and the
+    /// coordinates of the vertices if they are kept.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        &self,
+        target: &mut Target,
+        scratch: &mut VertexScratch,
+        f: &BucketFeature,
+        paint: LinePaint,
+        dash: Option<&Dash>,
+        b: LineSlice<'_>,
+        warped: Option<(&RotationGrid, Option<impl Iterator<Item = P>>)>,
+    ) {
+        let LineStyle { ctx, dpr, floor_zoom, .. } = *self.style;
+        let Some(texture) = self.texture(f, paint.width, dash) else { return };
+        let stroke = Stroke::new(&paint, dpr);
+        if !stroke.fits_f32() {
+            return;
+        }
+        let projected = warped.is_some();
+        let all_near = projected && self.tile.smooth && b.vertices.iter().all(|v| near_tile(v.pos));
+        match (warped, self.globe) {
+            (Some((rotations, crs)), _) => {
+                self.project_warped(&stroke, b, rotations, crs, texture.scale_x != 0.0, scratch)
+            }
+            (None, Some(warp)) => self.project_globe(&stroke, b, warp, scratch),
+            (None, None) => self.project_flat(&stroke, b, scratch),
+        }
+        // In Mercator the extruded, translated vertices bound the whole strip.
+        // Keep the existing smooth-tile restriction for projected views.
+        if (!ctx.transform.is_projected() || all_near)
+            && outside_clip_padded(&scratch.screen, self.tile.clip, 1.0 + stroke.blur as f32 as f64)
+        {
+            return;
+        }
+        let VertexScratch { points, starts, broken, along, along_anchors, dash_shift, .. } = scratch;
+        // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
+        let has_along = projected && texture.scale_x != 0.0;
+        let zoom_scale = || 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0));
+        if has_along {
+            let scale = texture.scale_x / self.tileratio / dpr / zoom_scale();
+            edge_anchored_into(points, starts, scale, along, along_anchors);
+        }
+        // Dashes are measured along the offset line, longer or shorter than the line at its turns
+        // (`a_offset_distance`): the dash texture x to subtract per vertex. `offset / u_ratio` is the
+        // offset in tile units; projected, it is the offset in pixels of the integer zoom.
+        let has_dash_shift = texture.dash.is_some() && stroke.offset != 0.0;
+        if has_dash_shift {
+            let k = if has_along {
+                stroke.offset / self.tileratio / zoom_scale() * texture.scale_x
+            } else {
+                // GL JS scales tileSize by the overscale factor, so u_ratio
+                // uses the canonical tile width in screen pixels.
+                stroke.offset * EXTENT / ctx.tile_px(&self.tile.tf.tile) * texture.scale_x
+            };
+            offset_distances_into(b, !has_along, k, dash_shift);
+        }
+        // Projected: segments across a singularity of the projection are left out (see `bent`).
+        broken.clear();
+        if projected && !all_near {
+            let to_screen = |q| ctx.transform.world_to_screen((self.to_world)(q));
+            broken.extend(points.windows(2).map(|w| bent(to_screen, w[0].0, w[1].0, w[0].1, w[1].1, BENT_MIN)));
+        }
+        let scratch = &*scratch;
+        // A part far along a `lineMetrics` line leaves too few bits of f32 for the position in a repeat.
+        let repeats = b.vertices.first().map_or(0.0, |v| (v.linesofar * texture.scale_x).floor());
+        self.fill(
+            target,
+            &stroke,
+            &paint,
+            &texture,
+            b,
+            |i| {
+                let x = if has_along {
+                    scratch.along[scratch.point_of[i] as usize]
+                } else {
+                    b.vertices[i].linesofar * texture.scale_x - repeats
+                };
+                (x - if has_dash_shift { scratch.dash_shift[i] } else { 0.0 }) as f32
+            },
+            scratch,
+        );
+    }
+
+    /// `None` if the image of the feature's pattern is missing, or if its dashes have no length.
+    fn texture<'t>(&self, f: &BucketFeature, width: f64, dash: Option<&'t Dash>) -> Option<Texture<'t>>
+    where
+        'a: 't,
+    {
+        let Self { style, tileratio, .. } = *self;
+        let tile = &self.tile.tf.tile;
+        if style.has_pattern {
+            let img = style.pattern(f, tile)?;
+            // x = linesofar / pattern_size.x * aspect (in pattern repeats).
+            let size = pattern::display_size(img);
+            let aspect = size[1] as f64 / style.dash_width(f, tile, width);
+            let scale_x = aspect / (size[0] as f64 / tileratio);
+            return Some(Texture { pattern: Some(img), dash: None, scale_x });
+        }
+        let solid = Texture { pattern: None, dash: None, scale_x: 0.0 };
+        let Some(dash) = dash else { return Some(solid) };
+        if dash.length <= 0.0 {
+            return None;
+        }
+        // The gradient variant of the shader omits the device pixel ratio.
+        let gamma = (if self.gradient.is_some() { 1.0 } else { 1.0 / style.dpr } / dash.length) as f32;
+        let width = style.dash_width(f, tile, width);
+        if dash.is_solid(gamma, width as f32) {
+            return Some(solid);
+        }
+        Some(Texture {
+            pattern: None,
+            dash: Some((dash, gamma / width as f32)),
+            scale_x: tileratio / dash.length / width,
+        })
+    }
+
+    /// Flat Mercator.
+    fn project_flat(&self, stroke: &Stroke, b: LineSlice<'_>, VertexScratch { screen, .. }: &mut VertexScratch) {
+        let transform = &self.style.ctx.transform;
+        let tr = self.tile.tr;
+        screen.clear();
+        screen.extend(b.vertices.iter().map(|v| {
+            let w = (self.to_world)(v.pos);
+            let [ox, oy] = stroke.extrude(v);
+            transform.world_to_screen([w[0] + ox + tr[0], w[1] + oy + tr[1]])
+        }));
+    }
+
+    /// Globe: extrude in world space scaled by `projectLineThickness(tileY)` and project onto
+    /// the sphere, matching MapLibre GL JS `line.vertex.glsl`.
+    fn project_globe(&self, stroke: &Stroke, b: LineSlice<'_>, warp: &Warp, scratch: &mut VertexScratch) {
+        let VertexScratch { screen, extruded_x, .. } = scratch;
+        let ctx = self.style.ctx;
+        let tr = self.tile.tr;
+        let clip_x = self.world_x.is_some();
+        let g = warp.globeness();
+        let planet_scale = warp.planet_scale();
+        let ws = ctx.transform.world_size;
+        let tile_px = ctx.tile_px(&self.tile.tf.tile);
+        let cos_lut = dem::mercator_cos_lat_lut();
+        extruded_x.clear();
+        screen.clear();
+        screen.extend(b.vertices.iter().map(|v| {
+            let w = (self.to_world)(v.pos);
+            let [ox, oy] = stroke.extrude(v);
+            let my = (w[1] / ws).clamp(0.0, 1.0);
+            let cos_lat = dem::mercator_cos_lat_with(cos_lut, my) as f64;
+            let adj = (1.0 - g) + g * (planet_scale / cos_lat.max(1e-6));
+            let dx = ox * adj + tr[0];
+            let dy = oy * adj + tr[1];
+            if clip_x {
+                extruded_x.push((v.pos[0] + dx * EXTENT / tile_px) as f32);
+            }
+            [w[0] + dx, w[1] + dy]
+        }));
+        ctx.transform.world_to_screen_batch(screen);
+    }
+
+    /// Other projections: project the centre line and extrude it on the screen.
+    fn project_warped(
+        &self,
+        stroke: &Stroke,
+        b: LineSlice<'_>,
+        rotations: &RotationGrid,
+        crs: Option<impl Iterator<Item = P>>,
+        need_along: bool,
+        scratch: &mut VertexScratch,
+    ) {
+        let VertexScratch { screen, extruded_x, points, starts, point_of, turns, .. } = scratch;
+        let LineStyle { ctx, dpr, .. } = *self.style;
+        let LineTile { tr, quad, .. } = *self.tile;
+        if self.world_x.is_some() {
+            let tile_px = ctx.tile_px(&self.tile.tf.tile);
+            extruded_x.clear();
+            extruded_x.extend(
+                b.vertices.iter().map(|v| (v.pos[0] + (stroke.extrude(v)[0] + tr[0]) * EXTENT / tile_px) as f32),
+            );
+        }
+        let mut crs = crs.zip(ctx.transform.warp()).map(|(points, warp)| (points, warp, None));
+        let mut project = |pos: P| {
+            if let Some((points, warp, last)) = &mut crs {
+                // Paths can meet at one point, which `CrsPoints` has once.
+                return match last {
+                    Some((p, s)) if *p == pos => *s,
+                    _ => {
+                        let s = warp.crs_to_screen(points.next().expect("a CRS point for each vertex"));
+                        *last = Some((pos, s));
+                        s
+                    }
+                };
+            }
+            match quad {
+                Some(q) if near_tile(pos) => q.eval(pos),
+                _ => ctx.transform.world_to_screen((self.to_world)(pos)),
+            }
+        };
+        // Track projected distance for dashes and patterns. Adjacent paths can share an endpoint.
+        points.clear();
+        starts.clear();
+        point_of.clear();
+        screen.clear();
+        screen.reserve(b.vertices.len());
+        point_of.reserve(b.vertices.len());
+        for path in b.paths() {
+            let start = points.len();
+            starts.push(start);
+            for v in path {
+                match points[start..].last() {
+                    Some(&(p, ..)) if p == v.pos => {}
+                    last => {
+                        let c = project(v.pos);
+                        let d = if need_along {
+                            last.map_or(0.0, |&(_, prev, d)| {
+                                // Steps to or from a point off the map (not drawn) add nothing.
+                                let step = ((c[0] - prev[0]).powi(2) + (c[1] - prev[1]).powi(2)).sqrt();
+                                d + if step.is_finite() { step } else { 0.0 }
+                            })
+                        } else {
+                            0.0
+                        };
+                        points.push((v.pos, c, d));
+                    }
+                }
+                point_of.push(points.len() as u32 - 1);
+            }
+            line_rotations(&points[start..], rotations, turns);
+            let mut shift = None;
+            for (v, &i) in path.iter().zip(&point_of[screen.len()..]) {
+                let (pos, c, _) = points[i as usize];
+                let (sin, cos) = turns[i as usize - start];
+                let [ox, oy] = stroke.extrude(v);
+                let [tx, ty] = match shift {
+                    Some((at, t)) if at == i => t,
+                    _ => {
+                        let t = if tr == [0.0, 0.0] {
+                            tr
+                        } else {
+                            let (sin, cos) = rotations.at(pos);
+                            [tr[0] * cos - tr[1] * sin, tr[0] * sin + tr[1] * cos]
+                        };
+                        shift = Some((i, t));
+                        t
+                    }
+                };
+                screen.push([c[0] + (ox * cos - oy * sin + tx) * dpr, c[1] + (ox * sin + oy * cos + ty) * dpr]);
+            }
+        }
+    }
+
+    /// Fragment shader. `texture_x` is the texture coordinate of a vertex along the line.
+    #[allow(clippy::too_many_arguments)]
+    fn fill(
+        &self,
+        target: &mut Target,
+        stroke: &Stroke,
+        paint: &LinePaint,
+        texture: &Texture,
+        b: LineSlice<'_>,
+        texture_x: impl Fn(usize) -> f32,
+        VertexScratch { screen, extruded_x, point_of, broken, .. }: &VertexScratch,
+    ) {
+        let mask = self.tile.tf.mask;
+        let gradient = self.gradient.as_ref();
+        let Texture { pattern, dash, .. } = *texture;
+        let (c, opacity) = (paint.c, paint.opacity as f32);
+        let (outset, inset, blur) = (stroke.outset as f32, stroke.inset as f32, stroke.blur as f32);
+        let mut solid = if dash.is_none() && pattern.is_none() && gradient.is_none() {
+            SolidStrip::new(self.solid_mask, c, stroke)
+        } else {
+            None
+        };
+        let mut dashed = if let Some((d, gamma)) = dash
+            && pattern.is_none()
+            && gradient.is_none()
+        {
+            DashStrip::new(self.solid_mask, d, gamma, c, stroke)
+        } else {
+            None
+        };
+        for t in b.triangles() {
+            if !broken.is_empty() {
+                let k = t.map(|i| point_of[i] as usize);
+                let (lo, hi) = (k.iter().min().unwrap(), k.iter().max().unwrap());
+                if hi > lo && broken[*lo] {
+                    continue;
+                }
+            }
+            let tri = t.map(|i| screen[i]);
+            #[cfg(feature = "render-tests")]
+            if target.counting_fragments() {
+                target.count_triangle(mask, tri);
+                continue;
+            }
+            if self.globe.is_some() && !tri.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+                continue;
+            }
+            // Leave out what is past the antimeridian. `cut` is set if the triangle crosses it.
+            let mut tx = [0.0; 3];
+            let mut cut = None;
+            if let Some([lo, hi]) = self.world_x {
+                tx = t.map(|i| extruded_x[i]);
+                if tx.iter().all(|&x| x < lo) || tx.iter().all(|&x| x > hi) {
+                    continue;
+                }
+                cut = tx.iter().any(|x| !(lo..=hi).contains(x)).then_some([lo, hi]);
+            }
+            let sides = t.map(|i| {
+                let v = &b.vertices[i];
+                [if v.round { 1.0 } else { 0.0 }, if v.up { 1.0 } else { -1.0 }]
+            });
+            if let Some(solid) = &mut solid {
+                if cut.is_none() {
+                    solid.push(target, t, (tri, sides), screen);
+                    continue;
+                }
+                solid.flush(target);
+            }
+            if let Some(dashed) = &mut dashed {
+                if cut.is_none() && sides.iter().all(|v| v[0] == 0.0) {
+                    let vary = [0, 1, 2].map(|k| [sides[k][1], texture_x(t[k])]);
+                    dashed.push(target, t, tri, vary, screen);
+                    continue;
+                }
+                dashed.flush(target);
+            }
+            let vary = [0, 1, 2].map(|k| {
+                let [round, up] = sides[k];
+                [round, up, texture_x(t[k]), b.vertices[t[k]].uv_x, tx[k]]
+            });
+            // All three vertices of a triangle share the split row.
+            let split = b.vertices[t[0]].split as usize;
+            raster::triangle(target, Some(mask), tri, vary, &mut |v: &[f32; 5]| {
+                if let Some([lo, hi]) = cut
+                    && !(lo..=hi).contains(&v[4])
+                {
+                    return None;
+                }
+                let d = (v[0] * v[0] + v[1] * v[1]).sqrt() * outset;
+                let mut alpha = ((d - (inset - blur)).min(outset - d) / blur).clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    return None;
+                }
+                if let Some((dash, gamma)) = dash {
+                    alpha *= dash.coverage(v[2], v[1], gamma);
+                    if alpha <= 0.0 {
+                        return None;
+                    }
+                }
+                if let Some(img) = pattern {
+                    let color = pattern::sample_line(img, v[2] - v[2].floor(), 0.5 * v[1] + 0.5);
+                    return Some(color.map(|k| k * alpha * opacity));
+                }
+                match gradient {
+                    Some(g) => Some(g.sample(v[3], split).map(|k| k * alpha * opacity)),
+                    None => Some(c.map(|k| k * alpha)),
+                }
+            });
+        }
+        if let Some(solid) = &mut solid {
+            solid.flush(target);
+        }
+        if let Some(dashed) = &mut dashed {
+            dashed.flush(target);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::line::atlas::make_dash;
+
+    #[test]
+    fn dash_strip_matches_triangle_rasterizer() {
+        let quads: &[([P; 4], [[f32; 2]; 4])] = &[
+            // Horizontal
+            ([[4.0, 8.0], [58.0, 8.0], [58.0, 29.0], [4.0, 29.0]], [[-1.0, 0.0], [-1.0, 3.0], [1.0, 3.0], [1.0, 0.0]]),
+            // Vertical (constant tex_x per row)
+            (
+                [[10.0, 4.0], [31.0, 4.0], [31.0, 58.0], [10.0, 58.0]],
+                [[-1.0, 0.0], [1.0, 0.0], [1.0, 3.0], [-1.0, 3.0]],
+            ),
+            // Diagonal
+            (
+                [[10.0, 4.0], [52.0, 26.0], [40.0, 48.0], [-2.0, 26.0]],
+                [[-1.0, 0.0], [-1.0, 2.5], [1.0, 2.5], [1.0, 0.0]],
+            ),
+        ];
+        for round in [false, true] {
+            let dash = make_dash(&[2.0, 2.0], round);
+            for (outset, blur) in [(10.5f64, 1.0f64), (2.0f64, 1.0f64)] {
+                let stroke = Stroke { offset: 0.0, outset, inset: 0.0, blur };
+                let gamma = (1.0 / dash.length / (outset * 2.0)) as f32;
+                for c in [[0.2, 0.4, 0.6, 1.0], [0.2, 0.4, 0.6, 0.5]] {
+                    for &(q, v) in quads {
+                        let mut actual = Target::cleared(64, 64, [240, 235, 225, 255]);
+                        let mut expected = Target::cleared(64, 64, [240, 235, 225, 255]);
+                        let mut strip = DashStrip::new(None, &dash, gamma, c, &stroke).unwrap();
+                        strip.push(&mut actual, [0, 1, 2], [q[0], q[1], q[2]], [v[0], v[1], v[2]], &q);
+                        strip.push(&mut actual, [0, 2, 3], [q[0], q[2], q[3]], [v[0], v[2], v[3]], &q);
+                        strip.flush(&mut actual);
+                        let (out_f, blur_f) = (outset as f32, blur as f32);
+                        let mut shade = |vv: &[f32; 2]| {
+                            let d = vv[0].abs() * out_f;
+                            let alpha = ((d + blur_f).min(out_f - d) / blur_f).clamp(0.0, 1.0)
+                                * dash.coverage(vv[1], vv[0], gamma);
+                            (alpha > 0.0).then(|| c.map(|k| k * alpha))
+                        };
+                        raster::triangle(&mut expected, None, [q[0], q[1], q[2]], [v[0], v[1], v[2]], &mut shade);
+                        raster::triangle(&mut expected, None, [q[0], q[2], q[3]], [v[0], v[2], v[3]], &mut shade);
+                        for (a, e) in actual.px.iter().zip(&expected.px) {
+                            for k in 0..4 {
+                                assert!(
+                                    a[k].abs_diff(e[k]) <= 1,
+                                    "round={round} outset={outset} c={c:?}: actual={a:?} expected={e:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

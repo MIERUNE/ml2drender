@@ -696,6 +696,27 @@ fn active_raster_fade() -> (Renderer, String) {
 }
 
 #[test]
+fn interrupted_raster_draw_keeps_the_previous_crossfade() {
+    let (mut reference, _) = active_raster_fade();
+    let expected = reference.render_frame_ms(0, Some(650.), 0.).unwrap();
+    let mut completed = false;
+    for stop in 1..=16 {
+        let (mut r, _) = active_raster_fade();
+        let polls = std::cell::Cell::new(0);
+        let interrupt = || {
+            polls.set(polls.get() + 1);
+            polls.get() == stop
+        };
+        if r.render_frame_ms_until(0, Some(600.), 0., Some(&interrupt)).unwrap().is_some() {
+            completed = true;
+            break;
+        }
+        assert!(r.render_frame_ms(0, Some(650.), 0.).unwrap() == expected, "checkpoint {stop}");
+    }
+    assert!(completed);
+}
+
+#[test]
 fn moving_raster_preserves_its_crossfade() {
     let (style, red, blue, view) = raster_fade_fixture(Some(300.0));
     let mut doc: J = serde_json::from_str(&style).unwrap();

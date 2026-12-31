@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   BaseMapRenderer, cacheClock, cacheTiles, cacheTtl, coreView, fetchResource,
-  type InitOptions as CommonInitOptions, renderedImage, sourceFiltersJson, styleJson, StyleSnapshot,
+  type InitOptions as CommonInitOptions, renderedImage, sourceFiltersJson, prepareStyle, glJsLineBreaks,
   type View, warnFailure,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
@@ -12,9 +12,10 @@ import { type SessionSettings, WasmBackend } from './wasm-backend.ts';
 import {
   isLocalStyle, loadWasm, packCodepoints, packGlyphs, type PixelPan, sharedWasm,
 } from './wasm-bridge.ts';
-import { encoder, withBytes } from './wasm-memory.ts';
+import { encoder, wasmLimit, withBytes } from './wasm-memory.ts';
 
 export { getFrameUpdate, type FrameUpdate } from './frame-update.ts';
+export { warmUp } from './warm-up.ts';
 export type { MapImage } from './images.ts';
 export type { CacheOptions, SharedCache } from './shared-cache.ts';
 
@@ -36,6 +37,9 @@ export {
   type MapCanvasController, type MapCanvasOptions, type MapCanvasProjection, type MapCanvasSession,
   type CanvasPresenter, type DisplayPresenter, type ViewportSize,
 } from './browser.ts';
+export {
+  attachMapPicking, type MapPickingFrame, type MapPickingOptions, type MapPickingSession, type MapPointerEvent,
+} from './picking.ts';
 export type { MapOverlay } from './overlays.ts';
 export {
   createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
@@ -51,7 +55,7 @@ export type {
 } from './query.ts';
 
 export type {
-  Crs, FeatureState, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
+  Crs, FeatureState, ImageFormat, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
   ReadonlyView, RenderedImage, RenderOptions, ResourceFailure, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
@@ -127,6 +131,10 @@ export interface InitOptions extends CommonInitOptions {
   overlapGlyphs?: boolean;
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
   wasm?: WebAssembly.Module;
+  /** Maximum linear memory per Wasm instance, in bytes. Defaults to 128 MiB.
+   * Accepts 8 MiB through 2 GiB, rounded down to whole 64 KiB pages.
+   * Zero-TTL renderers share an instance only with the same module and limit. */
+  memoryLimit?: number;
   /** Who decodes WebP and JPEG raster tiles, image sources and simple lossless WebP elevation tiles.
    * `'auto'` (default) lets the host decode WebP off the calling thread where it has `createImageBitmap`
    * and WebCodecs' `VideoFrame`, as browsers do. `'host'` also uses it for JPEG raster/image tiles, whose
@@ -136,7 +144,8 @@ export interface InitOptions extends CommonInitOptions {
   /** Snapshot local graphemes at init. Requires a font-faces build. */
   localGlyphs?: readonly LocalGlyph[];
   /** Fade text and icons between sequential non-tiled views over this many milliseconds.
-   * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true. */
+   * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true.
+   * @deprecated Animate a map with {@link createMapSession}, which has the same option. */
   symbolFadeDuration?: number;
   /** Opt into progressive non-tiled views. Redraw on notification to pick up
    * loaded resources or receive a background error. Glyphs that arrive close
@@ -145,19 +154,21 @@ export interface InitOptions extends CommonInitOptions {
    * editLayers succeeds, only URLs still needed by the current view can
    * trigger notifications or surface queued errors.
    * Requires retained tiles and a positive TTL. Use one renderer per camera
-   * and draw sequentially. */
+   * and draw sequentially.
+   * @deprecated Draw a map as it loads with {@link createMapSession}. */
   onInvalidate?: () => void;
   /** Receive background resource-fetch failures triggered in `onInvalidate` mode immediately,
-   * instead of surfacing them on the next `renderView()` call. */
+   * instead of surfacing them on the next `renderView()` call.
+   * @deprecated Draw a map as it loads with {@link createMapSession}, which has the same option. */
   onError?: (error: unknown) => void;
 }
 
 /** Create a cache for renderers with `cache.ttlMs: 0`. Share one only when loaders return the same
  * glyph and sprite bytes for the same URL. Use separate caches for different resource scopes. */
 export function createCache(options?: CacheOptions): SharedCache {
-  return new WasmCache(options, async (cache, glyphs, { font, codepoints }, pbf, module) => {
+  return new WasmCache(options, async (cache, glyphs, { font, codepoints }, pbf, module, memoryLimit) => {
     cache.assertOpen();
-    const w = await sharedWasm(module);
+    const w = await sharedWasm(module, wasmLimit(module, memoryLimit));
     const contents = cache.acquire(w, performance.now());
     if (!contents.glyphs) return false;
     return withBytes(w, encoder.encode(glyphs), (urlPtr, urlLen) => withBytes(w, encoder.encode(font), (fontPtr, fontLen) =>
@@ -185,10 +196,12 @@ export class MapRenderer extends BaseMapRenderer {
     this.backend = backend;
   }
 
-  /** Whether the last completed view needs another render to advance symbol or raster fades. */
+  /** Whether the last completed view needs another render to advance symbol or raster fades.
+   * @deprecated Animate a map with {@link createMapSession} and read `needsRedraw` of its frames. */
   get isFading(): boolean { return this.backend.isFading; }
 
-  /** Whether the last rendered view was missing resources. */
+  /** Whether the last rendered view was missing resources.
+   * @deprecated Draw a map as it loads with {@link createMapSession} and read `isLoading` of its frames. */
   get isLoading(): boolean { return this.backend.isLoading; }
 
   /** @internal Browser experiment. Use the logical view for unsupported cameras or older Wasm builds. */
@@ -237,14 +250,16 @@ async function createBackend(
   if (shared !== undefined && !(shared instanceof WasmCache)) throw new TypeError('Use createCache() for cache.shared');
   // Renderers that keep resources have a WASM instance of their own.
   if (shared && ttlMs) throw new RangeError('cache.shared requires cache.ttlMs: 0');
+  const glJsBreaks = glJsLineBreaks(options);
+  const module = options.wasm;
+  const limit = wasmLimit(module, options.memoryLimit);
   const sourceFilters = sourceFiltersJson(options);
-  const prepared = styleJson(style, sourceFilters);
-  const snapshot = new StyleSnapshot(style);
+  const [prepared, snapshot] = prepareStyle(style, sourceFilters);
   const reuseStyle = shared ? shared.reuseStyle && options.cache?.reuseStyle !== false : !!options.cache?.reuseStyle;
   const input = options.localGlyphs?.length
     ? {json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol()}
     : reuseStyle ? prepared : encoder.encode(prepared);
-  const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
+  const instance = ttlMs === 0 ? sharedWasm(module, limit) : loadWasm(module, limit);
   const wasm = await instance;
   shared?.assertOpen();
   if (queryable && !wasm.renderer_enable_feature_queries) {
@@ -256,6 +271,9 @@ async function createBackend(
   if (family && !wasm.renderer_set_local_ideographs) {
     throw new Error('This WASM build does not support localIdeographFontFamily');
   }
+  if (glJsBreaks && !wasm.renderer_set_gl_js_line_breaks) {
+    throw new Error("This WASM build does not support lineBreaking: 'gl-js'");
+  }
   if (isLocalStyle(input) && (!wasm.style_compile_with_local_glyphs || !wasm.renderer_set_compiled_style)) {
     throw new Error('Local glyphs require a WASM build with font-faces');
   }
@@ -263,12 +281,13 @@ async function createBackend(
     ? { font: { family, lang: options.localIdeographLang ?? defaultLang() }, glyphs: await loadIdeographs() }
     : undefined;
   return new WasmBackend({
-    module: options.wasm,
+    module,
     instance,
     loadResource,
     loadGlyphs: options.loadGlyphs,
     overlapGlyphs: options.overlapGlyphs ?? false,
     ideographs,
+    glJsBreaks,
     hostImages: decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'),
     ttlMs,
     tiles,
@@ -291,7 +310,10 @@ async function createBackend(
 export type RetryPolicy = 'backoff' | 'manual';
 
 /** Options for a declarative map session. */
-export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError'> & SnapshotOptions & {
+export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError' | 'symbolFadeDuration'> & SnapshotOptions & {
+  /** Fade text and icons between views over this many milliseconds. Default: 0 (static).
+   * Requires a positive cache TTL. Render again while `needsRedraw` of the frame is true. */
+  symbolFadeDuration?: number;
   /** Draw what has loaded and notify subscribers when more arrives. After the first draw,
    * dependent downloads can start between frames, even while the host waits to redraw.
    * Set it to `false` for a single complete picture, such as an export. Then `render()`

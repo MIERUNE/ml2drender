@@ -12,8 +12,8 @@ const { createMapSession: previous }: { createMapSession: typeof createMapSessio
 const modules = await Promise.all([before, after].map(path => WebAssembly.compile(readFileSync(path))));
 let memory: WebAssembly.Memory;
 const instantiate = WebAssembly.instantiate;
-WebAssembly.instantiate = (async (mod: WebAssembly.Module) => {
-  const instance = await instantiate(mod);
+WebAssembly.instantiate = (async (mod: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+  const instance = await instantiate(mod, imports);
   memory = instance.exports.memory as WebAssembly.Memory;
   return instance;
 }) as typeof instantiate;

@@ -35,7 +35,7 @@ render テストの `operations` は、wait 系、描画時状態の変更、一
 - `needs()` の段階: style → (TileJSON / GeoJSON / sprite json+png / image) → タイル → (欠落 raster の祖先 / グリフ範囲)。`provide` は現在のビューではなく `needs()` が返した URL の記録と照合する(`needs` と `provide` の間に `set_view` されても取りこぼさない)。`provide(None)` は上流の 404 と同じ意味(vector は空タイル、raster は祖先で代替、グリフ範囲は欠落)。
 - 取得済みバイト列のキャッシュはホストの責務(TS 側は同一 URL の同時取得をまとめるだけ)。
 - 単一スレッド。並列化しない。
-- 採用済みクレート(すべて純 Rust・wasm32 確認済み): `serde_json`, `indexmap`, `unicode-normalization`, `earcut`(earcut.js 3.x の移植。MapLibre と同じ系統), `miniz_oxide`, `png`, `zune-jpeg`, `image-webp`, `jpeg-encoder`(JPEG 書き出し), `i_overlay`(MVT 書き出しのポリゴン結合のみ), `geographiclib-rs`(正距方位図法の測地線のみ。既定の feature は切る), `unicode-bidi`(双方向テキストの埋め込みレベルのみ), `ml-style-vm`(MIERUNE 製。style-spec の式・レイヤのコンパイルと評価。crates.io の 0.2 系を使用), `tinymvt` / `flatgeom`(MVT のデコードと平坦なジオメトリ), `fearless_simd`(SIMD の共通化。wasm32 simd128 / aarch64 NEON / x86_64 のみ)。描画は自前のソフトウェア GL(tiny-skia は不採用: GL の AA・合成規則と一致させるため)。
+- 採用済みクレート(すべて純 Rust・wasm32 確認済み): `serde_json`, `indexmap`, `unicode-normalization`, `earcut`(earcut.js 3.x の移植。MapLibre と同じ系統), `miniz_oxide`, `ml2d-png`・`ml2d-webp`(自前の PNG・WebP の読み書き。`png`・`image-webp` はテストの照合用のみ), `zune-jpeg`, `jpeg-encoder`(JPEG 書き出し), `i_overlay`(MVT 書き出しのポリゴン結合のみ), `geographiclib-rs`(正距方位図法の測地線のみ。既定の feature は切る), `unicode-bidi`(双方向テキストの埋め込みレベルのみ), `unicode-linebreak`(既定の改行位置 `LineBreaking::Unicode` のみ。`LineBreaking::GlJs` では使わない), `ml-style-vm`(MIERUNE 製。style-spec の式・レイヤのコンパイルと評価。crates.io の 0.2 系を使用), `tinymvt` / `flatgeom`(MVT のデコードと平坦なジオメトリ), `fearless_simd`(SIMD の共通化。wasm32 simd128 / aarch64 NEON / x86_64 のみ)。描画は自前のソフトウェア GL(tiny-skia は不採用: GL の AA・合成規則と一致させるため)。
 - テキストは SDF グリフを自前でしきい値処理して合成(halo / text-opacity もこの層)。MapLibre は HarfBuzz を使わず PBF グリフのメトリクスで自前レイアウトしているので、`shaping` / `placement` のアルゴリズムを再現する。アラビア文字の字形整形と双方向テキストは GL JS 6.9 の組み込み実装(`arabic_shaping.ts` / `bidi.ts`)の移植(`symbol/arabic.rs` / `symbol/bidi.rs`)。結合型・表示形・鏡像・RTL スクリプトの表は `scripts/gen-rtl-data.ts` が UCD から生成する `symbol/rtl_data.rs`(手で編集しない)。フォントスタックにない表示形は元の文字(ラム・アリフは2文字)に戻して描く(GL JS は何も描かない。Cairo などは記号の表示形を持たない)。戻した記号は GPOS がないので、HarfBuzz の GPOS なしの配置と同じく前の字の中央に送り幅なしで重ねる。ラムとアリフの間に書かれた記号も同じく素のまま合字の中央に重ねる(GL JS は中間形にするので、そのタトウィールが合字の後ろに線として残る)。それ以外は、表示形を持つフォントの出力は GL JS と同じ。
 
 ## 構成
@@ -110,7 +110,7 @@ pnpm lint                          # cargo fmt --check・clippy -D warnings(ネ�
 
 - x86_64 のネイティブビルド(CLI・napi・python)は x86-64-v2(`.cargo/config.toml`。SSE4.1 の丸め命令で libm 呼び出しを避ける。出力は変わらない)。
 - `pnpm build:wasm` で専用 `wasm` プロファイル(opt-level 3 / fat LTO / codegen-units 1 / panic abort / strip)と simd128 を使用。成果物は `target/wasm32-unknown-unknown/wasm/` から公開パッケージへコピーする。
-- 明示的 SIMD(`core::arch::wasm32`)は `wasm32` かつ `simd128` のときだけ使う。ネイティブのテストランナーはこの経路を通らないため、`x4.rs` 等を変更したら `node scripts/compare-wasm.ts before.wasm after.wasm`(微小な丸め差を許容する変更は `--allow-diff`)で変更前後の WASM 出力を比較し、意図しない差がないことを確認する(差がある場合は変わったケース・画素数・最大差を PR に記す)。回転・globe・投影・feature-state による部分再描画も比較するので、線や塗りの描画を整理したときにも使う。
+- 明示的 SIMD は `cfg(simd)`(wasm32 simd128 / aarch64 NEON / x86_64。`crates/core/build.rs` が決める)で囲む。`render::v128` は wasm32 では `core::arch::wasm32` そのもの、ほかでは同じ意味の別実装で、ネイティブのテストランナーは WASM の命令を通らないため、`x4.rs` 等を変更したら `node scripts/compare-wasm.ts before.wasm after.wasm`(微小な丸め差を許容する変更は `--allow-diff`)で変更前後の WASM 出力を比較し、意図しない差がないことを確認する(差がある場合は変わったケース・画素数・最大差を PR に記す)。回転・globe・投影・feature-state による部分再描画も比較するので、線や塗りの描画を整理したときにも使う。
 
 ## 既知の非対応(仕様上・設計上の理由で通らないもの)
 

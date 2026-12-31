@@ -1,0 +1,59 @@
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -2482,5 +2482,21 @@
+             expected.sort_by_key(|a| a.0);
+             assert_eq!(actual, expected, "mismatch at len={n}");
+         }
++    }
++}
++
++/// Benchmark only.
++#[doc(hidden)]
++pub mod edit_bench {
++    use std::cell::Cell;
++    thread_local! {
++        pub static NS: Cell<u64> = const { Cell::new(0) };
++        pub static BUILDS: Cell<u64> = const { Cell::new(0) };
+     }
++    pub(crate) fn timed<T>(f: impl FnOnce() -> T) -> T {
++        let t = std::time::Instant::now();
++        let v = f();
++        NS.set(NS.get() + t.elapsed().as_nanos() as u64);
++        v
++    }
+ }
+--- a/crates/core/src/render/fill.rs
++++ b/crates/core/src/render/fill.rs
+@@ -530,8 +530,8 @@
+         } else {
+             (0.0, false)
+         };
+-        tf.cached_geometry(layer, ctx, step, smooth)
+-            .unwrap_or_else(|| tf.store_geometry(layer, ctx, step, smooth, FillBucket::new(layer, ctx, tf, 0.0)))
++        crate::edit_bench::timed(|| tf.cached_geometry(layer, ctx, step, smooth)
++            .unwrap_or_else(|| tf.store_geometry(layer, ctx, step, smooth, FillBucket::new(layer, ctx, tf, 0.0))))
+     }
+ }
+ 
+@@ -904,9 +904,9 @@
+         if subset.is_some_and(<[_]>::is_empty) {
+             continue;
+         }
+-        let bucket = tf
++        let bucket = crate::edit_bench::timed(|| tf
+             .cached_geometry(layer, ctx, 0.0, false)
+-            .unwrap_or_else(|| tf.store_geometry(layer, ctx, 0.0, false, FillBucket::new(layer, ctx, tf, 0.0)));
++            .unwrap_or_else(|| tf.store_geometry(layer, ctx, 0.0, false, FillBucket::new(layer, ctx, tf, 0.0))));
+         if bucket.groups.is_empty() {
+             continue;
+         }
+--- a/crates/core/src/render/fill/build.rs
++++ b/crates/core/src/render/fill/build.rs
+@@ -12,6 +12,7 @@
+ 
+ impl FillBucket {
+     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
++        crate::edit_bench::BUILDS.set(crate::edit_bench::BUILDS.get() + 1);
+         let mut rounding = (meters > 0.)
+             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
+         // If all peers paint every feature alike, we only need one feature

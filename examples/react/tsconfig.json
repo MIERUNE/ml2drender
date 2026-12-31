@@ -7,9 +7,9 @@
     "allowImportingTsExtensions": true,
     "jsx": "react-jsx",
     "lib": ["es2024", "dom", "dom.iterable", "esnext.disposable"],
-    "types": ["vite/client", "node"],
+    "types": ["vite/client"],
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["src", "tests"]
+  "include": ["src"]
 }

@@ -1,11 +1,17 @@
 //! Line layers: port of MapLibre's `LineBucket.addLine` geometry and the `line` shader.
 
 mod atlas;
+#[cfg(feature = "gpu-prototype")]
+mod gpu;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use gpu::{dash_rows, gpu_lines, stroke};
+mod patch;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod proptests;
+mod solid;
+mod strip;
 mod style;
 mod tessellate;
-mod thin;
 mod tile;
 mod warped;
 
@@ -13,26 +19,23 @@ pub(super) use atlas::Dash;
 use atlas::{DashEntry, Gradient};
 #[cfg(test)]
 use atlas::{LINE_ATLAS_WIDTH, make_dash};
+use strip::StripPainter;
 use style::{LinePaint, LineStyle, PAINT_KEYS};
 #[cfg(test)]
 use tessellate::offset_distances;
-use tessellate::{
-    Builder, LineSlice, P, Vertex, add, mag, mult, offset_distances_into, overscaling, path_ranges, perp, sub,
-    trim_path, unit,
-};
+use tessellate::{Builder, LineSlice, P, Vertex, add, mag, mult, overscaling, path_ranges, perp, sub, trim_path, unit};
 pub(super) use tessellate::{EXTRUDE_SCALE, MAX_OFFSET_MITER_LENGTH, offset_fallback, offset_near_join};
-#[cfg(test)]
-use thin::thin_points;
-use thin::{End, Join, THIN_MAX_PX, ThinLine};
 use tile::{FeaturePaints, LineScratch, LineTile, StrokeClip};
 #[cfg(test)]
 use warped::edge_anchored;
-use warped::edge_anchored_into;
 
 use super::coordinates::TilePoints;
-use super::raster::{self, Target};
-use super::{BucketFeature, Ctx, EXTENT, Subset, TileFeatures, num, subset_in_tile};
-use crate::expression::style::Paint;
+use super::raster::Target;
+use super::{BucketFeature, BucketKey, Ctx, EXTENT, Subset, TileFeatures, num, subset_in_tile};
+use crate::expression::{
+    Value,
+    style::{Layout, Paint},
+};
 use crate::mvt::GeomType;
 use crate::style::Layer;
 use std::ops::Range;
@@ -211,11 +214,12 @@ enum LineGeom {
 }
 
 /// A line layer's features in one tile (`LineBucket`).
-struct LineBucket {
+pub(super) struct LineBucket {
     features: Vec<BucketFeature>,
     geom: std::cell::RefCell<LineGeom>,
     overscaling: f64,
     bounds: [f64; 4],
+    pub(super) edits: super::patch::Edits,
 }
 
 impl super::GeometryBucket for LineBucket {
@@ -242,6 +246,42 @@ pub(super) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
         }
 }
 
+/// `line-join`, `line-cap`, `line-miter-limit` and `line-round-limit`.
+struct Joints(Value, Value, f64, f64);
+
+impl Joints {
+    const KEYS: [Layout; 4] = [Layout::LineJoin, Layout::LineCap, Layout::LineMiterLimit, Layout::LineRoundLimit];
+
+    /// The joints of all features, if they have the same.
+    fn shared(layer: &Layer, ctx: &Ctx, tile: &crate::tile::RenderTile) -> Option<Self> {
+        Self::KEYS.iter().all(|&k| layer.layout(k).is_feature_constant()).then(|| Self::new(layer, ctx, None, tile))
+    }
+
+    fn new(layer: &Layer, ctx: &Ctx, f: Option<&BucketFeature>, tile: &crate::tile::RenderTile) -> Self {
+        let [join, cap, miter, round] = Self::KEYS.map(|k| ctx.layout(layer, k, f, tile));
+        Self(join, cap, num(&miter), num(&round))
+    }
+
+    fn add_line(&self, b: &mut Builder, path: &[P], is_polygon: bool, overscaling: f64) {
+        let Self(join, cap, miter, round) = self;
+        let (join, cap) = (join.as_str().unwrap_or("miter"), cap.as_str().unwrap_or("butt"));
+        b.add_line(path, is_polygon, join, cap, *miter, *round, overscaling);
+    }
+}
+
+/// The cached bucket of a tile, with the edits since it was last used.
+fn cached_lines(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Rc<LineBucket>> {
+    let bucket = tf.cached_geometry::<LineBucket>(layer, ctx, 0.0, false)?;
+    if !bucket.edits.is_stale() {
+        return Some(bucket);
+    }
+    drop(bucket);
+    // Only buckets under this key are kept for edits.
+    let key = BucketKey::geometry(layer, ctx);
+    let bucket = tf.take_bucket::<LineBucket>(key)?.patched(layer, ctx, tf)?;
+    Some(tf.return_bucket(key, bucket))
+}
+
 impl LineBucket {
     /// Whether every line is outside an area in tile units.
     fn outside(&self, area: [f32; 4]) -> bool {
@@ -265,13 +305,7 @@ impl LineBucket {
         let LineGeom::Raw(raw) = std::mem::replace(&mut *geom, LineGeom::Raw(RawLines::default())) else {
             unreachable!();
         };
-        let l = |name| ctx.layout(layer, name, None, tile);
-        let join = l(crate::expression::style::Layout::LineJoin);
-        let cap = l(crate::expression::style::Layout::LineCap);
-        let miter = num(&l(crate::expression::style::Layout::LineMiterLimit));
-        let round = num(&l(crate::expression::style::Layout::LineRoundLimit));
-        let join_str = join.as_str().unwrap_or("miter");
-        let cap_str = cap.as_str().unwrap_or("butt");
+        let joints = Joints::new(layer, ctx, None, tile);
         let mut b = Builder::default();
         let mut lines = Vec::with_capacity(raw.lines.len());
         let mut unpacked = Vec::new();
@@ -280,7 +314,7 @@ impl LineBucket {
             let lines_start = b.line_starts.len();
             b.vertex_base = vertices_start;
             for path in raw.paths(*fl, &mut unpacked) {
-                b.add_line(path, fl.is_polygon(), join_str, cap_str, miter, round, self.overscaling);
+                joints.add_line(&mut b, path, fl.is_polygon(), self.overscaling);
             }
             if b.vertices.len() > vertices_start {
                 lines.push(FeatureLines::new(
@@ -296,42 +330,65 @@ impl LineBucket {
         *geom = LineGeom::Tessellated(TessellatedLines::from_builder(b, lines));
     }
 
+    fn empty(tile: &crate::tile::RenderTile) -> Self {
+        Self {
+            features: Vec::new(),
+            geom: std::cell::RefCell::new(LineGeom::Raw(RawLines::default())),
+            overscaling: overscaling(tile),
+            edits: super::patch::Edits::new(false),
+            bounds: super::point_bounds(std::iter::empty()),
+        }
+    }
+
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, prefer_raw: bool) -> Self {
-        let mut features = ctx.bucket_features(layer, tf, Some("line-sort-key"));
+        let selection = ctx.geometry_selection(layer, tf, "line-sort-key");
+        if selection.len() == 0 {
+            return Self::empty(&tf.tile);
+        }
+        let per_feature = selection.per_feature();
+        let selected_lines = || {
+            (0..selection.len()).filter_map(|i| {
+                let index = selection.index(i);
+                let f = &tf.layer.features[index];
+                matches!(f.ty, GeomType::LineString | GeomType::Polygon).then_some((i, index, f))
+            })
+        };
+        let mut first = None;
         let mut paths = super::BucketPaths::default();
+        let loader = super::BucketPaths::loader(ctx, tf, super::Granularity::Line);
         let overscaling = overscaling(&tf.tile);
-        let shared_layout = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
-            .iter()
-            .all(|&name| layer.layout(name).is_feature_constant());
+        let shared = Joints::shared(layer, ctx, &tf.tile);
+        let edits = super::patch::Edits::new(
+            per_feature && ctx.transform.warp().is_none() && layer.layout("line-sort-key").is_constant(),
+        );
 
         // Raw polylines avoid `Builder::add_line` and store ~10× less memory when no feature
         // carries `lineMetrics` clips (which `line-gradient` needs during tessellation).
-        let can_raw = prefer_raw
-            && shared_layout
-            && !features
-                .iter()
-                .filter(|f| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
-                .any(|f| f.feature.properties.contains_key(crate::geojson::CLIP_START));
+        let raw_count = if prefer_raw && shared.is_some() {
+            selected_lines().try_fold(0, |count, (_, _, f)| {
+                (!f.properties.contains_key(crate::geojson::CLIP_START)).then_some(count + 1)
+            })
+        } else {
+            None
+        };
 
-        if can_raw {
+        if let Some(count) = raw_count {
             let mut points = Vec::new();
-            let mut path_starts = Vec::new();
-            let mut lines = Vec::new();
+            let mut path_starts = Vec::with_capacity(count);
+            let mut lines = Vec::with_capacity(count);
             // Densifying has projected most points. Keep them for the first draw, unless a cubic
             // stood in for the projection.
             let warp = ctx.transform.warp().filter(|w| !w.is_globe() && ctx.tile_cubic(w, &tf.tile).is_none());
+            let project = warp.map(|w| Ctx::tile_projector(w, &tf.tile));
             let mut crs = super::CrsOffsets::default();
-            for (i, f) in
-                features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
-            {
+            for (i, index, f) in selected_lines() {
                 let is_polygon = f.ty == GeomType::Polygon;
                 let points_start = points.len();
                 let paths_start = path_starts.len();
-                paths.load(ctx, tf, f);
+                paths.load_with_loader(tf, index, None, &loader);
                 for (k, line) in paths.iter().enumerate() {
                     if let Some(range) = trim_path(line, is_polygon) {
-                        if let Some(warp) = warp {
-                            let project = Ctx::tile_projector(warp, &tf.tile);
+                        if let Some(project) = &project {
                             for (&q, &p) in paths.path_crs(k)[range.clone()].iter().zip(&line[range.clone()]) {
                                 crs.push(if q == super::UNPROJECTED { project(p) } else { q });
                             }
@@ -343,8 +400,9 @@ impl LineBucket {
                 }
                 if points.len() > points_start {
                     let bounds = pack_tile_bounds(points[points_start..].iter().copied());
+                    first.get_or_insert(i);
                     lines.push(FeatureLines::new(
-                        i,
+                        if per_feature { i } else { 0 },
                         is_polygon,
                         points_start..points.len(),
                         paths_start..path_starts.len(),
@@ -352,61 +410,46 @@ impl LineBucket {
                     ));
                 }
             }
-            compact_features(&mut features, &mut lines, ctx.keeps_bucket_features(layer));
+            let features = selection.finish(ctx, layer, tf, first);
             let bounds = super::point_bounds(points.iter());
             path_starts.shrink_to_fit();
             lines.shrink_to_fit();
             let raw = RawLines { points: TilePoints::new(points, warp.map(|_| crs)), path_starts, lines };
-            return Self { features, geom: std::cell::RefCell::new(LineGeom::Raw(raw)), overscaling, bounds };
+            return Self { features, geom: std::cell::RefCell::new(LineGeom::Raw(raw)), overscaling, bounds, edits };
         }
 
-        let layout = |f| {
-            let l = |name| ctx.layout(layer, name, f, &tf.tile);
-            (
-                l(crate::expression::style::Layout::LineJoin),
-                l(crate::expression::style::Layout::LineCap),
-                num(&l(crate::expression::style::Layout::LineMiterLimit)),
-                num(&l(crate::expression::style::Layout::LineRoundLimit)),
-            )
-        };
-        let shared = shared_layout.then(|| layout(None));
         let mut b = Builder::default();
         let mut lines = Vec::new();
-        for (i, f) in
-            features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
-        {
-            let props = &f.feature.properties;
+        for (i, index, f) in selected_lines() {
+            let props = &f.properties;
             b.clip = match (props.get(crate::geojson::CLIP_START), props.get(crate::geojson::CLIP_END)) {
                 (Some(s), Some(e)) => Some((num(&s.to_value()), num(&e.to_value()))),
                 _ => None,
             };
+            b.line_length = f.geometry.line_length();
             let local;
-            let (join, cap, miter, round) = match &shared {
-                Some(values) => values,
+            let joints = match &shared {
+                Some(joints) => joints,
                 None => {
-                    local = layout(Some(f));
+                    let super::bucket::GeometrySelection::Prepared { features, .. } = &selection else {
+                        unreachable!("feature-dependent line layout requires prepared features");
+                    };
+                    local = Joints::new(layer, ctx, Some(&features[i]), &tf.tile);
                     &local
                 }
             };
             let vertices_start = b.vertices.len();
             let lines_start = b.line_starts.len();
             b.vertex_base = vertices_start;
-            paths.load(ctx, tf, f);
+            paths.load_with_loader(tf, index, None, &loader);
             for line in paths.iter() {
-                b.add_line(
-                    line,
-                    f.ty == GeomType::Polygon,
-                    join.as_str().unwrap_or("miter"),
-                    cap.as_str().unwrap_or("butt"),
-                    *miter,
-                    *round,
-                    overscaling,
-                );
+                joints.add_line(&mut b, line, f.ty == GeomType::Polygon, overscaling);
             }
             if b.vertices.len() > vertices_start {
                 let bounds = pack_tile_bounds(b.vertices[vertices_start..].iter().map(|v| v.pos));
+                first.get_or_insert(i);
                 lines.push(FeatureLines::new(
-                    i,
+                    if per_feature { i } else { 0 },
                     f.ty == GeomType::Polygon,
                     vertices_start..b.vertices.len(),
                     lines_start..b.line_starts.len(),
@@ -414,12 +457,13 @@ impl LineBucket {
                 ));
             }
         }
-        compact_features(&mut features, &mut lines, ctx.keeps_bucket_features(layer));
+        let features = selection.finish(ctx, layer, tf, first);
         Self {
             features,
             bounds: super::point_bounds(b.vertices.iter().map(|v| &v.pos)),
             geom: std::cell::RefCell::new(LineGeom::Tessellated(TessellatedLines::from_builder(b, lines))),
             overscaling,
+            edits,
         }
     }
 }
@@ -600,21 +644,6 @@ impl LineBucket {
     }
 }
 
-// Feature-independent paint reads only one feature for the whole layout group.
-fn compact_features(features: &mut Vec<BucketFeature>, lines: &mut [FeatureLines], keep_all: bool) {
-    if lines.is_empty() {
-        features.clear();
-    } else if !keep_all {
-        let first = lines[0];
-        features.swap(0, first.feature_index());
-        features.truncate(1);
-        for fl in lines {
-            fl.feature &= POLYGON_FLAG;
-        }
-    }
-    features.shrink_to_fit();
-}
-
 impl LineGeom {
     fn lines(&self) -> &[FeatureLines] {
         match self {
@@ -660,12 +689,12 @@ pub(super) fn query_line(
         if tile_clip[0] >= tile_clip[2] || tile_clip[1] >= tile_clip[3] {
             continue;
         }
-        let cached = tf.cached_geometry::<LineBucket>(layer, ctx, 0.0, false);
+        let cached = cached_lines(layer, ctx, tf);
         if cached.as_deref().is_some_and(LineBucket::is_empty) {
             continue;
         }
         if cached.is_none() && ctx.known_empty(layer, tf.tile) {
-            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, true));
+            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::empty(&tf.tile));
             continue;
         }
         let bucket = match cached {
@@ -708,21 +737,21 @@ pub fn draw_line(
     for tf in tiles {
         let (clip, mask) = match tf.mask.rectangle_clip(target.clip) {
             Some(clip) => (clip, None),
-            None => (target.clip, Some(tf.mask)),
+            None => (tf.mask.bounding_clip(target.clip), Some(tf.mask)),
         };
         if clip[0] >= clip[2] || clip[1] >= clip[3] {
             continue;
         }
         // An empty layout stays empty until its bucket is invalidated. Skip
         // translation, paint, dash textures and thin-line setup on that tile.
-        let cached = tf.cached_geometry::<LineBucket>(layer, ctx, 0.0, false);
+        let cached = cached_lines(layer, ctx, tf);
         if cached.as_deref().is_some_and(LineBucket::is_empty) {
             continue;
         }
         // The group's filter pass may already show that no feature matches. Do not start one here:
         // a transparent layer below never needs it.
         if cached.is_none() && ctx.known_empty(layer, tf.tile) {
-            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, true));
+            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::empty(&tf.tile));
             continue;
         }
         let shared = if style.shared_paint { style.paint(None, &tf.tile) } else { None };
@@ -778,17 +807,26 @@ pub fn draw_line(
         }
         let Some(from) = tile.draw_raw(target, &bucket, &mut paints, &mut dashes, &mut scratch) else { continue };
         bucket.ensure_tessellated(layer, ctx, &tf.tile);
-        let gradient_width = |tess: &TessellatedLines| {
-            if !layer.paint(Paint::LineGradient).is_step() {
-                return 256;
-            }
-            let z = tf.tile.canonical.z;
-            let overzoom = if z == source_maxzoom { 2f64.powf(map_max_zoom - z as f64).ceil() } else { 1.0 };
-            let coverage = tess.max_line_length / EXTENT * 1024.0 * overzoom;
-            (coverage.max(1.0) as u64).next_power_of_two().clamp(256, MAX_TEXTURE_SIZE) as usize
-        };
+        let gradient_width =
+            |tess: &TessellatedLines| gradient_width(layer, &tf.tile, tess, (source_maxzoom, map_max_zoom));
         draw_tessellated(target, &style, &tile, &bucket, from, &mut paints, gradient_width, &mut dashes, &mut scratch);
     }
+}
+
+/// How many colors a row of a gradient has. `max_zooms` are those of the source and of the map.
+fn gradient_width(
+    layer: &Layer,
+    tile: &crate::tile::RenderTile,
+    tess: &TessellatedLines,
+    (source, map): (u8, f64),
+) -> usize {
+    if !layer.paint(Paint::LineGradient).is_step() {
+        return 256;
+    }
+    let z = tile.canonical.z;
+    let overzoom = if z == source { 2f64.powf(map - z as f64).ceil() } else { 1.0 };
+    let coverage = tess.max_line_length / EXTENT * 1024.0 * overzoom;
+    (coverage.max(1.0) as u64).next_power_of_two().clamp(256, MAX_TEXTURE_SIZE) as usize
 }
 
 /// Draw the features of a tessellated bucket, starting with `from`.
@@ -808,15 +846,8 @@ fn draw_tessellated(
     let tf = tile.tf;
     let geom = &*bucket.geom.borrow();
     let LineGeom::Tessellated(tess) = geom else { unreachable!() };
-    let strip = StripPaint {
-        style,
-        tile,
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        line_mask: solid_line_mask(tf.mask, target.clip),
-        tileratio: 512.0 * 2f64.powf(style.floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT,
-        gradient: style.has_gradient.then(|| Gradient::new(layer, ctx, &tess.clips, gradient_width(tess))),
-    };
-    let to_world = ctx.tile_to_world(&tf.tile);
+    let gradient = style.has_gradient.then(|| Gradient::new(layer, ctx, &tess.clips, gradient_width(tess)));
+    let strips = StripPainter::new(style, tile, target.clip, ctx.tile_to_world(&tf.tile), gradient);
     let rotations = std::cell::LazyCell::new(|| ctx.rotations(&tf.tile));
     let warped = tile.warped.as_ref();
     let crs = warped.filter(|w| tile.quad.is_none() && w.cacheable).map(|w| tess.crs_points(|p| w.to_crs(p)));
@@ -826,7 +857,7 @@ fn draw_tessellated(
         let dash = tile.dash.unwrap_or_else(|| style.dash(dashes, Some(f), &tf.tile)).map(|i| dashes[i].texture());
         match dash {
             None => {
-                if let Some(layout) = tile.thin_layout
+                if let Some(layout) = tile.feature_layout(style, f)
                     && let Some(painter) = style.thin_painter(values, layout, true, &tf.tile, tile.clip)
                 {
                     tile.draw_thin(&painter, target, geom, i, scratch);
@@ -836,7 +867,7 @@ fn draw_tessellated(
             Some(texture) => {
                 if let Some(affine) = tile.affine
                     && values.width * dpr <= 3.0
-                    && let layout = tile.thin_layout.unwrap_or_else(|| style.thin_layout(Some(f), &tf.tile))
+                    && let Some(layout) = tile.feature_layout(style, f)
                     && layout.cap != super::line_segment::Cap::Square
                     && let Some(painter) = style.thin_painter(values, layout, false, &tf.tile, tile.clip)
                 {
@@ -846,566 +877,45 @@ fn draw_tessellated(
                     let dash = (!texture.is_solid(gamma, width as f32)).then_some(super::line_segment::DashPaint {
                         texture,
                         gamma: gamma / width as f32,
-                        scale: strip.tileratio / texture.length / width,
+                        scale: strips.tileratio / texture.length / width,
                     });
                     tile.draw_thin_strip(&painter, target, affine, tess, fl, dash, &mut scratch.segments);
                     continue;
                 }
             }
         }
-        draw_feature(
-            target,
-            &mut scratch.vertices,
-            &strip,
-            f,
-            values,
-            dash,
-            tess.slice(fl),
-            &to_world,
-            warped.map(|_| rotations.as_ref()),
-            crs.map(|c| c.points.iter(c.starts[i] as usize..c.points.len())),
-        );
+        let warped =
+            warped.map(|_| (rotations.as_ref(), crs.map(|c| c.points.iter(c.starts[i] as usize..c.points.len()))));
+        strips.draw(target, &mut scratch.vertices, f, values, dash, tess.slice(fl), warped);
     }
-}
-
-// Triangle setup already restricts every span to the target clip. Only a
-// rectangle covering that whole clip can skip the per-row tile mask test.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-fn solid_line_mask(mask: &raster::Mask, clip: [usize; 4]) -> Option<&raster::Mask> {
-    (mask.rectangle_clip(clip) != Some(clip)).then_some(mask)
 }
 
 const MAX_TEXTURE_SIZE: u64 = 16384;
 
-/// Buffers reused across the tessellated features of one layer.
-#[derive(Default)]
-struct VertexScratch {
-    screen: Vec<P>,
-    extruded_x: Vec<f32>,
-    // Tile position, projected position and distance along the projected line in device pixels.
-    points: Vec<(P, P, f64)>,
-    starts: Vec<usize>,
-    point_of: Vec<u32>,
-    broken: Vec<bool>,
-    turns: Vec<(f64, f64)>,
-    thin_pts: Vec<(P, f64, f64)>,
-    thin_paths: Vec<(usize, usize)>,
-    thin_ends: Vec<End>,
-    along: Vec<f64>,
-    along_anchors: Vec<f64>,
-    dash_shift: Vec<f64>,
-}
-
-/// The rotation (sin, cos) from tile to screen of a line at each of its `points` (tile and projected
-/// position). It follows the line itself: a projection that is not conformal turns every direction
-/// differently, and a line widened along the turned tile normal would be too thin.
-fn line_rotations(points: &[(P, P, f64)], fallback: &super::RotationGrid, out: &mut Vec<(f64, f64)>) {
-    // The directions of the segment from `a` to `b` in both spaces.
-    let step = |a: &(P, P, f64), b: &(P, P, f64)| {
-        let unit = |a: P, b: P| {
-            let d = [b[0] - a[0], b[1] - a[1]];
-            let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
-            (l > 0.0 && l.is_finite()).then(|| [d[0] / l, d[1] / l])
-        };
-        unit(a.0, b.0).zip(unit(a.1, b.1))
-    };
-    let segments = points.len().saturating_sub(1);
-    let closed = segments > 1 && points[0].0 == points[segments].0;
-    out.clear();
-    let mut before = if closed { step(&points[segments - 1], &points[segments]) } else { None };
-    for (i, p) in points.iter().enumerate() {
-        let after = match points.get(i + 1) {
-            Some(q) => step(p, q),
-            None if closed => step(&points[0], &points[1]),
-            None => None,
-        };
-        // Between both segments at a join, unless it turns back.
-        let both = before
-            .zip(after)
-            .map(|((t0, s0), (t1, s1))| ([t0[0] + t1[0], t0[1] + t1[1]], [s0[0] + s1[0], s0[1] + s1[1]]));
-        let long = |v: P| v[0] * v[0] + v[1] * v[1] > 0.01;
-        out.push(match both.filter(|&(t, s)| long(t) && long(s)).or(after).or(before) {
-            Some((t, s)) => {
-                let (sin, cos) = (t[0] * s[1] - t[1] * s[0], t[0] * s[0] + t[1] * s[1]);
-                let l = (sin * sin + cos * cos).sqrt();
-                (sin / l, cos / l)
-            }
-            None => fallback.at(p.0),
-        });
-        before = after;
-    }
-}
-
-/// What the triangle strips of a tile share.
-struct StripPaint<'a> {
-    style: &'a LineStyle<'a>,
-    tile: &'a LineTile<'a>,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    line_mask: Option<&'a raster::Mask>,
-    /// Pixels at the integer zoom per tile unit.
-    tileratio: f64,
-    gradient: Option<Gradient>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_feature(
-    target: &mut Target,
-    scratch: &mut VertexScratch,
-    strip: &StripPaint,
-    f: &BucketFeature,
-    paint: LinePaint,
-    dash: Option<&Dash>,
-    b: LineSlice<'_>,
-    to_world: &impl Fn(P) -> P,
-    rotations: Option<&super::RotationGrid>,
-    crs: Option<impl Iterator<Item = P>>,
-) {
-    let StripPaint { style, tile, tileratio, .. } = *strip;
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let line_mask = strip.line_mask;
-    let gradient = strip.gradient.as_ref();
-    let LineStyle { layer, ctx, dpr, floor_zoom, .. } = *style;
-    let LineTile { tf, tr, .. } = *tile;
-    let LinePaint { opacity, width, gap, offset, blur, c } = paint;
-    let pattern = if style.has_pattern {
-        let img = match style.const_pattern {
-            Some(img) => img,
-            None => {
-                let prop = layer.paint(crate::expression::style::Paint::LinePattern);
-                let v = ctx.eval_paint(layer, prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64);
-                super::pattern::image_name(&v).and_then(|n| ctx.images.get(n))
-            }
-        };
-        match img {
-            Some(img) => Some(img),
-            None => return,
-        }
-    } else {
-        None
-    };
-    // Vertex shader.
-    let aa = 1.0 / dpr / 2.0;
-    let gapwidth = gap / 2.0;
-    let halfwidth = width / 2.0;
-    let offset = -offset;
-    let inset = gapwidth + if gapwidth > 0.0 { aa } else { 0.0 };
-    let outset =
-        gapwidth + halfwidth * if gapwidth > 0.0 { 2.0 } else { 1.0 } + if halfwidth == 0.0 { 0.0 } else { aa };
-    let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
-    let world_range = ctx.transform.warp().and_then(|w| w.world_range(&tf.tile));
-    let clip_antimeridian = world_range.is_some();
-    let [world_lo, world_hi] = world_range.unwrap_or_default().map(|x| x as f32);
-    // Choose the vertex loop once per line so the Mercator path has no
-    // projected-distance bookkeeping or per-vertex rotation lookup.
-    let extrude = |v: &Vertex| {
-        let normal_y = if v.up { 1.0 } else { -1.0 };
-        let w = to_world(v.pos);
-        let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
-        let [nx, ny] = v.offset.map(|o| o as f64 / EXTRUDE_SCALE);
-        let ox = offset * nx * normal_y + outset * ex;
-        let oy = offset * ny * normal_y + outset * ey;
-        (w, ox, oy)
-    };
-    let blur2 = (blur + 1.0 / dpr) as f32;
-    let (outset_f, inset_f) = (outset as f32, inset as f32);
-    // Dash texture x per vertex: distance in pixels at the integer tile zoom, in dash periods.
-    let floorwidth = if dash.is_none() && pattern.is_none() { width } else { style.dash_width(f, &tf.tile, width) };
-    let (sdfgamma, scale_x) = match (&dash, pattern) {
-        // The gradient variant of the shader omits the device pixel ratio.
-        (Some(d), _) => {
-            ((if gradient.is_some() { 1.0 } else { 1.0 / dpr } / d.length) as f32, tileratio / d.length / floorwidth)
-        }
-        // Pattern: x = linesofar / pattern_size.x * aspect (in pattern repeats).
-        (None, Some(img)) => {
-            let ds = super::pattern::display_size(img);
-            let pattern_size_x = ds[0] as f64 / tileratio;
-            let aspect = ds[1] as f64 / floorwidth;
-            (0.0, aspect / pattern_size_x)
-        }
-        (None, None) => (0.0, 0.0),
-    };
-    let floorwidth_f = floorwidth as f32;
-    let dash = dash.filter(|d| !d.is_solid(sdfgamma, floorwidth_f));
-    // Thin Mercator lines: shade each segment from the distance to its centre line instead of
-    // rasterizing the extruded strip triangle by triangle.
-    let radius = outset * ctx.transform.pixel_ratio;
-    if !target.counting_fragments()
-        && radius > 0.0
-        && radius <= THIN_MAX_PX
-        && rotations.is_none()
-        && globe_warp.is_none()
-        && ctx.transform.warp().is_none()
-        && pattern.is_none()
-        && gradient.is_none()
-        && offset == 0.0
-        && gapwidth == 0.0
-    {
-        let thin_opts = if let Some(layout) = tile.thin_layout {
-            let cap_round = match layout.cap {
-                super::line_segment::Cap::Butt => Some(false),
-                super::line_segment::Cap::Round => Some(true),
-                super::line_segment::Cap::Square => None,
-            };
-            cap_round.map(|cap_round| {
-                let join = match layout.join {
-                    super::line_segment::Join::Round => Join::Round(layout.round_limit),
-                    super::line_segment::Join::Bevel => Join::Miter(1.05),
-                    super::line_segment::Join::Miter => Join::Miter(layout.miter_limit),
-                };
-                (cap_round, join)
-            })
-        } else {
-            let l = |name| ctx.layout(layer, name, Some(f), &tf.tile);
-            let cap_round = match l(crate::expression::style::Layout::LineCap).as_str() {
-                Some("butt") | None => Some(false),
-                Some("round") => Some(true),
-                _ => None,
-            };
-            cap_round.map(|cap_round| {
-                let join = match l(crate::expression::style::Layout::LineJoin).as_str() {
-                    Some("round") => Join::Round(num(&l(crate::expression::style::Layout::LineRoundLimit))),
-                    Some("bevel") => Join::Miter(1.05),
-                    _ => Join::Miter(num(&l(crate::expression::style::Layout::LineMiterLimit))),
-                };
-                (cap_round, join)
-            })
-        };
-        if let Some((cap_round, join)) = thin_opts {
-            let thin = ThinLine {
-                outset,
-                inset,
-                blur2,
-                c,
-                cap_round,
-                polygon: f.ty == GeomType::Polygon,
-                join,
-                dash: dash.map(|d| (d, sdfgamma, floorwidth_f, scale_x)),
-            };
-            if thin.draw(
-                target,
-                tf.mask,
-                ctx,
-                b,
-                to_world,
-                tr,
-                &mut scratch.thin_pts,
-                &mut scratch.thin_paths,
-                &mut scratch.thin_ends,
-            ) {
-                return;
-            }
-        }
-    }
-    let near_tile = |p: [f64; 2]| {
-        (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[0])
-            && (-super::SMOOTH_BUFFER..=EXTENT + super::SMOOTH_BUFFER).contains(&p[1])
-    };
-    let all_near = rotations.is_some() && tile.smooth && b.vertices.iter().all(|v| near_tile(v.pos));
-    let needs_along = rotations.is_some() && scale_x != 0.0;
-    let needs_broken = rotations.is_some() && !all_near;
-    let VertexScratch {
-        screen,
-        extruded_x,
-        points,
-        starts,
-        point_of,
-        broken,
-        turns,
-        along,
-        along_anchors,
-        dash_shift,
-        ..
-    } = scratch;
-    screen.clear();
-    if clip_antimeridian && globe_warp.is_none() {
-        let tile_px = ctx.tile_px(&tf.tile);
-        extruded_x.clear();
-        extruded_x.extend(b.vertices.iter().map(|v| (v.pos[0] + (extrude(v).1 + tr[0]) * EXTENT / tile_px) as f32));
-    }
-    if let Some(rotations) = rotations {
-        let mut crs = crs.zip(ctx.transform.warp()).map(|(points, warp)| (points, warp, None));
-        let mut project_pt = |pos: [f64; 2], w: [f64; 2]| {
-            if let Some((points, warp, last)) = &mut crs {
-                // Paths can meet at one point, which `CrsPoints` has once.
-                return match last {
-                    Some((p, s)) if *p == pos => *s,
-                    _ => {
-                        let s = warp.crs_to_screen(points.next().expect("a CRS point for each vertex"));
-                        *last = Some((pos, s));
-                        s
-                    }
-                };
-            }
-            match tile.quad {
-                Some(q) if near_tile(pos) => q.eval(pos),
-                _ => ctx.transform.world_to_screen(w),
-            }
-        };
-        // Track projected distance for dashes and patterns. Adjacent paths can share an endpoint.
-        points.clear();
-        starts.clear();
-        point_of.clear();
-        screen.reserve(b.vertices.len());
-        point_of.reserve(b.vertices.len());
-        for path in b.paths() {
-            let start = points.len();
-            starts.push(start);
-            for v in path {
-                match points[start..].last() {
-                    Some(&(p, ..)) if p == v.pos => {}
-                    last => {
-                        let c = project_pt(v.pos, extrude(v).0);
-                        let d = last.map_or(0.0, |&(_, prev, d)| {
-                            // Steps to or from a point off the map (not drawn) add nothing.
-                            let step = ((c[0] - prev[0]).powi(2) + (c[1] - prev[1]).powi(2)).sqrt();
-                            d + if step.is_finite() { step } else { 0.0 }
-                        });
-                        points.push((v.pos, c, d));
-                    }
-                }
-                point_of.push(points.len() as u32 - 1);
-            }
-            line_rotations(&points[start..], rotations, turns);
-            let mut shift = None;
-            for (v, &i) in path.iter().zip(&point_of[screen.len()..]) {
-                let (pos, c, _) = points[i as usize];
-                let (sin, cos) = turns[i as usize - start];
-                let (_, ox, oy) = extrude(v);
-                let [tx, ty] = match shift {
-                    Some((at, t)) if at == i => t,
-                    _ => {
-                        let t = if tr == [0.0, 0.0] {
-                            tr
-                        } else {
-                            let (sin, cos) = rotations.at(pos);
-                            [tr[0] * cos - tr[1] * sin, tr[0] * sin + tr[1] * cos]
-                        };
-                        shift = Some((i, t));
-                        t
-                    }
-                };
-                screen.push([c[0] + (ox * cos - oy * sin + tx) * dpr, c[1] + (ox * sin + oy * cos + ty) * dpr]);
-            }
-        }
-    } else if let Some(warp) = globe_warp {
-        // Globe: extrude in world space scaled by `projectLineThickness(tileY)` and project onto
-        // the sphere, matching MapLibre GL JS `line.vertex.glsl`.
-        let g = warp.globeness();
-        let planet_scale = warp.planet_scale();
-        let ws = ctx.transform.world_size;
-        let tile_px = ctx.tile_px(&tf.tile);
-        if clip_antimeridian {
-            extruded_x.clear();
-            extruded_x.reserve(b.vertices.len());
-        }
-        let cos_lut = super::dem::mercator_cos_lat_lut();
-        screen.extend(b.vertices.iter().map(|v| {
-            let (w, ox, oy) = extrude(v);
-            let my = (w[1] / ws).clamp(0.0, 1.0);
-            let cos_lat = super::dem::mercator_cos_lat_with(cos_lut, my) as f64;
-            let adj = (1.0 - g) + g * (planet_scale / cos_lat.max(1e-6));
-            let dx = ox * adj + tr[0];
-            let dy = oy * adj + tr[1];
-            if clip_antimeridian {
-                extruded_x.push((v.pos[0] + dx * super::EXTENT / tile_px) as f32);
-            }
-            [w[0] + dx, w[1] + dy]
-        }));
-        ctx.transform.world_to_screen_batch(screen);
-    } else {
-        screen.extend(b.vertices.iter().map(|v| {
-            let (w, ox, oy) = extrude(v);
-            ctx.transform.world_to_screen([w[0] + ox + tr[0], w[1] + oy + tr[1]])
-        }));
-    }
-    // In Mercator the extruded, translated vertices bound the whole strip.
-    // Keep the existing smooth-tile restriction for projected views.
-    if (!ctx.transform.is_projected() || all_near)
-        && super::outside_clip_padded(screen, target.clip, 1.0 + blur2 as f64)
-    {
-        return;
-    }
-    // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
-    let has_along = needs_along;
-    if has_along {
-        edge_anchored_into(
-            points,
-            starts,
-            scale_x / tileratio / dpr / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)),
-            along,
-            along_anchors,
-        );
-    }
-    // Dashes are measured along the offset line, longer or shorter than the line at its turns
-    // (`a_offset_distance`): the dash texture x to subtract per vertex. `offset / u_ratio` is the
-    // offset in tile units; projected, it is the offset in pixels of the integer zoom.
-    let has_dash_shift = dash.is_some() && offset != 0.0;
-    if has_dash_shift {
-        let k = if has_along {
-            offset / tileratio / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)) * scale_x
-        } else {
-            // GL JS scales tileSize by the overscale factor, so u_ratio
-            // uses the canonical tile width in screen pixels.
-            offset * EXTENT / ctx.tile_px(&tf.tile) * scale_x
-        };
-        offset_distances_into(b, !has_along, k, dash_shift);
-    }
-    let opacity_f = opacity as f32;
-    // Projected: segments across a singularity of the projection are left out (see `bent`).
-    broken.clear();
-    if needs_broken {
-        broken.extend(points.windows(2).map(|w| {
-            super::bent(|q| ctx.transform.world_to_screen(to_world(q)), w[0].0, w[1].0, w[0].1, w[1].1, super::BENT_MIN)
-        }));
-    }
-    // Solid lines use a SIMD kernel, for single triangles and for pairs making up a quad.
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let solid = (dash.is_none() && pattern.is_none() && gradient.is_none())
-        .then(|| super::x4::Line::new(c, outset_f, inset_f, blur2));
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let scalar = |v: &[f32; 2]| super::x4::Line::shade_scalar(c, outset_f, inset_f, blur2, v);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let draw_tri = |target: &mut raster::Target, l4: &super::x4::Line, tri, vary| {
-        super::x4::triangle(target, line_mask, tri, vary, &mut { scalar }, &mut |v, k| l4.shade(v, k));
-    };
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let draw_quad = |target: &mut raster::Target, l4: &super::x4::Line, q, a, b| {
-        super::x4::quad(target, line_mask, q, a, b, &mut { scalar }, &mut |v, k| l4.shade(v, k));
-    };
-    #[cfg(any(
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
-    ))]
-    let solid = if dash.is_none() && pattern.is_none() && gradient.is_none() {
-        super::kernel::LineParams::new(c, outset_f, inset_f, blur2)
-    } else {
-        None
-    };
-    #[cfg(any(
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
-    ))]
-    let draw_tri = |target: &mut raster::Target, lp: &super::kernel::LineParams, tri, vary| {
-        super::kernel::triangle_line(target, Some(tf.mask), tri, vary, lp);
-    };
-    #[cfg(any(
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
-    ))]
-    let draw_quad = |target: &mut raster::Target, lp: &super::kernel::LineParams, q, a, b| {
-        super::kernel::quad_line(target, Some(tf.mask), q, a, b, lp);
-    };
-    // A solid triangle waiting for the next one, to be drawn together as a quad if they make one.
-    #[cfg(any(
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    ))]
-    let mut pending: Option<([usize; 3], [[f64; 2]; 3], [[f32; 2]; 3])> = None;
-    #[cfg(any(
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    ))]
-    let flush = |target: &mut raster::Target, pending: &mut Option<([usize; 3], [[f64; 2]; 3], [[f32; 2]; 3])>| {
-        if let Some((_, tri, vary)) = pending.take()
-            && let Some(s) = &solid
-        {
-            draw_tri(target, s, tri, vary);
-        }
-    };
-    for t in b.triangles() {
-        if !broken.is_empty() {
-            let k = t.map(|i| point_of[i] as usize);
-            let (lo, hi) = (k.iter().min().unwrap(), k.iter().max().unwrap());
-            if hi > lo && broken[*lo] {
-                continue;
-            }
-        }
-        let tri = [screen[t[0]], screen[t[1]], screen[t[2]]];
-        #[cfg(feature = "render-tests")]
-        if target.counting_fragments() {
-            target.count_triangle(tf.mask, tri);
-            continue;
-        }
-        if globe_warp.is_some() && !tri.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
-            continue;
-        }
-        let tx = if clip_antimeridian { t.map(|i| extruded_x[i]) } else { [0.0; 3] };
-        let straddles_x = if clip_antimeridian {
-            if tx.iter().all(|&x| x < world_lo) || tx.iter().all(|&x| x > world_hi) {
-                continue;
-            }
-            tx.iter().any(|&x| !(world_lo..=world_hi).contains(&x))
-        } else {
-            false
-        };
-        // All three vertices of a triangle share the split row.
-        let split = b.vertices[t[0]].split as usize;
-        let mut shade = |v: &[f32; 5]| {
-            if straddles_x && !(world_lo..=world_hi).contains(&v[4]) {
-                return None;
-            }
-            let d = (v[0] * v[0] + v[1] * v[1]).sqrt() * outset_f;
-            let mut alpha = ((d - (inset_f - blur2)).min(outset_f - d) / blur2).clamp(0.0, 1.0);
-            if let Some(dash) = &dash {
-                alpha *= dash.coverage(v[2], v[1], sdfgamma / floorwidth_f);
-            }
-            if let Some(img) = pattern {
-                let x = v[2] - v[2].floor();
-                let color = super::pattern::sample_line(img, x, 0.5 * v[1] + 0.5);
-                return Some(color.map(|k| k * alpha * opacity_f));
-            }
-            match gradient {
-                Some(g) => Some(g.sample(v[3], split).map(|k| k * alpha * opacity_f)),
-                None => Some(c.map(|k| k * alpha)),
-            }
-        };
-        let vary = [0, 1, 2].map(|k| {
-            let i = t[k];
-            let v = &b.vertices[i];
-            let x = if has_along { along[point_of[i] as usize] } else { v.linesofar * scale_x }
-                - if has_dash_shift { dash_shift[i] } else { 0.0 };
-            [if v.round { 1.0 } else { 0.0 }, if v.up { 1.0 } else { -1.0 }, x as f32, v.uv_x, tx[k]]
-        });
-        #[cfg(any(
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        ))]
-        if !straddles_x && let Some(s) = &solid {
-            // Only (round, up) are read: the other varyings are left out.
-            let vary = vary.map(|v| [v[0], v[1]]);
-            if let Some((pt, ptri, pvary)) = pending
-                && let Some(q) = raster::convex_quad(pt, t, screen)
-            {
-                pending = None;
-                draw_quad(target, s, q, (ptri, pvary), (tri, vary));
-                continue;
-            }
-            flush(target, &mut pending);
-            pending = Some((t, tri, vary));
-            continue;
-        }
-        #[cfg(any(
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        ))]
-        flush(target, &mut pending);
-        raster::triangle(target, Some(tf.mask), tri, vary, &mut shade);
-    }
-    #[cfg(any(
-        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    ))]
-    flush(target, &mut pending);
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::raster;
     use super::*;
+
+    #[test]
+    fn strokes_too_large_to_shade_leave_the_background() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+        for paint in [
+            json!({"line-width": 1e39}),
+            json!({"line-width": 1e100}),
+            json!({"line-width": 1e100, "line-dasharray": [2, 1]}),
+            json!({"line-gap-width": 1e100}),
+            json!({"line-blur": 1e100}),
+        ] {
+            let style = json!({"version":8,
+                "sources":{"s":{"type":"geojson","data":{"type":"LineString","coordinates":[[-20,0],[20,0]]}}},
+                "layers":[{"id":"bg","type":"background","paint":{"background-color":"white"}},
+                    {"id":"line","type":"line","source":"s","layout":{"line-cap":"square"},"paint":paint}]});
+            let pixels = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 32)).unwrap().render().unwrap();
+            assert!(pixels.iter().all(|&channel| channel == 255), "{paint}");
+        }
+    }
 
     #[test]
     fn long_dash_restarts_at_a_straight_vertex() {
@@ -1504,105 +1014,43 @@ mod tests {
     }
 
     #[test]
-    fn thin_points_keep_restarted_line_distances() {
-        // Past half of `MAX_LINE_DISTANCE` the builder restarts `linesofar` at the next point
-        // with another vertex pair there (here the extra point before the sharp corner); the
-        // segment after it must start from zero.
-        let mut b = Builder::default();
-        b.add_line(&[[0.0, 0.0], [20000.0, 0.0], [20000.0, 100.0]], false, "miter", "butt", 2.0, 1.05, 1.0);
-        let (pts, paths) = thin_points(b.as_slice(), |p| p).unwrap();
-        assert_eq!(paths, [(0, pts.len())]);
-        // The restart: the point is reached past half the limit and left from zero.
-        assert!(pts.iter().any(|p| p.1 > 16000.0 && p.2 == 0.0), "{pts:?}");
-        // Every segment runs forward from the distance it leaves its start with.
-        assert!(pts.windows(2).all(|w| w[1].1 > w[0].2), "{pts:?}");
-    }
-
-    #[test]
-    fn thin_solid_spans_match_per_pixel_depth_path() {
-        let mask = raster::Mask::from_quad(64, 32, [[3., 2.], [58., 2.], [58., 30.], [3., 30.]]);
-        let background = [22, 91, 45, 128];
-        for c in [[0.25, 0.5, 0.75, 1.], [0.15, 0.24, 0.06, 0.35]] {
-            for blur2 in [1., 1.3, 2.25] {
-                let line = ThinLine {
-                    outset: 2.,
-                    inset: 0.,
-                    blur2,
-                    c,
-                    cap_round: false,
-                    polygon: false,
-                    join: Join::Miter(5.),
-                    dash: None,
-                };
-                let draw = |cull| {
-                    let mut t = Target::cleared(64, 32, background);
-                    // A depth test that always passes forces the general pixel loop.
-                    t.cull = cull;
-                    t.occ = vec![0; t.px.len()];
-                    for (a, b) in [([-5., 8.5], [70., 8.5]), ([61., 11.5], [0., 24.25]), ([26.75, -3.], [28.5, 35.])] {
-                        line.segment(&mut t, &mask, a, b, 0., 1., [End::Butt; 2], 1., 2., raster::opaque_pixel(c));
-                    }
-                    t.px
-                };
-                let pixels = draw(false);
-                assert!(pixels.iter().any(|&px| px != background));
-                assert_eq!(pixels, draw(true));
-            }
-        }
-    }
-
-    #[test]
-    fn thin_segments_beside_a_tile_only_lose_pixels_outside_it() {
-        let background = [22, 91, 45, 128];
-        let quad = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-        let whole = raster::Mask::from_quad(48, 40, quad(0., 0., 48., 40.));
-        let tile = raster::Mask::from_quad(48, 40, quad(13., 11., 34., 29.));
-        assert_eq!(tile.outer_bounds(), [13, 11, 34, 29]);
-        let line = ThinLine {
-            outset: 2.,
-            inset: 0.,
-            blur2: 1.,
-            c: [0.15, 0.24, 0.06, 0.35],
-            cap_round: false,
-            polygon: false,
-            join: Join::Miter(5.),
-            dash: None,
-        };
-        let draw = |mask, a, b, end| {
-            let mut t = Target::cleared(48, 40, background);
-            line.segment(&mut t, mask, a, b, 0., 1., [end; 2], 1., 2., None);
-            t.px
-        };
-        let mut touched = 0;
-        for end in [End::Butt, End::RoundCap] {
-            for i in 0..240 {
-                // Slide segments of several slopes across every edge in quarter pixels.
-                let s = i as f64 * 0.25 - 6.;
-                for d in [[0., 9.], [9., 0.], [7., 5.], [-6., 8.], [9., 0.01]] {
-                    for a in [[s, 15.], [20., s]] {
-                        let b = [a[0] + d[0], a[1] + d[1]];
-                        let (full, clipped) = (draw(&whole, a, b, end), draw(&tile, a, b, end));
-                        for (k, (&f, &c)) in full.iter().zip(&clipped).enumerate() {
-                            let inside = tile.get(k % 48, k / 48);
-                            assert_eq!(c, if inside { f } else { background }, "{a:?} {b:?} at {k}");
-                            touched += usize::from(c != background);
-                        }
-                    }
-                }
-            }
-        }
-        assert!(touched > 0);
-    }
-
-    #[test]
-    fn thin_miter_tips_reach_past_a_large_miter_limit() {
+    fn joins_that_vary_by_feature_match_separate_layers() {
+        use crate::{Renderer, View};
         use serde_json::json;
-        // A hairpin opening to the left: its miter tip points right along y = 64, about ten
-        // half widths past the join at (64, 64).
-        let geometry = json!({"type":"LineString","coordinates":[[-20, 2], [0, 0], [-20, -2]]});
-        let a = thin_line_alpha(geometry, json!({"line-join":"miter","line-miter-limit":20}));
-        let reach = (64..128).take_while(|&x| a[63 * 128 + x] > 0 || a[64 * 128 + x] > 0).count();
-        assert!(reach >= 8, "miter tip covers only {reach} px");
+        // Each feature turns back sharply, so every join looks different. The first is the default join.
+        let joins = ["miter", "round", "bevel"];
+        let features: Vec<_> = (0..3usize)
+            .map(|i| {
+                let y = 3.5 - 3.0 * i as f64;
+                json!({"type":"Feature","properties":{"i":i,"join":joins[i]},
+                    "geometry":{"type":"LineString","coordinates":[[-4, y], [3, y], [-3, y - 1.5]]}})
+            })
+            .collect();
+        let draw = |layers: serde_json::Value| {
+            let style = json!({"version":8,"layers":layers,
+                "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}}});
+            let view = View { center: [0., 0.], zoom: 3., tiled: false, ..View::tile(0, 0, 0, 128) };
+            Renderer::new(&style.to_string(), view).unwrap().render().unwrap()
+        };
+        for paint in [
+            json!({"line-width":1}),
+            json!({"line-width":3}),
+            json!({"line-width":2,"line-dasharray":[4, 1]}),
+            json!({"line-width":3,"line-opacity":["-", 1, ["*", 0.2, ["get", "i"]]]}),
+        ] {
+            let varying = draw(json!([{"id":"l","type":"line","source":"s","paint":paint,
+                "layout":{"line-join":["get", "join"]}}]));
+            let separate = draw(
+                (0..3)
+                    .map(|i| {
+                        json!({"id":i.to_string(),"type":"line","source":"s","paint":paint,
+                            "filter":["==", ["get", "i"], i],"layout":{"line-join":joins[i]}})
+                    })
+                    .collect(),
+            );
+            assert!(varying.iter().any(|&v| v != 0));
+            assert!(varying == separate, "{paint}");
+        }
     }
 
     #[test]
@@ -1660,19 +1108,6 @@ mod tests {
             assert_eq!(gradient.sample(f32::MAX, 1), [0.0, 0.0, 1.0, 1.0]);
             assert_eq!(gradient.sample(0.5, 1), if nearest { [0.0, 0.0, 1.0, 1.0] } else { [0.5, 0.0, 0.5, 1.0] });
         }
-    }
-
-    #[test]
-    fn solid_line_mask_requires_full_rectangular_coverage() {
-        let mut mask = raster::Mask::from_quad(8, 8, [[1., 1.], [7., 1.], [7., 7.], [1., 7.]]);
-        assert!(solid_line_mask(&mask, [1, 1, 7, 7]).is_none());
-        assert!(solid_line_mask(&mask, [2, 2, 6, 6]).is_none());
-        for clip in [[0, 1, 7, 7], [1, 0, 7, 7], [1, 1, 8, 7], [1, 1, 7, 8]] {
-            assert!(solid_line_mask(&mask, clip).is_some());
-        }
-        mask.subtract(&raster::Mask::from_quad(8, 8, [[3., 3.], [5., 3.], [5., 5.], [3., 5.]]));
-        assert!(!mask.get(4, 4));
-        assert!(solid_line_mask(&mask, [1, 1, 7, 7]).is_some());
     }
 
     #[test]
@@ -1990,6 +1425,58 @@ mod tests {
     }
 
     #[test]
+    fn filtered_lines_keep_the_first_drawable_row_and_each_paths_clip() {
+        use crate::{expression as ex, mvt};
+        use serde_json::json;
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"l","type":"line","source":"s","filter":["has","road"]}
+        ]}));
+        let layer = &style.layers[0];
+        let groups = super::super::bucket_inputs(&style.layers);
+        let images = crate::sprite::ImageMap::default();
+        let transform = crate::tile::Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let ctx = Ctx::new(&transform, &images).with_bucket_inputs(&groups, false);
+        for clipped in [false, true] {
+            let features = (0..4)
+                .map(|i| {
+                    let mut props = if i == 0 { json!({}) } else { json!({"road":true}) };
+                    // A rejected clip must not prevent raw storage. A later selected
+                    // clip must survive even when the first drawn path has none.
+                    if i == 0 || (clipped && i == 3) {
+                        props[crate::geojson::CLIP_START] = json!(0.25);
+                        props[crate::geojson::CLIP_END] = json!(0.75);
+                    }
+                    let ex::Value::Object(props) = ex::Value::from_json(&props) else { unreachable!() };
+                    let path = if i == 1 { vec![[0, 0]] } else { vec![[0, i], [1000, i]] };
+                    mvt::Feature {
+                        id: None,
+                        ty: GeomType::LineString,
+                        properties: ex::Properties::Object(props),
+                        geometry: mvt::Geometry::from_paths(vec![path]),
+                    }
+                })
+                .collect();
+            let roads = mvt::Layer { name: "roads".into(), extent: 4096, features };
+            let mut tile = super::super::dummy_tile();
+            tile.wrap = i32::from(clipped);
+            let tf = TileFeatures { tile, layer: &roads, mask: &raster::Mask::empty(), buckets: None };
+            for raw in [true, false] {
+                let bucket = LineBucket::new(layer, &ctx, &tf, raw);
+                assert_eq!(bucket.features.len(), 1);
+                assert_eq!(bucket.features[0].index, 2);
+                let geom = bucket.geom.borrow();
+                assert_eq!(geom.lines().len(), 2);
+                assert!(geom.lines().iter().all(|line| line.feature_index() == 0));
+                assert_eq!(matches!(&*geom, LineGeom::Raw(_)), raw && !clipped);
+                if clipped {
+                    let LineGeom::Tessellated(tess) = &*geom else { unreachable!() };
+                    assert_eq!(tess.clips, [(0.25, 0.75)]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn flat_line_bucket_keeps_per_feature_slices_and_skips_degenerate_lines() {
         let doc = crate::style::Style::parse(serde_json::json!({
             "version": 8,
@@ -2099,6 +1586,35 @@ mod tests {
                 let expected = (texel(x) * (1. - f) + texel(x + 1.) * f) / 255.;
                 assert_eq!(dash.sample(phase, 0.), expected);
             }
+        }
+    }
+
+    #[test]
+    fn flat_dash_spans_match_stable_sampling_at_joins_and_restarts() {
+        use crate::render::line_segment::{Cap, DashPaint, Join, PathPainter, Scratch, Shift, ThinLayout};
+
+        // Axis-aligned steps are exact in f32. The stable pan path computes
+        // both endpoint distances at every pixel and serves as a reference.
+        let layout = ThinLayout { cap: Cap::Butt, join: Join::Miter, miter_limit: 2., round_limit: 1.05 };
+        for round in [false, true] {
+            let texture = make_dash(&[2., 1.], round);
+            let dash = DashPaint { texture: &texture, gamma: 0.15, scale: 1. / 6. };
+            let draw = |stable| {
+                let mut target = Target::new(64, 32);
+                let color = [0.5, 0., 0., 0.5];
+                let painter = PathPainter::new([5, 0, 60, 32], layout, color, 1.5, 1., Shift::default(), stable);
+                let mut scratch = Scratch::default();
+                scratch.push_dash([1.5, 4.5], 0.);
+                scratch.push_dash([49.5, 4.5], 48.);
+                scratch.push_dash([49.5, 24.5], 68.);
+                scratch.push_dash([49.5, 24.5], 0.);
+                scratch.push_dash([1.5, 24.5], 48.);
+                painter.draw_path(&mut target, None, false, &mut scratch, Some(dash));
+                target.px
+            };
+            let expected = draw(true);
+            assert!(expected.iter().any(|p| p[3] != 0));
+            assert_eq!(draw(false), expected);
         }
     }
 

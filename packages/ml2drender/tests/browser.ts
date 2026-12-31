@@ -271,11 +271,11 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
 {
   mock.timers.enable({ apis: ['setTimeout'] });
   let time = 100, calls = 0;
-  let invalidate!: () => void;
+  let invalidate!: (revision?: number) => void;
   let tick!: FrameRequestCallback;
   const session = {
     presented: { getSnapshot: () => undefined },
-    subscribe(fn: () => void) { invalidate = fn; return () => {}; },
+    subscribe(fn: (revision?: number) => void) { invalidate = fn; return () => {}; },
     async render() {
       calls++;
       return { ...makeMapFrame(calls, makeImage(32, 32), true), isLoading: true };
@@ -306,13 +306,77 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     tick(time);
     await advance(10);
     assert.equal(calls, 3, 'a real animation tick cancels the pending timer');
+    invalidate(4);
+    await advance(0);
+    assert.equal(calls, 4);
+    invalidate();
+    await advance(2);
+    assert.equal(calls, 4, 'resource arrivals still batch');
+    invalidate(5);
+    await advance(0);
+    assert.equal(calls, 5, 'a new camera takes priority over the resource timer');
+    await advance(10);
+    assert.equal(calls, 5, 'the old resource timer must not draw again');
     invalidate();
     host.dispose();
     await advance(10);
-    assert.equal(calls, 3);
+    assert.equal(calls, 5);
   } finally {
     host.dispose();
     mock.timers.reset();
+  }
+}
+
+// An input can paint just before an already scheduled fade tick. The next
+// camera, a resource notification or an explicit request still draws promptly.
+{
+  let time = 100, calls = 0;
+  let invalidate!: (revision?: number) => void;
+  let tick: FrameRequestCallback | undefined;
+  const host = attachMapCanvas({
+    presented: { getSnapshot: () => undefined },
+    subscribe(fn) { invalidate = fn; return () => {}; },
+    async render() { return makeMapFrame(++calls, makeImage(32, 32), true); },
+    presentFrame(_, draw) { draw(); return true; },
+  }, mockCanvas() as unknown as HTMLCanvasElement, {
+    now: () => time,
+    scheduleFrame(cb) { tick = cb; return 1; },
+    cancelFrame() {},
+  });
+  async function advance(ms: number, runTick = false) {
+    time += ms;
+    if (runTick) {
+      const cb = tick!;
+      tick = undefined;
+      cb(time);
+    }
+    await nextTurn();
+  }
+  try {
+    await advance(0);
+    invalidate(2);
+    await advance(1);
+    assert.equal(calls, 2);
+    await advance(2, true);
+    assert.equal(calls, 2, 'the camera draw already advanced the fade');
+    invalidate(3);
+    await advance(1);
+    assert.equal(calls, 3, 'no animation tick needed for input');
+    await advance(2, true);
+    await advance(16, true);
+    assert.equal(calls, 4, 'the fade resumes when the camera stops');
+    invalidate(4);
+    await advance(1);
+    host.scheduleDraw();
+    await advance(1, true);
+    assert.equal(calls, 6, 'explicit draw takes priority');
+    invalidate(5);
+    await advance(1);
+    invalidate();
+    await advance(1);
+    assert.equal(calls, 8, 'resources do not wait for the fade');
+  } finally {
+    host.dispose();
   }
 }
 
@@ -465,6 +529,19 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   step(50);
   assert.ok(currentView.center[0] > lngAtRelease, 'inertia continues panning after release');
 
+  // Holding still before the release leaves the map where it is.
+  canvas.dispatch('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 210, clientY: 170 });
+  for (const clientX of [185, 160]) {
+    clock += 16;
+    canvas.dispatch('pointermove', { pointerId: 1, pointerType: 'mouse', button: 0, clientX, clientY: 170 });
+  }
+  clock += 1000;
+  const held = currentView.center[0];
+  canvas.dispatch('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 160, clientY: 170 });
+  step(50);
+  step(500);
+  assert.equal(currentView.center[0], held, 'no inertia after a pause');
+
   // Wheel zooms in around cursor and prevents default scrolling.
   const zoomBeforeWheel = currentView.zoom;
   const wheelPrevented = canvas.dispatch('wheel', { deltaMode: 0, deltaY: -150, clientX: 260, clientY: 170 });
@@ -480,8 +557,25 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   canvas.dispatch('pointerup', { pointerId: 10, pointerType: 'touch', button: 0, clientX: 210, clientY: 170 });
   canvas.dispatch('pointerup', { pointerId: 11, pointerType: 'touch', button: 0, clientX: 410, clientY: 170 });
 
+  // Commands start from the current view, and the next gesture takes over.
+  const from = currentView;
+  controller.flyTo({ center: [from.center[0] + 40, 0], zoom: 6 });
+  step(100);
+  assert.ok(currentView.center[0] > from.center[0] && currentView.center[0] < from.center[0] + 40);
+  canvas.dispatch('wheel', { deltaMode: 0, deltaY: 10, clientX: 260, clientY: 170 });
+  const interrupted = currentView;
+  step(5000);
+  assert.equal(currentView, interrupted);
+  controller.easeTo({ bearing: 20 });
+  step(500);
+  assert.equal(currentView.bearing, 20);
+  assert.equal(currentView.zoom, interrupted.zoom);
+
   // Reduced motion: double-click and keyboard jump immediately without animation frames.
   reduced = true;
+  controller.flyTo({ center: [10, 10], zoom: 5, bearing: 0 });
+  step(1);
+  assert.deepEqual([currentView.center, currentView.zoom], [[10, 10], 5]);
   scheduled.clear();
   const zoomBeforeDbl = currentView.zoom;
   canvas.dispatch('dblclick', { clientX: 260, clientY: 170, shiftKey: false });
@@ -495,6 +589,8 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   // Teardown removes every listener and disconnects ResizeObserver.
   controller.dispose();
   controller.dispose();
+  controller.flyTo({ zoom: 1 });
+  assert.equal(scheduled.size, 0);
   assert.equal(roDisconnected, true);
   assert.equal(canvas.listenerCount(), 0);
 }
@@ -576,6 +672,52 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
     else await Promise.resolve();
     assert.equal(hints.at(-1), undefined, end);
     if (end !== 'inertia') assert.equal(proposals, beforeRelease, 'settlement only needs a draw');
+  } finally { host.dispose(); }
+}
+
+// The next drag counts its pixels from the same origin, unless the pixel grid changed in between.
+{
+  const canvas = mockCanvas();
+  const start: View = { center: [5, 10], zoom: 5, width: 200, height: 100 };
+  let view = start;
+  let tick: FrameRequestCallback | undefined;
+  const hints: unknown[] = [];
+  const session = {
+    subscribe() { return () => {}; },
+    async render(_time, hint) { hints.push(hint?.panOrigin); return undefined; },
+  } as MapSession;
+  const host = attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    getView: () => view, onViewChange(v) { view = v; host.scheduleDraw(); }, inertia: false,
+    scheduleFrame(cb) { tick = cb; return 1; }, cancelFrame() { tick = undefined; },
+  });
+  async function drag() {
+    const pointer = { pointerId: 1, button: 0, clientX: 55, clientY: 55 };
+    const from = view;
+    canvas.dispatch('pointerdown', pointer);
+    canvas.dispatch('pointermove', { ...pointer, clientX: 60.4 });
+    await Promise.resolve();
+    const cb = tick;
+    tick = undefined;
+    cb!(0);
+    const origin = hints.at(-1);
+    await Promise.resolve();
+    canvas.dispatch('pointerup', pointer);
+    await new Promise(done => setTimeout(done));
+    assert.equal(hints.at(-1), undefined, 'rest at the exact view');
+    return { from, origin };
+  }
+  try {
+    assert.deepEqual((await drag()).origin, start);
+    assert.deepEqual((await drag()).origin, start);
+    for (const change of [{ zoom: 6 }, { width: 240 }, { height: 120 }, { pixelRatio: 1.5 }, { zoom: 20 }]) {
+      view = { ...view, ...change };
+      const { from, origin } = await drag();
+      assert.deepEqual(origin, from);
+      assert.deepEqual((await drag()).origin, from);
+    }
+    view = { ...view, center: [100, 10] };
+    const { from, origin } = await drag();
+    assert.deepEqual(origin, from, 'too far to count pixels');
   } finally { host.dispose(); }
 }
 
@@ -909,6 +1051,102 @@ for (const end of ['pointerup', 'pointercancel', 'lostpointercapture', 'inertia'
   assert.ok(proposed && proposed.zoom > 2, 'gestures read view from WorkerMapSession.presented');
   controller.dispose();
   assert.equal(canvas.listenerCount(), 0);
+}
+
+// Slow draws during a zoom or rotation lower the pixel ratio until the motion ends or pauses.
+{
+  const canvas = mockCanvas();
+  let view: View = { center: [5, 10], zoom: 5, bearing: 0, width: 200, height: 100, pixelRatio: 2 };
+  let clock = 0, cost = 60;
+  const drawn: (number | undefined)[] = [];
+  const invalidations: (() => void)[] = [];
+  const session = {
+    subscribe(f: () => void) { invalidations.push(f); return () => {}; },
+    async render(_time, hint) {
+      drawn.push(hint?.maxPixelRatio);
+      clock += cost;
+      return { ...makeMapFrame(drawn.length, makeImage(1, 1)), view };
+    },
+    presentFrame() { return true; },
+  } as unknown as MapSession;
+  const attach = (adaptivePixelRatio?: boolean) => attachMapCanvas(session, canvas as unknown as HTMLCanvasElement, {
+    getView: () => view, onViewChange: v => { view = v; }, now: () => clock, adaptivePixelRatio,
+    scheduleFrame: () => 1, cancelFrame() {},
+  });
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  const step = async (change: Partial<View>) => {
+    drawn.length = 0;
+    view = { ...view, ...change };
+    for (const f of invalidations) f();
+    await settle();
+    return drawn.at(-1);
+  };
+  let host = attach();
+  await settle();
+  // Panning never lowers it, and neither does one slow draw.
+  for (const x of [1, 2, 3]) assert.equal(await step({ center: [x, 10] }), undefined);
+  for (const bearing of [1, 2]) assert.equal(await step({ bearing }), undefined);
+  assert.equal(await step({ bearing: 3 }), 1.5);
+  // It stays low when draws get faster, and for tiles that arrive in between.
+  cost = 5;
+  assert.equal(await step({ zoom: 5.1 }), 1.5);
+  assert.equal(await step({}), 1.5);
+  clock += 200;
+  assert.equal(await step({}), 1.5);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(drawn.at(-1), undefined, 'a pause draws sharply without a new submission');
+
+  // A little too slow takes a smaller step, and an exception among fast draws does nothing.
+  cost = 34;
+  for (const bearing of [4, 5]) assert.equal(await step({ bearing }), undefined);
+  assert.equal(await step({ bearing: 6 }), 1.75);
+  clock += 200;
+  await step({});
+  await new Promise(resolve => setTimeout(resolve, 5));
+  for (const bearing of [7, 8, 9, 10, 11]) {
+    cost = bearing % 2 ? 5 : 60;
+    assert.equal(await step({ bearing }), undefined);
+  }
+
+  // 30 frames per second is enough to stay sharp.
+  cost = 33;
+  for (const bearing of [12, 13, 14, 15]) assert.equal(await step({ bearing }), undefined);
+
+  // The end of a gesture does not wait for a pause.
+  cost = 60;
+  const pointer = { pointerId: 1, button: 2, clientX: 55, clientY: 55 };
+  canvas.dispatch('pointerdown', pointer);
+  for (const x of [60, 65, 70]) {
+    canvas.dispatch('pointermove', { ...pointer, clientX: x });
+    await step({});
+  }
+  assert.equal(drawn.at(-1), 1.5);
+  drawn.length = 0;
+  canvas.dispatch('pointerup', pointer);
+  await settle();
+  assert.deepEqual(drawn, [undefined]);
+  host.dispose();
+  invalidations.length = 0;
+
+  // At least three quarters of the ratio of the view remain, and never less than 1.25.
+  for (const [pixelRatio, lowest] of [[3, 2.25], [2, 1.5], [1.5, 1.25], [1.25, undefined]] as const) {
+    cost = 1000;
+    host = attach();
+    for (const bearing of [16, 17, 18, 19, 20]) await step({ bearing, pixelRatio });
+    assert.equal(drawn.at(-1), lowest);
+    host.dispose();
+    invalidations.length = 0;
+  }
+  view = { ...view, pixelRatio: 2 };
+
+  // Off, or without room below the ratio of the view.
+  host = attach(false);
+  for (const bearing of [20, 21, 22, 23]) assert.equal(await step({ bearing }), undefined);
+  host.dispose();
+  invalidations.length = 0;
+  host = attach();
+  for (const bearing of [30, 31, 32, 33]) assert.equal(await step({ bearing, pixelRatio: 1 }), undefined);
+  host.dispose();
 }
 
 console.log('ok: browser canvas presenter, rAF scheduling, resize, gestures, inertia and teardown');
