@@ -10,7 +10,8 @@ publish = false
 crate-type = ["staticlib"]
 
 [features]
-font-faces = ["ml2drender/font-faces"]
+font-faces = ["ml2drender/font-faces", "word-breaks"]
+word-breaks = ["ml2drender/word-breaks"]
 
 [dependencies]
 ml2drender = { path = "../core" }
