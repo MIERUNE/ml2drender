@@ -82,7 +82,9 @@ pub(super) struct LineStyle<'a> {
     pub(super) layer: &'a Layer,
     pub(super) ctx: &'a Ctx<'a>,
     pub(super) dpr: f64,
-    pub(super) floor_zoom: f64,
+    floor_zoom: f64,
+    /// Screen pixels per integer-zoom pixel before applying the pixel ratio.
+    pub(super) zoom_scale: f64,
     pub(super) has_gradient: bool,
     pub(super) has_pattern: bool,
     /// The image of a `line-pattern` that is the same for every feature.
@@ -125,6 +127,7 @@ impl<'a> LineStyle<'a> {
             ctx,
             dpr,
             floor_zoom,
+            zoom_scale: 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)),
             has_gradient,
             has_pattern,
             const_pattern,
@@ -207,6 +210,20 @@ impl<'a> LineStyle<'a> {
             miter_limit: num(&l(Layout::LineMiterLimit)),
             round_limit: num(&l(Layout::LineRoundLimit)),
         }
+    }
+
+    /// Thin projected strokes measure distance on screen. A full atlas row may draw as a solid line.
+    pub(super) fn projected_dash<'d>(
+        &self,
+        texture: &'d super::Dash,
+        width: f64,
+    ) -> Option<line_segment::DashPaint<'d>> {
+        let gamma = (1.0 / self.dpr / texture.length) as f32;
+        (!texture.is_solid(gamma, width as f32)).then(|| line_segment::DashPaint {
+            texture,
+            gamma: gamma / width as f32,
+            scale: 1.0 / (texture.length * width * self.dpr * self.zoom_scale),
+        })
     }
 
     /// The painter of a stroke thin enough to draw from its centre line.

@@ -148,8 +148,13 @@ impl<'a> LineSlice<'a> {
         path_ranges(self.line_starts, self.vertices.len())
     }
 
-    pub(super) fn paths(self) -> impl Iterator<Item = &'a [Vertex]> + 'a {
+    pub(super) fn paths(self) -> impl Iterator<Item = &'a [Vertex]> + Clone + 'a {
         self.path_ranges().map(move |range| &self.vertices[range])
+    }
+
+    /// Recover each centre line without the extra vertices for joins, caps and distance resets.
+    pub(super) fn source_paths(self) -> impl Iterator<Item = impl Iterator<Item = P> + 'a> + Clone + 'a {
+        self.paths().map(|path| path.iter().filter(|v| v.source_point()).map(|v| v.pos))
     }
 
     /// A fan at a round join can advance the same side repeatedly. Replay

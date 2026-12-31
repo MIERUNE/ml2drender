@@ -469,7 +469,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         b: LineSlice<'_>,
         warped: Option<(&mut impl FnMut() -> std::rc::Rc<RotationGrid>, Option<impl Iterator<Item = P>>)>,
     ) {
-        let LineStyle { ctx, dpr, floor_zoom, .. } = *self.style;
+        let LineStyle { ctx, dpr, .. } = *self.style;
         let Some(texture) = self.texture(f, paint.width, dash) else { return };
         let stroke = Stroke::new(&paint, dpr);
         if !stroke.fits_f32() {
@@ -494,9 +494,8 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         let VertexScratch { points, starts, broken, along, along_anchors, dash_shift, .. } = scratch;
         // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
         let has_along = projected && texture.scale_x != 0.0;
-        let zoom_scale = || 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0));
         if has_along {
-            let scale = texture.scale_x / self.tileratio / dpr / zoom_scale();
+            let scale = texture.scale_x / self.tileratio / dpr / self.style.zoom_scale;
             edge_anchored_into(points, starts, scale, along, along_anchors);
         }
         // Dashes are measured along the offset line, longer or shorter than the line at its turns
@@ -505,7 +504,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         let has_dash_shift = texture.dash.is_some() && stroke.offset != 0.0;
         if has_dash_shift {
             let k = if has_along {
-                stroke.offset / self.tileratio / zoom_scale() * texture.scale_x
+                stroke.offset / self.tileratio / self.style.zoom_scale * texture.scale_x
             } else {
                 // GL JS scales tileSize by the overscale factor, so u_ratio
                 // uses the canonical tile width in screen pixels.
