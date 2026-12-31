@@ -84,6 +84,18 @@ for (const name of ['raster', 'image', 'image in perspective', 'hillshade', 'col
   }
 });
 
+test('heatmaps reuse density only while the inputs match', async t => {
+  const states = await run('heatCache');
+  for (const state of states) {
+    t.diagnostic(JSON.stringify(state));
+    assert.ok(state.max <= 1, state.name);
+    const unchanged = ['color', 'still'].includes(state.name);
+    const oneLayer = ['skipped span write', 'skipped point write', 'uniform'].includes(state.name);
+    assert.equal(state.passes, unchanged ? 0 : oneLayer ? 1 : 2, state.name);
+    if (state.name === 'pan 2') assert.equal(state.uploaded, 0);
+  }
+});
+
 test('outlines of fills match the CPU', async t => {
   for (const state of await run('outline', 1000)) {
     t.diagnostic(JSON.stringify(state));

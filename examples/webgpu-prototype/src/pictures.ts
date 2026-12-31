@@ -155,8 +155,9 @@ struct Span {
 @vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) frame: vec4f, @location(1) data: vec4f) -> Span {
   let corner = vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 2 - 1;
   let p = corner * (data.xy + 4 * data.z);
-  let screen = frame.xy + p.x * frame.zw + p.y * vec2f(-frame.w, frame.z);
-  return Span(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), frame, data);
+  let shifted = vec4f(frame.xy + view.dash.xy, frame.zw);
+  let screen = shifted.xy + p.x * frame.zw + p.y * vec2f(-frame.w, frame.z);
+  return Span(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), shifted, data);
 }
 fn cdf(x: f32) -> f32 {
   let t = 1 / (1 + 0.2316419 * abs(x));
