@@ -33,7 +33,9 @@ A typical map runs one backend. Keep projected geometry, culling and invalidatio
 
 ### 2. Frame-level layer dispatch and feature-index wiring
 
-Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fill-extrusion`, `symbol`, `raster`, `hillshade`, `color-relief`, and `heatmap`, `gpu.rs::build_gpu_frame` mirrors much of [`layer_draw.rs`](../../crates/core/src/layer_draw.rs): visibility checks, `place_symbols`, `frame.get` plus `with_tiles`, and `FeatureIndex` registration (`index_symbols` / `defer_hits`). Static per-layer capabilities now come from one table, [`layer_traits.rs`](../../crates/core/src/layer_traits.rs), which both [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) and `gpu.rs` now read for draping and capability checks.
+[LayerInput](../../crates/core/src/layer_draw.rs) selects the input for a visible layer in CPU drawing, WebGPU preparation and retained feature queries. Feature layers share source lookup, including heatmaps and extrusions. Both backends read the same maximum source zoom for lines. Symbol layers share a placement group but register their own hits through [index_symbols](../../crates/core/src/render_passes.rs). The static capabilities in [layer_traits.rs](../../crates/core/src/layer_traits.rs) guide scheduling and draping.
+
+Visibility, compositing and the lifetime of deferred geometry queries still depend on the frame. The CPU can repaint a clipped region or release a bucket after its last use. WebGPU retains meshes across frames and reports unsupported layers to the host.
 
 ### 3. Paint thresholds, dash scaling, circle disk parameters, and scene light
 

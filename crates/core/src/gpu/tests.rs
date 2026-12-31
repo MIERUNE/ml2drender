@@ -1230,6 +1230,31 @@ fn labels() -> Vec<J> {
 }
 
 #[test]
+fn shared_label_layout_preserves_each_layers_hits_on_cpu_and_gpu() {
+    let mut layers = labels();
+    let mut copy = layers[1].clone();
+    copy["id"] = json!("copy");
+    copy["paint"]["text-color"] = json!("#090");
+    let mut hidden = line();
+    hidden["paint"]["line-layer-opacity"] = json!(0);
+    layers.extend([hidden, copy]);
+    let mut r = renderer(&[regular(0, view().center, 0.003, 4)], &layers, view());
+    r.enable_feature_queries();
+    let query = |r: &mut Renderer| {
+        let mut index = r.take_feature_index().unwrap();
+        r.settle_hits();
+        index.complete();
+        let hits: Vec<J> = serde_json::from_str(&index.query_json(r#"{"bounds":[220,220,292,292]}"#).unwrap()).unwrap();
+        hits.into_iter().map(|hit| hit["layer"].clone()).collect::<Vec<_>>()
+    };
+    r.render().unwrap();
+    let cpu = query(&mut r);
+    assert_eq!(cpu, ["copy", "labels", "parcels"]);
+    r.gpu_frame().unwrap();
+    assert_eq!(query(&mut r), cpu);
+}
+
+#[test]
 fn labels_send_what_changed() {
     let mut scene = Scene::with(labels());
     let kinds: Vec<_> = scene.gpu.scene().iter().map(|(.., quads)| quads.len()).collect();
