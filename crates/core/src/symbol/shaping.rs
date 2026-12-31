@@ -829,9 +829,10 @@ fn word_starts(breaker: WordBreaker, text: &str, chars: &[char], offsets: impl I
     let pairs = chars.windows(2).zip(offsets.skip(1)).enumerate();
     pairs
         .filter(|(_, (w, offset))| {
-            // The dictionary can split a letter from its vowel sign in words it lacks.
-            let run = unspaced(w[0]) && unspaced(w[1]) && !unicode::joins_previous(w[1]);
-            run && starts.binary_search(offset).is_ok()
+            unspaced(w[0])
+                && unspaced(w[1])
+                && starts.binary_search(offset).is_ok()
+                && !unicode::splits_syllable(&text[..*offset], &text[*offset..])
         })
         .map(|(i, _)| i + 1)
         .collect()
@@ -840,7 +841,8 @@ fn word_starts(breaker: WordBreaker, text: &str, chars: &[char], offsets: impl I
 /// The [`WordBreaker`] of the `word-breaks` feature.
 #[cfg(feature = "word-breaks")]
 pub(super) fn dictionary_words(text: &str) -> Vec<usize> {
-    icu_segmenter::WordSegmenter::new_dictionary(Default::default()).segment_str(text).collect()
+    // The word segmenter splits these scripts alike, but its dictionary for Chinese and Japanese adds 1.5 MB.
+    icu_segmenter::LineSegmenter::new_dictionary(Default::default()).segment_str(text).collect()
 }
 
 /// The declared faces, if they can affect this text. Other labels keep the PBF fast path.
