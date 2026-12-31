@@ -625,8 +625,6 @@ export class Executor {
 
   /** Show the newest prepared frame. Frames it overtakes still contribute their uploads. */
   present() {
-    const drops: number[] = [];
-    const unusedImages: number[] = [];
     this.uploaded = 0;
     for (const { bytes, hits } of this.#pending) {
       const [header, payload] = parse(bytes);
@@ -635,6 +633,16 @@ export class Executor {
       const cache = this.#ground;
       if (cache && (header.writes.some(w => cache.meshes.has(w.mesh))
           || header.resizes.some(r => cache.meshes.has(r.mesh)))) cache.draws = '';
+      // Drops name resources of earlier frames only. Retire them before
+      // allocating replacements, including when presenting several frames at once.
+      for (const id of header.drops) {
+        for (const buffer of Object.values(this.#meshes.get(id)!.buffers)) buffer.destroy();
+        this.#meshes.delete(id);
+      }
+      for (const id of header.unusedImages) {
+        this.#images.get(id)!.texture.destroy();
+        this.#images.delete(id);
+      }
       for (const c of header.creates) this.#create(c);
       for (const { mesh, sheet } of header.grows) this.#grow(this.#meshes.get(mesh)!, sheet);
       for (const { mesh: id, channel, size } of header.resizes) {
@@ -652,22 +660,12 @@ export class Executor {
         this.#device.queue.writeTexture({ texture }, payload, { offset: start, bytesPerRow: width * 4 }, [width, height]);
         this.#images.set(image, { texture, view: texture.createView(), binds: new Map() });
       }
-      unusedImages.push(...header.unusedImages);
       this.uploaded += payload.byteLength;
-      drops.push(...header.drops);
       this.#shown?.hits?.free();
       this.#shown = { header, hits };
     }
     this.#pending = [];
     this.redraw();
-    for (const id of drops) {
-      for (const buffer of Object.values(this.#meshes.get(id)!.buffers)) buffer.destroy();
-      this.#meshes.delete(id);
-    }
-    for (const id of unusedImages) {
-      this.#images.get(id)!.texture.destroy();
-      this.#images.delete(id);
-    }
   }
 
   /**
@@ -728,9 +726,13 @@ export class Executor {
       data.set(turn, i * 64 + 14);
     });
     this.#device.queue.writeBuffer(views.buffer, 0, data);
+    // Flat passes always clear and discard stencil. Let supporting devices
+    // keep it in tile memory, even when a frame contains many such passes.
+    const attachment = GPUTextureUsage.RENDER_ATTACHMENT;
+    const transient = attachment | (GPUTextureUsage.TRANSIENT_ATTACHMENT ?? 0);
     if (this.#stencil?.width !== width || this.#stencil.height !== height) {
       this.#stencil?.destroy();
-      this.#stencil = this.#device.createTexture({ size: [width, height], format: 'stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      this.#stencil = this.#device.createTexture({ size: [width, height], format: 'stencil8', usage: transient });
     }
     const encoder = this.#device.createCommandEncoder();
     const owned = this.#cover(encoder, covers, width, height, views.buffer);
@@ -745,8 +747,9 @@ export class Executor {
       depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
     const samples = this.#samples;
+    const lastSurface = draws.findLastIndex(d => d.kind === 'extrusion' || d.kind === 'terrain');
     if (this.#depth && (this.#depth.width !== width || this.#depth.height !== height ||
-        this.#depth.sampleCount !== samples || !draws.some(d => d.kind === 'extrusion' || d.kind === 'terrain'))) {
+        this.#depth.sampleCount !== samples || lastSurface < 0)) {
       this.#depth.destroy();
       this.#depth = undefined;
       this.#msaa?.color.destroy();
@@ -919,8 +922,6 @@ export class Executor {
       }
       pass?.end();
       pass = undefined;
-      this.#depth ??= this.#device.createTexture({ size: [width, height], sampleCount: samples,
-        format: 'depth24plus-stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
       const aa = samples === 4 ? this.#msaa ??= new SceneMSAA(this.#device, width, height) : undefined;
       const [depth, color] = this.#building[samples] ??= this.#buildingPipelines(samples);
       // Keep the per-sample terrain color until every overlying building
@@ -930,6 +931,17 @@ export class Executor {
         const terrain = draws[i]!.kind === 'terrain';
         let end = next(i + 1);
         if (!terrain) while (draws[end]?.kind === 'extrusion') end = next(end + 1);
+        // Terrain and separated runs of buildings share depth across passes.
+        // A single run (even with 2D overlays above it) needs no backing store.
+        const store = end <= lastSurface ? 'store' : 'discard';
+        if (!hasDepth) {
+          const usage = store === 'discard' ? transient : attachment;
+          if (this.#depth?.usage !== usage) {
+            this.#depth?.destroy();
+            this.#depth = this.#device.createTexture({ size: [width, height], sampleCount: samples,
+              format: 'depth24plus-stencil8', usage });
+          }
+        }
         const resolve = aa && !painted && !surface(end);
         const scene = encoder.beginRenderPass({
           colorAttachments: [{
@@ -937,9 +949,9 @@ export class Executor {
             loadOp: first && (aa || !painted) ? 'clear' : 'load',
             clearValue: painted ? [0, 0, 0, 0] : { r, g, b, a }, storeOp: resolve ? 'discard' : 'store',
           }],
-          depthStencilAttachment: { view: this.#depth.createView(), depthClearValue: 1,
-            depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: 'store',
-            stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: 'store' },
+          depthStencilAttachment: { view: this.#depth!.createView(), depthClearValue: 1,
+            depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: store,
+            stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: store },
         });
         const draw = (j: number) => {
           const d = draws[j]!;

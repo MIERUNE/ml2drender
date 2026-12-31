@@ -781,12 +781,18 @@ const tests = {
     const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson', data } }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': '#000' } },
       { id: 'land', type: 'fill', source: 's', filter: ['==', ['id'], 2], paint: { 'fill-color': '#fff' } },
-      layer('high', 100, '#f00'), layer('low', 40, '#00f'),
+      layer('high', 100, '#f00'),
+      // A transparent 2D layer forces a pass boundary without changing the expected color.
+      { id: 'between', type: 'background', layout: { visibility: 'none' }, paint: { 'background-color': 'transparent' } },
+      layer('low', 40, '#00f'),
     ] }, view());
     const e = await gpu();
     const out = [];
-    for (const [pitch, ratio] of [[0, 1], [36, 1], [36, 2], [0, 1]] as const) {
-      e.change(core, () => core.setView({ ...view(), pitch, pixelRatio: ratio }));
+    for (const [pitch, ratio, split] of [[0, 1, false], [0, 1, true], [0, 1, false], [36, 1, false], [36, 2, false], [0, 1, false]] as const) {
+      e.change(core, () => {
+        core.edit([{ type: 'layout', id: 'between', property: 'visibility', value: split ? 'visible' : 'none' }]);
+        core.setView({ ...view(), pitch, pixelRatio: ratio });
+      });
       const states = [];
       for (const samples of [1, 4, 1] as const) {
         e.setSceneSamples(samples);
@@ -805,7 +811,7 @@ const tests = {
         }
         states.push({ partial, hash, ground: e.groundPasses, hits: e.hits(203, 216), color: [...pixels.slice(center, center + 4)] });
       }
-      out.push({ pitch, ratio, states });
+      out.push({ pitch, ratio, split, states });
     }
     e.destroy();
     core.free();
