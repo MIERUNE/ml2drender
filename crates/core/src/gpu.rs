@@ -472,7 +472,11 @@ impl Renderer {
         }
         self.fades = None;
         self.raster_fades = None;
-        self.gpu_frame_with_clocks(pitch, None, None)
+        let result = self.gpu_frame_with_clocks(pitch, None, None);
+        if result.is_ok() {
+            self.evict(0);
+        }
+        result
     }
 
     /// Prepare successive frames of an animated view, like [`Self::render_frame_ms`]: labels and raster tiles fade,

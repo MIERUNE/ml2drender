@@ -2228,3 +2228,42 @@ fn an_edited_building_leaves_other_tiles_alone() {
     gpu.apply(&r.gpu_frame().unwrap());
     assert!((1..whole / 2).contains(&gpu.written), "{} of {whole}", gpu.written);
 }
+
+#[test]
+fn gpu_frame_evicts_old_tiles_beyond_cache_limit() {
+    let vec_style = json!({
+        "version": 8,
+        "sources": {"v": {"type": "vector", "tiles": ["https://example.test/{z}/{x}/{y}.pbf"], "minzoom": 0, "maxzoom": 14}},
+        "layers": [{
+            "id": "f", "type": "fill", "source": "v", "source-layer": "l",
+            "paint": {"fill-color": "#336699", "fill-antialias": false}
+        }]
+    })
+    .to_string();
+    let tile_bytes = crate::mvt::encode(&[crate::mvt::Layer {
+        name: "l".into(),
+        extent: 4096,
+        features: vec![crate::mvt::Feature {
+            id: Some(crate::mvt::FeatureId::Mvt(1)),
+            ty: crate::mvt::GeomType::Polygon,
+            geometry: crate::mvt::Geometry::from_paths(vec![vec![
+                [100, 100],
+                [500, 100],
+                [500, 500],
+                [100, 500],
+                [100, 100],
+            ]]),
+            properties: crate::expression::Properties::default(),
+        }],
+    }]);
+    let mut r = Renderer::new(&vec_style, View::tile(4, 0, 0, 256)).unwrap();
+    for x in 0..12u32 {
+        r.set_view(View::tile(4, x, 0, 256));
+        for need in r.needs() {
+            r.provide(&need.url, Some(&tile_bytes));
+        }
+        r.gpu_frame().unwrap();
+    }
+    let cached = r.sources["v"].tiled().unwrap().tiles.len();
+    assert!(cached <= crate::source::MAX_CACHED_TILES, "expected <= MAX_CACHED_TILES, got {cached}");
+}
