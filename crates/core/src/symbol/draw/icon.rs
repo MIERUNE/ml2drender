@@ -111,6 +111,8 @@ fn draw_nearest(
     let cull = target.cull;
     let tw = target.w;
 
+    #[cfg(simd)]
+    let constants = (contiguous && span >= 4).then(crate::render::x4::K::new);
     for y in y0..y1 {
         let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32;
         let sy = (ty / hf) * hf;
@@ -119,23 +121,35 @@ fn draw_nearest(
         let row_start = y * tw + x0;
         if contiguous {
             let src = &src_row[s0..s0 + span];
-            if !cull {
-                let dst = &mut target.px[row_start..row_start + span];
-                for (&p, d) in src.iter().zip(dst) {
-                    if u32::from_ne_bytes(p) == 0 {
+            #[cfg(not(simd))]
+            let start = 0;
+            #[cfg(simd)]
+            let mut start = 0;
+            #[cfg(simd)]
+            if let Some(k) = &constants {
+                use crate::render::{v128::*, x4};
+                for pixels in src.as_chunks::<4>().0 {
+                    let i = row_start + start;
+                    start += 4;
+                    // The chunk holds exactly 16 bytes. Atlas rows need not be aligned.
+                    let packed = unsafe { v128_load(pixels.as_ptr().cast()) };
+                    if !v128_any_true(packed) {
                         continue;
                     }
-                    blend_nearest_pixel(d, p, full_opacity, total_opacity);
+                    if full_opacity && !cull && u32x4_all_true(i32x4_eq(u32x4_shr(packed, 24), u32x4_splat(255))) {
+                        target.px[i..i + 4].copy_from_slice(pixels);
+                        continue;
+                    }
+                    let c = k.channels_raw::<4>(packed).map(|ch| {
+                        let unit = f32x4_div(ch, k.f255);
+                        if full_opacity { unit } else { f32x4_mul(unit, f32x4_splat(total_opacity)) }
+                    });
+                    x4::blend_row4(target, i, c);
                 }
-            } else {
-                for (dx, &p) in src.iter().enumerate() {
-                    if u32::from_ne_bytes(p) == 0 {
-                        continue;
-                    }
-                    let i = row_start + dx;
-                    if !target.visible(i) {
-                        continue;
-                    }
+            }
+            for (dx, &p) in src[start..].iter().enumerate() {
+                let i = row_start + start + dx;
+                if u32::from_ne_bytes(p) != 0 && (!cull || target.visible(i)) {
                     blend_nearest_pixel(&mut target.px[i], p, full_opacity, total_opacity);
                 }
             }
@@ -288,6 +302,8 @@ mod tests {
             ([[4.0, 3.0], [12.0, 3.0], [4.0, 10.0], [12.0, 10.0]], Filter::Nearest, 1.0, [0, 0, 24, 24], false),
             // 1:1 nearest, fractional offset + partial opacity + clip + occlusion culling
             ([[3.25, 2.75], [11.25, 2.75], [3.25, 9.75], [11.25, 9.75]], Filter::Nearest, 0.6, [5, 4, 15, 12], true),
+            // An unaligned source, one complete group, then three scalar pixels.
+            ([[4.0, 3.0], [12.0, 3.0], [4.0, 10.0], [12.0, 10.0]], Filter::Nearest, 0.45, [5, 3, 12, 10], false),
             // 2x scaled nearest
             ([[2.5, 1.5], [18.5, 1.5], [2.5, 15.5], [18.5, 15.5]], Filter::Nearest, 1.0, [0, 0, 24, 24], false),
             // 1:1 linear, fractional offset
