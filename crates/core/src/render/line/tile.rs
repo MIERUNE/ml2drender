@@ -479,15 +479,17 @@ impl<'a> LineTile<'a> {
         dash: Option<DashPaint>,
         segments: &mut line_segment::Scratch,
     ) {
-        for path in tess.slice(fl).paths() {
+        let slice = tess.slice(fl);
+        for range in slice.path_ranges() {
             segments.clear_pts();
             let mut previous = None;
-            for v in path {
+            for i in range {
+                let v = &slice.vertices[i];
                 // Dashes need the strip distances, including coincident restarts.
-                if dash.is_none() && !v.source_point {
+                if dash.is_none() && !v.source_point() {
                     continue;
                 }
-                let key = (v.pos, dash.map(|_| v.linesofar));
+                let key = (v.pos, dash.map(|_| slice.linesofar(i)));
                 if previous == Some(key) {
                     continue;
                 }

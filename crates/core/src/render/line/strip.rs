@@ -104,7 +104,7 @@ impl Stroke {
     /// How far a vertex is from the centre line.
     #[inline(always)]
     fn extrude(&self, v: &Vertex) -> P {
-        let normal_y = if v.up { 1.0 } else { -1.0 };
+        let normal_y = if v.up() { 1.0 } else { -1.0 };
         let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
         let [nx, ny] = v.offset.map(|o| o as f64 / EXTRUDE_SCALE);
         [self.offset * nx * normal_y + self.outset * ex, self.offset * ny * normal_y + self.outset * ey]
@@ -521,7 +521,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         }
         let scratch = &*scratch;
         // A part far along a `lineMetrics` line leaves too few bits of f32 for the position in a repeat.
-        let repeats = b.vertices.first().map_or(0.0, |v| (v.linesofar * texture.scale_x).floor());
+        let repeats = if b.vertices.is_empty() { 0.0 } else { (b.linesofar(0) * texture.scale_x).floor() };
         self.fill(
             target,
             &stroke,
@@ -532,7 +532,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
                 let x = if has_along {
                     scratch.along[scratch.point_of[i] as usize]
                 } else {
-                    b.vertices[i].linesofar * texture.scale_x - repeats
+                    b.linesofar(i) * texture.scale_x - repeats
                 };
                 (x - if has_dash_shift { scratch.dash_shift[i] } else { 0.0 }) as f32
             },
@@ -794,7 +794,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             }
             let sides = t.map(|i| {
                 let v = &b.vertices[i];
-                [if v.round { 1.0 } else { 0.0 }, if v.up { 1.0 } else { -1.0 }]
+                [if v.round() { 1.0 } else { 0.0 }, if v.up() { 1.0 } else { -1.0 }]
             });
             if let Some(solid) = &mut solid {
                 if cut.is_none() {
@@ -813,10 +813,10 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             }
             let vary = [0, 1, 2].map(|k| {
                 let [round, up] = sides[k];
-                [round, up, texture_x(t[k]), b.vertices[t[k]].uv_x, tx[k]]
+                [round, up, texture_x(t[k]), b.gradient(t[k]).0, tx[k]]
             });
             // All three vertices of a triangle share the split row.
-            let split = b.vertices[t[0]].split as usize;
+            let split = b.gradient(t[0]).1 as usize;
             raster::triangle(target, Some(mask), tri, vary, &mut |v: &[f32; 5]| {
                 if let Some([lo, hi]) = cut
                     && !(lo..=hi).contains(&v[4])
