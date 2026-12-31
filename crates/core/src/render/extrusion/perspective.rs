@@ -2,8 +2,8 @@
 //! Which surface hides which depends on the camera, so this needs a depth buffer. It is allocated on
 //! the first such layer of a frame and shared by the later ones, as in GL JS.
 use super::{
-    Ctx, Layer, LightParams, RadialFootprint, RoofFrame, RoofShape, Target, TileFeatures, eval_pitched_roof,
-    meters_per_pixel, num, raise, raster,
+    Ctx, Layer, LightParams, RadialFootprint, Raised, RoofFrame, RoofShape, Target, TileFeatures, eval_pitched_roof,
+    meters_per_pixel, num, raster,
 };
 use crate::expression::style::Paint;
 use crate::render::fill::visit_buildings;
@@ -43,16 +43,49 @@ fn mix(a: Point, b: Point, t: f64) -> Point {
     [0, 1].map(|k| a[k] + (b[k] - a[k]) * t)
 }
 
+/// The corners of a convex polygon. A triangle gains at most one with each line that cuts it.
+#[derive(Clone, Copy)]
+struct Part {
+    points: [Point; MAX_CORNERS],
+    len: usize,
+}
+
+/// A triangle, two sides of a wedge or up to 30 creases of a dome, of which few cross one part.
+const MAX_CORNERS: usize = 36;
+
+impl Part {
+    fn new(points: &[Point]) -> Self {
+        let mut part = Self { points: [[0.; 2]; MAX_CORNERS], len: 0 };
+        points.iter().for_each(|&p| part.push(p));
+        part
+    }
+
+    fn push(&mut self, p: Point) {
+        self.points[self.len] = p;
+        self.len += 1;
+    }
+
+    fn all(&self) -> &[Point] {
+        &self.points[..self.len]
+    }
+}
+
 /// Emit the parts of a convex polygon between the lines.
 fn split(polygon: &[Point], mut lines: &[[f64; 3]], emit: &mut impl FnMut(&[Point])) {
     while let Some((&line, rest)) = lines.split_first() {
         lines = rest;
-        let sides = polygon.iter().map(|&p| side(line, p));
-        if sides.clone().all(|d| d > -1e-9) || sides.clone().all(|d| d < 1e-9) {
+        let (mut below, mut above) = (false, false);
+        for &p in polygon {
+            let d = side(line, p);
+            below |= d <= -1e-9;
+            above |= d >= 1e-9;
+        }
+        if !(below && above) {
             continue;
         }
-        let (mut left, mut right) = (Vec::new(), Vec::new());
-        for (i, (&p, d)) in polygon.iter().zip(sides).enumerate() {
+        let (mut left, mut right) = (Part::new(&[]), Part::new(&[]));
+        for (i, &p) in polygon.iter().enumerate() {
+            let d = side(line, p);
             if d <= 0. {
                 left.push(p);
             }
@@ -67,8 +100,8 @@ fn split(polygon: &[Point], mut lines: &[[f64; 3]], emit: &mut impl FnMut(&[Poin
                 right.push(cut);
             }
         }
-        split(&left, lines, emit);
-        split(&right, lines, emit);
+        split(left.all(), lines, emit);
+        split(right.all(), lines, emit);
         return;
     }
     if polygon.len() > 2 {
@@ -100,13 +133,13 @@ impl Roof {
         let mut out = Vec::new();
         match self.shape {
             RoofShape::Flat | RoofShape::Skillion => {}
-            RoofShape::Gabled => out.push(line(1., 0., 0.)),
+            RoofShape::Gabled | RoofShape::Gambrel => out.push(line(1., 0., 0.)),
             RoofShape::Saltbox => out.push(line(1., 0., 0.3 * half_u)),
             RoofShape::Round => {
                 out.push(line(1., 0., 0.));
                 out.extend((1..STRIPS).flat_map(|i| [-1., 1.].map(|s| line(1., 0., s * bend(i) * half_u))));
             }
-            RoofShape::Hipped => {
+            RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Mansard => {
                 let along = half_v >= half_u;
                 let ridge = (half_v - half_u).abs();
                 let line = |long: f64, short: f64, c| if along { line(short, long, c) } else { line(long, short, c) };
@@ -273,9 +306,19 @@ pub(super) fn draw(
                 let w = to_world(p);
                 t.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
             }));
+            // It leans away from the center from its base to its top, or up to the camera.
+            let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for &p in &screen {
+                for [x, y] in [at(p, bottom), at(p, top.max(near))] {
+                    bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
+                }
+            }
+            if bounds[0] > x1 as f64 || bounds[1] > y1 as f64 || bounds[2] < x0 as f64 || bounds[3] < y0 as f64 {
+                continue;
+            }
             let roof = (building.is_area() && building.shape != RoofShape::Flat).then(|| {
                 let outer = &screen[..footprint.ring_lens[0]];
-                let (frame, eaves, radial) = raise(building, outer, t.bearing_deg, m_per_px);
+                let (frame, eaves, radial) = Raised::new(building).over(outer, t.bearing_deg, m_per_px);
                 Roof { shape: building.shape, frame, radial, eaves, rise: building.height as f32 - eaves, m_per_px }
             });
             let roof = roof.filter(|roof| roof.rise > 1e-4);
@@ -283,7 +326,10 @@ pub(super) fn draw(
             if let Some(roof) = roof.as_ref().filter(|_| top > near) {
                 let mut facet = |part: &[Point]| {
                     let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64);
-                    let plain = (!roof.curved()).then(|| light.facing(roof.at(middle).1));
+                    // A slope is up to half a cell of rise away from the stored heights, which would dot it.
+                    let cell_m = shadows.map_or(0., |(_, g)| m_per_px * g.scale) as f32;
+                    let slope = |n: [f32; 3]| (light.facing(n), 0.5 * cell_m * n[0].hypot(n[1]) / n[2].max(0.1));
+                    let plain = (!roof.curved()).then(|| slope(roof.at(middle).1));
                     let corner = |p: Point| {
                         let w = distance(f64::from(roof.at(p).0));
                         let [x, y] = at(p, w);
@@ -302,9 +348,9 @@ pub(super) fn draw(
                                 let q = (depth[0] * cx + depth[1] * cy + depth[2]).clamp(range[0], range[1]);
                                 canvas.put(x, y, q as f32, || {
                                     let p = ground([cx, cy], 1. / q);
-                                    let facing = plain.unwrap_or_else(|| light.facing(roof.at(p).1));
+                                    let (facing, lift) = plain.unwrap_or_else(|| slope(roof.at(p).1));
                                     let z = (focal - 1. / q) / px_per_m;
-                                    let shadow = shadows.map_or(0., |(f, g)| f.shadow(g, p, z as f32));
+                                    let shadow = shadows.map_or(0., |(f, g)| f.shadow(g, p, z as f32 + lift));
                                     round(light.surface(building.roof, facing, 1., shadow))
                                 });
                             }
@@ -312,12 +358,14 @@ pub(super) fn draw(
                     }
                 };
                 for triangle in footprint.triangles.as_chunks::<3>().0 {
-                    roof.facets(triangle.map(|i| screen[i]), &creases, &mut facet);
+                    roof.facets(triangle.map(|i| screen[i as usize]), &creases, &mut facet);
                 }
             } else if top > near && building.is_area() {
                 let depth = (1. / top) as f32;
                 for triangle in footprint.triangles.as_chunks::<3>().0 {
-                    let Some(setup) = raster::Setup::new(clip, triangle.map(|i| at(screen[i], top))) else { continue };
+                    let Some(setup) = raster::Setup::new(clip, triangle.map(|i| at(screen[i as usize], top))) else {
+                        continue;
+                    };
                     setup.runs(|y, from, to| {
                         for x in from..to {
                             canvas.put(x, y, depth, || {

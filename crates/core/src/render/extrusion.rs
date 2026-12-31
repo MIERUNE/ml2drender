@@ -519,28 +519,39 @@ fn repeated(tiles: &[TileFeatures], i: usize, outer: &[[f64; 2]]) -> bool {
     tiles.iter().any(|tf| place(&tf.tile) == (z, x + dx, y + dy))
 }
 
-/// The frame of a roof over `outer` in output pixels, the height of its eaves, and its radial faces.
-fn raise(
-    building: &Building,
-    outer: &[[f64; 2]],
-    bearing_deg: f64,
-    m_per_px: f64,
-) -> (RoofFrame, f32, Option<RadialFootprint>) {
-    let (height, base) = (building.height as f32, building.base as f32);
-    if building.shape == RoofShape::Flat {
-        return (RoofFrame::default(), height, None);
+/// What the heights of a roof follow besides its footprint.
+#[derive(Clone, Copy)]
+struct Raised {
+    shape: RoofShape,
+    height: f32,
+    base: f32,
+    roof_height: Option<f64>,
+    direction: Option<f64>,
+}
+
+impl Raised {
+    fn new(b: &Building) -> Self {
+        let (height, base) = (b.height as f32, b.base as f32);
+        Self { shape: b.shape, height, base, roof_height: b.roof_height, direction: b.roof_direction }
     }
-    let direction = building.roof_direction.map(|deg| (deg - bearing_deg).to_radians());
-    let frame = RoofFrame::compute(outer, direction);
-    let rise = building.roof_height.map_or_else(
-        || {
-            let span_m = (2.0 * frame.half_u.min(frame.half_v) * m_per_px) as f32;
-            (0.35 * span_m).min(height - base)
-        },
-        |rise| rise as f32,
-    );
-    let eaves = (height - rise.max(0.0)).max(base);
-    (frame, eaves, uses_radial_wedges(building.shape).then(|| RadialFootprint::from_ring(outer)).flatten())
+
+    /// The frame over `outer` in output pixels, the height of the eaves, and the radial faces.
+    fn over(&self, outer: &[[f64; 2]], bearing_deg: f64, m_per_px: f64) -> (RoofFrame, f32, Option<RadialFootprint>) {
+        let Self { shape, height, base, roof_height, direction } = *self;
+        if shape == RoofShape::Flat {
+            return (RoofFrame::default(), height, None);
+        }
+        let frame = RoofFrame::compute(outer, direction.map(|deg| (deg - bearing_deg).to_radians()));
+        let rise = roof_height.map_or_else(
+            || {
+                let span_m = (2.0 * frame.half_u.min(frame.half_v) * m_per_px) as f32;
+                (0.35 * span_m).min(height - base)
+            },
+            |rise| rise as f32,
+        );
+        let eaves = (height - rise.max(0.0)).max(base);
+        (frame, eaves, uses_radial_wedges(shape).then(|| RadialFootprint::from_ring(outer)).flatten())
+    }
 }
 
 /// Draw a `fill-extrusion` layer at `pitch` 0 with ground AO and directional shadows. Map tiles look at
@@ -652,7 +663,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             }
             any_elevated |= base > 0.01 && height > base;
             max_height_m = max_height_m.max(height);
-            let (frame, eaves, radial) = raise(building, outer, ctx.transform.bearing_deg, m_per_px);
+            let (frame, eaves, radial) = Raised::new(building).over(outer, ctx.transform.bearing_deg, m_per_px);
             let first = faces.len();
             append_faces(&mut faces, &screen, footprint.triangles.as_chunks::<3>().0);
             shapes.push(FeatureShape {
@@ -5181,9 +5192,12 @@ mod tests {
         let shapes = [
             RoofShape::Skillion,
             RoofShape::Gabled,
+            RoofShape::Gambrel,
             RoofShape::Saltbox,
             RoofShape::Round,
             RoofShape::Hipped,
+            RoofShape::HalfHipped,
+            RoofShape::Mansard,
             RoofShape::Pyramidal,
             RoofShape::Dome,
         ];
@@ -5317,7 +5331,7 @@ mod tests {
             let next = 47 + i;
             let mut features = vec![bridges(Some(next))["sources"]["b"]["data"]["features"][next].clone()];
             if let Some(last) = changed {
-                features.push(bridges(None)["sources"]["b"]["data"]["features"][last as usize].clone());
+                features.push(bridges(None)["sources"]["b"]["data"]["features"][last].clone());
             }
             r.update_geojson("b", &features, &[]).unwrap();
             changed = Some(next);

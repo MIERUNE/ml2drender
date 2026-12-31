@@ -5,8 +5,8 @@
 //! roofs compare their own height with it. Nothing here depends on the position of the camera, so a moved
 //! view reads the same cells.
 use super::{
-    AoStrengths, Ctx, FeatureShape, Layer, LightParams, RoofFace, RoofWindow, ShadowColumns, TileFeatures,
-    append_faces, compute_ground_ao_window, raise, rasterize_roof, repeated,
+    AoStrengths, Ctx, FeatureShape, Layer, LightParams, Raised, RoofFace, RoofFrame, RoofWindow, ShadowColumns,
+    TileFeatures, append_faces, compute_ground_ao_window, rasterize_roof, repeated,
 };
 use crate::hash::FxHasher;
 use crate::render::EXTENT;
@@ -63,7 +63,7 @@ impl Grid {
     }
 
     /// From a position where the world has a size of 1.
-    fn from_world(&self, p: Point) -> Point {
+    fn cell_of_world(&self, p: Point) -> Point {
         let p = p.map(|v| v * self.size);
         [dot(self.across, p), dot(self.down, p)]
     }
@@ -148,11 +148,14 @@ pub(super) struct Ao {
 struct Shapes {
     shapes: Vec<FeatureShape>,
     points: Vec<Point>,
-    triangles: Vec<usize>,
-    /// Of `points` and `triangles` by shape.
-    ranges: Vec<[Range<usize>; 2]>,
+    triangles: Vec<u32>,
+    /// Of the outer ring in `points`, of all points and of `triangles`, by shape.
+    ranges: Vec<[Range<usize>; 3]>,
+    raised: Vec<Raised>,
+    turn_deg: f64,
+    m_per_cell: f64,
     hashes: Vec<u64>,
-    /// Filled for the shapes that a strip needs.
+    /// Filled for the shapes that a strip needs, like their frames.
     faces: Vec<RoofFace>,
 }
 
@@ -311,6 +314,9 @@ fn collect(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], grid: &Grid, m_per_
         points: Vec::new(),
         triangles: Vec::new(),
         ranges: Vec::new(),
+        raised: Vec::new(),
+        turn_deg: grid.turn_deg,
+        m_per_cell,
         hashes: Vec::new(),
         faces: Vec::new(),
     };
@@ -344,7 +350,7 @@ fn collect(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], grid: &Grid, m_per_
             out.points.extend(footprint.points.iter().map(|p| {
                 hash.write_u64(p[0].to_bits());
                 hash.write_u64(p[1].to_bits());
-                let p = grid.from_world([0, 1].map(|k| (corner[k] + p[k] / EXTENT) / tiles_across + shift[k]));
+                let p = grid.cell_of_world([0, 1].map(|k| (corner[k] + p[k] / EXTENT) / tiles_across + shift[k]));
                 bbox = [bbox[0].min(p[0]), bbox[1].min(p[1]), bbox[2].max(p[0]), bbox[3].max(p[1])];
                 p
             }));
@@ -352,19 +358,19 @@ fn collect(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], grid: &Grid, m_per_
                 hash.write_usize(len);
             }
             out.triangles.extend_from_slice(footprint.triangles);
-            let (frame, eaves, radial) = raise(b, &out.points[start..start + outer], grid.turn_deg, m_per_cell);
             out.shapes.push(FeatureShape {
                 faces: 0..0,
                 bbox,
                 height: b.height as f32,
                 base: b.base as f32,
-                eaves,
+                eaves: b.height as f32,
                 color: b.roof,
                 roof_shape: b.shape,
-                frame,
-                radial,
+                frame: RoofFrame::default(),
+                radial: None,
             });
-            out.ranges.push([start..out.points.len(), first..out.triangles.len()]);
+            out.ranges.push([start..start + outer, start..out.points.len(), first..out.triangles.len()]);
+            out.raised.push(Raised::new(b));
             out.hashes.push(mixed(hash.finish()));
         }
     });
@@ -381,10 +387,13 @@ fn mixed(mut h: u64) -> u64 {
 impl Shapes {
     fn prepare(&mut self, i: usize) {
         if self.shapes[i].faces.is_empty() {
-            let [points, triangles] = self.ranges[i].clone();
+            let [outer, points, triangles] = self.ranges[i].clone();
             let first = self.faces.len();
             append_faces(&mut self.faces, &self.points[points], self.triangles[triangles].as_chunks::<3>().0);
-            self.shapes[i].faces = first..self.faces.len();
+            let shape = &mut self.shapes[i];
+            shape.faces = first..self.faces.len();
+            (shape.frame, shape.eaves, shape.radial) =
+                self.raised[i].over(&self.points[outer], self.turn_deg, self.m_per_cell);
         }
     }
 }
@@ -660,7 +669,7 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::extrusion::{RoofFrame, RoofShape};
+    use crate::render::extrusion::RoofShape;
 
     #[test]
     fn heights_in_shadow_match_rays_through_a_building_and_a_bridge() {
@@ -682,7 +691,16 @@ mod tests {
                     }],
                     points: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
                     triangles: vec![0, 1, 2, 0, 2, 3],
-                    ranges: vec![[0..4, 0..6]],
+                    ranges: vec![[0..4, 0..4, 0..6]],
+                    raised: vec![Raised {
+                        shape: RoofShape::Flat,
+                        height: high,
+                        base: low,
+                        roof_height: None,
+                        direction: None,
+                    }],
+                    turn_deg: 0.0,
+                    m_per_cell,
                     hashes: vec![0],
                     faces: Vec::new(),
                 };
