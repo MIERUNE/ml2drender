@@ -21,6 +21,7 @@ title: Open design issues
 | [Source abstraction](source-abstraction.md) | How can the core accept untiled sources, other tile grids and raster windows without slowing MVT? | Draw an untiled editable layer between MVT layers in one renderer and rerun the MVT benchmarks. |
 | [Core cleanup and hotspots](core-cleanup-and-hotspots.md) | Which structural risks remain after the first cleanup? | Compare packed and plain line coordinates in drawing and picking after edits. |
 | [Line breaks without spaces](word-breaks.md) | How should Thai, Lao, Khmer and Burmese labels wrap without a large dictionary in the Wasm module? | Separate word breaks from `font-faces` and measure the smaller line dictionary in linked modules. |
+| [2D and WebGPU sharing](webgpu-2d-sharing.md) | Which rendering rules are duplicated between the 2D CPU renderer and the WebGPU prototype, and what should stay separate? | Unify `fill-extrusion` building/roof/light parsing and extract shared paint, dash, and circle parameter helpers. |
 
 ## Closed
 
