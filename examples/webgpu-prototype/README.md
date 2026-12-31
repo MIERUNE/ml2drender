@@ -67,13 +67,35 @@ The core computes one brightness per elevation sample under a fixed northwestern
 
 This control belongs to the prototype executor. It does not parse an experimental style property or adjust lighting with pitch. The WebGPU path does not yet draw `hillshade` layers. For imagery with relief already baked in, leave lighting at zero to avoid shading slopes twice.
 
+### Antialiasing buildings and terrain
+
+Use **3D antialiasing** in the buildings demo to switch between one sample (the default) and four samples per device pixel. **Pixel ratio** separately changes the size of the drawing buffer. The renderer can redraw a presented frame with another sample count without rebuilding geometry or hits.
+
+```ts
+executor.setSceneSamples(4); // 1 or 4
+executor.redraw();
+```
+
+The terrain and building passes share multisampled depth, stencil and color. All visible extrusion layers participate in the depth prepass. The renderer resolves the color to the canvas after shading the visible surfaces. If a 2D layer precedes a group of buildings, it averages the four premultiplied samples of the group over the existing map instead. Ground fills, roads, the shadow mask and ordinary 2D frames keep their existing sampling. A partially covered pixel can include a building outside the geometric query point.
+
+Switching back to one sample, resizing the view or presenting a 2D frame releases the previous multisampled textures on the next draw. At 1024 × 1024, four samples of RGBA8 alone cost 16 MiB in addition to the canvas. Multisampled depth and stencil also consume memory. Actual allocation depends on the GPU.
+
+Run `node measure-terrain.mjs --samples` after building Wasm. One local Chrome run with the demo's mixed roofs, terrain, shadows and AO gave these median times from the input event through `GPUQueue.onSubmittedWorkDone()`. Redraw reuses the presented meshes. Pitch alternates between 42 and 43 degrees and includes preparing new geometry. Each configuration ran in forward and reverse order with five warm-ups and 20 timed updates per visit. The times include CPU work and waiting for the queue. They exclude display latency and initial pipeline compilation.
+
+| Drawing buffer | Samples | Redraw | Pitch change |
+| --- | ---: | ---: | ---: |
+| 512 × 512 | 1 | 1.1 ms | 2.9 ms |
+| 512 × 512 | 4 | 1.1 ms | 2.9 ms |
+| 1024 × 1024 | 1 | 1.2 ms | 3.1 ms |
+| 1024 × 1024 | 4 | 1.5 ms | 3.3 ms |
+
 ### Visibility and limits
 
 WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use projected triangles from the presented frame, including terrain occlusion, before applying layer filters. Without a draped map, box queries report intersecting geometry including hidden surfaces.
 
 Pitch and terrain currently require a north-up Mercator viewport. Symbols and circles still require the flat view. The CPU renderer skips extrusions. Label occlusion and extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. The core projects and packs the mesh on the CPU for every new frame, even when no vertex bytes change. An executor-only redraw reuses that mesh. The 2D editing timings below do not measure this work.
 
-Run `node --test --test-name-pattern='roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
+Run `node --test --test-name-pattern='a turn with pitch|4x MSAA|roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
 
 ### Cost of camera and scene changes
 

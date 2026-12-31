@@ -234,6 +234,20 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   assert.deepEqual(at('shown').center, at('wall').center);
 });
 
+test('4x MSAA smooths the silhouette without double blending or changing hits', async t => {
+  for (const row of await run('sceneSamples')) {
+    t.diagnostic(JSON.stringify(row));
+    const [off, on, restored] = row.states;
+    assert.deepEqual(restored, off);
+    assert.deepEqual(on!.hits, off!.hits);
+    assert.equal(on!.hits[0], 1);
+    assert.equal(on!.ground, off!.ground);
+    assert.ok(on!.partial > off!.partial + 100);
+    assert.deepEqual(on!.color, off!.color);
+    assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 127) <= 1 && Math.abs(on!.color[2]! - 127) <= 1);
+  }
+});
+
 test('extrusions use depth for drawing and picking and blend a translucent layer once', async t => {
   const white = { color: [255, 255, 255, 255], hits: [] };
   for (const f of await run('buildings')) {
@@ -318,6 +332,7 @@ test('a pan and a turn upload no geometry', async t => {
 test('the building demo changes height and opacity', async () => {
   const demo = await browser.newPage();
   demo.on('pageerror', error => errors.push(String(error)));
+  demo.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
   await demo.goto(new URL('../buildings.html', page.url()).href);
   await demo.waitForFunction(() => document.querySelector('#heightValue')!.textContent === '105 m', null, { timeout: 10000 });
   const box = (await demo.locator('canvas').boundingBox())!;
@@ -327,6 +342,9 @@ test('the building demo changes height and opacity', async () => {
   await demo.locator('#lighting').press('Home');
   assert.equal(await demo.textContent('#lightingValue'), '0%');
   assert.equal(await demo.textContent('#hit'), 'Building 9 · 105 m');
+  await demo.locator('#samples').selectOption('4');
+  await demo.locator('#ratio').selectOption('1');
+  assert.equal(await demo.locator('canvas').getAttribute('width'), '512');
   await demo.locator('#shape').selectOption('mansard');
   await demo.locator('#shadow').press('Home');
   assert.equal(await demo.textContent('#shadowValue'), '0%');
