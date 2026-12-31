@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { defaults, fromHash, toHash } from '../src/state.ts';
+import { activeEngine, defaults, fromHash, toHash } from '../src/state.ts';
 
 test('links restore the whole comparison', () => {
   const state = defaults();
@@ -18,7 +18,19 @@ test('links restore a projection, the graticule, the guides and the distortion',
 });
 
 test('invalid links fall back to the defaults', () => {
-  for (const hash of ['', '#3/35/139', '#map=x/1/2&layout=grid&divider=9&style=none&a=webgpu', '#map=2/100/0']) {
+  for (const hash of ['', '#3/35/139', '#map=x/1/2&layout=grid&divider=9&style=none&a=invalid', '#map=2/100/0']) {
     assert.deepEqual(fromHash(hash, ['demotiles']), defaults());
   }
+});
+
+test('a WebGPU comparison survives a visit to globe and projected views', () => {
+  const state = { ...defaults(), a: 'continuous' as const, b: 'webgpu' as const };
+  const restored = fromHash(toHash(state), ['demotiles']);
+  assert.deepEqual(restored, state);
+  assert.equal(activeEngine(restored.b, false, false, false), 'continuous');
+  assert.equal(activeEngine(restored.b, true, false, true), 'continuous');
+  assert.equal(activeEngine(restored.b, false, true, true), 'continuous');
+  assert.equal(activeEngine(restored.b, false, false, true), 'webgpu');
+  assert.equal(activeEngine('tiles', true, false, true), 'continuous');
+  assert.equal(activeEngine('tiles', false, true, true), 'tiles');
 });

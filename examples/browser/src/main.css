@@ -49,8 +49,9 @@ button:hover, select:hover, summary:hover { background: #ffffff17; }
 .pill, .segmented { display: flex; align-items: center; padding: 3px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 3px 14px #0006; backdrop-filter: blur(8px); max-width: 100%; }
 .top .pill { padding-right: 8px; }
 .pill select { min-width: 0; text-overflow: ellipsis; }
-.side { display: grid; place-items: center; flex: none; width: 28px; height: 24px; margin: 0 3px; border-radius: 6px; font-size: 12px; background: var(--accent); color: #0c1512; }
-[data-engine="gl"] .side { background: var(--maplibre); }
+.side { display: grid; place-items: center; flex: none; width: 34px; height: 24px; margin: 0 3px; border-radius: 6px; font-size: 12px; background: var(--accent); color: #0c1512; }
+[data-engine="webgpu"] .side { background: #72dfc0; }
+[data-engine="gl"] .side { background: var(--maplibre); width: 28px; }
 .stats { padding: 3px 9px; background: var(--panel); border-radius: 7px; font-variant-numeric: tabular-nums; color: var(--muted); overflow-wrap: anywhere; }
 .stats b { color: var(--text); font-weight: 600; }
 .stats.error { color: #ff9d8f; }

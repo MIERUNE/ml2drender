@@ -1,8 +1,7 @@
 import type { Crs, SourceTile, Tile } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
-import type { ContinuousView, GlyphOptions, WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
+import type { ContinuousView, GlyphOptions, TileImage, WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
 
-type TileImage = Pick<Extract<WorkerResponse, { kind: 'image' }>, 'bitmap' | 'renderMs' | 'loading' | 'fading'>;
 type SourceData = Pick<Extract<WorkerResponse, { kind: 'source' }>, 'data' | 'renderMs'>;
 
 // Each worker's WASM memory stays at its peak (hundreds of MB for a dense style in a projected CRS). Touch devices,
@@ -122,7 +121,15 @@ export class TileWorker {
     }
   }
 
-  async init(style: StyleSpecification, continuous = false, glyphs?: GlyphOptions): Promise<void> {
+  clear() {
+    const generation = ++this.generation;
+    for (const slot of this.slots) {
+      this.rejectAll(slot, new Error('Style changed'));
+      slot.worker.postMessage({ kind: 'clear', generation } satisfies WorkerRequest);
+    }
+  }
+
+  async init(style: StyleSpecification, continuous = false, glyphs?: GlyphOptions, gpu = false): Promise<void> {
     this.prepare(continuous);
     const replaced = new Error('Style changed');
 
@@ -141,7 +148,7 @@ export class TileWorker {
       const progressive = continuous && index === 0;
       const animate = progressive && !matchMedia('(prefers-reduced-motion: reduce)').matches;
       const cache = progressive ? { ttlMs: Infinity } : CACHE;
-      slot.worker.postMessage({ kind: 'init', generation, style, cache, glyphs, continuous: progressive, symbolFadeDuration: animate ? 180 : 0 } satisfies WorkerRequest);
+      slot.worker.postMessage({ kind: 'init', generation, style, cache, glyphs, gpu, continuous: progressive, symbolFadeDuration: animate ? 180 : 0 } satisfies WorkerRequest);
     })));
   }
 

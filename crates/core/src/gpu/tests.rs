@@ -2,6 +2,30 @@ use super::*;
 use crate::View;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[test]
+fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
+    let rows = Arc::new(vec![[0; 4], [1, 2, 3, 4], [5, 6, 7, 8]]);
+    let mut out = Writer::default();
+    out.words(1, "index", 0, &[0]);
+    out.surface(2, &rows, 1..2);
+    out.surface(2, &rows, 2..3);
+    // Images share the payload but have their own entries in the header.
+    assert_eq!(out.len(), 36);
+    out.payload.extend_from_slice(&9_u32.to_le_bytes());
+    out.surface(3, &rows, 1..3);
+    out.words(4, "index", 0, &[10]);
+    assert_eq!(out.payload.len(), 12);
+    assert_eq!(out.writes[1], json!({"mesh":2,"buffer":"vertex","offset":16,"start":4,"length":16}));
+    assert_eq!(out.writes[2]["start"], 20);
+    assert_eq!(out.writes[3]["start"], 40);
+    assert_eq!(out.writes[4]["start"], 72);
+
+    let frame = out.finish(b"{}");
+    assert_eq!(&frame[..8], b"\x04\0\0\0{}  ");
+    let expected: Vec<_> = (0_u32..=9).chain(1..=8).chain([10]).flat_map(u32::to_le_bytes).collect();
+    assert_eq!(frame[8..], expected);
+}
+
 /// Stands in for the executor: buffers by mesh, and the last header.
 #[derive(Default)]
 struct Gpu {
@@ -1925,4 +1949,29 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![15.; 129 * 129]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+}
+
+#[test]
+fn one_instance_per_wall_preserves_the_projection_and_pick_triangles() {
+    let layer = json!({"id":"homes","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":200,"fill-extrusion-vertical-gradient":true}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let surface = &r.gpu.extrusions[&1].rows;
+    let instances = surface.as_chunks::<3>().0;
+    let walls: Vec<_> = instances.iter().filter(|r| r[2][0] == WALL_TAG).collect();
+    assert_eq!(walls.len(), 4);
+    assert_eq!(instances.len(), 6);
+    assert_eq!(extrusion_triangles(surface).count(), 10);
+    for wall in walls {
+        let [a, d, c] = *wall;
+        let mut triangles = extrusion_triangles(wall);
+        assert_eq!(triangles.next(), Some([a, [d[0], d[1], a[2], a[3]], d]));
+        assert_eq!(triangles.next(), Some([a, d, [a[0], a[1], c[1], c[2]]]));
+        assert!(triangles.next().is_none());
+    }
+    gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+    assert_eq!(gpu.written, 0);
 }
