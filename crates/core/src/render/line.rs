@@ -358,7 +358,7 @@ impl LineBucket {
         let overscaling = overscaling(&tf.tile);
         let shared = Joints::shared(layer, ctx, &tf.tile);
         let edits = super::patch::Edits::new(
-            per_feature && ctx.transform.warp().is_none() && layer.layout("line-sort-key").is_constant(),
+            per_feature && ctx.transform.warp().is_none() && layer.layout(Layout::LineSortKey).is_constant(),
         );
 
         // Raw polylines avoid `Builder::add_line` and store ~10× less memory when no feature

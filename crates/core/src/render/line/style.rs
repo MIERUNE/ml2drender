@@ -106,9 +106,9 @@ impl<'a> LineStyle<'a> {
             transitioning,
             shared_paint: !transitioning && PAINT_KEYS.iter().all(|&key| layer.paint(key).is_feature_constant()),
             shared_dims: shared_line_dims(layer, ctx),
-            shared_layout: ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
+            shared_layout: [Layout::LineJoin, Layout::LineCap, Layout::LineMiterLimit, Layout::LineRoundLimit]
                 .iter()
-                .all(|&name| layer.layout(name).is_feature_constant()),
+                .all(|&key| layer.layout(key).is_feature_constant()),
             shared_dash: layer.paint(Paint::LineDasharray).is_feature_constant(),
             const_floor_width,
             can_thin,
