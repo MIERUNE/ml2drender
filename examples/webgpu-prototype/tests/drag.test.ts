@@ -225,6 +225,20 @@ test('layer opacity survives a move between flat, draped and multisampled ground
   }
 });
 
+for (const ao of [false, true]) test(`panning flat buildings with wall AO ${ao ? 'on' : 'off'} updates pixels and hits without uploads`, async () => {
+  const frames = await run('buildingPan', ao);
+  for (const [i, frame] of frames.entries()) {
+    if (i === 0) assert.ok(frame.uploaded > 0);
+    else assert.equal(frame.uploaded, 0);
+    assert.ok(frame.equal, JSON.stringify({ i, ...frame }));
+    assert.ok(frame.probes > 0);
+    assert.equal(frame.mismatches, 0);
+    const centered = i % 4 === 0 || i % 4 === 3;
+    assert.deepEqual(frame.center, centered ? [2] : []);
+    assert.equal(!!frame.red, centered);
+  }
+});
+
 test('pitch, shared depth and a foreground ridge agree with visible building hits', async t => {
   const states = await run('ridge');
   for (const state of states) t.diagnostic(JSON.stringify(state));
@@ -304,7 +318,11 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
 });
 
 test('4x MSAA smooths the silhouette without double blending or changing hits', async t => {
-  for (const row of await run('sceneSamples')) {
+  const rows = await run('sceneSamples');
+  // One pass, two passes sharing depth, then one pass again, at the same size.
+  assert.deepEqual(rows[1]!.states[0], rows[0]!.states[0]);
+  assert.deepEqual(rows[2]!.states, rows[0]!.states);
+  for (const row of rows) {
     t.diagnostic(JSON.stringify(row));
     const [off, on, restored] = row.states;
     assert.deepEqual(restored, off);

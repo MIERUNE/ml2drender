@@ -15,7 +15,7 @@ export function wasmLimit(module: WebAssembly.Module | undefined, bytes?: number
 }
 
 // The standard build needs 21 pages for the stack and static data. The optional
-// font-faces tables raise this to 73. Leave some room for build-to-build changes.
+// font-faces tables raise this to 27. Leave some room for build-to-build changes.
 const initialPages = new WeakMap<WebAssembly.Module, number>();
 
 /** Supply a fresh memory to each instance, including standalone benchmark callers. */
@@ -23,7 +23,7 @@ export function createWasmMemory(module: WebAssembly.Module, limit = DEFAULT_BYT
   let initial = initialPages.get(module);
   if (initial === undefined) {
     const fonts = WebAssembly.Module.exports(module).some(e => e.name === 'style_compile_with_local_glyphs');
-    initial = fonts ? 80 : 24;
+    initial = fonts ? 32 : 24;
     initialPages.set(module, initial);
   }
   return new WebAssembly.Memory({ initial, maximum: limit / PAGE_BYTES });

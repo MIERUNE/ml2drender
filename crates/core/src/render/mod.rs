@@ -861,7 +861,7 @@ mod tests {
         // A solid L needs no triangulation, even in scratch. A later pattern
         // still gets the same indices as a fresh earcut of the ring.
         assert!(earcut.is_none() && indices.is_empty() && edges.is_empty());
-        let mut expected: Vec<usize> = Vec::new();
+        let mut expected: Vec<u32> = Vec::new();
         earcut::Earcut::new().earcut_slice(&points, &[], &mut expected);
         assert_eq!(expected.len(), 12);
         for _ in 0..2 {
@@ -1004,7 +1004,7 @@ mod tests {
                 t.occ[4] = 1;
             }
             for t in indices.as_chunks::<3>().0 {
-                raster::triangle(&mut expected, mask, t.map(|i| points[i]), [[]; 3], &mut |_| Some(c));
+                raster::triangle(&mut expected, mask, t.map(|i| points[i as usize]), [[]; 3], &mut |_| Some(c));
             }
             let mut max_count = 0;
             assert!(raster::Scan::default().runs(actual.clip, &points, &outline, |y, x0, x1, count| {
@@ -1036,16 +1036,16 @@ mod tests {
             // repeated and crossing edges; some rings are holes, some lie outside the first.
             let grid = [4, 16, 256][case % 3] as u64;
             let mut points: Vec<[f64; 2]> = Vec::new();
-            let mut holes = Vec::new();
+            let mut holes: Vec<u32> = Vec::new();
             for ring in 0..1 + next(3) {
                 if ring != 0 {
-                    holes.push(points.len());
+                    holes.push(points.len() as u32);
                 }
                 for _ in 0..3 + next(6) {
                     points.push([next(grid) as f64 * (256 / grid) as f64, next(grid) as f64 * (256 / grid) as f64]);
                 }
             }
-            let mut indices: Vec<usize> = Vec::new();
+            let mut indices: Vec<u32> = Vec::new();
             earcut.earcut_slice(&points, &holes, &mut indices);
             let mut outline = Vec::new();
             if !holes.is_empty() || !simple_ring_outline(&points, &mut outline) {
@@ -1069,7 +1069,7 @@ mod tests {
             let clip = [next(6) as usize, next(6) as usize, w - next(6) as usize, h - next(6) as usize];
             let mut expected = vec![0usize; w * h];
             for t in indices.as_chunks::<3>().0 {
-                if let Some(setup) = raster::Setup::new(clip, t.map(|i| screen[i])) {
+                if let Some(setup) = raster::Setup::new(clip, t.map(|i| screen[i as usize])) {
                     setup.runs(|y, x0, x1| expected[y * w + x0..y * w + x1].iter_mut().for_each(|n| *n += 1));
                 }
             }
@@ -1942,7 +1942,7 @@ mod tests {
             let mut edges = Vec::new();
             for t in indices.as_chunks::<3>().0 {
                 for i in 0..3 {
-                    let (a, b) = (points[t[i]], points[t[(i + 1) % 3]]);
+                    let (a, b) = (points[t[i] as usize], points[t[(i + 1) % 3] as usize]);
                     if (north && a[1] <= 0. && b[1] <= 0.) || (south && a[1] >= EXTENT && b[1] >= EXTENT) {
                         edges.push((a, b));
                     }

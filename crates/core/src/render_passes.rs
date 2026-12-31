@@ -87,7 +87,7 @@ impl Renderer {
         }
         for (i, layer) in self.style.layers.iter().enumerate() {
             if visible[i]
-                && matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
+                && crate::layer_traits::traits(layer.layer_type()).keeps_mesh
                 && self.layer_opacity(layer) != Some(0.0)
                 && let Some(src) = layer.source()
             {

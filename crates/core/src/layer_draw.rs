@@ -9,7 +9,7 @@ use super::{
 };
 #[cfg(feature = "scene-capture")]
 use super::{Scene, SceneItem, scene};
-use render::raster::{LayerBlend, Rgba, Target};
+use render::raster::{LayerBlend, Target};
 use render::raster_layer::RasterParams;
 
 /// Per-frame state used only when painting a full target. Reuse it across layers.
@@ -18,7 +18,7 @@ pub(super) struct FullDraw<'a> {
     pub(super) placement_margin: f64,
     pub(super) warp: Option<&'a reproject::Warp>,
     pub(super) warped_pending: bool,
-    pub(super) heatmaps: Vec<Vec<Rgba>>,
+    pub(super) heatmaps: Vec<render::heatmap::HeatmapResult>,
     pub(super) last_bucket_use: HashMap<(&'a str, usize), (usize, bool)>,
     pub(super) index: Option<&'a mut FeatureIndex>,
     pub(super) padding: &'a mut [f64],
@@ -189,16 +189,14 @@ impl Renderer {
                 self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
                     LayerType::Heatmap => {
                         let Some(draw) = full.as_mut() else { return };
-                        let colors = render::heatmap::draw_heatmap(dest, layer, lctx, tiles);
-                        render::heatmap::blend(dest, &colors, None);
-                        #[cfg(feature = "scene-capture")]
-                        if let Some(scene) = draw.scene.as_deref_mut().filter(|_| capture)
-                            && colors.iter().any(|c| c[3] > 0.0)
-                        {
-                            scene.require_raster(i);
-                        }
-                        if !colors.is_empty() {
-                            draw.heatmaps.push(colors);
+                        if let Some(hm) = render::heatmap::draw_heatmap(dest, layer, lctx, tiles) {
+                            #[cfg(feature = "scene-capture")]
+                            if let Some(scene) = draw.scene.as_deref_mut().filter(|_| capture)
+                                && hm.has_alpha()
+                            {
+                                scene.require_raster(i);
+                            }
+                            draw.heatmaps.push(hm);
                         }
                     }
                     _ => {

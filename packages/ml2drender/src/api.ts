@@ -2,7 +2,7 @@
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
 import type { FilterSpecification, LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { planStructure, type SourceAdd, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
+import { planStructure, stringifyCapturedStyle, type SourceAdd, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
 import type { ImageSet } from './images.ts';
 
 /** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
@@ -633,12 +633,12 @@ export function sourceFiltersJson({ sourceFilters }: Pick<InitOptions, 'sourceFi
 }
 
 /** Capture the style once, before adding renderer-only source filters. */
-export function prepareStyle(style: StyleSpecification, sourceFilters?: string, composed = false): [string, StyleSnapshot] {
+export function prepareStyle(style: StyleSpecification, sourceFilters?: string, mode?: 'session' | 'composed'): [string, StyleSnapshot] {
   if (!style || typeof style !== 'object' || !Array.isArray(style.layers)) {
     throw new Error('Style must contain a layers array');
   }
-  const json = JSON.stringify(style);
-  const snapshot = new StyleSnapshot(style, composed, json);
+  const json = mode ? stringifyCapturedStyle(style) : JSON.stringify(style);
+  const snapshot = new StyleSnapshot(style, mode === 'composed', json);
   return [sourceFilters ? `${json.slice(0, -1)},${sourceFilters}}` : json, snapshot];
 }
 

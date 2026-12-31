@@ -623,6 +623,50 @@ const tests = {
     return out;
   },
 
+  async buildingPan(ao = false) {
+    const style = { version: 8, sources: { city: { type: 'geojson', data: polygon() } }, layers: [
+      { id: 'tower', type: 'fill-extrusion', source: 'city',
+        paint: { 'fill-extrusion-height': 900, 'fill-extrusion-color': '#f00',
+          ...(ao && { 'fill-extrusion-ambient-occlusion-wall-radius': 100,
+            'fill-extrusion-ambient-occlusion-wall-intensity': 0.75 }) } },
+    ] };
+    const camera = (dx: number, dy: number) => ({
+      ...view(), center: toLngLat(256 + dx, 256 + dy), pitch: 38, bearing: 21, pixelRatio: 1.5,
+    });
+    const core = new Core(wasm, style, camera(0, 0));
+    const live = await gpu();
+    const fresh = await gpu();
+    const results = [];
+    for (const samples of [1, 4] as const) {
+      live.setSceneSamples(samples);
+      fresh.setSceneSamples(samples);
+      for (const v of [camera(0, 0), camera(96.5, 0), camera(96.5, -80), camera(0, 0)]) {
+        core.setView(v);
+        live.prepare(core.gpuFrame());
+        live.present();
+        const reference = new Core(wasm, style, v);
+        fresh.reset();
+        fresh.prepare(reference.gpuFrame());
+        fresh.present();
+        // Start both readbacks before the browser presents either canvas.
+        const [a, b] = await Promise.all([live.pixels(), fresh.pixels()]);
+        let probes = 0, mismatches = 0;
+        for (let y = 8; y < 512; y += 16) for (let x = 8; x < 512; x += 16) {
+          const hits = live.hits(x, y);
+          if (hits.length) probes++;
+          if (hits.join() !== fresh.hits(x, y).join()) mismatches++;
+        }
+        results.push({ uploaded: live.uploaded, equal: a.every((v, i) => v === b[i]), probes, mismatches,
+          center: live.hits(256, 256), red: a[4 * (384 * 768 + 384)] });
+        reference.free();
+      }
+    }
+    live.destroy();
+    fresh.destroy();
+    core.free();
+    return results;
+  },
+
   async ridge() {
     const features = [1, 2].map(id => ({ type: 'Feature', id, properties: {},
       geometry: { type: 'Polygon', coordinates: [[toLngLat(160,178), toLngLat(280,178),
@@ -785,12 +829,18 @@ const tests = {
     const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson', data } }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': '#000' } },
       { id: 'land', type: 'fill', source: 's', filter: ['==', ['id'], 2], paint: { 'fill-color': '#fff' } },
-      layer('high', 100, '#f00'), layer('low', 40, '#00f'),
+      layer('high', 100, '#f00'),
+      // A transparent 2D layer forces a pass boundary without changing the expected color.
+      { id: 'between', type: 'background', layout: { visibility: 'none' }, paint: { 'background-color': 'transparent' } },
+      layer('low', 40, '#00f'),
     ] }, view());
     const e = await gpu();
     const out = [];
-    for (const [pitch, ratio] of [[0, 1], [36, 1], [36, 2], [0, 1]] as const) {
-      e.change(core, () => core.setView({ ...view(), pitch, pixelRatio: ratio }));
+    for (const [pitch, ratio, split] of [[0, 1, false], [0, 1, true], [0, 1, false], [36, 1, false], [36, 2, false], [0, 1, false]] as const) {
+      e.change(core, () => {
+        core.edit([{ type: 'layout', id: 'between', property: 'visibility', value: split ? 'visible' : 'none' }]);
+        core.setView({ ...view(), pitch, pixelRatio: ratio });
+      });
       const states = [];
       for (const samples of [1, 4, 1] as const) {
         e.setSceneSamples(samples);
@@ -809,7 +859,7 @@ const tests = {
         }
         states.push({ partial, hash, ground: e.groundPasses, hits: e.hits(203, 216), color: [...pixels.slice(center, center + 4)] });
       }
-      out.push({ pitch, ratio, states });
+      out.push({ pitch, ratio, split, states });
     }
     e.destroy();
     core.free();

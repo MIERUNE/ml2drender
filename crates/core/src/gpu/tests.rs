@@ -2,6 +2,30 @@ use super::*;
 use crate::View;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[test]
+fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
+    let rows = Arc::new(vec![[0; 4], [1, 2, 3, 4], [5, 6, 7, 8]]);
+    let mut out = Writer::default();
+    out.words(1, "index", 0, &[0]);
+    out.surface(2, &rows, 1..2);
+    out.surface(2, &rows, 2..3);
+    // Images share the payload but have their own entries in the header.
+    assert_eq!(out.len(), 36);
+    out.payload.push(9_u32.to_le_bytes());
+    out.surface(3, &rows, 1..3);
+    out.words(4, "index", 0, &[10]);
+    assert_eq!(out.payload.len(), 3);
+    assert_eq!(out.writes[1], json!({"mesh":2,"buffer":"vertex","offset":16,"start":4,"length":16}));
+    assert_eq!(out.writes[2]["start"], 20);
+    assert_eq!(out.writes[3]["start"], 40);
+    assert_eq!(out.writes[4]["start"], 72);
+
+    let frame = out.finish(b"{}");
+    assert_eq!(&frame[..8], b"\x04\0\0\0{}  ");
+    let expected: Vec<_> = (0_u32..=9).chain(1..=8).chain([10]).flat_map(u32::to_le_bytes).collect();
+    assert_eq!(frame[8..], expected);
+}
+
 /// Stands in for the executor: buffers by mesh, and the last header.
 #[derive(Default)]
 struct Gpu {
@@ -185,7 +209,7 @@ impl Gpu {
             }
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
                 assert_eq!(pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 }, mesh["vertex"].len());
-                let camera = json!([d["rotation"], d["perspective"], d["wall"]["intensity"]]);
+                let camera = json!([d["rotation"], d["perspective"], d["heightScale"], d["wall"]["intensity"]]);
                 let mut bytes = mesh["vertex"].clone();
                 if let Some(id) = d["wall"]["mesh"].as_u64() {
                     let colors = &self.meshes[&id]["vertex"];
@@ -2147,4 +2171,80 @@ fn terrain_reuses_flat_roofs_across_changes_in_wall_count_and_keeps_clipped_shad
             assert_eq!(mesh.rows.len() > old.rows.len(), slope != 0.);
         }
     }
+}
+
+#[test]
+fn one_instance_per_wall_preserves_the_projection_and_pick_triangles() {
+    let layer = json!({"id":"homes","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":200,"fill-extrusion-vertical-gradient":true}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let surface = &r.gpu.extrusions[&1].rows;
+    let instances = surface.as_chunks::<3>().0;
+    let walls: Vec<_> = instances.iter().filter(|r| r[2][0] == WALL_TAG).collect();
+    assert_eq!(walls.len(), 4);
+    assert_eq!(instances.len(), 6);
+    assert_eq!(extrusion_triangles(surface).count(), 10);
+    for wall in walls {
+        let [a, d, c] = *wall;
+        let mut triangles = extrusion_triangles(wall);
+        assert_eq!(triangles.next(), Some([a, [d[0], d[1], a[2], a[3]], d]));
+        assert_eq!(triangles.next(), Some([a, d, [a[0], a[1], c[1], c[2]]]));
+        assert!(triangles.next().is_none());
+    }
+    gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+    assert_eq!(gpu.written, 0);
+}
+
+#[test]
+fn flat_buildings_keep_vertices_and_update_picks_when_panning() {
+    let layers = [json!({"id":"tower","type":"fill-extrusion","source":"s",
+        "paint":{"fill-extrusion-height":700}})];
+    let features = [regular(1, [0.044, 35.693], 0.007, 4)];
+    let start = View { center: [0.044, 35.693], pixel_ratio: 2., ..view() };
+    let mut r = renderer(&features, &layers, start);
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+    let first = r.take_feature_index().unwrap();
+    let held = Rc::clone(&r.gpu.extrusions[&1]);
+    let mut last = Vec::new();
+    for center in [[0.055, 35.693], [0.055, 35.681], start.center] {
+        let moved = View { center, ..start };
+        r.set_view(moved);
+        gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.written, 0);
+        assert!(Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+
+        let mut fresh = renderer(&features, &layers, moved);
+        fresh.enable_feature_queries();
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.header["draws"], expected.header["draws"]);
+        let fresh_index = fresh.take_feature_index().unwrap();
+        let current = hits(&mut fresh, fresh_index);
+        assert_ne!(last, current);
+        let index = r.take_feature_index().unwrap();
+        assert_hits(&mut r, index, &current);
+        last = current;
+    }
+    assert_hits(&mut r, first, &last);
+    r.set_view(View { zoom: 12.25, ..start });
+    gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+    assert!(gpu.written > 0);
+}
+
+#[test]
+fn sloped_roofs_rebuild_when_the_meter_scale_changes() {
+    let layers = [json!({"id":"tower","type":"fill-extrusion","source":"s",
+        "layout":{"fill-extrusion-roof-shape":"gabled"},"paint":{"fill-extrusion-height":300}})];
+    let mut r = renderer(&[regular(1, view().center, 0.01, 4)], &layers, view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let held = Rc::clone(&r.gpu.extrusions[&1]);
+    r.set_view(View { center: [0.044, 0.05], ..view() });
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
 }

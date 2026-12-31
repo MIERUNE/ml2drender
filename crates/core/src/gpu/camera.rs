@@ -212,14 +212,25 @@ impl<'a> Camera<'a> {
         emit_clipped(camera, self.center, self.focal, self.tiled, emit);
     }
 
-    pub(crate) fn tilt(&self) -> Option<Tilt> {
-        (!self.tiled).then(|| Tilt { center: self.center, rotation: self.rotation(), drape: self.drape() })
+    pub(crate) fn flat_view(&self) -> bool {
+        !self.tiled && self.grid.is_none()
+    }
+
+    pub(crate) fn tilt(&self, origin: [f64; 2], meters: bool) -> Tilt {
+        let [x, y] = self.t.world_to_screen(origin);
+        let (s, c) = self.t.bearing_rad.sin_cos();
+        Tilt {
+            center: self.center,
+            rotation: [c, s, x - self.center[0], y - self.center[1]],
+            height_scale: if meters { self.scale as f32 } else { 1. },
+            drape: self.drape(),
+        }
     }
 
     // Store north-up device offsets. Rotation around the target and
     // perspective can then change without rewriting the surface buffers.
-    pub(crate) fn local(&self, [x, y]: [f64; 2]) -> [f64; 2] {
-        [(x - self.t.center[0]) * self.t.pixel_ratio, (y - self.t.center[1]) * self.t.pixel_ratio]
+    pub(crate) fn local(&self, [x, y]: [f64; 2], origin: [f64; 2]) -> [f64; 2] {
+        [(x - origin[0]) * self.t.pixel_ratio, (y - origin[1]) * self.t.pixel_ratio]
     }
 
     pub(crate) fn elevation(&self, h: f64) -> f64 {
@@ -227,9 +238,7 @@ impl<'a> Camera<'a> {
     }
 
     pub(super) fn rotation(&self) -> [f64; 4] {
-        let (s, c) = self.t.bearing_rad.sin_cos();
-        let [x, y] = self.t.world_to_screen(self.t.center);
-        [c, s, x - self.center[0], y - self.center[1]]
+        self.tilt(self.t.center, false).rotation
     }
 
     pub(super) fn drape(&self) -> Drape {
@@ -504,13 +513,15 @@ fn grid_ray_agrees_with_projected_triangles() {
 #[derive(Clone, Copy)]
 pub(crate) struct Tilt {
     center: [f64; 2],
-    rotation: [f64; 4],
+    pub(super) rotation: [f64; 4],
+    pub(super) height_scale: f32,
     drape: Drape,
 }
 
 impl Tilt {
     fn transform(&self, [x, y, z]: Point) -> Point {
         let [c, s, dx, dy] = self.rotation;
+        let z = f64::from(z as f32 * self.height_scale);
         let [sin, cos, focal, _] = self.drape.0;
         let v = x * s + y * c + dy;
         [x * c - y * s + dx, v * cos - z * sin, focal - v * sin - z * cos]

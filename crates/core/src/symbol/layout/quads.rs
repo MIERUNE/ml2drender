@@ -3,7 +3,7 @@
 use super::super::anchors::{self, Anchor, P};
 use super::super::glyphs::{BORDER, Glyph};
 use super::super::shaping::{self, IMAGE_PADDING, ONE_EM, PositionedIcon, SHAPING_DEFAULT_OFFSET, Shaping, Tex};
-use super::bucket::{CollisionBox, IconPatch, Quad, QuadArena, QuadSlice, int16};
+use super::bucket::{CollisionBox, IconPatch, Quad, QuadArena, QuadSlice, to_i16};
 use crate::render::EXTENT;
 use std::mem::MaybeUninit;
 use std::rc::Rc;
@@ -123,11 +123,11 @@ pub(super) fn collision_box(
         ];
     }
     Some(CollisionBox {
-        anchor: [int16(anchor.x), int16(anchor.y)],
-        x1: int16(b[0]),
-        y1: int16(b[1]),
-        x2: int16(b[2]),
-        y2: int16(b[3]),
+        anchor: [to_i16(anchor.x), to_i16(anchor.y)],
+        x1: to_i16(b[0]),
+        y1: to_i16(b[1]),
+        x2: to_i16(b[2]),
+        y2: to_i16(b[3]),
     })
 }
 

@@ -8,7 +8,11 @@ use ex::style::Layout;
 use lighting::Effects;
 pub(crate) use lighting::ExtrusionLight;
 
-use crate::gpu::{Surface, camera::Camera};
+use crate::gpu::{
+    Surface, WALL_TAG,
+    camera::{Camera, Tilt},
+    extrusion_triangles,
+};
 use crate::render::changes::Revision;
 type Vertex = [f64; 3];
 
@@ -93,9 +97,9 @@ enum WallAo {
 
 #[derive(PartialEq)]
 struct Inputs {
-    // North-up coordinates are offsets in device pixels. Pitch and bearing
-    // only affect the draw transform unless they also change style inputs.
-    center: [f64; 2],
+    // World CSS pixels. North-up device offsets are relative to this point.
+    origin: [f64; 2],
+    meter_heights: bool,
     world_size: f64,
     pixel_ratio: f64,
     light: ExtrusionLight,
@@ -130,6 +134,31 @@ pub(crate) struct ExtrusionMesh {
     // Full occlusion endpoint for each vertex. The hit index only needs rows.
     pub(crate) occluded: Option<Rc<Vec<[u32; 1]>>>,
     pub(crate) contacts: usize,
+}
+
+impl ExtrusionMesh {
+    pub(crate) fn tilt(&self, camera: &Camera) -> Tilt {
+        camera.tilt(self.inputs.origin, self.inputs.meter_heights)
+    }
+}
+
+// Use the middle of the contributing tiles, independent of pan history.
+// Fall back to a camera-relative mesh for oversized or distant tiles so
+// subtracting two large f32 offsets cannot lose subpixel precision.
+fn tile_anchor(ctx: &Ctx, tiles: &[TileInput]) -> Option<[f64; 2]> {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for input in tiles {
+        let start = ctx.tile_origin(&input.tile);
+        let size = ctx.tile_px(&input.tile);
+        for i in 0..2 {
+            lo[i] = lo[i].min(start[i]);
+            hi[i] = hi[i].max(start[i] + size);
+        }
+    }
+    let t = ctx.transform;
+    let origin = [0, 1].map(|i| (lo[i] + hi[i]) * 0.5);
+    (0..2).all(|i| (hi[i] - lo[i]).max((origin[i] - t.center[i]).abs()) * t.pixel_ratio <= 16384.).then_some(origin)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,7 +220,8 @@ pub(crate) fn gpu_extrusions(
     let roof = roof_color.then(|| color(Paint::FillExtrusionRoofColor));
     let mut buckets = Vec::with_capacity(tiles.len());
     let mut inputs = Inputs {
-        center: t.center,
+        origin: t.center,
+        meter_heights: false,
         world_size: t.world_size,
         pixel_ratio: t.pixel_ratio,
         light: light.geometry_light(),
@@ -209,6 +239,9 @@ pub(crate) fn gpu_extrusions(
         contacts: ground_ao > 0. && ground_radius > 0.,
         tiles: Vec::with_capacity(tiles.len()),
     };
+    // Sloped roofs, shadows, terrain and rounding can bake the camera's
+    // meters-to-pixels scale into geometry or lighting. Keep their old path.
+    let mut anchored = camera.flat_view() && light.shadow == 0. && !inputs.contacts && rounding.is_none();
     for (i, tf) in tiles.iter().enumerate() {
         // A layer can mix pitched and flat roofs. Both buckets have identical
         // feature ordering, but each has its own polygon and triangle ranges.
@@ -235,6 +268,7 @@ pub(crate) fn gpu_extrusions(
             let layout = |key| ctx.layout(layer, key, Some(feature), &tf.tile);
             let shape = shape.clone().unwrap_or_else(|| layout(Layout::FillExtrusionRoofShape));
             let shape = shape.as_str().unwrap_or("flat");
+            anchored &= shape == "flat";
             let direction = direction.map(|v| v.unwrap_or_else(|| num(&layout(Layout::FillExtrusionRoofDirection))));
             let rise = rise.as_ref().map(|get| get(feature, &tf.tile).max(0.));
             if shape == "flat" && rounding.is_some() {
@@ -270,6 +304,13 @@ pub(crate) fn gpu_extrusions(
         });
         buckets.push((i, bucket, rounded));
     }
+    if anchored
+        && !inputs.tiles.is_empty()
+        && let Some(origin) = tile_anchor(ctx, &inputs.tiles)
+    {
+        inputs.origin = origin;
+        inputs.meter_heights = true;
+    }
     let previous = previous.filter(|old| !camera.tiled && old.inputs == inputs);
     let mesh = match previous {
         Some(old) if !terrain_changed => Rc::clone(old),
@@ -277,7 +318,7 @@ pub(crate) fn gpu_extrusions(
     };
     if let Some(idx) = index {
         idx.begin_layer(layer, bounds);
-        let tilt = camera.tilt();
+        let tilt = (!camera.tiled).then(|| mesh.tilt(camera));
         for pick in &mesh.picks {
             idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, tilt);
             let (i, bucket, _) = &buckets[pick.tile];
@@ -314,6 +355,28 @@ fn wall_strip<T: Copy>(
     band(bottom, pair(top));
 }
 
+// Fold only losslessly representable quads. The tile clipper can turn a
+// band into an arbitrary fan, and a sloped AO break can have unequal feet.
+fn pack_wall(rows: &mut Vec<Row>, occluded: &mut Option<Vec<[u32; 1]>>, start: usize) {
+    let [a, b, d, left, right, c] = &rows[start..] else { return };
+    if a == left && d == right && a[..2] == c[..2] && b[..2] == d[..2] && b[2..] == a[2..] {
+        // The shader reconstructs both bottom colors from the first row.
+        if let Some(colors) = occluded {
+            let [a, b, d, left, right, c] = colors[start..] else { return };
+            if a != b || a != left || d != right {
+                return;
+            }
+            colors[start + 1] = d;
+            colors[start + 2] = c;
+            colors.truncate(start + 3);
+        }
+        let packed = [WALL_TAG, c[2], c[3], 0];
+        rows[start + 1] = *d;
+        rows[start + 2] = packed;
+        rows.truncate(start + 3);
+    }
+}
+
 fn build_mesh(
     inputs: Inputs,
     buckets: &[Buckets],
@@ -339,7 +402,7 @@ fn build_mesh(
         let meter = camera.meter() * EXTENT / (ctx.tile_px(&input.tile) * t.pixel_ratio);
         let local = |p| {
             let [x, y] = to_world(p);
-            camera.local([x + translate[0], y + translate[1]])
+            camera.local([x + translate[0], y + translate[1]], inputs.origin)
         };
         for &Style { group, height, base, opacity, wall, roof, ref shape, direction, rise } in &input.styles {
             let shape = shape.as_deref().unwrap_or("flat");
@@ -414,8 +477,9 @@ fn build_mesh(
                                 camera.clip_triangle(vertices, |p, v| write(p, shade(v)));
                             } else {
                                 for ([x, y, h], value) in vertices {
-                                    let [u, v] = camera.local([x, y]);
-                                    write([u as f32, v as f32, camera.elevation(h) as f32], shade(value));
+                                    let [u, v] = camera.local([x, y], inputs.origin);
+                                    let z = if inputs.meter_heights { h } else { camera.elevation(h) };
+                                    write([u as f32, v as f32, z as f32], shade(value));
                                 }
                             }
                         };
@@ -449,7 +513,8 @@ fn build_mesh(
                     && let Some((old, part)) = cached
                 {
                     let range = part.roof.clone();
-                    let z = (camera.elevation(anchor + height) as f32).to_bits();
+                    let h = anchor + height;
+                    let z = (if inputs.meter_heights { h } else { camera.elevation(h) } as f32).to_bits();
                     rows.extend(old.rows[range].iter().map(|&[x, y, _, color]| [x, y, z, color]));
                     if let Some(extra) = &mut occluded {
                         extra.extend(rows[roof_start..].iter().map(|row| [row[3]]));
@@ -465,7 +530,7 @@ fn build_mesh(
                         &mut shaper.scratch,
                     );
                     for tri in tris.as_chunks::<3>().0 {
-                        profile.triangles([0, 1, 2].map(|i| points[tri[i]]), |facet| {
+                        profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
                             let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
                             face(facet, roof, normal, false, &mut effects, &mut rows, &mut occluded);
                         });
@@ -505,7 +570,8 @@ fn build_mesh(
                                     let colors = [left, if heights[0] == heights[1] { left } else { color(1) }];
                                     std::array::from_fn(|i| {
                                         let [x, y] = xy[i];
-                                        let z = camera.elevation(anchor + heights[i]);
+                                        let h = anchor + heights[i];
+                                        let z = if inputs.meter_heights { h } else { camera.elevation(h) };
                                         (
                                             [
                                                 (x as f32).to_bits(),
@@ -518,10 +584,12 @@ fn build_mesh(
                                     })
                                 };
                                 wall_strip(foot, top, split, pair, |band| {
+                                    let start = rows.len();
                                     rows.extend(band.map(|(row, _)| row));
                                     if let Some(extra) = &mut occluded {
                                         extra.extend(band.map(|(_, full)| [full]));
                                     }
+                                    pack_wall(&mut rows, &mut occluded, start);
                                 });
                                 if cast {
                                     // The shadow has constant strength. The AO break lies
@@ -550,6 +618,7 @@ fn build_mesh(
                                     split,
                                     |[left, right]| [[c[0], c[1], left], [d[0], d[1], right]],
                                     |band| {
+                                        let start = rows.len();
                                         for tri in band.as_chunks::<3>().0 {
                                             face(
                                                 *tri,
@@ -561,6 +630,7 @@ fn build_mesh(
                                                 &mut occluded,
                                             );
                                         }
+                                        pack_wall(&mut rows, &mut occluded, start);
                                     },
                                 );
                             }
@@ -577,7 +647,7 @@ fn build_mesh(
             if start != rows.len() {
                 let mut lo = [f32::INFINITY; 3];
                 let mut hi = [f32::NEG_INFINITY; 3];
-                for v in &rows[start..] {
+                for v in extrusion_triangles(&rows[start..]).flatten() {
                     for i in 0..3 {
                         let a = f32::from_bits(v[i]);
                         lo[i] = lo[i].min(a);

@@ -526,7 +526,7 @@ impl CheckedEdges {
 pub(super) fn subdivide(
     points: &mut Vec<[f64; 2]>,
     start: usize,
-    triangles: &[usize],
+    triangles: &[u32],
     max: f64,
     tol: f64,
     safe_r2: f64,
@@ -534,10 +534,10 @@ pub(super) fn subdivide(
     caps: Option<(bool, bool)>,
     crs: &mut Vec<[f64; 2]>,
     boundary: &[[u32; 2]],
-) -> (Vec<usize>, bool) {
-    let mut mids: HashMap<(usize, usize), usize> = HashMap::default();
+) -> (Vec<u32>, bool) {
+    let mut mids: HashMap<(u32, u32), u32> = HashMap::default();
     let mut out = Vec::with_capacity(triangles.len());
-    let mut todo: Vec<[usize; 3]> = triangles.as_chunks::<3>().0.iter().map(|t| [t[0], t[1], t[2]]).collect();
+    let mut todo: Vec<[u32; 3]> = triangles.as_chunks::<3>().0.iter().map(|t| [t[0], t[1], t[2]]).collect();
     // Lazily cached projections for `points[start..]`: `f64::INFINITY` marks an uncomputed entry.
     // Reuse any ring projections already computed in `crs`.
     let initial = points.len() - start;
@@ -566,17 +566,18 @@ pub(super) fn subdivide(
         if let Some((north, south)) = caps {
             // A single vertex exactly on the boundary can never create a cap edge.
             // Keep crossings too: an outside vertex can create new outside midpoints.
-            let ys = t.map(|i| points[start + i][1]);
+            let ys = t.map(|i| points[start + i as usize][1]);
             let reaches = |d: [f64; 3]| d.iter().any(|&y| y < 0.) || d.iter().filter(|&&y| y == 0.).count() >= 2;
             if !(north && reaches(ys) || south && reaches(ys.map(|y| EXTENT - y))) {
                 continue;
             }
         }
-        let mut long = |a: usize, b: usize, points: &[[f64; 2]]| {
+        let mut long = |a: u32, b: u32, points: &[[f64; 2]]| {
             // Shared edges have the same length in both directions. Only the
             // adaptive interval can need a cached bend decision. The midpoint
             // itself is shared by mids.entry below for every split.
-            let (p, q) = (points[start + a], points[start + b]);
+            let (au, bu) = (a as usize, b as usize);
+            let (p, q) = (points[start + au], points[start + bu]);
             let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
             if d2 > max * max {
                 return true;
@@ -587,9 +588,9 @@ pub(super) fn subdivide(
             if mids.contains_key(&(a.min(b), a.max(b))) {
                 return true;
             }
-            checked.test(a, b, || {
-                let pa = projected(a, points, crs);
-                let pb = projected(b, points, crs);
+            checked.test(au, bu, || {
+                let pa = projected(au, points, crs);
+                let pb = projected(bu, points, crs);
                 if tol.is_infinite() {
                     if !pa[0].is_finite() || !pb[0].is_finite() {
                         return true;
@@ -621,11 +622,11 @@ pub(super) fn subdivide(
             out.extend(t);
             continue;
         }
-        let mut mid = |a: usize, b: usize, points: &mut Vec<[f64; 2]>| {
+        let mut mid = |a: u32, b: u32, points: &mut Vec<[f64; 2]>| -> u32 {
             *mids.entry((a.min(b), a.max(b))).or_insert_with(|| {
-                let (p, q) = (points[start + a], points[start + b]);
+                let (p, q) = (points[start + a as usize], points[start + b as usize]);
                 points.push([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0]);
-                points.len() - start - 1
+                (points.len() - start - 1) as u32
             })
         };
         // Rotate so that the split edges come first: (a, b) and, then, (b, c).
@@ -649,7 +650,7 @@ pub(super) fn subdivide(
             }
         }
     }
-    let boundary_intact = !boundary.is_empty()
-        && boundary.iter().all(|&[i, j]| !mids.contains_key(&(i.min(j) as usize, i.max(j) as usize)));
+    let boundary_intact =
+        !boundary.is_empty() && boundary.iter().all(|&[i, j]| !mids.contains_key(&(i.min(j), i.max(j))));
     (out, boundary_intact)
 }

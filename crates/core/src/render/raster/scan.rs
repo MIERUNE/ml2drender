@@ -52,18 +52,29 @@ pub(in crate::render) struct Setup<const E: usize = 3> {
 /// The reciprocal intersection only supplies a guess, checked on both sides in case
 /// of rounding or cancellation near a pixel center.
 #[inline]
-fn edge_cut_inv(mut lo: i64, mut hi: i64, x: f64, dy: f64, inv_dy: f64, y_term: f64) -> i64 {
+fn edge_cut_inv(lo: i64, hi: i64, x: f64, dy: f64, inv_dy: f64, y_term: f64) -> i64 {
+    (cut_at(lo, hi, x, dy, inv_dy, y_term) as i64).clamp(lo, hi)
+}
+
+/// Return an integral cut, possibly outside the span. The caller clips it.
+/// Only the fallback search needs bounds.
+#[inline(always)]
+fn cut_at(lo: i64, hi: i64, x: f64, dy: f64, inv_dy: f64, y_term: f64) -> f64 {
     let y_term = if dy < 0.0 { -y_term } else { y_term };
     let dy = dy.abs();
-    let before = |i: i64| dy * (i as f64 + 0.5 - x) < y_term;
-    let hint = ((x + y_term * inv_dy - 0.5).ceil() as i64).clamp(lo, hi);
-    if hint > lo && !before(hint - 1) {
-        hi = hint - 1;
-    } else if hint < hi && before(hint) {
-        lo = hint + 1;
-    } else {
+    let hint = (x + y_term * inv_dy - 0.5).ceil();
+    // Check both centers before converting the intersection to a pixel index.
+    // This avoids converting the clamped index back to f64 for each neighbor.
+    let before = |center: f64| dy * (center - x) < y_term;
+    if before(hint - 0.5) && !before(hint + 0.5) {
         return hint;
     }
+    search_cut(lo, hi, x, dy, y_term) as f64
+}
+
+#[cold]
+fn search_cut(mut lo: i64, mut hi: i64, x: f64, dy: f64, y_term: f64) -> i64 {
+    let before = |i: i64| dy * (i as f64 + 0.5 - x) < y_term;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if before(mid) {
@@ -211,7 +222,8 @@ impl<const E: usize> Setup<E> {
             }
             return;
         }
-        let (x0, x1) = (self.x0, self.x1 + 1);
+        // Keep the span in integral f64 columns until all edges have clipped it.
+        let (x0, x1) = (self.x0 as f64, (self.x1 + 1) as f64);
         'rows: for y in self.y0..=self.y1 {
             let cy = y as f64 + 0.5;
             let (mut row_x0, mut row_x1) = (x0, x1);
@@ -237,10 +249,12 @@ impl<const E: usize> Setup<E> {
                     }
                     continue;
                 }
-                let cut = edge_cut_inv(row_x0, row_x1, a[0], dy, inv_dy, y_term);
+                let cut = cut_at(self.x0, self.x1 + 1, a[0], dy, inv_dy, y_term);
                 if include {
-                    row_x0 = cut;
-                } else {
+                    if row_x0 < cut {
+                        row_x0 = cut;
+                    }
+                } else if row_x1 > cut {
                     row_x1 = cut;
                 }
                 if row_x0 >= row_x1 {
@@ -252,7 +266,7 @@ impl<const E: usize> Setup<E> {
                 continue;
             }
             let mut run: Option<i64> = None;
-            for x in row_x0..row_x1 {
+            for x in row_x0 as i64..row_x1 as i64 {
                 let cx = x as f64 + 0.5;
                 let inside = self.edges.iter().all(|(a, dx, dy, _, sign, include)| {
                     let e = sign * (dx * (cy - a[1]) - dy * (cx - a[0]));
@@ -883,4 +897,25 @@ pub fn varying_gradients<const N: usize>(p: [[f64; 2]; 3], v: [[f32; N]; 3]) -> 
 pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+#[test]
+fn clipped_edge_cuts_match_pixel_centers() {
+    // Crossings on either side of a center, outside the clip, or so
+    // far from the origin that adding the quotient loses the fraction.
+    for x in [-1e150, -1e16, -3.25, 0.5, 6.0, 13.5, 1e16, 1e150] {
+        for dy in [f64::from_bits(1), 0.1, 1.0, 7.0, 1e100] {
+            for center in [-0.5, 0.5, 3.5, 8.5, 13.5, 17.5] {
+                let tie = dy * (center - x);
+                for term in [tie.next_down(), tie, tie.next_up()] {
+                    for (lo, hi) in [(0, 17), (3, 14), (8, 9), (8, 8)] {
+                        let expected = (lo..hi).find(|&i| dy * (i as f64 + 0.5 - x) >= term).unwrap_or(hi);
+                        assert_eq!(edge_cut(lo, hi, x, dy, term), expected);
+                        assert_eq!(edge_cut(lo, hi, x, -dy, -term), expected);
+                    }
+                }
+            }
+        }
+    }
 }

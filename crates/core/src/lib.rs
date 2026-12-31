@@ -35,6 +35,7 @@ use feature_state::{FeatureStateKey, MAX_DIRTY_CHANGES};
 mod frame_bench;
 mod frame_cache;
 mod layer_draw;
+mod layer_traits;
 use layer_draw::LayerPass;
 pub(crate) mod geojson;
 #[cfg(feature = "gpu-prototype")]
@@ -1465,8 +1466,8 @@ impl Renderer {
         }
     }
 
-    /// Find the words of scripts without spaces, so that their labels can wrap. By default they stay
-    /// on one line, except with declared font faces, which bring a dictionary (`font-faces` feature).
+    /// Find the words of scripts without spaces, so that their labels can wrap. `None` (default) uses
+    /// the dictionary of the `word-breaks` feature. Without it, they stay on one line.
     pub fn set_word_breaker(&mut self, breaker: Option<WordBreaker>) {
         self.invalidate_frame();
         self.glyphs.store.set_word_breaker(breaker);
@@ -1496,7 +1497,8 @@ impl Renderer {
         for layer in &self.style.layers {
             let Some(id) = layer.source() else { continue };
             let Some(html) = self.sources.get(id).and_then(|s| s.attribution.as_deref()) else { continue };
-            if matches!(layer.layer_type(), LayerType::Background | LayerType::Unsupported(_))
+            if *layer.layer_type() == LayerType::Background
+                || !layer_traits::traits(layer.layer_type()).drawn
                 || (layer.layer_type() == &LayerType::FillExtrusion && self.active_warp().is_some())
                 || seen.contains(id)
                 || html.trim().is_empty()
@@ -2236,11 +2238,12 @@ impl Renderer {
         // Anti-alias non-globe projection domain boundaries once immediately after the last visible
         // surface layer (non-`Circle` / non-`Symbol`), so interleaved surface layers above earlier
         // markers are still covered while top markers/labels stay crisp and unclipped.
-        let boundary_aa_before = draw_warp.filter(|w| !w.is_globe() && !w.all_valid && !w.is_empty()).and_then(|_| {
-            self.style.layers.iter().enumerate().skip(start).rev().find_map(|(idx, l)| {
-                (visible[idx] && !matches!(l.layer_type(), LayerType::Circle | LayerType::Symbol)).then_some(idx + 1)
-            })
-        });
+        let boundary_aa_before =
+            draw_warp.filter(|w| !w.is_globe() && !w.all_valid && !w.is_empty()).and_then(|_| {
+                self.style.layers.iter().enumerate().skip(start).rev().find_map(|(idx, l)| {
+                    (visible[idx] && layer_traits::traits(l.layer_type()).surface).then_some(idx + 1)
+                })
+            });
         let mut boundary_aa_done = false;
         // Only layers drawn in the opaque pass need distinct depths. A cleared
         // background, if present, is removed from this count at index zero.

@@ -20,8 +20,9 @@ title: Open design issues
 | [Renderer integration](renderer-cooperation-and-roadmap.md) | Which validation and paint work can the renderer reuse? | [Check session validation](renderer-cooperation-and-roadmap.md#session-validation) and extend the [frame replay](../measurements/integration/typed-paint-frames/README.md) to include copies and worker transfer. |
 | [Source abstraction](source-abstraction.md) | How can the core accept untiled sources, other tile grids and raster windows without slowing MVT? | Draw an untiled editable layer between MVT layers in one renderer and rerun the MVT benchmarks. |
 | [Core cleanup and hotspots](core-cleanup-and-hotspots.md) | Which structural risks remain after the first cleanup? | Compare packed and plain line coordinates in drawing and picking after edits. |
-| [Line breaks without spaces](word-breaks.md) | How should Thai, Lao, Khmer and Burmese labels wrap without a large dictionary in the Wasm module? | `@ml2drender/wasm` asks `Intl.Segmenter`. Separate word breaks from `font-faces` for the other packages and measure the smaller line dictionary in linked modules. |
+| [Line breaks without spaces](word-breaks.md) | How should Thai, Lao, Khmer and Burmese labels wrap without a large dictionary in the Wasm module? | `@ml2drender/wasm` asks `Intl.Segmenter`. For the other packages, switch the `word-breaks` feature to the smaller line dictionary and reject breaks inside syllables. |
 | [2D and WebGPU sharing](webgpu-2d-sharing.md) | Which rendering rules are duplicated between the 2D CPU renderer and the WebGPU prototype, and what should stay separate? | Unify `fill-extrusion` building/roof/light parsing and extract shared paint, dash, and circle parameter helpers. |
+| [CPU and GPU speed and memory](cpu-gpu-speed-and-memory.md) | Which high-leverage CPU and WebGPU speed and memory bottlenecks remain after #709/#719/#721/#732? | Land bit-exact CPU peak-memory fixes (`extrusion`, `draw_view`, `heatmap`), WebGPU pass/buffer optimizations, and shared tile-retained extrusions. |
 
 ## Closed
 
