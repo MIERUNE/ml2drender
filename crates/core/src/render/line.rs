@@ -904,7 +904,7 @@ fn draw_tessellated(
                 {
                     let width = style.dash_width(f, &tf.tile, values.width);
                     let dash = style.projected_dash(texture, width);
-                    if tile.draw_quad_dashed_paths(
+                    if tile.draw_quad_paths(
                         &painter,
                         target,
                         quad,
@@ -1393,6 +1393,43 @@ mod tests {
             bucket.ensure_tessellated(layer, &ctx, &tile);
             assert!(draw() == raw, "dasharray {dash:?}");
         }
+    }
+
+    #[test]
+    fn projected_thin_dashes_fall_back_before_blending_any_path() {
+        let (style, roads, transform, tile) = projected_line_fixture(vec![vec![[0, 4096], [8192, 4096]]]);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let mut target = Target::new(512, 512);
+        let style = LineStyle::new(&style.layers[0], &ctx, &target, false, false);
+        let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
+        let tf = TileFeatures { tile, layer: &roads, mask: &mask, buckets: None };
+        let paint = style.paint(None, &tile).unwrap();
+        let line = LineTile::new(&style, &tf, (target.clip, None), Some(paint), &mut vec![]);
+        let painter = style.thin_painter(paint, line.thin_layout.unwrap(), false, &tile, target.clip).unwrap();
+        let texture = make_dash(&[3., 2.], false);
+        let dash = style.projected_dash(&texture, paint.width);
+        assert!(dash.is_some());
+        let mut scratch = LineScratch::default();
+        let mut draw = |target: &mut Target, paths: &[[P; 2]]| {
+            line.draw_quad_paths(
+                &painter,
+                target,
+                line.quad.unwrap(),
+                paths.iter().map(|p| p.iter().copied()),
+                false,
+                dash,
+                &mut scratch.segments,
+                &mut scratch.vertices,
+            )
+        };
+        let valid = [[0., 4096.], [8192., 4096.]];
+        let outside = [[4096., 5200.], [EXTENT * 2., 5200.]];
+        assert!(!draw(&mut target, &[outside]));
+        assert!(!draw(&mut target, &[valid, outside]));
+        assert!(target.px.iter().all(|p| p[3] == 0));
+        assert!(draw(&mut target, &[valid]));
+        assert!(target.px.iter().any(|p| p[3] != 0));
     }
 
     #[test]

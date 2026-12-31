@@ -169,8 +169,17 @@ impl<'a> LineTile<'a> {
                 if area.is_some_and(|area| bounds_i16_culled(fl.bounds, area, smooth_only)) {
                     return true;
                 }
-                let paths = raw.paths(fl, &mut scratch.unpacked);
-                painter.draw_quad_raw_feature(target, self.mask, quad, paths, fl.is_polygon(), &mut scratch.segments)
+                let paths = raw.paths(fl, &mut scratch.unpacked).map(|path| path.iter().copied());
+                self.draw_quad_paths(
+                    painter,
+                    target,
+                    quad,
+                    paths,
+                    fl.is_polygon(),
+                    None,
+                    &mut scratch.segments,
+                    &mut scratch.vertices,
+                )
             };
             from = raw.lines.iter().take_while(fits).count();
         }
@@ -247,7 +256,7 @@ impl<'a> LineTile<'a> {
                         }
                     };
                     let paths = raw.paths(fl, &mut scratch.unpacked).map(|path| path.iter().copied());
-                    if !self.draw_quad_dashed_paths(
+                    if !self.draw_quad_paths(
                         painter,
                         target,
                         quad,
@@ -268,7 +277,7 @@ impl<'a> LineTile<'a> {
     /// Draw source points from either a raw bucket or a strip tessellated by a peer layer.
     /// Check the entire feature before blending so a fallback never draws a path twice.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_quad_dashed_paths(
+    pub(super) fn draw_quad_paths(
         &self,
         painter: &PathPainter,
         target: &mut Target,
@@ -279,12 +288,17 @@ impl<'a> LineTile<'a> {
         segments: &mut line_segment::Scratch,
         vertices: &mut VertexScratch,
     ) -> bool {
-        let range = -SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER;
-        if paths
-            .clone()
-            .flatten()
-            .any(|p| !range.contains(&p[0]) || !range.contains(&p[1]) || !quad.eval(p).into_iter().all(f64::is_finite))
-        {
+        let project = |p: P| {
+            let range = -SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER;
+            if !range.contains(&p[0]) || !range.contains(&p[1]) {
+                return None;
+            }
+            let sp = quad.eval(p);
+            (sp[0].is_finite() && sp[1].is_finite()).then_some(sp)
+        };
+        // Fallback restarts the entire feature. Validate later paths before emitting the first,
+        // whose points we can check as we fill scratch. A single path needs just one pass.
+        if paths.clone().skip(1).flatten().any(|p| project(p).is_none()) {
             return false;
         }
         let inside = |p: P| (0.0..=EXTENT).contains(&p[0]) && (0.0..=EXTENT).contains(&p[1]);
@@ -292,7 +306,8 @@ impl<'a> LineTile<'a> {
             segments.clear_pts();
             let Some(mut dash) = dash else {
                 for p in path {
-                    segments.push_pt(quad.eval(p));
+                    let Some(sp) = project(p) else { return false };
+                    segments.push_pt(sp);
                 }
                 painter.draw_path(target, self.mask, is_polygon, segments, None);
                 continue;
@@ -301,14 +316,14 @@ impl<'a> LineTile<'a> {
             points.clear();
             let mut any_crossing = false;
             for p in path {
+                let Some(sp) = project(p) else { return false };
                 let Some(&(prev_p, prev_s, prev_d)) = points.last() else {
-                    points.push((p, quad.eval(p), 0.0));
+                    points.push((p, sp, 0.0));
                     continue;
                 };
                 if prev_p == p {
                     continue;
                 }
-                let sp = quad.eval(p);
                 any_crossing |= inside(prev_p) != inside(p);
                 let step = ((sp[0] - prev_s[0]).powi(2) + (sp[1] - prev_s[1]).powi(2)).sqrt();
                 points.push((p, sp, prev_d + step));
