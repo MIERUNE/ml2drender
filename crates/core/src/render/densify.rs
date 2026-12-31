@@ -32,7 +32,7 @@ impl Granularity {
 }
 
 /// Margin around a tile (tile units) and cells a side of the grid `Ctx::smooth_tile` checks.
-pub(super) const SMOOTH_BUFFER: f64 = EXTENT / 4.0;
+pub(crate) const SMOOTH_BUFFER: f64 = EXTENT / 4.0;
 pub(super) const SMOOTH_GRID: usize = 24;
 pub(super) const CUBIC_HALF: f64 = EXTENT / 2.0 + SMOOTH_BUFFER;
 /// How far a tile's `Cubic` may be off, in CSS pixels.

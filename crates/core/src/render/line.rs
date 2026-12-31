@@ -762,7 +762,7 @@ pub fn draw_line(
         let bucket = match cached {
             Some(bucket) => bucket,
             None => {
-                let bucket = LineBucket::new(layer, ctx, tf, tile.prefers_raw());
+                let bucket = LineBucket::new(layer, ctx, tf, tile.prefers_raw(&style));
                 let bucket = tf.store_geometry(layer, ctx, 0.0, false, bucket);
                 if bucket.is_empty() {
                     continue;
@@ -847,9 +847,11 @@ fn draw_tessellated(
     let LineGeom::Tessellated(tess) = geom else { unreachable!() };
     let gradient = style.has_gradient.then(|| Gradient::new(layer, ctx, &tess.clips, gradient_width(tess)));
     let strips = StripPainter::new(style, tile, target.clip, ctx.tile_to_world(&tf.tile), gradient);
-    let rotations = std::cell::LazyCell::new(|| ctx.rotations(&tf.tile));
+    let mut cached_rotations: Option<Rc<super::RotationGrid>> = None;
+    let mut get_rotations = || Rc::clone(cached_rotations.get_or_insert_with(|| ctx.rotations(&tf.tile)));
     let warped = tile.warped.as_ref();
     let crs = warped.filter(|w| tile.quad.is_none() && w.cacheable).map(|w| tess.crs_points(|p| w.to_crs(p)));
+    let zoom_scale = 2f64.powf(ctx.transform.zoom - style.floor_zoom.max(0.0));
     for (i, &fl) in tess.lines.iter().enumerate().skip(from) {
         let f = &bucket.features[fl.feature_index()];
         let Some(values) = paints.visible(fl, f) else { continue };
@@ -880,11 +882,37 @@ fn draw_tessellated(
                     });
                     tile.draw_thin_strip(&painter, target, affine, tess, fl, dash, &mut scratch.segments);
                     continue;
+                } else if tile.quad.is_some()
+                    && tile.thin_warp
+                    && texture.length > 0.0
+                    && values.width * dpr <= 3.0
+                    && let Some(layout) = tile.feature_layout(style, f)
+                    && layout.cap != super::line_segment::Cap::Square
+                    && let Some(painter) = style.thin_painter(values, layout, false, &tf.tile, tile.clip)
+                {
+                    let quad = tile.quad.unwrap();
+                    let width = style.dash_width(f, &tf.tile, values.width);
+                    let gamma = (1.0 / dpr / texture.length) as f32;
+                    let scale = 1.0 / (texture.length * width * dpr * zoom_scale);
+                    if tile.draw_quad_dashed_tess(
+                        &painter,
+                        target,
+                        quad,
+                        tess,
+                        fl,
+                        texture,
+                        gamma,
+                        width as f32,
+                        scale,
+                        scratch,
+                    ) {
+                        continue;
+                    }
                 }
             }
         }
         let warped =
-            warped.map(|_| (rotations.as_ref(), crs.map(|c| c.points.iter(c.starts[i] as usize..c.points.len()))));
+            warped.map(|_| (&mut get_rotations, crs.map(|c| c.points.iter(c.starts[i] as usize..c.points.len()))));
         strips.draw(target, &mut scratch.vertices, f, values, dash, tess.slice(fl), warped);
     }
 }
@@ -1328,6 +1356,8 @@ mod tests {
             cvv: [0., f64::MAX],
             cuu: [0.; 2],
             cuv: [0.; 2],
+            linear: None,
+            conformal: None,
         };
         let exact = draw(None);
         assert!(exact.iter().any(|p| (127..=128).contains(&p[3])));

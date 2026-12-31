@@ -22,6 +22,7 @@ pub struct LineProjector<'a> {
     transform: &'a crate::tile::Transform,
     translation: P,
     pitch_with_map_globe: bool,
+    quad: Option<crate::render::TileScreenQuad>,
 }
 
 /// `projectionCache`, per symbol.
@@ -69,6 +70,11 @@ impl<'a> LineProjector<'a> {
     /// `translation` in tile units.
     pub fn new_with_pitch(ctx: &'a Ctx<'a>, bucket: &'a SymbolBucket, translation: P, pitch_with_map: bool) -> Self {
         let tile_px = ctx.tile_px(&bucket.tile);
+        let quad = ctx
+            .transform
+            .warp()
+            .filter(|w| !w.is_globe() && w.world_range(&bucket.tile).is_none())
+            .and_then(|_| ctx.tile_screen_quad(&bucket.tile));
         LineProjector {
             bucket,
             origin: ctx.tile_origin(&bucket.tile),
@@ -77,6 +83,7 @@ impl<'a> LineProjector<'a> {
             transform: ctx.transform,
             translation,
             pitch_with_map_globe: pitch_with_map && ctx.transform.warp().is_some_and(|w| w.is_globe()),
+            quad,
         }
     }
 
@@ -92,8 +99,17 @@ impl<'a> LineProjector<'a> {
     /// Tile units (already translated) → screen CSS px.
     #[inline]
     fn tile_to_screen(&self, p: P) -> P {
-        let s =
-            self.transform.world_to_screen([self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale]);
+        let s = match self.quad {
+            Some(q)
+                if (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[0])
+                    && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[1]) =>
+            {
+                q.eval(p)
+            }
+            _ => {
+                self.transform.world_to_screen([self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale])
+            }
+        };
         [s[0] / self.transform.pixel_ratio, s[1] / self.transform.pixel_ratio]
     }
 
