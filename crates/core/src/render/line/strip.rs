@@ -73,7 +73,7 @@ fn line_rotations(points: &[(P, P, f64)], fallback: &RotationGrid, out: &mut Vec
 
 /// The stroke of a feature, in pixels from its centre line.
 pub(super) struct Stroke {
-    offset: f64,
+    pub(super) offset: f64,
     pub(super) outset: f64,
     pub(super) inset: f64,
     /// The width of its soft edge.
@@ -81,7 +81,7 @@ pub(super) struct Stroke {
 }
 
 impl Stroke {
-    fn new(paint: &LinePaint, dpr: f64) -> Self {
+    pub(super) fn new(paint: &LinePaint, dpr: f64) -> Self {
         let aa = 1.0 / dpr / 2.0;
         let gapwidth = paint.gap / 2.0;
         let halfwidth = paint.width / 2.0;
@@ -97,7 +97,7 @@ impl Stroke {
 
     /// Whether the shading can hold its size. Infinities turn into NaN coverage, which would erase
     /// what lies below.
-    fn fits_f32(&self) -> bool {
+    pub(super) fn fits_f32(&self) -> bool {
         [self.outset, self.inset, self.blur].iter().all(|&v| (v as f32).is_finite())
     }
 
@@ -539,7 +539,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         );
     }
 
-    /// `None` if the image of the feature's pattern is missing.
+    /// `None` if the image of the feature's pattern is missing, or if its dashes have no length.
     fn texture<'t>(&self, f: &BucketFeature, width: f64, dash: Option<&'t Dash>) -> Option<Texture<'t>>
     where
         'a: 't,
@@ -556,6 +556,9 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         }
         let solid = Texture { pattern: None, dash: None, scale_x: 0.0 };
         let Some(dash) = dash else { return Some(solid) };
+        if dash.length <= 0.0 {
+            return None;
+        }
         // The gradient variant of the shader omits the device pixel ratio.
         let gamma = (if self.gradient.is_some() { 1.0 } else { 1.0 / style.dpr } / dash.length) as f32;
         let width = style.dash_width(f, tile, width);

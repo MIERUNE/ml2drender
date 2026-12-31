@@ -25,7 +25,7 @@ impl DashEntry {
 pub(in crate::render) struct Dash {
     pub(super) rows: Vec<[u8; LINE_ATLAS_WIDTH + 1]>,
     pub(super) n: usize,
-    full: bool,
+    pub(super) full: bool,
     /// Sum of the dasharray, in line widths.
     pub(super) length: f64,
 }

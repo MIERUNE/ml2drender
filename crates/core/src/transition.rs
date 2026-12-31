@@ -111,6 +111,18 @@ impl ActiveTransition {
         self.target_unset || matches!(self.from, FromValue::Unset)
     }
 
+    /// Whether a value that this comes from depends on the feature.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn starts_from_features(&self) -> bool {
+        match &self.from {
+            FromValue::Prop(prior) => !prior.prop.is_feature_constant(),
+            FromValue::Unset => false,
+            FromValue::Chained { prev, target, .. } => {
+                !target.prop.is_feature_constant() || prev.starts_from_features()
+            }
+        }
+    }
+
     fn start_at(&mut self, now_ms: f64) {
         if self.start_ms.is_none() {
             self.start_ms = Some(now_ms);

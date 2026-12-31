@@ -2,6 +2,7 @@
 
 use super::{FillBucket, FillPolygon, bent_short_edge, folded, projected_ring_outline, triangle_outline};
 use crate::render::densify::{CheckedEdges, OrthoBend, subdivide};
+use crate::render::patch::Edits;
 use crate::render::{
     BucketPaths, CrsOffsets, Ctx, EXTENT, GeomType, Granularity, Layer, RefCell, RenderTile, Rounding, SMOOTH_BUFFER,
     Split, TileFeatures, UNPROJECTED, bent, bounds_overlap, classify_paths, rounded,
@@ -21,6 +22,7 @@ impl FillBucket {
     pub(super) fn build(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64, area: Option<[f32; 4]>) -> Self {
         let mut rounding = (meters > 0.)
             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
+        let unsorted = layer.layer_type() != &crate::LayerType::Fill || layer.layout("fill-sort-key").is_constant();
         let selection = ctx.geometry_selection(layer, tf, "fill-sort-key");
         let per_feature = selection.per_feature();
         let count = selection.len();
@@ -93,8 +95,24 @@ impl FillBucket {
             triangles: RefCell::new(triangles),
             outline: RefCell::new(outline),
             edge_cache: Default::default(),
+            unused_mesh: 0,
+            edits: Edits::new(per_feature && meters <= 0. && ctx.transform.warp().is_none() && unsorted),
         }
     }
+}
+
+/// The polygons that `rings` make up, each with its outer ring first.
+pub(super) fn each_polygon(rings: &BucketPaths, mut f: impl FnMut(&[usize])) {
+    // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
+    if rings.iter().len() == 1 {
+        return f(&[0]);
+    }
+    let mut indices = Vec::new();
+    classify_paths(rings.iter(), 500, |polygon| {
+        indices.clear();
+        indices.extend(polygon.iter().map(|&(_, i)| i));
+        f(&indices);
+    });
 }
 
 /// How a projected output shapes the polygons of one tile.

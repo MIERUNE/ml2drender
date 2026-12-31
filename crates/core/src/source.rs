@@ -655,8 +655,12 @@ impl Source {
         let index = Rc::make_mut(index);
         let dirty = index.commit_update(update);
         let mut patched: Vec<(TileId, usize)> = Vec::new();
-        let mut all_dirty =
-            dirty.had_removals() || dirty.changed_rows().is_empty() || dirty.changed_rows().len() > max_dirty_changes;
+        // The edited features of each patched tile, as a range of `patched`.
+        let mut patched_tiles = HashMap::default();
+        let patchable = !dirty.had_removals()
+            && !dirty.changed_rows().is_empty()
+            && dirty.changed_rows().len() <= max_dirty_changes;
+        let mut all_dirty = !patchable;
         if let SourceStorage::GeoJson { vector, geojson_tile_rows, .. } = &mut self.storage {
             let vector_layers = vector.vector_layers.get_mut();
             let tile_rows = geojson_tile_rows.get_mut();
@@ -664,19 +668,34 @@ impl Source {
                 if !dirty.touches(t) {
                     return true;
                 }
-                if !all_dirty
+                let start = patched.len();
+                // A tile that is made again, such as one with few features, does not affect the others.
+                if patchable
                     && let Some(ordinals) = tile_rows.get(&t)
                     && let VectorLayers::Ready(arc) = layers
                     && let Some(layer) = Arc::make_mut(arc).first_mut()
                     && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
                 {
+                    patched_tiles.insert(t, start..patched.len());
                     return true;
                 }
                 tile_rows.remove(&t);
                 all_dirty = true;
                 false
             });
-            vector.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
+            vector.buckets.get_mut().retain(|&(_, t, _), buckets| {
+                if !dirty.touches(t) {
+                    return true;
+                }
+                // Drawing completes the kept buckets: only it knows the layers and their filters.
+                let (Some(range), Some(buckets)) = (patched_tiles.get(&t), Rc::get_mut(buckets)) else {
+                    return false;
+                };
+                let features: Vec<usize> = patched[range.clone()].iter().map(|&(_, i)| i).collect();
+                let buckets = buckets.get_mut();
+                buckets.retain(|_, bucket| crate::render::keep_edited(bucket.as_ref(), &features));
+                !buckets.is_empty()
+            });
         }
         (dirty, patched, all_dirty)
     }

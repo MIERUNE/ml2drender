@@ -1,5 +1,7 @@
 //! Circle layer drawing, screen-space culling, globe tangent grids, and feature queries.
 
+#[cfg(feature = "gpu-prototype")]
+pub(super) mod gpu;
 #[cfg(simd)]
 use super::x4;
 use super::{
@@ -179,92 +181,31 @@ fn circle_raw_clip(ctx: &Ctx, tf: &TileFeatures, tr: [f64; 2], clip: [usize; 4],
     }
 }
 
+#[derive(Clone, Copy)]
+struct CirclePaint {
+    radius: f32,
+    blur: f32,
+    stroke_width: f32,
+    fill: Rgba,
+    stroke: Rgba,
+}
+
 pub fn draw_circle(
     target: &mut Target,
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
     mut index: Option<&mut crate::FeatureIndex>,
-    mut pad_hint: Option<PaintPadHint<'_>>,
+    pad_hint: Option<PaintPadHint<'_>>,
     #[cfg(feature = "scene-capture")] mut scene: Option<&mut crate::Scene>,
 ) {
     if let Some(index) = &mut index {
         index.begin_layer(layer, target.clip);
     }
-    use ex::style::Paint;
-    const KEYS: [Paint; 7] = [
-        Paint::CircleRadius,
-        Paint::CircleBlur,
-        Paint::CircleStrokeWidth,
-        Paint::CircleColor,
-        Paint::CircleOpacity,
-        Paint::CircleStrokeColor,
-        Paint::CircleStrokeOpacity,
-    ];
-    #[derive(Clone, Copy)]
-    struct CirclePaint {
-        radius: f32,
-        blur: f32,
-        stroke_width: f32,
-        fill: Rgba,
-        stroke: Rgba,
-    }
-    let paint_from = |row: &[Value]| CirclePaint {
-        radius: num(&row[0]) as f32,
-        blur: num(&row[1]) as f32,
-        stroke_width: num(&row[2]) as f32,
-        fill: color(&row[3], num(&row[4])),
-        stroke: color(&row[5], num(&row[6])),
-    };
     let dpr = ctx.transform.pixel_ratio;
-    let sort_tiles =
-        tiles.len() > 1 && !layer.layout(crate::expression::style::Layout::CircleSortKey).is_feature_constant();
-    let transitioning = ctx.has_paint_transition(layer.index);
-    let shared_paint = !transitioning && KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
-    let shared = shared_paint.then(|| {
-        let dummy = dummy_tile();
-        let row = KEYS.map(|k| ctx.eval(layer.paint(k), None, &dummy, ctx.transform.zoom));
-        paint_from(&row)
-    });
-    let const_circle_size = (!transitioning
-        && !ctx.transform.is_projected()
-        && layer.paint(Paint::CircleRadius).is_feature_constant()
-        && layer.paint(Paint::CircleStrokeWidth).is_feature_constant())
-    .then(|| {
-        let (radius, stroke_width) = match shared {
-            Some(p) => (p.radius as f64, p.stroke_width as f64),
-            None => {
-                let dummy = dummy_tile();
-                (
-                    num(&ctx.eval(layer.paint(Paint::CircleRadius), None, &dummy, ctx.transform.zoom)),
-                    num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, ctx.transform.zoom)),
-                )
-            }
-        };
-        circle_paint_pad_px(radius, stroke_width, dpr)
-    })
-    .flatten();
+    let clip = target.clip;
     #[cfg(feature = "scene-capture")]
-    let const_circle_size = if scene.is_some() { None } else { const_circle_size };
-    if let Some(PaintPadHint::Observe(max_pad)) = &mut pad_hint {
-        if transitioning || ctx.transform.is_projected() {
-            **max_pad = f64::INFINITY;
-        } else if let Some(pad) = const_circle_size {
-            **max_pad = max_pad.max(pad);
-        }
-    }
-    let clip_pad_px = const_circle_size.or_else(|| match &pad_hint {
-        Some(PaintPadHint::Clip(pad)) if !transitioning && !ctx.transform.is_projected() && pad.is_finite() => {
-            Some(*pad)
-        }
-        _ => None,
-    });
-    #[cfg(feature = "scene-capture")]
-    let clip_pad_px = if scene.is_some() { None } else { clip_pad_px };
-    let names = ctx.images.names();
-    let lookup = |name: &str| names.contains(name);
-    let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
-    let mut scan = None;
+    let capturing = scene.is_some();
     let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
     let pitch_with_map = globe_warp.is_some()
         && ctx.paint(layer, crate::expression::style::Paint::CirclePitchAlignment, None, &dummy_tile()).as_str()
@@ -272,12 +213,11 @@ pub fn draw_circle(
     let scale_with_map = globe_warp.is_some()
         && ctx.paint(layer, crate::expression::style::Paint::CirclePitchScale, None, &dummy_tile()).as_str()
             != Some("viewport");
-    let mut draw_feature = |target: &mut Target,
-                            tf: &TileFeatures,
-                            to_world: &dyn Fn([f64; 2]) -> [f64; 2],
-                            tr: [f64; 2],
-                            f: &BucketFeature,
-                            p: CirclePaint| {
+    let draw_feature = |tf: &TileFeatures,
+                        to_world: &dyn Fn([f64; 2]) -> [f64; 2],
+                        tr: [f64; 2],
+                        f: &BucketFeature,
+                        p: CirclePaint| {
         let CirclePaint { radius, blur, stroke_width, fill, stroke } = p;
         let base_size = (radius + stroke_width) as f64 * dpr;
         let aa_blur = -(1.0 / dpr as f32 / (radius + stroke_width)).max(blur);
@@ -473,11 +413,158 @@ pub fn draw_circle(
             index.finish_feature(tf, f);
         }
     };
+    visit_circles(
+        layer,
+        ctx,
+        tiles,
+        clip,
+        pad_hint,
+        #[cfg(feature = "scene-capture")]
+        capturing,
+        draw_feature,
+    );
+}
+
+/// Circles that sort across tiles or are seen in a rotated view, all in one buffer. One instance per point. The screen-space disk, premultiplied colors and inner edge
+/// match the flat-view branch of draw_circle. Queries keep the original f64 positions.
+#[cfg(feature = "gpu-prototype")]
+pub(crate) fn gpu_circles(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    clip: [usize; 4],
+    mut index: Option<&mut crate::FeatureIndex>,
+) -> Vec<[u32; 13]> {
+    if let Some(index) = &mut index {
+        index.begin_layer(layer, clip);
+    }
+    let dpr = ctx.transform.pixel_ratio;
+    let mut rows = Vec::new();
+    visit_circles(
+        layer,
+        ctx,
+        tiles,
+        clip,
+        None,
+        #[cfg(feature = "scene-capture")]
+        false,
+        |tf, to_world, tr, f, p| {
+            let total = p.radius + p.stroke_width;
+            let size = f64::from(total) * dpr;
+            let blur = (1.0 / dpr as f32 / total).max(p.blur);
+            let edge = if p.stroke_width < 0.01 { -1.0 } else { p.radius / total };
+            let [r, g, b, a] = p.fill;
+            let [sr, sg, sb, sa] = p.stroke;
+            for pt in tf.points_in_tile(f.index) {
+                let w = to_world(pt);
+                let [x, y] = ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]);
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
+                if let Some(index) = &mut index {
+                    index.circle([x, y], size);
+                }
+                if size > 0.
+                    && size.is_finite()
+                    && x + size > clip[0] as f64
+                    && y + size > clip[1] as f64
+                    && x - size < (clip[2] as f64)
+                    && y - size < (clip[3] as f64)
+                {
+                    rows.push(
+                        [x as f32, y as f32, size as f32, blur, r, g, b, a, sr, sg, sb, sa, edge].map(f32::to_bits),
+                    );
+                }
+            }
+            if let Some(index) = &mut index {
+                index.finish_feature(tf, f);
+            }
+        },
+    );
+    rows
+}
+
+// Keep paint evaluation, culling and the cross-tile sort identical for both renderers.
+fn visit_circles(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    clip: [usize; 4],
+    mut pad_hint: Option<PaintPadHint<'_>>,
+    #[cfg(feature = "scene-capture")] capturing: bool,
+    mut draw_feature: impl FnMut(&TileFeatures, &dyn Fn([f64; 2]) -> [f64; 2], [f64; 2], &BucketFeature, CirclePaint),
+) {
+    use ex::style::Paint;
+    const KEYS: [Paint; 7] = [
+        Paint::CircleRadius,
+        Paint::CircleBlur,
+        Paint::CircleStrokeWidth,
+        Paint::CircleColor,
+        Paint::CircleOpacity,
+        Paint::CircleStrokeColor,
+        Paint::CircleStrokeOpacity,
+    ];
+    let paint_from = |row: &[Value]| CirclePaint {
+        radius: num(&row[0]) as f32,
+        blur: num(&row[1]) as f32,
+        stroke_width: num(&row[2]) as f32,
+        fill: color(&row[3], num(&row[4])),
+        stroke: color(&row[5], num(&row[6])),
+    };
+    let dpr = ctx.transform.pixel_ratio;
+    let sort_tiles =
+        tiles.len() > 1 && !layer.layout(crate::expression::style::Layout::CircleSortKey).is_feature_constant();
+    let transitioning = ctx.has_paint_transition(layer.index);
+    let shared_paint = !transitioning && KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
+    let shared = shared_paint.then(|| {
+        let dummy = dummy_tile();
+        let row = KEYS.map(|k| ctx.eval(layer.paint(k), None, &dummy, ctx.transform.zoom));
+        paint_from(&row)
+    });
+    let const_circle_size = (!transitioning
+        && !ctx.transform.is_projected()
+        && layer.paint(Paint::CircleRadius).is_feature_constant()
+        && layer.paint(Paint::CircleStrokeWidth).is_feature_constant())
+    .then(|| {
+        let (radius, stroke_width) = match shared {
+            Some(p) => (p.radius as f64, p.stroke_width as f64),
+            None => {
+                let dummy = dummy_tile();
+                (
+                    num(&ctx.eval(layer.paint(Paint::CircleRadius), None, &dummy, ctx.transform.zoom)),
+                    num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, ctx.transform.zoom)),
+                )
+            }
+        };
+        circle_paint_pad_px(radius, stroke_width, dpr)
+    })
+    .flatten();
+    #[cfg(feature = "scene-capture")]
+    let const_circle_size = if capturing { None } else { const_circle_size };
+    if let Some(PaintPadHint::Observe(max_pad)) = &mut pad_hint {
+        if transitioning || ctx.transform.is_projected() {
+            **max_pad = f64::INFINITY;
+        } else if let Some(pad) = const_circle_size {
+            **max_pad = max_pad.max(pad);
+        }
+    }
+    let clip_pad_px = const_circle_size.or_else(|| match &pad_hint {
+        Some(PaintPadHint::Clip(pad)) if !transitioning && !ctx.transform.is_projected() && pad.is_finite() => {
+            Some(*pad)
+        }
+        _ => None,
+    });
+    #[cfg(feature = "scene-capture")]
+    let clip_pad_px = if capturing { None } else { clip_pad_px };
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
+    let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
+    let mut scan = None;
     let observe_per_feature = matches!(pad_hint, Some(PaintPadHint::Observe(_))) && const_circle_size.is_none();
     let mut batches = Vec::new();
     for tf in tiles {
         let tr = ctx.translate(layer, "circle", &tf.tile);
-        let raw_bounds = match clip_pad_px.map(|pad| circle_raw_clip(ctx, tf, tr, target.clip, pad)) {
+        let raw_bounds = match clip_pad_px.map(|pad| circle_raw_clip(ctx, tf, tr, clip, pad)) {
             Some(RawTileClip::Empty) => continue,
             Some(RawTileClip::Bounds(b)) => Some(b),
             Some(RawTileClip::All) | None => None,
@@ -515,7 +602,7 @@ pub fn draw_circle(
         } else {
             for f in &features {
                 let p = eval_paint(&mut scan, f);
-                draw_feature(target, tf, &to_world, tr, f, p);
+                draw_feature(tf, &to_world, tr, f, p);
             }
         }
     }
@@ -536,7 +623,7 @@ pub fn draw_circle(
     });
     for (tf, to_world, tr, run, paints) in runs {
         for (f, &p) in run.iter().zip(paints) {
-            draw_feature(target, tf, to_world, tr, f, p);
+            draw_feature(tf, to_world, tr, f, p);
         }
     }
 }

@@ -156,6 +156,31 @@ impl LayerBlend {
         })
     }
 
+    /// The name in styles.
+    #[cfg(feature = "gpu-prototype")]
+    pub fn name(self) -> &'static str {
+        use LayerBlend::*;
+        match self {
+            Normal => "normal",
+            PlusLighter => "plus-lighter",
+            Screen => "screen",
+            Multiply => "multiply",
+            Overlay => "overlay",
+            HardLight => "hard-light",
+            Difference => "difference",
+            Exclusion => "exclusion",
+            Darken => "darken",
+            Lighten => "lighten",
+            SoftLight => "soft-light",
+            ColorDodge => "color-dodge",
+            ColorBurn => "color-burn",
+            Hue => "hue",
+            Saturation => "saturation",
+            Color => "color",
+            Luminosity => "luminosity",
+        }
+    }
+
     /// Whether the mode is evaluated in the shader from a copy of the backdrop (no fixed-function
     /// blend function expresses it). GL JS ends the opaque pass below the first such layer.
     pub fn in_shader(self) -> bool {

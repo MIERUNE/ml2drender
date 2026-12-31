@@ -1,5 +1,7 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
 pub(crate) mod deferred;
+#[cfg(feature = "gpu-prototype")]
+mod extrusion;
 mod fill;
 mod line;
 mod source;
@@ -27,6 +29,12 @@ use std::{rc::Rc, sync::Arc};
 pub(super) fn supports_layer(ty: &crate::LayerType) -> bool {
     use crate::LayerType;
     matches!(ty, LayerType::Circle | LayerType::Fill | LayerType::Line | LayerType::Symbol)
+}
+
+// CPU redraw paths do not build extrusion hits. Tile decoding must still
+// retain the properties when the same renderer can prepare a WebGPU frame.
+pub(super) fn needs_properties(ty: &crate::LayerType) -> bool {
+    supports_layer(ty) || (cfg!(feature = "gpu-prototype") && *ty == crate::LayerType::FillExtrusion)
 }
 
 // Opt in before decoding. A query can read attributes unused by any style expression.
@@ -194,6 +202,8 @@ struct Circle {
 }
 
 enum Shape {
+    #[cfg(feature = "gpu-prototype")]
+    Building(Box<extrusion::Building>),
     Circle(Circle),
     Fill(fill::Polygon),
     Line(line::Line),
@@ -204,6 +214,8 @@ impl Shape {
     fn bounds(&self) -> Bounds {
         match self {
             Self::Circle(Circle { center: [x, y], radius: r, .. }) => [x - r, y - r, x + r, y + r],
+            #[cfg(feature = "gpu-prototype")]
+            Self::Building(b) => b.bounds,
             Self::Fill(polygon) => polygon.bounds,
             Self::Line(line) => line.bounds,
             Self::Symbol(hit) => hit.bounds,
@@ -213,6 +225,8 @@ impl Shape {
     fn intersects(&self, layer: &LayerIndex, clip: Bounds, bounds: Bounds) -> bool {
         match self {
             Self::Circle(circle) => circle.intersects(bounds),
+            #[cfg(feature = "gpu-prototype")]
+            Self::Building(b) => b.intersects(bounds),
             Self::Fill(polygon) => polygon.intersects(layer, clip, bounds),
             Self::Line(line) => line.intersects(layer, clip, bounds),
             Self::Symbol(hit) => hit.intersects(bounds),
@@ -306,6 +320,8 @@ impl LayerIndex {
             info: LayerInfo {
                 id: layer.id().to_owned(),
                 kind: match layer.layer_type() {
+                    #[cfg(feature = "gpu-prototype")]
+                    crate::LayerType::FillExtrusion => "fill-extrusion",
                     crate::LayerType::Fill => "fill",
                     crate::LayerType::Line => "line",
                     crate::LayerType::Circle => "circle",
@@ -375,6 +391,10 @@ impl LayerIndex {
 /// Only matching attributes cross the host boundary.
 #[derive(Default)]
 pub struct FeatureIndex {
+    #[cfg(feature = "gpu-prototype")]
+    terrain: Option<extrusion::Terrain>,
+    #[cfg(feature = "gpu-prototype")]
+    drape: Option<crate::gpu::camera::Drape>,
     css: [f64; 2],
     identity: bool,
     clip: Bounds,
@@ -582,10 +602,29 @@ impl FeatureIndex {
         let mut output = Vec::new();
         let mut serializer = serde_json::Serializer::new(&mut output);
         let mut hits = serializer.serialize_seq(None).map_err(json_error)?;
-        for layer in self.layers.iter().rev() {
+        #[cfg(feature = "gpu-prototype")]
+        let (nearest, ground_point) = if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
+            let ground = self.terrain_depth(bounds);
+            let nearest = self.visible_building(bounds, ground);
+            let map = self.drape.and_then(|d| d.map_point([r * 0.5, b * 0.5], [bounds[0], bounds[1]], ground?));
+            (nearest, map)
+        } else if self.drape.is_some() {
+            return Err(Error::Unsupported("draped features require a point query".into()));
+        } else {
+            (None, None)
+        };
+        for (_i, layer) in self.layers.iter().enumerate().rev() {
             if layer.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
                 continue;
             }
+            // Reuse the flat vector index only at the nearest visible surface.
+            #[cfg(feature = "gpu-prototype")]
+            let bounds = if self.drape.is_some() && matches!(layer.info.kind, "fill" | "line" | "circle" | "symbol") {
+                let Some([u, v]) = ground_point.filter(|_| nearest.is_none()) else { continue };
+                [u, v, u, v]
+            } else {
+                bounds
+            };
             let origin = self.vector_origin;
             let (clip, bounds) = if origin == [0, 0] || layer.info.kind == "symbol" {
                 (self.clip, bounds)
@@ -663,6 +702,13 @@ impl FeatureIndex {
                     }
                 }
             } else {
+                #[cfg(feature = "gpu-prototype")]
+                if layer.info.kind == "fill-extrusion" && bounds[0] == bounds[2] && bounds[1] == bounds[3] {
+                    if let Some((_, id)) = nearest.filter(|&(i, _)| i == _i) {
+                        emit(layer, id)?;
+                    }
+                    continue;
+                }
                 for id in layer.candidates(bounds).rev() {
                     emit(layer, id)?;
                 }

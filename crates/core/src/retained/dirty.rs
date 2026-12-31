@@ -471,6 +471,8 @@ impl Renderer {
         if old_total > MAX_DIRTY_SYMBOL_INSTANCES {
             return false;
         }
+        // The labels are placed again, and changing a shared placement would copy it.
+        self.last_placement.take();
         let ctx = self.ctx_for(&self.transform);
         // 1. Collect old screen rectangles for every edited symbol group.
         for &si in &dirty_groups {
@@ -495,6 +497,8 @@ impl Renderer {
         let mut new_total = 0usize;
         for &si in &dirty_groups {
             let index = rf.placed.layers[si].0;
+            // Nothing else may hold the buckets whose labels are replaced.
+            rf.placed.layers[si].1.clear();
             let layer = &self.style.layers[index];
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
                 return false;
@@ -522,7 +526,15 @@ impl Renderer {
                     layer: l,
                     buckets: (!dynamic).then_some(tile_buckets),
                 };
-                buckets.push(tf.bucket_keyed(key, || layout.build(&tf, None)));
+                let replaced = self.replace_edited_labels(&mut layout, &tf, key, index);
+                buckets.push(replaced.unwrap_or_else(|| {
+                    tf.bucket_keyed(key, || {
+                        let mut bucket = layout.build(&tf, None);
+                        // So that the next edit can replace labels in it.
+                        bucket.glyph_layer = self.glyphs_resolved().then_some(index);
+                        bucket
+                    })
+                }));
             }
             new_total += buckets.iter().map(|b| b.instances.len()).sum::<usize>();
             if new_total > MAX_DIRTY_SYMBOL_INSTANCES {
@@ -560,10 +572,18 @@ impl Renderer {
             } else {
                 Vec::new()
             };
-            let (mut new_placements, _) =
-                symbol::placement::place(&ctx, &placement_input, tiled, &mut self.collision.borrow_mut(), &mut queries);
+            let inputs = symbol::placement::Inputs::new(&ctx, &placement_input, tiled);
+            let mut new_placements = symbol::placement::place(
+                &ctx,
+                &placement_input,
+                &inputs,
+                &mut self.collision.borrow_mut(),
+                &mut queries,
+                false,
+            )
+            .placements;
             for (k, &si) in dirty_groups.iter().enumerate() {
-                rf.placed.placements[si] = std::mem::take(&mut new_placements[k]);
+                Rc::make_mut(&mut rf.placed.placements)[si] = std::mem::take(&mut new_placements[k]);
                 if self.queries_enabled
                     && let Some(all_q) = rf.placed.queries.as_mut()
                 {
@@ -593,13 +613,16 @@ impl Renderer {
             } else {
                 Vec::new()
             };
-            let (new_placements, _) = symbol::placement::place(
+            let inputs = symbol::placement::Inputs::new(&ctx, &placement_input, tiled);
+            let new_placements = symbol::placement::place(
                 &ctx,
                 &placement_input,
-                tiled,
+                &inputs,
                 &mut self.collision.borrow_mut(),
                 &mut new_queries,
-            );
+                false,
+            )
+            .placements;
             for &si in &dirty_groups {
                 let layer = &self.style.layers[rf.placed.layers[si].0];
                 if !symbol::draw::collect_dirty_rects(
@@ -638,7 +661,7 @@ impl Renderer {
                 }
                 mark_group_query_dirty(rf, li);
             }
-            rf.placed.placements = new_placements;
+            rf.placed.placements = Rc::new(new_placements);
             rf.placed.queries = (!new_queries.is_empty()).then(|| Rc::new(new_queries));
         }
         coalesce_within_budget(rects, w, h)

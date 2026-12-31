@@ -8,6 +8,9 @@ use crate::image::{Filter, Texture};
 use crate::style::Layer;
 use crate::tile::{RenderTile, TileId};
 
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
+
 type P = [f64; 2];
 
 /// Parent fallback texture blended underneath a newly loaded child tile during `raster-fade-duration`.
@@ -20,6 +23,15 @@ pub struct ParentFade {
 }
 
 impl ParentFade {
+    /// The scale and the corner of a child in the parent.
+    fn part(&self, child: &TileId) -> Option<[f64; 3]> {
+        let parent = self.parent_id;
+        let dz = child.z.checked_sub(parent.z).filter(|&d| d > 0)?;
+        let scale = 1.0 / (1u64 << dz) as f64;
+        let corner = |child: u32, parent: u32| (child as u64 - ((parent as u64) << dz)) as f64 * scale;
+        Some([scale, corner(child.x, parent.x), corner(child.y, parent.y)])
+    }
+
     #[inline]
     fn mix(&self, parent: [f32; 4], child: [f32; 4]) -> [f32; 4] {
         let inv = 1.0 - self.t;
@@ -143,6 +155,36 @@ impl Quad {
             subdivided: false,
         }
     }
+
+    /// How many times each side is divided, and the vertices row by row: their place in output pixels
+    /// and `[u, v, 1] / w`.
+    fn vertices(&self, ctx: &Ctx) -> (usize, Vec<(P, [f32; 3])>) {
+        let to_world = ctx.tile_to_world(&self.tile);
+        let off = ctx.transform.aligned_offset();
+        let [tl, tr, br, bl] = self.corners;
+        let w = self.warp;
+        // Vertex shader for a mesh vertex at fractional tile position `f`.
+        let vertex = |f: P| -> (P, [f32; 3]) {
+            let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            let bilinear = lerp(lerp(tl, tr, f[0]), lerp(bl, br, f[0]), f[1]);
+            let den = w[0] * f[0] + w[1] * f[1] + 1.0;
+            let across = [tr[0] - tl[0] + w[0] * tr[0], tr[1] - tl[1] + w[0] * tr[1]];
+            let down = [bl[0] - tl[0] + w[1] * bl[0], bl[1] - tl[1] + w[1] * bl[1]];
+            let projective =
+                [(across[0] * f[0] + down[0] * f[1] + tl[0]) / den, (across[1] * f[0] + down[1] * f[1] + tl[1]) / den];
+            let pos = lerp(projective, bilinear, w[2]);
+            let wp = to_world(pos);
+            let s = ctx.transform.world_to_screen([wp[0] + off[0], wp[1] + off[1]]);
+            let ratio = 1.0 / den + (1.0 - 1.0 / den) * w[2];
+            (s, [(f[0] * ratio) as f32, (f[1] * ratio) as f32, ratio as f32])
+        };
+        let g: usize = if self.subdivided { 16 } else { 1 };
+        let verts = (0..=g)
+            .flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64]))
+            .map(vertex)
+            .collect();
+        (g, verts)
+    }
 }
 
 /// At 1:1 scale both filters return the original texel at its center.
@@ -185,36 +227,11 @@ pub fn draw_quad(
     mask: Option<&Mask>,
     fade: Option<&ParentFade>,
 ) {
-    let to_world = ctx.tile_to_world(&q.tile);
-    let off = ctx.transform.aligned_offset();
-    let [tl, tr, br, bl] = q.corners;
-    let w = q.warp;
-    // Vertex shader for a mesh vertex at fractional tile position `f`.
-    let vertex = |f: P| -> (P, [f32; 3]) {
-        let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-        let bilinear = lerp(lerp(tl, tr, f[0]), lerp(bl, br, f[0]), f[1]);
-        let den = w[0] * f[0] + w[1] * f[1] + 1.0;
-        let across = [tr[0] - tl[0] + w[0] * tr[0], tr[1] - tl[1] + w[0] * tr[1]];
-        let down = [bl[0] - tl[0] + w[1] * bl[0], bl[1] - tl[1] + w[1] * bl[1]];
-        let projective =
-            [(across[0] * f[0] + down[0] * f[1] + tl[0]) / den, (across[1] * f[0] + down[1] * f[1] + tl[1]) / den];
-        let pos = lerp(projective, bilinear, w[2]);
-        let wp = to_world(pos);
-        let s = ctx.transform.world_to_screen([wp[0] + off[0], wp[1] + off[1]]);
-        let ratio = 1.0 / den + (1.0 - 1.0 / den) * w[2];
-        (s, [(f[0] * ratio) as f32, (f[1] * ratio) as f32, ratio as f32])
-    };
-    let g = if q.subdivided { 16 } else { 1 };
-    let verts: Vec<(P, [f32; 3])> =
-        (0..=g).flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64])).map(vertex).collect();
+    let (g, verts) = q.vertices(ctx);
     let (tw, th) = tex.size();
     let neutral = params.neutral_color();
     let fade_uv = fade.and_then(|f| {
-        let child = q.tile.canonical;
-        let dz = child.z.checked_sub(f.parent_id.z).filter(|&d| d > 0)?;
-        let scale = 1.0 / (1u64 << dz) as f64;
-        let ox = (child.x as u64 - ((f.parent_id.x as u64) << dz)) as f64 * scale;
-        let oy = (child.y as u64 - ((f.parent_id.y as u64) << dz)) as f64 * scale;
+        let [scale, ox, oy] = f.part(&q.tile.canonical)?;
         let (pw, ph) = f.tex.size();
         Some((f, scale, ox, oy, pw as f64 * scale, ph as f64 * scale))
     });

@@ -4,10 +4,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::densify::{Granularity, OrthoChords, PathSink, SMOOTH_BUFFER, Split, UNPROJECTED, densify_into};
-#[cfg(test)]
 use super::fill::FillBucket;
 #[cfg(test)]
 use super::line;
+use super::line::LineBucket;
 use super::raster::Mask;
 use super::rounded;
 use super::{Ctx, EXTENT};
@@ -28,7 +28,8 @@ pub(super) enum GeometrySelection<'a> {
 impl Ctx<'_> {
     pub(super) fn geometry_selection(&self, layer: &Layer, tf: &TileFeatures, sort_key: &str) -> GeometrySelection<'_> {
         let per_feature = self.keeps_bucket_features(layer);
-        if !per_feature && layer.source_filter.is_none() && layer.layout(sort_key).is_constant() {
+        let sort = (layer.layer_type() != &crate::LayerType::FillExtrusion).then_some(sort_key);
+        if !per_feature && layer.source_filter.is_none() && sort.is_none_or(|key| layer.layout(key).is_constant()) {
             if layer.filter().is_none() || tf.layer.features.is_empty() {
                 return GeometrySelection::All(tf.layer.features.len());
             }
@@ -36,7 +37,7 @@ impl Ctx<'_> {
                 return GeometrySelection::Matched(indices);
             }
         }
-        GeometrySelection::Prepared { features: self.bucket_features(layer, tf, Some(sort_key)), per_feature }
+        GeometrySelection::Prepared { features: self.bucket_features(layer, tf, sort), per_feature }
     }
 }
 
@@ -357,6 +358,8 @@ impl BucketInputs {
 
     fn reads_features(layer: &ex::style::Layer) -> bool {
         match layer.layer_type() {
+            #[cfg(feature = "gpu-prototype")]
+            ex::style::LayerType::FillExtrusion => true,
             ex::style::LayerType::Fill => FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant()),
             ex::style::LayerType::Line => {
                 LINE_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())
@@ -629,6 +632,23 @@ impl TileFeatures<'_> {
         Some(bucket)
     }
 
+    /// Take a bucket out of the cache to change it. `None` if it is still used elsewhere.
+    pub(crate) fn take_bucket<T: 'static>(&self, key: BucketKey) -> Option<T> {
+        let bucket = self.buckets?.borrow_mut().remove(&key)?;
+        Rc::try_unwrap(bucket.downcast::<T>().ok()?).ok()
+    }
+
+    /// Put back what `take_bucket` returned.
+    pub(crate) fn return_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
+        let b = Rc::new(value);
+        if let Some(cache) = self.buckets {
+            #[cfg(test)]
+            crate::cache_profile::record(|c| c.patches += 1);
+            cache.borrow_mut().insert(key, b.clone());
+        }
+        b
+    }
+
     fn store_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
         let b = Rc::new(value);
         let Some(cache) = self.buckets else {
@@ -643,9 +663,28 @@ impl TileFeatures<'_> {
     }
 }
 
+/// Keep a bucket whose tile had only `features` replaced, if its next use can read them again.
+pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> bool {
+    #[cfg(feature = "gpu-prototype")]
+    if let Some(bucket) = bucket.downcast_ref::<super::circle::gpu::CircleBucket>() {
+        return bucket.edits.mark_stale(features);
+    }
+    if let Some(bucket) = bucket.downcast_ref::<FillBucket>() {
+        bucket.edits.mark_stale(features)
+    } else if let Some(bucket) = bucket.downcast_ref::<LineBucket>() {
+        bucket.edits.mark_stale(features)
+    } else {
+        bucket.downcast_ref::<crate::symbol::layout::SymbolBucket>().is_some_and(|b| b.edits.mark_stale(features))
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
     use crate::cache_profile::bytes;
+    #[cfg(feature = "gpu-prototype")]
+    if let Some(b) = bucket.downcast_ref::<super::circle::gpu::CircleBucket>() {
+        return b.cache_bytes();
+    }
     if let Some(b) = bucket.downcast_ref::<FillBucket>() {
         b.cache_bytes()
     } else if let Some(b) = bucket.downcast_ref::<crate::symbol::layout::SymbolBucket>() {
@@ -654,6 +693,8 @@ pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
             + bytes(&b.text)
             + bytes(&b.icon)
             + bytes(&b.line_vertices)
+            + bytes(&b.demands)
+            + b.spots.get().map_or(0, |s| s.cache_bytes())
             + b.quads.cache_bytes()
     } else {
         line::cache_bytes(bucket)

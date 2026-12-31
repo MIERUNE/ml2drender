@@ -608,9 +608,9 @@ dependencies = [
 
 [[package]]
 name = "ml-style-vm"
-version = "0.2.2"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e292c7eb591b5a84b0be3328ffaf82123a8eea0d3667ff641355b47948fa45ca"
+checksum = "bc043b61c2865fbbebe0d2ed90f40f36d8c5870ce6afa8daa44a9d61b9f62d99"
 dependencies = [
  "crc32fast",
  "foldhash",

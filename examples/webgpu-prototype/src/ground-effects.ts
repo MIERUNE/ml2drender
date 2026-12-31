@@ -1,0 +1,123 @@
+// Shadows and ground AO share a single mask. Projected roof and wall triangles
+// overlap, so regular alpha blending would multiply the same shadow many times.
+export class GroundEffects {
+  readonly #mask: GPURenderPipeline;
+  readonly #contact: GPURenderPipeline;
+  readonly #composite: GPURenderPipeline;
+  #target?: { texture: GPUTexture; view: GPUTextureView; bind: GPUBindGroup };
+
+  constructor(private readonly device: GPUDevice, viewLayout: GPUBindGroupLayout) {
+    const mask = device.createShaderModule({ code: `
+      struct View { transform: vec4f, pixel: vec2f, size: vec2f, rotation: vec4f, shadow: f32, ao: f32, radius: f32 }
+      @group(0) @binding(0) var<uniform> view: View;
+      struct Pixel { @builtin(position) pos: vec4f, @location(0) strength: f32 }
+      fn project(p: vec3f) -> Pixel {
+        let r = view.rotation;
+        var xy = p.xy;
+        if (any(r.xy != vec2f(0))) {
+          xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw + view.size * 0.5;
+        }
+        return Pixel(vec4f(xy * view.transform.xy + view.transform.zw, 0, 1), p.z);
+      }
+      @vertex fn vs(@location(0) p: vec3f) -> Pixel { return project(vec3f(p.xy, p.z * view.shadow)); }
+      // A contact instance stores two endpoints, a unit perpendicular
+      // and the feature opacity. Expand the two strips and a cap at the first
+      // endpoint. Every vertex of the closed ring starts exactly one edge.
+      const C = 0.8660254037844386;
+      const cap = array<vec2f, 12>(
+        vec2f(1,0), vec2f(C,0.5), vec2f(0.5,C), vec2f(0,1),
+        vec2f(-0.5,C), vec2f(-C,0.5), vec2f(-1,0), vec2f(-C,-0.5),
+        vec2f(-0.5,-C), vec2f(0,-1), vec2f(0.5,-C), vec2f(C,-0.5));
+      @vertex fn contact(@builtin(vertex_index) i: u32, @location(0) edge: vec4f,
+                         @location(1) band: vec4f) -> Pixel {
+        var p = edge.xy;
+        var strength = band.w * view.ao;
+        if (i < 12u) {
+          let k = i % 6u;
+          if (k == 1u || k >= 4u) { p = edge.zw; }
+          if (k >= 2u && k <= 4u) {
+            p += view.radius * select(-band.xy, band.xy, i >= 6u);
+            strength = 0.;
+          }
+        } else if (i % 3u != 0u) {
+          let sector = (i - 12u) / 3u;
+          p += view.radius * cap[(sector + i % 3u - 1u) % 12u];
+          strength = 0.;
+        }
+        return project(vec3f(p, strength));
+      }
+      @fragment fn fs(p: Pixel) -> @location(0) f32 { return p.strength; }
+    ` });
+    const max: GPUBlendComponent = { operation: 'max', srcFactor: 'one', dstFactor: 'one' };
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [viewLayout] });
+    const fragment: GPUFragmentState = { module: mask,
+      targets: [{ format: 'r8unorm', blend: { color: max, alpha: max } }] };
+    this.#mask = device.createRenderPipeline({ layout, fragment,
+      vertex: { module: mask, entryPoint: 'vs', buffers: [
+        { arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
+      ] },
+    });
+    this.#contact = device.createRenderPipeline({ layout, fragment,
+      vertex: { module: mask, entryPoint: 'contact', buffers: [
+        { arrayStride: 32, stepMode: 'instance', attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x4' },
+          { shaderLocation: 1, offset: 16, format: 'float32x4' },
+        ] },
+      ] },
+    });
+    const composite = device.createShaderModule({ code: `
+      @group(0) @binding(0) var darkness: texture_2d<f32>;
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+        return vec4f(select(-1., 3., i == 1u), select(-1., 3., i == 2u), 0., 1.);
+      }
+      @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+        return vec4f(0., 0., 0., textureLoad(darkness, vec2i(p.xy), 0).r);
+      }
+    ` });
+    const over: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
+    this.#composite = device.createRenderPipeline({
+      layout: 'auto', vertex: { module: composite },
+      fragment: { module: composite, targets: [{ format: 'rgba8unorm', blend: { color: over, alpha: over } }] },
+    });
+  }
+
+  release() {
+    this.#target?.texture.destroy();
+    this.#target = undefined;
+  }
+
+  draw(encoder: GPUCommandEncoder, target: GPUTextureView, width: number, height: number,
+       views: GPUBindGroup, layers: { offset: number; vertices: GPUBuffer; rows: number; contacts: number }[]) {
+    if (this.#target?.texture.width !== width || this.#target.texture.height !== height) {
+      this.release();
+      const texture = this.device.createTexture({ size: [width, height], format: 'r8unorm',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+      const view = texture.createView();
+      const bind = this.device.createBindGroup({ layout: this.#composite.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: view }] });
+      this.#target = { texture, view, bind };
+    }
+    const mask = encoder.beginRenderPass({ colorAttachments: [{ view: this.#target.view,
+      clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
+    for (const { offset, vertices, rows, contacts } of layers) {
+      const shadows = rows - contacts * 2;
+      mask.setBindGroup(0, views, [offset]);
+      if (shadows) {
+        mask.setPipeline(this.#mask);
+        mask.setVertexBuffer(0, vertices);
+        mask.draw(shadows);
+      }
+      if (contacts) {
+        mask.setPipeline(this.#contact);
+        mask.setVertexBuffer(0, vertices, shadows * 16);
+        mask.draw(48, contacts);
+      }
+    }
+    mask.end();
+    const overlay = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }] });
+    overlay.setPipeline(this.#composite);
+    overlay.setBindGroup(0, this.#target.bind);
+    overlay.draw(3);
+    overlay.end();
+  }
+}

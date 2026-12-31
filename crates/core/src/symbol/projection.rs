@@ -594,6 +594,7 @@ mod tests {
 
     fn line_bucket(tile: RenderTile, line: &[[f64; 2]]) -> SymbolBucket {
         SymbolBucket {
+            id: 0,
             glyph_layer: None,
             tile,
             features: vec![],
@@ -608,10 +609,13 @@ mod tests {
             icons_need_linear: false,
             has_cursive_text: false,
             icons_in_text: false,
+            demands: Vec::new(),
+            edits: Default::default(),
             sort_key_ranges: vec![],
             tile_pixel_ratio: 1.,
             can_overlap: false,
             viewport_order: Default::default(),
+            spots: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: &[],
@@ -698,6 +702,7 @@ mod tests {
 
     fn test_bucket(vertices: Vec<P>) -> SymbolBucket {
         SymbolBucket {
+            id: 0,
             glyph_layer: None,
             tile: RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } },
             features: Vec::new(),
@@ -712,10 +717,13 @@ mod tests {
             icons_need_linear: false,
             has_cursive_text: false,
             icons_in_text: false,
+            demands: Vec::new(),
+            edits: Default::default(),
             sort_key_ranges: Vec::new(),
             tile_pixel_ratio: EXTENT / 512.0,
             can_overlap: false,
             viewport_order: Default::default(),
+            spots: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: &[],

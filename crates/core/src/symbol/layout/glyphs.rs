@@ -446,8 +446,13 @@ pub struct GlyphPlan {
 }
 
 /// Delay geometry, icon lookup and sorting until the bucket is built.
-pub(super) fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyle) -> Vec<SymbolFeature> {
-    let features = ctx.bucket_features(layer, tf, None);
+pub(super) fn prepare_labels(
+    layer: &Layer,
+    ctx: &Ctx,
+    tf: &TileFeatures,
+    style: &LabelStyle,
+    features: Vec<BucketFeature>,
+) -> Vec<SymbolFeature> {
     if features.is_empty() {
         return Vec::new();
     }
@@ -500,7 +505,13 @@ impl<'a> GlyphScan<'a> {
         Self { layer, ctx, zoom: None, style: LabelStyle::default(), check_vertical: false }
     }
 
-    pub(crate) fn collect(&mut self, tf: &TileFeatures, out: &mut Dependencies) -> Option<Vec<SymbolFeature>> {
+    /// `edited` lists the only features to look at.
+    pub(crate) fn collect(
+        &mut self,
+        tf: &TileFeatures,
+        edited: Option<&[usize]>,
+        out: &mut Dependencies,
+    ) -> Option<Vec<SymbolFeature>> {
         if tf.layer.features.is_empty() {
             return None;
         }
@@ -512,7 +523,11 @@ impl<'a> GlyphScan<'a> {
         if !self.style.has_text {
             return None;
         }
-        let labels = prepare_labels(self.layer, self.ctx, tf, &self.style);
+        let features = match edited {
+            Some(edited) => edited.iter().filter_map(|&i| self.ctx.prepare_bucket_feature(self.layer, tf, i)).collect(),
+            None => self.ctx.bucket_features(self.layer, tf, None),
+        };
+        let labels = prepare_labels(self.layer, self.ctx, tf, &self.style, features);
         collect_codepoints(&labels, self.check_vertical, out);
         Some(labels)
     }

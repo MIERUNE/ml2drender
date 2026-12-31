@@ -32,7 +32,7 @@ This is the single workflow inventory for the TypeScript sessions. Update the af
 | P1 | Mount an interactive React or Svelte map with packaged controls | Partial | Framework-neutral building blocks ship in `@ml2drender/wasm`: `DisplaySession`/`presentFrame` (#475), `OverlayCollector` (#480), `createCanvasPresenter`/`attachMapCanvas` supporting `DisplaySession`, `WorkerMapSession`, globe projection and `pixelPan` (#482, #496, #507, #533, #535, #538), and `createWorkerSession`/`serveWorkerSession` (#520, #541). The React and Svelte 5 adapters (#543) are the packages `@ml2drender/react` and `@ml2drender/svelte` in `packages/`, not published yet. | Validate focus, reduced motion and touch behavior across real devices before publishing the framework packages. |
 | P2 | Use arbitrary projected views in a session | Missing | `ProjectedRenderer` provides separate CRS outputs. | Check camera and picking together before adding session support. |
 
-Terrain, pitch, extrusions, fog and custom GPU layers require a separate scope decision. The current renderer targets 2D layers and zero pitch.
+Interactive maps should support `fill-extrusion`. The [WebGPU prototype](../../examples/webgpu-prototype/README.md#buildings-and-terrain) drapes fills and roads over a height grid and draws shaped roofs, walls, contact shading and projected ground shadows at up to 60 degrees of pitch. The CPU renderer draws orthographic extrusions on flat Mercator maps and tiles. Extend pitched tile coverage, terrain input and label occlusion before general use.
 
 ## Inline GeoJSON patches
 

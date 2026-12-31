@@ -37,12 +37,14 @@ fn collision_grid_follows_bucket_retention() {
     r.set_keep_buckets(false);
     for _ in 0..3 {
         assert!(r.render().unwrap() == reference);
-        assert!(r.collision.borrow().is_none());
+        assert!(r.collision.borrow().is_none() && r.last_placement.borrow().is_none());
         r.trim_tiles(false);
     }
     r.set_keep_buckets(true);
     assert!(r.render().unwrap() == reference);
-    assert!(r.collision.borrow().is_some());
+    assert!(r.collision.borrow().is_some() && r.last_placement.borrow().is_some());
+    r.trim_tiles(false);
+    assert!(r.last_placement.borrow().is_none());
 }
 
 #[test]
