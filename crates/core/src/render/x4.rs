@@ -32,7 +32,7 @@ pub struct K {
     dx_hi: v128,
     pub(crate) all_ones: v128,
     pub(crate) lanes: v128,
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
     pub(crate) channel: [v128; 4],
     #[cfg(target_arch = "x86_64")]
     mask255: v128,
@@ -45,9 +45,20 @@ impl K {
     /// Unpack a single channel `c` (`0..=255.0` as `f32x4`) of one RGBA8 pixel per lane.
     #[inline(always)]
     pub fn channel_raw(&self, g: v128, c: usize) -> v128 {
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
         {
             f32x4_convert_u32x4(u8x16_swizzle(g, self.channel[c]))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let bits = match c {
+                0 => u8x16_shuffle::<0, 16, 16, 16, 4, 16, 16, 16, 8, 16, 16, 16, 12, 16, 16, 16>(g, self.zero),
+                1 => u8x16_shuffle::<1, 16, 16, 16, 5, 16, 16, 16, 9, 16, 16, 16, 13, 16, 16, 16>(g, self.zero),
+                2 => u8x16_shuffle::<2, 16, 16, 16, 6, 16, 16, 16, 10, 16, 16, 16, 14, 16, 16, 16>(g, self.zero),
+                3 => u8x16_shuffle::<3, 16, 16, 16, 7, 16, 16, 16, 11, 16, 16, 16, 15, 16, 16, 16>(g, self.zero),
+                _ => unreachable!(),
+            };
+            f32x4_convert_u32x4(bits)
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -70,7 +81,7 @@ impl K {
 
     pub fn new() -> K {
         let f = |x: f32| f32x4_splat(hoist(x));
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
         let channel = std::array::from_fn(|k| {
             let k = k as u8;
             u8x16(k, 255, 255, 255, k + 4, 255, 255, 255, k + 8, 255, 255, 255, k + 12, 255, 255, 255)
@@ -94,7 +105,7 @@ impl K {
             dx_hi,
             all_ones,
             lanes,
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
             channel,
             #[cfg(target_arch = "x86_64")]
             mask255,
