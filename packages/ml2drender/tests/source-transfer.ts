@@ -196,6 +196,89 @@ async function duringDraw(first: Json, held: Json[]): Promise<Json[]> {
   assert.deepEqual(plain(await duringDraw(twice(one), repeats)), plain(repeats));
 }
 
+// More than one chunk, including a partial last chunk. The host must keep the
+// order of overlapping declarations, even when a clone fails halfway through.
+{
+  const { port1, port2 } = new MessageChannel();
+  const received: Json[] = [];
+  const calls: string[] = [];
+  const session = {
+    subscribe: () => () => {},
+    dispose() {},
+    async submit(next: Json) {
+      calls.push('submit');
+      return { status: 'applied', revision: received.push(next) };
+    },
+    async submitView(view: Json) {
+      calls.push('view ' + view.zoom);
+      return { status: 'applied', revision: received.length + 1 };
+    },
+    async render() { calls.push('render'); },
+  };
+  const stop = serveWorkerSession(port2, session as unknown as MapSession);
+  const worker = createWorkerSession(port1, { immutable: true });
+  const rows = Array.from({ length: 16385 }, (_, id) => ({ id }));
+  let reachedEnd = false;
+  rows[16384] = { get id() { reachedEnd = true; return 16384; } };
+  const style = (features: Json[]) => ({
+    version: 8, layers: [], sources: { p: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
+  });
+  const snapshot = (features: Json[]): Json => ({
+    style: style(features), view: { center: [0, 0], zoom: 1, width: 16, height: 16 },
+  });
+  const features = (i: number) => received[i].style.sources.p.data.features;
+  try {
+    const first: Json = snapshot(rows);
+    first.overlays = [{ scope: 'other', style: style(rows.slice().reverse()) }];
+    const a = worker.submit(first);
+    assert.equal(reachedEnd, false, 'the first post must yield before cloning the last row');
+    first.view.zoom = 99;
+    const moved = rows.slice();
+    moved[1] = { id: -1 };
+    const b = worker.submit(snapshot(moved));
+    const view = { center: [0, 0] as [number, number], zoom: 3, width: 16, height: 16 };
+    const c = worker.submitView(view);
+    view.zoom = 100;
+    const d = worker.render(0);
+    await Promise.all([a, b, c, d]);
+    assert.ok(reachedEnd);
+    assert.deepEqual(calls, ['submit', 'submit', 'view 3', 'render']);
+    assert.equal(received[0].view.zoom, 1);
+    assert.deepEqual(features(0), rows);
+    assert.deepEqual(received[0].overlays[0].style.sources.p.data.features, first.overlays[0].style.sources.p.data.features);
+    assert.deepEqual(features(1), moved);
+    assert.equal(features(0).at(-1), features(1).at(-1));
+
+    const replacement: Json[] = rows.map(({ id }) => ({ id: id + 10 }));
+    const broken = replacement.slice();
+    broken[15000] = { id: () => 0 };
+    const failed = worker.submit(snapshot(broken));
+    const recovery = worker.submit(snapshot(moved));
+    await assert.rejects(failed, { name: 'DataCloneError' });
+    await recovery;
+    assert.equal(received.length, 3);
+    assert.deepEqual(features(2), moved);
+    assert.equal(features(2)[0], features(1)[0]);
+    replacement[2000] = new Proxy(replacement[2000], {});
+    await worker.submit(snapshot(replacement));
+    assert.deepEqual(features(3), plain(replacement));
+
+    const interrupted = worker.submit(snapshot(rows));
+    worker.dispose();
+    assert.equal((await interrupted).status, 'disposed');
+    await new Promise<void>(resolve => {
+      port2.addEventListener('message', event => { if (event.data === 'done') resolve(); });
+      port1.postMessage('done');
+    });
+    assert.equal(received.length, 4);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
 const seeds = Array.from({ length: 8 }, (_, i) => firstSeed + i);
 const totals = await Promise.all(seeds.map(check));
 const [rows, kept] = totals.reduce(([a, b], [c, d]) => [a + c, b + d]);
