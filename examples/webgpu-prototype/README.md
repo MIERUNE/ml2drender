@@ -122,7 +122,7 @@ Circles are points in tile units, 12 bytes each, with a slot for each feature. T
 
 Circles are still sent in pixels if `circle-sort-key` depends on the feature and the view has several tiles, because circles of one tile may then lie between those of another, or if the view is rotated. Each visible point then supplies one 52-byte instance with everything the shader needs, from the CPU renderer's own evaluation, ordering and culling. Every frame visits the points and builds the hits, a pan can change all instances, and a change in the visible count replaces the buffer.
 
-The prototype draws all layer types in Mercator views of any bearing. A layer that it cannot draw is left out of the frame, and the header lists its name and the reason in `skipped`. The other layers are drawn as usual. What is still left out: a layer during a paint transition, extrusions in a rotated view or with a pattern, labels that fade, collision boxes, and labels and circles in a pitched view. Only a projected view, a margin, or pitch and terrain with a bearing reject the whole frame.
+The prototype draws all layer types in Mercator views of any bearing. A layer that it cannot draw is left out of the frame, and the header lists its name and the reason in `skipped`. The other layers are drawn as usual. What is still left out: extrusions in a rotated view or with a pattern, collision boxes, and labels and circles in a pitched view. Only a projected view, a margin, or pitch and terrain with a bearing reject the whole frame.
 
 ### Clipping, pictures and heatmaps
 
@@ -135,6 +135,14 @@ The sheet of the labels also holds the images of patterns, rows of dashes and th
 ### Opacity and blending of whole layers
 
 A layer with `*-layer-opacity` or `*-layer-blend` is drawn into a texture of its own and then put on the layers below. The formulas of [composite.ts](src/composite.ts) are those of the CPU. `normal`, `plus-lighter` and `screen` use fixed blending, and the others read a copy of what is below. A change of either property uploads nothing. The errors of one step that rounding leaves in the layers below can become two or three, and more with `color-burn`, which divides by the color of the layer.
+
+### Changes in time
+
+`gpuFrameAt(now)` prepares a frame at a time in milliseconds, with the rules of the CPU's `render_frame_ms`: labels fade in and out, raster tiles replace those of other zooms gradually, and paint follows its transitions. It shows what is there while tiles are missing. `pending` of the executor says that another frame should follow. `gpuFrame()` ends all of this.
+
+A label that fades sends only its paint, and all labels of a tile with the same opacity share it. A paint on its way between two values that all features share is one entry for each tile. If either value depends on the feature, every frame evaluates and sends all features of the tile until the transition ends. Where an old label fades below a new one, the CPU corrects the opacity of the overlap, and the GPU does not.
+
+`node --test --test-name-pattern='changes in time' tests/drag.test.ts` moves a CPU and a GPU renderer through the same times and compares each frame.
 
 `node --test --test-name-pattern='through changes and turns' tests/drag.test.ts` compares each of these layers, between two others, with a fresh CPU render through changes of paint, zoom, pixel ratio and bearing.
 

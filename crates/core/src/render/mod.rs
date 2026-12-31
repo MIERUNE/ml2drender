@@ -289,6 +289,14 @@ impl<'a> Ctx<'a> {
         self.paint_transitions.is_some_and(|pt| pt.get(layer_index, key).is_some())
     }
 
+    /// Whether a transition of `key` comes from a value that depends on the feature.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn transitions_from_features(&self, layer_index: usize, key: ex::style::Paint) -> bool {
+        self.paint_transitions
+            .and_then(|pt| pt.get(layer_index, key))
+            .is_some_and(|active| active.starts_from_features())
+    }
+
     pub(crate) fn is_paint_transition_unset(&self, layer_index: usize, key: ex::style::Paint) -> bool {
         self.paint_transitions.is_some_and(|pt| pt.is_unset(layer_index, key))
     }

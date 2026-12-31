@@ -897,6 +897,51 @@ fn a_gpu_frame_leaves_the_later_hits_of_the_cpu_frame_alone() {
     }
 }
 
+/// The colors on the way from one to another, whatever the slots are.
+#[test]
+fn paint_moves_with_time() {
+    let mut scene = Scene::with(both());
+    let at = |scene: &mut Scene, now: f64| {
+        scene.gpu.apply(&scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap());
+        (scene.gpu.written, scene.gpu.header["pending"] == true)
+    };
+    assert_eq!(at(&mut scene, 0.), (0, false));
+    scene.set_paint("line-color", json!("#0f0"));
+    let (first, pending) = at(&mut scene, 1000.);
+    assert!(pending && first <= 400 * 20, "{first}");
+    let (next, pending) = at(&mut scene, 1100.);
+    assert!(pending && (1..=400 * 20).contains(&next), "{next}, every feature has its own color on the way");
+    let (last, pending) = at(&mut scene, 1400.);
+    assert!(!pending && last > 0);
+    assert_eq!(at(&mut scene, 1500.), (0, false));
+    assert!(scene.show() == 0, "a frame without a time shows the same");
+    // One color for all needs only itself.
+    scene.set_paint("line-color", json!("#00f"));
+    at(&mut scene, 2000.);
+    assert_eq!(at(&mut scene, 2100.), (16, true));
+    // A frame without a time ends the transition.
+    scene.show();
+    assert_eq!(scene.gpu.header["pending"], false);
+}
+
+#[test]
+fn labels_fade_with_time() {
+    let mut scene = Scene::with(labels());
+    let at = |scene: &mut Scene, now: f64| {
+        scene.gpu.apply(&scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap());
+        (written(scene), scene.gpu.header["pending"] == true)
+    };
+    at(&mut scene, 0.);
+    scene.set_view(View { zoom: 12.6, ..view() });
+    assert!(at(&mut scene, 1000.).1);
+    // New labels are sent once they show at all.
+    at(&mut scene, 1100.);
+    let (sizes, pending) = at(&mut scene, 1170.);
+    assert!(pending && sizes.keys().all(|k| k == "paint"), "{sizes:?}, only the opacities change");
+    assert!(!at(&mut scene, 1500.).1);
+    scene.show();
+}
+
 /// Independent sequences, so that they run at the same time.
 macro_rules! random_changes {
     ($($name:ident: $scene:expr, $seed:expr;)*) => {$(

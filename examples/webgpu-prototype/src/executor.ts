@@ -46,6 +46,8 @@ interface Header {
   groups: Group[];
   /** Layers that this frame leaves out. */
   skipped: { layer: string; reason: string }[];
+  /** Whether labels, rasters or paint are still changing with time, so that another frame should follow. */
+  pending: boolean;
   drops: number[];
 }
 /** The kind `circle` is for circles in pixels, which sort across tiles or are rotated, and `point` for those of one tile. */
@@ -57,7 +59,9 @@ type Repeated = 'fillPattern' | 'outlinePattern' | 'dash' | 'linePattern' | 'gra
 /** Layers with a texture. That of a heatmap is the sum of its kernels. */
 type Textured = 'raster' | 'hillshade' | 'relief' | 'heatmap';
 const TEXTURED: readonly string[] = ['raster', 'hillshade', 'relief', 'heatmap'] satisfies Textured[];
-interface Picture { image: number; numbers: number; nearest: boolean; place: [number, number] }
+interface Picture { image: number; numbers: number; nearest: boolean; place: [number, number];
+  /** What shows below a tile that is new: the scale and the corner of its part, and how much of the tile shows. */
+  under?: { image: number; nearest: boolean; place: [number, number, number, number] } | null }
 interface Image { texture: GPUTexture; view: GPUTextureView; binds: Map<GPUBuffer, GPUBindGroup> }
 /** The softness of an edge for a font scale of one, how to sample icons, and what this pass draws. */
 interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; fill: boolean }
@@ -287,7 +291,7 @@ const LABEL = `
 struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, label: vec4f, ratio: f32 }
 struct Quad { tl: u32, br: u32, fixedTl: u32, fixedBr: u32, least: u32, x: f32, y: f32, w: f32, h: f32, texels: u32, size: u32, kind: u32, tr: u32, bl: u32 }
 struct Record { at: vec2f, scale: f32, paint: u32, rotation: vec2f }
-struct Paint { fill: vec4f, halo: vec4f, opacity: f32, width: f32, blur: f32, unused: f32 }
+struct Paint { fill: vec4f, halo: vec4f, opacity: f32, width: f32, blur: f32, shown: f32 }
 @group(0) @binding(0) var<uniform> view: View;
 @group(1) @binding(0) var<storage, read> records: array<Record>;
 @group(1) @binding(1) var<storage, read> paints: array<Paint>;
@@ -350,10 +354,11 @@ fn icon(quad: Quad, x: i32, y: i32) -> vec4f {
   }
   let quad = quads[in.which.x];
   let paint = paints[in.which.y];
+  let opacity = paint.opacity * paint.shown;
   let t = vec2f(quad.x, quad.y) + uv * vec2f(quad.w, quad.h);
   if (quad.kind == 2 && view.label.y == 0 && (in.which.z & 1) == 0) {
     let i = vec2i(floor(t));
-    return icon(quad, i.x, i.y) * paint.opacity;
+    return icon(quad, i.x, i.y) * opacity;
   }
   let corner = floor(t - 0.5);
   let f = t - 0.5 - corner;
@@ -367,15 +372,15 @@ fn icon(quad: Quad, x: i32, y: i32) -> vec4f {
   } else {
     let color = mix(mix(icon(quad, i.x, i.y), icon(quad, i.x + 1, i.y), f.x),
       mix(icon(quad, i.x, i.y + 1), icon(quad, i.x + 1, i.y + 1), f.x), f.y);
-    if (quad.kind == 2) { return color * paint.opacity; }
+    if (quad.kind == 2) { return color * opacity; }
     distance = color.a;
   }
   var fill = vec4f();
   var halo = vec4f();
-  if (view.label.w != 0 && (in.which.z & 2) == 0) { fill = paint.fill * paint.opacity * smoothstep(0.75 - in.edge.x, 0.75 + in.edge.x, distance); }
+  if (view.label.w != 0 && (in.which.z & 2) == 0) { fill = paint.fill * opacity * smoothstep(0.75 - in.edge.x, 0.75 + in.edge.x, distance); }
   if (view.label.z != 0 && (in.which.z & 4) == 0) {
     let soft = in.edge.y;
-    halo = paint.halo * paint.opacity * min(smoothstep(in.edge.z - soft, in.edge.z + soft, distance), 1 - smoothstep(0.75, 0.75 + 2 * soft, distance));
+    halo = paint.halo * opacity * min(smoothstep(in.edge.z - soft, in.edge.z + soft, distance), 1 - smoothstep(0.75, 0.75 + 2 * soft, distance));
   }
   return fill + (1 - fill.a) * halo;
 }`;
@@ -456,6 +461,7 @@ export class Executor {
       if (textured) groups.push(device.createBindGroupLayout({ entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: readOnly },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: {} },
       ] }));
       if (storages) groups.push(layout(...storage));
       if (sheet) groups.push(layout(...Array.from({ length: sheet }, () => readOnly)));
@@ -543,6 +549,8 @@ export class Executor {
 
   /** Layers that the presented frame leaves out, and why. */
   get skipped() { return this.#shown!.header.skipped; }
+  /** Whether another frame should follow, because something is still changing with time. */
+  get pending() { return this.#shown!.header.pending; }
 
   /** Glyphs and icons in the presented frame, counting each pass. */
   get quads() { return this.#shown!.header.draws.reduce((n, d) => d.label ? n + d.pieces[0]![1] : n, 0); }
@@ -645,10 +653,10 @@ export class Executor {
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio])], i * 64));
     const whole = new Uint32Array(data.buffer);
-    draws.forEach(({ turn, owner, repeat, color }, i) => {
+    draws.forEach(({ turn, owner, repeat, color, picture }, i) => {
       if (!turn) return;
-      data.set(repeat?.offset ?? repeat?.gradient ?? [], i * 64 + 16);
-      data.set(color ?? repeat?.dash ?? [], i * 64 + 20);
+      data.set(repeat?.offset ?? repeat?.gradient ?? (picture && (picture.under?.place ?? [0, 0, 0, 1])) ?? [], i * 64 + 16);
+      data.set(color ?? repeat?.dash ?? [+(picture?.under?.nearest ?? 0)], i * 64 + 20);
       data[i * 64 + 24] = repeat?.outlined ? -repeat.along : repeat?.along ?? 0;
       whole[i * 64 + 13] = owner?.[1] ?? 0;
       data.set(turn, i * 64 + 14);
@@ -708,12 +716,14 @@ export class Executor {
       if (picture || kind === 'heatmap') {
         const image = picture ? this.#images.get(picture.image)! : heats.get(i)!;
         const numbers = picture ? this.#meshes.get(picture.numbers)!.buffers.vertex! : vertex!;
-        let bind = image.binds.get(numbers);
+        const under = picture?.under;
+        let bind = under ? undefined : image.binds.get(numbers);
         if (!bind) {
           bind = this.#device.createBindGroup({ layout: this.#pipelines[kind].getBindGroupLayout(1),
-            entries: [{ binding: 0, resource: { buffer: numbers } }, { binding: 1, resource: image.view }] });
+            entries: [{ binding: 0, resource: { buffer: numbers } }, { binding: 1, resource: image.view },
+              { binding: 2, resource: under ? this.#images.get(under.image)!.view : image.view }] });
           // Old numbers are gone.
-          image.binds = new Map([[numbers, bind]]);
+          if (!under) image.binds = new Map([[numbers, bind]]);
         }
         pass.setBindGroup(1, bind);
         if (!picture) {

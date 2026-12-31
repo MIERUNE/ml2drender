@@ -22,6 +22,7 @@ fn picture(
     let (points, uv) = quad_geometry(ctx, tile);
     let vertex = |i: usize| [points[i][0] as f32, points[i][1] as f32, uv[i][0], uv[i][1], 1.];
     Picture {
+        under: None,
         pixels,
         nearest: filter == Filter::Nearest,
         vertices: [1, 0, 2, 1, 2, 3].map(vertex).into(),

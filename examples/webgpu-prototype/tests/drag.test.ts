@@ -94,6 +94,16 @@ for (const cap of ['butt', 'round', 'square'] as const) test(`dashes match the C
   }
 });
 
+for (const name of ['labels', 'raster', 'fill', 'line', 'circle', 'heatmap', 'background'] as const) test(`changes in time match the CPU (${name})`, async t => {
+  const states = await run('animation', name);
+  states.forEach(state => t.diagnostic(JSON.stringify(state)));
+  for (const state of states) {
+    assert.equal(state.skipped, '[]');
+    same(state, state.far <= 2 ? 300 : 40);
+  }
+  assert.ok(states.filter(s => s.pending && s.moved > 500).length > 2, 'the changes take time');
+});
+
 for (const [name, layout, paint] of [
   ['text and icons', {}, {}],
   ['rotated text and icons', { 'text-rotate': ['*', ['get', 'kind'], -26], 'icon-rotate': 32 }, {}],

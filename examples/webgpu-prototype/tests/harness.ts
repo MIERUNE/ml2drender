@@ -1,4 +1,4 @@
-import { Core, loadCore, type Frame, type View } from '../src/core.ts';
+import { Core, Hits, loadCore, type Frame, type View } from '../src/core.ts';
 import { Executor } from '../src/executor.ts';
 import { features as parcels, middle as polygon, open, replace, style, toLngLat, view, type Layers, type Shape } from '../src/scene.ts';
 
@@ -131,6 +131,29 @@ const CASES = {
   'see through': [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#0c4', ['%', ['id'], 3]), 'fill-opacity': 0.8, 'fill-layer-opacity': 0.7 } }, source('squares', 'vector'), blends('fill')],
 } satisfies Record<string, [object, object | null, Step[]]>;
 
+/** Frames after a change at a time in milliseconds. */
+const after = (start: number, change: Step & { late?: boolean }) => [{ at: start, ...change }, ...[70, 150, 230, 400].map(ms => ({ at: start + ms, ...(change.late && { late: ms < 200 }) }))];
+const squares = { data: source('squares', 'vector') };
+const dots = { data: { type: 'geojson', data: { type: 'FeatureCollection', features: points(400) } } };
+const ANIMATIONS = {
+  labels: [[{ id: 'labels', type: 'symbol', source: 'data', layout: { 'text-field': ['get', 'name'], 'text-font': ['Test Font'], 'text-size': 14, 'icon-image': 'dot', 'text-anchor': 'top', 'text-offset': [0, 0.6] },
+    paint: { 'text-color': '#024', 'text-halo-color': '#fff', 'text-halo-width': 1.5 } }], dots, [
+    ...after(1000, { view: { zoom: 12.6 } }), ...after(2000, { view: { zoom: 11.7 } }), ...after(3000, { view: { center: [139.02, 35.01] } }), ...after(4000, { paint: ['text-color', '#f00'] })]],
+  raster: [[{ id: 'layer', type: 'raster', source: 'data' }], { data: source('photo', 'raster', { tileSize: 256 }) }, [
+    ...after(1000, { view: { zoom: 13 } }), ...after(2000, { view: { zoom: 12 } }), ...after(3000, { view: { zoom: 13.2 }, late: true })]],
+  fill: [[{ id: 'layer', type: 'fill', source: 'data', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]) } }], squares, [
+    ...after(1000, { paint: ['fill-color', '#0a0'] }), ...after(2000, { paint: ['fill-opacity', by(0.2, 1, ['%', ['id'], 3])] }), ...after(3000, { paint: ['fill-outline-color', '#000'] }),
+    ...after(4000, { paint: ['fill-translate', [20, 10]] }), ...after(5000, { paint: ['fill-layer-opacity', 0.3] }), ...after(6000, { paint: ['fill-outline-color', undefined] }), ...after(7000, { view: { zoom: 13 }, late: true })]],
+  line: [[{ id: 'layer', type: 'line', source: 'data', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-width': 4 } }], squares, [
+    ...after(1000, { paint: ['line-width', 12] }), ...after(2000, { paint: ['line-color', by('#f00', '#00f', ['%', ['id'], 3])] }), ...after(3000, { paint: ['line-dasharray', ['literal', [2, 1]]] }),
+    ...after(4000, { paint: ['line-width', by(4, 9, ['%', ['id'], 3])] })]],
+  circle: [[{ id: 'layer', type: 'circle', source: 'data', paint: { 'circle-radius': 8 } }], dots, [
+    ...after(1000, { paint: ['circle-radius', by(4, 12)] }), ...after(2000, { paint: ['circle-stroke-width', 4] }), ...after(3000, { paint: ['circle-color', '#f00'] }), ...after(4000, { paint: ['circle-stroke-width', undefined] })]],
+  heatmap: [[{ id: 'layer', type: 'heatmap', source: 'data', paint: { 'heatmap-radius': 30 } }], dots, [
+    ...after(1000, { paint: ['heatmap-radius', by(10, 40)] }), ...after(2000, { paint: ['heatmap-intensity', 0.5] })]],
+  background: [[{ id: 'layer', type: 'background', paint: { 'background-color': '#f00' } }], {}, after(1000, { paint: ['background-color', '#00f'] })],
+} satisfies Record<string, [object[], object, (Step & { at: number; late?: boolean })[]]>;
+
 const tests = {
   /** Change a layer between two others, and compare each state with the CPU. */
   async layer(name: keyof typeof CASES, count?: number) {
@@ -180,6 +203,37 @@ const tests = {
       out.push({ name: step.name ?? JSON.stringify(step), uploaded, ...result, shown, skipped: JSON.stringify(skipped) });
     }
     core.free();
+    executor.destroy();
+    return out;
+  },
+
+  /** Two renderers follow the same steps in time, one on each side. */
+  async animation(name: keyof typeof ANIMATIONS) {
+    const [layers, sources, steps] = ANIMATIONS[name] as unknown as [{ id: string }[], object, (Step & { at: number; late?: boolean })[]];
+    const doc = { ...labelStyle(points(1), {}, {}), sources, layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } }, ...layers] };
+    let camera = view();
+    const cores = [0, 1].map(() => new Core(wasm, doc, camera).supply().provide(answer(NONE))) as [Core, Core];
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; moved: number; pending: boolean; skipped: string })[] = [];
+    let last: Frame | undefined;
+    for (const step of [{ at: 0 }, ...steps] as (Step & { at: number; late?: boolean })[]) {
+      if (step.view) camera = { ...camera, ...step.view };
+      for (const core of cores) {
+        if (step.paint) core.edit([{ type: 'paint', id: layers.at(-1)!.id, property: step.paint[0], value: step.paint[1] ?? null }]);
+        if (step.view) core.setView(camera);
+        if (!step.late) core.supply().provide(answer(NONE));
+      }
+      executor.prepare(cores[0].gpuFrameAt(step.at));
+      executor.present();
+      const { uploaded, skipped, pending } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const frame = cores[1].renderAt(step.at);
+      const moved = last ? difference(frame.bytes, executor, { bytes: last.bytes, hits: new Hits(wasm, 0) }, []).pixels : 0;
+      last = { bytes: frame.bytes, hits: new Hits(wasm, 0) };
+      out.push({ name: JSON.stringify(step), uploaded, ...difference(actual, executor, frame), moved, pending, skipped: JSON.stringify(skipped) });
+    }
+    cores.forEach(core => core.free());
     executor.destroy();
     return out;
   },

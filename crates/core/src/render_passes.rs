@@ -684,6 +684,8 @@ impl Renderer {
         ctx: &render::Ctx,
         src: &Source,
         size: (usize, usize),
+        layer_index: usize,
+        animation: Option<(&mut RasterFades, f64)>,
     ) -> Option<(Vec<render::raster_layer::gpu::Picture>, Vec<f32>, Vec<RenderTile>)> {
         use render::{
             dem::{ColorRamp, HillshadeParams},
@@ -693,18 +695,21 @@ impl Renderer {
         let params = if raster { Some(RasterParams::new(layer, ctx)?) } else { None };
         if let (Some(params), Data::Image { coordinates, texture: Some(Some(tex)), .. }) = (&params, &src.data) {
             let quads = Self::image_quads(coordinates, ctx, size)?;
-            let mut pictures: Vec<_> = quads.flat_map(|quad| params.pictures(ctx, &quad, tex, None)).collect();
+            let mut pictures: Vec<_> = quads.flat_map(|quad| params.pictures(ctx, &quad, tex, None, None)).collect();
             pictures.retain(|p| p.shows(size));
             return Some((pictures, params.numbers(), Vec::new()));
         }
-        let resolved = self.resolve(src).0;
+        let (resolved, fades) = match &params {
+            Some(params) => self.resolve_raster(src, layer_index, params.fade_duration, animation),
+            None => (self.resolve(src).0, HashMap::default()),
+        };
         let mixed = resolved.iter().any(|(tile, _)| tile.canonical.z != resolved[0].0.canonical.z);
         let owner = |tile: &RenderTile| mixed.then_some(*tile);
         let mut pictures = Vec::new();
         let numbers = if let Some(params) = params {
             for (tile, id) in &resolved {
                 if let Some(Some(TileData::Raster(tex))) = src.tile(id) {
-                    pictures.extend(params.pictures(ctx, &Quad::tile(*tile), tex, owner(tile)));
+                    pictures.extend(params.pictures(ctx, &Quad::tile(*tile), tex, fades.get(id), owner(tile)));
                 }
             }
             params.numbers()

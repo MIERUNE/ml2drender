@@ -997,6 +997,16 @@ pub extern "C" fn renderer_gpu_frame_pitched(r: u32, pitch: f64) -> u32 {
     })
 }
 
+/// Prepare a frame of an animated view (see `Renderer::gpu_frame_ms`). A `now` that is not finite ends all fades.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_frame_ms(r: u32, pitch: f64, oldest: f64, now: f64, symbol_fade: f64) -> u32 {
+    with_renderer(r, |renderer| {
+        clear_out();
+        encoded(renderer.gpu_frame_ms(pitch, oldest as u64, Some(now), symbol_fade))
+    })
+}
+
 /// Set the WebGPU terrain grid from little-endian f32 meters, north row first.
 #[cfg(feature = "gpu-prototype")]
 #[unsafe(no_mangle)]

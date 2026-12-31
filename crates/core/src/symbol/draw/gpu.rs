@@ -14,7 +14,7 @@ use std::hash::Hash;
 pub(crate) type QuadWords = [u32; 14];
 /// Output pixels from the tile's corner, the font scale, paint index and rotation (cosine and sine).
 pub(crate) type Record = [u32; 6];
-/// Premultiplied colors of the fill and the halo, opacity, halo width and halo blur.
+/// Premultiplied colors of the fill and the halo, opacity, halo width, halo blur and how much of the label has faded in.
 pub(crate) type PaintWords = [u32; 12];
 
 const GLYPH: u32 = 0;
@@ -213,13 +213,14 @@ const NO_FILL: u32 = 1 << 30;
 const LINEAR: u32 = 1 << 29;
 pub(crate) const RECORD: u32 = LINEAR - 1;
 
-/// List what [`draw_symbol_layer`] draws. Fails for labels that fade.
+/// List what [`draw_symbol_layer`] draws. Where an old label fades below a new one, both only get their opacity, so
+/// slightly more of what is below shows than on the CPU.
 pub(crate) fn gpu_labels(
     layer: &Layer,
     ctx: &Ctx,
     (w, h): (usize, usize),
     buckets: &[Rc<SymbolBucket>],
-    (placements, shown): (&[Vec<InstancePlacement>], &crate::symbol::placement::Shown),
+    (placements, shown): (&[Vec<InstancePlacement>], Option<&crate::symbol::placement::Shown>),
     sheet: &mut Sheet,
 ) -> Result<Vec<TileLabels>, Error> {
     let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what}")));
@@ -238,7 +239,7 @@ pub(crate) fn gpu_labels(
             continue;
         }
         let pitch = if is_text { &res.text_pitch_alignment } else { &res.icon_pitch_alignment };
-        let which = Which::Listed(shown);
+        let which = shown.map_or(Which::All, |shown| Which::Listed(shown));
         let (items, sorted) = collect_pass_items(layer, ctx, 0., &res, buckets, placements, &order, is_text, which);
         #[cfg(test)]
         {
@@ -284,8 +285,8 @@ pub(crate) fn gpu_labels(
                     if matches!(item.positions, Positions::Tile(..)) {
                         return unsupported("globe labels");
                     }
-                    if item.opacity != 1. || item.outgoing {
-                        return unsupported("fading labels");
+                    if item.opacity == 0. {
+                        continue;
                     }
                     let sym = &(if is_text { &bucket.text } else { &bucket.icon })[item.symbol];
                     let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
@@ -300,8 +301,8 @@ pub(crate) fn gpu_labels(
                         if changed {
                             let p = paint_for(&mut pass, ctx, bucket, sym, q.section as usize, is_text);
                             let ([a, b, c, d], [e, f, g, h]) = (p.fill, p.halo);
-                            let words =
-                                [a, b, c, d, e, f, g, h, p.opacity, p.halo_width, p.halo_blur, 0.].map(f32::to_bits);
+                            let words = [a, b, c, d, e, f, g, h, p.opacity, p.halo_width, p.halo_blur, item.opacity]
+                                .map(f32::to_bits);
                             let next = paints.len() as u32;
                             paint = *paints.entry(words).or_insert(next);
                             if paint == next {
@@ -349,6 +350,8 @@ pub(crate) struct HeldLabels {
     pub(crate) instances: Vec<[u32; 2]>,
     pub(crate) records: Vec<Record>,
     pub(crate) paints: Vec<PaintWords>,
+    /// Where the paints of the labels are, in the order in which these first use them.
+    paint_at: Vec<u32>,
     /// How many of each fit.
     pub(crate) capacity: [usize; 3],
 }
@@ -357,7 +360,9 @@ impl HeldLabels {
     /// Arrange labels so that little of `held` changes. What it has keeps its place, and the rest
     /// takes places that nothing uses any more.
     pub(crate) fn arrange(labels: &TileLabels, held: Option<&Self>) -> Self {
-        let (paints, paint_at) = keep_places(held.map_or(&[], |h| &h.paints), &labels.paints);
+        // While labels fade, all their paints change at once. Each then replaces its own last value.
+        let (paints, paint_at) =
+            keep_places(held.map_or(&[], |h| &h.paints), &labels.paints, held.map_or(&[], |h| &h.paint_at));
         let records: Vec<Record> = labels
             .records
             .iter()
@@ -367,7 +372,7 @@ impl HeldLabels {
                 record
             })
             .collect();
-        let (records, record_at) = keep_places(held.map_or(&[], |h| &h.records), &records);
+        let (records, record_at) = keep_places(held.map_or(&[], |h| &h.records), &records, &[]);
         let instances: Vec<_> =
             labels.instances.iter().map(|&[q, r]| [q, record_at[(r & RECORD) as usize] | r & !RECORD]).collect();
         let sizes = [instances.len(), records.len(), paints.len()];
@@ -376,15 +381,16 @@ impl HeldLabels {
             .map(|h| h.capacity)
             .filter(|c| sizes.iter().zip(c).all(|(n, c)| n <= c) && records.len() <= 4 * labels.records.len() + 64);
         match fits {
-            Some(capacity) => Self { instances, records, paints, capacity },
+            Some(capacity) => Self { instances, records, paints, paint_at, capacity },
             None if held.is_some() => Self::arrange(labels, None),
-            None => Self { instances, records, paints, capacity: sizes.map(room) },
+            None => Self { instances, records, paints, paint_at, capacity: sizes.map(room) },
         }
     }
 }
 
-/// Put each of `new` where `old` has it, or else where `old` has something that `new` does not.
-fn keep_places<T: Copy + Eq + Hash>(old: &[T], new: &[T]) -> (Vec<T>, Vec<u32>) {
+/// Put each of `new` where `old` has it, or else where `old` has something that `new` does not, if possible at the
+/// place in `wishes`.
+fn keep_places<T: Copy + Eq + Hash>(old: &[T], new: &[T], wishes: &[u32]) -> (Vec<T>, Vec<u32>) {
     let mut at: HashMap<T, u32> = HashMap::default();
     for (i, v) in old.iter().enumerate() {
         at.entry(*v).or_insert(i as u32);
@@ -396,17 +402,25 @@ fn keep_places<T: Copy + Eq + Hash>(old: &[T], new: &[T]) -> (Vec<T>, Vec<u32>) 
         }
     }
     let mut out = old.to_vec();
-    let mut free = (0..old.len()).filter(|&i| !used[i]);
+    let mut next = 0;
     let places = new
         .iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(k, v)| {
             // An unused place can still be listed under its old value, which `new` does not have.
             *at.entry(*v).or_insert_with(|| {
-                let i = free.next().unwrap_or_else(|| {
-                    out.push(*v);
-                    out.len() - 1
+                let wish = wishes.get(k).map(|&i| i as usize).filter(|&i| !used[i]);
+                let i = wish.unwrap_or_else(|| {
+                    while used.get(next) == Some(&true) {
+                        next += 1;
+                    }
+                    next
                 });
-                out[i] = *v;
+                if i == out.len() {
+                    out.push(*v);
+                    used.push(true);
+                }
+                (out[i], used[i]) = (*v, true);
                 i as u32
             })
         })

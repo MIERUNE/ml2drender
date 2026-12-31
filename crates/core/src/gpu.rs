@@ -31,6 +31,15 @@ use std::sync::{Arc, Weak};
 pub(crate) mod camera;
 
 type Key = (usize, RenderTile);
+
+/// What changes with time alone, and the time.
+struct Clocks<'a> {
+    /// In durations of a fade.
+    labels: Option<(&'a mut crate::symbol::fade::Fades, f64)>,
+    /// In milliseconds.
+    rasters: Option<(&'a mut crate::raster_fades::RasterFades, f64)>,
+}
+
 const TERRAIN: usize = usize::MAX;
 const GROUND_EFFECTS: usize = usize::MAX - 1;
 
@@ -44,7 +53,8 @@ pub(crate) struct Meshes {
     /// The executor's name of the sheet, and the words that its quads and texels have room for.
     sheet_room: Option<(u32, [usize; 2])>,
     /// By layer and tile, and whether they are text.
-    labels: HashMap<(Key, bool), (u32, HeldLabels)>,
+    /// Those of a tile that fade out are apart from the others, so a key also counts.
+    labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
     /// By layer, those that `needs_pixels`.
     circles: HashMap<usize, (u32, Vec<[u32; 13]>)>,
     buildings: HashMap<usize, (u32, Vec<[u32; 4]>)>,
@@ -295,18 +305,55 @@ impl Renderer {
 
     /// Tilt a north-up building scene towards the north by 0 to 60 degrees.
     pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<Vec<u8>, Error> {
-        if !(0.0..=60.).contains(&pitch) {
-            return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
-        }
-
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
+        }
+        self.fades = None;
+        self.raster_fades = None;
+        self.gpu_frame_with_clocks(pitch, None, None)
+    }
+
+    /// Prepare successive frames of an animated view, like [`Self::render_frame_ms`]: labels and raster tiles fade,
+    /// and paint follows its transitions. It shows what is there while [`Self::needs`] is nonempty, and keeps the
+    /// cached tiles needed by tickets `oldest` and later. The header's `pending` asks for another frame.
+    pub fn gpu_frame_ms(
+        &mut self,
+        pitch: f64,
+        oldest: u64,
+        now_ms: Option<f64>,
+        symbol_fade_duration: f64,
+    ) -> Result<Vec<u8>, Error> {
+        let now_ms = now_ms.filter(|t| t.is_finite());
+        let symbol_time =
+            now_ms.map(|t| t / symbol_fade_duration).filter(|t| t.is_finite() && symbol_fade_duration > 0.);
+        let needs = self.frame_needs();
+        self.preview = !needs.is_empty();
+        self.glyph_preview = needs.glyph_only;
+        // The fades of the CPU's frames go on here, but its pixels do not.
+        self.invalidate_frame();
+        let result = self.gpu_frame_with_clocks(pitch, now_ms, symbol_time);
+        self.preview = false;
+        self.glyph_preview = false;
+        if result.is_ok() {
+            self.evict(oldest.min(self.clock));
+        }
+        result
+    }
+
+    fn gpu_frame_with_clocks(
+        &mut self,
+        pitch: f64,
+        now_ms: Option<f64>,
+        symbol_time: Option<f64>,
+    ) -> Result<Vec<u8>, Error> {
+        if !(0.0..=60.).contains(&pitch) {
+            return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
         }
         if self.active_warp().is_some() || self.view.margin != 0 {
             return unsupported("a projected view or a margin");
         }
-        // Like `render`, show the values that paint transitions lead to.
-        self.step_paint_transitions(None);
+        // Without a time, show the values that paint transitions lead to.
+        self.step_paint_transitions(now_ms);
         self.glyphs.store.settle();
         let mut meshes = std::mem::take(&mut self.gpu);
         // A failed frame leaves what the executor holds as it was.
@@ -316,7 +363,17 @@ impl Renderer {
         });
         meshes.sheet.begin();
         let old_sheet = kept.as_ref().and_then(|(_, room)| *room).map(|(id, _)| id);
-        let result = self.build_gpu_frame(&mut meshes, old_sheet, pitch);
+        let mut fades = self.fades.take().filter(|_| symbol_time.is_some());
+        let mut raster_fades = self.raster_fades.take().filter(|_| now_ms.is_some());
+        let clocks = Clocks {
+            labels: symbol_time.map(|t| (&mut **fades.get_or_insert_with(Default::default), t)),
+            rasters: now_ms.map(|t| (&mut **raster_fades.get_or_insert_with(Default::default), t)),
+        };
+        let result = self.build_gpu_frame(&mut meshes, old_sheet, pitch, clocks);
+        if let (Some(fades), Some(now)) = (&mut raster_fades, now_ms) {
+            fades.prune(now, &self.style, &self.sources);
+        }
+        (self.fades, self.raster_fades) = (fades, raster_fades);
         if result.is_err() {
             meshes.sheet.roll_back();
             if let Some((sheet, room)) = kept {
@@ -336,6 +393,7 @@ impl Renderer {
         meshes: &mut Meshes,
         old_sheet: Option<u32>,
         pitch: f64,
+        mut clocks: Clocks,
     ) -> Result<(Vec<u8>, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
         let [w, h] = self.transform.pixel_size();
         let clip = [0, 0, w, h];
@@ -399,15 +457,27 @@ impl Renderer {
         let symbols = |(i, l): (usize, &Layer)| {
             *l.layer_type() == LayerType::Symbol && !l.is_hidden(&eval) && !refused.contains_key(&i)
         };
+        if let Some((fades, _)) = &mut clocks.rasters {
+            fades.pending = false;
+        }
         let mut skipped = Vec::new();
         // The layers that are drawn apart and then put on the others.
         let mut composites = HashMap::default();
         let shared = Shared::new(&self.feature_state.log, &mut meshes.sheet);
         let mut covers: Vec<Vec<RenderTile>> = Vec::new();
-        let placed =
-            self.style.layers.iter().enumerate().any(symbols).then(|| self.place_symbols(&ctx, &mut frame, true));
+        let mut placed = (self.style.layers.iter().enumerate().any(symbols)
+            || clocks.labels.as_ref().is_some_and(|(fades, _)| fades.has_history()))
+        .then(|| self.place_symbols(&ctx, &mut frame, true));
+        if let (Some(placed), Some((fades, time))) = (&mut placed, &mut clocks.labels) {
+            fades.update(*time, &self.transform, &self.style, placed, self.preview);
+        }
+        let labels_fade = clocks.labels.as_ref().is_some_and(|(fades, _)| fades.pending);
         for (i, layer) in self.style.layers.iter().enumerate() {
-            if layer.is_hidden(&eval) {
+            // Labels of a hidden layer can still fade out.
+            let leaving = *layer.layer_type() == LayerType::Symbol
+                && labels_fade
+                && placed.as_ref().is_some_and(|p| p.leaders[layer.layout_zoom_group_index()].is_some());
+            if layer.is_hidden(&eval) && !leaving {
                 continue;
             }
             let (opacity, blend) = (self.layer_opacity(layer).unwrap_or(1.), self.layer_blend(layer));
@@ -511,7 +581,9 @@ impl Renderer {
                             return unsupported("collision boxes");
                         }
                         let buckets = &placed.layers[group].1;
-                        let places = (&placed.placements[group][..], &placed.shown[group]);
+                        // Those that fade out are not among the shown ones.
+                        let shown = if labels_fade { None } else { placed.shown.get(group) };
+                        let places = (&placed.placements[group][..], shown);
                         let labels = gpu_labels(layer, &ctx, (w, h), buckets, places, &mut shared.sheet.borrow_mut())?;
                         tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l))));
                         if let (Some(index), Some((name, src))) =
@@ -523,7 +595,10 @@ impl Renderer {
                     }
                     LayerType::Raster | LayerType::Hillshade | LayerType::ColorRelief => {
                         let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { return Ok(()) };
-                        let Some((pictures, numbers, cover)) = self.gpu_pictures(layer, &ctx, src, (w, h)) else {
+                        let animation = clocks.rasters.as_mut().map(|(fades, now)| (&mut **fades, *now));
+                        let Some((pictures, numbers, cover)) =
+                            self.gpu_pictures(layer, &ctx, src, (w, h), i, animation)
+                        else {
                             return Ok(());
                         };
                         if pictures.is_empty() {
@@ -687,20 +762,28 @@ impl Renderer {
                     meshes.numbers.insert(key.0, (numbers, rows));
                     let mut first = 0;
                     for (owner, picture) in pictures {
-                        let i = images.iter().position(|i| i.pixels.same(&picture.pixels)).unwrap_or_else(|| {
-                            meshes.next += 1;
-                            let (width, height, texels) = picture.pixels.read();
-                            let start = out.payload.len();
-                            out.payload.extend(texels.as_flattened());
-                            new_images.push(json!({"image":meshes.next,"start":start,"width":width,"height":height}));
-                            images.push(Image { id: meshes.next, pixels: picture.pixels.clone(), used: false });
-                            images.len() - 1
-                        });
-                        images[i].used = true;
+                        let mut image = |pixels: &Pixels| {
+                            let i = images.iter().position(|i| i.pixels.same(pixels)).unwrap_or_else(|| {
+                                meshes.next += 1;
+                                let (width, height, texels) = pixels.read();
+                                let start = out.payload.len();
+                                out.payload.extend(texels.as_flattened());
+                                let id = meshes.next;
+                                new_images.push(json!({"image":id,"start":start,"width":width,"height":height}));
+                                images.push(Image { id, pixels: pixels.clone(), used: false });
+                                images.len() - 1
+                            });
+                            images[i].used = true;
+                            images[i].id
+                        };
+                        let id_of = image(&picture.pixels);
+                        let under = picture.under.map(
+                            |under| json!({"image":image(&under.pixels),"nearest":under.nearest,"place":under.place}),
+                        );
                         let count = picture.vertices.len();
                         draws.push(json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,
-                            "turn":[1,0],"owner":owner,"pieces":[[first,count]],"picture":{"image":images[i].id,
-                            "numbers":numbers,"nearest":picture.nearest,"place":picture.place}}));
+                            "turn":[1,0],"owner":owner,"pieces":[[first,count]],"picture":{"image":id_of,
+                            "numbers":numbers,"nearest":picture.nearest,"place":picture.place,"under":under}}));
                         first += count;
                     }
                     continue;
@@ -737,7 +820,8 @@ impl Renderer {
                     continue;
                 }
                 Part::Labels(labels) => {
-                    let key = (key, labels.is_text);
+                    let nth = (0..).find(|&n| !meshes.labels.contains_key(&(key, labels.is_text, n)));
+                    let key = (key, labels.is_text, nth.expect("a free number"));
                     let before = old_labels.remove(&key);
                     let new = HeldLabels::arrange(&labels, before.as_ref().map(|(_, held)| held));
                     let (id, held) = match before {
@@ -873,9 +957,12 @@ impl Renderer {
             order.into_iter().map(quad).collect::<Vec<_>>()
         };
         let covers: Vec<_> = covers.iter().map(quads).collect();
+        let pending = clocks.labels.is_some_and(|(fades, _)| fades.pending)
+            || clocks.rasters.is_some_and(|(fades, _)| fades.pending)
+            || !self.paint_transitions.is_empty();
         let mut header =
             json!({"width":w,"height":h,"drape":drape.map(|d|d.0),"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
-            "draws":draws,"drops":drops,"covers":covers,"groups":groups,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
+            "draws":draws,"drops":drops,"covers":covers,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
             .to_string()
             .into_bytes();
         header.resize(header.len().next_multiple_of(4), b' ');
