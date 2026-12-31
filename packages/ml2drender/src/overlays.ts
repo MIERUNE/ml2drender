@@ -120,7 +120,7 @@ function reuse<T>(next: Record<string, T>, old?: Record<string, T>) {
 }
 
 const SUPPORTED_LAYERS = new Set([
-  'background', 'fill', 'fill-extrusion', 'line', 'circle', 'symbol', 'raster', 'heatmap', 'hillshade', 'color-relief',
+  'background', 'fill', 'line', 'circle', 'symbol', 'raster', 'heatmap', 'hillshade', 'color-relief',
 ]);
 const SUPPORTED_SOURCES = new Set(['vector', 'raster', 'raster-dem', 'geojson', 'image']);
 

@@ -167,6 +167,8 @@ function captureRows(value: readonly unknown[], immutable: WeakMap<object, unkno
   function copy(raw: unknown): unknown {
     const start = visited++;
     if (raw === null || typeof raw !== 'object') return capturePrimitive(raw);
+    const existing = immutable.get(raw);
+    if (existing !== undefined) return existing;
     let owned: unknown;
     if (Array.isArray(raw)) {
       const out = new Array(raw.length);

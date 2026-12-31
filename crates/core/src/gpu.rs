@@ -354,6 +354,10 @@ const GAP: usize = 4;
 /// A stencil value that no interior leaves.
 const NO_MARK: u32 = 255;
 
+fn translucent(shade: &Shade) -> bool {
+    shade[3] > 0. && shade[3] < 1.
+}
+
 /// Write how a channel changed.
 fn update(
     out: &mut Writer,
@@ -363,10 +367,24 @@ fn update(
     new: Shades,
     slots: usize,
 ) {
-    let packed = held.packed;
+    // Keep the compact format for opaque palettes. A translucent color must
+    // reach the shader unrounded until after it is multiplied by coverage.
+    let count = if held.color {
+        match &new {
+            Shades::Slots(changes) => changes.iter().fold(held.translucent, |count, &(slot, shade)| {
+                count + usize::from(translucent(&shade)) - usize::from(translucent(&held.shades[slot]))
+            }),
+            Shades::All(values) | Shades::Palette(_, values, _) => values.iter().filter(|v| translucent(v)).count(),
+        }
+    } else {
+        0
+    };
+    let packed = held.color && count == 0;
+    let same_format = packed == held.packed;
     let stride = if packed { 4 } else { 16 };
+    held.translucent = count;
     match new {
-        Shades::Slots(mut changed) => {
+        Shades::Slots(mut changed) if same_format => {
             changed.sort_unstable_by_key(|&(slot, _)| slot);
             let mut dirty = Vec::new();
             for (slot, shade) in changed {
@@ -387,7 +405,7 @@ fn update(
                 out.shades(id, k, start, &held.shades[start..end], packed);
             }
         }
-        Shades::Palette(rule, shades, Classes::Slots(mut changed)) => {
+        Shades::Palette(rule, shades, Classes::Slots(mut changed)) if same_format => {
             if !matches!(rule, Rule::Shared) {
                 let (old, of) = held.classes.as_mut().expect("some classes are held");
                 changed.sort_unstable_by_key(|&(slot, _)| slot);
@@ -416,7 +434,7 @@ fn update(
             held.shades = shades;
         }
         all => {
-            let new = complete(PaintInputs::Unknown, all, packed, None);
+            let new = complete(PaintInputs::Unknown, all, held.color, Some(held));
             let old_mode = class_mode(&held.classes);
             let new_mode = class_mode(&new.classes);
             if new_mode != old_mode {
@@ -436,12 +454,12 @@ fn update(
                     out.words(id, CLASS[k], run.start, &classes);
                 }
             }
-            if new.shades.len() == held.shades.len() {
+            if same_format && new.shades.len() == held.shades.len() {
                 for run in runs(new.shades.len(), |i| !shade_eq(new.shades[i], held.shades[i], packed)) {
                     out.shades(id, k, run.start, &new.shades[run], packed);
                 }
             } else {
-                resizes.push(json!({"mesh":id,"channel":k,"size":new.shades.len() * stride}));
+                resizes.push(json!({"mesh": id, "channel": k, "size": new.shades.len() * stride, "packed": packed}));
                 out.shades(id, k, 0, &new.shades, packed);
             }
             *held = new;
@@ -514,7 +532,7 @@ fn changed_records<const N: usize>(old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Ra
 }
 
 /// All values of a channel, those that did not change from `held`.
-fn complete(inputs: PaintInputs, new: Shades, packed: bool, held: Option<&HeldShades>) -> HeldShades {
+fn complete(inputs: PaintInputs, new: Shades, color: bool, held: Option<&HeldShades>) -> HeldShades {
     let (shades, classes) = match new {
         Shades::All(shades) => (shades, None),
         Shades::Palette(rule, shades, Classes::All(of)) => (shades, Some((rule, of))),
@@ -529,7 +547,8 @@ fn complete(inputs: PaintInputs, new: Shades, packed: bool, held: Option<&HeldSh
             (shades, None)
         }
     };
-    HeldShades { inputs, shades, classes, packed }
+    let translucent = if color { shades.iter().filter(|v| translucent(v)).count() } else { 0 };
+    HeldShades { inputs, shades, classes, color, translucent, packed: color && translucent == 0 }
 }
 
 /// Which value each slot has: that of its class, or its own.
@@ -1216,6 +1235,7 @@ impl Renderer {
                                 "ambient": [ambient[0], ambient[1], ambient[2], wall[0]],
                                 "direct": [direct[0], direct[1], direct[2], wall[1]],
                                 "gradient": wall[2],
+                                "explicitAmbient": scene_light().explicit_ambient,
                             });
                         }
                     }
@@ -1298,6 +1318,7 @@ impl Renderer {
                         "index16": index16,
                         "class": hashes.len() * 4,
                         "modes": modes,
+                        "packed": channels.iter().map(|c| c.packed).collect::<Vec<_>>(),
                         "shades": sizes,
                     }));
                     out.owned_words(id, "vertex", 0, mesh.vertices);

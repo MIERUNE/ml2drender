@@ -78,6 +78,7 @@ Use WebGL for those tests. Keep a few tests on WebGL in any case: with this pack
 - **Label fades** are off in both modes. Paint transitions are not: each `setPaintProperty` takes 300 ms unless the style has `"transition": { "duration": 0 }`.
 - **Animations** are not painted. The canvas keeps the last settled picture while the map moves. If the map moves from the start, `load` fires with a blank canvas.
 - **Requests**: `settled` fetches the style's tiles, sprites and other sources a second time, apart from fonts. This matters for tests that count requests or answer each one once. It follows sources that the app refreshes or replaces, but not tiles that expire.
+- **Word wrapping** in Thai, Lao, Khmer and Burmese uses the browser's `Intl.Segmenter` when available. Labels that GL JS draws with multiple characters in a single glyph still require WebGL.
 - **Characters drawn with local fonts**, such as Japanese by default, are slightly softer than in WebGL.
 - **Debug overlays** (`showTileBoundaries`, `showCollisionBoxes`) are not painted.
 - **Custom protocols** need their names, because the app's handlers are not visible from outside: `test.use({ mapProtocols: ['pmtiles'] })`, or `install({ protocols: ['pmtiles'] })` before the app calls `addProtocol`.

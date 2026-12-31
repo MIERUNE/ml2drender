@@ -645,7 +645,7 @@ impl Renderer {
                                 if let Some(None) = layers {
                                     fail("vector", "it is not a valid vector tile");
                                 }
-                                Some(TileData::Vector(Arc::new(layers.flatten().unwrap_or_default())))
+                                Some(TileData::Vector(Arc::new(layers.flatten().unwrap_or_default().into())))
                             }
                         };
                         if raster && decoded.is_none() {
