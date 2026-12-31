@@ -22,6 +22,7 @@ title: Open design issues
 | [Core cleanup and hotspots](core-cleanup-and-hotspots.md) | Which structural risks remain after the first cleanup? | Compare packed and plain line coordinates in drawing and picking after edits. |
 | [Line breaks without spaces](word-breaks.md) | How should Thai, Lao, Khmer and Burmese labels wrap without a large dictionary in the Wasm module? | `@ml2drender/wasm` asks `Intl.Segmenter`. Separate word breaks from `font-faces` for the other packages and measure the smaller line dictionary in linked modules. |
 | [2D and WebGPU sharing](webgpu-2d-sharing.md) | Which rendering rules are duplicated between the 2D CPU renderer and the WebGPU prototype, and what should stay separate? | Unify `fill-extrusion` building/roof/light parsing and extract shared paint, dash, and circle parameter helpers. |
+| [CPU and GPU speed and memory](cpu-gpu-speed-and-memory.md) | Which high-leverage CPU and WebGPU speed and memory bottlenecks remain after #709/#719/#721/#732? | Land bit-exact CPU peak-memory fixes (`extrusion`, `draw_view`, `heatmap`), WebGPU pass/buffer optimizations, and shared tile-retained extrusions. |
 
 ## Closed
 
