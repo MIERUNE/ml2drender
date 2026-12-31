@@ -416,6 +416,16 @@ impl Projection {
         }
     }
 
+    /// Whether a pure globe may show part of the Mercator `tile` ([x0, y0, x1, y1], world = 1) where
+    /// `a * x + b * y <= c` in the CRS for each of `edges`. Each edge of the view and the horizon are
+    /// planes through the globe, which the tile is tested against one by one.
+    pub(crate) fn globe_shows(&self, tile: [f64; 4], edges: [[f64; 3]; 4]) -> bool {
+        match &self.0 {
+            Method::Globe(g) if g.globeness >= 0.9999 => g.shows(tile, edges),
+            _ => true,
+        }
+    }
+
     /// Squared CRS radius within which any Mercator segment of world length at most
     /// `max_world_dist` whose endpoints both lie inside this radius is guaranteed to stay
     /// strictly inside the visible globe hemisphere. Returns `0.0` outside pure Globe.
@@ -651,6 +661,41 @@ impl Globe {
         // max(0, u sin(phi_0)), with u = π(1 − 2y).
         let h = self.horizon_z - Self::HORIZON_PAD;
         lam.abs() > self.max_visible_lam || (lam.abs() >= FRAC_PI_2 && h > 0. && (1. - 2. * y) * PI * self.sinph0 < h)
+    }
+
+    fn shows(&self, [x0, y0, x1, y1]: [f64; 4], edges: [[f64; 3]; 4]) -> bool {
+        // In radians. The ground beyond Mercator's edge continues the tiles there.
+        let west = (x0 * 360.0 - 180.0 - self.lon_0).to_radians();
+        let east = west + (x1 - x0) * 2.0 * PI;
+        let lat = |y: f64| (PI * (1.0 - 2.0 * y)).sinh().atan();
+        let north = if y0 <= 0.0 { PI / 2.0 } else { lat(y0) };
+        let south = if y1 >= 1.0 { -PI / 2.0 } else { lat(y1) };
+        // The largest dot product of (x, y, z) with a point of the unit sphere in the tile, on the axes
+        // of `forward_pure_row`: a sinusoid of the longitude, then one of the latitude.
+        let farthest = |[x, y, z]: [f64; 3]| {
+            let (sin, cos) = (x, z * self.cosph0 - y * self.sinph0);
+            let peak = sin.atan2(cos);
+            let along = if (peak - west).rem_euclid(2.0 * PI) <= east - west {
+                sin.hypot(cos)
+            } else {
+                let at = |lam: f64| sin * lam.sin() + cos * lam.cos();
+                at(west).max(at(east))
+            };
+            let up = y * self.cosph0 + z * self.sinph0;
+            let peak = up.atan2(along);
+            if (south..=north).contains(&peak) {
+                along.hypot(up)
+            } else {
+                let at = |phi: f64| along * phi.cos() + up * phi.sin();
+                at(south).max(at(north))
+            }
+        };
+        // A point is drawn at radius * dist / (dist + radius * (1 - z)) times its x and y.
+        let (r, d) = (self.radius, self.dist);
+        farthest([0.0, 0.0, 1.0]) >= self.horizon_z - 1e-3
+            && edges.iter().all(|&[a, b, c]| {
+                farthest([-a * d, -b * d, -c]) >= -c * (d + r) / r - 1e-9 * (c.abs() + d) * (1.0 + d / r)
+            })
     }
 
     #[inline]

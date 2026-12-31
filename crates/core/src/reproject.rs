@@ -299,6 +299,19 @@ impl Warp {
         self.proj.globe_safe_radius_sq(max_world_dist)
     }
 
+    /// Whether the view may show part of the Mercator `tile` ([x0, y0, x1, y1], world = 1), with `pad`
+    /// more device pixels around it. Only tells for a pure globe.
+    pub(crate) fn globe_shows(&self, tile: [f64; 4], pad: f64) -> bool {
+        let [o, x, y] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].map(|p| self.crs_to_full_pixel(p));
+        let [w, h] = self.full_size.map(|n| n as f64);
+        let axis = |k: usize, size: f64| {
+            let (a, b) = (x[k] - o[k], y[k] - o[k]);
+            [[a, b, size + pad - o[k]], [-a, -b, o[k] + pad]]
+        };
+        let ([right, left], [bottom, top]) = (axis(0, w), axis(1, h));
+        self.proj.globe_shows(tile, [right, left, bottom, top])
+    }
+
     /// `planetScaleAtLatitude(center.lat)` for a globe warp, or `1.0` otherwise.
     pub fn planet_scale(&self) -> f64 {
         self.planet_scale
