@@ -8,14 +8,16 @@ export function capture(value: unknown, base?: unknown, immutable?: WeakMap<obje
   return captureField(value, base, immutable);
 }
 
-function captureField(value: unknown, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
+function capturePrimitive(value: unknown): unknown {
   if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError('Expected a finite JSON number');
-  if (value === null || typeof value !== 'object') {
-    if (typeof value === 'function' || typeof value === 'bigint' || typeof value === 'symbol') {
-      throw new TypeError('Expected JSON data');
-    }
-    return value;
+  if (typeof value === 'function' || typeof value === 'bigint' || typeof value === 'symbol') {
+    throw new TypeError('Expected JSON data');
   }
+  return value;
+}
+
+function captureField(value: unknown, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
+  if (value === null || typeof value !== 'object') return capturePrimitive(value);
   if (value === base || (base !== undefined && immutable?.get(value) === base)) return base;
   const owned = captureObject(value, base, immutable, identity);
   immutable?.set(value, owned);
@@ -163,7 +165,7 @@ function captureRows(value: readonly unknown[], immutable: WeakMap<object, unkno
   let visited = 0;
   function copy(raw: unknown): unknown {
     const start = visited++;
-    if (raw === null || typeof raw !== 'object') return capture(raw);
+    if (raw === null || typeof raw !== 'object') return capturePrimitive(raw);
     let owned: unknown;
     if (Array.isArray(raw)) {
       const out = new Array(raw.length);
