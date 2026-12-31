@@ -633,6 +633,20 @@ pub fn sample_icon(
     sample_texels_channels::<4, true, true>((&l.px, l.w, l.h, filter), tx, ty, k)
 }
 
+/// Normalize before filtering, in the same order as Texture::sample_level.
+#[inline]
+pub(crate) fn sample_slopes(
+    l: &crate::image::Level,
+    filter: crate::image::Filter,
+    u: v128,
+    v: v128,
+    k: &K,
+) -> [v128; 2] {
+    let tx = f32x4_mul(u, f32x4_splat(l.w as f32));
+    let ty = f32x4_mul(v, f32x4_splat(l.h as f32));
+    sample_texels_channels::<2, true, false>((&l.px, l.w, l.h, filter), tx, ty, k).unwrap()
+}
+
 /// Sample the first `C` channels of an RGBA8 buffer in `0..=255.0` float scale.
 #[inline]
 pub fn sample_pixels_raw<const C: usize>(

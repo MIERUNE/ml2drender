@@ -511,7 +511,8 @@ pub fn draw_hillshade_tile(
                 let k = super::x4::K::new();
                 quad.setup.runs(|y, x0, x1| {
                     let (cut, l, r) = quad.row(y, x0, x1);
-                    if params.filter == Filter::Linear
+                    if params.method != 4
+                        && params.filter == Filter::Linear
                         && l.gx[1] == 0.0
                         && l.row == r.row
                         && l.gx == r.gx
@@ -586,10 +587,9 @@ mod simd {
     /// Pre-splatted directional light for `basic`, `multidirectional`, and `combined` hillshade.
     struct LightSimd {
         sin_alt: v128,
-        /// `cos_az * cos_alt`
-        cos_az_alt: v128,
-        /// `sin_az * cos_alt`
-        sin_az_alt: v128,
+        cos_alt: v128,
+        cos_az: v128,
+        sin_az: v128,
         highlight: [v128; 4],
         shadow: [v128; 4],
     }
@@ -656,8 +656,9 @@ mod simd {
                     .enumerate()
                     .map(|(i, &[sin_alt, cos_alt, cos_az, sin_az])| LightSimd {
                         sin_alt: f(sin_alt),
-                        cos_az_alt: f(cos_az * cos_alt),
-                        sin_az_alt: f(sin_az * cos_alt),
+                        cos_alt: f(cos_alt),
+                        cos_az: f(cos_az),
+                        sin_az: f(sin_az),
                         highlight: p.highlights[i].map(|c| f(c * weight)),
                         shadow: p.shadows[i].map(|c| f(c * weight)),
                     })
@@ -772,7 +773,7 @@ mod simd {
                     s.at(f32x4_extract_lane::<3>(y)),
                 )
             });
-            let s = f32x4_div(self.eight_over_255, scale);
+            let s = if self.method == 4 { scale } else { f32x4_div(self.eight_over_255, scale) };
             self.cache.set(Some((y, s)));
             s
         }
@@ -785,6 +786,24 @@ mod simd {
             v: &[v128; 2],
             k: &x4::K,
         ) -> x4::Shaded {
+            // The scale factor depends on v[1] only (constant along rows of an unrotated tile).
+            let scale = if let Some((cv, cs)) = self.cache.get()
+                && u32x4_all_true(i32x4_eq(cv, v[1]))
+            {
+                cs
+            } else {
+                self.eval_inv_scale(v[1])
+            };
+            // Basic lighting is sensitive to byte rounding even on shallow slopes.
+            // Match the scalar sampler, including normalization before interpolation.
+            if self.method == 4 {
+                let tp0 = f32x4_div(f32x4_add(f32x4_mul(v[0], self.sw2), self.one), self.sw);
+                let tp1 = f32x4_div(f32x4_add(f32x4_mul(v[1], self.sh2), self.one), f32x4_splat(lvl.h as f32));
+                let px = x4::sample_slopes(lvl, filter, tp0, tp1, k);
+                let d =
+                    px.map(|p| f32x4_div(f32x4_mul(f32x4_sub(p, f32x4_splat(128.0 / 255.0)), f32x4_splat(8.0)), scale));
+                return x4::Shaded { draw: k.all_ones, c: self.shade_deriv(d), uniform: None };
+            }
             let tp0 = f32x4_mul(f32x4_add(f32x4_mul(v[0], self.sw2), self.one), self.inv_sw);
             let tp1 = f32x4_mul(f32x4_add(f32x4_mul(v[1], self.sh2), self.one), self.inv_sh);
             let px = x4::sample_pixels_raw::<2>((&lvl.px, lvl.w, lvl.h, filter), tp0, tp1, k);
@@ -793,15 +812,7 @@ mod simd {
             if self.skip_flat && u32x4_all_true(v128_and(f32x4_eq(px[0], self.mid255), f32x4_eq(px[1], self.mid255))) {
                 return x4::Shaded { draw: k.zero, c: [self.zero; 4], uniform: None };
             }
-            // The scale factor depends on v[1] only (constant along rows of an unrotated tile).
-            let inv_scale = if let Some((cv, cs)) = self.cache.get()
-                && u32x4_all_true(i32x4_eq(cv, v[1]))
-            {
-                cs
-            } else {
-                self.eval_inv_scale(v[1])
-            };
-            let d = [px[0], px[1]].map(|p| f32x4_mul(f32x4_sub(p, self.mid255), inv_scale));
+            let d = [px[0], px[1]].map(|p| f32x4_mul(f32x4_sub(p, self.mid255), scale));
             x4::Shaded { draw: k.all_ones, c: self.shade_deriv(d), uniform: None }
         }
 
@@ -916,10 +927,18 @@ mod simd {
         }
 
         #[inline]
-        fn cang(&self, b0: v128, b1: v128, inv_norm: v128, light: &LightSimd) -> v128 {
-            let num =
-                f32x4_sub(light.sin_alt, f32x4_sub(f32x4_mul(b1, light.cos_az_alt), f32x4_mul(b0, light.sin_az_alt)));
-            f32x4_min(f32x4_pmax(f32x4_mul(num, inv_norm), self.zero), self.one)
+        fn normal_length(&self, b0: v128, b1: v128) -> v128 {
+            f32x4_sqrt(f32x4_add(f32x4_add(self.one, f32x4_mul(b0, b0)), f32x4_mul(b1, b1)))
+        }
+
+        // Keep the scalar order through the division. Reassociating the products or
+        // multiplying by a reciprocal can move a translucent channel across a byte boundary.
+        #[inline]
+        fn cang(&self, b0: v128, b1: v128, norm: v128, light: &LightSimd) -> v128 {
+            let y = f32x4_mul(f32x4_mul(b1, light.cos_az), light.cos_alt);
+            let x = f32x4_mul(f32x4_mul(b0, light.sin_az), light.cos_alt);
+            let num = f32x4_sub(light.sin_alt, f32x4_sub(y, x));
+            f32x4_min(f32x4_pmax(f32x4_div(num, norm), self.zero), self.one)
         }
 
         #[inline]
@@ -937,24 +956,18 @@ mod simd {
                 4 => {
                     let b0 = f32x4_mul(d[0], self.exag2);
                     let b1 = f32x4_mul(d[1], self.exag2);
-                    let inv = f32x4_div(
-                        self.one,
-                        f32x4_sqrt(f32x4_add(self.one, f32x4_add(f32x4_mul(b0, b0), f32x4_mul(b1, b1)))),
-                    );
-                    let shade = self.cang(b0, b1, inv, &self.lights[0]);
+                    let norm = self.normal_length(b0, b1);
+                    let shade = self.cang(b0, b1, norm, &self.lights[0]);
                     self.lit(shade, &self.lights[0])
                 }
                 // multidirectional
                 3 => {
                     let b0 = f32x4_mul(d[0], self.exag2);
                     let b1 = f32x4_mul(d[1], self.exag2);
-                    let inv = f32x4_div(
-                        self.one,
-                        f32x4_sqrt(f32x4_add(self.one, f32x4_add(f32x4_mul(b0, b0), f32x4_mul(b1, b1)))),
-                    );
+                    let norm = self.normal_length(b0, b1);
                     let mut out = [self.zero; 4];
                     for light in &self.lights {
-                        let shade = self.cang(b0, b1, inv, light);
+                        let shade = self.cang(b0, b1, norm, light);
                         let contrib = self.lit(shade, light);
                         for c in 0..4 {
                             out[c] = f32x4_add(out[c], contrib[c]);
@@ -985,8 +998,8 @@ mod simd {
                     let b0 = f32x4_mul(d[0], self.exag2);
                     let b1 = f32x4_mul(d[1], self.exag2);
                     let len2 = f32x4_add(f32x4_mul(b0, b0), f32x4_mul(b1, b1));
-                    let inv = f32x4_div(self.one, f32x4_sqrt(f32x4_add(self.one, len2)));
-                    let cang = self.cang(b0, b1, inv, &self.lights[0]);
+                    let norm = self.normal_length(b0, b1);
+                    let cang = self.cang(b0, b1, norm, &self.lights[0]);
                     // For `cang in [0, 1]`, `acos(cang) == atan2(sqrt(1 - cang^2), cang)`.
                     let sin_c = f32x4_sqrt(f32x4_pmax(f32x4_sub(self.one, f32x4_mul(cang, cang)), self.zero));
                     let c = v128_bitselect(self.fast_atan2(sin_c, cang), self.half_pi, f32x4_ne(cang, self.zero));
@@ -2014,6 +2027,9 @@ mod tests {
                 });
                 for (lane, &deriv) in chunk.iter().enumerate() {
                     let expected = params.shade(deriv);
+                    if method == "basic" {
+                        assert_eq!(got.map(|c| c[lane]), expected);
+                    }
                     for c in 0..4 {
                         assert!(
                             (got[c][lane] - expected[c]).abs() < 2e-5,
