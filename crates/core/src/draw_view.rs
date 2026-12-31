@@ -59,9 +59,16 @@ impl<'a> DrawView<'a> {
     ) -> (Target, Option<Target>) {
         let [ow, oh] = self.output_size();
         // Release a mismatched reservation before allocating either target.
-        let reserved = space.filter(|v| background.is_none() && v.pixels.capacity() == ow * oh);
+        let reserved = space.filter(|v| v.pixels.capacity() == ow * oh);
         let output = || {
             if let Some(pixels) = background {
+                if let Some(FrameSpace { pixels: mut buf, depth, .. }) = reserved {
+                    buf.clear();
+                    buf.extend_from_slice(pixels);
+                    let mut target = Target::from_pixels(ow, oh, buf);
+                    target.occ = depth;
+                    return target;
+                }
                 return Target::from_pixels(ow, oh, pixels.to_vec());
             }
             let clear = clear.unwrap_or_default();
