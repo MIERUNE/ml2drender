@@ -1,6 +1,6 @@
 //! Viewport tile coverage, ancestor/preview fallback resolution, and overzoom layer slicing.
 
-use super::{Data, LayerType, Renderer, Source, SourceKind, TileData, TileJson, mvt, render, stamp, style, tile};
+use super::{Data, Renderer, Source, SourceKind, TileData, TileJson, mvt, render, stamp, style, tile};
 use crate::hash::HashMap;
 use crate::reproject::Warp;
 use crate::tile::{RenderTile, TileId, Transform};
@@ -446,7 +446,7 @@ impl Renderer {
         // A compact target still resolves tiles in the source margin.
         let has_margin = self.active_warp().map_or(self.view.margin != 0, |w| w.margin != 0);
         let skip_outside =
-            matches!(layer.layer_type(), LayerType::Fill | LayerType::Line) && (inside != [0, 0, w, h] || has_margin);
+            crate::layer_traits::traits(layer.layer_type()).clipped_to_tiles && (inside != [0, 0, w, h] || has_margin);
         let tiles_inside = skip_outside.then(|| ctx.tiles_inside(render_tiles, w, h, inside));
         let tiles: Vec<render::TileFeatures> = layers_by_tile
             .iter()

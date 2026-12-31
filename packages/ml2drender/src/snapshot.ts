@@ -1,4 +1,5 @@
 import type { LayerEdit, StyleSpecification } from './api.ts';
+import { diffFeatures, receivedJson, type FeatureSet } from './feature-set.ts';
 
 type Fields = Record<string, unknown>;
 
@@ -233,6 +234,12 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
     return out;
   }
   return captureRecord(value as Fields, base, immutable, (key, field, prev) => {
+    // A registered collection owns immutable rows. Avoid reading its lazy
+    // features array, even when switching back to an ordinary collection.
+    if (key === 'data') {
+      if (isIndexedCollection(field)) return field;
+      if (isIndexedCollection(prev)) prev = undefined;
+    }
     if (key === 'features' && prev === undefined && immutable && Array.isArray(field) && field.length >= 64) {
       return captureRows(field, immutable);
     }
@@ -252,6 +259,73 @@ function sameExcept(a: Fields, b: Fields, except: Set<string>): boolean {
 
 export type LayerMove = { type: 'move-layer'; id: string; before: string | null };
 type FeatureDiff = { upsert: object[]; remove: string[] };
+
+// Only explicitly registered, immutable FeatureCollections
+// can bypass capture. Ordinary GeoJSON, including proxies, keeps its usual path.
+export const indexedCollections = new WeakMap<object, FeatureSet>();
+
+// Session captures contain only plain JSON. Serialize just the ancestors of
+// received collections here, preserving key order and normal JSON escaping.
+function withFields(record: object, fields: Map<string, string>): string {
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(record)) {
+    const json = fields.get(key) ?? JSON.stringify(value);
+    if (json !== undefined) parts.push(JSON.stringify(key) + ':' + json);
+  }
+  return '{' + parts.join(',') + '}';
+}
+
+export function stringifyCapturedStyle(style: StyleSpecification): string {
+  const sources = new Map<string, string>();
+  for (const [id, source] of Object.entries(style.sources ?? {})) {
+    if (source?.type !== 'geojson' || typeof source.data !== 'object') continue;
+    const set = indexedCollections.get(source.data);
+    const json = set && receivedJson(set);
+    if (json) sources.set(id, withFields(source, new Map([['data', json]])));
+  }
+  if (!sources.size) return JSON.stringify(style);
+  return withFields(style, new Map([['sources', withFields(style.sources, sources)]]));
+}
+
+/** @internal Whether this is the `data` of a FeatureSet, which never changes. Compare it by reference:
+ * reading its `features` builds the whole array. */
+export function isIndexedCollection(data: unknown): boolean {
+  return data !== null && typeof data === 'object' && indexedCollections.has(data);
+}
+
+export function sameValue(a: unknown, b: unknown): boolean {
+  // Encoded worker declarations use NaN for an already acknowledged source.
+  if (a === b || (Number.isNaN(a) && Number.isNaN(b))) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  // Distinct collection values must not be expanded just to coalesce pending requests.
+  if (isIndexedCollection(a) || isIndexedCollection(b)) return false;
+  const oa = a as Record<string, unknown>, ob = b as Record<string, unknown>;
+  let count = 0;
+  for (const key in oa) {
+    if (!Object.hasOwn(oa, key)) continue;
+    count++;
+    if (!Object.hasOwn(ob, key) || !sameValue(oa[key], ob[key])) return false;
+  }
+  for (const key in ob) {
+    if (!Object.hasOwn(ob, key)) continue;
+    if (--count < 0) return false;
+  }
+  return count === 0;
+}
+
+export function indexedDiff(before: object, after: object): FeatureDiff | undefined {
+  const left = indexedCollections.get(before), right = indexedCollections.get(after);
+  if (!left || !right) return;
+  const change = diffFeatures(right, left);
+  if (change.kind === 'patch') return { upsert: change.upsert, remove: change.remove };
+}
+
 // The wire patch is relative to the current core. Replay needs the complete capture.
 export type SourceUpdate = { type: 'update-source-data'; id: string; data: object; diff?: FeatureDiff };
 export type StateEdit = { type: 'set-state-default'; key: string; value: unknown }
@@ -303,7 +377,13 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
     || (source.promoteId !== undefined && typeof source.promoteId !== 'string')) return;
   const before = collectionFields(old);
   const after = collectionFields(source.data);
-  if (!before || !after || !sameExcept(before, after, featureField)) return;
+  if (!before || !after) return;
+  if (indexedCollections.has(before) || indexedCollections.has(after)) {
+    // The index is by top-level ID. Mixed representations and other ID
+    // policies need a complete replacement, just like a reordered collection.
+    return source.promoteId === undefined ? indexedDiff(before, after) : undefined;
+  }
+  if (!sameExcept(before, after, featureField)) return;
   const a = before.features, b = after.features;
   if (!Array.isArray(a) || !Array.isArray(b)) return;
 
@@ -366,6 +446,14 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
   return { upsert, remove };
 }
 
+// A full GeoJSON edit constructs a JSON tree alongside the live index. For
+// large indexed sources the style reader can stream point rows instead.
+function largeCollection(source: Source): boolean {
+  if (source.type !== 'geojson' || source.filter !== undefined || !source.data || typeof source.data !== 'object') return false;
+  // 1024 minimal point features cover the inline reader's 64 KiB minimum.
+  return (indexedCollections.get(source.data)?.size ?? 0) >= 1024;
+}
+
 function planSources(before: StyleSpecification['sources'], after: StyleSpecification['sources']): SourceChange[] | null {
   if (before === after) return [];
   if (!before || !after || Array.isArray(before) || Array.isArray(after)) return null;
@@ -377,7 +465,7 @@ function planSources(before: StyleSpecification['sources'], after: StyleSpecific
   }
   for (const [id, source] of Object.entries(after)) {
     if (!Object.hasOwn(before, id)) {
-      if (!id || !canStage(source)) return null;
+      if (!id || !canStage(source) || largeCollection(source)) return null;
       updates.push({ type: 'add-source', id, source });
       continue;
     }
@@ -387,6 +475,7 @@ function planSources(before: StyleSpecification['sources'], after: StyleSpecific
       || !sameExcept(old, source, dataField) || !old.data || typeof old.data !== 'object'
       || !source.data || typeof source.data !== 'object' || Array.isArray(source.data)) return null;
     const diff = featureDiff(old.data, source);
+    if (!diff && largeCollection(source)) return null;
     const update: SourceUpdate = { type: 'update-source-data', id, data: source.data };
     if (diff) update.diff = diff;
     updates.push(update);

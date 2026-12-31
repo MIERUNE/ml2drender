@@ -21,11 +21,16 @@ Hosts that instantiate the module directly must now supply a fresh `env.memory` 
 ```js
 const bytes = 96 * 1024 * 1024;
 const memory = new WebAssembly.Memory({ initial: 24, maximum: bytes / 65536 });
-const { exports: w } = await WebAssembly.instantiate(module, { env: { memory } });
+const { exports: w } = await WebAssembly.instantiate(module, {
+  env: { memory },
+  ml2drender: { word_starts: () => 0 },
+});
 if (!w.init_memory_limit(bytes)) throw new Error('Invalid Wasm memory limit');
 ```
 
-The snippet uses a compiled module and the standard build. Use `initial: 80` for the larger static tables in the `font-faces` build. The interruptible build also needs `ml2drender.interrupted`.
+The snippet uses a compiled module and the standard build. Use `initial: 32` for the larger static tables in the `font-faces` build. The interruptible build also needs `ml2drender.interrupted`.
+
+`ml2drender.word_starts(ptr, len)` finds the words of labels in Thai, Lao, Khmer and Burmese that are too long for one line. It receives `len` UTF-16 code units at `ptr`, replaces each with 1 where a word starts and 0 elsewhere, and returns 1. Return 0, as above, to keep such labels on one line. `packages/ml2drender/src/words.ts` does this with `Intl.Segmenter`. It must not throw or call the module.
 
 - Check the return value of `alloc(len)` before copying. Zero indicates an empty input or a failed allocation. For nonempty inputs the JS binding throws a `RangeError` on failure. Release each successful allocation once with the original pointer and length.
 - Input ranges must fit within one live allocation. Encoders can also read the current output or a renderer's settled RGBA. Copy the output before another call replaces or clears it. Never write outside the buffers assigned by `alloc`. A host with access to the exported memory is trusted.

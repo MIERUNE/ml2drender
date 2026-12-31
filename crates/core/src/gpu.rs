@@ -26,6 +26,7 @@ use crate::{
     tile_resolution::FrameTiles,
 };
 use serde_json::{Value as J, json};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -53,6 +54,22 @@ struct Ground {
 
 // The same vertices back both the GPU upload and a frame's surface hits.
 pub(crate) type Surface = Arc<Vec<[u32; 4]>>;
+
+// An extrusion instance occupies three rows. A triangle holds its three
+// vertices. A wall holds opposite corners A and D, then the height and
+// color of C. B is directly below D and shares A's height and color.
+// The tag occupies a coordinate slot (0xffffffff is not a finite f32).
+// Keep instances in paint order, including ties in the depth prepass.
+pub(crate) const WALL_TAG: u32 = u32::MAX;
+
+pub(crate) fn extrusion_triangles(rows: &[[u32; 4]]) -> impl Iterator<Item = [[u32; 4]; 3]> {
+    rows.as_chunks::<3>().0.iter().flat_map(|&[a, d, c]| {
+        let wall = c[0] == WALL_TAG;
+        let first = if wall { [a, [d[0], d[1], a[2], a[3]], d] } else { [a, d, c] };
+        let second = wall.then_some([a, d, [a[0], a[1], c[1], c[2]]]);
+        std::iter::once(first).chain(second)
+    })
+}
 
 /// What the executor holds, so that a frame can send the difference.
 #[derive(Default)]
@@ -135,16 +152,52 @@ impl Meshes {
 
 #[derive(Default)]
 struct Writer {
+    // Small writes and images are copied as they arrive. Surface vertices already
+    // live in Meshes, so splice their runs in only when the header size is known.
     payload: Vec<u8>,
+    surfaces: Vec<(usize, Surface, Range<usize>)>,
+    surface_bytes: usize,
     writes: Vec<J>,
 }
 
 impl Writer {
+    fn len(&self) -> usize {
+        self.payload.len() + self.surface_bytes
+    }
+
+    fn surface(&mut self, mesh: u32, rows: &Surface, run: Range<usize>) {
+        let start = self.len();
+        let offset = run.start * size_of::<[u32; 4]>();
+        self.surface_bytes += std::mem::size_of_val(&rows[run.clone()]);
+        self.surfaces.push((self.payload.len(), Arc::clone(rows), run));
+        self.record(mesh, "vertex", offset, start);
+    }
+
+    fn finish(self, header: &[u8]) -> Vec<u8> {
+        let size = header.len().next_multiple_of(4);
+        let mut bytes = Vec::with_capacity(4 + size + self.len());
+        bytes.extend_from_slice(&(size as u32).to_le_bytes());
+        bytes.extend_from_slice(header);
+        bytes.resize(4 + size, b' ');
+        let mut cursor = 0;
+        for (at, rows, run) in self.surfaces {
+            bytes.extend_from_slice(&self.payload[cursor..at]);
+            bytes.extend(rows[run].as_flattened().iter().flat_map(|w| w.to_le_bytes()));
+            cursor = at;
+        }
+        bytes.extend_from_slice(&self.payload[cursor..]);
+        bytes
+    }
+
     /// Write to `offset` of a buffer. `offset` and the length are multiples of four.
     fn write(&mut self, mesh: u32, buffer: &str, offset: usize, bytes: impl Iterator<Item = [u8; 4]>) {
-        let start = self.payload.len();
+        let start = self.len();
         self.payload.extend(bytes.flatten());
-        let length = self.payload.len() - start;
+        self.record(mesh, buffer, offset, start);
+    }
+
+    fn record(&mut self, mesh: u32, buffer: &str, offset: usize, start: usize) {
+        let length = self.len() - start;
         if length == 0 {
             return;
         }
@@ -261,14 +314,25 @@ fn vertex_buffer<const N: usize>(
     old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
 ) -> (u32, usize) {
+    write_vertices(next, creates, drops, old, rows, |id, run| {
+        out.words(id, "vertex", run.start * N, rows[run].as_flattened());
+    })
+}
+
+fn write_vertices<const N: usize>(
+    next: &mut u32,
+    creates: &mut Vec<J>,
+    drops: &mut Vec<u32>,
+    old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
+    rows: &[[u32; N]],
+    mut write: impl FnMut(u32, Range<usize>),
+) -> (u32, usize) {
     let mut prev_cap = 0;
     if let Some((id, cap, previous)) = old {
         let previous = previous.as_ref();
         if rows.len() <= cap && rows.len() * 4 >= cap {
-            let common = previous.len().min(rows.len());
-            update_records(out, id, "vertex", &previous[..common], &rows[..common]);
-            if rows.len() > common {
-                out.words(id, "vertex", common * N, rows[common..].as_flattened());
+            for run in changed_records(previous, rows) {
+                write(id, run);
             }
             return (id, cap);
         }
@@ -278,12 +342,18 @@ fn vertex_buffer<const N: usize>(
     let cap = if prev_cap > 0 && rows.len() > prev_cap { rows.len().max(prev_cap + prev_cap / 2) } else { rows.len() };
     *next += 1;
     creates.push(json!({"mesh":*next,"vertices":cap * std::mem::size_of::<[u32; N]>()}));
-    out.words(*next, "vertex", 0, rows.as_flattened());
+    write(*next, 0..rows.len());
     (*next, cap)
 }
 
 /// Write the records of a buffer that differ. Those beyond the end of `old` are new.
 fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: &[[u32; N]], new: &[[u32; N]]) {
+    for run in changed_records(old, new) {
+        out.words(id, buffer, run.start * N, new[run].as_flattened());
+    }
+}
+
+fn changed_records<const N: usize>(old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Range<usize>> {
     let mut runs = runs(new.len(), |i| old.get(i) != Some(&new[i]));
     runs.dedup_by(|b, a| {
         let near = b.start - a.end < GAP;
@@ -292,9 +362,7 @@ fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: 
         }
         near
     });
-    for run in runs {
-        out.words(id, buffer, run.start * N, new[run].as_flattened());
-    }
+    runs
 }
 
 /// All values of a channel, those that did not change from `held`.
@@ -845,7 +913,7 @@ impl Renderer {
                             let i = images.iter().position(|i| i.pixels.same(pixels)).unwrap_or_else(|| {
                                 meshes.next += 1;
                                 let (width, height, texels) = pixels.read();
-                                let start = out.payload.len();
+                                let start = out.len();
                                 out.payload.extend(texels.as_flattened());
                                 let id = meshes.next;
                                 new_images.push(json!({"image":id,"start":start,"width":width,"height":height}));
@@ -909,13 +977,13 @@ impl Renderer {
                     let old = old_buildings.remove(&slot);
                     let (id, cap) = match &old {
                         Some((id, cap, prev)) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
-                        _ => vertex_buffer(
-                            &mut out,
+                        _ => write_vertices(
                             &mut meshes.next,
                             &mut creates,
                             &mut drops,
                             old.as_ref().map(|(id, cap, v)| (*id, *cap, v.as_slice())),
                             &rows,
+                            |id, run| out.surface(id, &rows, run),
                         ),
                     };
                     let kind = match key.0 {
@@ -1081,16 +1149,11 @@ impl Renderer {
         let pending = clocks.labels.is_some_and(|(fades, _)| fades.pending)
             || clocks.rasters.is_some_and(|(fades, _)| fades.pending)
             || !self.paint_transitions.is_empty();
-        let mut header =
+        let header =
             json!({"width":w,"height":h,"drape":drape.map(|d|d.0),"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
             "draws":draws,"drops":drops,"covers":covers,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
-            .to_string()
-            .into_bytes();
-        header.resize(header.len().next_multiple_of(4), b' ');
-        let mut bytes = (header.len() as u32).to_le_bytes().to_vec();
-        bytes.append(&mut header);
-        bytes.append(&mut out.payload);
-        Ok((bytes, index, inputs))
+            .to_string();
+        Ok((out.finish(header.as_bytes()), index, inputs))
     }
 }
 

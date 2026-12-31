@@ -103,6 +103,21 @@ test('nested Svelte $state mutations update the canvas without cloning', async (
   assert.deepEqual(errors, []);
 });
 
+test('editing a FeatureSet inside a deep $state style never reads the whole collection', async () => {
+  await page.evaluate(() => window.harness.useFeatureSet(2000));
+  await color('#ff00ff');
+  const reads = await page.evaluate(() => window.harness.featureReads());
+  await page.evaluate(() => window.harness.moveSite(5));
+  await color('#ffffff');
+  await page.evaluate(() => window.harness.undoSite());
+  await color('#ff00ff');
+  // Another reactive part of the same style.
+  await page.evaluate(() => window.harness.mutateStyleColor('#00ff00'));
+  await color('#00ff00', 190, 140);
+  assert.equal(await page.evaluate(() => window.harness.featureReads()) - reads, 0);
+  assert.deepEqual(errors, []);
+});
+
 test('dynamic globe mode renders sphere, hides far-side markers, and keeps gestures working', async () => {
   await set({ globe: true, dot: true, markerLng: 0 });
   await page.evaluate(() => window.harness.setView({ center: [0, 0], zoom: 0 }));

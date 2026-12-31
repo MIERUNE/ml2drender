@@ -2,6 +2,18 @@
 
 A bounded experiment that draws the layers of a style with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private.
 
+## Compare with the CPU renderer
+
+Run `pnpm demo` from the repository root and choose **WebGPU · preview** in either pane. Choose **CPU · frames** in the other pane to compare the same style and camera. The URL remembers the choice with `a=webgpu` or `b=webgpu`. The demo builds a separate Wasm module for WebGPU and downloads it only when selected. Each rendering worker draws into an offscreen canvas. Frame times include command submission and omit the wait for GPU completion.
+
+The preview supports flat Web Mercator views. Globe and projected views use CPU frames and restore WebGPU when you return to Web Mercator. An unavailable GPU or a failed initialization also falls back to CPU frames. Hover over the skipped layer count to see which layers the prototype omitted and why.
+
+Each WebGPU pane lets Wasm memory grow on demand up to 512 MiB. A dense building layer can exceed the CPU default of 128 MiB while preparing a new set of vertices during a zoom. GPU buffers and JavaScript allocations are additional.
+
+After `pnpm build:wasm` and `pnpm --filter demo-browser build`, run `pnpm --filter demo-browser test:gpu` for the offline comparison in Chrome.
+
+## Standalone prototype
+
 ```sh
 pnpm install
 pnpm --filter demo-webgpu-prototype build:wasm
@@ -17,11 +29,13 @@ With the dev server running, open [the terrain and buildings demo](buildings.htm
 
 The prototype evaluates height, base, wall and roof colors, opacity, translation and vertical gradient. Interactive frames use perspective with a single meter scale at the view center. Tile output uses an orthographic view so each tile does not introduce its own perspective.
 
+The core sends each wall band as one 48-byte instance when both triangles can be reconstructed exactly. The vertex shader expands the six vertices in their original order to preserve multisample coverage. Picking uses the same triangles. Roof facets and wall fragments that cannot be packed each use one instance per triangle, with a degenerate second triangle on the GPU. This keeps the draw order and depth ties intact.
+
 ### Experimental extrusion styles
 
 Set `fill-extrusion-roof-shape` in layout to `flat`, `skillion`, `gabled`, `hipped`, `half_hipped`, `pyramidal`, `mansard`, `gambrel`, `saltbox`, `round` or `dome`. The demo uses a feature property for mixed roofs. Layout also sets `fill-extrusion-roof-direction` in degrees clockwise from north and `fill-extrusion-rounded-corner-distance` in meters for flat roofs. With no explicit direction the longest outer edge determines the ridge orientation.
 
-Paint sets `fill-extrusion-roof-color` and `fill-extrusion-roof-height`. The rise comes out of the total height and cannot extend below the base. An omitted rise defaults to a quarter of the shorter projected footprint span along the roof axes. A zero rise produces a flat top. The mesh splits footprint triangles at changes of slope and uses the same profile along walls, including courtyard edges. For `round` and `dome` the core computes vertex normals from the slope of the roof in meters. The GPU interpolates the resulting colors across the existing triangles. This smooths lighting without changing the silhouette, shadow geometry, picking or 16-byte vertex format. Pitched roofs with creases retain a constant normal per face. A dome uses an elliptical cap on a rounded footprint and tapers to all four edges on a rectangle. A profile spans each polygon's oriented bounds, so concave or clipped outlines can cut off the ridge or change the eaves.
+Paint sets `fill-extrusion-roof-color` and `fill-extrusion-roof-height`. The rise comes out of the total height and cannot extend below the base. An omitted rise defaults to a quarter of the shorter projected footprint span along the roof axes. A zero rise produces a flat top. The mesh splits footprint triangles at changes of slope and uses the same profile along walls, including courtyard edges. For `round` and `dome` the core computes vertex normals from the slope of the roof in meters. The GPU interpolates the resulting colors across the existing triangles. This smooths lighting without changing the silhouette, shadow geometry or picking. Pitched roofs with creases retain a constant normal per face. A dome uses an elliptical cap on a rounded footprint and tapers to all four edges on a rectangle. A profile spans each polygon's oriented bounds, so concave or clipped outlines can cut off the ridge or change the eaves.
 
 Open **Building light and AO radii** in the demo to change the sun position, colors, intensity and contact distances. The root `light` controls direction, direct and ambient color and intensity, and `shadow-intensity`. Without a light the original flat roof and wall colors are preserved. Shadow strength is zero by default. The renderer projects roof and wall triangles onto the map at the building's base elevation, then drapes the result on the terrain. Shadows fall on the ground only. Terrain and neighboring buildings do not intercept the light.
 
@@ -123,6 +137,10 @@ Run `node --test --test-name-pattern='terrain block|terrain reuses|a turn with p
 ### Cost of camera and scene changes
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
+
+#### Wall instances
+
+Build the prototype Wasm here and in a checkout of `2ced8b0c`. From this directory run `node compare-terrain.mjs /path/to/previous/examples/webgpu-prototype` with and without `--dense`. Each checkout uses its own executor. The first frame sent 106,848 bytes of building geometry for the 25 mixed roofs (previously 151,296) and 2,301,888 bytes for the 1,024 flat roofs (previously 3,859,968). These counts exclude ground effects and uniforms. Across both scenes, six camera poses and one and four samples, all 25,165,824 pixels and 24,576 ordered query results matched.
 
 #### Reusing building surfaces
 

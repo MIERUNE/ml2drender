@@ -1,10 +1,29 @@
-import type { StyleSpecification } from '@ml2drender/wasm';
+import { FeatureSet, type StyleSpecification } from '@ml2drender/wasm';
 import { flushSync, mount } from 'svelte';
 import type { Camera } from '../src/index.ts';
 import Harness from './Harness.svelte';
 import type { HarnessApi, HarnessState, HarnessStats } from './types.ts';
 
 const stats: HarnessStats = { created: 0, disposed: 0, bystander: 0, submitted: [], outcomes: [] };
+
+// Count every walk over a whole set, including reads of `data.features`.
+let featureReads = 0;
+const { features } = FeatureSet.prototype;
+FeatureSet.prototype.features = function () {
+  featureReads++;
+  return features.call(this);
+};
+const site = (id: number, lng: number, lat: number) => ({
+  type: 'Feature' as const, id, properties: {}, geometry: { type: 'Point' as const, coordinates: [lng, lat] },
+});
+let sites: FeatureSet, previousSites: FeatureSet;
+function showSites(next: FeatureSet) {
+  previousSites = sites;
+  sites = next;
+  flushSync(() => {
+    (props.customStyle!.sources.sites as { data: unknown }).data = next.data;
+  });
+}
 
 const props = $state<{ state: HarnessState; view: Camera; customStyle?: StyleSpecification }>({
   state: {
@@ -68,6 +87,22 @@ const harness: HarnessApi = {
       layer.paint['background-color'] = color;
     });
   },
+  useFeatureSet(count: number) {
+    sites = FeatureSet.from(Array.from({ length: count }, (_, i) => i ? site(i, 90 + i % 80, i % 60) : site(0, 0, 0)));
+    flushSync(() => {
+      props.customStyle = {
+        version: 8,
+        sources: { sites: { type: 'geojson', data: sites.data } },
+        layers: [
+          { id: 'land', type: 'background', paint: { 'background-color': '#ffffff' } },
+          { id: 'label', type: 'circle', source: 'sites', paint: { 'circle-radius': 6, 'circle-color': '#ff00ff' } },
+        ],
+      };
+    });
+  },
+  moveSite: (lng: number) => showSites(sites.update(0, site(0, lng, 0))),
+  undoSite: () => showSites(previousSites),
+  featureReads: () => featureReads,
   /** Mutate nested `$state` `view.center[0]` in place without replacing the view object. */
   mutateCenterLng(lng: number) {
     flushSync(() => {
