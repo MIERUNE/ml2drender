@@ -124,6 +124,24 @@ Run `node --test --test-name-pattern='terrain block|terrain reuses|a turn with p
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
 
+#### Rebuilding walls during edits
+
+For a wall inside a tile, the viewport renderer projects both endpoints once and shades each height along the edge. Two triangles share a diagonal. A wall with an AO break has four triangles but only six distinct vertices. The renderer expands the packed vertices in the same order for the wall and its shadow. Tile output and walls that need clipping still use the triangle path. The frame format and upload size are unchanged.
+
+Build the Wasm prototype in this checkout and at `c25a19c4`. From this directory run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --edits`. Omit `--dense` for the 25-building scene. The two renderers share a Chrome tab and alternate which one runs first on each pair. The script measures 40 updates per build after 10 warm-ups for each operation. The terrain measurement includes synthesizing elevations. The wall control changes AO intensity on both building layers. Each measurement runs from the edit through submission or through GPU queue completion, excluding display latency.
+
+Four runs with 1,024 flat roofs at 1024 × 1024 on Apple Metal gave the following differences between the two medians within each run. Positive numbers mean time saved.
+
+| Operation | Through submission (ms saved) | Through queue completion (ms saved) |
+| --- | ---: | ---: |
+| Regenerate terrain | 3.40 to 4.25 | 2.35 to 5.10 |
+| Wall AO intensity | 3.75 to 4.00 | 4.00 to 5.65 |
+| Pitch only | 0 to 0.10 | −0.35 to 0.10 |
+
+The pitch control reuses the mesh. Its median queue time changed by 0 ms in two runs. In a separate comparison of the baseline with itself, terrain queue times differed by 1.35 ms. With 25 mixed roofs, neither edit saved more than 0.30 ms through queue completion in two runs. The optimized prototype Wasm grew by 6,891 bytes (1,664 bytes with `gzip -cn9`).
+
+For image and picking checks, repeat the commands without `--edits`. Both scenes matched the baseline for all six camera poses at one and four samples, including all ordered point queries.
+
 #### Reusing building surfaces
 
 Open `buildings.html?dense` for 1,024 flat roofs in a 32 × 32 grid. The default scene has 25 buildings with mixed roofs. Both scenes include parcels, roads, transit stops and a 129 × 129 elevation grid. Use Chrome with WebGPU. To reproduce the comparison, create a separate checkout of `d11ad10d` and apply just the changes to `src/buildings.ts` and `measure-terrain.mjs` there. This gives both checkouts the same scene and timing code. Build the prototype Wasm in each checkout and keep its own executor.

@@ -29,7 +29,7 @@ try {
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
-  const results = await page.evaluate(async () => {
+  const results = await page.evaluate(async edits => {
     const { Core, loadCore } = await import('/src/core.ts');
     const { Executor } = await import('/src/executor.ts');
     const { style, landscape } = await import('/src/buildings.ts');
@@ -45,6 +45,42 @@ try {
     const before = await init('/before.wasm', (await import('/before.js')).Executor);
     const after = await init('/ml2drender_wasm.wasm', Executor);
     const rows = [];
+    if (edits) {
+      // Keep both builds in the same tab and alternate which one goes first.
+      // Only the renderer under test submits work during a timed update.
+      const camera = { ...view(), zoom: 16.6, pixelRatio: 2, pitch: 42, bearing: 17 };
+      const actions = {
+        pitch: (core, i) => core.setView({ ...camera, pitch: 30 + i % 20 }),
+        hill: (core, i) => core.setTerrain(landscape(42 + i % 20)),
+        wall: (core, i) => core.edit(['tower', 'blocks'].map(id => ({
+          type: 'paint', id, property: 'fill-extrusion-ambient-occlusion-wall-intensity', value: (30 + i % 20) / 100,
+        }))),
+      };
+      const median = v => {
+        v.sort((a, b) => a - b);
+        const mid = v.length / 2;
+        return +((v[mid - 1] + v[mid]) / 2).toFixed(2);
+      };
+      for (const [operation, change] of Object.entries(actions)) {
+        const times = [[], []], done = [[], []];
+        for (let i = 0; i < 50; i++) {
+          for (const j of i % 2 ? [1, 0] : [0, 1]) {
+            await new Promise(requestAnimationFrame);
+            const { core, gpu } = j ? after : before;
+            const start = performance.now();
+            gpu.change(core, () => change(core, i));
+            const sent = performance.now();
+            await gpu.idle();
+            if (i >= 10) {
+              times[j].push(sent - start);
+              done[j].push(performance.now() - start);
+            }
+          }
+        }
+        rows.push({ operation, beforeMs: median(times[0]), afterMs: median(times[1]),
+          beforeQueueMs: median(done[0]), afterQueueMs: median(done[1]) });
+      }
+    }
     const sample = async ({ core, gpu }, camera) => {
       core.setView(camera);
       const frame = core.gpuFrame();
@@ -61,7 +97,7 @@ try {
       for (let y = 8; y < 512; y += 16) for (let x = 8; x < 512; x += 16) hits.push(gpu.hits(x, y).join());
       return { pixels, hits, time: performance.now() - start, triangles, buildings: uploaded('extrusion'), effects: uploaded('effects') };
     };
-    for (const samples of [1, 4]) {
+    if (!edits) for (const samples of [1, 4]) {
       for (const { gpu } of [before, after]) gpu.setSceneSamples(samples);
       for (const [pitch, bearing] of [[0,0], [25,0], [42,17], [45,90], [60,-37], [60,170]]) {
         const camera = { ...view(), zoom: 16.6, pixelRatio: 2, pitch, bearing };
@@ -100,7 +136,7 @@ try {
       gpu.destroy();
     }
     return rows;
-  });
+  }, process.argv.includes('--edits'));
   if (errors.length) throw new Error(errors.join('\n'));
   console.table(results);
 } finally {

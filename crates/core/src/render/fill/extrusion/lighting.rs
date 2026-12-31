@@ -78,14 +78,10 @@ impl ExtrusionLight {
         std::array::from_fn(|i| ((1. - ao) * self.ambient[i] + self.direct[i] * cos).clamp(0., 1.) as f32)
     }
 
-    pub(super) fn cast(&self, triangle: [Vertex; 3], meter: f64, alpha: f64, effects: &mut Effects) {
+    pub(super) fn shadow_vertex(&self, [u, v]: [f64; 2], h: f64, meter: f64, alpha: f64) -> [u32; 4] {
         let [x, y] = self.shadow_xy;
-        let z = self.direction[2];
-        let points = triangle.map(|[u, v, h]| {
-            let d = h.max(0.) * meter / z;
-            [u - x * d, v - y * d, alpha * self.shadow]
-        });
-        effects.triangle(points);
+        let d = h.max(0.) * meter / self.direction[2];
+        [u - x * d, v - y * d, alpha * self.shadow, 0.].map(|v| (v as f32).to_bits())
     }
 }
 
@@ -98,11 +94,6 @@ pub(crate) struct Effects {
 }
 
 impl Effects {
-    fn triangle(&mut self, points: [Vertex; 3]) {
-        self.shadows
-            .extend(points.map(|[x, y, a]| [(x as f32).to_bits(), (y as f32).to_bits(), (a as f32).to_bits(), 0]));
-    }
-
     pub(super) fn contact(&mut self, a: [f64; 2], b: [f64; 2], alpha: f64) {
         let (x, y) = (b[0] - a[0], b[1] - a[1]);
         let len = x.hypot(y);

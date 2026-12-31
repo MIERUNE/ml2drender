@@ -238,6 +238,31 @@ pub(crate) fn gpu_extrusions(
 
 type Buckets = (usize, Rc<FillBucket>, Option<Rc<FillBucket>>);
 
+type Row = [u32; 4];
+
+fn tint([r, g, b]: [f32; 3], alpha: f32, [lr, lg, lb]: [f32; 3]) -> u32 {
+    u32::from_le_bytes([r * lr, g * lg, b * lb, alpha].map(|v| (v.clamp(0., 1.) * 255.).round() as u8))
+}
+
+// Keep the same diagonal, winding and vertex order for visible walls, shadows,
+// and triangles that still need clipping. Reuse both vertices at the AO break.
+fn wall_strip<T: Copy>(
+    foot: f64,
+    top: [f64; 2],
+    split: Option<f64>,
+    pair: impl Fn([f64; 2]) -> [T; 2],
+    mut emit: impl FnMut([T; 6]),
+) {
+    let mut band = |[a, b]: [T; 2], [c, d]: [T; 2]| emit([a, b, d, a, d, c]);
+    let mut bottom = pair([foot; 2]);
+    if let Some(h) = split {
+        let middle = pair(top.map(|v| v.min(h)));
+        band(bottom, middle);
+        bottom = middle;
+    }
+    band(bottom, pair(top));
+}
+
 fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -> ExtrusionMesh {
     let t = ctx.transform;
     let Inputs { gradient, wall_ao, wall_radius, ref light, .. } = inputs;
@@ -272,21 +297,25 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                 let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
                 let (low, anchor) = camera.foundation(points, &to_world);
                 let foot = if base == 0. && height > 0. { low - anchor } else { base };
-                let mut face = |tri: [Vertex; 3],
-                                rgb: [f32; 3],
-                                normal: Option<Vertex>,
-                                wall_side: bool,
-                                effects: &mut Effects| {
+                let cast = light.shadow > 0. && height > 0.;
+                let shade = |normal: Vertex, wall_side: bool, elevation: f64| {
+                    let above = (elevation - anchor - foot).max(0.);
+                    let grad =
+                        if wall_side && gradient && height > foot { 0.72 + 0.28 * above / (height - foot) } else { 1. };
+                    let ao =
+                        if wall_side && wall_radius > 0. { wall_ao * (1. - above / wall_radius).max(0.) } else { 0. };
+                    light.factor(normal, ao).map(|c| c * grad as f32)
+                };
+                let face = |tri: [Vertex; 3],
+                            rgb: [f32; 3],
+                            normal: Option<Vertex>,
+                            wall_side: bool,
+                            effects: &mut Effects,
+                            rows: &mut Vec<Row>| {
                     let mut emit = |tri: [Vertex; 3]| {
-                        if light.shadow > 0. && height > 0. {
-                            light.cast(
-                                tri.map(|[x, y, h]| {
-                                    let [u, v] = local([x, y]);
-                                    [u, v, h]
-                                }),
-                                camera.meter(),
-                                opacity,
-                                effects,
+                        if cast {
+                            effects.shadows.extend(
+                                tri.map(|[x, y, h]| light.shadow_vertex(local([x, y]), h, camera.meter(), opacity)),
                             );
                         }
                         if wall_side && camera.tiled {
@@ -297,9 +326,7 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                             [u + translate[0], v + translate[1], anchor + h]
                         });
                         let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
-                            let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
-                                .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-                            rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
+                            rows.push([x.to_bits(), y.to_bits(), z.to_bits(), tint(rgb, alpha, [lr, lg, lb])]);
                         };
                         let mut surface = |vertices: [(Vertex, f64); 3], shade: &dyn Fn(f64) -> [f32; 3]| {
                             if camera.tiled {
@@ -322,20 +349,7 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                             surface(lit, &|cos| light.diffuse(cos, 0.));
                             return;
                         };
-                        surface(world.map(|p| (p, p[2])), &|elevation| {
-                            let above = (elevation - anchor - foot).max(0.);
-                            let grad = if wall_side && gradient && height > foot {
-                                0.72 + 0.28 * above / (height - foot)
-                            } else {
-                                1.
-                            };
-                            let ao = if wall_side && wall_radius > 0. {
-                                wall_ao * (1. - above / wall_radius).max(0.)
-                            } else {
-                                0.
-                            };
-                            light.factor(normal, ao).map(|c| c * grad as f32)
-                        });
+                        surface(world.map(|p| (p, p[2])), &|elevation| shade(normal, wall_side, elevation));
                     };
                     if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
                         emit(tri);
@@ -355,7 +369,7 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                 for tri in tris.as_chunks::<3>().0 {
                     profile.triangles([0, 1, 2].map(|i| points[tri[i]]), |facet| {
                         let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
-                        face(facet, roof, normal, false, &mut effects);
+                        face(facet, roof, normal, false, &mut effects, &mut rows);
                     });
                 }
                 if foot == height {
@@ -379,19 +393,51 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                         }
                         let normal = [dy / len, -dx / len, 0.];
                         profile.edge(p, q, |c, d| {
-                            let a = [c[0], c[1], foot];
-                            let b = [d[0], d[1], foot];
-                            let mut quad = |a, b, c, d| {
-                                face([a, b, d], wall, Some(normal), true, &mut effects);
-                                face([a, d, c], wall, Some(normal), true, &mut effects);
-                            };
-                            // Add a horizontal break so AO fades over meters, not the entire facade.
-                            if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
-                                let at = |[x, y, h]: Vertex| [x, y, h.min(foot + wall_radius)];
-                                quad(a, b, at(c), at(d));
-                                quad(at(c), at(d), c, d);
+                            // Keep a horizontal break so AO fades over meters rather than the entire facade.
+                            let split = (wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]))
+                                .then_some(foot + wall_radius);
+                            let top = [c[2], d[2]];
+                            let ends = [[c[0], c[1]], [d[0], d[1]]];
+                            if !camera.tiled && ends.iter().flatten().all(|v| (0.0..=EXTENT).contains(v)) {
+                                // A wall has two map positions even when split into four triangles.
+                                // Share the middle pair and expand only the packed rows, in draw order.
+                                let xy = ends.map(local);
+                                let pair = |heights: [f64; 2]| {
+                                    let color = |i: usize| tint(wall, alpha, shade(normal, true, anchor + heights[i]));
+                                    let left = color(0);
+                                    let colors = [left, if heights[0] == heights[1] { left } else { color(1) }];
+                                    std::array::from_fn(|i| {
+                                        let [x, y] = xy[i];
+                                        let z = camera.elevation(anchor + heights[i]);
+                                        [(x as f32).to_bits(), (y as f32).to_bits(), (z as f32).to_bits(), colors[i]]
+                                    })
+                                };
+                                wall_strip(foot, top, split, pair, |band| rows.extend(band));
+                                if cast {
+                                    wall_strip(
+                                        foot,
+                                        top,
+                                        split,
+                                        |h| {
+                                            std::array::from_fn(|i| {
+                                                light.shadow_vertex(xy[i], h[i], camera.meter(), opacity)
+                                            })
+                                        },
+                                        |band| effects.shadows.extend(band),
+                                    );
+                                }
                             } else {
-                                quad(a, b, c, d);
+                                wall_strip(
+                                    foot,
+                                    top,
+                                    split,
+                                    |[left, right]| [[c[0], c[1], left], [d[0], d[1], right]],
+                                    |band| {
+                                        for tri in band.as_chunks::<3>().0 {
+                                            face(*tri, wall, Some(normal), true, &mut effects, &mut rows);
+                                        }
+                                    },
+                                );
                             }
                         });
                     }
@@ -419,4 +465,30 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
         mask.extend(effects.contacts);
     }
     ExtrusionMesh { inputs, picks, rows: Surface::new(rows), effects: Surface::new(mask), contacts }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wall_strip;
+
+    #[test]
+    fn sloping_wall_shares_the_ao_break_and_clamps_it_to_the_lower_eave() {
+        // The left eave is below the break. Preserve the degenerate triangle
+        // and its place in the pick range even on this short side.
+        let pairs = std::cell::Cell::new(0);
+        let mut rows = Vec::new();
+        wall_strip(
+            -1.,
+            [2., 9.],
+            Some(4.),
+            |[l, r]| {
+                pairs.set(pairs.get() + 1);
+                [(0, l), (1, r)]
+            },
+            |band| rows.extend(band),
+        );
+        assert_eq!(pairs.get(), 3);
+        let (a, b, c, d, e) = ((0, -1.), (1, -1.), (0, 2.), (1, 4.), (1, 9.));
+        assert_eq!(rows, [a, b, d, a, d, c, c, d, e, c, e, c]);
+    }
 }
