@@ -769,6 +769,9 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
                             };
                             (pa, pb, sa, sb, va, vb) = (cpa, cpb, csa, csb, cva, cvb);
                         }
+                        if !(sa[0].is_finite() && sa[1].is_finite() && sb[0].is_finite() && sb[1].is_finite()) {
+                            continue;
+                        }
                         // Where the tile cuts a polygon that goes on to the pole.
                         if edge
                             && pa[1] == pb[1]
