@@ -70,6 +70,8 @@ export class Composites {
   readonly #format: GPUTextureFormat;
   readonly #pipelines = new Map<string, GPURenderPipeline>();
   readonly #textures = new Map<string, GPUTexture>();
+  readonly #views = new Map<string, GPUTextureView>();
+  readonly #binds = new Map<string, GPUBindGroup>();
   #opacities?: GPUBuffer;
 
   constructor(device: GPUDevice, format: GPUTextureFormat) {
@@ -87,12 +89,19 @@ export class Composites {
       if (needed && old?.width === width && old.height === height) continue;
       old?.destroy();
       this.#textures.delete(name);
-      if (needed) this.#textures.set(name, this.#device.createTexture({ size: [width, height], format: this.#format, usage: usage | GPUTextureUsage.TEXTURE_BINDING }));
+      this.#views.delete(name);
+      this.#binds.clear();
+      if (needed) {
+        const texture = this.#device.createTexture({ size: [width, height], format: this.#format, usage: usage | GPUTextureUsage.TEXTURE_BINDING });
+        this.#textures.set(name, texture);
+        this.#views.set(name, texture.createView());
+      }
     }
     if (!groups.length) return;
     if (!this.#opacities || this.#opacities.size < groups.length * 4) {
       this.#opacities?.destroy();
       this.#opacities = this.#device.createBuffer({ size: groups.length * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      this.#binds.clear();
     }
     this.#device.queue.writeBuffer(this.#opacities, 0, new Float32Array(groups.map(g => g.opacity)));
   }
@@ -100,7 +109,7 @@ export class Composites {
   /** The pass that the layer is drawn in. */
   begin(encoder: GPUCommandEncoder, stencil: GPUTextureView) {
     return encoder.beginRenderPass({
-      colorAttachments: [{ view: this.#textures.get('layer')!.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
+      colorAttachments: [{ view: this.#views.get('layer')!, clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
       depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
   }
@@ -120,11 +129,16 @@ export class Composites {
       });
       this.#pipelines.set(blend, pipeline);
     }
+    let bind = this.#binds.get(blend);
+    if (!bind) {
+      bind = this.#device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: this.#views.get('layer')! }, { binding: 1, resource: { buffer: this.#opacities! } },
+        ...(fixed ? [] : [{ binding: 2, resource: this.#views.get('backdrop')! }])] });
+      this.#binds.set(blend, bind);
+    }
     const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: 'load', storeOp: 'store' }] });
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, this.#device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
-      { binding: 0, resource: this.#textures.get('layer')!.createView() }, { binding: 1, resource: { buffer: this.#opacities! } },
-      ...(fixed ? [] : [{ binding: 2, resource: backdrop!.createView() }])] }));
+    pass.setBindGroup(0, bind);
     pass.draw(3, 1, 0, i);
     pass.end();
   }

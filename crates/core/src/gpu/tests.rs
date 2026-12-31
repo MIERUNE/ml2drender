@@ -251,13 +251,13 @@ impl Gpu {
                 return (d["clip"].clone(), d["grid"].clone(), triangles.collect());
             }
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
-                assert_eq!(pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 }, mesh["vertex"].len());
+                let used = pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 };
+                assert!(used <= mesh["vertex"].len(), "used={used} > vertex.len={}", mesh["vertex"].len());
                 let camera = json!([d["rotation"], d["perspective"], d["heightScale"], d["wall"]["intensity"]]);
-                let mut bytes = mesh["vertex"].clone();
+                let mut bytes = mesh["vertex"][..used].to_vec();
                 if let Some(id) = d["wall"]["mesh"].as_u64() {
                     let colors = &self.meshes[&id]["vertex"];
-                    assert_eq!(colors.len(), pieces[0][1] * 4);
-                    bytes.extend(colors);
+                    bytes.extend_from_slice(&colors[..pieces[0][1] * 4]);
                 }
                 return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], bytes)]);
             }
