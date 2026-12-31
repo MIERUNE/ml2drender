@@ -535,6 +535,29 @@ impl Tilt {
     // If it intersects the near plane, leave rejection to triangle clipping.
     pub(crate) fn bounds(&self, [lo, hi]: [[f32; 3]; 2]) -> [f64; 4] {
         let [cx, cy] = self.center;
+        let [sin, _, focal, near] = self.drape.0;
+        // Looking straight down with north up, x and y each increase along
+        // their own axis. Only the two endpoint elevations change the scale.
+        if sin == 0. && self.rotation[1] == 0. && self.rotation[0] > 0. {
+            let [x0, y0, far] = self.transform(lo.map(f64::from));
+            let [x1, y1, close] = self.transform(hi.map(f64::from));
+            if close <= near {
+                return [0., 0., 2. * cx, 2. * cy];
+            }
+            let (a, b) = (focal / far, focal / close);
+            return [
+                cx + (x0 * a).min(x0 * b),
+                cy + (y0 * a).min(y0 * b),
+                cx + (x1 * a).max(x1 * b),
+                cy + (y1 * a).max(y1 * b),
+            ]
+            .map(|v| f64::from(v as f32));
+        }
+        self.corner_bounds([lo, hi])
+    }
+
+    fn corner_bounds(&self, [lo, hi]: [[f32; 3]; 2]) -> [f64; 4] {
+        let [cx, cy] = self.center;
         let [_, _, focal, near] = self.drape.0;
         let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         for x in [lo[0], hi[0]] {
@@ -593,6 +616,22 @@ fn emit_clipped(camera: [[f64; 4]; 3], center: [f64; 2], focal: f64, tiled: bool
         }
         for (vertex, p) in screen.into_iter().zip(tri) {
             emit(vertex, p[3]);
+        }
+    }
+}
+
+#[test]
+fn north_up_building_bounds_match_all_eight_corners() {
+    let t = Transform::new([0.044, 0.044], 12.2, 0., 512., 384., 1.5);
+    let camera = Camera::new(&t, 0., None, false);
+    let tile = RenderTile { overscaled_z: 12, wrap: 0, canonical: crate::tile::TileId { z: 12, x: 2048, y: 2047 } };
+    let tilt = camera.tilt(&tile, [0.25, -0.75]);
+    for x in [0., 3000., 4800., 7800.] {
+        for y in [0., 3500., 4500., 7900.] {
+            for z in [0., 400., 7000., 24000.] {
+                let extent = [[x, y, -40.], [x + 1024., y + 768., z]];
+                assert_eq!(tilt.bounds(extent), tilt.corner_bounds(extent));
+            }
         }
     }
 }

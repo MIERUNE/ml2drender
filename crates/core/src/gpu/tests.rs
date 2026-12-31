@@ -2178,6 +2178,92 @@ fn one_instance_per_wall_preserves_the_projection_and_pick_triangles() {
 }
 
 #[test]
+fn building_tree_preserves_depth_ties_box_order_and_detached_frames() {
+    // Enough coincident roofs to split the tree, and one outside the first viewport.
+    let layer = json!({"id":"homes","type":"fill-extrusion","source":"s",
+        "paint":{"fill-extrusion-height":100}});
+    let home = View { width: 192, height: 192, ..view() };
+    let away = View { center: [0.071, 0.044], ..home };
+    let mut features: Vec<_> = (0..17).map(|id| regular(id, home.center, 0.003, 4)).collect();
+    features.push(regular(17, away.center, 0.003, 4));
+    let mut r = renderer(&features, &[layer], home);
+    r.enable_feature_queries();
+    let at = |r: &mut Renderer, view| {
+        r.set_view(view);
+        r.gpu_frame().unwrap();
+        r.take_feature_index().unwrap()
+    };
+    let first = at(&mut r, home);
+    let original = building(&r);
+    let moved = at(&mut r, away);
+    assert!(Rc::ptr_eq(&original, &building(&r)));
+    r.update_geojson("s", &[regular(17, home.center, 0.003, 4)], &[]).unwrap();
+    let edited = at(&mut r, away);
+    drop(r);
+    let ids = |index: &FeatureIndex, query: &str| {
+        let hits: Vec<J> = serde_json::from_str(&index.query_json(query).unwrap()).unwrap();
+        hits.iter().map(|hit| hit["id"].as_f64().unwrap() as usize).collect::<Vec<_>>()
+    };
+    let point = r#"{"bounds":[96,96,96,96]}"#;
+    assert!(ids(&edited, point).is_empty());
+    assert_eq!(ids(&moved, point), [17]);
+    assert_eq!(ids(&first, point), [0]);
+    assert!(ids(&first, r#"{"bounds":[96,96,96,96],"filter":["==","key",1]}"#).is_empty());
+    assert_eq!(ids(&first, r#"{"bounds":[92,92,100,100]}"#), (0..17).rev().collect::<Vec<_>>());
+    assert_eq!(ids(&first, r#"{"bounds":[0,0,192,192],"filter":["==","kind",2]}"#), [14, 11, 8, 5, 2]);
+}
+
+#[test]
+fn building_styles_follow_state_zoom_and_replaced_declarations() {
+    let mut layer = json!({"id":"tower","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":["case",["boolean",["feature-state","on"],false],600,100],
+        "fill-extrusion-color":["interpolate",["linear"],["zoom"],12,"#f00",13,"#00f"]}});
+    let features = [regular(1, view().center, 0.007, 4)];
+    let mut r = renderer(&features, std::slice::from_ref(&layer), view());
+    let frame = |r: &mut Renderer| {
+        r.gpu_frame().unwrap();
+        building(r)
+    };
+    let initial = frame(&mut r);
+    r.set_view(View { center: [0.045, 0.044], ..view() });
+    assert!(Rc::ptr_eq(&initial, &frame(&mut r)));
+    r.set_feature_states_json(Some(r#"[{"source":"s","id":1,"state":{"on":true}}]"#)).unwrap();
+    assert_ne!(&*initial.rows, &*frame(&mut r).rows);
+    r.clear_feature_states();
+    assert_eq!(&*initial.rows, &*frame(&mut r).rows);
+    r.set_view(View { zoom: 12.25, ..view() });
+    let zoomed = frame(&mut r);
+    assert_ne!(&*initial.rows, &*zoomed.rows);
+    layer["paint"]["fill-extrusion-height"] = json!(450);
+    let replacement = document(&features, &[layer]);
+    r.set_style(&replacement).unwrap();
+    let replaced = frame(&mut r);
+    assert_ne!(&*zoomed.rows, &*replaced.rows);
+    let mut fresh = Renderer::new(&replacement, View { zoom: 12.25, ..view() }).unwrap();
+    assert_eq!(&*replaced.rows, &*frame(&mut fresh).rows);
+}
+
+#[test]
+fn building_styles_advance_through_the_last_frame_of_a_transition() {
+    let layer = json!({"id":"tower","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":200,"fill-extrusion-color":"#f00"}});
+    let mut r = renderer(&[regular(1, view().center, 0.007, 4)], &[layer], view());
+    let at = |r: &mut Renderer, now| {
+        r.gpu_frame_ms(0., 0, Some(now), 0.).unwrap();
+        building(r)
+    };
+    let red = at(&mut r, 0.);
+    r.apply_layer_edits_json(r##"[{"type":"paint","id":"tower","property":"fill-extrusion-color","value":"#00f"}]"##)
+        .unwrap();
+    at(&mut r, 1000.);
+    let middle = at(&mut r, 1100.);
+    assert_ne!(&*red.rows, &*middle.rows);
+    let blue = at(&mut r, 1400.);
+    assert_ne!(&*middle.rows, &*blue.rows);
+    assert!(Rc::ptr_eq(&blue, &at(&mut r, 1500.)));
+}
+
+#[test]
 fn flat_buildings_keep_vertices_and_update_picks_when_panning() {
     let layers = [json!({"id":"tower","type":"fill-extrusion","source":"s",
         "paint":{"fill-extrusion-height":700}})];

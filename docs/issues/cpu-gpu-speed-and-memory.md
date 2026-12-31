@@ -42,4 +42,4 @@ Both backends already optimize the inner rasterization loops (`raster.rs`, `x4.r
 
 1. Land A1 (Phase 1) and A7 first as 100% bit-exact CPU memory reductions and verify with `cargo test --release --locked -p ml2drender` and Wasm diff checks.
 2. Land G1, G2, and G3 on the WebGPU prototype and verify with `cargo test --features gpu-prototype` and WebGPU visual/benchmark tests.
-3. Follow with A3 (`heatmap`), A4/A5 (bucket/symbol compaction and global byte-budget eviction), G6 (GPU buffer compaction), and G4 (WebGPU building reuse during pans).
+3. Follow with A3 (`heatmap`), A4/A5 (bucket/symbol compaction and global byte-budget eviction), G6 (GPU buffer compaction), and the remaining work on G4 (shader lighting and shadows). The [building replay](../measurements/building-styles.md) covers style and query reuse during pans.
