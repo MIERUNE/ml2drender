@@ -21,6 +21,12 @@ pnpm --filter demo-webgpu-prototype dev    # drag a corner of the blue parcel
 pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 ```
 
+### Berlin building pan benchmark
+
+With the repository fixtures and prototype Wasm built, run `node bench-berlin.mjs` from this directory. It uses local Chrome, or the executable specified by `CHROME`. Four Berlin streets tiles supply the building footprints. Heights are synthesized from OSM IDs as in `scripts/bench.ts`. The view is 1024 × 1024 at zoom 15 with zero pitch.
+
+Each backend has a separate Wasm instance. After an initial frame and five warmup steps, the benchmark measures 31 eastward pans of two pixels each. It excludes view updates and tile loading. CPU time includes the RGBA copy. WebGPU time includes frame preparation, submission and waiting for the queue to finish, without a readback. The table also reports initial and first-pan payload bytes separately, then the count of measured frames with uploads and the largest payload among those frames. These bytes exclude headers and per-frame uniforms. A pan crossing a tile boundary can rebuild a mesh even when subsequent steps reuse it.
+
 `loadCore(url, memoryLimit)` lets Wasm memory grow up to 512 MiB by default. Pass a limit in bytes to override it. GPU buffers and JavaScript allocations have separate budgets.
 
 ## Buildings and terrain
