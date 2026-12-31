@@ -247,7 +247,7 @@ struct SurfaceView {
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
 struct Surface {
-  @builtin(position) @invariant pos: vec4f, @location(0) @interpolate(linear) color: vec4f,
+  @builtin(position) pos: vec4f, @location(0) @interpolate(linear) color: vec4f,
   @location(1) lighting: vec2f,
 }
 fn perspective(xy: vec2f, h: f32) -> vec4f {
@@ -321,7 +321,7 @@ const BUILDING = INSTANCE + `
   return projectSurface(bitcast<vec3f>(v.xyz), v.w);
 }
 `;
-// Only the color pass reads the colors at full occlusion, and only for layers that have them.
+// Only layers with wall AO need the second vertex buffer.
 const WALL = INSTANCE + `
 @vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u, @location(1) b: vec4u,
               @location(2) c: vec4u, @location(3) full: vec3u) -> Surface {
@@ -531,6 +531,8 @@ const GRADED: [GPUVertexFormat, number][] = [...STRIP.slice(0, 4), ['float32', 2
 
 const SHEET = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
 
+type BuildingPipelines = { depth: GPURenderPipeline; shade: GPURenderPipeline };
+
 export class Executor {
   readonly #device: GPUDevice;
   readonly #context: GPUCanvasContext;
@@ -567,10 +569,7 @@ export class Executor {
     if (!(mix >= 0 && mix <= 1)) throw new RangeError('Ground lighting must be between 0 and 1');
     this.#groundLighting = mix;
   }
-  readonly #buildingPipelines: (samples: 1 | 4) => GPURenderPipeline[];
-  readonly #building: Partial<Record<1 | 4, GPURenderPipeline[]>> = {};
-  readonly #wallPipeline: (samples: 1 | 4) => GPURenderPipeline;
-  readonly #walls: Partial<Record<1 | 4, GPURenderPipeline>> = {};
+  readonly #buildingPipelines: (samples: 1 | 4, wall: boolean) => BuildingPipelines;
   readonly #noCover: GPUTextureView;
   readonly #zeroClass: GPUBuffer;
   readonly #nearestSampler: GPUSampler;
@@ -612,8 +611,7 @@ export class Executor {
     this.#nearestSampler = device.createSampler({ minFilter: 'nearest', magFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.#linearSampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.#noDarkness = device.createTexture({ size: [1, 1], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
-    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { mode = 'shade', count = 1, textured = false, sheet = 0, stencilMask = 0xff } = {}) => {
-      const module = device.createShaderModule({ code });
+    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { mode = 'shade', count = 1, textured = false, sheet = 0, stencilMask = 0xff } = {}, module = device.createShaderModule({ code })) => {
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
       const groups = [view];
@@ -677,10 +675,19 @@ export class Executor {
       return result;
     };
     const records: [GPUVertexFormat, number][] = [['uint32x4', 0], ['uint32x4', 16], ['uint32x4', 32]];
-    this.#wallPipeline = count => pipeline(WALL, 0, records, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 });
-    this.#buildingPipelines = count => {
-      return [pipeline(BUILDING, 0, records, {}, { mode: 'depth', count, stencilMask: 0 }),
-        pipeline(BUILDING, 0, records, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 })];
+    // Depth is tested for exact equality. Use the same vertex shader and
+    // inputs for both passes, without changing how terrain is projected.
+    const plain: Partial<Record<1 | 4, BuildingPipelines>> = {};
+    const occluded: Partial<Record<1 | 4, BuildingPipelines>> = {};
+    this.#buildingPipelines = (count, wall) => {
+      const cache = wall ? occluded : plain;
+      if (cache[count]) return cache[count];
+      const code = wall ? WALL : BUILDING;
+      const module = device.createShaderModule({ code });
+      return cache[count] = {
+        depth: pipeline(code, 0, records, {}, { mode: 'depth', count, stencilMask: 0 }, module),
+        shade: pipeline(code, 0, records, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 }, module),
+      };
     };
     const textured = (code: string, corners = true) =>
       pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, { textured: true });
@@ -1095,7 +1102,6 @@ export class Executor {
       pass?.end();
       pass = undefined;
       const aa = samples === 4 ? this.#msaa ??= new SceneMSAA(this.#device, width, height) : undefined;
-      const [depth, color] = this.#building[samples] ??= this.#buildingPipelines(samples);
       // Merge consecutive terrain and extrusion draws into a single render pass
       // so 4x MSAA color and depth stay on-chip in TBDR tile memory.
       let runEnd = i;
@@ -1121,8 +1127,12 @@ export class Executor {
           depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: moreSurface ? 'store' : 'discard',
           stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: moreSurface ? 'store' : 'discard' },
       });
-      const draw = (j: number) => {
+      const draw = (j: number, mode: 'depth' | 'shade') => {
         const d = draws[j]!;
+        if (d.kind === 'extrusion') {
+          scene.setPipeline(this.#buildingPipelines(samples, !!d.wall)[mode]);
+          if (d.wall) scene.setVertexBuffer(1, this.#meshes.get(d.wall.mesh)!.buffers.vertex!);
+        }
         const mesh = this.#meshes.get(d.mesh)!;
         const buffers = mesh.buffers;
         scene.setVertexBuffer(0, buffers.vertex!);
@@ -1142,11 +1152,12 @@ export class Executor {
         // buildings still need the depth prepass to avoid blending twice.
         const grid = draws[i]!.grid;
         if (!haveRoofs && !grid) {
-          scene.setPipeline(terrain ? this.#terrainPipeline(samples, 'depth', false) : depth);
-          if (terrain) draw(i);
-          else {
+          if (terrain) {
+            scene.setPipeline(this.#terrainPipeline(samples, 'depth', false));
+            draw(i, 'depth');
+          } else {
             // All layers share depth, including those above a 2D overlay.
-            draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j); });
+            draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j, 'depth'); });
             haveRoofs = true;
           }
         }
@@ -1156,14 +1167,7 @@ export class Executor {
           if (!grid) scene.setStencilReference(1);
           if (this.#ground) scene.setBindGroup(1, this.#ground.bind);
         } else scene.setStencilReference(2);
-        for (; i < end; i = next(i + 1)) {
-          const { wall } = draws[i]!;
-          if (wall) {
-            scene.setPipeline(this.#walls[samples] ??= this.#wallPipeline(samples));
-            scene.setVertexBuffer(1, this.#meshes.get(wall.mesh)!.buffers.vertex!);
-          } else if (!terrain) scene.setPipeline(color);
-          draw(i);
-        }
+        for (; i < end; i = next(i + 1)) draw(i, 'shade');
       }
       scene.end();
       if (aa && painted) aa.composite(encoder, target);

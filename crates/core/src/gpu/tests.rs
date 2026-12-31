@@ -2464,3 +2464,67 @@ fn light_that_clips_a_channel_bakes_the_occlusion_of_walls() {
     assert!(occluded(0.3));
     assert!(!occluded(1.));
 }
+
+#[test]
+fn wall_colors_are_scoped_to_the_layer_and_tile_and_released_when_disabled() {
+    let features = [regular(1, [-0.02, 0.02], 0.002, 4), regular(2, [0.02, 0.02], 0.002, 5)];
+    let layer = |id: &str, color: &str, amount: f64| {
+        json!({
+            "id": id, "source":"s", "type":"fill-extrusion",
+            "paint":{"fill-extrusion-color":color, "fill-extrusion-height":120,
+                "fill-extrusion-ambient-occlusion-wall-radius":15,
+                "fill-extrusion-ambient-occlusion-wall-intensity":amount}
+        })
+    };
+    let make = |amount| {
+        renderer(
+            &features,
+            &[layer("a", "#f00", amount), layer("b", "#00f", 0.3)],
+            View { center: [0., 0.02], ..view() },
+        )
+    };
+    let mut r = make(0.4);
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+    assert_eq!(r.gpu.wall_colors.len(), 4);
+    for (amount, count) in [(0.7, 4), (0., 2), (0.2, 4)] {
+        r.set_paint_property("a", "fill-extrusion-ambient-occlusion-wall-intensity", amount).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+        if amount == 0.7 {
+            assert_eq!(gpu.written, 0);
+        }
+        assert_eq!(r.gpu.wall_colors.len(), count);
+        let mut fresh = Gpu::default();
+        fresh.apply(&make(amount).gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.scene(), fresh.scene());
+    }
+}
+
+#[test]
+fn disabled_wall_ao_keeps_the_mesh_when_the_other_property_changes() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion","paint":{
+        "fill-extrusion-height":150, "fill-extrusion-ambient-occlusion-wall-radius":0,
+        "fill-extrusion-ambient-occlusion-wall-intensity":0.6}});
+    let features = [regular(1, view().center, 0.002, 4)];
+    let mut r = renderer(&features, std::slice::from_ref(&layer), view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    let held = building(&r);
+    for (key, value) in [("intensity", 0.8), ("intensity", 0.), ("radius", 10.), ("radius", 20.)] {
+        r.set_paint_property("houses", &format!("fill-extrusion-ambient-occlusion-wall-{key}"), value).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+        assert!(Rc::ptr_eq(&held, &building(&r)), "{key} {value}");
+        assert!(r.gpu.wall_colors.is_empty());
+        assert_eq!(gpu.written, 0);
+    }
+    // Re-enabling uses the last radius set while the effect was off.
+    r.set_paint_property("houses", "fill-extrusion-ambient-occlusion-wall-intensity", 0.8).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    let mut active = layer;
+    active["paint"]["fill-extrusion-ambient-occlusion-wall-radius"] = json!(20.);
+    active["paint"]["fill-extrusion-ambient-occlusion-wall-intensity"] = json!(0.8);
+    let mut fresh = Gpu::default();
+    fresh.apply(&renderer(&features, &[active], view()).gpu_frame_at_pitch(30.).unwrap());
+    assert!(building(&r).occluded.is_some());
+    assert_eq!(gpu.scene(), fresh.scene());
+}

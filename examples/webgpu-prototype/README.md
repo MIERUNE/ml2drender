@@ -138,13 +138,19 @@ The core retains the meshes of each visible building layer in a Mercator viewpor
 
 Sloped roofs convert meters to units of the tile at the latitude of the tile's middle, so that they do not depend on the view either. Shadows and ground AO use the scale at the center of the view, like heights. Orthographic tiles are projected on the CPU for each frame.
 
-Each layer contributes its own shadows and ground AO to a single mask. Taking the maximum across layers avoids darkening overlaps twice. While the effects remain enabled, shadow intensity, ground AO intensity and ground AO radius are uniforms. Turning them off can remove geometry. Wall AO affects the surface itself. In interactive views its intensity is a uniform too: each vertex carries a second color at full strength in a buffer of its own (four bytes), and the shader mixes the two. The radius, turning it on or off, and light bright enough to clip a channel rebuild the mesh.
+Each layer contributes its own shadows and ground AO to a single mask. Taking the maximum across layers avoids darkening overlaps twice. While the effects remain enabled, shadow intensity, ground AO intensity and ground AO radius are uniforms. Turning them off can remove geometry. Wall AO affects the surface itself. In interactive views the shader mixes the original color with a second color at full occlusion (four extra bytes per vertex row). Changing the intensity updates a uniform. Tile output and lights bright enough to clip a channel use baked colors. A zero radius or intensity disables wall AO. While it stays disabled, editing the other value reuses the mesh. Enabling or disabling it, or changing the active radius, rebuilds the mesh.
 
 Run `node --test --test-name-pattern='panning flat buildings|terrain block|terrain reuses|a turn with pitch|4x MSAA|two layers share|roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
 
 ### Cost of camera and scene changes
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
+
+#### Wall AO intensity
+
+Build the prototype Wasm here and at `f10ccde1`. Run `node compare-terrain.mjs /path/to/previous/examples/webgpu-prototype` for six camera poses, then repeat with `--wall` for eight intensity settings and with `--hill` for six terrain updates. Add `--dense` to each command for 1,024 buildings or `--json` for machine-readable results. Each run tests both one and four samples.
+
+In Chrome, 464,433 of 83,886,080 pixels changed by at most one level per channel. The ordered IDs matched at all 81,920 probes. The first frame uploaded 133,560 bytes of building data for 25 buildings and 2,877,360 bytes for 1,024 buildings, including the extra wall colors. Changing intensity between positive values uploaded no building data in either scene. These counts exclude uniforms and ground effects.
 
 #### Wall instances
 

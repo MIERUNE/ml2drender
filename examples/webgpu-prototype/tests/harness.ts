@@ -826,7 +826,10 @@ const tests = {
     ] };
     const layer = (id: string, height: number, color: string) => ({
       type: 'fill-extrusion', id, source: 's', filter: ['==', ['id'], 1],
-      paint: { 'fill-extrusion-height': height, 'fill-extrusion-color': color, 'fill-extrusion-opacity': 0.5 },
+      // Exercise both building pipelines in the shared depth prepass.
+      paint: { 'fill-extrusion-height': height, 'fill-extrusion-color': color, 'fill-extrusion-opacity': 0.5,
+        'fill-extrusion-ambient-occlusion-wall-radius': 20,
+        'fill-extrusion-ambient-occlusion-wall-intensity': id === 'high' ? 0.6 : 0 },
     });
     const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson', data } }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': '#000' } },

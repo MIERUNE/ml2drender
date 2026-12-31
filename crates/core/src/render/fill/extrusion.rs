@@ -160,9 +160,14 @@ pub(crate) fn gpu_extrusions<'p>(
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
     let light = light.geometry_light();
-    // Without occlusion no wall has a break, and a tiled view clips its triangles.
-    let mixed = !camera.tiled && wall_ao > 0. && wall_radius > 0. && light.mixes_wall_ao();
-    let baked_ao = if mixed { WallAo::Mixed } else { WallAo::Baked(wall_ao) };
+    // With no wall band, editing the other property leaves the mesh unchanged.
+    let (baked_ao, wall_radius) = if wall_ao == 0. || wall_radius == 0. {
+        (WallAo::Baked(0.), 0.)
+    } else if !camera.tiled && light.mixes_wall_ao() {
+        (WallAo::Mixed, wall_radius)
+    } else {
+        (WallAo::Baked(wall_ao), wall_radius)
+    };
     let contacts = ground_ao > 0. && ground_radius > 0.;
     let settings = Settings { light, gradient, wall_ao: baked_ao, wall_radius, contacts };
     // The frame tracks zoom, bearing and state. A bucket revision covers feature

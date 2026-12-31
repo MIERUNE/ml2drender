@@ -4,6 +4,9 @@ import { build, createServer } from 'vite';
 import { resolve } from 'node:path';
 
 if (!process.argv[2]) throw new Error('Pass the previous examples/webgpu-prototype directory as the first argument');
+const wall = process.argv.includes('--wall');
+const hill = process.argv.includes('--hill');
+if (wall && hill) throw new Error('Choose either --wall or --hill');
 const root = resolve(process.argv[2]);
 const baseline = resolve(root, 'public/ml2drender_wasm.wasm');
 const previous = await build({
@@ -29,7 +32,7 @@ try {
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
-  const results = await page.evaluate(async () => {
+  const results = await page.evaluate(async ({ wall, hill }) => {
     const { Core, loadCore } = await import('/src/core.ts');
     const { Executor } = await import('/src/executor.ts');
     const { style, landscape } = await import('/src/buildings.ts');
@@ -51,7 +54,7 @@ try {
       const n = new DataView(frame.bytes.buffer, frame.bytes.byteOffset).getUint32(0, true);
       const { draws, writes } = JSON.parse(new TextDecoder().decode(frame.bytes.subarray(4, 4 + n)));
       const uploaded = kind => writes.reduce((sum, w) =>
-        sum + (draws.some(d => d.mesh === w.mesh && d.kind === kind) ? w.length : 0), 0);
+        sum + (draws.some(d => d.kind === kind && (d.mesh === w.mesh || d.wall?.mesh === w.mesh)) ? w.length : 0), 0);
       const triangles = draws.find(d => d.grid)?.pieces.reduce((sum, [, count]) => sum + count / 3, 0);
       gpu.prepare(frame);
       gpu.present();
@@ -61,9 +64,21 @@ try {
       for (let y = 8; y < 512; y += 16) for (let x = 8; x < 512; x += 16) hits.push(gpu.hits(x, y).join());
       return { pixels, hits, time: performance.now() - start, triangles, buildings: uploaded('extrusion'), effects: uploaded('effects') };
     };
+    const poses = wall ? [0.75, 0.01, 0.3, 0.5, 0.99, 1, 0, 0.75].map(intensity => [42, 17, intensity])
+      : hill ? [60, 42, 43, 60, 61, 60].map(height => [42, 17, height])
+      : [[0,0], [25,0], [42,17], [45,90], [60,-37], [60,170]];
     for (const samples of [1, 4]) {
       for (const { gpu } of [before, after]) gpu.setSceneSamples(samples);
-      for (const [pitch, bearing] of [[0,0], [25,0], [42,17], [45,90], [60,-37], [60,170]]) {
+      for (const [pitch, bearing, value] of poses) {
+        if (wall) {
+          const edits = ['tower', 'blocks'].map(id => ({
+            type: 'paint', id, property: 'fill-extrusion-ambient-occlusion-wall-intensity', value,
+          }));
+          for (const { core } of [before, after]) core.edit(edits);
+        } else if (hill) {
+          const terrain = landscape(value);
+          for (const { core } of [before, after]) core.setTerrain(terrain);
+        }
         const camera = { ...view(), zoom: 16.6, pixelRatio: 2, pitch, bearing };
         const a = await sample(before, camera);
         const b = await sample(after, camera);
@@ -87,7 +102,7 @@ try {
             if (before.gpu.hits(u, v).join() !== after.gpu.hits(u, v).join()) adjacentHitDifferences++;
           }
         }
-        rows.push({ samples, pitch, bearing, changed, large, max,
+        rows.push({ samples, pitch, bearing, ...(wall ? { intensity: value } : hill ? { height: value } : {}), changed, large, max,
           triangles: b.triangles, buildings: [a.buildings,b.buildings].join(' → '),
           effects: [a.effects,b.effects].join(' → '),
           differentHits: differences.length, adjacentHitDifferences,
@@ -100,9 +115,10 @@ try {
       gpu.destroy();
     }
     return rows;
-  });
+  }, { wall, hill });
   if (errors.length) throw new Error(errors.join('\n'));
-  console.table(results);
+  if (process.argv.includes('--json')) console.log(JSON.stringify(results));
+  else console.table(results);
 } finally {
   await browser?.close();
   await server.close();
