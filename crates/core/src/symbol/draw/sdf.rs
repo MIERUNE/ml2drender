@@ -437,6 +437,7 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
     #[cfg(simd)]
     {
         use crate::render::v128::*;
+        const MAX_COL_BLOCKS: usize = 16;
         let s = params.simd.as_ref().unwrap();
         let cutoff_positive = params.cutoff255 > 0.0;
         let cutoff_u8 = s.cutoff_u8;
@@ -444,49 +445,75 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
         let du_f = du as f32;
         let step = f32x4_splat(du_f);
         let mut start = u_start as f32;
-        let first = sdf_advance4(&mut start, du_f);
+        let mut chunk_u = sdf_advance4(&mut start, du_f);
         let all_ones = u32x4_splat(u32::MAX);
         let layer_v = u32x4_splat(target.layer as u32);
-        for y in y0..y1 {
-            let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32 - 0.5;
-            let ty0 = ty.floor();
-            let fy_s = ty - ty0;
-            let fy = f32x4_splat(fy_s);
-            let yi = ((ty0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize;
-            let row0 = &g.bitmap[yi * stride..(yi + 1) * stride];
-            let row1 = &g.bitmap[(yi + 1) * stride..(yi + 2) * stride];
-            let row_base = y * w;
-            let p0 = row0.as_ptr();
-            let p1 = row1.as_ptr();
-            let mut u = first;
-            let mut x = x0;
-            while x < x1 && row_base + x + 4 <= target.px.len() {
-                let i = row_base + x;
-                let n = (x1 - x).min(4) as u32;
-                let mut keep = if n == 4 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
-                if target.cull {
-                    let occ = crate::render::x4::occlusion4(target, i);
-                    keep = v128_and(keep, u32x4_le(occ, layer_v));
+        let cull = target.cull;
+        let px_len = target.px.len();
+        let mut chunk_x0 = x0;
+        while chunk_x0 < x1 {
+            let chunk_x1 = (chunk_x0 + MAX_COL_BLOCKS * 4).min(x1);
+            let width_px = chunk_x1 - chunk_x0;
+            let num_blocks = width_px.div_ceil(4);
+            let full_blocks = width_px / 4;
+            let tail_rem = (width_px & 3) as u32;
+            let tail_keep = if tail_rem == 0 { all_ones } else { u32x4_lt(k.lanes, u32x4_splat(tail_rem)) };
+            let mut col_ix = [[0u32; 4]; MAX_COL_BLOCKS];
+            let mut col_fx = [k.zero; MAX_COL_BLOCKS];
+            let mut col_u0 = [0.0f32; MAX_COL_BLOCKS];
+            for b in 0..num_blocks {
+                col_u0[b] = f32x4_extract_lane::<0>(chunk_u);
+                let x0_f = f32x4_floor(chunk_u);
+                col_fx[b] = f32x4_sub(chunk_u, x0_f);
+                let xi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(x0_f, k.one)), max_x);
+                col_ix[b] = [
+                    u32x4_extract_lane::<0>(xi),
+                    u32x4_extract_lane::<1>(xi),
+                    u32x4_extract_lane::<2>(xi),
+                    u32x4_extract_lane::<3>(xi),
+                ];
+                // Advance each lane like the scalar loop. Four rounded additions
+                // preserve the sample positions without repacking lanes per block.
+                chunk_u = f32x4_add(f32x4_add(f32x4_add(f32x4_add(chunk_u, step), step), step), step);
+            }
+            for y in y0..y1 {
+                let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32 - 0.5;
+                let ty0 = ty.floor();
+                let yi = ((ty0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize;
+                // Rows `0..=1` and `bh+2..=bh+3` are zero-padded borders; skip when cutoff > 0.
+                if cutoff_positive && (yi == 0 || yi >= g.bh + 2) {
+                    continue;
                 }
-                if v128_any_true(keep) {
-                    let x0_f = f32x4_floor(u);
-                    let fx = f32x4_sub(u, x0_f);
-                    let xi = u32x4_min(u32x4_trunc_sat_f32x4(f32x4_add(x0_f, k.one)), max_x);
-                    // SAFETY: `row0.len() == row1.len() == stride == g.bw + 4` and `xi <= g.bw + 2`,
-                    // so `ix..ix + 2` is strictly in-bounds of both rows.
-                    let read = |ix: u32| unsafe {
-                        let ix = ix as usize;
-                        let a = (p0.add(ix) as *const u16).read_unaligned().to_le() as u32;
-                        let b = (p1.add(ix) as *const u16).read_unaligned().to_le() as u32;
+                let fy_s = ty - ty0;
+                let fy = f32x4_splat(fy_s);
+                let row0 = &g.bitmap[yi * stride..(yi + 1) * stride];
+                let row1 = &g.bitmap[(yi + 1) * stride..(yi + 2) * stride];
+                let row_base = y * w;
+                let p0 = row0.as_ptr();
+                let p1 = row1.as_ptr();
+                let row_blocks = (px_len.saturating_sub(row_base + chunk_x0) / 4).min(num_blocks);
+                for b in 0..row_blocks {
+                    let i = row_base + chunk_x0 + b * 4;
+                    let mut keep = if b < full_blocks { all_ones } else { tail_keep };
+                    if cull {
+                        let occ = crate::render::x4::occlusion4(target, i);
+                        keep = v128_and(keep, u32x4_le(occ, layer_v));
+                        if !v128_any_true(keep) {
+                            continue;
+                        }
+                    }
+                    let ix = col_ix[b];
+                    // SAFETY: `row0.len() == row1.len() == stride == g.bw + 4` and `ix[j] <= g.bw + 2`,
+                    // so `ix[j]..ix[j] + 2` is strictly in-bounds of both rows.
+                    let read = |idx: u32| unsafe {
+                        let idx = idx as usize;
+                        let a = (p0.add(idx) as *const u16).read_unaligned().to_le() as u32;
+                        let b = (p1.add(idx) as *const u16).read_unaligned().to_le() as u32;
                         a | (b << 16)
                     };
-                    let pixels = u32x4(
-                        read(u32x4_extract_lane::<0>(xi)),
-                        read(u32x4_extract_lane::<1>(xi)),
-                        read(u32x4_extract_lane::<2>(xi)),
-                        read(u32x4_extract_lane::<3>(xi)),
-                    );
+                    let pixels = u32x4(read(ix[0]), read(ix[1]), read(ix[2]), read(ix[3]));
                     if !cutoff_positive || v128_any_true(u8x16_sub_sat(pixels, cutoff_u8)) {
+                        let fx = col_fx[b];
                         let [b0, b1, b2, b3] = k.channels_raw::<4>(pixels);
                         let top_v = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
                         let bot_v = f32x4_add(b2, f32x4_mul(f32x4_sub(b3, b2), fx));
@@ -494,24 +521,23 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
                         shade_and_blend_sdf4::<MODE>(target, i, dist255, keep, params, s, k);
                     }
                 }
-                // Advance each lane like the scalar loop. Four rounded additions
-                // preserve the sample positions without repacking lanes per block.
-                u = f32x4_add(f32x4_add(f32x4_add(f32x4_add(u, step), step), step), step);
-                x += 4;
-            }
-            let mut tx = f32x4_extract_lane::<0>(u);
-            for x in x..x1 {
-                let position = tx;
-                tx += du_f;
-                let i = row_base + x;
-                if !target.visible(i) {
-                    continue;
-                }
-                let dist255 = sample_glyph_255_row(row0, row1, g.bw, position, fy_s);
-                if let Some(c) = params.shade_scalar::<MODE>(dist255) {
-                    target.blend(i, c);
+                if row_blocks < num_blocks {
+                    let mut tx = col_u0[row_blocks];
+                    for x in (chunk_x0 + row_blocks * 4)..chunk_x1 {
+                        let position = tx;
+                        tx += du_f;
+                        let i = row_base + x;
+                        if !target.visible(i) {
+                            continue;
+                        }
+                        let dist255 = sample_glyph_255_row(row0, row1, g.bw, position, fy_s);
+                        if let Some(c) = params.shade_scalar::<MODE>(dist255) {
+                            target.blend(i, c);
+                        }
+                    }
                 }
             }
+            chunk_x0 = chunk_x1;
         }
     }
     #[cfg(not(simd))]
@@ -520,8 +546,11 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
         for y in y0..y1 {
             let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32 - 0.5;
             let ty0 = ty.floor();
-            let fy = ty - ty0;
             let yi = ((ty0 as i32).clamp(-1, g.bh as i32 + 1) + 1) as usize;
+            if cutoff_positive && (yi == 0 || yi >= g.bh + 2) {
+                continue;
+            }
+            let fy = ty - ty0;
             let row0 = &g.bitmap[yi * stride..(yi + 1) * stride];
             let row1 = &g.bitmap[(yi + 1) * stride..(yi + 2) * stride];
             let row_base = y * w;
@@ -1172,5 +1201,65 @@ mod tests {
         let rounded = pts.map(|p| p.map(|v| js_round32(v * 32.) / 32.));
         assert!(!affine_glyph_quad(&rounded));
         assert!(!affine_glyph_quad(&rounded.map(|[x, y]| [y, x])));
+    }
+
+    #[test]
+    fn axis_aligned_glyph_precomputed_columns_match_last_row_tail_and_wide_quads() {
+        let (bw, bh) = (10usize, 12usize);
+        let stride = bw + 4;
+        let mut bitmap = vec![0u8; stride * (bh + 4)];
+        for y in 0..bh {
+            for x in 0..bw {
+                let dx = x as f32 - 4.5;
+                let dy = y as f32 - 5.5;
+                let d = (230.0 - (dx * dx + dy * dy).sqrt() * 28.0).clamp(0.0, 255.0);
+                bitmap[(y + 2) * stride + (x + 2)] = d as u8;
+            }
+        }
+        let g = Rc::new(Glyph { bitmap, bw, bh, metrics: Default::default(), double: false, reserved: false });
+        let tex = Tex::Glyph(Rc::clone(&g));
+        let rect = [0.0f32, 0.0, (bw + 2) as f32, (bh + 2) as f32];
+        let uv = [[rect[0], rect[1]], [rect[2], rect[1]], [rect[0], rect[3]], [rect[2], rect[3]]];
+        let paint = Paint {
+            fill: [0.1, 0.2, 0.3, 1.0],
+            halo: [0.95, 0.9, 0.85, 1.0],
+            opacity: 1.0,
+            halo_width: 1.25,
+            halo_blur: 0.25,
+        };
+        #[cfg(simd)]
+        let k = crate::render::x4::K::new();
+        for (plain, halo) in [(true, false), (false, true), (true, true)] {
+            let m = Mode { plain, halo, is_text: true, filter: Filter::Linear };
+            let params = SdfParams::new(&paint, 1.0, 0.105, 0.75, &m);
+            // Case 1: touches the final row and final 3 pixels of the target (forces scalar tail).
+            // Case 2: wider than 64 px (exercises wide fallback path).
+            for (w, h, pts) in [
+                (16usize, 16usize, [[1.25, 2.5], [15.75, 2.5], [1.25, 15.8], [15.75, 15.8]]),
+                (80usize, 24usize, [[2.25, 1.5], [74.75, 1.5], [2.25, 21.5], [74.75, 21.5]]),
+            ] {
+                let mut direct = Target::new(w, h);
+                draw_sdf_glyph_direct(
+                    &mut direct,
+                    &g,
+                    &pts,
+                    rect,
+                    &params,
+                    &m,
+                    #[cfg(simd)]
+                    &k,
+                );
+                let mut reference = Target::new(w, h);
+                draw_textured_quad(&mut reference, None, &m, &tex, &paint, &params, pts, uv);
+                for (px_i, (a, b)) in direct.px.iter().zip(&reference.px).enumerate() {
+                    for ch in 0..4 {
+                        assert!(
+                            a[ch].abs_diff(b[ch]) <= 1,
+                            "mode=({plain},{halo}) size=({w},{h}) px={px_i} ch={ch}: direct={a:?} ref={b:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
