@@ -238,12 +238,55 @@ pub fn draw_quad(
     // Standard unwarped tile quad (`warp == [0, 0, 1]`, `g == 1`): `ratio == 1.0` everywhere, so
     // interpolate 2 varyings `[u, v]` directly without per-pixel perspective division and draw as
     // a single convex quad.
-    if !q.subdivided && q.warp == [0.0, 0.0, 1.0] && fade_uv.is_none() {
+    if !q.subdivided && q.warp == [0.0, 0.0, 1.0] {
         let pts = [verts[0].0, verts[1].0, verts[2].0, verts[3].0];
         let uv2 = [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
         let (a, b) = ([1, 0, 2], [1, 2, 3]);
         let lambda = mip_lambda(a.map(|i| verts[i].0), a.map(|i| verts[i].1), tw as f64, th as f64);
         let level = tex.level(params.mag, Filter::Linear, lambda);
+        if let Some((f, scale, ox, oy, ptw, pth)) = fade_uv {
+            let parent_lambda = mip_lambda(a.map(|i| verts[i].0), a.map(|i| verts[i].1), ptw, pth);
+            let parent_level = f.tex.level(params.mag, Filter::Linear, parent_lambda);
+            let mut shade = |t: &[f32; 2]| {
+                let child_texel = Texture::sample_level(level.0, level.1, t[0], t[1]);
+                let pu = (ox + t[0] as f64 * scale) as f32;
+                let pv = (oy + t[1] as f64 * scale) as f32;
+                let parent_texel = Texture::sample_level(parent_level.0, parent_level.1, pu, pv);
+                Some(params.shade(f.mix(parent_texel, child_texel), neutral))
+            };
+            #[cfg(simd)]
+            {
+                let shade4 = simd::Shade::new(params, neutral);
+                let fade4 = simd::Fade::new(ox as f32, oy as f32, scale as f32, f.t);
+                let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv2[i]));
+                let mut run4 = |t: &[crate::render::v128::v128; 2], k: &super::x4::K| {
+                    let c = shade4.shade_fade_uv(level, parent_level, t[0], t[1], &fade4, k);
+                    super::x4::Shaded { draw: k.all_ones, c, uniform: None }
+                };
+                if let Some(q) = raster::convex_quad(a, b, &pts) {
+                    if let Some(quad) = raster::QuadSetup::new(target.clip, q, tri(a), tri(b)) {
+                        let k = super::x4::K::new();
+                        quad.setup.runs(|y, x0, x1| {
+                            let (cut, l, r) = quad.row(y, x0, x1);
+                            super::x4::row_pub(target, mask, &k, y, x0, x1, cut, l, r, &mut shade, &mut run4);
+                        });
+                    }
+                } else {
+                    for t in [a, b] {
+                        let (p, v) = tri(t);
+                        super::x4::triangle(target, mask, p, v, &mut shade, &mut run4);
+                    }
+                }
+                return;
+            }
+            #[cfg(not(simd))]
+            {
+                for t in [a, b] {
+                    raster::triangle(target, mask, t.map(|i| pts[i]), t.map(|i| uv2[i]), &mut shade);
+                }
+                return;
+            }
+        }
         let opaque = neutral && tex.is_opaque();
         if opaque
             && params.opacity == 1.0
@@ -341,16 +384,26 @@ pub fn draw_quad(
                 let lambda = mip_lambda(p, v, tw as f64, th as f64);
                 if let Some((f, scale, ox, oy, ptw, pth)) = fade_uv {
                     let parent_lambda = mip_lambda(p, v, ptw, pth);
+                    let level = tex.level(params.mag, Filter::Linear, lambda);
+                    let parent_level = f.tex.level(params.mag, Filter::Linear, parent_lambda);
                     let mut shade = |t: &[f32; 3]| {
                         let u = t[0] / t[2];
                         let vv = t[1] / t[2];
-                        let child_texel = tex.sample(u, vv, params.mag, Filter::Linear, lambda);
+                        let child_texel = Texture::sample_level(level.0, level.1, u, vv);
                         let pu = (ox + u as f64 * scale) as f32;
                         let pv = (oy + vv as f64 * scale) as f32;
-                        let parent_texel = f.tex.sample(pu, pv, params.mag, Filter::Linear, parent_lambda);
+                        let parent_texel = Texture::sample_level(parent_level.0, parent_level.1, pu, pv);
                         let mixed = f.mix(parent_texel, child_texel);
                         Some(params.shade(mixed, neutral))
                     };
+                    #[cfg(simd)]
+                    {
+                        let fade4 = simd::Fade::new(ox as f32, oy as f32, scale as f32, f.t);
+                        super::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| {
+                            shade4.shade_fade(level, parent_level, t, &fade4, k)
+                        });
+                    }
+                    #[cfg(not(simd))]
                     raster::triangle(target, mask, p, v, &mut shade);
                     continue;
                 }
@@ -379,6 +432,22 @@ mod simd {
     use super::RasterParams;
     use crate::image::{Filter, Level};
     use crate::render::v128::*;
+
+    /// `ParentFade` coordinates and crossfade weight as vectors.
+    pub struct Fade {
+        ox: v128,
+        oy: v128,
+        scale: v128,
+        t: v128,
+        inv_t: v128,
+    }
+
+    impl Fade {
+        pub fn new(ox: f32, oy: f32, scale: f32, t: f32) -> Fade {
+            let f = |x: f32| f32x4_splat(hoist(x));
+            Fade { ox: f(ox), oy: f(oy), scale: f(scale), t: f(t), inv_t: f(1.0 - t) }
+        }
+    }
 
     /// `RasterParams` as vectors.
     pub struct Shade {
@@ -419,6 +488,20 @@ mod simd {
             x4::Shaded { draw: u32x4_splat(u32::MAX), c, uniform: None }
         }
 
+        /// Child and parent texture levels sampled at perspective varyings `t`, crossfaded, and shaded.
+        #[inline]
+        pub fn shade_fade(
+            &self,
+            child: (&Level, Filter),
+            parent: (&Level, Filter),
+            t: &[v128; 3],
+            fade: &Fade,
+            k: &x4::K,
+        ) -> x4::Shaded {
+            let c = self.shade_fade_uv(child, parent, f32x4_div(t[0], t[2]), f32x4_div(t[1], t[2]), fade, k);
+            x4::Shaded { draw: u32x4_splat(u32::MAX), c, uniform: None }
+        }
+
         /// Fast path for neutral color adjustments on an opaque texture (`alpha == 255` everywhere):
         /// samples only RGB channels and skips alpha unpacking, interpolation, and division.
         #[inline]
@@ -428,10 +511,36 @@ mod simd {
             [channel(rgb[0]), channel(rgb[1]), channel(rgb[2]), self.opacity]
         }
 
+        /// Child and parent texture levels sampled at `(u, v)`, crossfaded with `fade`, and shaded.
+        #[inline]
+        pub fn shade_fade_uv(
+            &self,
+            child: (&Level, Filter),
+            parent: (&Level, Filter),
+            u: v128,
+            v: v128,
+            fade: &Fade,
+            k: &x4::K,
+        ) -> [v128; 4] {
+            let child_texel = x4::sample(child, u, v, k);
+            let pu = f32x4_add(fade.ox, f32x4_mul(u, fade.scale));
+            let pv = f32x4_add(fade.oy, f32x4_mul(v, fade.scale));
+            let parent_texel = x4::sample(parent, pu, pv, k);
+            let mixed: [v128; 4] = std::array::from_fn(|i| {
+                f32x4_add(f32x4_mul(parent_texel[i], fade.inv_t), f32x4_mul(child_texel[i], fade.t))
+            });
+            self.shade_texel(mixed, k)
+        }
+
         /// The texture `level` sampled at normalized coordinates `(u, v)` and shaded.
         #[inline]
         pub fn shade_uv(&self, level: (&Level, Filter), u: v128, v: v128, k: &x4::K) -> [v128; 4] {
             let texel = x4::sample(level, u, v, k);
+            self.shade_texel(texel, k)
+        }
+
+        #[inline]
+        fn shade_texel(&self, texel: [v128; 4], k: &x4::K) -> [v128; 4] {
             let a = texel[3];
             if self.neutral && i32x4_all_true(f32x4_eq(a, k.one)) {
                 let channel = |v| f32x4_mul(f32x4_add(f32x4_sub(v, self.half), self.half), self.opacity);
@@ -2337,6 +2446,86 @@ mod tests {
                         xi >= 0 && xi < dim as i32 - 1,
                         "out of bounds xi={xi} at dim={dim} x={x} tx={tx} range=({b0},{b1})"
                     );
+                }
+            }
+        }
+    }
+
+    #[cfg(simd)]
+    #[test]
+    fn parent_fade_simd_matches_scalar() {
+        use crate::render::v128::*;
+        let mk_tex = |seed: u8| {
+            let mut px = Vec::with_capacity(8 * 8);
+            for y in 0..8u8 {
+                for x in 0..8u8 {
+                    let a = 120u8.saturating_add((x.wrapping_mul(17) ^ y.wrapping_mul(31) ^ seed) % 136);
+                    let r = ((x.wrapping_mul(29).wrapping_add(seed) as u16) * a as u16 / 255) as u8;
+                    let g = ((y.wrapping_mul(37).wrapping_add(seed) as u16) * a as u16 / 255) as u8;
+                    let b = (((x ^ y).wrapping_mul(41).wrapping_add(seed) as u16) * a as u16 / 255) as u8;
+                    px.push([r, g, b, a]);
+                }
+            }
+            Texture::from_premultiplied(8, 8, px, false)
+        };
+        let child_tex = mk_tex(13);
+        let parent_tex = std::rc::Rc::new(mk_tex(97));
+        let k = crate::render::x4::K::new();
+        let params_list = [
+            RasterParams::default_paint(),
+            RasterParams {
+                opacity: 0.72,
+                brightness_low: 0.1,
+                brightness_high: 0.85,
+                saturation: 0.35,
+                contrast: 1.25,
+                spin: [0.8, 0.15, 0.05],
+                mag: Filter::Linear,
+                fade_duration: 300.0,
+            },
+        ];
+        for params in &params_list {
+            let neutral = params.neutral_color();
+            let shade4 = simd::Shade::new(params, neutral);
+            for t in [0.0f32, 0.25, 0.63, 0.99] {
+                let fade =
+                    ParentFade { tex: std::rc::Rc::clone(&parent_tex), parent_id: TileId { z: 2, x: 1, y: 1 }, t };
+                let [scale, ox, oy] = fade.part(&TileId { z: 4, x: 5, y: 6 }).unwrap();
+                let fade4 = simd::Fade::new(ox as f32, oy as f32, scale as f32, t);
+                let us = [0.05f32, 0.31, 0.67, 0.94];
+                let vs = [0.12f32, 0.44, 0.78, 0.89];
+                let child_lvl = child_tex.level(params.mag, Filter::Linear, 0.0);
+                let parent_lvl = parent_tex.level(params.mag, Filter::Linear, 0.0);
+                let out = shade4.shade_fade_uv(
+                    child_lvl,
+                    parent_lvl,
+                    f32x4(us[0], us[1], us[2], us[3]),
+                    f32x4(vs[0], vs[1], vs[2], vs[3]),
+                    &fade4,
+                    &k,
+                );
+                let got: [[f32; 4]; 4] = std::array::from_fn(|c| {
+                    [
+                        f32x4_extract_lane::<0>(out[c]),
+                        f32x4_extract_lane::<1>(out[c]),
+                        f32x4_extract_lane::<2>(out[c]),
+                        f32x4_extract_lane::<3>(out[c]),
+                    ]
+                });
+                for lane in 0..4 {
+                    let ct = Texture::sample_level(child_lvl.0, child_lvl.1, us[lane], vs[lane]);
+                    let pu = (ox + us[lane] as f64 * scale) as f32;
+                    let pv = (oy + vs[lane] as f64 * scale) as f32;
+                    let pt = Texture::sample_level(parent_lvl.0, parent_lvl.1, pu, pv);
+                    let expected = params.shade(fade.mix(pt, ct), neutral);
+                    for c in 0..4 {
+                        assert!(
+                            (got[c][lane] - expected[c]).abs() < 1e-5,
+                            "neutral={neutral} t={t} lane={lane} c={c}: got={} expected={}",
+                            got[c][lane],
+                            expected[c]
+                        );
+                    }
                 }
             }
         }
