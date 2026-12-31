@@ -6,7 +6,6 @@ use serde_json::Value as J;
 
 use crate::expression::analysis::PropertyKeys;
 use crate::expression::source::{PromoteId, Source as VmSource};
-use crate::expression::style::LayerType;
 use crate::hash::HashMap;
 use crate::source::{CompiledSource, LayerRequirements, SourceKind, promoted_key};
 #[cfg(feature = "font-faces")]
@@ -150,11 +149,7 @@ impl CompiledStyle {
         }
         for ((id, name), (promote, layers)) in consumers {
             if let Some(src) = sources.get_mut(id) {
-                let max_zoom = layers
-                    .iter()
-                    .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
-                    .map(|l| l.max_zoom())
-                    .fold(f64::NEG_INFINITY, f64::max);
+                let max_zoom = layers.iter().map(|l| l.max_zoom()).fold(f64::NEG_INFINITY, f64::max);
                 let queryable = layers.iter().any(|l| query::supports_layer(l.layer_type()));
                 let mut keys = PropertyKeys::for_layers(layers);
                 if let Some(filter) = style.source_filters.get(id) {

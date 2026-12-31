@@ -187,7 +187,7 @@ fn overzoom_keeps_shared_layers_and_exports() {
             "version":8, "sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1,"tileSize":tile_size}},
             "layers":[
                 {"id":"low","type":"fill","source":"s","source-layer":"land","maxzoom":1.5},
-                {"id":"3d","type":"fill-extrusion","source":"s","source-layer":"land"},
+                {"id":"3d","type":"fill-extrusion","source":"s","source-layer":"buildings"},
                 {"id":"road","type":"line","source":"s","source-layer":"roads","maxzoom":1.5},
                 {"id":"labels","type":"symbol","source":"s","source-layer":"roads","minzoom":1.5}
             ]
@@ -195,7 +195,8 @@ fn overzoom_keeps_shared_layers_and_exports() {
         let mut r = Renderer::new(&style.to_string(), View::tile(2, 1, 1, tile_size)).unwrap();
         let src = r.sources.get_mut("s").unwrap();
         src.set_all_layers(export);
-        let data = ["land", "roads"].map(|name| mvt::Layer { name: name.into(), extent: 4096, features: vec![] });
+        let data =
+            ["land", "roads", "buildings"].map(|name| mvt::Layer { name: name.into(), extent: 4096, features: vec![] });
         src.tiled_mut()
             .unwrap()
             .tiles
@@ -219,9 +220,11 @@ fn overzoom_keeps_shared_layers_and_exports() {
         assert_eq!(initialized(), names.len());
         names
     };
-    assert_eq!(layers(512, false), ["roads"]);
-    assert_eq!(layers(256, false), ["land", "roads"]);
-    assert_eq!(layers(512, true), ["land", "roads"]);
+    // At z2 only the low-zoom land fill expires. Labels still need roads, and
+    // buildings are consumed exclusively by the orthographic extrusion layer.
+    assert_eq!(layers(512, false), ["roads", "buildings"]);
+    assert_eq!(layers(256, false), ["land", "roads", "buildings"]);
+    assert_eq!(layers(512, true), ["land", "roads", "buildings"]);
 }
 
 #[test]
@@ -482,6 +485,22 @@ fn tile_ratio_routes_late_responses_to_the_requested_density() {
     fixed.provide("/t", Some(&[]));
     fixed.set_view(View { pixel_ratio: 2., ..view });
     assert!(fixed.needs().is_empty());
+}
+
+#[test]
+fn extrusion_only_attribution_follows_supported_views() {
+    let mut style = serde_json::json!({
+        "version": 8,
+        "sources": {"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"attribution":"Survey"}},
+        "layers": [{"id":"roofs","type":"fill-extrusion","source":"s","source-layer":"buildings",
+            "paint":{"fill-extrusion-height":15}}]
+    });
+    let view = View::tile(2, 1, 1, 512);
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    assert_eq!(r.attributions(), [Attribution { source: "s", html: "Survey" }]);
+    style["projection"] = serde_json::json!({"type":"globe"});
+    r.set_style(&style.to_string()).unwrap();
+    assert!(r.attributions().is_empty());
 }
 
 #[test]

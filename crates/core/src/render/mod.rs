@@ -8,6 +8,7 @@ mod coordinates;
 pub mod dem;
 mod densify;
 mod direct;
+pub mod extrusion;
 mod fill;
 pub mod heatmap;
 #[cfg(all(simd, not(target_arch = "wasm32")))]
@@ -51,6 +52,7 @@ pub(crate) use densify::{BEND_PX, Cubic, EDGE_STEPS, SmoothGrids, densify_grid_b
 use densify::{CUBIC_HALF, CUBIC_PX, CheckedEdges, OrthoBend, OrthoChords, SMOOTH_GRID, densify_into, mid, subdivide};
 pub use densify::{Granularity, Split, densify};
 use densify::{PROJECTED_SEGMENT, SMOOTH_BUFFER, UNPROJECTED};
+pub use extrusion::draw_fill_extrusion;
 pub use fill::draw_fill;
 use fill::query_fill;
 #[cfg(test)]
@@ -188,6 +190,7 @@ pub struct Ctx<'a> {
     #[cfg(feature = "font-faces")]
     pub script_check: &'a (dyn Fn(&str) -> bool + Sync),
     pub images: &'a crate::sprite::ImageMap,
+    pub(crate) light: Option<&'a ex::style::RootProperties<ex::style::Light>>,
     global_state: Option<&'a ex::GlobalState>,
     pub(crate) source_state: Option<ex::GlobalState>,
     feature_states: Option<&'a FeatureStates>,
@@ -231,6 +234,7 @@ impl<'a> Ctx<'a> {
             #[cfg(feature = "label-reports")]
             keep_label_text: false,
             images,
+            light: None,
             #[cfg(feature = "font-faces")]
             script_check: &crate::symbol::is_supported_script,
             global_state: None,

@@ -1,0 +1,1901 @@
+//! Orthographic (`pitch = 0`) 2.5D `fill-extrusion` renderer for tile mode and flat views.
+//!
+//! Draws extruded building roofs into a per-layer height buffer (`height`, sloped `z(x, y)` for
+//! `fill-extrusion-roof-*` shapes, and `base`), evaluates 2D ground ambient occlusion via an exact
+//! Euclidean distance transform, sweeps directional shadows (`light.shadow-intensity`)
+//! along the sun vector (including detached shadows for elevated `fill-extrusion-base > 0` spans),
+//! and composites once with `fill-extrusion-opacity`.
+
+use super::{BucketPaths, Ctx, GeomType, Granularity, Layer, Target, TileFeatures, classify_paths, num, raster};
+use crate::expression::Value;
+use crate::expression::style::{Layout, Light, Paint, RootProperties};
+use crate::tile::mercator_lat;
+
+const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.685_578_49;
+const MAX_PAD_PX: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct LightParams {
+    /// Unit direction pointing TOWARD the light in screen space (`x` right, `y` down, `z` up).
+    dir: [f32; 3],
+    /// Unit shadow travel direction in screen XY (away from light).
+    shadow_xy: [f64; 2],
+    /// `tan(polar)`: shadow length in pixels per pixel of vertical height.
+    tan_polar: f64,
+    /// Directional sunlight RGB in `[0, 1]`.
+    color: [f32; 3],
+    /// Directional sunlight intensity in `[0, 1]`.
+    intensity: f32,
+    /// Shadow intensity in `[0, 1]`.
+    shadow_intensity: f32,
+    /// Ambient light RGB (`ambient_color * ambient_intensity`) when explicitly specified.
+    explicit_ambient: Option<[f32; 3]>,
+    /// Ambient share of total horizontal ground illumination (`amb / (amb + dir)`), attenuated by Ground AO.
+    ground_amb_share: [f32; 3],
+    /// Direct share of total horizontal ground illumination (`dir / (amb + dir)`), attenuated by shadow.
+    ground_dir_share: [f32; 3],
+}
+
+impl LightParams {
+    fn eval(light: Option<&RootProperties<Light>>, ctx: &Ctx) -> Self {
+        let env = ctx.eval_environment(ctx.transform.zoom);
+        let eval_prop = |k: Light| light.and_then(|l| l.evaluate(k, &env));
+        let anchor_map = eval_prop(Light::Anchor).as_ref().and_then(Value::as_str) == Some("map");
+        let [azimuth_deg, polar_deg] = match eval_prop(Light::Position) {
+            Some(Value::NumberArray(p)) if p.len() == 3 => [p[1], p[2]],
+            Some(Value::Array(p)) if p.len() == 3 => [p[1].as_f64().unwrap_or(210.0), p[2].as_f64().unwrap_or(30.0)],
+            _ => [210.0, 30.0],
+        };
+        let color = eval_prop(Light::Color).and_then(|v| rgb_of(&v)).unwrap_or([1.0, 1.0, 1.0]);
+        let intensity = eval_prop(Light::Intensity).map_or(0.5, |v| num(&v).clamp(0.0, 1.0) as f32);
+        let shadow_intensity = eval_prop(Light::ShadowIntensity).map_or(0.0, |v| num(&v).clamp(0.0, 1.0) as f32);
+        let explicit_ambient_color = light
+            .is_some_and(|l| l.get(Light::AmbientColor).is_some())
+            .then(|| eval_prop(Light::AmbientColor).and_then(|v| rgb_of(&v)))
+            .flatten();
+        let explicit_ambient_intensity = light
+            .is_some_and(|l| l.get(Light::AmbientIntensity).is_some())
+            .then(|| eval_prop(Light::AmbientIntensity).map(|v| num(&v).clamp(0.0, 1.0) as f32))
+            .flatten();
+
+        // In MapLibre Style Spec, azimuth 0° is top of viewport (or due north when anchor == "map"),
+        // proceeding clockwise. Screen Y points down, so azimuth 0° corresponds to (0, -1).
+        let alpha_deg = if anchor_map { azimuth_deg - ctx.transform.bearing_deg } else { azimuth_deg };
+        let alpha = alpha_deg.to_radians();
+        let polar = polar_deg.clamp(0.0, 88.0).to_radians();
+        let (sa, ca) = alpha.sin_cos();
+        let (sp, cp) = polar.sin_cos();
+
+        // Either ambient property enables separate ambient and direct lighting.
+        let explicit_ambient = if explicit_ambient_color.is_some() || explicit_ambient_intensity.is_some() {
+            let ac = explicit_ambient_color.unwrap_or([1.0, 1.0, 1.0]);
+            let ai = explicit_ambient_intensity.unwrap_or(1.0 - intensity);
+            Some([ac[0] * ai, ac[1] * ai, ac[2] * ai])
+        } else {
+            None
+        };
+
+        // Separate horizontal ground irradiance into ambient (occluded by Ground AO) and direct
+        // sunlight (occluded by directional shadow):
+        //   factor[c] = (amb[c] * ao + dir[c] * (1 - shadow * shadow_intensity)) / (amb[c] + dir[c])
+        // Avoids darkening sunlit direct light with AO or double-multiplying AO over shadows.
+        let direct_scalar = intensity * cp as f32;
+        let implicit_amb_i = 1.0 - intensity;
+        let mut ground_amb_share = [0.0f32; 3];
+        let mut ground_dir_share = [0.0f32; 3];
+        for c in 0..3 {
+            let amb = explicit_ambient.map_or(color[c] * implicit_amb_i, |a| a[c]);
+            let dir = color[c] * direct_scalar;
+            let total = (amb + dir).max(1e-5);
+            ground_amb_share[c] = amb / total;
+            ground_dir_share[c] = dir / total;
+        }
+
+        Self {
+            dir: [(sa * sp) as f32, (-ca * sp) as f32, cp as f32],
+            shadow_xy: [-sa, ca],
+            tan_polar: polar.tan(),
+            color,
+            intensity,
+            shadow_intensity,
+            explicit_ambient,
+            ground_amb_share,
+            ground_dir_share,
+        }
+    }
+
+    /// Shade a surface with unit normal `n` and shadow occlusion `shadow` in `[0, 1]`.
+    #[inline]
+    fn shade_roof(&self, base_rgb: [u8; 3], n: [f32; 3], shadow: f32) -> [u8; 3] {
+        let base = base_rgb.map(|v| f32::from(v) / 255.0);
+        let luminance = 0.2126 * base[0] + 0.7152 * base[1] + 0.0722 * base[2];
+        let peak = (1.0 - luminance + self.intensity).max(1.0);
+        let low = 1.0 - self.intensity;
+        let ndotl = (n[0] * self.dir[0] + n[1] * self.dir[1] + n[2] * self.dir[2]).max(0.0);
+        let facing = ndotl * (1.0 - shadow * self.shadow_intensity);
+        let direct = (peak - low) * facing;
+        let mut out = [0u8; 3];
+        if let Some(amb) = self.explicit_ambient {
+            for c in 0..3 {
+                let lighting = amb[c] + direct * self.color[c];
+                let v = ((base[c] + 0.03) * lighting).clamp(0.0, 1.0);
+                out[c] = (v * 255.0).round() as u8;
+            }
+        } else {
+            let implicit_light = low + direct;
+            for c in 0..3 {
+                let minimum = 0.3 * (1.0 - self.color[c]);
+                let v = ((base[c] + 0.03) * implicit_light * self.color[c]).clamp(minimum, 1.0);
+                out[c] = (v * 255.0).round() as u8;
+            }
+        }
+        out
+    }
+
+    /// Light multiplier for ground pixels: Ground AO attenuates only ambient light while
+    /// directional shadow attenuates only direct sunlight.
+    #[inline]
+    fn ground_factor(&self, shadow: f32, ao: f32) -> [f32; 3] {
+        let sun_vis = 1.0 - shadow.clamp(0.0, 1.0) * self.shadow_intensity;
+        [
+            (self.ground_amb_share[0] * ao + self.ground_dir_share[0] * sun_vis).clamp(0.0, 1.0),
+            (self.ground_amb_share[1] * ao + self.ground_dir_share[1] * sun_vis).clamp(0.0, 1.0),
+            (self.ground_amb_share[2] * ao + self.ground_dir_share[2] * sun_vis).clamp(0.0, 1.0),
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoofShape {
+    Flat,
+    Skillion,
+    Gabled,
+    Saltbox,
+    Round,
+    Hipped,
+    Pyramidal,
+    Dome,
+}
+
+impl RoofShape {
+    fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("skillion") => Self::Skillion,
+            Some("gabled" | "gambrel") => Self::Gabled,
+            Some("saltbox") => Self::Saltbox,
+            Some("round") => Self::Round,
+            Some("hipped" | "half_hipped" | "mansard") => Self::Hipped,
+            Some("pyramidal") => Self::Pyramidal,
+            Some("dome") => Self::Dome,
+            _ => Self::Flat,
+        }
+    }
+
+    fn uses_radial_wedges(self) -> bool {
+        matches!(self, Self::Pyramidal | Self::Dome)
+    }
+}
+
+/// One star-shaped radial wedge `(center, v0, v1)` from a footprint's centroid to one outer edge.
+/// For any point `p` inside the wedge, writing `p - center = a*(v0 - c) + b*(v1 - c)` yields the
+/// exact radial fraction `t = a + b` in `[0, 1]` and constant gradient `grad_t = (dt/dx, dt/dy)`.
+#[derive(Clone, Copy)]
+struct RadialWedge {
+    /// Edge vector `e0 = v0 - center`.
+    e0: [f64; 2],
+    /// Edge vector `e1 = v1 - center`.
+    e1: [f64; 2],
+    /// `1 / cross(e0, e1)` (positive when oriented CCW in y-down screen coordinates).
+    inv_det: f64,
+    /// Constant gradient `(dt/dx, dt/dy)` in pixel units inside this wedge.
+    grad_t: [f64; 2],
+}
+
+struct RadialFootprint {
+    center: [f64; 2],
+    wedges: Vec<RadialWedge>,
+}
+
+impl RadialFootprint {
+    /// Build a radial decomposition around the area-weighted centroid of `outer` if every edge
+    /// faces strictly outward from the centroid (i.e. star-shaped with respect to the centroid).
+    fn from_ring(outer: &[[f64; 2]]) -> Option<Self> {
+        let mut m = outer.len();
+        if m >= 2 && (outer[0][0] - outer[m - 1][0]).abs() < 1e-9 && (outer[0][1] - outer[m - 1][1]).abs() < 1e-9 {
+            m -= 1;
+        }
+        if m < 3 {
+            return None;
+        }
+        let ring = &outer[..m];
+
+        // Area-weighted polygon centroid (exact for regular/irregular convex rings).
+        let mut area2 = 0.0;
+        let mut cx = 0.0;
+        let mut cy = 0.0;
+        for i in 0..m {
+            let p = ring[i];
+            let q = ring[(i + 1) % m];
+            let cross = p[0] * q[1] - q[0] * p[1];
+            area2 += cross;
+            cx += (p[0] + q[0]) * cross;
+            cy += (p[1] + q[1]) * cross;
+        }
+        if area2.abs() < 1e-6 {
+            return None;
+        }
+        let center = [cx / (3.0 * area2), cy / (3.0 * area2)];
+        let ccw = area2 > 0.0;
+
+        let mut wedges = Vec::with_capacity(m);
+        for i in 0..m {
+            let (v0, v1) = if ccw { (ring[i], ring[(i + 1) % m]) } else { (ring[(i + 1) % m], ring[i]) };
+            let e0 = [v0[0] - center[0], v0[1] - center[1]];
+            let e1 = [v1[0] - center[0], v1[1] - center[1]];
+            let det = e0[0] * e1[1] - e0[1] * e1[0];
+            if det <= 1e-6 {
+                // Non-star-shaped edge relative to centroid; fall back to OBB frame.
+                return None;
+            }
+            let inv_det = 1.0 / det;
+            // For p - c = [rx, ry]:
+            //   a = (rx * e1.y - ry * e1.x) / det
+            //   b = (e0.x * ry - e0.y * rx) / det
+            //   t = a + b = (rx * (e1.y - e0.y) + ry * (e0.x - e1.x)) / det
+            let grad_t = [(e1[1] - e0[1]) * inv_det, (e0[0] - e1[0]) * inv_det];
+            wedges.push(RadialWedge { e0, e1, inv_det, grad_t });
+        }
+        Some(Self { center, wedges })
+    }
+
+    /// Return `(t, grad_t)` for point `p` inside the star-shaped footprint.
+    #[inline]
+    fn eval(&self, p: [f64; 2]) -> Option<(f64, [f64; 2])> {
+        let rx = p[0] - self.center[0];
+        let ry = p[1] - self.center[1];
+        for w in &self.wedges {
+            let a = (rx * w.e1[1] - ry * w.e1[0]) * w.inv_det;
+            if a < -1e-6 {
+                continue;
+            }
+            let b = (w.e0[0] * ry - w.e0[1] * rx) * w.inv_det;
+            if b < -1e-6 {
+                continue;
+            }
+            let t = (a + b).clamp(0.0, 1.0);
+            return Some((t, w.grad_t));
+        }
+        None
+    }
+}
+
+struct FeatureShape {
+    triangles: Vec<[[f64; 2]; 3]>,
+    height: f32,
+    base: f32,
+    eaves: f32,
+    color: [u8; 3],
+    roof_shape: RoofShape,
+    /// Oriented bounding box frame `(center, axis_u, axis_v, half_u, half_v)` for pitched roofs.
+    frame: RoofFrame,
+    /// Exact radial wedge decomposition of the outer footprint for `pyramidal` and `dome`.
+    radial: Option<RadialFootprint>,
+}
+
+#[derive(Clone, Copy)]
+struct RoofFrame {
+    center: [f64; 2],
+    /// Unit descent axis (perpendicular to ridge for gabled/round/saltbox).
+    u: [f64; 2],
+    /// Unit ridge axis.
+    v: [f64; 2],
+    half_u: f64,
+    half_v: f64,
+}
+
+impl RoofFrame {
+    fn compute(pts: &[[f64; 2]], explicit_dir: Option<f64>) -> Self {
+        let m = pts.len();
+        if m == 0 {
+            return Self { center: [0.0; 2], u: [1.0, 0.0], v: [0.0, 1.0], half_u: 1.0, half_v: 1.0 };
+        }
+        let u = if let Some(rad) = explicit_dir {
+            // Azimuth clockwise from north -> screen (sin, -cos)
+            [rad.sin(), -rad.cos()]
+        } else {
+            // Infer ridge from the longest polygon edge (including closing edge), so slope axis `u`
+            // is perpendicular to it.
+            let mut best_len2 = 0.0;
+            let mut best_v = [1.0, 0.0];
+            for i in 0..m {
+                let p0 = pts[i];
+                let p1 = pts[(i + 1) % m];
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let len2 = dx * dx + dy * dy;
+                if len2 > best_len2 {
+                    best_len2 = len2;
+                    let len = len2.sqrt();
+                    best_v = [dx / len, dy / len];
+                }
+            }
+            [-best_v[1], best_v[0]]
+        };
+        let v = [-u[1], u[0]];
+        let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &p in pts {
+            let pu = p[0] * u[0] + p[1] * u[1];
+            let pv = p[0] * v[0] + p[1] * v[1];
+            min_u = min_u.min(pu);
+            max_u = max_u.max(pu);
+            min_v = min_v.min(pv);
+            max_v = max_v.max(pv);
+        }
+        let cu = 0.5 * (min_u + max_u);
+        let cv = 0.5 * (min_v + max_v);
+        let center = [u[0] * cu + v[0] * cv, u[1] * cu + v[1] * cv];
+        let half_u = (0.5 * (max_u - min_u)).max(1e-3);
+        let half_v = (0.5 * (max_v - min_v)).max(1e-3);
+        Self { center, u, v, half_u, half_v }
+    }
+}
+
+fn rgb_of(v: &Value) -> Option<[f32; 3]> {
+    v.as_color()?;
+    let [r, g, b, a] = super::color(v, 1.0);
+    let a = if a > 0.0 { a } else { 1.0 };
+    Some([(r / a).clamp(0.0, 1.0), (g / a).clamp(0.0, 1.0), (b / a).clamp(0.0, 1.0)])
+}
+
+fn rgb_u8_of(v: &Value, default: [u8; 3]) -> [u8; 3] {
+    match rgb_of(v) {
+        Some([r, g, b]) => [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8],
+        None => default,
+    }
+}
+
+/// Meters per physical pixel at the viewport center.
+fn meters_per_pixel(ctx: &Ctx) -> f64 {
+    let t = ctx.transform;
+    let lat_deg = mercator_lat(t.center[1] / t.world_size);
+    let cos_lat = lat_deg.to_radians().cos().max(1e-3);
+    (EARTH_CIRCUMFERENCE_M * cos_lat) / (t.world_size * t.pixel_ratio)
+}
+
+/// Draw an orthographic (`pitch = 0`) `fill-extrusion` layer with ground AO and directional shadows.
+pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) {
+    if ctx.transform.is_projected() || tiles.is_empty() {
+        return;
+    }
+    let dummy = super::dummy_tile();
+    let opacity = num(&ctx.paint(layer, Paint::FillExtrusionOpacity, None, &dummy)).clamp(0.0, 1.0) as f32;
+    if opacity <= 0.0 {
+        return;
+    }
+    let ao_intensity = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionGroundIntensity, None, &dummy))
+        .clamp(0.0, 1.0) as f32;
+    let ao_radius_m = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionGroundRadius, None, &dummy)).max(0.0);
+
+    let light = LightParams::eval(ctx.light, ctx);
+    let m_per_px = meters_per_pixel(ctx);
+    let ao_radius_px = if ao_intensity > 0.0 && ao_radius_m > 0.0 { (ao_radius_m / m_per_px) as f32 } else { 0.0 };
+
+    let paint_props = layer.paint_properties();
+    let has_roof_color = paint_props.is_set(Paint::FillExtrusionRoofColor);
+    let has_roof_height = paint_props.is_set(Paint::FillExtrusionRoofHeight);
+    let has_roof_shape = layer.layout_properties().is_set(Layout::FillExtrusionRoofShape);
+    let has_roof_dir = layer.layout_properties().is_set(Layout::FillExtrusionRoofDirection);
+
+    let mut shapes: Vec<FeatureShape> = Vec::new();
+    let mut max_height_m: f32 = 0.0;
+    let mut any_elevated = false;
+    let mut paths = BucketPaths::default();
+    let mut earcut = earcut::Earcut::<f64>::new();
+    let mut tri_idx = Vec::new();
+    let mut flat_coords = Vec::new();
+    let mut hole_idx = Vec::new();
+
+    for tf in tiles {
+        let features = ctx.bucket_features(layer, tf, None);
+        if features.is_empty() {
+            continue;
+        }
+        let tr = ctx.translate(layer, "fill-extrusion", &tf.tile);
+        let to_world = ctx.tile_to_world(&tf.tile);
+        let loader = BucketPaths::loader(ctx, tf, Granularity::Fill);
+
+        for bf in &features {
+            if bf.ty != GeomType::Polygon {
+                continue;
+            }
+            let mut base_color = rgb_u8_of(&ctx.paint(layer, Paint::FillExtrusionColor, Some(bf), &tf.tile), [0, 0, 0]);
+            let height = num(&ctx.paint(layer, Paint::FillExtrusionHeight, Some(bf), &tf.tile)).max(0.0) as f32;
+            let base =
+                (num(&ctx.paint(layer, Paint::FillExtrusionBase, Some(bf), &tf.tile)).max(0.0) as f32).min(height);
+            if base > 0.01 && height > base {
+                any_elevated = true;
+            }
+            if has_roof_color {
+                let rc = ctx.paint(layer, Paint::FillExtrusionRoofColor, Some(bf), &tf.tile);
+                if !matches!(rc, Value::Null) {
+                    base_color = rgb_u8_of(&rc, base_color);
+                }
+            }
+            let roof_height_val = if has_roof_height {
+                let v = ctx.paint(layer, Paint::FillExtrusionRoofHeight, Some(bf), &tf.tile);
+                (!matches!(v, Value::Null)).then(|| num(&v).max(0.0) as f32)
+            } else {
+                None
+            };
+
+            let roof_shape = if has_roof_shape {
+                let v = ctx.eval(layer.layout(Layout::FillExtrusionRoofShape), Some(bf), &tf.tile, ctx.transform.zoom);
+                RoofShape::parse(v.as_str())
+            } else {
+                RoofShape::Flat
+            };
+            let roof_dir_rad = if has_roof_dir {
+                let v =
+                    ctx.eval(layer.layout(Layout::FillExtrusionRoofDirection), Some(bf), &tf.tile, ctx.transform.zoom);
+                v.as_f64().map(|deg| (deg - ctx.transform.bearing_deg).to_radians())
+            } else {
+                None
+            };
+
+            max_height_m = max_height_m.max(height);
+
+            paths.load_with_loader(tf, bf.index, None, &loader);
+            if paths.iter().len() == 0 {
+                continue;
+            }
+
+            classify_paths(paths.iter(), 500, |poly| {
+                flat_coords.clear();
+                hole_idx.clear();
+                let mut outer_screen = Vec::new();
+                for (ri, &(_, ring_idx)) in poly.iter().enumerate() {
+                    let ring = paths.path(ring_idx);
+                    if ring.len() < 3 {
+                        continue;
+                    }
+                    if ri > 0 {
+                        hole_idx.push(flat_coords.len());
+                    }
+                    for &p in ring {
+                        let w = to_world(p);
+                        let s = ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]);
+                        flat_coords.push(s);
+                        if ri == 0 {
+                            outer_screen.push(s);
+                        }
+                    }
+                }
+                if flat_coords.len() < 3 {
+                    return;
+                }
+                tri_idx.clear();
+                earcut.earcut(flat_coords.iter().copied(), &hole_idx, &mut tri_idx);
+                if tri_idx.len() < 3 {
+                    return;
+                }
+
+                let frame = RoofFrame::compute(&outer_screen, roof_dir_rad);
+                let radial =
+                    roof_shape.uses_radial_wedges().then(|| RadialFootprint::from_ring(&outer_screen)).flatten();
+                let eaves = if roof_shape == RoofShape::Flat {
+                    height
+                } else {
+                    let rh = roof_height_val.unwrap_or_else(|| {
+                        let span_m = (2.0 * frame.half_u.min(frame.half_v) * m_per_px) as f32;
+                        (0.35 * span_m).min(height - base)
+                    });
+                    (height - rh.max(0.0)).max(base)
+                };
+
+                let mut triangles = Vec::with_capacity(tri_idx.len() / 3);
+                for &[i0, i1, i2] in tri_idx.as_chunks::<3>().0 {
+                    triangles.push([flat_coords[i0], flat_coords[i1], flat_coords[i2]]);
+                }
+                shapes.push(FeatureShape {
+                    triangles,
+                    height,
+                    base,
+                    eaves,
+                    color: base_color,
+                    roof_shape,
+                    frame,
+                    radial,
+                });
+            });
+        }
+    }
+
+    if shapes.is_empty() {
+        return;
+    }
+
+    let [cx0, cy0, cx1, cy1] = target.clip;
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    let cw = cx1 - cx0;
+    let ch = cy1 - cy0;
+
+    // Pad the height/AO buffer so buildings just outside the tile/clip cast AO and shadows seamlessly in.
+    let ao_pad = ao_radius_px.ceil() as usize;
+    let shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4 && max_height_m > 0.0;
+    let shadow_reach =
+        if shadows { ((f64::from(max_height_m) / m_per_px) * light.tan_polar).ceil() as usize } else { 0 };
+    let sun_x = -light.shadow_xy[0];
+    let sun_y = -light.shadow_xy[1];
+    let pad_l =
+        ao_pad.max(if sun_x < 0.0 { ((-sun_x) * shadow_reach as f64).ceil() as usize } else { 0 }).min(MAX_PAD_PX);
+    let pad_r = ao_pad.max(if sun_x > 0.0 { (sun_x * shadow_reach as f64).ceil() as usize } else { 0 }).min(MAX_PAD_PX);
+    let pad_t =
+        ao_pad.max(if sun_y < 0.0 { ((-sun_y) * shadow_reach as f64).ceil() as usize } else { 0 }).min(MAX_PAD_PX);
+    let pad_b = ao_pad.max(if sun_y > 0.0 { (sun_y * shadow_reach as f64).ceil() as usize } else { 0 }).min(MAX_PAD_PX);
+
+    let bw = cw + pad_l + pad_r;
+    let bh = ch + pad_t + pad_b;
+    let origin_x = cx0 as f64 - pad_l as f64;
+    let origin_y = cy0 as f64 - pad_t as f64;
+
+    let n = bw * bh;
+    let mut height_buf = vec![-1.0f32; n];
+    let mut columns = (shadows && any_elevated).then(|| ShadowColumns::new(n));
+    // Keep the strongest ground occlusion per pixel. Short walls and raised bases
+    // contribute less as the clearance approaches the occlusion radius.
+    let mut ao_emitter = if ao_radius_px > 0.0 { vec![0.0f32; n] } else { Vec::new() };
+    let mut normal_buf = vec![[0.0f32, 0.0, 1.0]; n];
+    let mut roof_rgb = vec![[0u8; 3]; n];
+
+    // 1. Rasterize roofs into the 2.5D height buffer (higher elevation wins; ties follow style order).
+    for shape in &shapes {
+        let ao_strength = if ao_radius_px > 0.0 && ao_radius_m > 0.0 {
+            let r = ao_radius_m as f32;
+            let lifted = 1.0 - (shape.base / r).clamp(0.0, 1.0);
+            let wall_ratio = ((shape.height - shape.base) / r).clamp(0.0, 1.0);
+            ao_intensity * opacity * lifted * lifted.sqrt() * wall_ratio
+        } else {
+            0.0
+        };
+        rasterize_roof(
+            shape,
+            ao_strength,
+            m_per_px,
+            (origin_x, origin_y, bw, bh),
+            &mut height_buf,
+            columns.as_mut(),
+            &mut ao_emitter,
+            &mut normal_buf,
+            &mut roof_rgb,
+        );
+    }
+
+    // 2. Ground Ambient Occlusion via exact 2D Euclidean Distance Transform (`nearness^1.5` falloff).
+    let ao_buf = if ao_radius_px > 0.0 { compute_ground_ao(&ao_emitter, bw, bh, ao_radius_px) } else { Vec::new() };
+
+    // 3. Grounded geometry needs only a running horizon. Elevated geometry can leave gaps.
+    let shadow_buf = if shadows {
+        let raw = if let Some(columns) = columns {
+            compute_interval_shadows(&height_buf, &columns, bw, bh, light.shadow_xy, m_per_px, light.tan_polar)
+        } else {
+            compute_horizon_shadows(&height_buf, bw, bh, light.shadow_xy, m_per_px, light.tan_polar)
+        };
+        smooth_shadows_depth_aware(&raw, &height_buf, bw, bh)
+    } else {
+        Vec::new()
+    };
+
+    // 4. Composite ground shadows/AO and shaded roofs once onto target.px inside `target.clip`.
+    let w = target.w;
+    let layer_id = target.layer;
+    let cull = target.cull;
+    for y in cy0..cy1 {
+        let by = (y - cy0) + pad_t;
+        let row_t = y * w;
+        let row_b = by * bw;
+        for x in cx0..cx1 {
+            let t_idx = row_t + x;
+            if cull && target.occ[t_idx] > layer_id {
+                continue;
+            }
+            let b_idx = row_b + (x - cx0) + pad_l;
+            let h = height_buf[b_idx];
+            let shadow = shadow_buf.get(b_idx).copied().unwrap_or(0.0);
+
+            if h < 0.0 {
+                // Ground pixel: apply directional shadow + ground AO.
+                let ao = ao_buf.get(b_idx).copied().unwrap_or(1.0);
+                if shadow > 0.0 || ao < 1.0 {
+                    let factor = light.ground_factor(shadow, ao);
+                    let dst = &mut target.px[t_idx];
+                    let a = dst[3];
+                    for c in 0..3 {
+                        dst[c] = ((f32::from(dst[c]) * factor[c]).round() as u8).min(a);
+                    }
+                }
+            } else {
+                // Roof pixel: shade with directional sun + ambient, then composite once at `opacity`.
+                let lit = light.shade_roof(roof_rgb[b_idx], normal_buf[b_idx], shadow);
+                if opacity >= 1.0 {
+                    target.px[t_idx] = [lit[0], lit[1], lit[2], 255];
+                } else {
+                    let src = [
+                        (f32::from(lit[0]) / 255.0) * opacity,
+                        (f32::from(lit[1]) / 255.0) * opacity,
+                        (f32::from(lit[2]) / 255.0) * opacity,
+                        opacity,
+                    ];
+                    target.px[t_idx] = raster::blend_pixel(target.px[t_idx], src);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_roof(
+    shape: &FeatureShape,
+    ao_strength: f32,
+    m_per_px: f64,
+    (origin_x, origin_y, bw, bh): (f64, f64, usize, usize),
+    height_buf: &mut [f32],
+    mut columns: Option<&mut ShadowColumns>,
+    ao_emitter: &mut [f32],
+    normal_buf: &mut [[f32; 3]],
+    roof_rgb: &mut [[u8; 3]],
+) {
+    let flat = shape.roof_shape == RoofShape::Flat || shape.height <= shape.eaves + 1e-4;
+    let rise = shape.height - shape.eaves;
+    let frame = shape.frame;
+    let track_ao = !ao_emitter.is_empty() && ao_strength > 0.0;
+
+    for &tri in &shape.triangles {
+        let pts = tri.map(|p| [p[0] - origin_x, p[1] - origin_y]);
+        let min_x = pts[0][0].min(pts[1][0]).min(pts[2][0]);
+        let max_x = pts[0][0].max(pts[1][0]).max(pts[2][0]);
+        let min_y = pts[0][1].min(pts[1][1]).min(pts[2][1]);
+        let max_y = pts[0][1].max(pts[1][1]).max(pts[2][1]);
+
+        let x0 = ((min_x - 0.5).ceil() as isize).max(0) as usize;
+        let x1 = (((max_x - 0.5).floor() as isize + 1).min(bw as isize)).max(0) as usize;
+        let y0 = ((min_y - 0.5).ceil() as isize).max(0) as usize;
+        let y1 = (((max_y - 0.5).floor() as isize + 1).min(bh as isize)).max(0) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+
+        // Orient edges CCW in y-down screen coordinates (signed area > 0).
+        let area = edge_fn(pts[0], pts[1], pts[2]);
+        if area.abs() < 1e-8 {
+            continue;
+        }
+        let [a, b, c] = if area > 0.0 { pts } else { [pts[0], pts[2], pts[1]] };
+        let tl_ab = is_top_left(a, b);
+        let tl_bc = is_top_left(b, c);
+        let tl_ca = is_top_left(c, a);
+
+        for y in y0..y1 {
+            let py = y as f64 + 0.5;
+            let row = y * bw;
+            for x in x0..x1 {
+                let px = x as f64 + 0.5;
+                let e0 = edge_fn(a, b, [px, py]);
+                let e1 = edge_fn(b, c, [px, py]);
+                let e2 = edge_fn(c, a, [px, py]);
+                let inside = (e0 > 0.0 || (e0 == 0.0 && tl_ab))
+                    && (e1 > 0.0 || (e1 == 0.0 && tl_bc))
+                    && (e2 > 0.0 || (e2 == 0.0 && tl_ca));
+                if !inside {
+                    continue;
+                }
+                let idx = row + x;
+                if track_ao && ao_strength > ao_emitter[idx] {
+                    ao_emitter[idx] = ao_strength;
+                }
+                let (z, normal) = if flat {
+                    (shape.height, [0.0f32, 0.0, 1.0])
+                } else {
+                    eval_pitched_roof(
+                        shape.roof_shape,
+                        frame,
+                        shape.radial.as_ref(),
+                        [px + origin_x, py + origin_y],
+                        shape.eaves,
+                        rise,
+                        m_per_px,
+                    )
+                };
+                // All solid intervals cast shadows. Only the highest roof receives light here.
+                if let Some(columns) = columns.as_deref_mut() {
+                    columns.insert(idx, height_buf[idx], shape.base, z);
+                }
+                if z >= height_buf[idx] {
+                    height_buf[idx] = z;
+                    normal_buf[idx] = normal;
+                    roof_rgb[idx] = shape.color;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn eval_pitched_roof(
+    shape: RoofShape,
+    frame: RoofFrame,
+    radial: Option<&RadialFootprint>,
+    p: [f64; 2],
+    eaves: f32,
+    rise: f32,
+    m_per_px: f64,
+) -> (f32, [f32; 3]) {
+    let rx = p[0] - frame.center[0];
+    let ry = p[1] - frame.center[1];
+    let du = rx * frame.u[0] + ry * frame.u[1];
+    let dv = rx * frame.v[0] + ry * frame.v[1];
+
+    match shape {
+        RoofShape::Skillion => {
+            // Linearly descends along +u from -half_u (height) to +half_u (eaves).
+            let t = ((du + frame.half_u) / (2.0 * frame.half_u)).clamp(0.0, 1.0) as f32;
+            let z = eaves + rise * (1.0 - t);
+            let slope = rise / (2.0 * frame.half_u * m_per_px) as f32;
+            let n = normalize3([frame.u[0] as f32 * slope, frame.u[1] as f32 * slope, 1.0]);
+            (z, n)
+        }
+        RoofShape::Gabled => {
+            // Ridge runs along `v` at `du = 0`; descends symmetrically along `+/- u`.
+            let t = (du.abs() / frame.half_u).clamp(0.0, 1.0) as f32;
+            let z = eaves + rise * (1.0 - t);
+            let sign = if du >= 0.0 { 1.0f32 } else { -1.0 };
+            let slope = rise / (frame.half_u * m_per_px) as f32;
+            let n = normalize3([frame.u[0] as f32 * sign * slope, frame.u[1] as f32 * sign * slope, 1.0]);
+            (z, n)
+        }
+        RoofShape::Saltbox => {
+            // Asymmetric ridge offset toward -u (`ridge_u = -0.3 * half_u`): short steep side, long gentle side.
+            let ridge_u = -0.3 * frame.half_u;
+            let (span, sign) =
+                if du >= ridge_u { (frame.half_u - ridge_u, 1.0f32) } else { (frame.half_u + ridge_u, -1.0) };
+            let t = ((du - ridge_u).abs() / span.max(1e-3)).clamp(0.0, 1.0) as f32;
+            let z = eaves + rise * (1.0 - t);
+            let slope = rise / (span.max(1e-3) * m_per_px) as f32;
+            let n = normalize3([frame.u[0] as f32 * sign * slope, frame.u[1] as f32 * sign * slope, 1.0]);
+            (z, n)
+        }
+        RoofShape::Round => {
+            // Barrel vault arched across `u`, running along ridge `v`.
+            let nu = (du / frame.half_u).clamp(-1.0, 1.0);
+            let h_frac = (1.0 - nu * nu).max(0.0).sqrt() as f32;
+            let z = eaves + rise * h_frac;
+            let dz_du_m = -(nu as f32 * rise) / ((frame.half_u * m_per_px) as f32 * h_frac.max(0.18));
+            let n = normalize3([-frame.u[0] as f32 * dz_du_m, -frame.u[1] as f32 * dz_du_m, 1.0]);
+            (z, n)
+        }
+        RoofShape::Hipped => {
+            // Ridge along longer axis; slopes down on all 4 sides at equal pitch.
+            let (long_d, long_h, short_d, short_h, long_axis, short_axis) = if frame.half_v >= frame.half_u {
+                (dv, frame.half_v, du, frame.half_u, frame.v, frame.u)
+            } else {
+                (du, frame.half_u, dv, frame.half_v, frame.u, frame.v)
+            };
+            let ridge_half = (long_h - short_h).max(0.0);
+            let end_dist = (long_d.abs() - ridge_half).max(0.0);
+            let side_dist = short_d.abs();
+            let d = end_dist.max(side_dist);
+            let t = (d / short_h).clamp(0.0, 1.0) as f32;
+            let z = eaves + rise * (1.0 - t);
+            let slope = rise / (short_h * m_per_px) as f32;
+            let (axis, sign) = if end_dist > side_dist {
+                (long_axis, if long_d >= 0.0 { 1.0f32 } else { -1.0 })
+            } else {
+                (short_axis, if short_d >= 0.0 { 1.0f32 } else { -1.0 })
+            };
+            let n = normalize3([axis[0] as f32 * sign * slope, axis[1] as f32 * sign * slope, 1.0]);
+            (z, n)
+        }
+        RoofShape::Pyramidal => {
+            if let Some((t, grad_t)) = radial.and_then(|r| r.eval(p)) {
+                // z(t) = eaves + rise * (1 - t) -> -grad(z) = (rise / m_per_px) * grad_t
+                let z = eaves + rise * (1.0 - t as f32);
+                let scale = (f64::from(rise) / m_per_px) as f32;
+                let n = normalize3([grad_t[0] as f32 * scale, grad_t[1] as f32 * scale, 1.0]);
+                return (z, n);
+            }
+            let nu = (du.abs() / frame.half_u).clamp(0.0, 1.0);
+            let nv = (dv.abs() / frame.half_v).clamp(0.0, 1.0);
+            let t = nu.max(nv) as f32;
+            let z = eaves + rise * (1.0 - t);
+            let (axis, sign, half) = if nu >= nv {
+                (frame.u, if du >= 0.0 { 1.0f32 } else { -1.0 }, frame.half_u)
+            } else {
+                (frame.v, if dv >= 0.0 { 1.0f32 } else { -1.0 }, frame.half_v)
+            };
+            let slope = rise / (half * m_per_px) as f32;
+            (z, normalize3([axis[0] as f32 * sign * slope, axis[1] as f32 * sign * slope, 1.0]))
+        }
+        RoofShape::Dome => {
+            // MapLibre Style Spec: "A dome profile extruded radially over the footprint."
+            // Using exact radial fraction `t` in [0, 1] from centroid to the polygon boundary:
+            //   z(t) = eaves + rise * sqrt(1 - t^2)
+            //   -grad(z) = (rise * t / (sqrt(1 - t^2) * m_per_px)) * grad_t
+            // On circular/octagonal footprints this yields a smooth hemispherical dome; on
+            // rectangular footprints every outer edge smoothly meets `eaves` (radial cloister dome)
+            // with exact outward surface normals and zero dead flat corners.
+            let (t, grad_t) = if let Some(pair) = radial.and_then(|r| r.eval(p)) {
+                pair
+            } else {
+                let nu = du.abs() / frame.half_u;
+                let nv = dv.abs() / frame.half_v;
+                if nu >= nv {
+                    let s = if du >= 0.0 { 1.0 } else { -1.0 };
+                    (nu.clamp(0.0, 1.0), [frame.u[0] * s / frame.half_u, frame.u[1] * s / frame.half_u])
+                } else {
+                    let s = if dv >= 0.0 { 1.0 } else { -1.0 };
+                    (nv.clamp(0.0, 1.0), [frame.v[0] * s / frame.half_v, frame.v[1] * s / frame.half_v])
+                }
+            };
+            let tf = t as f32;
+            let h_frac = (1.0 - tf * tf).max(0.0).sqrt();
+            let z = eaves + rise * h_frac;
+            let slope_factor = (rise * tf) / (h_frac.max(0.22) * m_per_px as f32);
+            let n = normalize3([grad_t[0] as f32 * slope_factor, grad_t[1] as f32 * slope_factor, 1.0]);
+            (z, n)
+        }
+        RoofShape::Flat => (eaves + rise, [0.0, 0.0, 1.0]),
+    }
+}
+
+#[inline]
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+#[inline]
+fn edge_fn(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+}
+
+#[inline]
+fn is_top_left(a: [f64; 2], b: [f64; 2]) -> bool {
+    let dy = b[1] - a[1];
+    let dx = b[0] - a[0];
+    dy > 0.0 || (dy == 0.0 && dx < 0.0)
+}
+
+/// Exact 2D Euclidean Distance Transform (Felzenszwalb & Huttenlocher, O(W*H)) for Ground AO,
+/// with falloff `strength * nearness * sqrt(nearness)`.
+fn compute_ground_ao(ao_emitter: &[f32], bw: usize, bh: usize, radius_px: f32) -> Vec<f32> {
+    const INF: f32 = 1e12;
+    let n = bw * bh;
+    let mut dist = vec![INF; n];
+    let mut max_strength = 0.0f32;
+    let mut uniform_strength = true;
+    for i in 0..n {
+        let s = ao_emitter[i];
+        if s > 0.0 {
+            dist[i] = 0.0;
+            if max_strength == 0.0 {
+                max_strength = s;
+            } else if (s - max_strength).abs() > 1e-4 {
+                uniform_strength = false;
+                max_strength = max_strength.max(s);
+            }
+        }
+    }
+    if max_strength <= 0.0 {
+        return vec![1.0; n];
+    }
+
+    let max_dim = bw.max(bh);
+    let mut v = vec![0usize; max_dim];
+    let mut z = vec![0.0f32; max_dim + 1];
+    let mut f = vec![0.0f32; max_dim];
+    let mut out = vec![0.0f32; max_dim];
+
+    if uniform_strength {
+        for x in 0..bw {
+            for y in 0..bh {
+                f[y] = dist[y * bw + x];
+            }
+            edt_1d(&f[..bh], &mut out[..bh], &mut v[..bh], &mut z[..=bh]);
+            for y in 0..bh {
+                dist[y * bw + x] = out[y];
+            }
+        }
+
+        let r2 = radius_px * radius_px;
+        let inv_r = 1.0 / radius_px;
+        let mut ao = vec![1.0f32; n];
+        for y in 0..bh {
+            let row = y * bw;
+            edt_1d(&dist[row..row + bw], &mut out[..bw], &mut v[..bw], &mut z[..=bw]);
+            for x in 0..bw {
+                let d2 = out[x];
+                if d2 < r2 {
+                    let nearness = (1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0);
+                    ao[row + x] = 1.0 - max_strength * nearness * nearness.sqrt();
+                }
+            }
+        }
+        return ao;
+    }
+
+    let r_i = radius_px.ceil() as isize;
+    let r2 = radius_px * radius_px;
+    let inv_r = 1.0 / radius_px;
+    let mut occ = vec![0.0f32; n];
+    for y in 0..bh {
+        let row = y * bw;
+        for x in 0..bw {
+            let s = ao_emitter[row + x];
+            if s <= 0.0 {
+                continue;
+            }
+            let interior = x > 0
+                && x + 1 < bw
+                && y > 0
+                && y + 1 < bh
+                && ao_emitter[row + x - 1] >= s
+                && ao_emitter[row + x + 1] >= s
+                && ao_emitter[row - bw + x] >= s
+                && ao_emitter[row + bw + x] >= s;
+            if interior {
+                occ[row + x] = occ[row + x].max(s);
+                continue;
+            }
+            let y0 = (y as isize - r_i).max(0) as usize;
+            let y1 = ((y as isize + r_i) as usize).min(bh - 1);
+            let x0 = (x as isize - r_i).max(0) as usize;
+            let x1 = ((x as isize + r_i) as usize).min(bw - 1);
+            for ny in y0..=y1 {
+                let dy = (ny as f32) - (y as f32);
+                let dy2 = dy * dy;
+                let nrow = ny * bw;
+                for nx in x0..=x1 {
+                    let dx = (nx as f32) - (x as f32);
+                    let d2 = dx * dx + dy2;
+                    if d2 < r2 {
+                        let nearness = (1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0);
+                        let val = s * nearness * nearness.sqrt();
+                        let dst = &mut occ[nrow + nx];
+                        if val > *dst {
+                            *dst = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    occ.into_iter().map(|o| (1.0 - o).clamp(0.0, 1.0)).collect()
+}
+
+/// 1D squared Euclidean distance transform in O(n) via lower envelope of parabolas.
+fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+    for q in 1..n {
+        let fq = f[q];
+        if fq >= 1e11 {
+            continue;
+        }
+        let qf = q as f32;
+        loop {
+            let vk = v[k];
+            let vkf = vk as f32;
+            let s = ((fq + qf * qf) - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf));
+            if s <= z[k] {
+                if k == 0 {
+                    v[0] = q;
+                    z[0] = f32::NEG_INFINITY;
+                    z[1] = f32::INFINITY;
+                    break;
+                }
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f32::INFINITY;
+                break;
+            }
+        }
+    }
+    let mut k = 0usize;
+    for (q, dst) in out.iter_mut().enumerate().take(n) {
+        let qf = q as f32;
+        while z[k + 1] < qf {
+            k += 1;
+        }
+        let d = qf - v[k] as f32;
+        *dst = d * d + f[v[k]];
+    }
+}
+
+/// O(W*H) continuous-ray supercover DDA horizon sweep along `shadow_xy` over the 2.5D height buffer
+/// (fast path when all buildings are grounded, `base == 0`).
+///
+/// Each parallel ray tracks its exact continuous minor coordinate (`minor_ex`) and checks the exact
+/// intermediate corner pixel whenever it crosses both a column and row boundary (`t_x = 0.5` vs
+/// `t_minor`), recording the exact subpixel exit distance `d_exit` along the ray. Shadow coverage is
+/// then linearly splatted across the two straddling pixels `(y_floor, y_floor + 1)` so horizontal,
+/// vertical, and arbitrary-angle shadow edges stay smooth with zero periodic sawtooth ripples.
+fn compute_horizon_shadows(
+    height_buf: &[f32],
+    bw: usize,
+    bh: usize,
+    shadow_xy: [f64; 2],
+    m_per_px: f64,
+    tan_polar: f64,
+) -> Vec<f32> {
+    let mut shadow = vec![0.0f32; bw * bh];
+    let k = (m_per_px / tan_polar) as f32;
+    let inv_k = 1.0 / k.max(1e-4);
+    let bias = 0.05f32;
+    let [sx, sy] = shadow_xy;
+    let x_major = sx.abs() >= sy.abs();
+    let slope = if x_major { sy / sx.abs() } else { sx / sy.abs() };
+    let dh_step = ((1.0 + slope * slope).sqrt() as f32) * k;
+    let pos_dir = if x_major { sx >= 0.0 } else { sy >= 0.0 };
+    let (maj_len, min_len) = if x_major { (bw, bh) } else { (bh, bw) };
+    let min_i = min_len as isize;
+    let shift_max = (maj_len as f64 * slope.abs()).ceil() as isize + 2;
+
+    let read_h = |maj: usize, min: isize| -> f32 {
+        if min < 0 || min >= min_i {
+            return 0.0;
+        }
+        let idx = if x_major { (min as usize) * bw + maj } else { maj * bw + (min as usize) };
+        height_buf[idx].max(0.0)
+    };
+
+    for m0 in -shift_max..=(min_i + shift_max) {
+        let (s_start, s_end) = ray_step_bounds(m0, slope, maj_len, min_i);
+        if s_start >= s_end {
+            continue;
+        }
+        let mut max_k = f32::NEG_INFINITY;
+        let mut prev_maj = 0usize;
+        let mut prev_min = 0isize;
+        let mut prev_ex = 0.0f64;
+        let mut prev_h = 0.0f32;
+        let mut has_prev = false;
+
+        for step in s_start..s_end {
+            let maj = if pos_dir { step } else { maj_len - 1 - step };
+            let min_ex = m0 as f64 + step as f64 * slope;
+            let min_near = min_ex.round() as isize;
+            let d = step as f32 * dh_step;
+
+            // True 2D DDA transition from previous pixel to current pixel: check exact horizontal/
+            // vertical face crossing so walls at arbitrary slopes exit at exact subpixel `d_exit`.
+            if has_prev {
+                let d_prev = d - dh_step;
+                if min_near != prev_min {
+                    let edge = 0.5 * (prev_min + min_near) as f64;
+                    let t_min = ((edge - prev_ex) / (min_ex - prev_ex)).clamp(0.0, 1.0);
+                    let (t_first, t_second, mid_h) = if t_min < 0.5 {
+                        (t_min as f32, 0.5f32, read_h(prev_maj, min_near))
+                    } else {
+                        (0.5f32, t_min as f32, read_h(maj, prev_min))
+                    };
+                    if prev_h > 0.0 {
+                        max_k = max_k.max(prev_h + d_prev + t_first * dh_step);
+                    }
+                    if mid_h > 0.0 {
+                        max_k = max_k.max(mid_h + d_prev + t_second * dh_step);
+                    }
+                } else if prev_h > 0.0 {
+                    max_k = max_k.max(prev_h + d_prev + 0.5 * dh_step);
+                }
+            }
+
+            // Linearly splat shadow coverage across the two pixels straddling `min_ex` so
+            // consecutive rays blend smoothly without a periodic sawtooth jump.
+            let m_lo = min_ex.floor() as isize;
+            let frac = (min_ex - m_lo as f64) as f32;
+            let w_lo = 1.0 - frac;
+            let w_hi = frac;
+
+            for &(m_pix, weight) in &[(m_lo, w_lo), (m_lo + 1, w_hi)] {
+                if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
+                    continue;
+                }
+                let h = read_h(maj, m_pix);
+                let cur_k = h + d;
+                let excess = max_k - cur_k;
+                if excess > bias {
+                    let cov = ((excess - bias) * inv_k).min(1.0);
+                    let idx = if x_major { (m_pix as usize) * bw + maj } else { maj * bw + (m_pix as usize) };
+                    shadow[idx] += cov * weight;
+                }
+            }
+
+            let cur_h = read_h(maj, min_near);
+            if cur_h > 0.0 {
+                max_k = max_k.max(cur_h + d);
+            }
+            prev_maj = maj;
+            prev_min = min_near;
+            prev_ex = min_ex;
+            prev_h = cur_h;
+            has_prev = true;
+        }
+    }
+    for s in &mut shadow {
+        if *s > 1.0 {
+            *s = 1.0;
+        }
+    }
+    shadow
+}
+
+/// The top of each column is the visible roof. Store the other end in one word:
+/// a nonnegative f32 base, or an index into the gap pool tagged with the sign bit.
+/// Each air gap costs 12 bytes. Single solids need no pool entry.
+#[derive(Clone, Copy, Default)]
+struct Column(u32);
+
+impl Column {
+    const GAP: u32 = 1 << 31;
+
+    fn base(z: f32) -> Self {
+        Self(z.abs().to_bits())
+    }
+
+    fn gap(self) -> Option<usize> {
+        (self.0 & Self::GAP != 0).then_some((self.0 & !Self::GAP) as usize)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Gap {
+    upper_base: f32,
+    lower_top: f32,
+    below: Column,
+}
+
+struct ShadowColumns {
+    heads: Vec<Column>,
+    gaps: Vec<Gap>,
+    free: Column,
+}
+
+impl ShadowColumns {
+    fn new(n: usize) -> Self {
+        Self { heads: vec![Column::default(); n], gaps: Vec::new(), free: Column::default() }
+    }
+
+    fn gap(&mut self, upper_base: f32, lower_top: f32, below: Column) -> Column {
+        let gap = Gap { upper_base, lower_top, below };
+        let idx = if let Some(idx) = self.free.gap() {
+            self.free = self.gaps[idx].below;
+            self.gaps[idx] = gap;
+            idx
+        } else {
+            let idx = self.gaps.len();
+            assert!(idx < Column::GAP as usize);
+            self.gaps.push(gap);
+            idx
+        };
+        Column(Column::GAP | idx as u32)
+    }
+
+    /// Union [lo, hi] with the occupied heights by subtracting it from the air gaps.
+    fn insert(&mut self, idx: usize, top: f32, lo: f32, hi: f32) {
+        if top <= 0.0 {
+            self.heads[idx] = Column::base(lo);
+            return;
+        }
+        if hi <= 0.0 {
+            return;
+        }
+        let mut column = self.heads[idx];
+        if lo > top {
+            self.heads[idx] = self.gap(lo, top, column);
+            return;
+        }
+
+        let mut parent: Option<usize> = None;
+        let replacement = loop {
+            let Some(i) = column.gap() else {
+                let base = f32::from_bits(column.0);
+                break if hi < base { self.gap(base, hi, Column::base(lo)) } else { Column::base(base.min(lo)) };
+            };
+            let gap = self.gaps[i];
+            if lo >= gap.upper_base {
+                break column;
+            }
+            if hi < gap.upper_base {
+                if lo > gap.lower_top {
+                    // A new deck entirely inside the gap leaves air on both sides.
+                    self.gaps[i].upper_base = lo;
+                    break self.gap(gap.upper_base, hi, column);
+                }
+                self.gaps[i].lower_top = gap.lower_top.max(hi);
+                parent = Some(i);
+            } else if lo > gap.lower_top {
+                self.gaps[i].upper_base = lo;
+                break column;
+            } else {
+                // The solid fills this gap completely. Reuse the slot on the next split.
+                self.gaps[i].below = self.free;
+                self.free = column;
+            }
+            column = gap.below;
+        };
+        if let Some(prev) = parent {
+            self.gaps[prev].below = replacement;
+        } else {
+            self.heads[idx] = replacement;
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut column: Column, mut top: f32, mut visit: impl FnMut(f32, f32)) {
+        while let Some(i) = column.gap() {
+            let gap = self.gaps[i];
+            visit(gap.upper_base, top);
+            top = gap.lower_top;
+            column = gap.below;
+        }
+        visit(f32::from_bits(column.0), top);
+    }
+}
+
+/// Exact 1D interval sweep along `shadow_xy` when some features have `fill-extrusion-base > 0`.
+/// Floating structures cast detached shadows while letting sunlight pass underneath their `base`,
+/// using the same 2D supercover DDA exit accuracy and linear splatting as `compute_horizon_shadows`.
+fn compute_interval_shadows(
+    height_buf: &[f32],
+    columns: &ShadowColumns,
+    bw: usize,
+    bh: usize,
+    shadow_xy: [f64; 2],
+    m_per_px: f64,
+    tan_polar: f64,
+) -> Vec<f32> {
+    let mut shadow = vec![0.0f32; bw * bh];
+    let k = (m_per_px / tan_polar) as f32;
+    let inv_k = 1.0 / k.max(1e-4);
+    let bias = 0.05f32;
+    let [sx, sy] = shadow_xy;
+    let x_major = sx.abs() >= sy.abs();
+    let slope = if x_major { sy / sx.abs() } else { sx / sy.abs() };
+    let dh_step = ((1.0 + slope * slope).sqrt() as f32) * k;
+    let pos_dir = if x_major { sx >= 0.0 } else { sy >= 0.0 };
+    let (maj_len, min_len) = if x_major { (bw, bh) } else { (bh, bw) };
+    let min_i = min_len as isize;
+    let shift_max = (maj_len as f64 * slope.abs()).ceil() as isize + 2;
+    let mut spans: Vec<[f32; 2]> = Vec::with_capacity(8);
+
+    // Keep the sampled column for both the center and exit of each pixel.
+    let pixel = |maj: usize, min: isize| {
+        if min < 0 || min >= min_i {
+            return (0.0, Column::default());
+        }
+        let idx = if x_major { (min as usize) * bw + maj } else { maj * bw + (min as usize) };
+        (height_buf[idx], columns.heads[idx])
+    };
+
+    let push_span = |spans: &mut Vec<[f32; 2]>, lo: f32, hi: f32| {
+        for span in spans.iter_mut() {
+            if lo <= span[1] + 0.05 && hi >= span[0] - 0.05 {
+                span[0] = span[0].min(lo);
+                span[1] = span[1].max(hi);
+                return;
+            }
+        }
+        spans.push([lo, hi]);
+    };
+
+    let cast = |spans: &mut Vec<[f32; 2]>, (top, column): (f32, Column), d: f32| {
+        if top > 0.0 {
+            columns.for_each(column, top, |lo, hi| push_span(spans, lo + d, hi + d));
+        }
+    };
+
+    for m0 in -shift_max..=(min_i + shift_max) {
+        let (s_start, s_end) = ray_step_bounds(m0, slope, maj_len, min_i);
+        if s_start >= s_end {
+            continue;
+        }
+        spans.clear();
+        let mut prev_maj = 0usize;
+        let mut prev_min = 0isize;
+        let mut prev_ex = 0.0f64;
+        let mut prev_pixel = (0.0, Column::default());
+        let mut has_prev = false;
+
+        for step in s_start..s_end {
+            let maj = if pos_dir { step } else { maj_len - 1 - step };
+            let min_ex = m0 as f64 + step as f64 * slope;
+            let min_near = min_ex.round() as isize;
+            let d = step as f32 * dh_step;
+
+            // 2D DDA transition: record exact subpixel exit span of `prev` and intermediate corner pixel.
+            if has_prev {
+                let d_prev = d - dh_step;
+                if min_near != prev_min {
+                    let edge = 0.5 * (prev_min + min_near) as f64;
+                    let t_min = ((edge - prev_ex) / (min_ex - prev_ex)).clamp(0.0, 1.0);
+                    let (t_first, t_second, mid_pixel) = if t_min < 0.5 {
+                        (t_min as f32, 0.5f32, pixel(prev_maj, min_near))
+                    } else {
+                        (0.5f32, t_min as f32, pixel(maj, prev_min))
+                    };
+                    cast(&mut spans, prev_pixel, d_prev + t_first * dh_step);
+                    cast(&mut spans, mid_pixel, d_prev + t_second * dh_step);
+                } else {
+                    cast(&mut spans, prev_pixel, d_prev + 0.5 * dh_step);
+                }
+            }
+
+            // Discard spans whose top has fallen below ground.
+            let mut write = 0;
+            for read in 0..spans.len() {
+                if spans[read][1] > d - k + bias {
+                    spans[write] = spans[read];
+                    write += 1;
+                }
+            }
+            spans.truncate(write);
+
+            let m_lo = min_ex.floor() as isize;
+            let frac = (min_ex - m_lo as f64) as f32;
+            for &(m_pix, weight) in &[(m_lo, 1.0 - frac), (m_lo + 1, frac)] {
+                if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
+                    continue;
+                }
+                let idx = if x_major { (m_pix as usize) * bw + maj } else { maj * bw + (m_pix as usize) };
+                let cur_k = height_buf[idx].max(0.0) + d;
+                let mut cov = 0.0f32;
+                for &[lo, hi] in &spans {
+                    let from_top = (hi - cur_k - bias) * inv_k;
+                    let from_bot = (cur_k - lo + k) * inv_k;
+                    let c = from_top.min(from_bot).clamp(0.0, 1.0);
+                    if c > cov {
+                        cov = c;
+                    }
+                }
+                if cov > 0.0 {
+                    shadow[idx] += cov * weight;
+                }
+            }
+
+            prev_pixel = pixel(maj, min_near);
+            cast(&mut spans, prev_pixel, d);
+            prev_maj = maj;
+            prev_min = min_near;
+            prev_ex = min_ex;
+            has_prev = true;
+        }
+    }
+    for s in &mut shadow {
+        if *s > 1.0 {
+            *s = 1.0;
+        }
+    }
+    shadow
+}
+
+#[inline]
+fn ray_step_bounds(start: isize, slope: f64, steps: usize, limit: isize) -> (usize, usize) {
+    if slope.abs() < 1e-9 {
+        return if start >= 0 && start < limit { (0, steps) } else { (0, 0) };
+    }
+    let a = (-0.5 - start as f64) / slope;
+    let b = (limit as f64 - 0.5 - start as f64) / slope;
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let s0 = (lo.floor() as isize - 1).max(0) as usize;
+    let s1 = ((hi.ceil() as isize + 2).min(steps as isize)).max(0) as usize;
+    (s0, s1)
+}
+
+/// Depth-aware 3x3 tent filter to softly antialias diagonal shadow edges without bleeding across
+/// building roof/ground discontinuities.
+fn smooth_shadows_depth_aware(raw: &[f32], height_buf: &[f32], bw: usize, bh: usize) -> Vec<f32> {
+    if bw < 3 || bh < 3 {
+        return raw.to_vec();
+    }
+    let mut out = vec![0.0f32; bw * bh];
+    const KERNEL: [[f32; 3]; 3] = [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]];
+    for y in 0..bh {
+        let row = y * bw;
+        let interior_y = y > 0 && y + 1 < bh;
+        for x in 0..bw {
+            let idx = row + x;
+            let c0 = raw[idx];
+            if interior_y && x > 0 && x + 1 < bw {
+                let sum9 = raw[idx - bw - 1]
+                    + raw[idx - bw]
+                    + raw[idx - bw + 1]
+                    + raw[idx - 1]
+                    + c0
+                    + raw[idx + 1]
+                    + raw[idx + bw - 1]
+                    + raw[idx + bw]
+                    + raw[idx + bw + 1];
+                if sum9 == 0.0 {
+                    continue;
+                }
+                if sum9 == 9.0 {
+                    out[idx] = 1.0;
+                    continue;
+                }
+            }
+            let h0 = height_buf[idx];
+            let mut acc = 0.0f32;
+            let mut wsum = 0.0f32;
+            for dy in 0..3usize {
+                let ny = y as isize + dy as isize - 1;
+                if ny < 0 || ny >= bh as isize {
+                    continue;
+                }
+                let nrow = (ny as usize) * bw;
+                for dx in 0..3usize {
+                    let nx = x as isize + dx as isize - 1;
+                    if nx < 0 || nx >= bw as isize {
+                        continue;
+                    }
+                    let nidx = nrow + nx as usize;
+                    let hn = height_buf[nidx];
+                    let same_surface = (h0 < 0.0 && hn < 0.0) || (h0 >= 0.0 && hn >= 0.0 && (h0 - hn).abs() <= 2.0);
+                    if same_surface {
+                        let w = KERNEL[dy][dx];
+                        acc += raw[nidx] * w;
+                        wsum += w;
+                    }
+                }
+            }
+            out[idx] = if wsum > 0.0 { acc / wsum } else { c0 };
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Renderer, View};
+    use serde_json::json;
+
+    fn ortho_view(center: [f64; 2], zoom: f64, width: u32, height: u32) -> View {
+        View { center, zoom, bearing: 0.0, width, height, pixel_ratio: 1.0, margin: 0, tiled: false }
+    }
+
+    fn render_geojson(style: serde_json::Value, view: View) -> Vec<u8> {
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        assert!(r.needs().is_empty());
+        r.render().unwrap()
+    }
+
+    fn rect_feature(x0: f64, y0: f64, x1: f64, y1: f64, props: serde_json::Value) -> serde_json::Value {
+        json!({
+            "type": "Feature",
+            "properties": props,
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]
+            }
+        })
+    }
+
+    #[test]
+    fn ortho_extrusion_casts_directional_shadow_and_ground_ao() {
+        let style = json!({
+            "version": 8,
+            "light": {
+                "anchor": "viewport",
+                "position": [1.5, 225, 45],
+                "color": "#fff5e6",
+                "intensity": 0.8,
+                "shadow-intensity": 0.55,
+                "ambient-color": "#7094df",
+                "ambient-intensity": 0.35
+            },
+            "sources": {
+                "b": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            rect_feature(-0.00025, -0.00025, 0.00025, 0.00025, json!({"h": 60, "base": 0}))
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#f0f0f0"}},
+                {
+                    "id": "buildings",
+                    "type": "fill-extrusion",
+                    "source": "b",
+                    "paint": {
+                        "fill-extrusion-color": "#d8cfc4",
+                        "fill-extrusion-height": ["get", "h"],
+                        "fill-extrusion-base": ["get", "base"],
+                        "fill-extrusion-ambient-occlusion-ground-intensity": 0.5,
+                        "fill-extrusion-ambient-occlusion-ground-radius": 8
+                    }
+                }
+            ]
+        });
+        let img = render_geojson(style, ortho_view([0.0, 0.0], 16.0, 256, 256));
+        let px = |x: usize, y: usize| {
+            let i = (y * 256 + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let far_ground = px(10, 10);
+        assert_eq!(far_ground, [240, 240, 240]);
+
+        let ne_shadow = px(160, 96);
+        assert!(ne_shadow[0] < far_ground[0] - 40, "expected shadow NE, got {ne_shadow:?}");
+        assert!(ne_shadow[2] > ne_shadow[0] + 5, "expected cool ambient shadow tint, got {ne_shadow:?}");
+
+        let sw_far = px(80, 176);
+        assert_eq!(sw_far, far_ground);
+        // Find SW edge of building along diagonal: ambient-only Ground AO (`nearness^1.5`)
+        // gently darkens sunlit ground next to grounded wall without attenuating direct sunlight.
+        let mut found_ao = false;
+        for d in 1..60 {
+            let p = px(128 - d, 128 + d);
+            if p[0] < far_ground[0] && p[0] > 180 {
+                found_ao = true;
+                break;
+            }
+        }
+        assert!(found_ao, "expected ambient-only ground AO darkening next to sunlit SW wall");
+    }
+
+    #[test]
+    fn taller_building_casts_shadow_onto_lower_roof_and_opacity_does_not_double_blend() {
+        let style = json!({
+            "version": 8,
+            "light": {
+                "anchor": "viewport",
+                "position": [1.5, 270, 45],
+                "color": "#ffffff",
+                "intensity": 0.7,
+                "shadow-intensity": 0.7,
+                "ambient-color": "#ffffff",
+                "ambient-intensity": 0.3
+            },
+            "sources": {
+                "b": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            rect_feature(-0.0005, -0.0003, 0.0008, 0.0003, json!({"h": 20, "c": "#cc8866"})),
+                            rect_feature(-0.0005, -0.0002, -0.0001, 0.0002, json!({"h": 45, "c": "#cc8866"}))
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#ffffff"}},
+                {
+                    "id": "buildings",
+                    "type": "fill-extrusion",
+                    "source": "b",
+                    "paint": {
+                        "fill-extrusion-color": ["get", "c"],
+                        "fill-extrusion-height": ["get", "h"],
+                        "fill-extrusion-opacity": 0.8
+                    }
+                }
+            ]
+        });
+        let img = render_geojson(style, ortho_view([0.0, 0.0], 16.0, 256, 256));
+        let px = |x: usize, y: usize| {
+            let i = (y * 256 + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let tower_roof = px(100, 128);
+        let podium_shadowed = px(128, 128);
+        let podium_sunlit = px(175, 128);
+        assert_eq!(tower_roof, podium_sunlit, "translucent overlapping roofs must not double-blend");
+        assert!(
+            podium_shadowed[0] + 25 < podium_sunlit[0],
+            "expected tower shadow on podium roof: shadowed={podium_shadowed:?}, sunlit={podium_sunlit:?}"
+        );
+    }
+
+    #[test]
+    fn elevated_skybridge_casts_detached_shadow_with_sunlit_gap_and_no_ground_ao() {
+        // Narrow skybridge at x ≈ 123..133 (~11m wide) with base=30m (~25px clearance), height=45m,
+        // sun from West (270°, polar 45°). Sunlight passes under the bridge onto x ≈ 136..146,
+        // and the detached shadow lands further east at x ≈ 152..168.
+        let style = json!({
+            "version": 8,
+            "light": {
+                "anchor": "viewport",
+                "position": [1.5, 270, 45],
+                "color": "#ffffff",
+                "intensity": 0.7,
+                "shadow-intensity": 0.6
+            },
+            "sources": {
+                "b": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            rect_feature(-0.00005, -0.0002, 0.00005, 0.0002, json!({"h": 45, "base": 30}))
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#f0f0f0"}},
+                {
+                    "id": "buildings",
+                    "type": "fill-extrusion",
+                    "source": "b",
+                    "paint": {
+                        "fill-extrusion-color": "#d0c8be",
+                        "fill-extrusion-height": ["get", "h"],
+                        "fill-extrusion-base": ["get", "base"],
+                        "fill-extrusion-ambient-occlusion-ground-intensity": 0.6,
+                        "fill-extrusion-ambient-occlusion-ground-radius": 10
+                    }
+                }
+            ]
+        });
+        let img = render_geojson(style, ortho_view([0.0, 0.0], 16.0, 256, 256));
+        let px = |x: usize, y: usize| {
+            let i = (y * 256 + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        // West of floating bridge: no ground AO (base > 0), stays pure background!
+        assert_eq!(px(118, 128), [240, 240, 240], "elevated bridge must not cast ground AO");
+        // Immediately east of floating bridge: sunlight passes underneath -> sunlit gap!
+        let far_ground_expected = 240u8;
+        assert_eq!(px(140, 128), [far_ground_expected; 3], "expected sunlit gap under elevated bridge");
+        // Further east: detached shadow lands on the ground!
+        let detached = px(158, 128);
+        assert!(detached[0] < far_ground_expected - 30, "expected detached shadow at x=158, got {detached:?}");
+    }
+
+    #[test]
+    fn multipolygon_roofs_keep_the_courtyard_and_the_next_building() {
+        let ring = |x: f64, r: f64| [[x - r, -r], [x + r, -r], [x + r, r], [x - r, r], [x - r, -r]];
+        let mut courtyard = ring(-0.0004, 0.0001);
+        courtyard.reverse();
+        let style = json!({
+            "version": 8,
+            "sources": {"b": {"type": "geojson", "data": {
+                "type": "Feature", "properties": {}, "geometry": {
+                    "type": "MultiPolygon",
+                    "coordinates": [[ring(-0.0004, 0.0003), courtyard], [ring(0.0004, 0.0002)]]
+                }
+            }}},
+            "layers": [{"id": "roofs", "type": "fill-extrusion", "source": "b",
+                "paint": {"fill-extrusion-height": 12}}]
+        });
+        let img = render_geojson(style, ortho_view([0.0, 0.0], 16.0, 256, 256));
+        let alpha = |x: usize| img[(128 * 256 + x) * 4 + 3];
+        assert_eq!([alpha(72), alpha(91), alpha(128), alpha(165)], [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn shadow_columns_merge_touching_solids_and_reuse_filled_gaps() {
+        let mut columns = super::ShadowColumns::new(2);
+        let mut top = -1.0;
+        let mut add = |columns: &mut super::ShadowColumns, lo, hi| {
+            columns.insert(0, top, lo, hi);
+            top = top.max(hi);
+            let mut spans = Vec::new();
+            columns.for_each(columns.heads[0], top, |a, b| spans.push((a, b)));
+            spans
+        };
+        add(&mut columns, 40.0, 50.0);
+        add(&mut columns, 0.0, 5.0);
+        add(&mut columns, 20.0, 25.0);
+        assert_eq!(add(&mut columns, 10.0, 15.0), [(40.0, 50.0), (20.0, 25.0), (10.0, 15.0), (0.0, 5.0)]);
+        assert_eq!(add(&mut columns, 12.0, 32.0), [(40.0, 50.0), (10.0, 32.0), (0.0, 5.0)]);
+        assert_eq!(add(&mut columns, 5.0, 40.0), [(0.0, 50.0)]);
+        let allocated = columns.gaps.len();
+        columns.insert(1, -1.0, 0.0, 5.0);
+        columns.insert(1, 5.0, 8.0, 10.0);
+        assert_eq!(columns.gaps.len(), allocated);
+        assert_eq!(add(&mut columns, 60.0, 65.0), [(60.0, 65.0), (0.0, 50.0)]);
+    }
+
+    #[test]
+    fn overlapping_decks_and_building_cast_separate_shadows_in_any_order() {
+        // At z16 the footprint spans x ≈ 123..133. A 45° sun from the west offsets
+        // each shadow by about 0.84 px per metre, exposing both gaps on the ground.
+        let mut features = [(0, 10), (35, 42), (70, 80)]
+            .map(|(base, h)| rect_feature(-0.00005, -0.0002, 0.00005, 0.0002, json!({"h": h, "base": base})));
+        let render = |features: &[_]| {
+            let style = json!({
+                "version": 8,
+                "light": {"anchor": "viewport", "position": [1.5, 270, 45], "intensity": 0.7, "shadow-intensity": 0.6},
+                "sources": {"b": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+                "layers": [
+                    {"id": "bg", "type": "background", "paint": {"background-color": "#f0f0f0"}},
+                    {"id": "decks", "type": "fill-extrusion", "source": "b", "paint": {
+                        "fill-extrusion-base": ["get", "base"], "fill-extrusion-height": ["get", "h"]
+                    }}
+                ]
+            });
+            render_geojson(style, ortho_view([0.0, 0.0], 16.0, 256, 256))
+        };
+        let img = render(&features);
+        let red = |x: usize| img[(128 * 256 + x) * 4];
+        for x in [137, 160, 190] {
+            assert!(red(x) < 210, "missing shadow at x={x}, red={}", red(x));
+        }
+        for x in [147, 175, 206] {
+            assert_eq!(red(x), 240, "unexpected shadow at x={x}");
+        }
+        features.reverse();
+        assert!(img == render(&features), "shadow changed with feature order");
+    }
+
+    #[test]
+    fn pitched_roofs_shade_two_slopes_differently_and_radial_dome_has_no_dark_corners() {
+        let style = json!({
+            "version": 8,
+            "light": {
+                "anchor": "viewport",
+                "position": [1.5, 270, 50],
+                "color": "#ffffff",
+                "intensity": 0.8,
+                "shadow-intensity": 0.6,
+                "ambient-color": "#88aadd",
+                "ambient-intensity": 0.3
+            },
+            "sources": {
+                "b": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            rect_feature(-0.0004, -0.0005, 0.0004, 0.0005, json!({"h": 40, "rh": 15}))
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#e8e8e8"}},
+                {
+                    "id": "buildings",
+                    "type": "fill-extrusion",
+                    "source": "b",
+                    "layout": {
+                        "fill-extrusion-roof-shape": "gabled",
+                        "fill-extrusion-roof-direction": 90
+                    },
+                    "paint": {
+                        "fill-extrusion-color": "#d0c8be",
+                        "fill-extrusion-roof-color": "#c86048",
+                        "fill-extrusion-height": ["get", "h"],
+                        "fill-extrusion-roof-height": ["get", "rh"]
+                    }
+                }
+            ]
+        });
+        let img = render_geojson(style, ortho_view([0.0, 0.0], 16.0, 256, 256));
+        let px = |x: usize, y: usize| {
+            let i = (y * 256 + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let west_slope = px(110, 128);
+        let east_slope = px(146, 128);
+        assert!(
+            west_slope[0] > east_slope[0] + 20,
+            "expected sunlit west slope brighter than east slope: west={west_slope:?}, east={east_slope:?}"
+        );
+
+        // Square dome: sunlit SW corner must remain smoothly lit (no dead dark flat corner!).
+        let dome_style = json!({
+            "version": 8,
+            "light": {
+                "anchor": "viewport",
+                "position": [1.5, 215, 45],
+                "color": "#ffffff",
+                "intensity": 0.75,
+                "shadow-intensity": 0.5,
+                "ambient-color": "#88aadd",
+                "ambient-intensity": 0.35
+            },
+            "sources": {
+                "b": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            rect_feature(-0.0004, -0.0004, 0.0004, 0.0004, json!({"h": 40, "rh": 16}))
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#e8e8e8"}},
+                {
+                    "id": "buildings",
+                    "type": "fill-extrusion",
+                    "source": "b",
+                    "layout": { "fill-extrusion-roof-shape": "dome" },
+                    "paint": {
+                        "fill-extrusion-roof-color": "#6a9a8b",
+                        "fill-extrusion-height": ["get", "h"],
+                        "fill-extrusion-roof-height": ["get", "rh"]
+                    }
+                }
+            ]
+        });
+        let dome_img = render_geojson(dome_style, ortho_view([0.0, 0.0], 16.0, 256, 256));
+        let dpx = |x: usize, y: usize| {
+            let i = (y * 256 + x) * 4;
+            [dome_img[i], dome_img[i + 1], dome_img[i + 2]]
+        };
+        let sw_corner = dpx(96, 160);
+        assert!(sw_corner[1] > 100, "expected sunlit SW corner of square dome to stay bright, got {sw_corner:?}");
+    }
+
+    #[test]
+    fn tile_mode_matches_combined_view_across_tile_seam() {
+        let style = json!({
+            "version": 8,
+            "light": {
+                "anchor": "map",
+                "position": [1.5, 212, 42],
+                "color": "#fff4e0",
+                "intensity": 0.75,
+                "shadow-intensity": 0.5,
+                "ambient-color": "#80a0d8",
+                "ambient-intensity": 0.35
+            },
+            "sources": {
+                "b": {
+                    "type": "geojson",
+                    "buffer": 128,
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            rect_feature(-0.0008, -0.0004, 0.0006, 0.0004, json!({"h": 35}))
+                        ]
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#eeeeee"}},
+                {
+                    "id": "buildings",
+                    "type": "fill-extrusion",
+                    "source": "b",
+                    "paint": {
+                        "fill-extrusion-color": "#d8d0c4",
+                        "fill-extrusion-height": ["get", "h"],
+                        "fill-extrusion-ambient-occlusion-ground-intensity": 0.45,
+                        "fill-extrusion-ambient-occlusion-ground-radius": 6
+                    }
+                }
+            ]
+        });
+        let left = render_geojson(style.clone(), View::tile(16, 32767, 32767, 256));
+        let right = render_geojson(style, View::tile(16, 32768, 32767, 256));
+        let mut max_diff = 0i32;
+        for y in 0..256 {
+            let li = (y * 256 + 255) * 4;
+            let ri = (y * 256) * 4;
+            for c in 0..3 {
+                max_diff = max_diff.max((i32::from(left[li + c]) - i32::from(right[ri + c])).abs());
+            }
+        }
+        assert!(max_diff <= 4, "expected seamless shadow/AO across tile seam, max_diff={max_diff}");
+    }
+}
