@@ -1,11 +1,11 @@
 //! Builds a tile's `FillBucket`: joins rings to polygons, and shapes them for the projection.
 
-use super::{FillBucket, FillPolygon, bent_short_edge, folded, projected_ring_outline, triangle_outline};
+use super::{FillBucket, FillPolygon, RingCheck, bent_short_edge, folded, projected_ring_outline, triangle_outline};
 use crate::render::densify::{CheckedEdges, OrthoBend, subdivide};
 use crate::render::patch::Edits;
 use crate::render::{
     BucketPaths, CrsOffsets, Ctx, EXTENT, GeomType, Granularity, Layer, RefCell, RenderTile, Rounding, SMOOTH_BUFFER,
-    Split, TileFeatures, UNPROJECTED, bent, bounds_overlap, classify_paths, rounded,
+    Split, TileFeatures, UNPROJECTED, bent, bounds_overlap, classify_paths, rounded, signed_area,
 };
 use crate::reproject::Warp;
 use std::cell::OnceCell;
@@ -26,7 +26,7 @@ impl FillBucket {
         let selection = ctx.geometry_selection(layer, tf, "fill-sort-key");
         let per_feature = selection.per_feature();
         let count = selection.len();
-        let projection = if count == 0 { None } else { MeshProjection::new(ctx, &tf.tile) };
+        let projection = if count == 0 { None } else { MeshProjection::new(layer, ctx, &tf.tile) };
         let loader = (count > 0).then(|| BucketPaths::loader(ctx, tf, Granularity::Fill));
         let mut rings = BucketPaths::default();
         let mut mesh = MeshBuilder::default();
@@ -130,6 +130,9 @@ struct MeshProjection<'a, P> {
     ortho: Option<OrthoBend>,
     globe: Option<&'a Warp>,
     pure_globe: bool,
+    /// Whether the rings of a pure globe's polygons are enough to draw them. Patterns, extrusions and
+    /// the extension to a pole need triangles.
+    solid_globe: bool,
     /// Whether drawing reads the points in the CRS.
     keep_crs: bool,
     one_to_one: bool,
@@ -146,7 +149,11 @@ fn near_tile(p: &[f64; 2]) -> bool {
 
 impl<'a> MeshProjection<'a, ()> {
     /// `None` for Mercator.
-    fn new(ctx: &'a Ctx<'a>, tile: &'a RenderTile) -> Option<MeshProjection<'a, impl Fn([f64; 2]) -> [f64; 2]>> {
+    fn new(
+        layer: &Layer,
+        ctx: &'a Ctx<'a>,
+        tile: &'a RenderTile,
+    ) -> Option<MeshProjection<'a, impl Fn([f64; 2]) -> [f64; 2]>> {
         let warp = ctx.transform.warp()?;
         let (project, tol, split) = ctx.tile_to_crs(tile, Granularity::Fill)?;
         let globe = Some(warp).filter(|w| w.is_globe());
@@ -157,6 +164,9 @@ impl<'a> MeshProjection<'a, ()> {
             ctx.tile_cubic(warp, tile).is_none().then(|| OrthoBend::new(tile.canonical.z, radius))
         });
         let (top, bottom) = (tile.canonical.y == 0, tile.canonical.y == (1u32 << tile.canonical.z) - 1);
+        let pure_globe = globe.is_some_and(|w| w.globeness() >= 0.9999);
+        let solid = layer.layer_type() == &crate::LayerType::Fill
+            && !layer.paint_properties().is_set(crate::expression::style::Paint::FillPattern);
         Some(MeshProjection {
             ctx,
             tile,
@@ -172,7 +182,8 @@ impl<'a> MeshProjection<'a, ()> {
             flat: smooth && ctx.flat_tile(tile),
             ortho,
             globe,
-            pure_globe: globe.is_some_and(|w| w.globeness() >= 0.9999),
+            pure_globe,
+            solid_globe: pure_globe && solid && !top && !bottom,
             keep_crs,
             one_to_one: keep_crs && warp.one_to_one(),
             north: top && globe.and_then(|w| w.north_pole()).is_some(),
@@ -183,6 +194,11 @@ impl<'a> MeshProjection<'a, ()> {
 }
 
 impl<P: Fn([f64; 2]) -> [f64; 2]> MeshProjection<'_, P> {
+    /// Whether the polygon goes on beyond the world's copy that its tile draws.
+    fn crosses_cut(&self, points: &[[f64; 2]]) -> bool {
+        self.tile.canonical.z == 0 && points.iter().any(|q| q[0] < 0.0 || q[0] > EXTENT)
+    }
+
     /// Whether a ring leaves the map. Completes `crs`, the projected `points`, up to the first that does.
     fn leaves_map(&self, points: &[[f64; 2]], crs: &mut Vec<[f64; 2]>) -> bool {
         if self.smooth {
@@ -246,6 +262,32 @@ impl<P: Fn([f64; 2]) -> [f64; 2]> MeshProjection<'_, P> {
             return 0.0;
         }
         self.globe.map_or(0.0, |w| w.globe_safe_radius_sq(self.step_world()))
+    }
+
+    /// Whether the rings, projected to `crs`, bound the projected polygon on a pure globe: they are in
+    /// view, their edges are as fine as those of triangles, and they do not turn over.
+    fn rings_hold(&self, points: &[[f64; 2]], ring_lens: &[usize], crs: &[[f64; 2]]) -> bool {
+        let whole = self.smooth && points.iter().all(near_tile);
+        if !whole && crs.len() < points.len() {
+            return false;
+        }
+        let safe_r2 = if self.step_world() <= 0.125 { self.safe_radius_sq() } else { 0.0 };
+        let inside = |q: [f64; 2]| q[0] * q[0] + q[1] * q[1] < safe_r2;
+        let mut start = 0;
+        ring_lens.iter().all(|&len| {
+            let ring = start..start + len;
+            start += len;
+            (whole || signed_area(&points[ring.clone()]) * signed_area(&crs[ring.clone()]) < 0.0)
+                && ring.clone().all(|i| {
+                    let j = if i + 1 == ring.end { ring.start } else { i + 1 };
+                    let (a, b) = (points[i], points[j]);
+                    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) <= self.step * self.step
+                        && (whole
+                            || inside(crs[i]) && inside(crs[j])
+                            || a == b
+                            || !bent(&self.project, a, b, crs[i], crs[j], 0.0))
+                })
+        })
     }
 
     /// Whether subdivided triangles still do not follow the projection, or turn over.
@@ -313,6 +355,7 @@ struct MeshBuilder {
     earcut: Option<earcut::Earcut<f64>>,
     checked: CheckedEdges,
     outline_edges: Vec<u64>,
+    rings: RingCheck,
 }
 
 impl MeshBuilder {
@@ -391,6 +434,20 @@ impl MeshBuilder {
                 rings: true,
                 ..self.polygon(start, ring_start)
             };
+        }
+        if projection.solid_globe && !off_map && self.points.len() - start > 4 {
+            let (points, ring_lens) = (&self.points[start..], &self.ring_lens[ring_start..]);
+            let first = self.outline.len();
+            if !projection.crosses_cut(points)
+                && projection.rings_hold(points, ring_lens, &self.projected)
+                && self.rings.outline(points, ring_lens, &mut self.outline)
+            {
+                return FillPolygon {
+                    outline: OnceCell::from(first..self.outline.len()),
+                    ring_outline: true,
+                    ..self.polygon(start, ring_start)
+                };
+            }
         }
         // On a flat projected tile, a polygon inside the smooth buffer whose bounding box
         // diagonal fits within `step` guarantees every earcut triangle edge <= `step`.
@@ -476,8 +533,7 @@ impl MeshBuilder {
     ) -> (bool, Option<Range<usize>>) {
         let points = &self.points[start..];
         let first = self.outline.len();
-        let cut = || projection.tile.canonical.z == 0 && points.iter().any(|q| q[0] < 0.0 || q[0] > EXTENT);
-        if projection.pure_globe && !off_map && self.indices.len() > 3 && !cut() {
+        if projection.pure_globe && !off_map && self.indices.len() > 3 && !projection.crosses_cut(points) {
             triangle_outline(points, &self.indices, &mut self.outline, &mut self.outline_edges);
         }
         let mut intact = self.outline.len() > first;

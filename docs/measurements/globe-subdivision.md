@@ -95,3 +95,23 @@ First render of the 46 globe tests on macOS arm64, native release build, 10 alte
 | #128 after optimization (10 rounds) | 343.84 | 341.57 | −1.61% |
 
 The full native suite still passes 1,155 / fails 15 / skips 696 (11/11 projected snapshots pass, 1,181/1,181 renderer reuse checks pass), and core unit tests pass 235 (2 ignored).
+
+## Solid fills without triangles
+
+A solid fill on a pure globe was already scanned from its projected outline where that stayed intact, but the bucket still triangulated the polygon and divided the triangles to find out. In a first render of VersaTiles at z6 this took a fifth of the instructions.
+
+`MeshProjection::rings_hold` now checks the ring edges alone: they are in view, no longer than a divided triangle's edge, do not bend, and the rings do not turn over. `RingCheck` ([Polygon scans for opaque fills](fill-polygon-scan.md)) shows that they neither cross nor overlap. The bucket then stores the rings as the outline and no triangles. Patterns and the tiles next to a pole still get triangles, as does whatever fails these checks. Buckets are shared between layers with the same geometry, so a pattern can still meet a polygon without triangles. It uses `edge_triangles`, like a polygon cut by the horizon.
+
+VersaTiles at 13.4° E, 52.52° N, 800 × 600, compared with c5c5f3d0 (WASM, Node, medians of 21 first renders, memory after one render):
+
+| View | Before | After |
+| --- | ---: | ---: |
+| z6, CPU time | 77.1 ms | 63.2 ms |
+| z4.2, CPU time | 80.1 ms | 52.3 ms |
+| z6, instructions | 1,116 M | 896 M |
+| z6, linear memory | 19.7 MiB | 17.6 MiB |
+| z4.2, linear memory | 21.3 MiB | 22.8 MiB |
+
+Repeated renders take the same time. Mercator views do not use this path. WASM gzip -9nc grew from 2,061,265 to 2,063,449 bytes (+2,184).
+
+Of 84 globe views (seven public styles, three centers, z1.3 to 5.5), 62 are identical. The largest difference is 115 pixels at z4.2 in the Pacific, where a dashed line of gaps in the ocean has gone. The others differ in up to 42 pixels. The five of them that were inspected differ by about a pixel along coasts.
