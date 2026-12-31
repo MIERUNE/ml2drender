@@ -156,6 +156,40 @@ Run `node --test --test-name-pattern='scattered wall colors|wall AO survives|hei
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts calls and bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
 
+#### Passing frames to JavaScript in pieces
+
+Since #791, the Wasm GPU exports return a list of little-endian `(address, byte length)` pairs of unsigned 32-bit integers. The frame owns the pieces until `clear_out` or the next output. Terrain vertex ranges and 32-bit grid indices keep their original allocations, as do building surfaces. JavaScript copies the pieces in order into one array before releasing them. The executor sees the same header and payload. This saves a contiguous copy inside Wasm, where linear memory can only grow. The JavaScript array and GPU buffers have separate costs.
+
+Build Wasm in both checkouts. From this prototype directory, set `base` to the previous checkout's `examples/webgpu-prototype` directory. Run `node measure-building-edits.mjs --frames "$base" .` to compare with `6f922d78`. Each directory supplies its own Wasm and reader. A direct `.wasm` path uses the current reader and requires a matching Wasm output format.
+
+The script checks byte equality on the first frame and after editing one building's height. Each run uses a fresh Wasm instance. Timing starts after loading the style and ends when JavaScript has the frame. Memory is the size of Wasm linear memory immediately afterwards. The script alternates build order and takes the median of six runs after two warm-ups. Omit `--frames` to measure repeated height edits including frame preparation in 20 batches of 50 after four warm-up batches.
+
+| Buildings | Wasm MiB before | Wasm MiB after | First frame bytes | Edited frame bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 6.69 | 5.75 | 957,916 | 4,184 |
+| 4,096 | 21.81 | 18.19 | 3,746,288 | 4,188 |
+| 10,000 | 55.31 | 46.63 | 9,076,604 | 4,192 |
+
+Elapsed times fluctuated under load. Adding `--cpu` to both commands measures Node main-thread CPU time with `process.threadCpuUsage()`. These are ranges of two medians on Node 26.13, rerunning with the arguments reversed. The 10,000-building first frame changed direction between runs. Repeated height edits took more CPU in both runs at all three sizes.
+
+| Buildings | First frame ms before | First frame ms after | µs/edit before | µs/edit after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 4.74–5.30 | 4.60–4.86 | 105.1–106.6 | 137.8–138.5 |
+| 4,096 | 34.05–36.82 | 32.66–32.77 | 94.4–99.8 | 102.0–115.5 |
+| 10,000 | 47.27–67.80 | 60.38–60.72 | 100.5–116.2 | 101.6–130.1 |
+
+Run `node compare-terrain.mjs "$base"` for camera movement, then repeat separately with `--wall`, `--hill` and `--edits`. Run all four again with `--dense`. The comparison uses each version's own reader and executor. Across 140 frames at one and four samples, all 146,800,640 pixels and 143,360 ordered point queries matched. Building and effect upload sizes also matched in every frame.
+
+In Chrome the older interactive path could borrow a contiguous frame synchronously. The new path assembles a JavaScript array even for immediate submission. Run `node measure-terrain.mjs --dense --queue` with and without `--local` in each checkout. The following ranges cover two medians in milliseconds, reversing checkout order for the second run. Each used 10 warm-ups and 31 updates at 1024 × 1024 with 1,024 buildings. All 13 inputs kept the same byte and write counts. Submission was slightly slower for terrain changes. Queue times varied under load, with the largest increase for ground AO radius.
+
+| Edit | Bytes / writes | Submit before | Submit after | Through queue before | Through queue after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One elevation | 14,288 / 8 | 0.9 | 1.0 | 3.3–3.4 | 3.4–3.5 |
+| Whole landscape | 1,772,304 / 7 | 7.1 | 7.2–7.4 | 9.4–9.5 | 9.5–10.1 |
+| Height | 12,096 / 3 | 0.8 | 0.8–0.9 | 3.4–3.8 | 3.2–3.7 |
+| Wall AO | 8,448 / 1 | 0.8 | 0.8 | 2.4–3.5 | 3.2–3.7 |
+| Ground AO radius | 8,448 / 1 | 0.8 | 0.8 | 3.1–4.9 | 6.0–6.4 |
+
 #### Local elevation edits
 
 At `cb247010`, editing one interior sample on the 129 × 129 grid sent three whole rows (6,192 bytes). Sending only the five affected vertices takes 80 bytes. Including building updates and uniforms, the 1,024-building demo went from 20,400 bytes in six writes to 14,288 bytes in eight writes.

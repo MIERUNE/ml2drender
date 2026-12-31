@@ -196,10 +196,49 @@ impl Run {
     }
 }
 
+/// A frame for the executor: the length of the header, the header, and its payload. The payload stays in
+/// the vectors that it was made in, as a second copy could take as much memory as all tiles.
+pub struct GpuFrame {
+    head: Vec<u8>,
+    payload: Vec<u8>,
+    /// What to insert at which places of `payload`.
+    runs: Vec<(usize, Run)>,
+}
+
+/// A piece of a [`GpuFrame`]. Words are little-endian in the frame.
+pub enum GpuFramePart<'a> {
+    Bytes(&'a [u8]),
+    Words(&'a [u32]),
+}
+
+impl GpuFrame {
+    /// The pieces that make up the frame, one after the other.
+    pub fn parts(&self) -> impl Iterator<Item = GpuFramePart<'_>> {
+        let mut cursor = 0;
+        let runs = self.runs.iter().flat_map(move |(at, run)| {
+            let before = &self.payload[std::mem::replace(&mut cursor, *at)..*at];
+            [GpuFramePart::Bytes(before), GpuFramePart::Words(run.words())]
+        });
+        let rest = self.runs.last().map_or(0, |(at, _)| *at);
+        std::iter::once(GpuFramePart::Bytes(&self.head)).chain(runs).chain([GpuFramePart::Bytes(&self.payload[rest..])])
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in self.parts() {
+            match part {
+                GpuFramePart::Bytes(bytes) => out.extend_from_slice(bytes),
+                GpuFramePart::Words(words) => out.extend(words.iter().flat_map(|w| w.to_le_bytes())),
+            }
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 struct Writer {
     // Small writes and images are copied as they arrive. Surfaces and new meshes
-    // are whole vectors already, so splice them in only when the header size is known.
+    // are whole vectors already, so they stay where they are.
     payload: Vec<u8>,
     runs: Vec<(usize, Run)>,
     run_bytes: usize,
@@ -218,11 +257,11 @@ impl Writer {
         self.record(mesh, "vertex", offset, start);
     }
 
-    /// Fill a new buffer.
-    fn whole(&mut self, mesh: u32, buffer: &str, words: Vec<u32>) {
+    /// Keep the original allocation, including for partial terrain updates.
+    fn owned_words(&mut self, mesh: u32, buffer: &str, at: usize, words: Vec<u32>) {
         let start = self.len();
         self.run(Run::Words(words));
-        self.record(mesh, buffer, 0, start);
+        self.record(mesh, buffer, at * 4, start);
     }
 
     fn run(&mut self, run: Run) {
@@ -230,20 +269,13 @@ impl Writer {
         self.runs.push((self.payload.len(), run));
     }
 
-    fn finish(self, header: &[u8]) -> Vec<u8> {
+    fn finish(self, header: &str) -> GpuFrame {
         let size = header.len().next_multiple_of(4);
-        let mut bytes = Vec::with_capacity(4 + size + self.len());
-        bytes.extend_from_slice(&(size as u32).to_le_bytes());
-        bytes.extend_from_slice(header);
-        bytes.resize(4 + size, b' ');
-        let mut cursor = 0;
-        for (at, run) in self.runs {
-            bytes.extend_from_slice(&self.payload[cursor..at]);
-            bytes.extend(run.words().iter().flat_map(|w| w.to_le_bytes()));
-            cursor = at;
-        }
-        bytes.extend_from_slice(&self.payload[cursor..]);
-        bytes
+        let mut head = Vec::with_capacity(4 + size);
+        head.extend_from_slice(&(size as u32).to_le_bytes());
+        head.extend_from_slice(header.as_bytes());
+        head.resize(4 + size, b' ');
+        GpuFrame { head, payload: self.payload, runs: self.runs }
     }
 
     /// Write to `offset` of a buffer. `offset` and the length are multiples of four.
@@ -522,7 +554,7 @@ impl Renderer {
     /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
     /// render. A layer that it cannot draw is left out of both, and listed with the reason in the
     /// header's `skipped`.
-    pub fn gpu_frame(&mut self) -> Result<Vec<u8>, Error> {
+    pub fn gpu_frame(&mut self) -> Result<GpuFrame, Error> {
         self.gpu_frame_at_pitch(0.)
     }
 
@@ -539,7 +571,7 @@ impl Renderer {
     }
 
     /// Tilt a north-up building scene towards the north by 0 to 60 degrees.
-    pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<Vec<u8>, Error> {
+    pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<GpuFrame, Error> {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -561,7 +593,7 @@ impl Renderer {
         oldest: u64,
         now_ms: Option<f64>,
         symbol_fade_duration: f64,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<GpuFrame, Error> {
         let now_ms = now_ms.filter(|t| t.is_finite());
         let symbol_time =
             now_ms.map(|t| t / symbol_fade_duration).filter(|t| t.is_finite() && symbol_fade_duration > 0.);
@@ -584,7 +616,7 @@ impl Renderer {
         pitch: f64,
         now_ms: Option<f64>,
         symbol_time: Option<f64>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<GpuFrame, Error> {
         if !(0.0..=60.).contains(&pitch) {
             return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
         }
@@ -633,7 +665,7 @@ impl Renderer {
         old_sheet: Option<u32>,
         pitch: f64,
         mut clocks: Clocks,
-    ) -> Result<(Vec<u8>, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
+    ) -> Result<(GpuFrame, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
         let [w, h] = self.transform.pixel_size();
         let clip = [0, 0, w, h];
         let ctx = self.ctx();
@@ -1120,13 +1152,13 @@ impl Renderer {
                         if index16 {
                             out.words_u16(meshes.next, "index", 0, &indices);
                         } else {
-                            out.words(meshes.next, "index", 0, &indices);
+                            out.owned_words(meshes.next, "index", 0, indices);
                         }
                         (meshes.next, Some(camera::GridPatch::full(grid.size)))
                     };
                     if let Some(update) = update {
                         update.vertex_ranges(grid.size, |range| {
-                            out.words(id, "vertex", range.start * 4, grid.vertices(range).as_flattened());
+                            out.owned_words(id, "vertex", range.start * 4, grid.vertices(range).into_flattened());
                         });
                     }
                     meshes.grid_mesh = Some((id, grid.size));
@@ -1267,11 +1299,11 @@ impl Renderer {
                         "modes": modes,
                         "shades": sizes,
                     }));
-                    out.whole(id, "vertex", mesh.vertices);
+                    out.owned_words(id, "vertex", 0, mesh.vertices);
                     if index16 {
                         out.words_u16(id, "index", 0, &mesh.indices);
                     } else {
-                        out.whole(id, "index", mesh.indices);
+                        out.owned_words(id, "index", 0, mesh.indices);
                     }
                     for (k, channel) in channels.iter().enumerate() {
                         if modes[k] == CLASS_INDEXED {
@@ -1354,7 +1386,7 @@ impl Renderer {
             json!({"width":w,"height":h,"drape":drape.map(|d|d.0),"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
             "draws":draws,"drops":drops,"covers":covers,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
             .to_string();
-        Ok((out.finish(header.as_bytes()), index, inputs))
+        Ok((out.finish(&header), index, inputs))
     }
 }
 

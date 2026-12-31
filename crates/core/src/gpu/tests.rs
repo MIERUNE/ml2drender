@@ -22,7 +22,7 @@ fn surface_uploads_batch_sparse_words_and_dense_runs() {
         out.update_surface(1, new.len(), &old, &rows, &rows);
         let creates = if stage == 0 { vec![json!({"mesh":1, "vertices":960*16})] } else { vec![] };
         let header = json!({"creates":creates, "writes":out.writes, "drops":[], "resizes":[], "grows":[]});
-        gpu.apply(&out.finish(&serde_json::to_vec(&header).unwrap()));
+        gpu.apply(&out.finish(&header.to_string()));
         let writes = header["writes"].as_array().unwrap();
         assert_eq!(writes.len(), [20, 1, 2, 2][stage]);
         if stage == 1 {
@@ -53,10 +53,34 @@ fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
     assert_eq!(out.writes[3]["start"], 40);
     assert_eq!(out.writes[4]["start"], 72);
 
-    let frame = out.finish(b"{}");
+    let frame = out.finish("{}").to_bytes();
     assert_eq!(&frame[..8], b"\x04\0\0\0{}  ");
     let expected: Vec<_> = (0_u32..=9).chain(1..=8).chain([10]).flat_map(u32::to_le_bytes).collect();
     assert_eq!(frame[8..], expected);
+}
+
+#[test]
+fn frame_parts_keep_grid_and_surface_allocations_and_order() {
+    let mut out = Writer::default();
+    let rows = Arc::new(vec![[0; 4], [1, 2, 3, 4]]);
+    let grid = vec![[5, 6, 7, 8]];
+    let row_ptr = rows[1].as_ptr();
+    let grid_ptr = grid[0].as_ptr();
+    out.surface(1, &rows, 1..2);
+    out.owned_words(2, "vertex", 12, grid.into_flattened());
+    out.words(3, "index", 0, &[9]);
+    assert_eq!(out.writes[1], json!({"mesh":2,"buffer":"vertex","offset":48,"start":16,"length":16}));
+    let frame = out.finish("{}");
+    drop(rows);
+    let pointers: Vec<_> = frame
+        .parts()
+        .filter_map(|part| match part {
+            GpuFramePart::Words(words) => Some(words.as_ptr()),
+            GpuFramePart::Bytes(_) => None,
+        })
+        .collect();
+    assert_eq!(pointers, [row_ptr, grid_ptr]);
+    assert_eq!(&frame.to_bytes()[8..], (1_u32..=9).flat_map(u32::to_le_bytes).collect::<Vec<_>>());
 }
 
 /// Stands in for the executor: buffers by mesh, and the last header.
@@ -73,7 +97,8 @@ struct Gpu {
 type Triangle = ([Vec<u32>; 3], Vec<u8>);
 
 impl Gpu {
-    fn apply(&mut self, frame: &[u8]) {
+    fn apply(&mut self, frame: &GpuFrame) {
+        let frame = &frame.to_bytes();
         let n = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
         let header: J = serde_json::from_slice(&frame[4..4 + n]).unwrap();
         let payload = &frame[4 + n..];

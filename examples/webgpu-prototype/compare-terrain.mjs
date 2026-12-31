@@ -8,11 +8,17 @@ const modes = ['--wall', '--hill', '--edits'].filter(flag => process.argv.includ
 if (modes.length > 1) throw new Error('Choose only one of --wall, --hill and --edits');
 const root = resolve(process.argv[2]);
 const baseline = resolve(root, 'public/ml2drender_wasm.wasm');
-const previous = await build({
-  root, configFile: false, envFile: false, logLevel: 'error',
-  build: { write: false, target: 'esnext', lib: { entry: resolve(root, 'src/executor.ts'), formats: ['es'] } },
-});
-const executor = (Array.isArray(previous) ? previous[0] : previous).output[0].code;
+// The Wasm output may be a byte buffer or a list of pieces. Each build
+// needs its own reader as well as the executor for its draw commands.
+async function previousModule(name) {
+  const previous = await build({
+    root, configFile: false, envFile: false, logLevel: 'error',
+    build: { write: false, target: 'esnext', lib: { entry: resolve(root, `src/${name}.ts`), formats: ['es'] } },
+  });
+  return (Array.isArray(previous) ? previous[0] : previous).output[0].code;
+}
+const executor = await previousModule('executor');
+const reader = await previousModule('core');
 const server = await createServer({ root: import.meta.dirname, logLevel: 'error', server: { port: 0 } });
 await server.listen();
 let browser;
@@ -26,26 +32,27 @@ try {
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
   await page.route('**/before.js', route => route.fulfill({ body: executor, contentType: 'text/javascript' }));
+  await page.route('**/reader.js', route => route.fulfill({ body: reader, contentType: 'text/javascript' }));
   await page.route('**/before.wasm', route => route.fulfill({ path: baseline, contentType: 'application/wasm' }));
   const url = new URL('buildings.html', server.resolvedUrls.local[0]);
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
   const results = await page.evaluate(async mode => {
-    const { Core, loadCore } = await import('/src/core.ts');
+    const current = await import('/src/core.ts');
     const { Executor } = await import('/src/executor.ts');
     const { style, landscape } = await import('/src/buildings.ts');
     const { view } = await import('/src/scene.ts');
     const grid = landscape(60);
-    const init = async (url, Renderer) => {
+    const init = async (url, { Core, loadCore }, Renderer) => {
       const core = new Core(await loadCore(url), style, view());
       const gpu = await Renderer.create(document.createElement('canvas'));
       core.setTerrain(grid);
       gpu.setGroundLighting(0.7);
       return { core, gpu };
     };
-    const before = await init('/before.wasm', (await import('/before.js')).Executor);
-    const after = await init('/ml2drender_wasm.wasm', Executor);
+    const before = await init('/before.wasm', await import('/reader.js'), (await import('/before.js')).Executor);
+    const after = await init('/ml2drender_wasm.wasm', current, Executor);
     const rows = [];
     const sample = async ({ core, gpu }, camera) => {
       core.setView(camera);

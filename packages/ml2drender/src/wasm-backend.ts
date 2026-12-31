@@ -19,7 +19,7 @@ import {
   screenCamera, styles, takeFeatureIndex, type ViewArgs, viewArgs, type WasmExports,
 } from './wasm-bridge.ts';
 import {
-  brokenInstances, check, encoder, markTrap, numericOutput, outputText, withBytes, withOutput, withText,
+  brokenInstances, check, encoder, gpuFrameOutput, markTrap, numericOutput, outputText, withBytes, withOutput, withText,
 } from './wasm-memory.ts';
 import { type Core, type GlyphRequests, released, type Requests, WasmResourceLoader } from './wasm-resources.ts';
 
@@ -123,9 +123,14 @@ export class WasmBackend implements Backend {
   async gpuFrame(view: CoreView, signal: AbortSignal) {
     const draw = this.wasm.renderer_gpu_frame_ms;
     if (!draw) throw new Error('This Wasm build has no WebGPU prototype');
-    const bytes = await this.run(view, new Uint8Array(), undefined, signal,
+    let bytes = new Uint8Array();
+    await this.run(view, new Uint8Array(), undefined, signal,
       loading => { this.isLoading = loading; },
-      (handle, oldest) => draw(handle, 0, oldest, performance.now(), this.settings.fadeDuration));
+      (handle, oldest) => {
+        const ok = draw(handle, 0, oldest, performance.now(), this.settings.fadeDuration);
+        if (ok) bytes = gpuFrameOutput(this.wasm);
+        return ok;
+      });
     return { bytes, loading: this.isLoading };
   }
 

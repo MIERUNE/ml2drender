@@ -40,6 +40,8 @@ use layer_draw::LayerPass;
 pub(crate) mod geojson;
 #[cfg(feature = "gpu-prototype")]
 mod gpu;
+#[cfg(feature = "gpu-prototype")]
+pub use gpu::{GpuFrame, GpuFramePart};
 mod hash;
 mod image;
 #[cfg(not(target_arch = "wasm32"))]
