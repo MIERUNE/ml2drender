@@ -269,6 +269,34 @@ impl RadialFootprint {
     }
 }
 
+// Flat roofs have a single normal. Precompute both endpoints, preserving the
+// original floating-point shading for fractional shadows and pitched roofs.
+struct RoofPaint {
+    color: [u8; 3],
+    sunlit: [u8; 3],
+    shaded: [u8; 3],
+}
+
+impl RoofPaint {
+    fn new(light: &LightParams, color: [u8; 3]) -> Self {
+        let up = [0.0, 0.0, 1.0];
+        Self { color, sunlit: light.shade_roof(color, up, 0.0), shaded: light.shade_roof(color, up, 1.0) }
+    }
+
+    #[inline]
+    fn lit(&self, light: &LightParams, normal: [f32; 3], shadow: f32) -> [u8; 3] {
+        if normal[2] == 1.0 && normal[0] == 0.0 && normal[1] == 0.0 {
+            if shadow == 0.0 {
+                return self.sunlit;
+            }
+            if shadow == 1.0 {
+                return self.shaded;
+            }
+        }
+        light.shade_roof(self.color, normal, shadow)
+    }
+}
+
 struct FeatureShape {
     triangles: Vec<[[f64; 2]; 3]>,
     height: f32,
@@ -282,7 +310,7 @@ struct FeatureShape {
     radial: Option<RadialFootprint>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RoofFrame {
     center: [f64; 2],
     /// Unit descent axis (perpendicular to ridge for gabled/round/saltbox).
@@ -446,14 +474,9 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             max_height_m = max_height_m.max(height);
 
             paths.load_with_loader(tf, bf.index, None, &loader);
-            if paths.iter().len() == 0 {
-                continue;
-            }
-
             classify_paths(paths.iter(), 500, |poly| {
                 flat_coords.clear();
                 hole_idx.clear();
-                let mut outer_screen = Vec::new();
                 for (ri, &(_, ring_idx)) in poly.iter().enumerate() {
                     let ring = paths.path(ring_idx);
                     if ring.len() < 3 {
@@ -466,9 +489,6 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
                         let w = to_world(p);
                         let s = ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]);
                         flat_coords.push(s);
-                        if ri == 0 {
-                            outer_screen.push(s);
-                        }
                     }
                 }
                 if flat_coords.len() < 3 {
@@ -480,9 +500,14 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
                     return;
                 }
 
-                let frame = RoofFrame::compute(&outer_screen, roof_dir_rad);
+                let outer_screen = &flat_coords[..hole_idx.first().copied().unwrap_or(flat_coords.len())];
+                let frame = if roof_shape == RoofShape::Flat {
+                    RoofFrame::default()
+                } else {
+                    RoofFrame::compute(outer_screen, roof_dir_rad)
+                };
                 let radial =
-                    roof_shape.uses_radial_wedges().then(|| RadialFootprint::from_ring(&outer_screen)).flatten();
+                    roof_shape.uses_radial_wedges().then(|| RadialFootprint::from_ring(outer_screen)).flatten();
                 let eaves = if roof_shape == RoofShape::Flat {
                     height
                 } else {
@@ -547,11 +572,15 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     // Keep the strongest ground occlusion per pixel. Short walls and raised bases
     // contribute less as the clearance approaches the occlusion radius.
     let mut ao_emitter = if ao_radius_px > 0.0 { vec![0.0f32; n] } else { Vec::new() };
-    let mut normal_buf = vec![[0.0f32, 0.0, 1.0]; n];
-    let mut roof_rgb = vec![[0u8; 3]; n];
+    let flat = shapes.iter().all(|s| s.height <= s.eaves + 1e-4);
+    let mut normal_buf = if flat { Vec::new() } else { vec![[0.0f32, 0.0, 1.0]; n] };
+    let mut roof_ids = vec![0u32; n];
+    let mut coverage = vec![0u16; n];
+    let mut paints = Vec::with_capacity(shapes.len());
 
     // 1. Rasterize roofs into the 2.5D height buffer (higher elevation wins; ties follow style order).
-    for shape in &shapes {
+    for (id, shape) in shapes.iter().enumerate() {
+        paints.push(RoofPaint::new(&light, shape.color));
         let ao_strength = if ao_radius_px > 0.0 && ao_radius_m > 0.0 {
             let r = ao_radius_m as f32;
             let lifted = 1.0 - (shape.base / r).clamp(0.0, 1.0);
@@ -561,7 +590,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             0.0
         };
         rasterize_roof(
-            shape,
+            &shapes,
             ao_strength,
             m_per_px,
             (origin_x, origin_y, bw, bh),
@@ -569,7 +598,9 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             columns.as_mut(),
             &mut ao_emitter,
             &mut normal_buf,
-            &mut roof_rgb,
+            &mut roof_ids,
+            &mut coverage,
+            id as u32,
         );
     }
 
@@ -603,22 +634,37 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             }
             let b_idx = row_b + (x - cx0) + pad_l;
             let h = height_buf[b_idx];
-            let shadow = shadow_buf.get(b_idx).copied().unwrap_or(0.0);
 
-            if h < 0.0 {
-                // Ground pixel: apply directional shadow + ground AO.
-                let ao = ao_buf.get(b_idx).copied().unwrap_or(1.0);
-                if shadow > 0.0 || ao < 1.0 {
-                    let factor = light.ground_factor(shadow, ao);
+            let mask = coverage[b_idx];
+            let mut lighting = b_idx;
+            if mask != 0x1ff {
+                // Sample the missing surface across a silhouette. Using the
+                // roof's shadow for the exposed ground leaves a bright seam.
+                let mut ground = b_idx;
+                if mask != 0 {
+                    let peer = edge_neighbor(b_idx, bw, &height_buf, &roof_ids);
+                    if h < 0.0 {
+                        lighting = peer;
+                    } else {
+                        ground = peer;
+                    }
+                }
+                let ground_shadow = shadow_buf.get(ground).copied().unwrap_or(0.0);
+                let ao = ao_buf.get(ground).copied().unwrap_or(1.0);
+                if ground_shadow > 0.0 || ao < 1.0 {
+                    let factor = light.ground_factor(ground_shadow, ao);
                     let dst = &mut target.px[t_idx];
                     let a = dst[3];
                     for c in 0..3 {
                         dst[c] = ((f32::from(dst[c]) * factor[c]).round() as u8).min(a);
                     }
                 }
-            } else {
-                // Roof pixel: shade with directional sun + ambient, then composite once at `opacity`.
-                let lit = light.shade_roof(roof_rgb[b_idx], normal_buf[b_idx], shadow);
+            }
+            if mask != 0 {
+                let opacity = if mask == 0x1ff { opacity } else { opacity * (mask.count_ones() as f32 / 9.0) };
+                let normal = if flat { [0.0, 0.0, 1.0] } else { normal_buf[lighting] };
+                let shadow = shadow_buf.get(lighting).copied().unwrap_or(0.0);
+                let lit = paints[roof_ids[b_idx] as usize].lit(&light, normal, shadow);
                 if opacity >= 1.0 {
                     target.px[t_idx] = [lit[0], lit[1], lit[2], 255];
                 } else {
@@ -635,9 +681,42 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     }
 }
 
+// At the fringe, sample the adjacent ground or a roof of the same material.
+// Keep the center sample for very thin features and isolated subpixel holes.
+#[inline]
+fn edge_neighbor(i: usize, w: usize, heights: &[f32], ids: &[u32]) -> usize {
+    let roof = heights[i] >= 0.0;
+    let x = i % w;
+    for j in [if x > 0 { i - 1 } else { i }, if x + 1 < w { i + 1 } else { i }, i.wrapping_sub(w), i + w] {
+        if j < heights.len() && (heights[j] < 0.0) == roof && (roof || ids[j] == ids[i]) {
+            return j;
+        }
+    }
+    i
+}
+
+// Each run is one of three subrows. The two ends can cover part of
+// a pixel, all samples between them form a contiguous strip.
+#[inline]
+fn mark_run(start: usize, end: usize, shift: usize, masks: &mut [u16]) {
+    let first = start / 3;
+    let last = (end - 1) / 3;
+    let left = 7u16 << (start % 3) & 7;
+    let right = 7u16 >> (2 - (end - 1) % 3);
+    if first == last {
+        masks[first] |= (left & right) << shift;
+    } else {
+        masks[first] |= left << shift;
+        masks[last] |= right << shift;
+        for m in &mut masks[first + 1..last] {
+            *m |= 7 << shift;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_roof(
-    shape: &FeatureShape,
+    shapes: &[FeatureShape],
     ao_strength: f32,
     m_per_px: f64,
     (origin_x, origin_y, bw, bh): (f64, f64, usize, usize),
@@ -645,52 +724,46 @@ fn rasterize_roof(
     mut columns: Option<&mut ShadowColumns>,
     ao_emitter: &mut [f32],
     normal_buf: &mut [[f32; 3]],
-    roof_rgb: &mut [[u8; 3]],
+    roof_ids: &mut [u32],
+    coverage: &mut [u16],
+    id: u32,
 ) {
+    let shape = &shapes[id as usize];
     let flat = shape.roof_shape == RoofShape::Flat || shape.height <= shape.eaves + 1e-4;
     let rise = shape.height - shape.eaves;
     let frame = shape.frame;
     let track_ao = !ao_emitter.is_empty() && ao_strength > 0.0;
 
     for &tri in &shape.triangles {
-        let pts = tri.map(|p| [p[0] - origin_x, p[1] - origin_y]);
-        let min_x = pts[0][0].min(pts[1][0]).min(pts[2][0]);
-        let max_x = pts[0][0].max(pts[1][0]).max(pts[2][0]);
-        let min_y = pts[0][1].min(pts[1][1]).min(pts[2][1]);
-        let max_y = pts[0][1].max(pts[1][1]).max(pts[2][1]);
-
-        let x0 = ((min_x - 0.5).ceil() as isize).max(0) as usize;
-        let x1 = (((max_x - 0.5).floor() as isize + 1).min(bw as isize)).max(0) as usize;
-        let y0 = ((min_y - 0.5).ceil() as isize).max(0) as usize;
-        let y1 = (((max_y - 0.5).floor() as isize + 1).min(bh as isize)).max(0) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-
-        // Orient edges CCW in y-down screen coordinates (signed area > 0).
-        let area = edge_fn(pts[0], pts[1], pts[2]);
-        if area.abs() < 1e-8 {
-            continue;
-        }
-        let [a, b, c] = if area > 0.0 { pts } else { [pts[0], pts[2], pts[1]] };
-        let tl_ab = is_top_left(a, b);
-        let tl_bc = is_top_left(b, c);
-        let tl_ca = is_top_left(c, a);
-
-        for y in y0..y1 {
-            let py = y as f64 + 0.5;
+        // The original roof scan includes right and bottom edges. Reflect X
+        // so the shared left/bottom scan preserves ties at pixel centers.
+        // An odd grid preserves one center sample for AO and shadows. Union
+        // subpixel bits across triangles so internal diagonals and adjoining
+        // roofs never blend twice or expose the underlying ground.
+        let width = 3 * bw;
+        let pts = tri.map(|p| [(bw as f64 - (p[0] - origin_x)) * 3.0, (p[1] - origin_y) * 3.0]);
+        let Some(setup) = raster::Setup::new([0, 0, width, 3 * bh], pts) else { continue };
+        setup.runs(|sy, left, right| {
+            let (start, end) = (width - right, width - left);
+            let y = sy / 3;
             let row = y * bw;
-            for x in x0..x1 {
-                let px = x as f64 + 0.5;
-                let e0 = edge_fn(a, b, [px, py]);
-                let e1 = edge_fn(b, c, [px, py]);
-                let e2 = edge_fn(c, a, [px, py]);
-                let inside = (e0 > 0.0 || (e0 == 0.0 && tl_ab))
-                    && (e1 > 0.0 || (e1 == 0.0 && tl_bc))
-                    && (e2 > 0.0 || (e2 == 0.0 && tl_ca));
-                if !inside {
-                    continue;
+            let shift = 3 * (sy % 3);
+            // The center sample owns the material wherever it hits a roof. At
+            // the fringe, use the highest covering roof so a lower deck drawn
+            // later cannot recolor the silhouette. Equal heights keep draw order.
+            let lo = row + start / 3;
+            let hi = row + end.div_ceil(3);
+            let owners = &mut roof_ids[lo..hi];
+            for ((owner, &height), &mask) in owners.iter_mut().zip(&height_buf[lo..hi]).zip(&coverage[lo..hi]) {
+                if height < 0.0 && (mask == 0 || shape.height >= shapes[*owner as usize].height) {
+                    *owner = id;
                 }
+            }
+            mark_run(start, end, shift, &mut coverage[row..row + bw]);
+            if shift != 3 {
+                return;
+            }
+            for x in (start + 1) / 3..(end + 1) / 3 {
                 let idx = row + x;
                 if track_ao && ao_strength > ao_emitter[idx] {
                     ao_emitter[idx] = ao_strength;
@@ -702,7 +775,7 @@ fn rasterize_roof(
                         shape.roof_shape,
                         frame,
                         shape.radial.as_ref(),
-                        [px + origin_x, py + origin_y],
+                        [x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y],
                         shape.eaves,
                         rise,
                         m_per_px,
@@ -714,11 +787,13 @@ fn rasterize_roof(
                 }
                 if z >= height_buf[idx] {
                     height_buf[idx] = z;
-                    normal_buf[idx] = normal;
-                    roof_rgb[idx] = shape.color;
+                    if !normal_buf.is_empty() {
+                        normal_buf[idx] = normal;
+                    }
+                    roof_ids[idx] = id;
                 }
             }
-        }
+        });
     }
 }
 
@@ -853,18 +928,6 @@ fn eval_pitched_roof(
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
     [v[0] / len, v[1] / len, v[2] / len]
-}
-
-#[inline]
-fn edge_fn(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
-    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
-}
-
-#[inline]
-fn is_top_left(a: [f64; 2], b: [f64; 2]) -> bool {
-    let dy = b[1] - a[1];
-    let dx = b[0] - a[0];
-    dy > 0.0 || (dy == 0.0 && dx < 0.0)
 }
 
 /// Exact 2D Euclidean Distance Transform (Felzenszwalb & Huttenlocher, O(W*H)) for Ground AO,
@@ -1100,27 +1163,30 @@ fn compute_horizon_shadows(
                 }
             }
 
-            // Linearly splat shadow coverage across the two pixels straddling `min_ex` so
-            // consecutive rays blend smoothly without a periodic sawtooth jump.
-            let m_lo = min_ex.floor() as isize;
-            let frac = (min_ex - m_lo as f64) as f32;
-            let w_lo = 1.0 - frac;
-            let w_hi = frac;
+            // No receiver is below ground. Even the lowest one cannot
+            // be shadowed once the horizon has dropped to its height.
+            if max_k - d > bias {
+                // Linearly splat shadow coverage across the two pixels straddling `min_ex` so
+                // consecutive rays blend smoothly without a periodic sawtooth jump.
+                let m_lo = min_ex.floor() as isize;
+                let frac = (min_ex - m_lo as f64) as f32;
+                let w_lo = 1.0 - frac;
+                let w_hi = frac;
 
-            for &(m_pix, weight) in &[(m_lo, w_lo), (m_lo + 1, w_hi)] {
-                if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
-                    continue;
-                }
-                let h = read_h(maj, m_pix);
-                let cur_k = h + d;
-                let excess = max_k - cur_k;
-                if excess > bias {
-                    let cov = ((excess - bias) * inv_k).min(1.0);
-                    let idx = if x_major { (m_pix as usize) * bw + maj } else { maj * bw + (m_pix as usize) };
-                    shadow[idx] += cov * weight;
+                for &(m_pix, weight) in &[(m_lo, w_lo), (m_lo + 1, w_hi)] {
+                    if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
+                        continue;
+                    }
+                    let h = read_h(maj, m_pix);
+                    let cur_k = h + d;
+                    let excess = max_k - cur_k;
+                    if excess > bias {
+                        let cov = ((excess - bias) * inv_k).min(1.0);
+                        let idx = if x_major { (m_pix as usize) * bw + maj } else { maj * bw + (m_pix as usize) };
+                        shadow[idx] += cov * weight;
+                    }
                 }
             }
-
             let cur_h = read_h(maj, min_near);
             if cur_h > 0.0 {
                 max_k = max_k.max(cur_h + d);
@@ -1341,35 +1407,37 @@ fn compute_interval_shadows(
                 }
             }
 
-            // Discard spans whose top has fallen below ground.
-            let mut write = 0;
-            for read in 0..spans.len() {
-                if spans[read][1] > d - k + bias {
-                    spans[write] = spans[read];
-                    write += 1;
-                }
-            }
-            spans.truncate(write);
-
-            let m_lo = min_ex.floor() as isize;
-            let frac = (min_ex - m_lo as f64) as f32;
-            for &(m_pix, weight) in &[(m_lo, 1.0 - frac), (m_lo + 1, frac)] {
-                if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
-                    continue;
-                }
-                let idx = if x_major { (m_pix as usize) * bw + maj } else { maj * bw + (m_pix as usize) };
-                let cur_k = height_buf[idx].max(0.0) + d;
-                let mut cov = 0.0f32;
-                for &[lo, hi] in &spans {
-                    let from_top = (hi - cur_k - bias) * inv_k;
-                    let from_bot = (cur_k - lo + k) * inv_k;
-                    let c = from_top.min(from_bot).clamp(0.0, 1.0);
-                    if c > cov {
-                        cov = c;
+            if !spans.is_empty() {
+                // Discard spans whose top has fallen below ground.
+                let mut write = 0;
+                for read in 0..spans.len() {
+                    if spans[read][1] > d - k + bias {
+                        spans[write] = spans[read];
+                        write += 1;
                     }
                 }
-                if cov > 0.0 {
-                    shadow[idx] += cov * weight;
+                spans.truncate(write);
+
+                let m_lo = min_ex.floor() as isize;
+                let frac = (min_ex - m_lo as f64) as f32;
+                for &(m_pix, weight) in &[(m_lo, 1.0 - frac), (m_lo + 1, frac)] {
+                    if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
+                        continue;
+                    }
+                    let idx = if x_major { (m_pix as usize) * bw + maj } else { maj * bw + (m_pix as usize) };
+                    let cur_k = height_buf[idx].max(0.0) + d;
+                    let mut cov = 0.0f32;
+                    for &[lo, hi] in &spans {
+                        let from_top = (hi - cur_k - bias) * inv_k;
+                        let from_bot = (cur_k - lo + k) * inv_k;
+                        let c = from_top.min(from_bot).clamp(0.0, 1.0);
+                        if c > cov {
+                            cov = c;
+                        }
+                    }
+                    if cov > 0.0 {
+                        shadow[idx] += cov * weight;
+                    }
                 }
             }
 
@@ -1435,6 +1503,31 @@ fn smooth_shadows_depth_aware(raw: &[f32], height_buf: &[f32], bw: usize, bh: us
                 }
             }
             let h0 = height_buf[idx];
+            if interior_y && x > 0 && x + 1 < bw && h0 < 0.0 {
+                let above = idx - bw;
+                let below = idx + bw;
+                if height_buf[above - 1] < 0.0
+                    && height_buf[above] < 0.0
+                    && height_buf[above + 1] < 0.0
+                    && height_buf[idx - 1] < 0.0
+                    && height_buf[idx + 1] < 0.0
+                    && height_buf[below - 1] < 0.0
+                    && height_buf[below] < 0.0
+                    && height_buf[below + 1] < 0.0
+                {
+                    out[idx] = (raw[above - 1]
+                        + 2.0 * raw[above]
+                        + raw[above + 1]
+                        + 2.0 * raw[idx - 1]
+                        + 4.0 * c0
+                        + 2.0 * raw[idx + 1]
+                        + raw[below - 1]
+                        + 2.0 * raw[below]
+                        + raw[below + 1])
+                        * (1.0 / 16.0);
+                    continue;
+                }
+            }
             let mut acc = 0.0f32;
             let mut wsum = 0.0f32;
             for dy in 0..3usize {
@@ -1468,6 +1561,65 @@ fn smooth_shadows_depth_aware(raw: &[f32], height_buf: &[f32], bw: usize, bh: us
 mod tests {
     use crate::{Renderer, View};
     use serde_json::json;
+
+    #[test]
+    fn fractional_roof_edges_and_no_cracks_or_double_blending() {
+        // Two triangles forming a square, displaced one third of a pixel.
+        let pts = [
+            [1.0 / 3.0, 1.0 / 3.0],
+            [2.0 + 1.0 / 3.0, 1.0 / 3.0],
+            [2.0 + 1.0 / 3.0, 2.0 + 1.0 / 3.0],
+            [1.0 / 3.0, 2.0 + 1.0 / 3.0],
+        ];
+        let mut heights = [-1.0; 9];
+        let mut ids = [0; 9];
+        let mut masks = [0; 9];
+        let shapes = [[0, 1, 2], [0, 2, 3]].map(|corners| super::FeatureShape {
+            triangles: vec![corners.map(|k| pts[k])],
+            height: 2.,
+            base: 0.,
+            eaves: 2.,
+            color: [0; 3],
+            roof_shape: super::RoofShape::Flat,
+            frame: super::RoofFrame::default(),
+            radial: None,
+        });
+        for i in 0..shapes.len() {
+            super::rasterize_roof(
+                &shapes,
+                0.,
+                1.,
+                (0., 0., 3, 3),
+                &mut heights,
+                None,
+                &mut [],
+                &mut [],
+                &mut ids,
+                &mut masks,
+                i as u32,
+            );
+        }
+        assert_eq!(masks.map(u16::count_ones), [4, 6, 2, 6, 9, 3, 2, 3, 1]);
+        assert_eq!(heights, [2., 2., -1., 2., 2., -1., -1., -1., -1.]);
+        assert_eq!(ids[7], 1);
+    }
+
+    #[test]
+    fn subrows_match_individual_samples() {
+        for start in 0..30 {
+            for end in start + 1..=30 {
+                for shift in [0, 3, 6] {
+                    let mut expected = [0u16; 10];
+                    for x in start..end {
+                        expected[x / 3] |= 1 << (shift + x % 3);
+                    }
+                    let mut masks = [0u16; 10];
+                    super::mark_run(start, end, shift, &mut masks);
+                    assert_eq!(masks, expected);
+                }
+            }
+        }
+    }
 
     fn ortho_view(center: [f64; 2], zoom: f64, width: u32, height: u32) -> View {
         View { center, zoom, bearing: 0.0, width, height, pixel_ratio: 1.0, margin: 0, tiled: false }
@@ -1714,10 +1866,10 @@ mod tests {
 
     #[test]
     fn overlapping_decks_and_building_cast_separate_shadows_in_any_order() {
-        // At z16 the footprint spans x ≈ 123..133. A 45° sun from the west offsets
-        // each shadow by about 0.84 px per metre, exposing both gaps on the ground.
+        // At z16 the footprint spans x ≈ 123.7..132.3, missing the centers of the edge pixels.
+        // A 45° sun from the west offsets each shadow by about 0.84 px per metre, exposing both gaps on the ground.
         let mut features = [(0, 10), (35, 42), (70, 80)]
-            .map(|(base, h)| rect_feature(-0.00005, -0.0002, 0.00005, 0.0002, json!({"h": h, "base": base})));
+            .map(|(base, h)| rect_feature(-0.000046, -0.0002, 0.000046, 0.0002, json!({"h": h, "base": base})));
         let render = |features: &[_]| {
             let style = json!({
                 "version": 8,
@@ -1726,6 +1878,7 @@ mod tests {
                 "layers": [
                     {"id": "bg", "type": "background", "paint": {"background-color": "#f0f0f0"}},
                     {"id": "decks", "type": "fill-extrusion", "source": "b", "paint": {
+                        "fill-extrusion-color": ["case", [">", ["get", "h"], 60], "#3060ef", "#d04010"],
                         "fill-extrusion-base": ["get", "base"], "fill-extrusion-height": ["get", "h"]
                     }}
                 ]
@@ -1733,6 +1886,8 @@ mod tests {
             render_geojson(style, ortho_view([0.0, 0.0], 16.0, 256, 256))
         };
         let img = render(&features);
+        let edge = &img[(128 * 256 + 132) * 4..][..3];
+        assert!(edge[2] > edge[0] && edge[0] > img[(128 * 256 + 128) * 4], "expected a blue fringe: {edge:?}");
         let red = |x: usize| img[(128 * 256 + x) * 4];
         for x in [137, 160, 190] {
             assert!(red(x) < 210, "missing shadow at x={x}, red={}", red(x));
@@ -1741,7 +1896,7 @@ mod tests {
             assert_eq!(red(x), 240, "unexpected shadow at x={x}");
         }
         features.reverse();
-        assert!(img == render(&features), "shadow changed with feature order");
+        assert!(img == render(&features), "roof or shadow changed with feature order");
     }
 
     #[test]
