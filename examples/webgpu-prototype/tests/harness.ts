@@ -623,6 +623,48 @@ const tests = {
     return out;
   },
 
+  async buildingPan() {
+    const style = { version: 8, sources: { city: { type: 'geojson', data: polygon() } }, layers: [
+      { id: 'tower', type: 'fill-extrusion', source: 'city',
+        paint: { 'fill-extrusion-height': 900, 'fill-extrusion-color': '#f00' } },
+    ] };
+    const camera = (dx: number, dy: number) => ({
+      ...view(), center: toLngLat(256 + dx, 256 + dy), pitch: 38, bearing: 21, pixelRatio: 1.5,
+    });
+    const core = new Core(wasm, style, camera(0, 0));
+    const live = await gpu();
+    const fresh = await gpu();
+    const results = [];
+    for (const samples of [1, 4] as const) {
+      live.setSceneSamples(samples);
+      fresh.setSceneSamples(samples);
+      for (const v of [camera(0, 0), camera(96.5, 0), camera(96.5, -80), camera(0, 0)]) {
+        core.setView(v);
+        live.prepare(core.gpuFrame());
+        live.present();
+        const reference = new Core(wasm, style, v);
+        fresh.reset();
+        fresh.prepare(reference.gpuFrame());
+        fresh.present();
+        // Start both readbacks before the browser presents either canvas.
+        const [a, b] = await Promise.all([live.pixels(), fresh.pixels()]);
+        let probes = 0, mismatches = 0;
+        for (let y = 8; y < 512; y += 16) for (let x = 8; x < 512; x += 16) {
+          const hits = live.hits(x, y);
+          if (hits.length) probes++;
+          if (hits.join() !== fresh.hits(x, y).join()) mismatches++;
+        }
+        results.push({ uploaded: live.uploaded, equal: a.every((v, i) => v === b[i]), probes, mismatches,
+          center: live.hits(256, 256), red: a[4 * (384 * 768 + 384)] });
+        reference.free();
+      }
+    }
+    live.destroy();
+    fresh.destroy();
+    core.free();
+    return results;
+  },
+
   async ridge() {
     const features = [1, 2].map(id => ({ type: 'Feature', id, properties: {},
       geometry: { type: 'Polygon', coordinates: [[toLngLat(160,178), toLngLat(280,178),
