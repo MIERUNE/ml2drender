@@ -1,7 +1,7 @@
 //! The grid of elevations for a style's `terrain`, from the tiles of its `raster-dem` source.
 use super::camera::{Camera, HeightField};
 use crate::{
-    Renderer,
+    ActiveProjection, Renderer, View,
     expression::{Value, style::Terrain},
     render::{self, dem::DemTile},
     source::{Source, SourceKind},
@@ -13,6 +13,8 @@ use std::{rc::Rc, sync::Arc};
 const CELLS: f64 = 64.;
 /// The grid begins and ends at a multiple of so many cells. Until the view leaves it, a camera sends nothing.
 const STEP: f64 = 32.;
+/// The same on a globe, whose distance can have larger cells.
+const ROUND_STEP: f64 = 64.;
 /// The cells beyond the view that a new grid has at least, so that a camera at its edge does not swap two grids.
 const PAD: f64 = 8.;
 /// The most cells on each side.
@@ -20,6 +22,8 @@ const MOST: f64 = 512.;
 /// How many cells of the near grid one of the far grid replaces on each side, at least and at most. The edges of the
 /// near grid stay between blocks of the far one.
 const COARSER: [f64; 2] = [2., 4.];
+/// The most on a globe.
+const ROUND_COARSER: f64 = 8.;
 /// By how much the ground may rise above the center or sink below it, as a part of the camera's height, for a view to
 /// show all of it.
 const RELIEF: f64 = 0.5;
@@ -27,6 +31,8 @@ const RELIEF: f64 = 0.5;
 /// A grid and what it was made of.
 pub(crate) struct Surface {
     source: String,
+    /// Whether it is that of a globe.
+    round: bool,
     lattice: Lattice,
     /// That of the distance, if a tilted camera shows it.
     beyond: Option<Lattice>,
@@ -49,25 +55,54 @@ struct Lattice {
 impl Lattice {
     /// Around the part of the map that the view shows without a pitch. `held` stays while it covers that.
     fn around(t: &Transform, held: Option<Self>) -> Option<Self> {
-        Self::over(&view_corners(t), t, CELLS * 2f64.powi(t.zoom.round() as i32), 0., held)
+        Self::over(&in_world(t, &view_corners(t)), CELLS * 2f64.powi(t.zoom.round() as i32), 0., STEP, held)
+    }
+
+    /// Around the center of a globe, and around all that its view shows, unless that is the same. `flat` is the flat
+    /// map with the same center and scale, and `shown` the one whose tiles the globe needs. `None` if a grid would
+    /// need too many cells, such as close to a pole.
+    fn on_globe(flat: &Transform, shown: &Transform, held: [Option<Self>; 2]) -> Option<(Self, Option<Self>)> {
+        let middle = flat.center[0] / flat.world_size;
+        // A globe has one world.
+        let once = |points: Vec<[f64; 2]>| -> Vec<_> {
+            points.into_iter().map(|[x, y]| [x.clamp(middle - 0.5, middle + 0.5), y]).collect()
+        };
+        let mut points = once(in_world(flat, &view_corners(flat)));
+        let near = Self::over(&points, CELLS * 2f64.powi(flat.zoom.round() as i32), 0., ROUND_STEP, held[0])?;
+        points.extend(once(in_world(shown, &view_corners(shown))));
+        let far = near.wider(&points, ROUND_COARSER, ROUND_STEP, held[1]);
+        let covers = |lattice: &Self| {
+            points.iter().all(|p| {
+                let inside = |i: usize| {
+                    let at = if i == 1 { p[1].clamp(0., 1.) } else { p[0] } * lattice.count;
+                    lattice.start[i] - 1e-6 <= at && at <= lattice.end[i] + 1e-6
+                };
+                inside(0) && inside(1)
+            })
+        };
+        (far.is_some() || covers(&near)).then_some((near, far))
     }
 
     /// Around all that a tilted camera shows, unless `near` covers it.
     fn beyond(t: &Transform, near: Self, held: Option<Self>) -> Option<Self> {
         let mut corners = view_corners(t);
         corners.extend(&t.reach.as_ref()?.corners);
-        let count = near.count / COARSER[0];
+        near.wider(&in_world(t, &corners), COARSER[1], STEP, held)
+    }
+
+    /// Larger cells around points that this does not cover.
+    fn wider(self, points: &[[f64; 2]], coarser: f64, step: f64, held: Option<Self>) -> Option<Self> {
+        let count = self.count / COARSER[0];
         let held = held.filter(|held| (count / held.count).fract() == 0. && held.count <= count);
-        let least = near.count / COARSER[1];
-        let far = Self::over(&corners, t, count, least, held.filter(|held| held.count >= least))?;
+        let least = self.count / coarser;
+        let far = Self::over(points, count, least, step, held.filter(|held| held.count >= least))?;
         let unit = |lattice: &Self| [lattice.start, lattice.end].map(|p| p.map(|v| v / lattice.count));
-        let ([a, b], [c, d]) = (unit(&near), unit(&far));
+        let ([a, b], [c, d]) = (unit(&self), unit(&far));
         (0..2).any(|i| c[i] < a[i] || d[i] > b[i]).then_some(far)
     }
 
-    /// Around points of the picture of the ground, with `count` cells across the world, or fewer if they are too many.
-    fn over(corners: &[[f64; 2]], t: &Transform, mut count: f64, least: f64, held: Option<Self>) -> Option<Self> {
-        let corners: Vec<_> = corners.iter().map(|&p| t.screen_to_world(p).map(|v| v / t.world_size)).collect();
+    /// Around points, with `count` cells across the world, or fewer if they are too many.
+    fn over(corners: &[[f64; 2]], mut count: f64, least: f64, step: f64, held: Option<Self>) -> Option<Self> {
         let range = |i: usize| {
             corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p[i]), hi.max(p[i])))
         };
@@ -76,8 +111,8 @@ impl Lattice {
         let start_of = |i: usize, count: f64| (ranges[i].0 * count).max(if i == 1 { 0. } else { f64::NEG_INFINITY });
         let end_of = |i: usize, count: f64| (ranges[i].1 * count).min(if i == 1 { count } else { f64::INFINITY });
         while count >= least.max(1.) {
-            let start = [0, 1].map(|i| ((start_of(i, count) - PAD) / STEP).floor() * STEP);
-            let end = [0, 1].map(|i| ((end_of(i, count) + PAD) / STEP).ceil() * STEP);
+            let start = [0, 1].map(|i| ((start_of(i, count) - PAD) / step).floor() * step);
+            let end = [0, 1].map(|i| ((end_of(i, count) + PAD) / step).ceil() * step);
             let (start, end) = ([start[0], start[1].max(0.)], [end[0], end[1].min(count)]);
             let size = [end[0] - start[0], end[1] - start[1]];
             if size.iter().any(|n| n.is_nan() || *n < 1.) {
@@ -176,6 +211,18 @@ impl Lattice {
     }
 }
 
+/// Points of the picture of the ground as parts of the world.
+fn in_world(t: &Transform, points: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    points.iter().map(|&p| t.screen_to_world(p).map(|v| v / t.world_size)).collect()
+}
+
+/// By which part of the camera's height the ground rises above the center or sinks below it, in steps, so that a small
+/// move seldom changes the tiles.
+fn relief_step(part: f64) -> f64 {
+    let steps = [0., 1. / 32., 1. / 16., 1. / 8., 1. / 4., RELIEF];
+    steps.into_iter().find(|&step| part <= step + 1e-9).unwrap_or(RELIEF)
+}
+
 /// The corners of the view from above in the picture of the ground.
 fn view_corners(t: &Transform) -> Vec<[f64; 2]> {
     let ([x, y], [w, h]) = (t.ground_margin(), t.pixel_size().map(|n| n as f64));
@@ -215,15 +262,11 @@ impl Renderer {
         let (near, far) = self.gpu.ground();
         let far = far.map(|(grid, skip)| (&**grid, *skip));
         let camera = Camera::new(t, self.gpu_pitch, near.map(|grid| &**grid), false).with_far(far);
-        // In steps, so that a small move seldom changes the tiles.
-        let step = |part: f64| {
-            let steps = [0., 1. / 32., 1. / 16., 1. / 8., 1. / 4., RELIEF];
-            steps.into_iter().find(|&step| part <= step + 1e-9).unwrap_or(RELIEF)
-        };
         let part = |h: f64| camera.elevation(h) / camera.altitude();
         let ranges = near.iter().map(|grid| grid.range).chain(far.map(|(grid, _)| grid.range));
         let [low, high] = ranges.fold([0_f64; 2], |[low, high], [lo, hi]| [low.min(part(lo)), high.max(part(hi))]);
-        let points = [step(high), -step(-low)].into_iter().flat_map(|z| camera.shown(z * camera.altitude()));
+        let points =
+            [relief_step(high), -relief_step(-low)].into_iter().flat_map(|z| camera.shown(z * camera.altitude()));
         let mut corners = hull(points.collect());
         let half = [0, 1].map(|i| t.pixel_size()[i] as f64 / 2. - t.ground_margin()[i]);
         let margin = [0, 1].map(|i| corners.iter().fold(0_f64, |most, p| most.max(p[i].abs() - half[i])).ceil());
@@ -243,6 +286,14 @@ impl Renderer {
             }
             let held = self.gpu.surface.take();
             self.gpu.surface = self.terrain_surface(held);
+            if let Some((view, warp)) = self.globe() {
+                let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
+                if self.globe_relief(&View { zoom, ..*view }, warp).1 == self.gpu.globe_relief {
+                    return;
+                }
+                self.refresh_style_projection();
+                continue;
+            }
             let reach = self.ground_reach();
             if reach == self.transform.reach {
                 return;
@@ -260,8 +311,66 @@ impl Renderer {
 
     /// The source of the style's `terrain`, if the view of a GPU can show it.
     pub(crate) fn terrain_source(&self) -> Option<(&str, &Source)> {
-        let flat = self.gpu_view && !self.projection.is_active() && !self.tiled() && !self.transform.identity;
-        self.elevations().filter(|_| flat)
+        let flat = !self.projection.is_active() && !self.tiled() && !self.transform.identity;
+        self.elevations().filter(|_| self.gpu_view && (flat || self.globe().is_some()))
+    }
+
+    /// The view and the camera of a globe, or of a transition.
+    fn globe(&self) -> Option<(&View, &Rc<crate::reproject::Warp>)> {
+        match self.projection.active() {
+            Some(ActiveProjection::Globe { view, warp }) if warp.globeness() > 0. => Some((view, warp)),
+            _ => None,
+        }
+    }
+
+    /// The height in meters at which the camera of a globe looks, and how far the ground sinks below that and rises
+    /// above it, as parts of the camera's height. The heights are those of the last grid.
+    pub(crate) fn globe_relief(&self, view: &View, warp: &crate::reproject::Warp) -> (f64, [f64; 2]) {
+        let shows = self.gpu_view && self.gpu.host_grid.is_none() && self.elevations().is_some();
+        let Some(surface) = self.gpu.surface.as_ref().filter(|_| shows && warp.globeness() > 0.) else {
+            return (0., [0.; 2]);
+        };
+        let lat = view.center[1].clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT);
+        let focus = surface.grid.sample([crate::tile::mercator_x(view.center[0]), crate::tile::mercator_y(lat)]);
+        let altitude = super::bent::Eye::new(view, warp).altitude();
+        let ranges = std::iter::once(surface.grid.range).chain(surface.far.iter().map(|(grid, _)| grid.range));
+        let [down, up] =
+            ranges.fold([0_f64; 2], |[down, up], [low, high]| [down.max(focus - low), up.max(high - focus)]);
+        (focus, [relief_step(down / altitude), relief_step(up / altitude)])
+    }
+
+    /// The Mercator view with the tiles of a globe, which is `level` for ground without heights. This notes the relief
+    /// that it is for.
+    pub(crate) fn over_relief(
+        &mut self,
+        view: &View,
+        warp: &crate::reproject::Warp,
+        level: Option<View>,
+    ) -> Option<View> {
+        let (focus, relief) = self.globe_relief(view, warp);
+        self.gpu.globe_relief = relief;
+        let level = level?;
+        if relief == [0.; 2] {
+            return Some(level);
+        }
+        let eye = super::bent::Eye::new(view, warp);
+        let shown = eye.shown([focus - relief[0] * eye.altitude(), focus + relief[1] * eye.altitude()], focus);
+        // In pixels from the middle of the view, along its axes.
+        let world = 512. * 2f64.powf(level.zoom);
+        let (sin, cos) = level.bearing.to_radians().sin_cos();
+        let middle = [crate::tile::mercator_x(level.center[0]), crate::tile::mercator_y(level.center[1])];
+        let half = [level.width, level.height].map(|n| f64::from(n) / 2.);
+        let (mut low, mut high) = (half.map(|v| -v), half);
+        for m in shown {
+            let [x, y] = [m[0] - middle[0], m[1].clamp(0., 1.) - middle[1]].map(|v| v * world);
+            let p = [x * cos + y * sin, y * cos - x * sin];
+            (low, high) = ([0, 1].map(|i| low[i].min(p[i])), [0, 1].map(|i| high[i].max(p[i])));
+        }
+        let [x, y] = [0, 1].map(|i| (low[i] + high[i]) / 2. / world);
+        let center = [middle[0] + x * cos - y * sin, middle[1] + x * sin + y * cos];
+        let [width, height] = [0, 1].map(|i| (high[i] - low[i]).ceil() as u32);
+        let center = [center[0] * 360. - 180., crate::tile::mercator_lat(center[1])];
+        Some(View { center, width, height, ..level })
     }
 
     /// Whether the ground of a flat map is not level.
@@ -288,9 +397,20 @@ impl Renderer {
         let (name, source) = self.terrain_source()?;
         let held = held.filter(|held| held.source == name);
         let exaggeration = self.exaggeration();
-        let lattice = Lattice::around(&self.transform, held.as_ref().map(|held| held.lattice))
-            .filter(|_| exaggeration.is_finite())?;
-        let beyond = Lattice::beyond(&self.transform, lattice, held.as_ref().and_then(|held| held.beyond));
+        if !exaggeration.is_finite() {
+            return None;
+        }
+        let old = [held.as_ref().map(|held| held.lattice), held.as_ref().and_then(|held| held.beyond)];
+        let round = self.globe();
+        let (lattice, beyond) = if let Some((view, _)) = round {
+            let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
+            let [w, h] = [view.width, view.height].map(f64::from);
+            let flat = Transform::unconstrained(view.center, zoom, view.bearing, w, h, view.pixel_ratio);
+            Lattice::on_globe(&flat, &self.transform, old)?
+        } else {
+            let lattice = Lattice::around(&self.transform, old[0])?;
+            (lattice, Lattice::beyond(&self.transform, lattice, old[1]))
+        };
         let resolved = self.resolve(source).0;
         let mut tiles: Vec<_> = self
             .backfilled_dems(source, &resolved, false)
@@ -304,7 +424,8 @@ impl Renderer {
         }
         tiles.sort_by_key(|(tile, _)| tile.canonical.z);
         let same = |old: &Surface| {
-            old.lattice == lattice
+            old.round == round.is_some()
+                && old.lattice == lattice
                 && old.beyond == beyond
                 && old.exaggeration == exaggeration
                 && old.tiles.len() == tiles.len()
@@ -318,7 +439,11 @@ impl Renderer {
             samples.iter_mut().for_each(|h| *h *= exaggeration as f32);
             Some(samples)
         };
-        let far = beyond.and_then(|beyond| Some((beyond, beyond.grid(sample(&beyond)?))));
+        let grid = |lattice: &Lattice, samples: Vec<f32>| {
+            let grid = lattice.grid(samples);
+            if round.is_some() { grid.with_poles() } else { grid }
+        };
+        let far = beyond.and_then(|beyond| Some((beyond, grid(&beyond, sample(&beyond)?))));
         // Tiles that only the distance shows are not in the near lattice, which then follows the far one.
         let mut samples = sample(&lattice).or_else(|| {
             let (_, far) = far.as_ref()?;
@@ -327,12 +452,21 @@ impl Renderer {
                 |i: usize| [0, 1].map(|k| (lattice.start[k] + [i % columns, i / columns][k] as f64) / lattice.count);
             Some((0..columns * rows).map(|i| far.sample(at(i)) as f32).collect())
         })?;
-        let far = far.map(|(beyond, grid)| {
-            let skip = lattice.join(&mut samples, &beyond, &grid);
-            (Arc::new(grid), skip)
+        let far = far.map(|(beyond, far)| {
+            let skip = lattice.join(&mut samples, &beyond, &far);
+            (Arc::new(far), skip)
         });
-        let grid = Arc::new(lattice.grid(samples));
-        Some(Surface { source: name.to_owned(), lattice, beyond, exaggeration, tiles, grid, far })
+        let grid = Arc::new(grid(&lattice, samples));
+        Some(Surface {
+            source: name.to_owned(),
+            round: round.is_some(),
+            lattice,
+            beyond,
+            exaggeration,
+            tiles,
+            grid,
+            far,
+        })
     }
 }
 

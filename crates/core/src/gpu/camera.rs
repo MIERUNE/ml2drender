@@ -18,6 +18,8 @@ pub(crate) struct HeightField {
     pub(super) range: [f64; 2],
     blocks: Vec<Block>,
     samples: Vec<f32>,
+    /// Whether the first and the last row go on to a pole.
+    caps: [bool; 2],
 }
 
 /// Inclusive sample bounds, before adding neighbors for normals.
@@ -128,7 +130,41 @@ impl HeightField {
                 blocks.push(Block { start: [x, y], end, heights: [lo.into(), hi.into()] });
             }
         }
-        Self { origin, step, size, samples, range, blocks }
+        Self { origin, step, size, samples, range, blocks, caps: [false; 2] }
+    }
+
+    /// The same on a globe, where the ground goes on beyond the edges of the map in the north and south.
+    pub(super) fn with_poles(self) -> Self {
+        let last = self.point(0, self.size[1] - 1)[1];
+        Self { caps: [self.origin[1] < 1e-9, last > 1. - 1e-9], ..self }
+    }
+
+    /// What says which cells there are.
+    pub(super) fn shape(&self) -> ([usize; 2], [bool; 2]) {
+        (self.size, self.caps)
+    }
+
+    /// The size of a cell as a part of the world.
+    pub(super) fn cells(&self) -> [f64; 2] {
+        self.step
+    }
+
+    pub(super) fn point(&self, x: usize, y: usize) -> [f64; 2] {
+        [self.origin[0] + self.step[0] * x as f64, self.origin[1] + self.step[1] * y as f64]
+    }
+
+    /// The first and the last sample of each block on both axes, its heights and the number of its indices.
+    pub(super) fn parts(&self) -> impl Iterator<Item = ([usize; 2], [usize; 2], [f64; 2], usize)> + '_ {
+        self.blocks.iter().map(|b| (b.start, b.end, b.heights, b.count()))
+    }
+
+    pub(super) fn vertex_count(&self) -> usize {
+        self.size[0] * self.size[1] + self.size[0] * self.caps.iter().filter(|cap| **cap).count()
+    }
+
+    pub(super) fn index_count(&self) -> usize {
+        let caps = self.caps.iter().filter(|cap| **cap).count();
+        (self.size[0] - 1) * ((self.size[1] - 1) * 6 + caps * 3)
     }
 
     fn z(&self, x: usize, y: usize) -> f64 {
@@ -189,9 +225,19 @@ impl HeightField {
         rows
     }
 
+    /// The poles, as high as the end of each column. They follow the samples.
+    pub(super) fn poles(&self) -> Vec<[u32; 4]> {
+        let [w, h] = self.size;
+        let mut rows = Vec::new();
+        for (_, (y, row)) in self.caps.iter().zip([(0, 0xffff), (h - 1, 0xfffe)]).filter(|(cap, _)| **cap) {
+            rows.extend((0..w).map(|x| [0, 0, self.samples[y * w + x].to_bits(), (x | (row << 16)) as u32]));
+        }
+        rows
+    }
+
     pub(super) fn indices(&self) -> Vec<u32> {
         let [w, h] = self.size.map(|n| n as u32);
-        let mut indices = Vec::with_capacity(((w - 1) * (h - 1) * 6) as usize);
+        let mut indices = Vec::with_capacity(self.index_count());
         for block in &self.blocks {
             for y in block.start[1]..block.end[1] {
                 for x in block.start[0]..block.end[0] {
@@ -199,6 +245,11 @@ impl HeightField {
                     indices.extend([a, a + 1, a + w + 1, a, a + w + 1, a + w]);
                 }
             }
+        }
+        let mut pole = w * h;
+        for (_, edge) in self.caps.iter().zip([0, w * (h - 1)]).filter(|(cap, _)| **cap) {
+            indices.extend((0..w - 1).flat_map(|x| [pole + x, edge + x, edge + x + 1]));
+            pole += w;
         }
         indices
     }
@@ -400,6 +451,16 @@ impl<'a> Camera<'a> {
         }
     }
 
+    /// Output pixels per meter in the middle of the view.
+    pub(super) fn meter(&self) -> f64 {
+        self.scale
+    }
+
+    /// The middle of the view and that of the picture of the ground.
+    pub(super) fn middles(&self) -> [[f64; 2]; 2] {
+        [self.center, self.middle]
+    }
+
     pub(super) fn drape(&self) -> Drape {
         Drape([self.sin, self.cos, self.focal, self.focal * 0.01], self.t.ground_margin())
     }
@@ -511,6 +572,15 @@ impl GridView {
             "origin":self.origin,"x":self.x,"y":self.y})
     }
 
+    /// How to find the cell of a point in pixels from the middle of the picture of the ground: the first sample, the
+    /// number of samples, and what a pixel is along each axis.
+    pub(super) fn inverse(&self, grid: &HeightField) -> [f64; 8] {
+        let along = |[x, y]: [f64; 2]| [x, y].map(|v| v / (x * x + y * y));
+        let ([a, b], [c, d]) = (along(self.x), along(self.y));
+        let [columns, rows] = grid.size.map(|n| n as f64);
+        [self.origin[0], self.origin[1], columns, rows, a, b, c, d]
+    }
+
     // The five clip distances are affine before perspective division.
     // Cull only when all eight corners of a block lie outside the same plane.
     fn visible(self, block: &Block) -> bool {
@@ -565,6 +635,12 @@ impl GridView {
     // coordinates all three components are affine in this parameter. Clip
     // against row strips so only cells under the ray need triangle tests.
     pub(crate) fn depth(self, g: &HeightField, screen: [f64; 2]) -> Option<f64> {
+        let [_, _, focal, near] = self.camera.0;
+        self.meets(g, screen, f64::INFINITY).map(|first| 1. - near / (focal * first))
+    }
+
+    /// The distance, in focal lengths, at which the ray through a pixel meets the ground first, if it is below `upto`.
+    pub(super) fn meets(self, g: &HeightField, screen: [f64; 2], upto: f64) -> Option<f64> {
         let [sin, cos, focal, near] = self.camera.0;
         let [u, v] = [screen[0] - self.center[0], screen[1] - self.center[1]];
         let component = |[x, y]: [f64; 2]| {
@@ -578,8 +654,13 @@ impl GridView {
         let z = self.focus + focal * cos / self.scale;
         let dz = -(focal * cos + v * sin) / self.scale;
         let [cols, rows] = g.size.map(|n| n - 1);
-        let mut first = f64::INFINITY;
-        for j in 0..rows {
+        // The ray goes down, and is above all of the ground at first.
+        let least = if dz < 0. { ((z - g.range[1]) / -dz).max(0.) * (1. - 1e-9) } else { 0. };
+        let ends = [y + dy * least, if dy == 0. { y } else { y + dy * upto }];
+        let row = |v: f64| v.clamp(0., rows as f64) as usize;
+        let (top, bottom) = (row(ends[0].min(ends[1]) - 1e-6), (row(ends[0].max(ends[1]) + 1e-6) + 1).min(rows));
+        let mut first = upto;
+        for j in top..bottom {
             let (lo, hi) = if dy.abs() < 1e-12 {
                 if !(j as f64..=(j + 1) as f64).contains(&y) {
                     continue;
@@ -622,7 +703,7 @@ impl GridView {
                 }
             }
         }
-        first.is_finite().then(|| 1. - near / (focal * first))
+        (first < upto).then_some(first)
     }
 }
 

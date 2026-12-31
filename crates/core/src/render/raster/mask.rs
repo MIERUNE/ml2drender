@@ -109,14 +109,14 @@ impl BitSet {
 }
 
 /// Pixel coverage mask (like the stencil clip of a tile).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Mask {
     w: usize,
     h: usize,
     coverage: Coverage,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Coverage {
     Rectangle {
         x: [usize; 2],

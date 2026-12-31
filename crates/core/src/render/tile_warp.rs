@@ -236,6 +236,10 @@ fn projected_masks(
     world: &crate::reproject::Warp,
     central_x: Option<f64>,
 ) -> Vec<Mask> {
+    #[cfg(feature = "gpu-prototype")]
+    let with_pixels = world.with_pixels();
+    #[cfg(feature = "gpu-prototype")]
+    let world = with_pixels.as_ref().unwrap_or(world);
     let mut zooms: Vec<u8> = tiles.iter().map(|t| t.canonical.z).collect();
     crate::sort_cold_by(&mut zooms, |a, b| b.cmp(a));
     zooms.dedup();
@@ -637,6 +641,13 @@ impl<'a> Ctx<'a> {
         move |p| [o[0] + p[0] * s, o[1] + p[1] * s]
     }
 
+    /// How large things look at a point of the world, compared with the middle of the view.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn scale_at(&self, world: [f64; 2]) -> f64 {
+        let t = self.transform;
+        t.warp().filter(|w| w.is_globe()).map_or(1., |w| w.globe_perspective_scale(world.map(|v| v / t.world_size)))
+    }
+
     pub fn tile_mask(&self, tile: &RenderTile, w: usize, h: usize) -> Mask {
         let f = self.tile_to_world(tile);
         let q =
@@ -652,11 +663,27 @@ impl<'a> Ctx<'a> {
         if let Some(cached) = by_tiles.get(tiles) {
             return Rc::clone(cached);
         }
-        let masks = Rc::new(match self.transform.warp().filter(|p| p.size == [w, h]) {
+        let warp = self.transform.warp().filter(|p| p.size == [w, h]);
+        #[cfg(feature = "gpu-prototype")]
+        let kept = warp.filter(|warp| warp.lacks_pixels());
+        #[cfg(feature = "gpu-prototype")]
+        if let Some((_, masks)) = kept.and_then(|p| p.owned.borrow().iter().find(|(of, _)| of == tiles).cloned()) {
+            return masks;
+        }
+        let masks = Rc::new(match warp {
             Some(world) => projected_masks(tiles, w, h, world, self.transform.central_x()),
             None => self.quad_masks(tiles, w, h),
         });
         by_tiles.insert(tiles.to_vec(), Rc::clone(&masks));
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(warp) = kept {
+            let mut owned = warp.owned.borrow_mut();
+            // Those of a few sources.
+            if owned.len() == 8 {
+                owned.remove(0);
+            }
+            owned.push((tiles.to_vec(), Rc::clone(&masks)));
+        }
         masks
     }
 

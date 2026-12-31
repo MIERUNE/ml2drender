@@ -1,6 +1,6 @@
 //! Buildings on a globe. The shader bends the ground and lights the surfaces.
 use super::*;
-use crate::render::globe::{self, GlobeCamera, Grid, Place};
+use crate::render::globe::{self, Grid, Place};
 
 /// The buildings of a tile on a globe. Each vertex has its place in tile units, its height in meters, its color
 /// without light, its normal as [east, south, up], and the vertical gradient, the occlusion, and whether the surface
@@ -34,14 +34,15 @@ fn cut(tri: [Vertex; 3], grid: Grid, buffers: &mut [Vec<[f64; 2]>; 4], mut each:
 pub(crate) fn globe_extrusions(
     layer: &Layer,
     ctx: &Ctx,
-    globe: &GlobeCamera,
     tiles: &[TileFeatures],
     bounds: [usize; 4],
+    camera: &Camera,
     mut index: Option<&mut FeatureIndex>,
 ) -> Result<Vec<GlobeBuildings>, Error> {
     if layer.paint_properties().is_set(Paint::FillExtrusionPattern) {
         return Err(Error::Unsupported(format!("GPU prototype: extrusion pattern in {}", layer.id())));
     }
+    let globe = ctx.globe.expect("a globe");
     let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
     let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
     let wall_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallIntensity)).clamp(0., 1.);
@@ -76,7 +77,6 @@ pub(crate) fn globe_extrusions(
             let bucket = if shape == RoofShape::Flat { rounded.as_ref().unwrap_or(&flat) } else { &flat };
             let polys = &bucket.groups[group].1;
             let start = picks.len();
-            let foot = base;
             for polygon in &bucket.polygons[polys.clone()] {
                 let [x0, y0, x1, y1] = polygon.bounds.map(f64::from);
                 if x1 < 0. || y1 < 0. || x0 > EXTENT || y0 > EXTENT {
@@ -86,6 +86,8 @@ pub(crate) fn globe_extrusions(
                 let lens = &bucket.ring_lens[polygon.ring_lens.clone()];
                 let Some(&outer) = lens.first() else { continue };
                 let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
+                let (low, anchor) = camera.foundation(points, &tf.tile);
+                let foot = if base == 0. && height > 0. { low - anchor } else { base };
                 let mut face = |tri: [Vertex; 3], color: [f32; 3], normal: Option<Vertex>, wall_side: bool| {
                     // The vertical gradient and the occlusion at a height above the ground.
                     let shade = |height_there: f64| {
@@ -109,7 +111,7 @@ pub(crate) fn globe_extrusions(
                         cut(tri, grid, &mut buffers, |tri| {
                             if records.is_some() {
                                 for place in std::iter::once(&place).chain(&other) {
-                                    let corners = tri.map(|[x, y, h]| globe.raise(place, [x, y], h));
+                                    let corners = tri.map(|[x, y, h]| globe.raise(place, [x, y], anchor + h));
                                     if let [Some(a), Some(b), Some(c)] = corners {
                                         pick(place, [a, b, c], &mut picks);
                                     }
@@ -122,7 +124,7 @@ pub(crate) fn globe_extrusions(
                                 [
                                     (x as f32).to_bits(),
                                     (y as f32).to_bits(),
-                                    (h as f32).to_bits(),
+                                    ((anchor + h) as f32).to_bits(),
                                     color,
                                     u32::from_le_bytes([e, s, u, 0]),
                                     u32::from_le_bytes([byte(grad), byte(ao), byte(normal.is_none().into()), 0]),
@@ -146,7 +148,10 @@ pub(crate) fn globe_extrusions(
                     &mut shaper.scratch,
                 );
                 for tri in tris.as_chunks::<3>().0 {
-                    profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
+                    profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |[a, b, c]| {
+                        // Turned like the walls, so that the outside of a building tells its far side.
+                        let up = (b[0] - a[0]) * (c[1] - a[1]) >= (b[1] - a[1]) * (c[0] - a[0]);
+                        let facet = if up { [a, b, c] } else { [a, c, b] };
                         let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
                         face(facet, roof, normal, false);
                     });

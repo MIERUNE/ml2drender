@@ -603,6 +603,7 @@ impl Renderer {
                     }
                 }
                 let cache_key = (t.canonical, t.wrap);
+                #[cfg_attr(not(feature = "gpu-prototype"), allow(unused_mut))]
                 let mut ids = neighbors.map(|entry| [entry.map(|(_, id, _, _)| id), None]);
                 #[cfg(feature = "gpu-prototype")]
                 let others = if mixed { Self::other_neighbors(resolved, t, &raw, &mut ids) } else { Vec::new() };
