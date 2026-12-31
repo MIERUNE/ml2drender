@@ -356,6 +356,27 @@ fn line_metrics_leave_dashes_in_units_of_the_line_width() {
 }
 
 #[test]
+fn image_sources_follow_projection_wrapping() {
+    // The viewport spans three worlds, each 128 pixels wide.
+    let view = View { width: 384, height: 64, tiled: false, ..View::tile(0, 0, 0, 128) };
+    let png = encode_png(&[255; 4 * 4 * 4], 4, 4).unwrap();
+    for (projection, expected) in [("identity", [0, 255, 0]), ("mercator", [255; 3])] {
+        let style = serde_json::json!({
+            "version": 8,
+            "projection": {"type": projection},
+            "sources": {"i": {"type": "image", "url": "/i.png",
+                "coordinates": [[-45, 45], [45, 45], [45, -45], [-45, -45]]}},
+            "layers": [{"id": "image", "type": "raster", "source": "i"}]
+        });
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.provide("/i.png", Some(&png));
+        let pixels = r.render().unwrap();
+        let alpha = [64, 192, 320].map(|x| pixels[(32 * 384 + x) * 4 + 3]);
+        assert_eq!(alpha, expected, "{projection}");
+    }
+}
+
+#[test]
 fn skipped_rasters_preserve_pending_pixels() {
     use serde_json::json;
     let png = encode_png(&[60, 80, 120, 255].repeat(16), 4, 4).unwrap();
