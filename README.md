@@ -1123,6 +1123,9 @@ cargo build --release --locked -p ml2drender-cli --features font-faces
 cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --features font-faces
 ```
 
+In native packages, `font-faces` also turns on `word-breaks`, a dictionary that wraps long labels in Thai, Lao, Khmer
+and Burmese between words. It works without `font-faces` too. The Wasm module asks the host's `Intl.Segmenter` instead.
+
 For the JS package pass the compiled module to `MapRenderer.init(style, {wasm})`.
 Shaping runs per grapheme cluster. Full-run shaping, system font lookup and
 `localIdeographFontFamily` are outside this feature.
