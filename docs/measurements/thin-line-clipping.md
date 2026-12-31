@@ -155,3 +155,19 @@ in all 62 comparisons. On `dbbde814` and the candidate, the native GL JS
 fixture reports were identical across all 1,489 rendered image hashes,
 including 11 projected views. Both had 25 failures against the upstream
 references. All 1,489 repeat renders matched in each build.
+
+## Solving for the crossing
+
+[#743](https://github.com/MIERUNE/ml2drender/pull/743) replaced the search from the outside of a row with two inline tests and an outlined search. Over many distinct tiles that made static tiles slower. The clip now tests both ends of the row, which settles the rows kept or dropped whole. For the rest it solves for the crossing with one division and steps to the pixel where the test changes. The same pixel test still decides every boundary, so adjacent segments stay complementary.
+
+The table compares this with main at `f33842a2` on OpenFreeMap Liberty without its building extrusions: 60 distinct z14 tiles, 15 per city, 512 CSS pixels at DPR 2, buckets built on the first round and reused afterwards. Builds alternate on each tile, and each tile counts its fastest of six rounds. Times are Node main-thread CPU time through RGBA on macOS arm64 with SIMD Wasm. The machine was running other work.
+
+| Tiles | Change |
+| --- | ---: |
+| Tokyo | -1.5% |
+| Berlin | -0.4% |
+| Cairo | -3.6% |
+| Seoul | -2.6% |
+| All (7.32 to 7.17 ms per tile) | -2.1% |
+
+All 60 images are identical, as are the hashes of the native render tests and every image compared by `scripts/compare-wasm.ts`.

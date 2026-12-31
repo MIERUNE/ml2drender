@@ -945,55 +945,6 @@ fn make_join(pt: [f64; 2], u_prev: [f64; 2], u_next: [f64; 2], layout: ThinLayou
     (cut(end_includes_zero), cut(!end_includes_zero))
 }
 
-#[inline(never)]
-fn clip_half_plane_cross(
-    rx0: usize,
-    rx1: usize,
-    origin_x: f64,
-    dx: f64,
-    y_term: f64,
-    include_zero: bool,
-    keep_left: bool,
-) -> (usize, usize) {
-    let inside = |x: usize| {
-        let s = (x as f64 + 0.5 - origin_x) * dx + y_term;
-        if include_zero { s >= 0.0 } else { s > 0.0 }
-    };
-    let (mut lo, mut hi) = if keep_left { (rx0 + 1, rx1 - 2) } else { (rx0 + 2, rx1 - 1) };
-    if hi - lo > 8 {
-        let est = (origin_x - 0.5 - y_term / dx).floor() + 1.0;
-        if est.is_finite() {
-            let k = (est as usize).clamp(lo, hi);
-            if inside(k) == keep_left {
-                lo = k + 1;
-                if lo < hi {
-                    if inside(lo) != keep_left {
-                        return if keep_left { (rx0, lo) } else { (lo, rx1) };
-                    }
-                    lo += 1;
-                }
-            } else {
-                hi = k;
-                if hi > lo {
-                    if inside(hi - 1) == keep_left {
-                        return if keep_left { (rx0, hi) } else { (hi, rx1) };
-                    }
-                    hi -= 1;
-                }
-            }
-        }
-    }
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if inside(mid) == keep_left {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if keep_left { (rx0, lo) } else { (lo, rx1) }
-}
-
 /// Clip integer pixel interval `[rx0, rx1)` on row `cy` by a linear half-plane.
 /// Guaranteed bit-complementary for adjacent segments sharing `(origin, dir)` with
 /// opposite `is_end` and opposite `include_zero`.
@@ -1008,49 +959,31 @@ fn clip_half_plane(
     include_zero: bool,
 ) -> (usize, usize) {
     // Face the normal into the segment. The signed distance is monotone across a row,
-    // so checking the outer two pixels handles unclipped, empty, and 1-pixel trim rows inline.
+    // so checking both ends finds the rows that are kept or dropped whole.
     let [dx, dy] = if is_end { [-dir[0], -dir[1]] } else { dir };
     let y_term = (cy - origin[1]) * dy;
-    let keep_left = dx < 0.0;
     let inside = |x: usize| {
         let s = (x as f64 + 0.5 - origin[0]) * dx + y_term;
         if include_zero { s >= 0.0 } else { s > 0.0 }
     };
-    if keep_left {
-        if inside(rx1 - 1) {
-            return (rx0, rx1);
-        }
-        if rx1 - 1 == rx0 {
-            return (rx0, rx0);
-        }
-        if inside(rx1 - 2) {
-            return (rx0, rx1 - 1);
-        }
-        if rx1 - 2 == rx0 || !inside(rx0) {
-            return (rx0, rx0);
-        }
-        if rx1 - 3 == rx0 {
-            return (rx0, rx0 + 1);
-        }
-        clip_half_plane_cross(rx0, rx1, origin[0], dx, y_term, include_zero, true)
-    } else {
-        if inside(rx0) {
-            return (rx0, rx1);
-        }
-        if rx0 + 1 == rx1 {
-            return (rx1, rx1);
-        }
-        if inside(rx0 + 1) {
-            return (rx0 + 1, rx1);
-        }
-        if rx0 + 2 == rx1 || !inside(rx1 - 1) {
-            return (rx1, rx1);
-        }
-        if rx0 + 3 == rx1 {
-            return (rx1 - 1, rx1);
-        }
-        clip_half_plane_cross(rx0, rx1, origin[0], dx, y_term, include_zero, false)
+    let keep_left = dx < 0.0;
+    let (first, last) = (inside(rx0), inside(rx1 - 1));
+    if first && last {
+        return (rx0, rx1);
     }
+    if !first && !last {
+        return (rx0, rx0);
+    }
+    // Solve for the crossing, then step to the pixel where the test above changes, since
+    // rounding can put the solution on the wrong side of it.
+    let mut x = ((origin[0] + 0.5 - y_term / dx) as usize).clamp(rx0 + 1, rx1 - 1);
+    while inside(x - 1) != keep_left {
+        x -= 1;
+    }
+    while inside(x) == keep_left {
+        x += 1;
+    }
+    if keep_left { (rx0, x) } else { (x, rx1) }
 }
 
 /// Horizontal row fast path (`p_step == 0.0`): perpendicular distance is constant across the row.
@@ -1764,6 +1697,34 @@ mod tests {
                             actual[ch].abs_diff(expected[ch]) <= 1,
                             "c={c:?} d={d:?} alpha={alpha} actual={actual:?} expected={expected:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn half_plane_keeps_the_pixels_inside() {
+        // Steep, nearly horizontal and nearly vertical directions, and cuts far from the span.
+        let slopes = [0., 1e-300, 1e-12, 1e-6, 0.01, 0.3, 0.7, 1., 1e6];
+        for (i, &a) in slopes.iter().enumerate() {
+            for &b in &slopes[i.min(1)..] {
+                for dir in [[a, b], [-a, b], [a, -b], [-a, -b], [b, a], [-b, a]] {
+                    for x in [-1e9, -3., 0.5, 4., 7.25, 12.5, 40., 1e9] {
+                        for (is_end, zero, cy) in
+                            [(false, false, 0.5), (false, true, 3.5), (true, false, 3.5), (true, true, 9.5)]
+                        {
+                            for (rx0, rx1) in [(0, 1), (3, 5), (0, 30)] {
+                                let sign = if is_end { -1. } else { 1. };
+                                let inside = |px: &usize| {
+                                    let s = (*px as f64 + 0.5 - x) * (sign * dir[0]) + (cy - 3.5) * (sign * dir[1]);
+                                    if zero { s >= 0. } else { s > 0. }
+                                };
+                                let (lo, hi) = clip_half_plane(rx0, rx1, cy, [x, 3.5], dir, is_end, zero);
+                                let expected: Vec<_> = (rx0..rx1).filter(inside).collect();
+                                assert_eq!((lo..hi).collect::<Vec<_>>(), expected, "{dir:?} {x} {cy} {rx0}..{rx1}");
+                            }
+                        }
                     }
                 }
             }
