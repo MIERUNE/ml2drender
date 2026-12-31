@@ -530,6 +530,8 @@ impl BucketSymbol {
 }
 
 pub struct SymbolBucket {
+    /// Of these contents, which never change under one id.
+    pub(crate) id: u64,
     /// Layer whose glyphs were resolved before this bucket was built.
     pub(crate) glyph_layer: Option<usize>,
     pub tile: RenderTile,
@@ -549,6 +551,9 @@ pub struct SymbolBucket {
     /// pass as the text would cut through (`hasCursiveText`).
     pub has_cursive_text: bool,
     pub icons_in_text: bool,
+    /// What each feature contributes to the flags above, if features can be replaced.
+    pub(crate) demands: Vec<u8>,
+    pub(crate) edits: crate::render::Edits,
     /// `(sort key, first instance, end instance)`.
     pub sort_key_ranges: Vec<(f64, usize, usize)>,
     pub tile_pixel_ratio: f64,
@@ -557,6 +562,8 @@ pub struct SymbolBucket {
     // Anchors and feature indices are immutable after layout. Retain just the
     // last bearing, shared by placement, both draw passes and hit testing.
     pub(in crate::symbol) viewport_order: std::cell::RefCell<Option<(u64, Rc<[usize]>)>>,
+    /// Made by the first placement that can skip labels.
+    pub(crate) spots: std::cell::OnceCell<crate::symbol::nearby::Spots>,
     /// `text-writing-mode` (point placement) includes vertical.
     pub allow_vertical_placement: bool,
     /// `text-writing-mode` in order (point placement).
@@ -567,6 +574,11 @@ pub struct SymbolBucket {
 }
 
 impl SymbolBucket {
+    pub(super) fn next_id() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(super) fn push_line(&mut self, line: &[P]) -> Range<usize> {
         let start = self.line_vertices.len();
         self.line_vertices.extend(line.iter().map(|p| p.map(to_i16)));
@@ -585,6 +597,7 @@ impl SymbolBucket {
 }
 
 /// Layout properties with `auto` resolved (`SymbolStyleLayer.recalculate`).
+#[derive(PartialEq)]
 pub struct Resolved {
     pub placement: String,
     pub text_rotation_alignment: String,

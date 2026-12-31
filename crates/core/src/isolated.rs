@@ -49,6 +49,7 @@ impl IsolatedRenderer {
         set_ticket(ticket: u64);
         set_keep_buckets(keep: bool);
         set_line_breaking(mode: crate::LineBreaking);
+        set_word_breaker(breaker: Option<crate::WordBreaker>);
         trim_tiles(keep_parent: bool);
         needs() -> Vec<Resource>;
         provide(url: &str, data: Option<&[u8]>);

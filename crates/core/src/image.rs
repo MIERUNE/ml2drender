@@ -292,7 +292,7 @@ impl Texture {
     }
 
     #[inline]
-    fn mip_level(&self, idx: usize) -> &Level {
+    pub(crate) fn mip_level(&self, idx: usize) -> &Level {
         if idx == 0 || !self.mipmaps || (self.base.w == 1 && self.base.h == 1) {
             return &self.base;
         }
@@ -307,12 +307,16 @@ impl Texture {
     /// Share the mip and minification thresholds between the scalar and four-pixel samplers.
     #[inline]
     pub(crate) fn level(&self, mag: Filter, min: Filter, lambda: f32) -> (&Level, Filter) {
-        let filter = if lambda > 0.0 { min } else { mag };
-        if lambda <= 0.5 || !self.mipmaps {
-            return (&self.base, filter);
-        }
-        let level = (lambda + 0.5).ceil() as usize - 1;
+        let (level, filter) = self.level_index(mag, min, lambda);
         (self.mip_level(level), filter)
+    }
+
+    /// The number of the level for `mip_level`, and how to sample it.
+    #[inline]
+    pub(crate) fn level_index(&self, mag: Filter, min: Filter, lambda: f32) -> (usize, Filter) {
+        let filter = if lambda > 0.0 { min } else { mag };
+        let level = if lambda <= 0.5 || !self.mipmaps { 0 } else { (lambda + 0.5).ceil() as usize - 1 };
+        (level, filter)
     }
 
     /// Select the mip level and filter directly from squared Jacobian norm `rho2` without `log2`.

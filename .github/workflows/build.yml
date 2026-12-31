@@ -39,6 +39,8 @@ jobs:
       # Also lint the code behind the optional font-faces feature.
       - run: cargo clippy --all-targets --locked -p ml2drender -p ml2drender-cli --features font-faces -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features font-faces -- -D warnings
+      - run: cargo clippy --locked -p ml2drender --lib --tests --features gpu-prototype -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features gpu-prototype -- -D warnings
       - run: uv run --project crates/python --only-group dev ruff check crates/python
       - run: uv run --project crates/python --only-group dev ruff format --check crates/python
 
@@ -62,6 +64,7 @@ jobs:
       - run: node scripts/prepare-mlt.mjs
       - run: cargo test --release --locked
       - run: cargo test --release --locked -p ml2drender -p ml2drender-cli --features font-faces
+      - run: cargo test --release --locked -p ml2drender --lib --features gpu-prototype
       - run: python3 scripts/test_hyab.py
       - name: Restore exact PR base distances
         if: github.event_name == 'pull_request'
@@ -129,6 +132,9 @@ jobs:
       # The hillshade's four-lane libm against std's on wasm32 (a toolchain update may change them).
       - run: pnpm test:libm4
       - run: pnpm typecheck
+      # Exercise the optional executor separately from the package's production Wasm.
+      - run: pnpm --filter demo-webgpu-prototype build:wasm
+      - run: node --test examples/webgpu-prototype/tests/terrain.test.ts
       - run: node --test examples/browser/tests/*.ts
       - name: Test on Node.js
         run: pnpm --filter @ml2drender/wasm test

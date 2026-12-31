@@ -23,11 +23,20 @@ pub(crate) struct FeatureStateStore {
     json: Option<Box<str>>,
     /// Local to this renderer. Zero requests a full replacement from the host.
     revision: u32,
+    /// Which features changed. A change of unknown extent starts a new log.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) log: render::changes::ChangeLog<FeatureStateKey>,
 }
 
 impl FeatureStateStore {
     pub(crate) fn new() -> Self {
-        Self { states: HashMap::default(), json: None, revision: 1 }
+        Self {
+            states: HashMap::default(),
+            json: None,
+            revision: 1,
+            #[cfg(feature = "gpu-prototype")]
+            log: Default::default(),
+        }
     }
 
     pub(crate) fn states(&self) -> &render::FeatureStates {
@@ -53,13 +62,23 @@ impl FeatureStateStore {
         self.json = Some(json.into());
     }
 
-    pub(crate) fn edit(&mut self, f: impl FnOnce(&mut render::FeatureStates)) {
+    /// Change the states of the `changed` features, or of any without them.
+    pub(crate) fn edit(
+        &mut self,
+        #[cfg_attr(not(feature = "gpu-prototype"), expect(unused_variables))] changed: Option<&[FeatureStateKey]>,
+        f: impl FnOnce(&mut render::FeatureStates),
+    ) {
+        #[cfg(feature = "gpu-prototype")]
+        match changed {
+            Some(changed) => self.log.record(changed),
+            None => self.log = Default::default(),
+        }
         self.json = None;
         f(&mut self.states);
     }
 
     pub(crate) fn retain_sources(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.states.retain(|id, _| keep(id.as_str()));
+        self.edit(None, |states| states.retain(|id, _| keep(id.as_str())));
         self.advance();
     }
 
@@ -67,7 +86,9 @@ impl FeatureStateStore {
         let mut any = false;
         for id in ids {
             any = true;
-            self.states.remove(id);
+            self.edit(None, |states| {
+                states.remove(id);
+            });
         }
         if any {
             self.advance();
@@ -319,14 +340,21 @@ impl Renderer {
         }
     }
 
+    /// Whether a later frame can use which features changed.
+    fn follows_feature_states(&self) -> bool {
+        #[cfg(feature = "gpu-prototype")]
+        if self.gpu.holds_any() {
+            return true;
+        }
+        self.kept.retained().is_some()
+    }
+
     /// Clear all `feature-state` overrides.
     pub fn clear_feature_states(&mut self) {
         self.feature_state.advance();
         if !self.feature_state.states().is_empty() {
             let diff = self
-                .kept
-                .retained()
-                .is_some()
+                .follows_feature_states()
                 .then(|| diff_feature_states(self.feature_state.states(), &HashMap::default(), MAX_DIRTY_CHANGES))
                 .flatten();
             self.edit_feature_states(diff.as_deref(), |states| states.clear());
@@ -361,7 +389,7 @@ impl Renderer {
                 })
                 .or_insert(state);
         }
-        if self.kept.retained().is_some() {
+        if self.follows_feature_states() {
             let diff = diff_feature_states(self.feature_state.states(), &next, MAX_DIRTY_CHANGES);
             if diff.as_ref().is_none_or(|changed| !changed.is_empty()) {
                 self.edit_feature_states(diff.as_deref(), |states| *states = next);

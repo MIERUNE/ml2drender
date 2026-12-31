@@ -25,7 +25,7 @@ impl DashEntry {
 pub(in crate::render) struct Dash {
     pub(super) rows: Vec<[u8; LINE_ATLAS_WIDTH + 1]>,
     pub(super) n: usize,
-    full: bool,
+    pub(super) full: bool,
     /// Sum of the dasharray, in line widths.
     pub(super) length: f64,
 }
@@ -134,6 +134,16 @@ impl Dash {
     pub(in crate::render) fn coverage(&self, phase: f32, across: f32, gamma: f32) -> f32 {
         let sdf = self.sample(phase, self.n as f32 * (1.0 - across));
         raster::smoothstep(0.5 - gamma, 0.5 + gamma, sdf)
+    }
+
+    /// A flat dash has only one row, regardless of the distance across the stroke.
+    #[inline]
+    pub(in crate::render) fn segment_coverage(&self, phase: f32, perp: f32, outset: f32, gamma: f32) -> f32 {
+        if self.is_flat() {
+            raster::smoothstep(0.5 - gamma, 0.5 + gamma, self.sample(phase, 0.0))
+        } else {
+            self.coverage(phase, (perp / outset).clamp(-1.0, 1.0), gamma)
+        }
     }
 
     #[inline]

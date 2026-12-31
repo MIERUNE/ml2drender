@@ -1,0 +1,251 @@
+//! Prototype: lines for a GPU. The shader applies the width, the dashes and the patterns.
+use super::atlas::{Gradient, LINE_ATLAS_WIDTH, make_dash};
+use super::strip::Stroke;
+use super::tessellate::offset_distances_into;
+use super::*;
+use crate::Error;
+use crate::render::{
+    changes::ChangeLog,
+    dummy_tile,
+    gpu::{GRADIENT_PLAN, HeldTile, Mesh, RampKey, Repeat, Shade, Shapes, Shared, TileShapes, tile_shapes},
+};
+use crate::tile::RenderTile;
+
+/// What the shader needs of `[width, gap, offset, blur]`.
+pub(crate) fn stroke([width, gap, offset, blur]: [f64; 4], pixel_ratio: f64) -> Shade {
+    let stroke = Stroke::new(&LinePaint { opacity: 1., width, gap, offset, blur, c: [0.; 4] }, pixel_ratio);
+    // Without a width, both sides are in the same place, even with a gap.
+    if width == 0. || !stroke.fits_f32() {
+        return [0., 0., 0., stroke.offset as f32];
+    }
+    [stroke.outset, stroke.inset, stroke.blur, stroke.offset].map(|v| v as f32)
+}
+
+const ROUND: u32 = 1 << 30;
+const UP: u32 = 1 << 31;
+
+impl LineBucket {
+    fn with_triangles<T>(&self, read: impl FnOnce(&TessellatedLines) -> T) -> T {
+        match &*self.geom.borrow() {
+            LineGeom::Tessellated(tess) => read(tess),
+            LineGeom::Raw(_) => unreachable!("a GPU frame tessellates its lines"),
+        }
+    }
+}
+
+impl Shapes for LineBucket {
+    const KIND: &'static str = "line";
+    /// The position, both extrusion vectors in a byte for each axis, and the slot with two flags.
+    const STRIDE: usize = 4;
+    type Scratch = ();
+
+    fn slots(&self) -> usize {
+        self.with_triangles(|tess| tess.lines.len())
+    }
+
+    fn feature(&self, slot: usize) -> &BucketFeature {
+        &self.features[self.with_triangles(|tess| tess.lines[slot].feature_index())]
+    }
+
+    fn log(&self) -> &ChangeLog<usize> {
+        &self.edits.log
+    }
+
+    fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, _: &mut ()) {
+        assert!((slot as u32) < ROUND, "too many lines in a tile");
+        self.with_triangles(|tess| {
+            let line = tess.slice(tess.lines[slot]);
+            mesh.vertices.extend(line.vertices.iter().flat_map(|v| {
+                let [x, y] = v.pos.map(|p| (p as f32).to_bits());
+                let ([ex, ey], [ox, oy]) = (v.extrude, v.offset);
+                let flags = if v.round { ROUND } else { 0 } | if v.up { UP } else { 0 };
+                [x, y, u32::from_le_bytes([ex, ey, ox, oy].map(|e| e as u8)), slot as u32 | flags]
+            }));
+            mesh.indices.extend(line.triangles().flatten().map(|i| base + i as u32));
+        });
+    }
+}
+
+/// Dashes need to know how far along the line a vertex is. Solid lines do without.
+struct Dashed(Rc<LineBucket>);
+
+impl Shapes for Dashed {
+    const KIND: &'static str = "dash";
+    const LAYER: &'static str = LineBucket::KIND;
+    /// Like a solid line, with the distance along it before the slot, and how much longer the line is
+    /// at an offset of one.
+    const STRIDE: usize = LineBucket::STRIDE + 2;
+    type Scratch = (Mesh, Vec<f64>);
+
+    fn slots(&self) -> usize {
+        self.0.slots()
+    }
+
+    fn feature(&self, slot: usize) -> &BucketFeature {
+        self.0.feature(slot)
+    }
+
+    fn log(&self) -> &ChangeLog<usize> {
+        self.0.log()
+    }
+
+    fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, (solid, longer): &mut Self::Scratch) {
+        solid.vertices.clear();
+        solid.indices.clear();
+        self.0.add(slot, base, solid, &mut ());
+        mesh.indices.append(&mut solid.indices);
+        self.0.with_triangles(|tess| {
+            let line = tess.slice(tess.lines[slot]);
+            offset_distances_into(line, true, 1., longer);
+            let vertices = solid.vertices.as_chunks::<{ LineBucket::STRIDE }>().0;
+            mesh.vertices.extend(vertices.iter().zip(line.vertices).zip(longer).flat_map(
+                |((&[x, y, extrude, slot], v), longer)| {
+                    [x, y, extrude, (v.linesofar as f32).to_bits(), (*longer as f32).to_bits(), slot]
+                },
+            ));
+        });
+    }
+}
+
+/// Dashed lines with their place in a gradient. A tile has a row of colors for each different part of a
+/// line that it shows.
+struct Graded {
+    lines: Dashed,
+    /// The row of each clip.
+    rows: Vec<u32>,
+}
+
+impl Shapes for Graded {
+    const KIND: &'static str = "gradient";
+    const LAYER: &'static str = LineBucket::KIND;
+    /// Like a dashed line, with the progress and the row before the slot.
+    const STRIDE: usize = Dashed::STRIDE + 2;
+    type Scratch = (Mesh, <Dashed as Shapes>::Scratch);
+
+    fn slots(&self) -> usize {
+        self.lines.slots()
+    }
+
+    fn feature(&self, slot: usize) -> &BucketFeature {
+        self.lines.feature(slot)
+    }
+
+    fn log(&self) -> &ChangeLog<usize> {
+        self.lines.log()
+    }
+
+    fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, (dashed, scratch): &mut Self::Scratch) {
+        dashed.vertices.clear();
+        dashed.indices.clear();
+        self.lines.add(slot, base, dashed, scratch);
+        mesh.indices.append(&mut dashed.indices);
+        self.lines.0.with_triangles(|tess| {
+            let line = tess.slice(tess.lines[slot]);
+            let vertices = dashed.vertices.as_chunks::<{ Dashed::STRIDE }>().0;
+            mesh.vertices.extend(vertices.iter().zip(line.vertices).flat_map(
+                |(&[x, y, extrude, along, longer, slot], v)| {
+                    // Without `lineMetrics`, a line has no row and does not show.
+                    let row = v.split.checked_sub(1).map_or(u32::MAX, |clip| self.rows[clip as usize]);
+                    let progress = if v.uv_x.is_nan() { 0. } else { v.uv_x };
+                    [x, y, extrude, along, longer, progress.to_bits(), row, slot]
+                },
+            ));
+        });
+    }
+}
+
+impl Graded {
+    /// The rows of a tile, and what each of them shows.
+    fn new(lines: Dashed) -> (Self, Vec<(f64, f64)>) {
+        let mut clips: Vec<(f64, f64)> = Vec::new();
+        let mut known = crate::HashMap::default();
+        let rows = lines.0.with_triangles(|tess| {
+            let row = |&(start, end): &(f64, f64)| {
+                *known.entry([start.to_bits(), end.to_bits()]).or_insert_with(|| {
+                    clips.push((start, end));
+                    clips.len() as u32 - 1
+                })
+            };
+            tess.clips.iter().map(row).collect()
+        });
+        (Self { lines, rows }, clips)
+    }
+}
+
+/// The rows of 256 distances of a pattern of dashes, whose number is odd, and whether it has no gap at all.
+pub(crate) fn dash_rows(lengths: &[f64], round: bool) -> (Vec<u8>, bool) {
+    let dash = make_dash(lengths, round);
+    (dash.rows.iter().flat_map(|row| &row[..LINE_ATLAS_WIDTH]).copied().collect(), dash.full)
+}
+
+/// The dashes of a layer at the integer zoom, by the rules of `LineStyle::dash`.
+fn shared_dash(layer: &Layer, ctx: &Ctx, shared: &Shared) -> [f32; 3] {
+    let zoom = ctx.transform.zoom.floor();
+    let lengths = ctx.eval_paint(layer, layer.paint(Paint::LineDasharray), None, &dummy_tile(), zoom);
+    let cap = Layout::LineCap;
+    let round = layer.layout(cap).is_feature_constant()
+        && ctx.layout(layer, cap, None, &dummy_tile()).as_str() == Some("round");
+    shared.dash(&lengths, round)
+}
+
+/// The lines of `layer` and how they differ from what is `held`, or why the prototype cannot
+/// reproduce them. `max_zooms` are those of the source and of the map.
+pub(crate) fn gpu_lines<'a>(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    clip: [usize; 4],
+    shared: &Shared,
+    held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
+    max_zooms: (u8, f64),
+) -> Result<Vec<TileShapes>, Error> {
+    let bucket = |tf: &TileFeatures| {
+        let bucket = cached_lines(layer, ctx, tf)
+            .unwrap_or_else(|| tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, false)));
+        bucket.ensure_tessellated(layer, ctx, &tf.tile);
+        Some(bucket).filter(|bucket| !bucket.is_empty())
+    };
+    let set = |key| layer.paint_properties().is_set(key);
+    let (pattern, gradient) = (set(Paint::LinePattern), !set(Paint::LinePattern) && set(Paint::LineGradient));
+    let dashed = !pattern && set(Paint::LineDasharray);
+    if !pattern && !gradient && !dashed {
+        return tile_shapes(layer, ctx, tiles, clip, shared, held, bucket);
+    }
+    let ramps = std::cell::RefCell::new(crate::HashMap::default());
+    let mut shapes = if gradient {
+        tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
+            let lines = bucket(tf)?;
+            let width = lines.with_triangles(|tess| gradient_width(layer, &tf.tile, tess, max_zooms));
+            let (graded, clips) = Graded::new(Dashed(lines));
+            ramps.borrow_mut().insert(tf.tile, (clips, width));
+            Some(Rc::new(graded))
+        })?
+    } else {
+        tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| bucket(tf).map(|lines| Rc::new(Dashed(lines))))?
+    };
+    let own = dashed && !layer.paint(Paint::LineDasharray).is_feature_constant();
+    let dash = if own { None } else { Some(if dashed { shared_dash(layer, ctx, shared) } else { [0.; 3] }) };
+    let zoom = ctx.transform.zoom.floor().max(0.);
+    let mut ramps = ramps.into_inner();
+    for shapes in &mut shapes {
+        let gradient = ramps.remove(&shapes.tile).map(|(clips, width)| {
+            let plan =
+                layer.gpu_plans[GRADIENT_PLAN].get_or_init(|| Rc::new(layer.property_plan([Paint::LineGradient])));
+            let key = RampKey { plan: plan.clone(), state: ctx.global_state.cloned(), width, clips };
+            let rows = |clips: &[_]| Gradient::new(layer, ctx, clips, width).rows.concat();
+            let clips = key.clips.clone();
+            let at = shared.ramp(key, || rows(&clips))?;
+            Ok::<_, Error>([at, width as f32, f32::from(layer.paint(Paint::LineGradient).is_step())])
+        });
+        // The same scales as `StripPainter`.
+        shapes.repeat = Some(Repeat::Line {
+            along: 512. * 2f64.powf(zoom - shapes.tile.canonical.z as f64) / EXTENT,
+            pattern,
+            offset: EXTENT / ctx.tile_px(&shapes.tile),
+            soft: if gradient.is_some() { 1. } else { 1. / ctx.transform.pixel_ratio },
+            dash,
+            gradient: gradient.transpose()?,
+        });
+    }
+    Ok(shapes)
+}

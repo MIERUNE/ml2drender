@@ -118,10 +118,14 @@ type DebugPlacements = Vec<Vec<Option<CollisionDebug>>>;
 pub struct Placed {
     pub layers: Vec<(usize, Buckets)>,
     pub leaders: Vec<Option<usize>>,
-    pub placements: Vec<Placements>,
+    /// Shared with what the renderer remembers of its last placement.
+    pub placements: Rc<Vec<Placements>>,
     pub debug: Vec<DebugPlacements>,
     /// Current placement only, shared across stationary fade frames.
     pub queries: Option<Rc<Vec<Vec<QueryBoxes>>>>,
+    /// Of the current placement only, without outgoing labels.
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
+    pub(crate) shown: Rc<Vec<super::placement::Shown>>,
 }
 
 fn compatible_symbol_layout(
@@ -261,12 +265,13 @@ impl Fades {
             if leaders[group].is_none() && self.has_labels(group) {
                 leaders[group] = Some(layers.len());
                 layers.push((index, Vec::new()));
-                placements.push(Vec::new());
+                Rc::make_mut(placements).push(Vec::new());
                 if !debug.is_empty() {
                     debug.push(Vec::new());
                 }
             }
         }
+        let placements = Rc::make_mut(placements);
         for (i, ((layer, buckets), rows)) in layers.iter_mut().zip(placements).enumerate() {
             let group = style.layers[*layer].layout_zoom_group_index();
             let history = self.groups.entry(group).or_default();

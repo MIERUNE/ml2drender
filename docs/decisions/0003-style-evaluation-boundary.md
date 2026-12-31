@@ -18,6 +18,8 @@ Keep expression semantics, type checking, dependency analysis and incremental st
 
 For example, the evaluator reports which state keys an expression reads. The renderer uses that information to decide whether an update affects geometry, paint, placement or picking. If a dependency cannot be ruled out, invalidate conservatively. Keep the query index tied to the presented frame.
 
+For the `sourceFilters` option, the VM compiles source and layer filters separately. The renderer requires both to pass. Combining them into a single `all` expression can change the meaning of a legacy filter. In `["==", "class", "road"]`, `"class"` names a feature property in legacy syntax but denotes a string literal in an expression.
+
 ## Alternatives and consequences
 
 Duplicating expression rules in renderer shortcuts risks disagreement on missing properties and type errors. Making the evaluator own tile caches would require it to understand eviction, projection and frame lifetimes.

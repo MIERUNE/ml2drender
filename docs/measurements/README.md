@@ -59,6 +59,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Pixel reuse and feature counts during a pan](pan-regions.md)
 - [Spatial candidates and moving a point](spatial-candidates.md)
 - [Editing one point of a large collection](edit-in-place.md)
+- [Replacing one polygon in a fill bucket](fill-bucket-patches.md)
 - [Continuous symbol fades](continuous-fades.md)
 - [Stationary symbol fades](stationary-fades.md)
 - [Coverage during symbol transitions](icon-crossfade.md)

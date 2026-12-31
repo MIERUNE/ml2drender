@@ -7,7 +7,7 @@ import {
   useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type Ref,
 } from 'react';
 import { flushSync } from 'react-dom';
-import { createPresentedStore, MapContext, type MapContextValue, type MapHandle } from './context.ts';
+import { createPresentedStore, MapContext, sameEntries, type MapContextValue, type MapHandle } from './context.ts';
 
 /** The camera an application owns. `<Map>` adds the measured size. */
 export type Camera = Pick<View, 'center' | 'zoom' | 'bearing'>;
@@ -61,13 +61,6 @@ function createInvalidLog(): (outcome: SubmitOutcome) => void {
 
 type Declaration = Omit<MapSnapshot, 'view'>;
 
-function sameEntries(a: object | undefined, b: object | undefined): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  const left = Object.entries(a), right = b as Record<string, unknown>;
-  return left.length === Object.keys(b).length && left.every(([key, value]) => Object.hasOwn(b, key) && right[key] === value);
-}
-
 /** Whether only the view can differ. Small records are often written inline in JSX, so compare their entries. */
 function sameDeclaration(a: Declaration, b: Declaration): boolean {
   return a.style === b.style && a.overlays === b.overlays && a.featureState === b.featureState
@@ -75,11 +68,19 @@ function sameDeclaration(a: Declaration, b: Declaration): boolean {
     && sameEntries(a.images, b.images) && sameEntries(a.globalState, b.globalState);
 }
 
+function sameView(a: View, b: View): boolean {
+  return a.center[0] === b.center[0] && a.center[1] === b.center[1]
+    && a.zoom === b.zoom && a.bearing === b.bearing
+    && a.width === b.width && a.height === b.height && a.pixelRatio === b.pixelRatio;
+}
+
 export function Map(props: MapProps) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const latest = useRef(props);
   // Never disposed: StrictMode and <Activity> keep this state while they rerun effects.
   const [host] = useState(() => createHost());
+  // Gesture handling is decided when the map mounts, so keep canvas interaction attributes aligned with it.
+  const [interactive] = useState(() => Boolean(props.onViewChange));
 
   useImperativeHandle(props.ref, () => host.context.handle, [host]);
   // Runs after the layout effects of the <Overlay>s in the same commit.
@@ -89,14 +90,14 @@ export function Map(props: MapProps) {
   });
 
   // A passive effect, unlike a layout effect, survives a Suspense boundary hiding the map again.
-  useEffect(() => host.mount(canvas.current!, () => latest.current), [host]);
+  useEffect(() => host.mount(canvas.current!, () => latest.current, interactive), [host, interactive]);
 
   return (
     <MapContext value={host.context}>
       <div className={props.className} style={{ position: 'relative', overflow: 'hidden' }}>
-        <canvas ref={canvas} tabIndex={props.onViewChange && 0}
+        <canvas ref={canvas} tabIndex={interactive ? 0 : undefined}
           style={{
-            display: 'block', width: '100%', height: '100%', touchAction: props.onViewChange && 'none', ...props.canvasStyle,
+            display: 'block', width: '100%', height: '100%', touchAction: interactive ? 'none' : undefined, ...props.canvasStyle,
           }} />
         {props.children}
       </div>
@@ -128,12 +129,13 @@ function createHost() {
     });
   }
 
-  function mount(canvas: HTMLCanvasElement, props: () => MapProps) {
+  function mount(canvas: HTMLCanvasElement, props: () => MapProps, interactive: boolean) {
     const own = session = (props().createSession ?? (() => defaultSession(props())))();
     const logInvalid = createInvalidLog();
     let size: ViewportSize | undefined;
-    // The last declaration sent. While it stays the same, a camera update never reads the sources.
+    // The last declaration and view sent. Skip redundant submissions on unrelated parent renders.
     let declared: Declaration | undefined;
+    let submittedView: View | undefined;
     let accepted = false;
     const fullView = (): View | undefined => {
       if (!size) return undefined;
@@ -146,14 +148,20 @@ function createHost() {
       if (!view) return;
       const { style, sourceVersions, slots, images, globalState, featureState } = props();
       const next = { style, sourceVersions, slots, images, globalState, featureState, overlays: collector.getSnapshot() };
-      const submission = declared && sameDeclaration(declared, next)
+      const unchangedDeclaration = declared !== undefined && sameDeclaration(declared, next);
+      if (unchangedDeclaration && submittedView && sameView(submittedView, view)) return;
+      const submission = unchangedDeclaration
         ? own.submitView(view)
         : own.submit({ ...next, view });
       declared = next;
+      submittedView = view;
       void submission.then(outcome => {
         if (outcome.status === 'applied') accepted = true;
         // Without a valid declaration to move, report what is wrong with this one again.
-        else if (outcome.status === 'rejected' && !accepted) declared = undefined;
+        else if (outcome.status === 'rejected' && !accepted) {
+          declared = undefined;
+          submittedView = undefined;
+        }
         if (outcome.status !== 'disposed') (props().onSubmit ?? logInvalid)(outcome);
       });
     };
@@ -172,10 +180,12 @@ function createHost() {
     const canvasController = controller = attachMapCanvas(drawn, canvas, {
       projection: () => props().projection ?? 'mercator',
       getView: fullView,
-      onViewChange: props().onViewChange && (({ center, zoom, bearing }) => {
-        // Without the flush, a second event in the same frame starts from the old view.
-        flushSync(() => props().onViewChange?.({ center, zoom, bearing }));
-      }),
+      onViewChange: interactive
+        ? ({ center, zoom, bearing }) => {
+            // Without the flush, a second event in the same frame starts from the old view.
+            flushSync(() => props().onViewChange?.({ center, zoom, bearing }));
+          }
+        : undefined,
       onResize(next) {
         size = next;
         schedule();

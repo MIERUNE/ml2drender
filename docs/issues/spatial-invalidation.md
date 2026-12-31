@@ -77,9 +77,11 @@ Submission still [grows with the collection](../measurements/edit-in-place.md) b
 
 In-place updates apply to tiles with more than 256 features, when an edit changes at most 24 rows, removes none and preserves the number of clipped features for each changed row in each tile and world copy. A point that enters or leaves a buffered tile forces a rebuild there. Measure how often real drags trigger this fallback.
 
+When a tile is patched, its fill buckets stay and note the changed features. The next draw or query reads only those features again and [replaces their polygons](../measurements/fill-bucket-patches.md). This needs Web Mercator, square corners, a constant `fill-sort-key` and a bucket that keeps its features, which queries or feature-dependent paint require. The bucket is rebuilt if a feature starts or stops matching the filter, changes its number of polygons, or if replaced geometry fills a quarter of it. Lines and symbols are still rebuilt.
+
 ### Changes shared by several consumers
 
-The GeoJSON update reports changed rows with old and new bounds, without reference to drawing. The list of features patched in each tile does not outlive that step unless a retained frame and queries are both in use. An edit also discards the fill, line and symbol buckets of every tile it touches, so moving one of many polygons prepares the others again. Circles have no bucket and are evaluated on every draw.
+The GeoJSON update reports changed rows with old and new bounds, without reference to drawing. The list of features patched in each tile does not outlive that step unless a retained frame and queries are both in use. An edit also discards the line and symbol buckets of every tile it touches, so moving one of many lines prepares the others again. Fill buckets [replace the edited features](#edits-inside-a-large-collection) where they can. Circles have no bucket and are evaluated on every draw.
 
 A backend that keeps geometry in GPU buffers would need more. It has to learn what changed since the revision it last read, find each feature at a stable position in its buffers, and rebuild when the history no longer reaches back that far. Feature-state and style changes need the same treatment. Leave the interface open until such a consumer exists, and avoid new code that spends this information on the CPU redraw alone.
 

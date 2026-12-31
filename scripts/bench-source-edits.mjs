@@ -8,7 +8,7 @@ import { gzipSync } from 'node:zlib';
 function load(path) {
   const bytes = readFileSync(path);
   const module = new WebAssembly.Module(bytes);
-  const w = new WebAssembly.Instance(module, { env: { memory: createWasmMemory(module) } }).exports;
+  const w = new WebAssembly.Instance(module, { env: { memory: createWasmMemory(module) }, ml2drender: { word_starts: () => 0 } }).exports;
   console.log(path, bytes.length, gzipSync(bytes, { level: 9 }).length);
   return w;
 }

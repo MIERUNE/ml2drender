@@ -3,6 +3,7 @@
 
 mod bucket;
 mod glyphs;
+mod patch;
 mod quads;
 
 use std::borrow::Cow;
@@ -21,7 +22,7 @@ use crate::expression::Value;
 use crate::expression::js::round as js_round;
 use crate::hash::HashMap;
 use crate::mvt::GeomType;
-use crate::render::{BucketFeature, Ctx, EXTENT, TileFeatures, num, num2};
+use crate::render::{BucketFeature, Ctx, EXTENT, Edits, TileFeatures, num, num2};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::RenderTile;
 
@@ -295,6 +296,17 @@ impl Builder<'_> {
         Some(LabelText { feature, selected, text, missing_glyphs })
     }
 
+    /// Whether buckets keep the text of their labels.
+    fn keeps_text(&self) -> bool {
+        #[cfg(feature = "scene-capture")]
+        let keep = self.tiled || self.retain_text;
+        #[cfg(not(feature = "scene-capture"))]
+        let keep = self.tiled;
+        #[cfg(feature = "label-reports")]
+        let keep = keep || self.ctx.keep_label_text;
+        keep
+    }
+
     pub(crate) fn buckets(&self) -> BucketBuilder<'_> {
         BucketBuilder { builder: self, layout: None }
     }
@@ -312,6 +324,8 @@ struct ZoomLayout<'a> {
     resolved: Resolved,
     can_overlap: bool,
     writing_modes: &'static [WritingMode],
+    /// Whether point labels can be placed vertically.
+    vertical: bool,
     text_size: SizeData,
     icon_size: SizeData,
     icons: IconInput<'a>,
@@ -349,16 +363,57 @@ impl<'a> ZoomLayout<'a> {
         } else {
             &[]
         };
+        let vertical = modes.contains(&WritingMode::Vertical);
+        #[cfg(feature = "scene-capture")]
+        let vertical = vertical && ctx.cells.is_none();
         Self {
             zoom: tile.overscaled_z,
             resolved,
             can_overlap,
             writing_modes: modes,
+            vertical,
             text_size: SizeData::new(layer.layout(Layout::TextSize), zoom, ctx),
             icon_size: SizeData::new(layer.layout(Layout::IconSize), zoom, ctx),
             icons: IconInput::new(layer, ctx, tile),
             labels: None,
             inputs: None,
+        }
+    }
+}
+
+impl ZoomLayout<'_> {
+    /// A bucket without features.
+    fn bucket(&self, tile: RenderTile) -> SymbolBucket {
+        let res = &self.resolved;
+        let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
+        SymbolBucket {
+            id: SymbolBucket::next_id(),
+            glyph_layer: None,
+            tile,
+            features: Vec::new(),
+            instances: Vec::new(),
+            text: Vec::new(),
+            icon: Vec::new(),
+            quads: QuadArena::default(),
+            line_vertices: Vec::new(),
+            text_size: self.text_size.clone(),
+            icon_size: self.icon_size.clone(),
+            sdf_icons: false,
+            icons_need_linear: false,
+            has_cursive_text: false,
+            icons_in_text: false,
+            demands: Vec::new(),
+            edits: Edits::default(),
+            sort_key_ranges: Vec::new(),
+            tile_pixel_ratio: EXTENT / (512.0 * overscaling(&tile)),
+            can_overlap: self.can_overlap,
+            viewport_order: Default::default(),
+            spots: Default::default(),
+            sort_features_by_y: by_y && self.can_overlap,
+            allow_vertical_placement: self.vertical,
+            writing_modes: self.writing_modes,
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: Vec::new(),
         }
     }
 }
@@ -378,7 +433,7 @@ impl<'a> BucketBuilder<'a> {
         let builder = self.builder;
         let layout = self.at_zoom(&tf.tile);
         let style = layout.labels.get_or_insert_with(|| LabelStyle::new(builder.layer, builder.ctx, &tf.tile));
-        prepare_labels(builder.layer, builder.ctx, tf, style)
+        prepare_labels(builder.layer, builder.ctx, tf, style, builder.ctx.bucket_features(builder.layer, tf, None))
     }
 
     pub(crate) fn build(&mut self, tf: &TileFeatures, prepared: Option<Vec<SymbolFeature>>) -> SymbolBucket {
@@ -386,36 +441,8 @@ impl<'a> BucketBuilder<'a> {
         let tile = tf.tile;
         let labels = prepared.unwrap_or_else(|| self.prepare_labels(tf));
         let layout = self.at_zoom(&tile);
+        let mut bucket = layout.bucket(tile);
         let res = &layout.resolved;
-        let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
-        let vertical = layout.writing_modes.contains(&WritingMode::Vertical);
-        #[cfg(feature = "scene-capture")]
-        let vertical = vertical && builder.ctx.cells.is_none();
-        let mut bucket = SymbolBucket {
-            glyph_layer: None,
-            tile,
-            features: Vec::new(),
-            instances: Vec::new(),
-            text: Vec::new(),
-            icon: Vec::new(),
-            quads: QuadArena::default(),
-            line_vertices: Vec::new(),
-            text_size: layout.text_size.clone(),
-            icon_size: layout.icon_size.clone(),
-            sdf_icons: false,
-            icons_need_linear: false,
-            has_cursive_text: false,
-            icons_in_text: false,
-            sort_key_ranges: Vec::new(),
-            tile_pixel_ratio: EXTENT / (512.0 * overscaling(&tile)),
-            can_overlap: layout.can_overlap,
-            viewport_order: Default::default(),
-            sort_features_by_y: by_y && layout.can_overlap,
-            allow_vertical_placement: vertical,
-            writing_modes: layout.writing_modes,
-            #[cfg(feature = "scene-capture")]
-            fallback_labels: Vec::new(),
-        };
         if labels.is_empty() {
             return bucket;
         }
@@ -443,33 +470,35 @@ impl<'a> BucketBuilder<'a> {
         if features.iter().any(|f| f.text.is_some()) {
             bucket.text.reserve(features.len());
         }
+        // Lines share anchors with others of the same text.
+        let patchable = res.placement == "point";
+        bucket.edits = Edits::new(patchable);
+        if patchable {
+            bucket.demands.reserve_exact(features.len());
+        }
         for (fi, feature) in features.iter().enumerate() {
             if shaping_cache.direct_unique && direct_cfg.is_none() {
                 shaping_cache.map = None;
                 direct_cfg = Some(DirectPointConfig::new(builder.glyphs, &bucket, inputs, &features));
             }
-            builder.layout_feature(
-                &mut bucket,
-                tf,
-                feature,
-                fi,
-                res,
-                inputs,
-                direct_cfg.as_ref().and_then(Option::as_ref),
-                &mut direct_buf,
-                &mut shaping_cache,
-                &mut compare_text,
-                &mut sdf_icons,
-            );
+            let mut lay_out = |bucket: &mut SymbolBucket| {
+                builder.layout_feature(
+                    bucket,
+                    tf,
+                    feature,
+                    fi,
+                    res,
+                    inputs,
+                    direct_cfg.as_ref().and_then(Option::as_ref),
+                    &mut direct_buf,
+                    &mut shaping_cache,
+                    &mut compare_text,
+                    &mut sdf_icons,
+                )
+            };
+            if patchable { bucket.note_demands(feature, lay_out) } else { lay_out(&mut bucket) }
         }
-        drop(shaping_cache);
-        drop(compare_text);
-        #[cfg(feature = "scene-capture")]
-        let keep_text = builder.tiled || builder.retain_text;
-        #[cfg(not(feature = "scene-capture"))]
-        let keep_text = builder.tiled;
-        #[cfg(feature = "label-reports")]
-        let keep_text = keep_text || builder.ctx.keep_label_text;
+        let keep_text = builder.keeps_text();
         bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, keep_text)).collect();
         bucket.instances.shrink_to_fit();
         bucket.text.shrink_to_fit();
@@ -1740,8 +1769,8 @@ mod tests {
             let style = LabelStyle::new(layer, &ctx, &tile);
             assert_eq!(style.has_text, expected, "{field:?}");
             if !expected {
-                assert!(GlyphScan::new(layer, &ctx).collect(&tf, &mut Default::default()).is_none());
-                let labels = prepare_labels(layer, &ctx, &tf, &style);
+                assert!(GlyphScan::new(layer, &ctx).collect(&tf, None, &mut Default::default()).is_none());
+                let labels = prepare_labels(layer, &ctx, &tf, &style, ctx.bucket_features(layer, &tf, None));
                 let label = &labels[0];
                 assert!(label.text.is_none());
                 let icon = IconInput::new(layer, &ctx, &tile).get(&ctx, &tile, &label.f).unwrap();
@@ -2153,7 +2182,7 @@ mod tests {
                 }],
             };
             let tf = TileFeatures { tile, layer: &points, mask: &mask, buckets: None };
-            let labels = scan.collect(&tf, &mut deps).unwrap();
+            let labels = scan.collect(&tf, None, &mut deps).unwrap();
             fonts.push(labels[0].text.as_ref().unwrap().font_stack.clone());
             let preview = layout.prepare_labels(&tf);
             preview_fonts.push(preview[0].text.as_ref().unwrap().font_stack.clone());
@@ -2220,7 +2249,7 @@ mod tests {
         let mask = crate::render::raster::Mask::empty();
         let tf = TileFeatures { tile, mask: &mask, layer: &layer_mvt, buckets: None };
         let mut deps = Default::default();
-        let labels = GlyphScan::new(&style.layers[0], &ctx).collect(&tf, &mut deps).unwrap();
+        let labels = GlyphScan::new(&style.layers[0], &ctx).collect(&tf, None, &mut deps).unwrap();
         assert_eq!(labels.len(), 2);
         let first = labels[0].text.as_ref().unwrap();
         let second = labels[1].text.as_ref().unwrap();
@@ -2389,7 +2418,8 @@ mod tests {
                 }}]
             }));
             let style = LabelStyle::new(&doc.layers[0], &ctx, &tile);
-            let labels = prepare_labels(&doc.layers[0], &ctx, &tf, &style);
+            let labels =
+                prepare_labels(&doc.layers[0], &ctx, &tf, &style, ctx.bucket_features(&doc.layers[0], &tf, None));
             let actual: Vec<&str> = labels.iter().map(|l| l.text.as_ref().unwrap().first_text()).collect();
             assert_eq!(actual, expected, "field={field} xform={xform}");
         }

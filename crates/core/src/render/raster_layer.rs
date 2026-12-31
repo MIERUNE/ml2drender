@@ -8,6 +8,9 @@ use crate::image::{Filter, Texture};
 use crate::style::Layer;
 use crate::tile::{RenderTile, TileId};
 
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
+
 type P = [f64; 2];
 
 /// Parent fallback texture blended underneath a newly loaded child tile during `raster-fade-duration`.
@@ -20,6 +23,15 @@ pub struct ParentFade {
 }
 
 impl ParentFade {
+    /// The scale and the corner of a child in the parent.
+    fn part(&self, child: &TileId) -> Option<[f64; 3]> {
+        let parent = self.parent_id;
+        let dz = child.z.checked_sub(parent.z).filter(|&d| d > 0)?;
+        let scale = 1.0 / (1u64 << dz) as f64;
+        let corner = |child: u32, parent: u32| (child as u64 - ((parent as u64) << dz)) as f64 * scale;
+        Some([scale, corner(child.x, parent.x), corner(child.y, parent.y)])
+    }
+
     #[inline]
     fn mix(&self, parent: [f32; 4], child: [f32; 4]) -> [f32; 4] {
         let inv = 1.0 - self.t;
@@ -143,6 +155,36 @@ impl Quad {
             subdivided: false,
         }
     }
+
+    /// How many times each side is divided, and the vertices row by row: their place in output pixels
+    /// and `[u, v, 1] / w`.
+    fn vertices(&self, ctx: &Ctx) -> (usize, Vec<(P, [f32; 3])>) {
+        let to_world = ctx.tile_to_world(&self.tile);
+        let off = ctx.transform.aligned_offset();
+        let [tl, tr, br, bl] = self.corners;
+        let w = self.warp;
+        // Vertex shader for a mesh vertex at fractional tile position `f`.
+        let vertex = |f: P| -> (P, [f32; 3]) {
+            let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            let bilinear = lerp(lerp(tl, tr, f[0]), lerp(bl, br, f[0]), f[1]);
+            let den = w[0] * f[0] + w[1] * f[1] + 1.0;
+            let across = [tr[0] - tl[0] + w[0] * tr[0], tr[1] - tl[1] + w[0] * tr[1]];
+            let down = [bl[0] - tl[0] + w[1] * bl[0], bl[1] - tl[1] + w[1] * bl[1]];
+            let projective =
+                [(across[0] * f[0] + down[0] * f[1] + tl[0]) / den, (across[1] * f[0] + down[1] * f[1] + tl[1]) / den];
+            let pos = lerp(projective, bilinear, w[2]);
+            let wp = to_world(pos);
+            let s = ctx.transform.world_to_screen([wp[0] + off[0], wp[1] + off[1]]);
+            let ratio = 1.0 / den + (1.0 - 1.0 / den) * w[2];
+            (s, [(f[0] * ratio) as f32, (f[1] * ratio) as f32, ratio as f32])
+        };
+        let g: usize = if self.subdivided { 16 } else { 1 };
+        let verts = (0..=g)
+            .flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64]))
+            .map(vertex)
+            .collect();
+        (g, verts)
+    }
 }
 
 /// At 1:1 scale both filters return the original texel at its center.
@@ -185,36 +227,11 @@ pub fn draw_quad(
     mask: Option<&Mask>,
     fade: Option<&ParentFade>,
 ) {
-    let to_world = ctx.tile_to_world(&q.tile);
-    let off = ctx.transform.aligned_offset();
-    let [tl, tr, br, bl] = q.corners;
-    let w = q.warp;
-    // Vertex shader for a mesh vertex at fractional tile position `f`.
-    let vertex = |f: P| -> (P, [f32; 3]) {
-        let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-        let bilinear = lerp(lerp(tl, tr, f[0]), lerp(bl, br, f[0]), f[1]);
-        let den = w[0] * f[0] + w[1] * f[1] + 1.0;
-        let across = [tr[0] - tl[0] + w[0] * tr[0], tr[1] - tl[1] + w[0] * tr[1]];
-        let down = [bl[0] - tl[0] + w[1] * bl[0], bl[1] - tl[1] + w[1] * bl[1]];
-        let projective =
-            [(across[0] * f[0] + down[0] * f[1] + tl[0]) / den, (across[1] * f[0] + down[1] * f[1] + tl[1]) / den];
-        let pos = lerp(projective, bilinear, w[2]);
-        let wp = to_world(pos);
-        let s = ctx.transform.world_to_screen([wp[0] + off[0], wp[1] + off[1]]);
-        let ratio = 1.0 / den + (1.0 - 1.0 / den) * w[2];
-        (s, [(f[0] * ratio) as f32, (f[1] * ratio) as f32, ratio as f32])
-    };
-    let g = if q.subdivided { 16 } else { 1 };
-    let verts: Vec<(P, [f32; 3])> =
-        (0..=g).flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64])).map(vertex).collect();
+    let (g, verts) = q.vertices(ctx);
     let (tw, th) = tex.size();
     let neutral = params.neutral_color();
     let fade_uv = fade.and_then(|f| {
-        let child = q.tile.canonical;
-        let dz = child.z.checked_sub(f.parent_id.z).filter(|&d| d > 0)?;
-        let scale = 1.0 / (1u64 << dz) as f64;
-        let ox = (child.x as u64 - ((f.parent_id.x as u64) << dz)) as f64 * scale;
-        let oy = (child.y as u64 - ((f.parent_id.y as u64) << dz)) as f64 * scale;
+        let [scale, ox, oy] = f.part(&q.tile.canonical)?;
         let (pw, ph) = f.tex.size();
         Some((f, scale, ox, oy, pw as f64 * scale, ph as f64 * scale))
     });
@@ -442,6 +459,172 @@ mod simd {
         }
     }
 
+    /// Compute the subrange `start..end` of 4-pixel blocks within `0..n_blocks` where every pixel
+    /// evaluates strictly inside `[1.0, dim - 2]` in texel space (guaranteeing `0 <= floor(t - 0.5) < dim - 1`
+    /// even after `f64` incremental stepping across up to 16,384 blocks).
+    #[inline]
+    pub(super) fn interior_block_range(
+        row: f64,
+        gx: f64,
+        p0x: f64,
+        x0: usize,
+        n_blocks: usize,
+        scale: f64,
+        dim: usize,
+    ) -> (usize, usize) {
+        if dim < 4 || n_blocks == 0 || n_blocks > 16_384 || !row.is_finite() || !gx.is_finite() {
+            return (0, 0);
+        }
+        let lo_b = 1.0_f64;
+        let hi_b = (dim - 2) as f64;
+        let eval = |x: usize| (row + gx * (x as f64 + 0.5 - p0x)) * scale;
+        let v_first = eval(x0);
+        let v_last = eval(x0 + n_blocks * 4 - 1);
+        if !v_first.is_finite() || !v_last.is_finite() {
+            return (0, 0);
+        }
+        if v_first >= lo_b && v_first <= hi_b && v_last >= lo_b && v_last <= hi_b {
+            return (0, n_blocks);
+        }
+        let slope = gx * scale;
+        if slope == 0.0 {
+            return (0, 0);
+        }
+        let t_a = (lo_b - v_first) / slope;
+        let t_b = (hi_b - v_first) / slope;
+        let (t_min, t_max) = if t_a <= t_b { (t_a, t_b) } else { (t_b, t_a) };
+        if !t_min.is_finite() || !t_max.is_finite() || t_max < 3.0 {
+            return (0, 0);
+        }
+        let mut b0 = (t_min.max(0.0).ceil() as usize).div_ceil(4);
+        let mut b1 = (((t_max - 3.0).floor() as usize) / 4 + 1).min(n_blocks);
+        let ok = |x: usize| {
+            let v = eval(x);
+            v.is_finite() && v >= lo_b && v <= hi_b
+        };
+        while b0 < b1 && (!ok(x0 + b0 * 4) || !ok(x0 + b0 * 4 + 3)) {
+            b0 += 1;
+        }
+        while b0 < b1 && (!ok(x0 + (b1 - 1) * 4) || !ok(x0 + (b1 - 1) * 4 + 3)) {
+            b1 -= 1;
+        }
+        if b0 < b1 { (b0, b1) } else { (0, 0) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_const_row_checked(
+        slice: &mut [[u8; 4]],
+        row0: &[[u8; 4]],
+        row1: &[[u8; 4]],
+        wmax: v128,
+        wf: v128,
+        pow2_w: bool,
+        fy: v128,
+        gy: v128,
+        u_lo: &mut v128,
+        u_hi: &mut v128,
+        u_step4: v128,
+        bias: v128,
+        k: &x4::K,
+    ) {
+        let half = k.half;
+        let alpha_ff = k.alpha_ff;
+        for dst in slice.as_chunks_mut::<4>().0 {
+            let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(*u_lo), f32x4_demote_f64x2_zero(*u_hi));
+            let tx = if pow2_w { u } else { f32x4_mul(u, wf) };
+            let raw = x4::sample_const_row_raw::<3>(row0, row1, wmax, tx, fy, gy, k);
+            let ch = |v| f32x4_add(f32x4_sub(f32x4_mul(v, k.inv255), half), half);
+            x4::store_opaque_rgb4_block(dst, [ch(raw[0]), ch(raw[1]), ch(raw[2])], k.f255, bias, alpha_ff);
+            *u_lo = f64x2_add(*u_lo, u_step4);
+            *u_hi = f64x2_add(*u_hi, u_step4);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_linear_checked(
+        slice: &mut [[u8; 4]],
+        lvl: &Level,
+        pow2: bool,
+        lo: &mut [v128; 2],
+        hi: &mut [v128; 2],
+        step4: [v128; 2],
+        bias: v128,
+        k: &x4::K,
+    ) {
+        let wf = f32x4_splat(hoist(lvl.w as f32));
+        let hf = f32x4_splat(hoist(lvl.h as f32));
+        let half = k.half;
+        let alpha_ff = k.alpha_ff;
+        for dst in slice.as_chunks_mut::<4>().0 {
+            let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[0]), f32x4_demote_f64x2_zero(hi[0]));
+            let v = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[1]), f32x4_demote_f64x2_zero(hi[1]));
+            let (tx, ty) = if pow2 { (u, v) } else { (f32x4_mul(u, wf), f32x4_mul(v, hf)) };
+            let raw = x4::sample_linear_texels_raw::<3>(&lvl.px, lvl.w, lvl.h, tx, ty, k);
+            let ch = |val| f32x4_add(f32x4_sub(f32x4_mul(val, k.inv255), half), half);
+            x4::store_opaque_rgb4_block(dst, [ch(raw[0]), ch(raw[1]), ch(raw[2])], k.f255, bias, alpha_ff);
+            lo[0] = f64x2_add(lo[0], step4[0]);
+            hi[0] = f64x2_add(hi[0], step4[0]);
+            lo[1] = f64x2_add(lo[1], step4[1]);
+            hi[1] = f64x2_add(hi[1], step4[1]);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn blend_const_row_tail(
+        t: &mut super::Target,
+        i: usize,
+        n: u32,
+        row0: &[[u8; 4]],
+        row1: &[[u8; 4]],
+        wmax: v128,
+        wf: v128,
+        pow2_w: bool,
+        fy: v128,
+        gy: v128,
+        u_lo: v128,
+        u_hi: v128,
+        k: &x4::K,
+    ) {
+        let keep = u32x4_lt(k.lanes, u32x4_splat(n));
+        let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
+        let tx = if pow2_w { u } else { f32x4_mul(u, wf) };
+        let raw = x4::sample_const_row_raw::<3>(row0, row1, wmax, tx, fy, gy, k);
+        let ch = |v| f32x4_add(f32x4_sub(f32x4_mul(v, k.inv255), k.half), k.half);
+        x4::blend(t, i, [ch(raw[0]), ch(raw[1]), ch(raw[2]), k.one], keep);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn blend_linear_tail(
+        t: &mut super::Target,
+        i: usize,
+        n: u32,
+        lvl: &Level,
+        pow2: bool,
+        lo: [v128; 2],
+        hi: [v128; 2],
+        k: &x4::K,
+    ) {
+        let keep = u32x4_lt(k.lanes, u32x4_splat(n));
+        let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[0]), f32x4_demote_f64x2_zero(hi[0]));
+        let v = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[1]), f32x4_demote_f64x2_zero(hi[1]));
+        let (tx, ty) = if pow2 {
+            (u, v)
+        } else {
+            (f32x4_mul(u, f32x4_splat(lvl.w as f32)), f32x4_mul(v, f32x4_splat(lvl.h as f32)))
+        };
+        let raw = x4::sample_linear_texels_raw::<3>(&lvl.px, lvl.w, lvl.h, tx, ty, k);
+        let ch = |val| f32x4_add(f32x4_sub(f32x4_mul(val, k.inv255), k.half), k.half);
+        x4::blend(t, i, [ch(raw[0]), ch(raw[1]), ch(raw[2]), k.one], keep);
+    }
+
     /// North-up unmasked scanline fast path for opaque neutral rasters at full opacity
     /// (`gx[1] == 0`, `Filter::Linear`): hoists vertical lookup and row slices once per row and
     /// stores opaque RGB pixels inline without reading the destination framebuffer.
@@ -471,45 +654,117 @@ mod simd {
         let gy = f32x4_sub(k.one, fy);
         let wmax = i32x4_splat(lvl.w as i32 - 1);
         let wf = f32x4_splat(hoist(lvl.w as f32));
-        let half = f32x4_splat(hoist(0.5));
+        let half = k.half;
         let bias = f32x4_splat(hoist(0.5_f32.next_down()));
-        let max255 = i32x4_splat(hoist(255));
-        let layer_v = u32x4_splat(t.layer as u32);
+        let alpha_ff = k.alpha_ff;
+        let pow2_w = lvl.w.is_power_of_two();
+        let u_scale = if pow2_w { lvl.w as f64 } else { 1.0 };
 
-        let row_u = f64x2_splat(plane.row[0]);
-        let gx_u = f64x2_splat(plane.gx[0]);
+        let row_u = f64x2_splat(plane.row[0] * u_scale);
+        let gx_u = f64x2_splat(plane.gx[0] * u_scale);
         let p0x = f64x2_splat(plane.p0x);
         let left = f64x2_splat(x0 as f64);
         let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, hoist(1.5))), p0x);
         let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, hoist(3.5))), p0x);
         let mut u_lo = f64x2_add(row_u, f64x2_mul(gx_u, dx_lo));
         let mut u_hi = f64x2_add(row_u, f64x2_mul(gx_u, dx_hi));
-        let u_step4 = f64x2_splat(plane.gx[0] * 4.0);
+        let u_step4 = f64x2_splat(plane.gx[0] * u_scale * 4.0);
 
         let row_base = y * t.w;
         let mut x = x0;
-        while x < x1 && row_base + x + 4 <= t.px.len() {
-            let i = row_base + x;
-            let n = (x1 - x).min(4) as u32;
-            let mut keep = if n == 4 { k.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
-            if t.cull {
-                keep = v128_and(keep, u32x4_le(x4::occlusion4(t, i), layer_v));
+        if !t.cull {
+            let n_blocks = (x1.saturating_sub(x0) / 4).min(t.px.len().saturating_sub(row_base + x0) / 4);
+            let (in_start, in_end) = if pow2_w {
+                interior_block_range(plane.row[0], plane.gx[0], plane.p0x, x0, n_blocks, lvl.w as f64, lvl.w)
+            } else {
+                (0, 0)
+            };
+            let dst_blocks = &mut t.px[row_base + x0..row_base + x0 + n_blocks * 4];
+            if in_start > 0 {
+                step_const_row_checked(
+                    &mut dst_blocks[..in_start * 4],
+                    row0,
+                    row1,
+                    wmax,
+                    wf,
+                    pow2_w,
+                    fy,
+                    gy,
+                    &mut u_lo,
+                    &mut u_hi,
+                    u_step4,
+                    bias,
+                    k,
+                );
             }
-            if v128_any_true(keep) {
-                let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
-                let tx = f32x4_mul(u, wf);
-                let raw = x4::sample_const_row_raw::<3>(row0, row1, wmax, tx, fy, gy, k);
+            for dst in dst_blocks[in_start * 4..in_end * 4].as_chunks_mut::<4>().0 {
+                let tx = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
+                // SAFETY: `interior_block_range` verified every lane in `in_start..in_end` has `0 <= xi < lvl.w - 1`.
+                let raw = unsafe { x4::sample_const_row_interior_raw::<3>(row0, row1, tx, fy, gy, k) };
                 let ch = |v| f32x4_add(f32x4_sub(f32x4_mul(v, k.inv255), half), half);
-                let c = [ch(raw[0]), ch(raw[1]), ch(raw[2]), k.one];
-                if u32x4_all_true(keep) {
-                    x4::store_opaque_unit4(t, i, c, k.f255, bias, max255);
-                } else {
-                    x4::blend(t, i, c, keep);
-                }
+                x4::store_opaque_rgb4_block(dst, [ch(raw[0]), ch(raw[1]), ch(raw[2])], k.f255, bias, alpha_ff);
+                u_lo = f64x2_add(u_lo, u_step4);
+                u_hi = f64x2_add(u_hi, u_step4);
             }
-            u_lo = f64x2_add(u_lo, u_step4);
-            u_hi = f64x2_add(u_hi, u_step4);
-            x += 4;
+            if in_end < n_blocks {
+                step_const_row_checked(
+                    &mut dst_blocks[in_end * 4..],
+                    row0,
+                    row1,
+                    wmax,
+                    wf,
+                    pow2_w,
+                    fy,
+                    gy,
+                    &mut u_lo,
+                    &mut u_hi,
+                    u_step4,
+                    bias,
+                    k,
+                );
+            }
+            x += n_blocks * 4;
+            if x < x1 && row_base + x + 4 <= t.px.len() {
+                blend_const_row_tail(
+                    t,
+                    row_base + x,
+                    (x1 - x) as u32,
+                    row0,
+                    row1,
+                    wmax,
+                    wf,
+                    pow2_w,
+                    fy,
+                    gy,
+                    u_lo,
+                    u_hi,
+                    k,
+                );
+                x = x1;
+            }
+        } else {
+            let layer_v = u32x4_splat(t.layer as u32);
+            while x < x1 && row_base + x + 4 <= t.px.len() {
+                let i = row_base + x;
+                let n = (x1 - x).min(4) as u32;
+                let mut keep = if n == 4 { k.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
+                keep = v128_and(keep, u32x4_le(x4::occlusion4(t, i), layer_v));
+                if v128_any_true(keep) {
+                    let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
+                    let tx = if pow2_w { u } else { f32x4_mul(u, wf) };
+                    let raw = x4::sample_const_row_raw::<3>(row0, row1, wmax, tx, fy, gy, k);
+                    let ch = |v| f32x4_add(f32x4_sub(f32x4_mul(v, k.inv255), half), half);
+                    let rgb = [ch(raw[0]), ch(raw[1]), ch(raw[2])];
+                    if u32x4_all_true(keep) {
+                        x4::store_opaque_rgb4(t, i, rgb, k.f255, bias, alpha_ff);
+                    } else {
+                        x4::blend(t, i, [rgb[0], rgb[1], rgb[2], k.one], keep);
+                    }
+                }
+                u_lo = f64x2_add(u_lo, u_step4);
+                u_hi = f64x2_add(u_hi, u_step4);
+                x += 4;
+            }
         }
         for x in x..x1 {
             if !t.visible(row_base + x) {
@@ -546,6 +801,91 @@ mod simd {
             Some(run) => (run.start, run.end, None),
             None => (x0, x1, mask),
         };
+        let row_base = y * t.w;
+        // Fast path for unmasked, unculled single-plane rows (the common parallelogram quad case).
+        if mask.is_none() && !t.cull && (x0 >= cut || x1 <= cut) {
+            let p = if x0 < cut { l } else { r };
+            let n_blocks = (x1.saturating_sub(x0) / 4).min(t.px.len().saturating_sub(row_base + x0) / 4);
+            let mut x = x0;
+            if n_blocks > 0 || (x < x1 && row_base + x + 4 <= t.px.len()) {
+                let pow2 = lvl.w.is_power_of_two() && lvl.h.is_power_of_two();
+                let (u_scale, v_scale) = if pow2 { (lvl.w as f64, lvl.h as f64) } else { (1.0, 1.0) };
+                let left = f64x2_splat(x0 as f64);
+                let p0x = f64x2_splat(p.p0x);
+                let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, hoist(1.5))), p0x);
+                let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, hoist(3.5))), p0x);
+                let (r0, g0) = (f64x2_splat(p.row[0] * u_scale), f64x2_splat(p.gx[0] * u_scale));
+                let (r1, g1) = (f64x2_splat(p.row[1] * v_scale), f64x2_splat(p.gx[1] * v_scale));
+                let mut lo = [f64x2_add(r0, f64x2_mul(g0, dx_lo)), f64x2_add(r1, f64x2_mul(g1, dx_lo))];
+                let mut hi = [f64x2_add(r0, f64x2_mul(g0, dx_hi)), f64x2_add(r1, f64x2_mul(g1, dx_hi))];
+                let step4 = [f64x2_splat(p.gx[0] * u_scale * 4.0), f64x2_splat(p.gx[1] * v_scale * 4.0)];
+
+                let w_shift = lvl.w.trailing_zeros();
+                let half = k.half;
+                let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+                let alpha_ff = k.alpha_ff;
+
+                if n_blocks > 0 {
+                    let (in_start, in_end) = if pow2 {
+                        let (bx0, bx1) =
+                            interior_block_range(p.row[0], p.gx[0], p.p0x, x0, n_blocks, lvl.w as f64, lvl.w);
+                        let (by0, by1) =
+                            interior_block_range(p.row[1], p.gx[1], p.p0x, x0, n_blocks, lvl.h as f64, lvl.h);
+                        let s = bx0.max(by0);
+                        let e = bx1.min(by1);
+                        if s < e { (s, e) } else { (0, 0) }
+                    } else {
+                        (0, 0)
+                    };
+
+                    let dst_blocks = &mut t.px[row_base + x0..row_base + x0 + n_blocks * 4];
+                    if in_start > 0 {
+                        step_linear_checked(
+                            &mut dst_blocks[..in_start * 4],
+                            lvl,
+                            pow2,
+                            &mut lo,
+                            &mut hi,
+                            step4,
+                            bias,
+                            k,
+                        );
+                    }
+                    for dst in dst_blocks[in_start * 4..in_end * 4].as_chunks_mut::<4>().0 {
+                        let tx =
+                            u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[0]), f32x4_demote_f64x2_zero(hi[0]));
+                        let ty =
+                            u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[1]), f32x4_demote_f64x2_zero(hi[1]));
+                        // SAFETY: `pow2` is true and `interior_block_range` verified every lane in `in_start..in_end` is strictly interior.
+                        let raw = unsafe {
+                            x4::sample_linear_interior_pow2_raw::<3>(&lvl.px, lvl.w, lvl.h, w_shift, tx, ty, k)
+                        };
+                        let ch = |val| f32x4_add(f32x4_sub(f32x4_mul(val, k.inv255), half), half);
+                        x4::store_opaque_rgb4_block(dst, [ch(raw[0]), ch(raw[1]), ch(raw[2])], k.f255, bias, alpha_ff);
+                        lo[0] = f64x2_add(lo[0], step4[0]);
+                        hi[0] = f64x2_add(hi[0], step4[0]);
+                        lo[1] = f64x2_add(lo[1], step4[1]);
+                        hi[1] = f64x2_add(hi[1], step4[1]);
+                    }
+                    if in_end < n_blocks {
+                        step_linear_checked(&mut dst_blocks[in_end * 4..], lvl, pow2, &mut lo, &mut hi, step4, bias, k);
+                    }
+                    x += n_blocks * 4;
+                }
+                if x < x1 && row_base + x + 4 <= t.px.len() {
+                    blend_linear_tail(t, row_base + x, (x1 - x) as u32, lvl, pow2, lo, hi, k);
+                    x = x1;
+                }
+            }
+            for x in x..x1 {
+                let dx = x as f64 + 0.5 - p.p0x;
+                let vary = [(p.row[0] + p.gx[0] * dx) as f32, (p.row[1] + p.gx[1] * dx) as f32];
+                if let Some(c) = shade(&vary) {
+                    t.blend(row_base + x, c);
+                }
+            }
+            return;
+        }
         let init_plane = |p: &super::raster::RowPlane<2>, x: usize| {
             let left = f64x2_splat(x as f64);
             let p0x = f64x2_splat(p.p0x);
@@ -563,9 +903,8 @@ mod simd {
         let (mut lo, mut hi, mut step4) = init_plane(if on_left { &l } else { &r }, x0);
         let half = f32x4_splat(hoist(0.5));
         let bias = f32x4_splat(hoist(0.5_f32.next_down()));
-        let max255 = i32x4_splat(hoist(255));
+        let alpha_ff = k.alpha_ff;
         let layer_v = u32x4_splat(t.layer as u32);
-        let row_base = y * t.w;
         let mut x = x0;
         while x < x1 && row_base + x + 4 <= t.px.len() {
             let i = row_base + x;
@@ -603,11 +942,11 @@ mod simd {
                 };
                 let raw = x4::sample_linear_raw::<3>(&lvl.px, lvl.w, lvl.h, u, v, k);
                 let ch = |val| f32x4_add(f32x4_sub(f32x4_mul(val, k.inv255), half), half);
-                let c = [ch(raw[0]), ch(raw[1]), ch(raw[2]), k.one];
+                let rgb = [ch(raw[0]), ch(raw[1]), ch(raw[2])];
                 if u32x4_all_true(keep) {
-                    x4::store_opaque_unit4(t, i, c, k.f255, bias, max255);
+                    x4::store_opaque_rgb4(t, i, rgb, k.f255, bias, alpha_ff);
                 } else {
-                    x4::blend(t, i, c, keep);
+                    x4::blend(t, i, [rgb[0], rgb[1], rgb[2], k.one], keep);
                 }
             }
             lo[0] = f64x2_add(lo[0], step4[0]);
@@ -667,10 +1006,7 @@ pub fn draw_direct_tiled<'a>(
     #[cfg(simd)]
     let direct_store = all_opaque && params.opacity == 1.0 && !dst.cull;
     #[cfg(simd)]
-    let (bias, max255) = (
-        crate::render::v128::f32x4_splat(crate::render::v128::hoist(0.5_f32.next_down())),
-        crate::render::v128::i32x4_splat(crate::render::v128::hoist(255)),
-    );
+    let bias = crate::render::v128::f32x4_splat(crate::render::v128::hoist(0.5_f32.next_down()));
     for row in 0..inner_h {
         let y = m + row;
         let has_next = row + 1 < inner_h;
@@ -700,7 +1036,14 @@ pub fn draw_direct_tiled<'a>(
                         s4.shade_uv(level, uv, vv, &k_simd)
                     };
                     if direct_store {
-                        super::x4::store_opaque_unit4(dst, row_base + col, c, k_simd.f255, bias, max255);
+                        super::x4::store_opaque_rgb4(
+                            dst,
+                            row_base + col,
+                            [c[0], c[1], c[2]],
+                            k_simd.f255,
+                            bias,
+                            k_simd.alpha_ff,
+                        );
                     } else {
                         super::x4::blend_row4(dst, row_base + col, c);
                     }
@@ -728,7 +1071,14 @@ pub fn draw_direct_tiled<'a>(
                         s4.shade_uv(level, uv, vv, &k_simd)
                     };
                     if direct_store {
-                        super::x4::store_opaque_unit4(dst, row_base + col, c, k_simd.f255, bias, max255);
+                        super::x4::store_opaque_rgb4(
+                            dst,
+                            row_base + col,
+                            [c[0], c[1], c[2]],
+                            k_simd.f255,
+                            bias,
+                            k_simd.alpha_ff,
+                        );
                     } else {
                         super::x4::blend_row4(dst, row_base + col, c);
                     }
@@ -1070,10 +1420,7 @@ fn draw_globe_mesh_tiled<'a>(
     #[cfg(simd)]
     let direct_store = all_opaque && params.opacity == 1.0 && !dst.cull;
     #[cfg(simd)]
-    let (bias, max255) = (
-        crate::render::v128::f32x4_splat(crate::render::v128::hoist(0.5_f32.next_down())),
-        crate::render::v128::i32x4_splat(crate::render::v128::hoist(255)),
-    );
+    let bias = crate::render::v128::f32x4_splat(crate::render::v128::hoist(0.5_f32.next_down()));
     #[cfg(not(simd))]
     let _ = all_opaque;
 
@@ -1128,7 +1475,14 @@ fn draw_globe_mesh_tiled<'a>(
                             s4.shade_uv(lvl, uv, vv, &k_simd)
                         };
                         if direct_store {
-                            super::x4::store_opaque_unit4(dst, row_base + start, c, k_simd.f255, bias, max255);
+                            super::x4::store_opaque_rgb4(
+                                dst,
+                                row_base + start,
+                                [c[0], c[1], c[2]],
+                                k_simd.f255,
+                                bias,
+                                k_simd.alpha_ff,
+                            );
                         } else {
                             super::x4::blend_row4(dst, row_base + start, c);
                         }
@@ -1953,5 +2307,38 @@ mod tests {
         assert!(matches!((default.mag, parsed.mag), (Filter::Linear, Filter::Linear)));
         assert_eq!(default.fade_duration, parsed.fade_duration);
         assert!(default.neutral_color());
+    }
+
+    #[cfg(simd)]
+    #[test]
+    fn interior_block_range_guarantees_in_bounds_bilinear_indices() {
+        let cases = [
+            // (dim, x0, n_blocks, row, gx, p0x)
+            (256usize, 0usize, 64usize, 0.0f64, 1.0 / 256.0, 0.0f64),
+            (256, 3, 60, 1.0, -1.0 / 256.0, 3.0),
+            (256, 10, 40, -0.05, 1.1 / 160.0, 10.0),
+            (256, 0, 64, 0.5, 0.0, 0.0),
+            (256, 0, 64, 0.001, 0.0, 0.0),
+            (4, 0, 16, 0.0, 0.25, 0.0),
+            (3, 0, 16, 0.5, 0.01, 0.0),
+            (256, 0, 0, 0.5, 0.01, 0.0),
+            (256, 0, 64, f64::NAN, 0.01, 0.0),
+            (256, 0, 64, 0.5, f64::INFINITY, 0.0),
+        ];
+        for (dim, x0, n_blocks, row, gx, p0x) in cases {
+            let (b0, b1) = simd::interior_block_range(row, gx, p0x, x0, n_blocks, dim as f64, dim);
+            assert!(b0 <= b1 && b1 <= n_blocks);
+            for b in b0..b1 {
+                for lane in 0..4 {
+                    let x = x0 + b * 4 + lane;
+                    let tx = ((row + gx * (x as f64 + 0.5 - p0x)) * dim as f64) as f32;
+                    let xi = (tx - 0.5).floor() as i32;
+                    assert!(
+                        xi >= 0 && xi < dim as i32 - 1,
+                        "out of bounds xi={xi} at dim={dim} x={x} tx={tx} range=({b0},{b1})"
+                    );
+                }
+            }
+        }
     }
 }

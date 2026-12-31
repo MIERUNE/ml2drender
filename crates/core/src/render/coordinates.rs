@@ -10,7 +10,7 @@ type P = [f64; 2];
 pub(super) struct TilePoints(Storage);
 
 enum Storage {
-    Plain { points: Box<[P]>, crs: OnceCell<CrsOffsets> },
+    Plain { points: Vec<P>, crs: OnceCell<CrsOffsets> },
     Packed { path: PackedPath, crs: CrsOffsets },
 }
 
@@ -23,7 +23,7 @@ impl Default for TilePoints {
 impl TilePoints {
     /// Only pack paths that already have projected offsets. Preserve those offsets
     /// even if the number of exceptional coordinates rules out packing.
-    pub(super) fn new(points: Vec<P>, crs: Option<CrsOffsets>) -> Self {
+    pub(super) fn new(mut points: Vec<P>, crs: Option<CrsOffsets>) -> Self {
         let crs = if let Some(mut crs) = crs {
             debug_assert_eq!(points.len(), crs.len());
             crs.shrink_to_fit();
@@ -34,7 +34,22 @@ impl TilePoints {
         } else {
             OnceCell::new()
         };
-        Self(Storage::Plain { points: points.into_boxed_slice(), crs })
+        points.shrink_to_fit();
+        Self(Storage::Plain { points, crs })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match &self.0 {
+            Storage::Plain { points, .. } => points.len(),
+            Storage::Packed { crs, .. } => crs.len(),
+        }
+    }
+
+    /// The points, to change them. `None` if they are packed.
+    pub(super) fn plain_mut(&mut self) -> Option<&mut Vec<P>> {
+        let Storage::Plain { points, crs } = &mut self.0 else { return None };
+        crs.take();
+        Some(points)
     }
 
     pub(super) fn crs(&self, project: impl Fn(P) -> P) -> &CrsOffsets {
@@ -72,7 +87,9 @@ impl TilePoints {
     #[cfg(test)]
     pub(super) fn cache_bytes(&self) -> usize {
         match &self.0 {
-            Storage::Plain { points, crs } => size_of_val(&**points) + crs.get().map_or(0, CrsOffsets::cache_bytes),
+            Storage::Plain { points, crs } => {
+                size_of_val(points.as_slice()) + crs.get().map_or(0, CrsOffsets::cache_bytes)
+            }
             Storage::Packed { path, crs } => {
                 size_of_val(&*path.words) + size_of_val(&*path.exceptions) + crs.cache_bytes()
             }

@@ -122,17 +122,19 @@ Start with the ground as an image from the CPU renderer, and add buildings and t
 | Mercator scale varies with latitude, and world coordinates exceed `f32` precision | Use meters around a local origin |
 | Labels have no viewpoint for placement | Omit them at first, or export only positions and text |
 
-This needs `fill-extrusion` evaluation and wall generation, a terrain mesh from DEM tiles, and a GLB writer. None of these exist yet. The first two could later serve a GPU or CPU 3D view. The export does not test reuse of GPU buffers while zoom or pitch changes, so it does not replace a GPU prototype.
+The [WebGPU prototype](../../examples/webgpu-prototype/README.md#buildings-and-terrain) evaluates `fill-extrusion` and builds roof and wall triangles. Export still needs geometry in local meters before projection, joined tile pieces, a terrain mesh from DEM tiles and a GLB writer. The export does not test reuse of GPU buffers while zoom or pitch changes, so it does not replace a GPU prototype.
 
 To check a first version, open an area with buildings across a tile edge in Blender. Confirm the heights, scale, orientation, wall normals and alignment between the ground image and the meshes.
 
-## Height and occlusion in a possible 3D prototype
+## Height and occlusion
+
+The [WebGPU experiment](../../examples/webgpu-prototype/README.md#visibility-and-limits) shares depth across building layers and a host-supplied height grid. The executor keeps the indexed elevation grid across camera changes, draws visible blocks in one pass and can reuse north-up building and shadow buffers during turns. Point queries intersect the displayed grid and projected building triangles to exclude buildings hidden by a ridge or another building. The [draped map](../../examples/webgpu-prototype/README.md#ground-fills-and-roads) composes surface layers including circles, labels and icons into a viewport-sized texture, with bearing and pitch active together. It samples that texture on the visible ground and maps point queries back into the flat index. The host can [join decoded XYZ elevation tiles](../../examples/webgpu-prototype/README.md#camera-and-elevation-input) with parent fallback. Next, extend tile coverage beyond the flat viewport, choose terrain detail as the camera moves and place screen-facing labels after occlusion. The [camera replay](../../examples/webgpu-prototype/README.md#cost-of-camera-and-scene-changes) measures preparation and uploads through submission. Measure CPU mesh generation, pick projection and retained offscreen geometry in dense building scenes before caching additional data.
 
 - Define height and occlusion rules at the interface. Keep the depth buffer private to each backend.
 - Backends resolve pixel visibility. Shared placement and picking need a point visibility query so that a hidden label cannot block another candidate or receive a click. Terrain and building occlusion need separate tests.
 - **Flat-plane `pitch` without depth**: tilting a flat 2D map needs no depth buffer (draw in style order and clip above the horizon behind `sky`). Main requirements beyond `pitch = 0` are frustum multi-zoom tile coverage, near-plane and horizon clipping, perspective-correct (`1/w`) varying interpolation or triangle subdivision, `*-pitch-alignment` / `*-pitch-scale` with pitched label planes, and bypassing affine scroll-blitting. A minimal prototype can reuse the existing `reproject::Warp` path without affecting `pitch = 0` SIMD paths.
 - **Lazy CPU depth buffer for extrusions, terrain and future 3D meshes**: `fill-extrusion` practically requires a depth buffer for concave/courtyard self-occlusion, overlapping `fill-extrusion-base` geometry and single-pass translucent `fill-extrusion-opacity`. Allocate depth storage lazily only when a scene includes extrusions, terrain or 3D meshes (512² is 1 MiB at `f32` or 512 KiB at `u16`), and measure the Wasm high-water mark after switching back to 2D. Once perspective projection and lazy depth storage exist, the same pure-Rust CPU triangle rasterizer can also draw draped terrain and low-to-medium poly 3D meshes (e.g. future MapLibre `model` / glTF landmark layers) for GPU-less static snapshots and headless tests, while dense 3D Tiles and 60 fps interactive PBR belong on a GPU backend.
-- **Ambient occlusion**: analytic height/ground attenuation (such as `fill-extrusion-vertical-gradient` and ground-contact darkening) is nearly free for interactive frames. For concave corners, narrow streets and general 3D meshes, an optional screen-space ambient occlusion (SSAO) pass over the same depth buffer—computed at half resolution with a depth-aware separable bilateral blur using `fearless_simd`—is feasible on CPU for static exports or high-quality modes when the extra frame cost is acceptable.
+- **Ambient occlusion**: the WebGPU demo approximates contact shading with wall and ground distance bands. Measure mesh and mask costs before enabling it for dense city scenes. For concave corners, narrow streets and general 3D meshes, an optional screen-space ambient occlusion (SSAO) pass over the same depth buffer—computed at half resolution with a depth-aware separable bilateral blur using `fearless_simd`—is feasible on CPU for static exports or high-quality modes when the extra frame cost is acceptable.
 
 ### Lighting for independently rendered tiles
 
@@ -198,7 +200,7 @@ Keep a record of unsupported operations such as patterned fills, dashed strokes 
 
 ## Candidate: a GPU backend on WebGPU
 
-Nothing here has been built or measured. The proposal is to target WebGPU first and reach Metal through it. A backend written directly against Metal would serve only Apple platforms.
+The browser part exists as a [prototype](../../examples/webgpu-prototype/README.md) with its own measurements and limits. Its frame format is private, and a public backend is still undecided. No native host has been built. The proposal is to target WebGPU first and reach Metal through it. A backend written directly against Metal would serve only Apple platforms.
 
 - **In browsers**, WebGPU already runs on Metal on Apple platforms.
 - **In native apps**, [`wgpu`](https://github.com/gfx-rs/wgpu) offers an API based on WebGPU on Metal, Vulkan and D3D12, and accepts the same WGSL shaders. The Swift package could draw to a `CAMetalLayer` through it.
