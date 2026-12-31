@@ -710,12 +710,16 @@ impl Field {
 
     /// Darken a row of ground pixels.
     pub(super) fn shade_row(&self, grid: &Grid, shades: &Shades, x: usize, y: usize, px: &mut [[u8; 4]]) {
-        let start = grid.at([x as f64 + 0.5, y as f64 + 0.5]).map(|v| v - 0.5);
+        self.shade_span(grid, shades, [x as f64 + 0.5, y as f64 + 0.5], 1., px);
+    }
+
+    pub(super) fn shade_span(&self, grid: &Grid, shades: &Shades, p: Point, stride: f64, px: &mut [[u8; 4]]) {
+        let start = grid.at(p).map(|v| v - 0.5);
         // Cells in steps of 1 / 65536.
         let origin = start.map(|v| v.floor() as i64);
         let fixed = |v: f64| (v * 65536.).round() as i64;
         let first = [0, 1].map(|k| (origin[k] << 16) + fixed(start[k] - origin[k] as f64));
-        let step = [grid.x[0], grid.y[0]].map(fixed);
+        let step = [grid.x[0], grid.y[0]].map(|v| fixed(v * stride));
         let mut from = 0;
         while from < px.len() {
             let at = |i: usize| [0, 1].map(|k| first[k] + step[k] * i as i64);

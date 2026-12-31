@@ -71,6 +71,7 @@ impl PartialEq for Transform {
             world_size,
             center,
             pan,
+            pitch,
             bearing_deg,
             bearing_rad,
             width,
@@ -85,6 +86,7 @@ impl PartialEq for Transform {
             && *world_size == other.world_size
             && *center == other.center
             && *pan == other.pan
+            && *pitch == other.pitch
             && *bearing_deg == other.bearing_deg
             && *bearing_rad == other.bearing_rad
             && *width == other.width
@@ -110,6 +112,7 @@ pub struct Transform {
     /// World-pixel position of the screen center.
     pub center: [f64; 2],
     pub(crate) pan: Option<PixelPan>,
+    pub(crate) pitch: Option<std::rc::Rc<crate::pitch::Camera>>,
     /// Clockwise camera bearing for style filters, before conversion to screen rotation.
     pub bearing_deg: f64,
     pub bearing_rad: f64,
@@ -128,6 +131,16 @@ pub struct Transform {
 }
 
 impl Transform {
+    pub(crate) fn cover_ground(&mut self, camera: crate::pitch::Camera) {
+        self.viewport_size = camera.focus.map(|c| 2. * c / self.pixel_ratio);
+        [self.width, self.height] = self.viewport_size;
+        self.pitch = Some(std::rc::Rc::new(camera));
+    }
+
+    pub(crate) fn pitch_degrees(&self) -> f64 {
+        self.pitch.as_ref().map_or(0., |p| p.degrees)
+    }
+
     pub fn new(center: [f64; 2], zoom: f64, bearing_deg: f64, width: f64, height: f64, pixel_ratio: f64) -> Transform {
         let mut t = Transform::unconstrained(center, zoom, bearing_deg, width, height, pixel_ratio);
         // Like MapLibre's `_constrain` for an unrotated mercator map: keep the world filling
@@ -159,6 +172,7 @@ impl Transform {
             world_size,
             center: c,
             pan: None,
+            pitch: None,
             bearing_deg,
             bearing_rad,
             width,
@@ -191,6 +205,7 @@ impl Transform {
             world_size,
             center: c,
             pan: None,
+            pitch: None,
             bearing_deg,
             bearing_rad,
             width,

@@ -338,7 +338,10 @@ impl<'a> Ctx<'a> {
         let check = self.script_check;
         #[cfg(not(feature = "font-faces"))]
         let check = &crate::symbol::is_supported_script;
-        let env = ex::Environment::at_zoom(zoom).with_bearing(self.transform.bearing_deg).with_supported_script(check);
+        let env = ex::Environment::at_zoom(zoom)
+            .with_bearing(self.transform.bearing_deg)
+            .with_pitch(self.transform.pitch_degrees())
+            .with_supported_script(check);
         match self.global_state {
             Some(state) => env.with_global_state(state.clone()),
             None => env,

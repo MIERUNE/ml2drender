@@ -55,6 +55,8 @@ mod mvt;
 mod pbf;
 mod png_encode;
 pub use png_encode::encode_png;
+mod pitch;
+pub use pitch::PitchedRenderer;
 mod projection;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod proptests;
@@ -1603,7 +1605,9 @@ impl Renderer {
     /// Take glyphs from `cache` instead of listing them in [`needs`](Self::needs), and add those
     /// provided. Set it before the first `needs`. Fonts declared by the style do not use it.
     fn eval_context(&self, zoom: f64) -> expression::EvalContext<'_> {
-        let globals = expression::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
+        let globals = expression::Globals::at_zoom(zoom)
+            .with_bearing(self.transform.bearing_deg)
+            .with_pitch(self.transform.pitch_degrees());
         let mut ctx = expression::EvalContext::with_globals(globals).with_supported_script(self.style.script_check());
         if let Some(state) = &self.global_state {
             ctx = ctx.with_global_state(state.clone());

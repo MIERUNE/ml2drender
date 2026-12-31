@@ -13,7 +13,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> The CPU renderer draws 2D layers on flat maps and zero-pitch globes. Flat views show `fill-extrusion` buildings in perspective, like MapLibre GL JS. Tiles show their roofs from straight above, so that neighbors join. Views and tiles in other projections do the same. Globes skip this layer. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds camera pitch, terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> The CPU renderer draws 2D layers on flat maps and zero-pitch globes. Rust also has an experimental [pitched CPU snapshot](#pitched-cpu-snapshots-in-rust) for Web Mercator. Flat views show `fill-extrusion` buildings in perspective, like MapLibre GL JS. Tiles show their roofs from straight above, so that neighbors join. Views and tiles in other projections do the same. Globes skip this layer. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) supports interactive camera pitch, terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -1008,6 +1008,27 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 - **Python:** [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), from [`crates/python`](https://github.com/Kanahiro/ml2drender/tree/main/crates/python) (PyO3, abi3).
 - **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
 - **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
+
+### Pitched CPU snapshots in Rust
+
+`PitchedRenderer::new(style_json, view, pitch_degrees)` renders a single Web Mercator
+camera with a pitch from 0° to 60°. Use the same `needs()` / `provide()` loop as
+`Renderer`, then call `render()` for RGBA8. Set `view.tiled` to `false` for a tilted
+view. Zero degrees uses the existing renderer.
+
+Run the [offline example](crates/core/examples/cpu_pitch.rs) to compare two views of one street grid.
+
+```sh
+cargo run -p ml2drender --example cpu_pitch -- 0 overhead.png
+cargo run -p ml2drender --example cpu_pitch -- 50 tilted.png
+```
+
+The CPU projects roofs and walls into the output, clips them at the near plane and
+uses a depth buffer across building layers. It draws the other layers on a flat
+ground image at the center zoom. At 60° this image takes about 11 times the output
+area. The renderer rejects a ground buffer larger than 64 MiB. Faraway details can
+alias and labels and circles tilt with the ground regardless of pitch alignment.
+Terrain, interactive sessions and host bindings are outside this experiment.
 
 ### Editing layers in Rust
 

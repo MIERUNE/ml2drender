@@ -567,32 +567,21 @@ impl Tilt {
 
 fn emit_clipped(camera: [[f64; 4]; 3], center: [f64; 2], focal: f64, tiled: bool, mut emit: impl FnMut([f32; 3], f64)) {
     let near = focal * 0.01;
-    let mut clipped = [[0.; 4]; 4];
-    let mut count = 0;
-    let mut last = camera[2];
-    for p in camera {
-        if !tiled && (p[2] >= near) != (last[2] >= near) {
-            let t = (near - last[2]) / (p[2] - last[2]);
-            clipped[count] = std::array::from_fn(|i| last[i] + t * (p[i] - last[i]));
-            count += 1;
-        }
-        if tiled || p[2] >= near {
-            clipped[count] = p;
-            count += 1;
-        }
-        last = p;
-    }
-    for i in 2..count {
-        let tri = [clipped[0], clipped[i - 1], clipped[i]];
+    let mut project = |tri: [[f64; 4]; 3]| {
         let screen = tri.map(|[x, y, w, _]| {
             let (s, depth) = if tiled { (1., 1. - w / 100_000.) } else { (focal / w, 1. - near / w) };
             [(x * s + center[0]) as f32, (y * s + center[1]) as f32, depth.clamp(0., 1.) as f32]
         });
         if (0..2).any(|k| screen.iter().all(|v| v[k] < 0.) || screen.iter().all(|v| v[k] > 2. * center[k] as f32)) {
-            continue;
+            return;
         }
         for (vertex, p) in screen.into_iter().zip(tri) {
             emit(vertex, p[3]);
         }
+    };
+    if tiled {
+        project(camera);
+    } else {
+        crate::pitch::clip_near(camera, near, project);
     }
 }

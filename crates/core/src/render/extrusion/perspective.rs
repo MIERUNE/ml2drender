@@ -1,4 +1,4 @@
-//! Roofs and walls as a camera above the center of the view sees them, like GL JS at `pitch` 0.
+//! Roofs and walls in camera space, with a straight-down fast path at zero pitch.
 //! Which surface hides which depends on the camera, so this needs a depth buffer. It is allocated on
 //! the first such layer of a frame and shared by the later ones, as in GL JS.
 use super::{
@@ -261,6 +261,15 @@ fn plane([a, b, c]: &[Corner; 3], k: usize) -> [f64; 3] {
     [dx, dy, a[k] - a[0] * dx - a[1] * dy]
 }
 
+fn winding([a, b, c]: &[Corner; 3]) -> bool {
+    (b[0] - a[0]) * (c[1] - a[1]) > (c[0] - a[0]) * (b[1] - a[1])
+}
+
+fn depth_range(tri: &[Corner; 3]) -> [f64; 2] {
+    let [a, b, c] = tri.map(|p| p[2]);
+    [a.min(b).min(c), a.max(b).max(c)]
+}
+
 fn round(rgb: [f32; 3]) -> [u8; 3] {
     // Colors are not negative, so this rounds like `round`, which Wasm has no instruction for.
     rgb.map(|c| (c * 255. + 0.5) as u8)
@@ -273,6 +282,45 @@ fn on_boundary([a, b]: [[f64; 2]; 2]) -> bool {
 
 fn entirely_outside(ring: &[[f64; 2]]) -> bool {
     (0..2).any(|k| ring.iter().all(|p| p[k] < 0.) || ring.iter().all(|p| p[k] > EXTENT))
+}
+
+/// Input vertices store the flat ground pixel, height in pixels and a wall varying.
+/// Interpolate reciprocal camera depth and varying / depth in screen space.
+struct Lens<'a> {
+    pitch: Option<&'a crate::pitch::Camera>,
+    center: Point,
+    focal: f64,
+    near: f64,
+}
+
+impl Lens<'_> {
+    fn triangle(&self, points: [Corner; 3], mut emit: impl FnMut([Corner; 3])) {
+        let project = |[x, y, w, v]: Corner| {
+            let scale = self.focal / w;
+            [x * scale + self.center[0], y * scale + self.center[1], 1. / w, v / w]
+        };
+        if let Some(c) = self.pitch {
+            let tri = points.map(|[x, y, z, v]| {
+                let dy = y - c.focus[1];
+                [x - c.focus[0], dy * c.cos - z * c.sin, self.focal - dy * c.sin - z * c.cos, v]
+            });
+            crate::pitch::clip_near(tri, self.near, |tri| emit(tri.map(project)));
+        } else {
+            // Straight-down panels were already cut horizontally at the near plane.
+            emit(points.map(|[x, y, z, v]| project([x - self.center[0], y - self.center[1], self.focal - z, v])));
+        }
+    }
+
+    /// Invert the camera rotation for map-anchored shadow and roof sampling.
+    fn position(&self, [x, y]: Point, w: f64) -> (Point, f64) {
+        let scale = w / self.focal;
+        let (x, y, z) = ((x - self.center[0]) * scale, (y - self.center[1]) * scale, self.focal - w);
+        if let Some(c) = self.pitch {
+            ([x + c.focus[0], y * c.cos + z * c.sin + c.focus[1]], z * c.cos - y * c.sin)
+        } else {
+            ([x + self.center[0], y + self.center[1]], z)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,10 +346,13 @@ pub(super) fn draw(
     let mut canvas = Canvas { target, colors };
 
     let t = ctx.transform;
-    let center = t.pixel_size().map(|v| v as f64 * 0.5);
-    let height_px = t.viewport_height_px();
+    let pitch = t.pitch.as_deref();
+    let center = pitch.map_or_else(|| t.pixel_size().map(|v| v as f64 * 0.5), |c| c.center);
+    let height_px = pitch.map_or_else(|| t.viewport_height_px(), |c| c.size[1] as f64);
     // The vertical field of view and the near plane of GL JS.
     let (focal, near) = (1.5 * height_px, height_px / 50.);
+    let lens = Lens { pitch, center, focal, near };
+    let eye = pitch.map_or(center, |c| [c.focus[0], c.focus[1] + focal * c.sin]);
     // GL JS measures heights on the mean sphere.
     let px_per_m = super::EARTH_CIRCUMFERENCE_M / (std::f64::consts::TAU * 6_371_008.8) / meters_per_pixel(ctx);
     let gradient = ctx.paint(layer, Paint::FillExtrusionVerticalGradient, None, &dummy_tile()).is_truthy();
@@ -310,10 +361,7 @@ pub(super) fn draw(
     let ao_reach = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionWallRadius, None, &dummy_tile()));
     let wall_ao = if ao_reach > 0. { wall_ao.clamp(0., 1.) as f32 } else { 0. };
     let ao_reach = ao_reach as f32;
-    let (m_per_px, ground) = (meters_per_pixel(ctx), |p: Point, w: f64| {
-        let s = w / focal;
-        [0, 1].map(|k| (p[k] - center[k]) * s + center[k])
-    });
+    let m_per_px = meters_per_pixel(ctx);
     let (mut screen, mut placed) = (Vec::new(), None);
 
     buildings.visit(|i, building| {
@@ -324,7 +372,7 @@ pub(super) fn draw(
         let Some((_, to_screen)) = &placed else { return };
         let distance = |z: f64| focal - z * px_per_m;
         let (top, bottom) = (distance(building.height), distance(building.base));
-        if bottom <= near {
+        if pitch.is_none() && bottom <= near {
             return;
         }
         let at = |p: [f64; 2], w: f64| {
@@ -343,15 +391,17 @@ pub(super) fn draw(
             {
                 continue;
             }
-            // It leans away from the center from its base to its top, or up to the camera.
-            let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-            for &p in &screen {
-                for [x, y] in [at(p, bottom), at(p, top.max(near))] {
-                    bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
+            if pitch.is_none() {
+                // It leans away from the center from its base to its top, or up to the camera.
+                let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                for &p in &screen {
+                    for [x, y] in [at(p, bottom), at(p, top.max(near))] {
+                        bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
+                    }
                 }
-            }
-            if bounds[0] > x1 as f64 || bounds[1] > y1 as f64 || bounds[2] < x0 as f64 || bounds[3] < y0 as f64 {
-                continue;
+                if bounds[0] > x1 as f64 || bounds[1] > y1 as f64 || bounds[2] < x0 as f64 || bounds[3] < y0 as f64 {
+                    continue;
+                }
             }
             let roof = (building.is_area() && building.shape != RoofShape::Flat).then(|| {
                 let outer = &screen[..footprint.ring_lens[0]];
@@ -361,42 +411,60 @@ pub(super) fn draw(
             });
             let roof = roof.filter(|roof| roof.rise > 1e-4);
             let creases = roof.as_ref().map(Roof::creases).unwrap_or_default();
-            if let Some(roof) = roof.as_ref().filter(|_| top > near) {
+            if (roof.is_some() && top > near || pitch.is_some()) && building.is_area() {
                 let mut facet = |part: &[Point]| {
                     let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64);
                     // A slope is up to half a cell of rise away from the stored heights, which would dot it.
                     let cell_m = shadows.map_or(0., |(_, g)| m_per_px * g.scale) as f32;
                     let slope = |n: [f32; 3]| (light.facing(n), 0.5 * cell_m * n[0].hypot(n[1]) / n[2].max(0.1));
-                    let plain = (!roof.curved()).then(|| slope(roof.at(middle).1));
+                    let plain = match &roof {
+                        None => Some((up, 0.)),
+                        Some(r) if !r.curved() => Some(slope(r.at(middle).1)),
+                        Some(_) => None,
+                    };
                     let corner = |p: Point| {
-                        let w = distance(f64::from(roof.at(p).0));
-                        let [x, y] = at(p, w);
-                        [x, y, 1. / w, 0.]
+                        let h = roof.as_ref().map_or(building.height, |r| f64::from(r.at(p).0));
+                        [p[0], p[1], h * px_per_m, 0.]
                     };
                     let first = corner(part[0]);
                     for edge in part[1..].windows(2) {
-                        let tri = [first, corner(edge[0]), corner(edge[1])];
-                        let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { continue };
-                        let depth = plane(&tri, 2);
-                        let range = [1. / bottom, 1. / top];
-                        setup.runs(|y, from, to| {
-                            let cy = y as f64 + 0.5;
-                            for x in from..to {
-                                let cx = x as f64 + 0.5;
-                                let q = (depth[0] * cx + depth[1] * cy + depth[2]).clamp(range[0], range[1]);
-                                canvas.put(x, y, q as f32, || {
-                                    let p = ground([cx, cy], 1. / q);
-                                    let (facing, lift) = plain.unwrap_or_else(|| slope(roof.at(p).1));
-                                    let z = (focal - 1. / q) / px_per_m;
-                                    let shadow = shadows.map_or(0., |(f, g)| f.shadow(g, p, z as f32 + lift));
-                                    round(light.surface(building.roof, facing, 1., shadow))
-                                });
+                        let vertices = [first, corner(edge[0]), corner(edge[1])];
+                        lens.triangle(vertices, |tri| {
+                            // The camera can be below a raised roof. Its underside is open.
+                            if pitch.is_some() && winding(&vertices) != winding(&tri) {
+                                return;
                             }
+                            let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { return };
+                            let depth = plane(&tri, 2);
+                            let range = depth_range(&tri);
+                            setup.runs(|y, from, to| {
+                                let cy = y as f64 + 0.5;
+                                for x in from..to {
+                                    let cx = x as f64 + 0.5;
+                                    let q = (depth[0] * cx + depth[1] * cy + depth[2]).clamp(range[0], range[1]);
+                                    canvas.put(x, y, q as f32, || {
+                                        if roof.is_none() && shadows.is_none() {
+                                            return sunlit;
+                                        }
+                                        let (p, height) = lens.position([cx, cy], 1. / q);
+                                        let (facing, lift) =
+                                            plain.unwrap_or_else(|| slope(roof.as_ref().unwrap().at(p).1));
+                                        let z = height / px_per_m;
+                                        let shadow = shadows.map_or(0., |(f, g)| f.shadow(g, p, z as f32 + lift));
+                                        round(light.surface(building.roof, facing, 1., shadow))
+                                    });
+                                }
+                            });
                         });
                     }
                 };
                 for triangle in footprint.triangles.as_chunks::<3>().0 {
-                    roof.facets(triangle.map(|i| screen[i as usize]), &creases, &mut facet);
+                    let points = triangle.map(|i| screen[i as usize]);
+                    if let Some(roof) = &roof {
+                        roof.facets(points, &creases, &mut facet);
+                    } else {
+                        facet(&points);
+                    }
                 }
             } else if top > near && building.is_area() {
                 let depth = (1. / top) as f32;
@@ -408,7 +476,7 @@ pub(super) fn draw(
                         let Some((f, g)) = shadows else { return canvas.put_run(y, from, to, depth, sunlit) };
                         for x in from..to {
                             canvas.put(x, y, depth, || {
-                                let p = ground([x as f64 + 0.5, y as f64 + 0.5], top);
+                                let (p, _) = lens.position([x as f64 + 0.5, y as f64 + 0.5], top);
                                 let shadow = f.shadow(g, p, building.height as f32);
                                 if shadow == 0. { sunlit } else { round(light.surface(building.roof, up, 1., shadow)) }
                             });
@@ -420,7 +488,10 @@ pub(super) fn draw(
                 continue;
             }
             // Cut walls that reach the camera at the near plane.
-            let (upper, share) = if top > near { (top, 1.) } else { (near, (bottom - near) / (bottom - top)) };
+            let base_px = building.base * px_per_m;
+            let height_px = building.height * px_per_m;
+            let upper = if pitch.is_some() { height_px } else { height_px.min(focal - near) };
+            let share = (upper - base_px) / (height_px - base_px);
             let steep = (building.height / 150.).sqrt() as f32;
             let least = 0.98 - 0.28 * light.intensity;
             let [low, high] = [0., 1.].map(|v| ((v + building.base as f32) * steep).clamp(least, 1.));
@@ -444,7 +515,7 @@ pub(super) fn draw(
                     }
                     let normal = [dy / length * turn, -dx / length * turn];
                     // The camera sees only the front of a wall.
-                    if normal[0] * (center[0] - a[0]) + normal[1] * (center[1] - a[1]) <= 0. {
+                    if normal[0] * (eye[0] - a[0]) + normal[1] * (eye[1] - a[1]) <= 0. {
                         continue;
                     }
                     let facing = light.facing([normal[0] as f32, normal[1] as f32, 0.]);
@@ -473,40 +544,40 @@ pub(super) fn draw(
                         })
                     };
                     let plain = shadows.is_none() && wall_ao == 0.;
-                    let corner = |p: Point, w: f64, up: f64| {
-                        let [x, y] = at(p, w);
-                        [x, y, 1. / w, up / w]
-                    };
+                    let corner = |p: Point, z: f64, up: f64| [p[0], p[1], z, up];
                     let mut panel = |a: Point, b: Point, [upper_a, upper_b]: [[f64; 2]; 2]| {
                         let quad = [
-                            corner(a, bottom, 0.),
-                            corner(b, bottom, 0.),
+                            corner(a, base_px, 0.),
+                            corner(b, base_px, 0.),
                             corner(b, upper_b[0], upper_b[1]),
                             corner(a, upper_a[0], upper_a[1]),
                         ];
-                        let range = [1. / bottom, 1. / upper_a[0].min(upper_b[0])];
+
                         for tri in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
-                            let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { continue };
-                            let (depth, rise) = (plane(&tri, 2), plane(&tri, 3));
-                            setup.runs(|y, left, right| {
-                                let cy = y as f64 + 0.5;
-                                let [d, r] = [depth, rise].map(|p| p[1] * cy + p[2]);
-                                for x in left..right {
-                                    let cx = x as f64 + 0.5;
-                                    let q = (depth[0] * cx + d).clamp(range[0], range[1]);
-                                    canvas.put(x, y, q as f32, || {
-                                        if let Some(flat) = flat.filter(|_| plain) {
-                                            return flat;
-                                        }
-                                        let v = ((rise[0] * cx + r) / q).clamp(0., 1.);
-                                        let rgb = [0, 1, 2].map(|c| from[c] + (to[c] - from[c]) * v as f32);
-                                        if plain {
-                                            return round(rgb);
-                                        }
-                                        let z = building.base + (building.height - building.base) * v;
-                                        round(dim(rgb, ground([cx, cy], 1. / q), z as f32))
-                                    });
-                                }
+                            lens.triangle(tri, |tri| {
+                                let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { return };
+                                let range = depth_range(&tri);
+                                let (depth, rise) = (plane(&tri, 2), plane(&tri, 3));
+                                setup.runs(|y, left, right| {
+                                    let cy = y as f64 + 0.5;
+                                    let [d, r] = [depth, rise].map(|p| p[1] * cy + p[2]);
+                                    for x in left..right {
+                                        let cx = x as f64 + 0.5;
+                                        let q = (depth[0] * cx + d).clamp(range[0], range[1]);
+                                        canvas.put(x, y, q as f32, || {
+                                            if let Some(flat) = flat.filter(|_| plain) {
+                                                return flat;
+                                            }
+                                            let v = ((rise[0] * cx + r) / q).clamp(0., 1.);
+                                            let rgb = [0, 1, 2].map(|c| from[c] + (to[c] - from[c]) * v as f32);
+                                            if plain {
+                                                return round(rgb);
+                                            }
+                                            let z = building.base + (building.height - building.base) * v;
+                                            round(dim(rgb, lens.position([cx, cy], 1. / q).0, z as f32))
+                                        });
+                                    }
+                                });
                             });
                         }
                     };
@@ -530,8 +601,8 @@ pub(super) fn draw(
                     let rim = |p: Point| {
                         // The distance to a radial roof can miss 1 at the edge by its rounding.
                         let z = if roof.radial.is_some() && k == 0 { roof.eaves } else { roof.at(p).0 };
-                        let w = distance(f64::from(z)).max(near).min(bottom);
-                        [w, (bottom - w) / (bottom - top)]
+                        let z = (f64::from(z) * px_per_m).clamp(base_px, upper);
+                        [z, (z - base_px) / (height_px - base_px)]
                     };
                     let (mut p, mut start) = (a, rim(a));
                     for q in cuts.into_iter().map(|t| mix(a, b, t)).chain([b]) {

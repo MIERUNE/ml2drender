@@ -1447,7 +1447,7 @@ impl Warp {
 
 /// Bilinear sample of a premultiplied target at pixel-center coordinates; transparent outside.
 #[inline]
-fn sample(t: &Target, x: f64, y: f64) -> Rgba {
+pub(crate) fn sample(t: &Target, x: f64, y: f64) -> Rgba {
     const INV_255: f32 = 1.0 / 255.0;
     let (x0, y0) = (x.floor(), y.floor());
     let (fx, fy) = ((x - x0) as f32, (y - y0) as f32);

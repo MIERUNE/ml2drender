@@ -1,4 +1,4 @@
-//! `fill-extrusion` at `pitch` 0: orthographic for map tiles, and with walls in `perspective` for other views.
+//! `fill-extrusion`: orthographic for map tiles, and with walls in `perspective` for other views.
 //!
 //! Draws extruded building roofs into a per-layer height buffer (`height`, sloped `z(x, y)` for
 //! `fill-extrusion-roof-*` shapes, and `base`), evaluates ground ambient occlusion from scanline
@@ -583,7 +583,7 @@ impl Raised {
     }
 }
 
-/// Draw a `fill-extrusion` layer at `pitch` 0 with ground AO and directional shadows. Map tiles look at
+/// Draw a `fill-extrusion` layer with ground AO and directional shadows. Map tiles look at
 /// every roof from straight above, so that separate tiles meet. Other views have a `perspective`.
 pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], perspective: bool) {
     if ctx.transform.warp().is_some_and(|w| w.is_globe()) || tiles.is_empty() {
@@ -619,6 +619,9 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
             let partial = target.clip != [0, 0, target.w, target.h];
             field::field(layer, ctx, tiles, &buildings, &light, &ao, m_per_px, partial, |height| {
+                if let Some(camera) = &ctx.transform.pitch {
+                    return [[0.; 2], camera.focus.map(|c| c * 2.)];
+                }
                 let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
                 [[cx0 as f64 - l, cy0 as f64 - t], [cx1 as f64 + r, cy1 as f64 + b]]
             })
@@ -642,7 +645,11 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
                     while x < cx1 && shown(x) == show {
                         x += 1;
                     }
-                    if show {
+                    if show && let Some(camera) = &ctx.transform.pitch {
+                        let ([left, v], step) = camera.row(y as f64 + 0.5);
+                        let p = [left + (from as f64 + 0.5) * step, v];
+                        field.shade_span(grid, &shades, p, step, &mut target.px[row + from..row + x]);
+                    } else if show {
                         field.shade_row(grid, &shades, from, y, &mut target.px[row + from..row + x]);
                     }
                 }
