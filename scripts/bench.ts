@@ -129,6 +129,17 @@ const lines = (count: number) => ({
   })}})))},
   layers: Array.from({length: count}, (_, i) => ({id: `line-${i}`, type: 'line', source: 'data', filter: ['==', ['get', 'kind'], i], paint: {'line-width': 1 + i % 3, 'line-color': '#557799'}})),
 });
+// The buildings of the streets tiles, which have no heights: derive them from the ids.
+const buildings = (light: object, paint: object) => ({
+  version: 8, light,
+  sources: {maplibre: {type: 'vector', tiles: ['local://tiles/{z}-{x}-{y}.mvt'], maxzoom: 14}},
+  layers: [
+    {id: 'background', type: 'background', paint: {'background-color': '#f8f4f0'}},
+    {id: 'buildings', type: 'fill-extrusion', source: 'maplibre', 'source-layer': 'building', paint: {
+      'fill-extrusion-color': '#dcd9d5', 'fill-extrusion-height': ['+', 4, ['%', ['get', 'osm_id'], 30]], ...paint,
+    }},
+  ],
+});
 const pointLabels = (names: number) => ({
   version: 8, glyphs: 'local://glyphs/{fontstack}/{range}.pbf',
   sources: {data: geojson(Array.from({length: 10000}, (_, i) => ({
@@ -197,6 +208,10 @@ const styles: Record<string, object> = {
   },
   icons: {version: 8, sprite: 'local://sprites/bright-v9', sources: {data: geojson(Array.from({length: 1024}, (_, i) => ({type: 'Feature', properties: {}, geometry: {type: 'Point', coordinates: point(i, 32, 0.0012)}})))},
     layers: [{id: 'icons', type: 'symbol', source: 'data', layout: {'icon-image': 'cafe-15', 'icon-allow-overlap': true, 'icon-ignore-placement': true}}]},
+  buildings: buildings({}, {'fill-extrusion-opacity': 0.8}),
+  'buildings, shadows and ambient occlusion': buildings({'shadow-intensity': 0.5}, {
+    'fill-extrusion-ambient-occlusion-ground-intensity': 0.5, 'fill-extrusion-ambient-occlusion-ground-radius': 5,
+  }),
   globe: {
     version: 8,
     projection: {type: 'globe'},
@@ -302,6 +317,11 @@ const cases: Case[] = tileGrids ? [
       {name: `bright ${style} only z14`, style, view: {...view, zoom: 14}},
       {name: `bright ${style} only z15 (reuse)`, style, view, then: [view, view, view, view]},
     ];
+  }),
+  // Flat roofs as in most styles, then everything that a light adds.
+  ...['buildings', 'buildings, shadows and ambient occlusion'].map((style) => {
+    const view = {center: berlin, zoom: 15, width: 512, height: 512, pixelRatio: 2};
+    return {name: `${style} z15 (reuse)`, style, view, then: Array<View>(4).fill(view)};
   }),
   {name: 'MVT road lengths, 12 layers', style: 'lengths', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'hillshade + color-relief', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2}},
