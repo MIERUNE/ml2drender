@@ -4,6 +4,7 @@ use super::*;
 use crate::expression::Value;
 use crate::expression::style::{Layout, Paint};
 use crate::render::opaque_rgb;
+use crate::sprite::StyleImage;
 
 /// How a roof rises above its walls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,7 @@ pub(in crate::render) struct Building<'a> {
     pub(in crate::render) base: f64,
     pub(in crate::render) wall: [u8; 3],
     pub(in crate::render) roof: [u8; 3],
+    pub(in crate::render) pattern: Option<&'a Rc<StyleImage>>,
     pub(in crate::render) shape: RoofShape,
     pub(in crate::render) roof_height: Option<f64>,
     /// Degrees clockwise from north.
@@ -93,6 +95,7 @@ struct Evaluated {
     base: f64,
     wall: [u8; 3],
     roof: [u8; 3],
+    pattern: Option<Rc<StyleImage>>,
     shape: RoofShape,
     roof_height: Option<f64>,
     roof_direction: Option<f64>,
@@ -102,6 +105,7 @@ impl Buildings {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> Self {
         let paint_set = |key| layer.paint_properties().is_set(key);
         let layout_set = |key| layer.layout_properties().is_set(key);
+        let patterned = paint_set(Paint::FillExtrusionPattern);
         let has_base =
             paint_set(Paint::FillExtrusionBase) || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionBase);
         let has_color = paint_set(Paint::FillExtrusionColor)
@@ -184,6 +188,22 @@ impl Buildings {
                 if !height.is_finite() {
                     continue;
                 }
+                let pattern = if patterned {
+                    let value = ctx.eval_paint(
+                        layer,
+                        layer.paint(Paint::FillExtrusionPattern),
+                        Some(feature),
+                        &tf.tile,
+                        ctx.transform.zoom.floor(),
+                    );
+                    // Omit missing sprites before building the depth and shadow fields.
+                    let Some(image) = pattern::image_name(&value).and_then(|key| ctx.images.get(key)) else {
+                        continue;
+                    };
+                    Some(Rc::clone(image))
+                } else {
+                    None
+                };
                 let base = const_base.unwrap_or_else(|| num(&paint(Paint::FillExtrusionBase)).max(0.)).min(height);
                 let wall = const_wall.unwrap_or_else(|| rgb(&paint(Paint::FillExtrusionColor)).unwrap_or_default());
                 let roof = const_roof.unwrap_or_else(|| {
@@ -204,6 +224,7 @@ impl Buildings {
                     base,
                     wall,
                     roof,
+                    pattern,
                     shape: const_shape
                         .unwrap_or_else(|| RoofShape::parse(layout(Layout::FillExtrusionRoofShape).as_str())),
                     roof_height: const_roof_height.unwrap_or_else(|| {
@@ -235,6 +256,7 @@ impl Buildings {
                     base: b.base,
                     wall: b.wall,
                     roof: b.roof,
+                    pattern: b.pattern.as_ref(),
                     shape: b.shape,
                     roof_height: b.roof_height,
                     roof_direction: b.roof_direction,
