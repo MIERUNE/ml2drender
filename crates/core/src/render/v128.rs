@@ -532,7 +532,6 @@ mod imp {
     pub(crate) fn u64x2(a: u64, b: u64) -> v128 {
         unsafe { v128(_mm_set_epi64x(b as i64, a as i64)) }
     }
-    #[cfg(test)]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn u8x16(
