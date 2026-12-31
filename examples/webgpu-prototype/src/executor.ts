@@ -385,16 +385,20 @@ fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(x
       ao = view.lightAmbient.w * max(1.0 - above / view.lightDirect.w, 0.0);
     }
   }
-  var factor: vec3f;
-  if (view.lightDir.w > 0.5 && kind == 0.0 && n.z > 0.9999) {
-    factor = vec3f(1.0);
-  } else if (view.lightDir.w > 0.5 && kind == 2.0) {
-    factor = vec3f((0.75 + 0.2 * (0.5 * n.x - n.y)) * (1.0 - 0.5 * ao));
+  let cosVal = max(dot(n, view.lightDir.xyz), 0.0);
+  var lit: vec3f;
+  if (view.lightDir.w > 0.0) {
+    // GL JS default white light, including the CPU color lift before opacity.
+    let luminance = dot(in.baseColor.rgb, vec3f(0.2126, 0.7152, 0.0722));
+    let low = view.lightAmbient.x;
+    let peak = max(2.0 - luminance - low, 1.0);
+    let facing = min(cosVal * view.lightDir.w, 1.0);
+    lit = (in.baseColor.rgb + vec3f(0.03)) * (low * (1.0 - ao) + (peak - low) * facing);
   } else {
-    let cosVal = max(dot(n, view.lightDir.xyz), 0.0);
-    factor = clamp((1.0 - ao) * view.lightAmbient.xyz + view.lightDirect.xyz * cosVal, vec3f(0.0), vec3f(1.0));
+    let factor = clamp((1.0 - ao) * view.lightAmbient.xyz + view.lightDirect.xyz * cosVal, vec3f(0.0), vec3f(1.0));
+    lit = in.baseColor.rgb * factor;
   }
-  let rgb = clamp(in.baseColor.rgb * in.baseColor.a * (factor * grad), vec3f(0.0), vec3f(1.0));
+  let rgb = clamp(lit * grad, vec3f(0.0), vec3f(1.0)) * in.baseColor.a;
   return vec4f(rgb, in.baseColor.a);
 }
 `;

@@ -6108,6 +6108,17 @@ mod tests {
     }
 
     #[test]
+    fn patterned_buildings_do_not_fall_back_to_solid_pickable_roofs() {
+        let feature = rect_feature(-0.0004, -0.0004, 0.0004, 0.0004, json!({"h":30,"c":"#f00"}));
+        let style = blocks(vec![feature], json!({"fill-extrusion-pattern":"hatch"}));
+        let mut r = Renderer::new(&style.to_string(), camera_view([0., 0.], 0.)).unwrap();
+        r.enable_feature_queries();
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().iter().all(|&v| v == 255));
+        assert_eq!(r.take_feature_index().unwrap().query_json(r#"{"bounds":[128,128,128,128]}"#).unwrap(), "[]");
+    }
+
+    #[test]
     fn building_queries_follow_the_visible_roof_and_wall() {
         let low = rect_feature(0.0006, -0.0002, 0.0009, 0.0002, json!({"h": 20, "c": "#00f"}));
         let tall = rect_feature(0.0003, -0.0002, 0.0005, 0.0002, json!({"h": 150, "c": "#f00"}));
@@ -6144,7 +6155,9 @@ mod tests {
             for x in 128..256 {
                 let i = 4 * (129 * 256 + x);
                 let px = &pixels[i..i + 3];
-                if px[0].abs_diff(px[2]) < 50 {
+                // Orthographic edges use coverage AA. A partially red pixel
+                // can have its center outside the geometric footprint.
+                if px[1] > 30 || px[0].abs_diff(px[2]) < 50 {
                     continue;
                 }
                 let p = x as f64 + 0.5;

@@ -270,7 +270,7 @@ test('pitch, shared depth and a foreground ridge agree with visible building hit
       assert.deepEqual(overlap.hits, [stage === 'swap' ? 2 : 1]);
       if (stage === 'lower') assert.ok(overlap.color[0]! > overlap.color[1]!);
       else {
-        const expected = stage === 'swap' ? [128,128,255,255] : [255,128,128,255];
+        const expected = stage === 'swap' ? [133,133,255,255] : [255,132,132,255];
         expected.forEach((v,i) => assert.ok(Math.abs(overlap.color[i]! - v) <= 1));
       }
     }
@@ -387,9 +387,9 @@ test('extrusions use depth for drawing and picking and blend a translucent layer
     const tint = (rgb: number[], expected: number[]) => expected.forEach((v,i) => assert.ok(Math.abs(rgb[i]! - v) <= 1));
     assert.deepEqual(f.overlap.hits, [front]);
     assert.ok(front === 1 ? f.cpuRoof[0]! > f.cpuRoof[2]! : f.cpuRoof[2]! > f.cpuRoof[0]!);
-    tint(f.overlap.color, front === 1 ? [255,128,128,255] : [128,128,255,255]);
+    tint(f.overlap.color, [...f.cpuRoof, 255]);
     assert.deepEqual(f.roof.hits, [3]);
-    tint(f.roof.color, [128,255,128,255]);
+    tint(f.roof.color, [131,255,131,255]);
     assert.deepEqual(f.seam, f.roof);
     assert.deepEqual(f.outer, f.roof);
     assert.deepEqual(f.hole, white);

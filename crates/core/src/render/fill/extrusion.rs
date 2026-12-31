@@ -602,8 +602,9 @@ fn build_mesh(
                         }
                         let lifted = tri.map(|[x, y, h]| [x, y, anchor + h]);
                         if camera.tiled {
-                            let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
-                                let rgba = [roof[0] * alpha * lr, roof[1] * alpha * lg, roof[2] * alpha * lb, alpha]
+                            let mut write = |[x, y, z]: [f32; 3], cos: f64| {
+                                let [r, g, b] = light.roof(roof, cos);
+                                let rgba = [r * alpha, g * alpha, b * alpha, alpha]
                                     .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
                                 rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
                             };
@@ -618,12 +619,12 @@ fn build_mesh(
                                         let n = profile.smooth_normal([x, y], meter);
                                         (world(lifted[i]), light.incidence(n))
                                     });
-                                    camera.clip_triangle(lit, |p, cos| write(p, light.diffuse(cos, 0.)));
+                                    camera.clip_triangle(lit, &mut write);
                                 }
                                 Some(n) => {
-                                    let factor = light.factor(n, 0.);
+                                    let cos = light.incidence(n);
                                     let verts = lifted.map(|p| (world(p), 0.));
-                                    camera.clip_triangle(verts, |p, _| write(p, factor));
+                                    camera.clip_triangle(verts, |p, _| write(p, cos));
                                 }
                             }
                             return;

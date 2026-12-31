@@ -5,7 +5,7 @@ use ex::style::{Light, RootProperties};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ExtrusionLight {
-    default_light: bool,
+    default_radius: f64,
     direction: Vertex,
     shadow_xy: [f64; 2],
     ambient: Vertex,
@@ -27,7 +27,7 @@ impl ExtrusionLight {
         let ambient_color = parsed.explicit_ambient_color.map_or(color, |c| c.map(f64::from));
         let shadow = f64::from(parsed.shadow_intensity);
         Self {
-            default_light: parsed.is_default,
+            default_radius: if parsed.is_default { parsed.radius } else { 0. },
             direction,
             shadow_xy: [sa * sp, -ca * sp],
             ambient: ambient_color.map(|c| c * ambient),
@@ -36,36 +36,27 @@ impl ExtrusionLight {
         }
     }
 
-    pub(super) fn factor(&self, normal: Vertex, ao: f64) -> [f32; 3] {
-        // Preserve the prototype's unmodified top color and wall contrast
-        // when the style has no explicit light.
-        if self.default_light {
-            if normal[2] == 1. {
-                return [1.; 3];
-            }
-            if normal[2] == 0. {
-                return [((0.75 + 0.2 * (0.5 * normal[0] - normal[1])) * (1. - 0.5 * ao)) as f32; 3];
-            }
-        }
-        self.diffuse(self.incidence(normal), ao)
-    }
-
     pub(super) fn incidence(&self, normal: Vertex) -> f64 {
         normal.iter().zip(self.direction).map(|(a, b)| a * b).sum::<f64>().max(0.)
     }
 
-    pub(super) fn diffuse(&self, cos: f64, ao: f64) -> [f32; 3] {
-        std::array::from_fn(|i| ((1. - ao) * self.ambient[i] + self.direct[i] * cos).clamp(0., 1.) as f32)
+    // Tiled meshes store the lit, premultiplied roof color. The fragment
+    // shader uses the same default light for perspective meshes.
+    pub(super) fn roof(&self, rgb: [f32; 3], cos: f64) -> [f32; 3] {
+        if self.default_radius > 0. {
+            let luminance = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            let low = self.ambient[0] as f32;
+            let peak = (2. - luminance - low).max(1.);
+            let illumination = low + (peak - low) * (cos * self.default_radius).clamp(0., 1.) as f32;
+            return rgb.map(|v| ((v + 0.03) * illumination).min(1.));
+        }
+        std::array::from_fn(|i| rgb[i] * (self.ambient[i] + self.direct[i] * cos).clamp(0., 1.) as f32)
     }
 
-    /// Shader uniforms for GPU-side lighting: `(direction_and_default, ambient, direct)`.
+    /// Shader uniforms for GPU-side lighting: `(direction_and_default_radius, ambient, direct)`.
     pub(crate) fn uniforms(&self) -> ([f32; 4], [f32; 3], [f32; 3]) {
-        let dir = [
-            self.direction[0] as f32,
-            self.direction[1] as f32,
-            self.direction[2] as f32,
-            if self.default_light { 1. } else { 0. },
-        ];
+        let dir =
+            [self.direction[0] as f32, self.direction[1] as f32, self.direction[2] as f32, self.default_radius as f32];
         (dir, self.ambient.map(|v| v as f32), self.direct.map(|v| v as f32))
     }
 

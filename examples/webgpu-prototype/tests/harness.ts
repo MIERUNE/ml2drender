@@ -1070,7 +1070,7 @@ const tests = {
         return { color: [...rgba.slice(offset, offset + 4)], hits: executor.hits(x + 0.5, y + 0.5) };
       };
       // The same Wasm instance can switch back to orthographic rendering
-      // between GPU frames. Lighting differs, but roof order must survive edits.
+      // between GPU frames. Check roof lighting and order after each edit.
       const cpu = core.render();
       const offset = (512 * 250 + 140) * 4;
       const cpuRoof = [...cpu.bytes.slice(offset, offset + 3)];

@@ -2160,7 +2160,7 @@ fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_quer
         let (_, mesh) = gpu.meshes.first_key_value().unwrap();
         let data = mesh["vertex"].as_chunks::<16>().0;
         assert_eq!(data.len(), 12);
-        for expected in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+        for expected in [[255, 10, 10, 255], [11, 11, 255, 255]] {
             assert!(data.iter().any(|v| v[12..] == expected));
         }
         let screen = data.iter().map(|v| v[..8].to_vec()).collect::<Vec<_>>();
