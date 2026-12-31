@@ -50,7 +50,7 @@ pub(super) fn blend<S: Simd>(simd: S, dest: &mut [[u8; 4]; 4], color: [f32x4<S>;
 
 /// Round nonnegative channels half up, saturating to the RGBA8 range.
 #[inline(always)]
-fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
+pub(super) fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
     // Adding 0.5 itself rounds its f32 predecessor up to 1. Instead add the
     // predecessor: at 0.5 the sum is a tie that rounds to 1 (even), at every
     // larger half-integer it rounds to the next integer too. The float just
