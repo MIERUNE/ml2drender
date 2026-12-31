@@ -8,7 +8,11 @@ use ex::style::Layout;
 use lighting::Effects;
 pub(crate) use lighting::ExtrusionLight;
 
-use crate::gpu::{Surface, WALL_TAG, camera::Camera, extrusion_triangles};
+use crate::gpu::{
+    Surface, WALL_TAG,
+    camera::{Camera, Tilt},
+    extrusion_triangles,
+};
 use crate::render::changes::Revision;
 type Vertex = [f64; 3];
 
@@ -87,9 +91,9 @@ struct TileInput {
 
 #[derive(PartialEq)]
 struct Inputs {
-    // North-up coordinates are offsets in device pixels. Pitch and bearing
-    // only affect the draw transform unless they also change style inputs.
-    center: [f64; 2],
+    // World CSS pixels. North-up device offsets are relative to this point.
+    origin: [f64; 2],
+    meter_heights: bool,
     world_size: f64,
     pixel_ratio: f64,
     light: ExtrusionLight,
@@ -113,6 +117,31 @@ pub(crate) struct ExtrusionMesh {
     pub(crate) rows: Surface,
     pub(crate) effects: Surface,
     pub(crate) contacts: usize,
+}
+
+impl ExtrusionMesh {
+    pub(crate) fn tilt(&self, camera: &Camera) -> Tilt {
+        camera.tilt(self.inputs.origin, self.inputs.meter_heights)
+    }
+}
+
+// Use the middle of the contributing tiles, independent of pan history.
+// Fall back to a camera-relative mesh for oversized or distant tiles so
+// subtracting two large f32 offsets cannot lose subpixel precision.
+fn tile_anchor(ctx: &Ctx, tiles: &[TileInput]) -> Option<[f64; 2]> {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for input in tiles {
+        let start = ctx.tile_origin(&input.tile);
+        let size = ctx.tile_px(&input.tile);
+        for i in 0..2 {
+            lo[i] = lo[i].min(start[i]);
+            hi[i] = hi[i].max(start[i] + size);
+        }
+    }
+    let t = ctx.transform;
+    let origin = [0, 1].map(|i| (lo[i] + hi[i]) * 0.5);
+    (0..2).all(|i| (hi[i] - lo[i]).max((origin[i] - t.center[i]).abs()) * t.pixel_ratio <= 16384.).then_some(origin)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -150,7 +179,8 @@ pub(crate) fn gpu_extrusions(
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
     let mut buckets = Vec::with_capacity(tiles.len());
     let mut inputs = Inputs {
-        center: t.center,
+        origin: t.center,
+        meter_heights: false,
         world_size: t.world_size,
         pixel_ratio: t.pixel_ratio,
         light: light.geometry_light(),
@@ -160,6 +190,9 @@ pub(crate) fn gpu_extrusions(
         contacts: ground_ao > 0. && ground_radius > 0.,
         tiles: Vec::with_capacity(tiles.len()),
     };
+    // Sloped roofs, shadows, terrain and rounding can bake the camera's
+    // meters-to-pixels scale into geometry or lighting. Keep their old path.
+    let mut anchored = camera.flat_view() && light.shadow == 0. && !inputs.contacts && rounding.is_none();
     for (i, tf) in tiles.iter().enumerate() {
         let mut styles = Vec::new();
         // A layer can mix pitched and flat roofs. Both buckets have identical
@@ -182,6 +215,7 @@ pub(crate) fn gpu_extrusions(
             }
             let shape = layout(Layout::FillExtrusionRoofShape);
             let shape = shape.as_str().unwrap_or("flat");
+            anchored &= shape == "flat";
             let direction = has_dir.then(|| num(&layout(Layout::FillExtrusionRoofDirection)));
             let rise = has_rise.then(|| num(&paint(Paint::FillExtrusionRoofHeight)).max(0.));
             if shape == "flat" && rounding.is_some() {
@@ -220,6 +254,13 @@ pub(crate) fn gpu_extrusions(
         });
         buckets.push((i, bucket, rounded));
     }
+    if anchored
+        && !inputs.tiles.is_empty()
+        && let Some(origin) = tile_anchor(ctx, &inputs.tiles)
+    {
+        inputs.origin = origin;
+        inputs.meter_heights = true;
+    }
     let mesh = if let Some(old) = previous.filter(|old| !camera.tiled && old.inputs == inputs) {
         Rc::clone(old)
     } else {
@@ -227,8 +268,9 @@ pub(crate) fn gpu_extrusions(
     };
     if let Some(idx) = index {
         idx.begin_layer(layer, bounds);
+        let tilt = (!camera.tiled).then(|| mesh.tilt(camera));
         for pick in &mesh.picks {
-            idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, camera.tilt());
+            idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, tilt);
             let (i, bucket, _) = &buckets[pick.tile];
             idx.finish_feature(&tiles[*i], &bucket.features[pick.feature]);
         }
@@ -319,8 +361,10 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                                 camera.clip_triangle(vertices, |p, v| write(p, shade(v)));
                             } else {
                                 for ([x, y, h], value) in vertices {
-                                    let [u, v] = camera.local([x, y]);
-                                    write([u as f32, v as f32, camera.elevation(h) as f32], shade(value));
+                                    let u = (x - inputs.origin[0]) * t.pixel_ratio;
+                                    let v = (y - inputs.origin[1]) * t.pixel_ratio;
+                                    let z = if inputs.meter_heights { h } else { camera.elevation(h) };
+                                    write([u as f32, v as f32, z as f32], shade(value));
                                 }
                             }
                         };
