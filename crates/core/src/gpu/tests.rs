@@ -3,6 +3,39 @@ use crate::View;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
+fn surface_uploads_batch_sparse_words_and_dense_runs() {
+    let mut gpu = Gpu::default();
+    let mut old = vec![[0; 4]; 960];
+    let mut new = old.clone();
+    for stage in 0..4 {
+        for i in (0..200).step_by(10).chain((400..800).step_by(10)) {
+            match stage {
+                0 if i < 200 => new[i][3] = 1,
+                1 => new[i][2] = 42,
+                2 => new[i] = [2; 4],
+                3 => new[i] = [0; 4],
+                _ => {}
+            }
+        }
+        let mut out = Writer::default();
+        let rows = Arc::new(new.clone());
+        out.update_surface(1, new.len(), &old, &rows, &rows);
+        let creates = if stage == 0 { vec![json!({"mesh":1, "vertices":960*16})] } else { vec![] };
+        let header = json!({"creates":creates, "writes":out.writes, "drops":[], "resizes":[], "grows":[]});
+        gpu.apply(&out.finish(&header.to_string()));
+        let writes = header["writes"].as_array().unwrap();
+        assert_eq!(writes.len(), [20, 1, 2, 2][stage]);
+        if stage == 1 {
+            assert_eq!(writes[0]["scatterEnd"], 791 * 16);
+            assert_eq!(gpu.written, 60 * 8);
+        }
+        let expected: Vec<_> = new.as_flattened().iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(gpu.meshes[&1]["vertex"], expected);
+        old.clone_from(&new);
+    }
+}
+
+#[test]
 fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
     let rows = Arc::new(vec![[0; 4], [1, 2, 3, 4], [5, 6, 7, 8]]);
     let mut out = Writer::default();
@@ -24,6 +57,30 @@ fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
     assert_eq!(&frame[..8], b"\x04\0\0\0{}  ");
     let expected: Vec<_> = (0_u32..=9).chain(1..=8).chain([10]).flat_map(u32::to_le_bytes).collect();
     assert_eq!(frame[8..], expected);
+}
+
+#[test]
+fn frame_parts_keep_grid_and_surface_allocations_and_order() {
+    let mut out = Writer::default();
+    let rows = Arc::new(vec![[0; 4], [1, 2, 3, 4]]);
+    let grid = vec![[5, 6, 7, 8]];
+    let row_ptr = rows[1].as_ptr();
+    let grid_ptr = grid[0].as_ptr();
+    out.surface(1, &rows, 1..2);
+    out.owned_words(2, "vertex", 12, grid.into_flattened());
+    out.words(3, "index", 0, &[9]);
+    assert_eq!(out.writes[1], json!({"mesh":2,"buffer":"vertex","offset":48,"start":16,"length":16}));
+    let frame = out.finish("{}");
+    drop(rows);
+    let pointers: Vec<_> = frame
+        .parts()
+        .filter_map(|part| match part {
+            GpuFramePart::Words(words) => Some(words.as_ptr()),
+            GpuFramePart::Bytes(_) => None,
+        })
+        .collect();
+    assert_eq!(pointers, [row_ptr, grid_ptr]);
+    assert_eq!(&frame.to_bytes()[8..], (1_u32..=9).flat_map(u32::to_le_bytes).collect::<Vec<_>>());
 }
 
 /// Stands in for the executor: buffers by mesh, and the last header.
@@ -109,8 +166,20 @@ impl Gpu {
         for w in header["writes"].as_array().unwrap() {
             let [offset, start, length] = ["offset", "start", "length"].map(|k| w[k].as_u64().unwrap() as usize);
             let mesh = self.meshes.get_mut(&w["mesh"].as_u64().unwrap()).unwrap();
-            mesh.get_mut(w["buffer"].as_str().unwrap()).unwrap()[offset..offset + length]
-                .copy_from_slice(&payload[start..start + length]);
+            let dest = mesh.get_mut(w["buffer"].as_str().unwrap()).unwrap();
+            let data = &payload[start..start + length];
+            if let Some(end) = w["scatterEnd"].as_u64() {
+                let mut previous = offset;
+                assert_eq!(length % 8, 0);
+                for pair in data.as_chunks::<8>().0 {
+                    let at = u32::from_le_bytes(pair[..4].try_into().unwrap()) as usize * 4;
+                    assert!(at >= previous && at + 4 <= end as usize);
+                    dest[at..at + 4].copy_from_slice(&pair[4..]);
+                    previous = at + 4;
+                }
+            } else {
+                dest[offset..offset + length].copy_from_slice(data);
+            }
         }
         for id in header["drops"].as_array().unwrap() {
             let id = id.as_u64().unwrap();
@@ -1917,6 +1986,82 @@ fn null_roof_attributes_use_the_same_mesh_as_omitted_properties() {
 }
 
 #[test]
+fn sparse_building_edits_match_fresh_buffers_and_picking() {
+    let layer = json!({"id":"blocks","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":12,
+                  "fill-extrusion-roof-shape":["coalesce",["get","profile"],"flat"]},
+        "paint":{"fill-extrusion-height":["coalesce",["get","height"],100],
+                 "fill-extrusion-color":["case",["==",["get","kind"],1],"#480","#abc"],
+                 "fill-extrusion-ambient-occlusion-ground-radius":12,
+                 "fill-extrusion-ambient-occlusion-ground-intensity":0.6}});
+    let mut scene = Scene::with(vec![layer]).defer();
+    let update = |scene: &mut Scene, id: usize, height: usize, profile: &str| {
+        let mut f = scene.features[id].clone();
+        f["properties"] = json!({"height":height,"profile":profile,"kind":height % 3});
+        scene.edit(f);
+    };
+    // Change distant records together, including the first and last. Neither
+    // the offsets of the walls nor the geometry of old query frames may move.
+    for id in [399, 0, 217] {
+        update(&mut scene, id, 130, "flat");
+    }
+    let bytes = scene.show();
+    assert!(bytes > 0 && bytes < scene.r.gpu.extrusions.values().map(|m| m.rows.len()).sum::<usize>() * 16 / 2);
+    // Changing roof topology or removing the walls requires repacking.
+    for (height, profile) in [(0, "flat"), (120, "gabled"), (117, "gabled"), (160, "flat"), (140, "flat")] {
+        update(&mut scene, 217, height, profile);
+        assert!(scene.show() > 0);
+    }
+    while scene.later.as_ref().is_some_and(|held| !held.is_empty()) {
+        scene.ask_first();
+    }
+}
+
+#[test]
+fn building_delta_picks_respect_occlusion_ties_and_old_frames() {
+    let layers = [json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":["coalesce",["get","height"],10]}})];
+    let mut features = parcels();
+    for (id, f) in features[..2].iter_mut().enumerate() {
+        *f = regular(id, view().center, 0.003, 4);
+        f["properties"]["height"] = json!(500);
+    }
+    let mut r = renderer(&features, &layers, view());
+    r.enable_feature_queries();
+    r.update_geojson("s", &features[..1], &[]).unwrap();
+    r.gpu_frame().unwrap();
+    let initial = r.take_feature_index().unwrap();
+    let buffers = building(&r).metadata_buffers();
+    let base = initial.test_layer("houses").unwrap().building_base();
+    let point = r#"{"bounds":[256,256,256,256]}"#;
+    let rectangle = r#"{"bounds":[245,245,270,270]}"#;
+    let mut held = Vec::new();
+    // A tie with the unmodified first building must still prefer that building.
+    for (id, h) in [(1, 600), (1, 500), (0, 300), (1, 200), (0, 500)] {
+        features[id]["properties"]["height"] = json!(h);
+        r.update_geojson("s", &features[id..=id], &[]).unwrap();
+        r.gpu_frame().unwrap();
+        let index = r.take_feature_index().unwrap();
+        assert_eq!(buffers, building(&r).metadata_buffers());
+        assert_eq!(index.test_layer("houses").unwrap().building_base(), base);
+        let mut fresh = renderer(&features, &layers, view());
+        fresh.enable_feature_queries();
+        fresh.gpu_frame().unwrap();
+        held.push((index, fresh.take_feature_index().unwrap()));
+    }
+    r.gpu_frame_at_pitch(35.).unwrap();
+    let tilted = r.take_feature_index().unwrap();
+    assert_eq!(tilted.test_layer("houses").unwrap().building_base(), base);
+    assert!(tilted.test_layer("houses").unwrap().has_building_changes());
+    assert_ne!(initial.query_json(point).unwrap(), "[]");
+    for (snapshot, fresh) in held {
+        for q in [point, rectangle] {
+            assert_eq!(snapshot.query_json(q).unwrap(), fresh.query_json(q).unwrap());
+        }
+    }
+}
+
+#[test]
 fn extrusion_depth_tracks_height_edits_and_frame_queries() {
     let buildings = json!({"id":"houses","source":"s","type":"fill-extrusion",
         "paint":{"fill-extrusion-height":["get","height"],"fill-extrusion-opacity":0.5,"fill-extrusion-base":["get","base"],
@@ -2021,6 +2166,176 @@ fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_quer
         let screen = data.iter().map(|v| v[..8].to_vec()).collect::<Vec<_>>();
         if let Some(old) = previous.replace(screen.clone()) {
             assert_eq!(screen, old);
+        }
+    }
+}
+
+#[test]
+fn roof_edits_keep_flat_meshes_and_use_the_latest_direction_for_new_slopes() {
+    let mut features = [regular(1, view().center, 0.008, 4)];
+    features[0]["properties"]["profile"] = json!("flat");
+    let mut layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":12,
+                  "fill-extrusion-roof-shape":["get","profile"],"fill-extrusion-roof-direction":15},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-roof-height":45}});
+    let mut r = renderer(&features, &[layer.clone()], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    let first = building(&r);
+    let property = "fill-extrusion-roof-direction";
+    for value in [70, 125] {
+        r.set_layout_property("houses", property, json!(value)).unwrap();
+        layer["layout"][property] = json!(value);
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        assert!(Rc::ptr_eq(&first, &building(&r)));
+        assert_eq!(gpu.written, 0);
+    }
+    r.set_paint_property("houses", "fill-extrusion-roof-height", json!(125)).unwrap();
+    layer["paint"]["fill-extrusion-roof-height"] = json!(125);
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    assert!(Rc::ptr_eq(&first, &building(&r)));
+    features[0]["properties"]["profile"] = json!("gabled");
+    r.update_geojson("s", &features, &[]).unwrap();
+    for direction in [None, Some(65)] {
+        if let Some(direction) = direction {
+            r.set_layout_property("houses", property, json!(direction)).unwrap();
+            layer["layout"][property] = json!(direction);
+        }
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.written > 0);
+        let mut fresh = renderer(&features, &[layer.clone()], view());
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert_eq!(gpu.scene(), expected.scene());
+    }
+}
+
+#[test]
+fn roof_direction_edits_keep_shared_and_split_footprints_distinct() {
+    let features = [regular(1, view().center, 0.008, 4)];
+    let houses = |id: &str| {
+        json!({"id":id,"source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":"flat","fill-extrusion-roof-direction":10},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-roof-height":125}})
+    };
+    let mut layers = [houses("left"), houses("right")];
+    let mut r = renderer(&features, &layers, view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    for (key, value, shared) in [
+        ("fill-extrusion-roof-direction", json!(50), false),
+        ("fill-extrusion-roof-direction", json!(70), false),
+        ("fill-extrusion-roof-direction", json!(10), true),
+        ("fill-extrusion-roof-shape", json!("gabled"), false),
+        ("fill-extrusion-roof-direction", json!(135), false),
+    ] {
+        layers[0]["layout"][key] = value.clone();
+        r.set_layout_property("left", key, value).unwrap();
+        assert_eq!(r.style.layers[1].bucket_id == r.style.layers[2].bucket_id, shared);
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let mut fresh = renderer(&features, &layers, view());
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.scene() == expected.scene());
+    }
+}
+
+#[test]
+fn local_terrain_edits_patch_only_moved_foundations() {
+    let features = [regular(1, [0.022, 0.022], 0.004, 4), regular(2, [0.066, 0.066], 0.003, 5)];
+    let layers = [json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":12},
+        "paint":{"fill-extrusion-height":350}})];
+    let open = || {
+        let mut r = renderer(&features, &layers, view());
+        r.enable_feature_queries();
+        r
+    };
+    let bounds = [0., 0., 0.088, 0.088];
+    let mut samples = vec![0.; 81];
+    let mut r = open();
+    let mut gpu = Gpu::default();
+    r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    let first = building(&r);
+    // The intermediate grid is never drawn. A distant edit changes no foundation.
+    r.set_gpu_terrain(bounds, [9, 9], vec![200.; 81]).unwrap();
+    samples[0] = 200.;
+    r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    assert!(Rc::ptr_eq(&first, &building(&r)));
+    assert_eq!(gpu.written, 3 * 16); // corner, east and south normals
+    let held = r.take_feature_index().unwrap();
+    let probe = r#"{"bounds":[128,340,128,340]}"#;
+    let previous = held.query_json(probe).unwrap();
+    for elevation in [180., -50., 0.] {
+        samples[6 * 9 + 2] = elevation;
+        r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let grid_id = r.gpu.grid_mesh.unwrap().0;
+        let grid: Vec<_> = gpu.header["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["mesh"] == grid_id)
+            .map(|w| (w["offset"].as_u64().unwrap(), w["length"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(grid, [((5 * 9 + 2) * 16, 16), ((6 * 9 + 1) * 16, 48), ((7 * 9 + 2) * 16, 16)]);
+        let index = r.take_feature_index().unwrap();
+        assert!(index.test_layer("houses").unwrap().has_building_changes());
+        let mut fresh = open();
+        fresh.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.scene() == expected.scene());
+        let reference = fresh.take_feature_index().unwrap();
+        for x in (80..440).step_by(16) {
+            for y in (64..448).step_by(16) {
+                let q = format!(r#"{{"bounds":[{x},{y},{x},{y}]}}"#);
+                assert_eq!(index.query_json(&q).unwrap(), reference.query_json(&q).unwrap());
+            }
+        }
+        assert_eq!(held.query_json(probe).unwrap(), previous);
+    }
+    r.set_gpu_terrain(bounds, [9, 9], samples).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    assert_eq!(gpu.written, 0);
+}
+
+#[test]
+fn terrain_patches_preserve_clamped_and_relocated_foundations() {
+    let layers = [json!({"id":"homes","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":120}})];
+    let features =
+        [regular(1, [0.01, 0.01], 0.002, 4), regular(2, [0.044, 0.044], 0.002, 4), regular(3, [0.08, 0.08], 0.002, 4)];
+    let open = || renderer(&features, &layers, view());
+    let mut r = open();
+    let mut gpu = Gpu::default();
+    let mut samples = vec![0.; 13 * 9];
+    let bounds = [0.02, 0.02, 0.068, 0.068];
+    // The outer buildings sample clamped corners. Move the grid beneath
+    // them without changing any heights, then move it back and edit it.
+    for (extent, edits) in [
+        (bounds, &[][..]),
+        (bounds, &[(8 * 13, 95.)][..]),
+        (bounds, &[(12, 130.)][..]),
+        ([0., 0., 0.088, 0.088], &[][..]),
+        (bounds, &[(4 * 13 + 6, 70.), (5 * 13 + 5, -15.)][..]),
+        (bounds, &[(0, 25.), (8 * 13 + 12, 50.)][..]),
+    ] {
+        for &(i, z) in edits {
+            samples[i] = z;
+        }
+        let mut fresh = open();
+        let mut expected = Gpu::default();
+        for (renderer, target) in [(&mut r, &mut gpu), (&mut fresh, &mut expected)] {
+            renderer.set_gpu_terrain(extent, [13, 9], samples.clone()).unwrap();
+            target.apply(&renderer.gpu_frame_at_pitch(42.).unwrap());
+        }
+        assert!(gpu.scene() == expected.scene());
+        if extent != bounds {
+            let id = r.gpu.grid_mesh.unwrap().0;
+            assert!(gpu.header["writes"].as_array().unwrap().iter().all(|w| w["mesh"] != id));
         }
     }
 }
@@ -2270,7 +2585,8 @@ fn one_instance_per_wall_preserves_the_projection_and_pick_triangles() {
     r.enable_feature_queries();
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame().unwrap());
-    let surface = &building(&r).rows;
+    let mesh = building(&r);
+    let surface = &*mesh.rows.packed();
     let instances = surface.as_chunks::<3>().0;
     let walls: Vec<_> = instances.iter().filter(|r| r[2][0] == WALL_TAG).collect();
     assert_eq!(walls.len(), 4);
@@ -2324,6 +2640,50 @@ fn building_tree_preserves_depth_ties_box_order_and_detached_frames() {
 }
 
 #[test]
+fn moved_building_outside_original_tree_is_pickable_after_pan() {
+    let layers = [json!({"id":"homes","type":"fill-extrusion","source":"s",
+        "paint":{"fill-extrusion-height":100}})];
+    let mut features = parcels();
+    let mut r = renderer(&features, &layers, view());
+    r.enable_feature_queries();
+    r.update_geojson("s", &features[..1], &[]).unwrap();
+    r.gpu_frame().unwrap();
+    let initial = r.take_feature_index().unwrap();
+    let base = initial.test_layer("homes").unwrap().building_base();
+
+    // The new viewport excludes the entire original tree, including the
+    // old footprint. Only the replacement makes this tile visible to queries.
+    let center = [0.081, 0.044];
+    features[0] = regular(0, center, 0.003, 4);
+    features[0]["properties"]["kind"] = json!(42);
+    r.update_geojson("s", &features[..1], &[]).unwrap();
+    r.gpu_frame().unwrap();
+    let moved = r.take_feature_index().unwrap();
+    let away = View { center, width: 32, height: 32, ..view() };
+    r.set_view(away);
+    r.gpu_frame().unwrap();
+    let panned = r.take_feature_index().unwrap();
+    drop(r);
+    for index in [&moved, &panned] {
+        let layer = index.test_layer("homes").unwrap();
+        assert_eq!(layer.building_base(), base);
+        assert!(layer.has_building_changes());
+    }
+    let mut fresh = renderer(&features, &layers, away);
+    fresh.enable_feature_queries();
+    fresh.gpu_frame().unwrap();
+    let expected = fresh.take_feature_index().unwrap();
+    for q in [r#"{"bounds":[16,16,16,16]}"#, r#"{"bounds":[0,0,32,32],"filter":["==","kind",42]}"#] {
+        let hits = panned.query_json(q).unwrap();
+        assert_ne!(hits, "[]");
+        assert_eq!(hits, expected.query_json(q).unwrap());
+    }
+    let old = r#"{"bounds":[23,489,23,489]}"#;
+    assert_ne!(initial.query_json(old).unwrap(), "[]");
+    assert_eq!(moved.query_json(old).unwrap(), "[]");
+}
+
+#[test]
 fn building_styles_follow_state_zoom_and_replaced_declarations() {
     let mut layer = json!({"id":"tower","type":"fill-extrusion","source":"s","paint":{
         "fill-extrusion-height":["case",["boolean",["feature-state","on"],false],600,100],
@@ -2338,19 +2698,19 @@ fn building_styles_follow_state_zoom_and_replaced_declarations() {
     r.set_view(View { center: [0.045, 0.044], ..view() });
     assert!(Rc::ptr_eq(&initial, &frame(&mut r)));
     r.set_feature_states_json(Some(r#"[{"source":"s","id":1,"state":{"on":true}}]"#)).unwrap();
-    assert_ne!(&*initial.rows, &*frame(&mut r).rows);
+    assert_ne!(initial.rows.packed(), frame(&mut r).rows.packed());
     r.clear_feature_states();
-    assert_eq!(&*initial.rows, &*frame(&mut r).rows);
+    assert_eq!(initial.rows.packed(), frame(&mut r).rows.packed());
     r.set_view(View { zoom: 12.25, ..view() });
     let zoomed = frame(&mut r);
-    assert_ne!(&*initial.rows, &*zoomed.rows);
+    assert_ne!(initial.rows.packed(), zoomed.rows.packed());
     layer["paint"]["fill-extrusion-height"] = json!(450);
     let replacement = document(&features, &[layer]);
     r.set_style(&replacement).unwrap();
     let replaced = frame(&mut r);
-    assert_ne!(&*zoomed.rows, &*replaced.rows);
+    assert_ne!(zoomed.rows.packed(), replaced.rows.packed());
     let mut fresh = Renderer::new(&replacement, View { zoom: 12.25, ..view() }).unwrap();
-    assert_eq!(&*replaced.rows, &*frame(&mut fresh).rows);
+    assert_eq!(replaced.rows.packed(), frame(&mut fresh).rows.packed());
 }
 
 #[test]
@@ -2367,9 +2727,9 @@ fn building_styles_advance_through_the_last_frame_of_a_transition() {
         .unwrap();
     at(&mut r, 1000.);
     let middle = at(&mut r, 1100.);
-    assert_ne!(&*red.rows, &*middle.rows);
+    assert_ne!(red.rows.packed(), middle.rows.packed());
     let blue = at(&mut r, 1400.);
-    assert_ne!(&*middle.rows, &*blue.rows);
+    assert_ne!(middle.rows.packed(), blue.rows.packed());
     assert!(Rc::ptr_eq(&blue, &at(&mut r, 1500.)));
 }
 
@@ -2467,6 +2827,59 @@ fn buildings_send_only_new_tiles_when_the_view_moves_or_zooms() {
 }
 
 #[test]
+fn building_patches_across_four_tiles() {
+    let center = [360. / 4096., 0.];
+    let view = View { center, zoom: 16.6, pixel_ratio: 2., ..view() };
+    let unit = 360. / (512. * 131072.);
+    let mut features: Vec<_> = (0..1024)
+        .map(|i| {
+            let x = (i % 32) as f64 * 16. - 256.;
+            let y = (i / 32) as f64 * 16. - 256.;
+            let point = |dx: f64, dy: f64| [center[0] + (x + dx) * unit, -(y + dy) * unit];
+            let mut f = parcel(i, &[point(0., 0.), point(11., 0.), point(11., 10.), point(0., 10.)]);
+            f["properties"] = json!({"meters":6+i%38, "profile":"flat"});
+            f
+        })
+        .collect();
+    let layer = json!({"id":"blocks","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":2,"fill-extrusion-roof-shape":["get","profile"]},
+        "paint":{"fill-extrusion-height":["get","meters"],
+                 "fill-extrusion-ambient-occlusion-ground-radius":12,
+                 "fill-extrusion-ambient-occlusion-ground-intensity":0.6}});
+    let open = |features: &[J]| {
+        let mut style: J = serde_json::from_str(&document(features, std::slice::from_ref(&layer))).unwrap();
+        style["light"] = json!({"shadow-intensity":0.6});
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.enable_feature_queries();
+        r
+    };
+    let mut r = open(&features);
+    let mut gpu = Gpu::default();
+    // Include buffered features that clip to zero rows, a corner crossing
+    // and a topology change that has to repack the affected tiles.
+    for (id, h) in [(8, 105), (8, 96), (528, 91), (8, 90), (528, 0), (528, 75)] {
+        features[id]["properties"]["meters"] = json!(h);
+        r.update_geojson("s", &features[id..=id], &[]).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let index = r.take_feature_index().unwrap();
+        if matches!(h, 96 | 91 | 90) {
+            assert!(index.test_layer("blocks").unwrap().has_building_changes());
+        }
+        let mut fresh = open(&features);
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.scene() == expected.scene());
+        let reference = fresh.take_feature_index().unwrap();
+        for x in (4..512).step_by(16) {
+            for y in (4..512).step_by(16) {
+                let q = format!(r#"{{"bounds":[{x},{y},{x},{y}]}}"#);
+                assert_eq!(index.query_json(&q).unwrap(), reference.query_json(&q).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
 fn an_edited_building_leaves_other_tiles_alone() {
     let layer = json!({"id":"houses","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":300}});
     let at = [[0.02, 0.02], [-0.02, 0.02], [0.02, -0.02], [-0.02, -0.02]];
@@ -2496,7 +2909,7 @@ fn extrusion_lighting_wall_ao_and_gradient_update_without_uploading_geometry() {
     gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
     let held = building(&r);
     // Wall AO no longer splits each wall horizontally into two instances.
-    let wall_instances = held.rows.as_chunks::<3>().0.iter().filter(|row| row[2][0] == WALL_TAG).count();
+    let wall_instances = held.rows.packed().as_chunks::<3>().0.iter().filter(|row| row[2][0] == WALL_TAG).count();
     assert_eq!(wall_instances, 6);
 
     // Viewport-anchored light bearing rotation keeps the mesh and uploads 0 bytes.

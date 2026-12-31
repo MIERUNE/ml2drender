@@ -388,7 +388,7 @@ impl BucketInputs {
         self.per_feature() == other.per_feature() && (self.geometry_readers == 0) == (other.geometry_readers == 0)
     }
 
-    pub(super) fn single_layer(&self) -> bool {
+    pub(crate) fn single_layer(&self) -> bool {
         self.members == 1
     }
 
@@ -649,7 +649,7 @@ impl TileFeatures<'_> {
         b
     }
 
-    fn store_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
+    pub(super) fn store_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
         let b = Rc::new(value);
         let Some(cache) = self.buckets else {
             #[cfg(test)]

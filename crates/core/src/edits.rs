@@ -221,6 +221,7 @@ fn sync_affected_layers(
     changes: &LayerChanges,
     membership: bool,
     moved: bool,
+    roof_direction_only: bool,
     bucket_inputs: &mut HashMap<usize, BucketInputs>,
     scratch: &mut DeclarationScratch,
 ) {
@@ -240,6 +241,22 @@ fn sync_affected_layers(
                 && changes.filter_edited().binary_search(&i).is_err()
             {
                 buckets[spec.layout_group_index()] = layer.bucket_id;
+            }
+        }
+        // Roof direction is applied after triangulation. The GPU uses the
+        // footprint revision to guard the other layout inputs. Only transfer
+        // an exclusive bucket if the new group does not already have one.
+        // A split of a shared group must never give two groups the same ID.
+        if roof_direction_only {
+            for &i in changes.layout_edited() {
+                let layer = &style.layers[i];
+                let slot = &mut buckets[editor.layers()[i].layout_group_index()];
+                if *layer.layer_type() == LayerType::FillExtrusion
+                    && *slot == usize::MAX
+                    && bucket_inputs[&layer.bucket_id].single_layer()
+                {
+                    *slot = layer.bucket_id;
+                }
             }
         }
     }
@@ -269,7 +286,8 @@ fn sync_affected_layers(
             let (_, force) = scratch.dirty.entry(old).or_insert((*inputs, false));
             // Extrusion paint changes the surface, not the footprint bucket.
             // Rounded corners on extrusions are a layout property.
-            *force |= !paint_only
+            let same_footprints = roof_direction_only && old == new && *spec.layer_type() == LayerType::FillExtrusion;
+            *force |= !(paint_only || same_footprints)
                 || !matches!(
                     spec.layer_type(),
                     LayerType::Fill
@@ -538,7 +556,18 @@ impl Renderer {
             &mut self.paint_transitions,
             old_atmosphere.as_ref(),
         );
-        sync_affected_layers(style, &changes, membership, moved, &mut self.bucket_inputs, &mut scratch);
+        let roof_direction_only = edits
+            .iter()
+            .all(|edit| matches!(edit, LayerEdit::Layout { property: "fill-extrusion-roof-direction", .. }));
+        sync_affected_layers(
+            style,
+            &changes,
+            membership,
+            moved,
+            roof_direction_only,
+            &mut self.bucket_inputs,
+            &mut scratch,
+        );
         record_paint_transitions(style, &changes, transitions, &mut self.paint_transitions);
         let reset_symbols = invalidate_edited_sources(
             style,

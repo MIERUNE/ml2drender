@@ -55,11 +55,25 @@ struct Ground {
 }
 
 // The same vertices back both the GPU upload and a frame's surface hits.
-pub(crate) type Surface = Arc<Vec<[u32; 4]>>;
+mod surface;
+pub(crate) use surface::{Surface, SurfaceRows};
+
+/// Ranges are valid only against the exact surface used to prepare the patch.
+pub(crate) struct SurfacePatch {
+    base: Weak<SurfaceRows>,
+    pub(crate) ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl SurfacePatch {
+    pub(crate) fn new(base: &Surface) -> Self {
+        Self { base: Arc::downgrade(base), ranges: Vec::new() }
+    }
+}
 
 // An extrusion instance occupies three rows. A triangle holds its three
 // vertices. A wall holds opposite corners A and D, then the height and
 // color of C. B is directly below D and shares A's height and color.
+// In a viewport D carries the wall height in its last word.
 // The tag occupies a coordinate slot (0xffffffff is not a finite f32).
 // Keep instances in paint order, including ties in the depth prepass.
 pub(crate) const WALL_TAG: u32 = u32::MAX;
@@ -87,7 +101,9 @@ struct ExtrusionFrame {
 pub(crate) struct Meshes {
     grid: Option<Arc<camera::HeightField>>,
     grid_mesh: Option<(u32, [usize; 2])>,
-    grid_changed: bool,
+    // The grid behind the last frame and its building foundations. Several
+    // set_gpu_terrain calls can precede the next successful frame.
+    scene_grid: Option<Arc<camera::HeightField>>,
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
     sheet: Sheet,
@@ -115,7 +131,7 @@ enum Part {
     Grid(camera::GridView),
     Circles(Vec<CircleRow>),
     /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
-    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3]),
+    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3], Option<SurfacePatch>),
     Background([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
     Sheets(Vec<render::Sheeted>),
@@ -170,7 +186,7 @@ impl Meshes {
 }
 
 enum Run {
-    Surface(Surface, Range<usize>),
+    Surface(Arc<Vec<[u32; 4]>>, Range<usize>),
     Words(Vec<u32>),
 }
 
@@ -237,18 +253,18 @@ impl Writer {
         self.payload.len() + self.run_bytes
     }
 
-    fn surface(&mut self, mesh: u32, rows: &Surface, run: Range<usize>) {
+    fn surface(&mut self, mesh: u32, rows: &Arc<Vec<[u32; 4]>>, run: Range<usize>) {
         let start = self.len();
         let offset = run.start * size_of::<[u32; 4]>();
         self.run(Run::Surface(Arc::clone(rows), run));
         self.record(mesh, "vertex", offset, start);
     }
 
-    /// Fill a new buffer.
-    fn whole(&mut self, mesh: u32, buffer: &str, words: Vec<u32>) {
+    /// Keep the original allocation, including for partial terrain updates.
+    fn owned_words(&mut self, mesh: u32, buffer: &str, at: usize, words: Vec<u32>) {
         let start = self.len();
         self.run(Run::Words(words));
-        self.record(mesh, buffer, 0, start);
+        self.record(mesh, buffer, at * 4, start);
     }
 
     fn run(&mut self, run: Run) {
@@ -461,8 +477,10 @@ fn vertex_buffer<const N: usize>(
     old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
 ) -> (u32, usize) {
-    write_vertices(next, creates, drops, old, rows, |id, run| {
-        out.words(id, "vertex", run.start * N, rows[run].as_flattened());
+    write_vertices(next, creates, drops, old, rows, |id, _, previous| {
+        for run in changed_records(previous, rows) {
+            out.words(id, "vertex", run.start * N, rows[run].as_flattened());
+        }
     })
 }
 
@@ -472,15 +490,13 @@ fn write_vertices<const N: usize>(
     drops: &mut Vec<u32>,
     old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
-    mut write: impl FnMut(u32, Range<usize>),
+    write: impl FnOnce(u32, usize, &[[u32; N]]),
 ) -> (u32, usize) {
     let mut prev_cap = 0;
     if let Some((id, cap, previous)) = old {
         let previous = previous.as_ref();
         if rows.len() <= cap && rows.len() * 4 >= cap {
-            for run in changed_records(previous, rows) {
-                write(id, run);
-            }
+            write(id, cap, previous);
             return (id, cap);
         }
         prev_cap = cap;
@@ -489,7 +505,7 @@ fn write_vertices<const N: usize>(
     let cap = if prev_cap > 0 && rows.len() > prev_cap { rows.len().max(prev_cap + prev_cap / 2) } else { rows.len() };
     *next += 1;
     creates.push(json!({"mesh":*next,"vertices":cap * std::mem::size_of::<[u32; N]>()}));
-    write(*next, 0..rows.len());
+    write(*next, cap, &[]);
     (*next, cap)
 }
 
@@ -501,6 +517,9 @@ fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: 
 }
 
 fn changed_records<const N: usize>(old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Range<usize>> {
+    if old.is_empty() {
+        return (!new.is_empty()).then_some(0..new.len()).into_iter().collect();
+    }
     let mut runs = runs(new.len(), |i| old.get(i) != Some(&new[i]));
     runs.dedup_by(|b, a| {
         let near = b.start - a.end < GAP;
@@ -570,8 +589,6 @@ impl Renderer {
         } else {
             Some(Arc::new(camera::HeightField::new(bounds, size, samples)?))
         };
-        self.gpu.grid_changed = true;
-        self.gpu.extrusions.clear();
         Ok(())
     }
 
@@ -686,6 +703,16 @@ impl Renderer {
         let mut tiles = Vec::new();
         let mut hits = HashMap::default();
         let camera = camera::Camera::new(&self.transform, pitch, meshes.grid.as_deref(), self.tiled());
+        let (grid_patch, same_layout) = match (&meshes.scene_grid, &meshes.grid) {
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new) => (None, true),
+            (Some(old), Some(new)) if old.size == new.size => (new.changes(old), new.same_layout(old)),
+            (None, None) => (None, true),
+            _ => (None, false),
+        };
+        let previous_ground = (!same_layout || grid_patch.is_some()).then(|| camera::GroundChange {
+            before: camera::Camera::new(&self.transform, pitch, meshes.scene_grid.as_deref(), self.tiled()),
+            patch: grid_patch.filter(|_| same_layout),
+        });
         let mut drape = None;
         // The layers that this frame leaves out, by their position, and why.
         let mut refused: HashMap<usize, &str> = HashMap::default();
@@ -749,7 +776,7 @@ impl Renderer {
                 if !ground.is_empty() {
                     tiles.push((
                         (TERRAIN, render::dummy_tile()),
-                        Part::Buildings(Arc::new(ground), None, None, [0.; 3]),
+                        Part::Buildings(Surface::new(ground.into()), None, None, [0.; 3], None),
                     ));
                 }
             }
@@ -819,22 +846,23 @@ impl Renderer {
                                         tiles,
                                         clip,
                                         &camera,
+                                        previous_ground.as_ref(),
                                         scene_light(),
                                         reuse_styles,
-                                        |tile| meshes.extrusions.get(&(layer.index, *tile)),
+                                        |tile| meshes.extrusions.remove(&(layer.index, *tile)),
                                         index.as_deref_mut(),
                                     )
                                 })?;
-                            for (tile, tilt, scene) in scenes {
+                            for (tile, tilt, scene, [faces, mask]) in scenes {
                                 if !scene.rows.is_empty() {
                                     let view = (!camera.tiled).then_some(tilt);
-                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall);
+                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall, faces);
                                     tiles.push(((layer.index, tile), part));
                                 }
                                 if !scene.effects.is_empty() {
                                     let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
                                     let part =
-                                        Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), [0.; 3]);
+                                        Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), [0.; 3], mask);
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
                                 if !camera.tiled {
@@ -968,6 +996,7 @@ impl Renderer {
                 .unwrap_or(tiles.len());
             tiles.splice(first..first, effects);
         }
+        meshes.scene_grid = meshes.grid.clone();
         meshes.extrusions = extrusions;
         meshes.extrusion_frame = extrusion_frame;
         let inputs = index.as_mut().and_then(|index| {
@@ -1125,8 +1154,8 @@ impl Renderer {
                     let grid = meshes.grid.as_ref().unwrap();
                     let [cols, rows] = grid.size;
                     let count = (cols - 1) * (rows - 1) * 6;
-                    let id = if old_grid.is_some_and(|(_, size)| size == grid.size) {
-                        old_grid.take().unwrap().0
+                    let (id, update) = if old_grid.is_some_and(|(_, size)| size == grid.size) {
+                        (old_grid.take().unwrap().0, grid_patch)
                     } else {
                         meshes.next += 1;
                         let index16 = cols * rows <= 65535;
@@ -1143,33 +1172,45 @@ impl Renderer {
                         if index16 {
                             out.words_u16(meshes.next, "index", 0, &indices);
                         } else {
-                            out.words(meshes.next, "index", 0, &indices);
+                            out.owned_words(meshes.next, "index", 0, indices);
                         }
-                        meshes.grid_changed = true;
-                        meshes.next
+                        (meshes.next, Some(camera::GridPatch::full(grid.size)))
                     };
-                    if meshes.grid_changed {
-                        out.words(id, "vertex", 0, grid.vertices().as_flattened());
-                        meshes.grid_changed = false;
+                    if let Some(update) = update {
+                        update.vertex_ranges(grid.size, |range| {
+                            out.owned_words(id, "vertex", range.start * 4, grid.vertices(range).into_flattened());
+                        });
                     }
                     meshes.grid_mesh = Some((id, grid.size));
                     draws.push(json!({"kind":"terrain","mesh":id,"clip":clip,"toScreen":[1,1,0,0],
                         "mark":0,"pieces":view.pieces(grid),"grid":view.uniforms()}));
                     continue;
                 }
-                Part::Buildings(rows, view, ground, wall) => {
+                Part::Buildings(rows, view, ground, wall, patch) => {
                     let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), ground.is_some());
                     let old = old_buildings.remove(&slot);
-                    let (id, cap) = match &old {
-                        Some((id, cap, prev)) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
-                        _ => write_vertices(
-                            &mut meshes.next,
-                            &mut creates,
-                            &mut drops,
-                            old.as_ref().map(|(id, cap, v)| (*id, *cap, v.as_slice())),
-                            &rows,
-                            |id, run| out.surface(id, &rows, run),
-                        ),
+                    let (id, cap) = match (&old, patch) {
+                        (Some((id, cap, prev)), _) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
+                        (Some((id, cap, prev)), Some(patch)) if patch.base.as_ptr() == Arc::as_ptr(prev) => {
+                            for range in patch.ranges {
+                                let new = rows.section(&range);
+                                for run in changed_records(prev.section(&range), new) {
+                                    out.words(*id, "vertex", (range.start + run.start) * 4, new[run].as_flattened());
+                                }
+                            }
+                            (*id, *cap)
+                        }
+                        _ => {
+                            let vertices = rows.packed();
+                            write_vertices(
+                                &mut meshes.next,
+                                &mut creates,
+                                &mut drops,
+                                old.as_ref().map(|(id, cap, v)| (*id, *cap, v.packed())),
+                                &vertices,
+                                |id, cap, prev| out.update_surface(id, cap, prev, &vertices, &rows.base),
+                            )
+                        }
                     };
                     let kind = match key.0 {
                         TERRAIN => "terrain",
@@ -1279,11 +1320,11 @@ impl Renderer {
                         "packed": channels.iter().map(|c| c.packed).collect::<Vec<_>>(),
                         "shades": sizes,
                     }));
-                    out.whole(id, "vertex", mesh.vertices);
+                    out.owned_words(id, "vertex", 0, mesh.vertices);
                     if index16 {
                         out.words_u16(id, "index", 0, &mesh.indices);
                     } else {
-                        out.whole(id, "index", mesh.indices);
+                        out.owned_words(id, "index", 0, mesh.indices);
                     }
                     for (k, channel) in channels.iter().enumerate() {
                         if modes[k] == CLASS_INDEXED {

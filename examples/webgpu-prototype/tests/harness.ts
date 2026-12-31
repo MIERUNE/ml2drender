@@ -697,6 +697,99 @@ const tests = {
     return out;
   },
 
+  async skippedWallColors(ao: boolean) {
+    const property = ao ? 'fill-extrusion-ambient-occlusion-wall-intensity' : 'fill-extrusion-color';
+    const before = ao ? 0.2 : '#cc8844', after = ao ? 0.9 : '#44cc88';
+    const camera = { ...view(), pitch: 48 };
+    const features = Array.from({ length: 64 }, (_, id) => {
+      const x = 16 + id % 8 * 29, y = 16 + Math.floor(id / 8) * 29;
+      const ring = [toLngLat(x, y), toLngLat(x + 18, y), toLngLat(x + 18, y + 16), toLngLat(x, y + 16)];
+      return { type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[...ring, ring[0]]] } };
+    });
+    const scene = (value: number | string) => ({
+      version: 8,
+      sources: { city: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
+      layers: [{ id: 'blocks', type: 'fill-extrusion', source: 'city', paint: {
+        // Leave the six roof rows between consecutive walls unchanged
+        // so the uploader keeps separate ranges for the scatter pass.
+        'fill-extrusion-height': 360, 'fill-extrusion-color': '#cc8844', 'fill-extrusion-roof-color': '#cc8844',
+        'fill-extrusion-ambient-occlusion-wall-radius': 180, [property]: value,
+      } }],
+    });
+    const live = await gpu(), fresh = await gpu();
+    const core = new Core(wasm, scene(before), camera), reference = new Core(wasm, scene(after), camera);
+    live.prepare(core.gpuFrame());
+    live.present();
+    const initial = await live.pixels();
+    core.edit([{ type: 'paint', id: 'blocks', property, value: after }]);
+    const frame = core.gpuFrame();
+    const length = new DataView(frame.bytes.buffer, frame.bytes.byteOffset).getUint32(0, true);
+    const { writes } = JSON.parse(new TextDecoder().decode(frame.bytes.subarray(4, 4 + length)));
+    live.prepare(frame);
+    live.prepare(core.gpuFrame());
+    live.present();
+    fresh.prepare(reference.gpuFrame());
+    fresh.present();
+    const [actual, expected] = await Promise.all([live.pixels(), fresh.pixels()]);
+    const changed = actual.some((v, i) => v !== initial[i]);
+    const equal = actual.every((v, i) => v === expected[i]);
+    core.free();
+    reference.free();
+    live.destroy();
+    fresh.destroy();
+    return { changed, equal, uploaded: writes.length > 0, scattered: writes.some((w: { scatterEnd?: number }) => w.scatterEnd !== undefined) };
+  },
+
+  async effectEdits() {
+    const tower = (id: number, x: number, height: number) => ({
+      type: 'Feature', id, properties: { height }, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(x, 112), toLngLat(x + 54, 112), toLngLat(x + 54, 184), toLngLat(x, 184), toLngLat(x, 112),
+      ]] },
+    });
+    const features = [tower(1, 96, 600), tower(2, 182, 500)];
+    const style = {
+      version: 8, light: { position: [1, 270, 55], 'shadow-intensity': 0.75 },
+      sources: { city: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
+      layers: [
+        { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        { id: 'homes', type: 'fill-extrusion', source: 'city', paint: {
+          'fill-extrusion-color': '#456', 'fill-extrusion-height': ['get', 'height'],
+          'fill-extrusion-ambient-occlusion-ground-radius': 400,
+          'fill-extrusion-ambient-occlusion-ground-intensity': 0.6,
+        } },
+      ],
+    };
+    const live = await gpu(), fresh = await gpu();
+    const core = new Core(wasm, style, view());
+    const states = [];
+    for (const [stage, x, height, pitch, bearing] of [
+      ['first', 96, 600, 32, 0], ['grow', 96, 900, 32, 0], ['shrink', 96, 240, 32, 0],
+      ['tilt', 96, 240, 45, 0], ['skip', 108, 650, 45, 0], ['turn', 108, 650, 45, 24],
+      ['flat', 108, 650, 0, 24], ['zero', 108, 0, 0, 24], ['back', 96, 600, 32, 0],
+    ] as const) {
+      const camera = { ...view(), pitch, bearing };
+      core.setView(camera);
+      features[0] = tower(1, x, height);
+      core.edit([{ type: 'update-geojson', id: 'city', upsert: [features[0]], remove: [] }]);
+      if (stage === 'skip') live.prepare(core.gpuFrame());
+      live.prepare(core.gpuFrame());
+      live.present();
+      const reference = new Core(wasm, style, camera);
+      fresh.reset();
+      fresh.prepare(reference.gpuFrame());
+      fresh.present();
+      const [a, b] = await Promise.all([live.pixels(), fresh.pixels()]);
+      const equal = a.every((v, i) => v === b[i]);
+      const hits = [120, 160, 210].every(x => live.hits(x, 140).join() === fresh.hits(x, 140).join());
+      states.push({ stage, equal, hits, passes: live.effectPasses, restores: live.effectRestores });
+      reference.free();
+    }
+    core.free();
+    live.destroy();
+    fresh.destroy();
+    return states;
+  },
+
   async buildingPan(ao = false) {
     const style = { version: 8, sources: { city: { type: 'geojson', data: polygon() } }, layers: [
       { id: 'tower', type: 'fill-extrusion', source: 'city',

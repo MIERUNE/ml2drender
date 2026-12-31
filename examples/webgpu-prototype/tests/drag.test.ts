@@ -153,7 +153,8 @@ test('terrain reuses both buffers during camera motion and indices during elevat
   const states = await run('residentGrid');
   t.diagnostic(JSON.stringify(states));
   const vertices = 5 * 3 * 16, mesh = vertices + 4 * 2 * 6 * 2;
-  assert.deepEqual(states.map(s => s.uploaded), [mesh, 0, 0, 0, 0, vertices, mesh, 0, mesh]);
+  const peakEdit = 5 * 16; // The center height and four adjacent slopes.
+  assert.deepEqual(states.map(s => s.uploaded), [mesh, 0, 0, 0, 0, peakEdit, mesh, 0, mesh]);
   assert.equal(states.at(-1)!.hash, states[0]!.hash);
   assert.equal(new Set(states.map(s => s.hash)).size, states.length - 1);
 });
@@ -275,6 +276,24 @@ test('pitch, shared depth and a foreground ridge agree with visible building hit
     }
   }
   assert.notDeepEqual(states[0]!.south.color, states[1]!.south.color);
+});
+
+test('scattered wall colors survive a skipped frame', async () => {
+  assert.deepEqual(await run('skippedWallColors', false), { changed: true, equal: true, uploaded: true, scattered: true });
+});
+
+test('wall AO survives a skipped frame without a mesh upload', async () => {
+  assert.deepEqual(await run('skippedWallColors', true), { changed: true, equal: true, uploaded: false, scattered: false });
+});
+
+test('height edits restore unchanged ground AO and skipped uploads invalidate it', async () => {
+  const states = await run('effectEdits');
+  for (const s of states) {
+    assert.ok(s.equal && s.hits, s.stage);
+  }
+  assert.equal(states[2]!.restores, 1);
+  assert.equal(states[3]!.passes, states[2]!.passes);
+  assert.ok(states[4]!.passes > states[3]!.passes);
 });
 
 test('two layers share one ground mask with independent AO strengths and radii', async () => {

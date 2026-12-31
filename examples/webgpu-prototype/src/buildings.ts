@@ -137,17 +137,24 @@ export const style = {
 };
 // The camera is centered at the junction of four synthetic z16 DEM tiles.
 // Each spans 1024 local z17 pixels. The grid and the city use the same origin.
+// Only the amplitude changes. Keep the unit elevations in double precision
+// so each slider update still rounds to Float32 after multiplication.
+const unitHills = Array.from({ length: 4 }, (_, k) => {
+  const col = k % 2, row = Math.floor(k / 2), size = 128;
+  const unit = Float64Array.from({ length: size * size }, (_, i) => {
+    const x = (col - 1 + (i % size + 0.5) / size) * 1024;
+    const y = (row - 1 + (Math.floor(i / size) + 0.5) / size) * 1024;
+    const peak = (a: number, b: number, r: number) => Math.exp(-((x - a) ** 2 + (y - b) ** 2) / (r * r));
+    return peak(-220, -210, 190) + 0.78 * peak(190, 255, 135) + 0.75 * peak(290, -510, 260);
+  });
+  return { col, row, unit };
+});
+
 export function landscape(relief: number) {
   const cover = { z: 16, x: 32783, y: 32767, across: 2, down: 2 };
-  const size = 128;
-  const tiles = Array.from({ length: 4 }, (_, k) => {
-    const col = k % 2, row = Math.floor(k / 2);
-    const elevations = Float32Array.from({ length: size * size }, (_, i) => {
-      const x = (col - 1 + (i % size + 0.5) / size) * 1024;
-      const y = (row - 1 + (Math.floor(i / size) + 0.5) / size) * 1024;
-      const peak = (a: number, b: number, r: number) => Math.exp(-((x - a) ** 2 + (y - b) ** 2) / (r * r));
-      return relief * (peak(-220, -210, 190) + 0.78 * peak(190, 255, 135) + 0.75 * peak(290, -510, 260));
-    });
+  const tiles = unitHills.map(({ col, row, unit }) => {
+    const elevations = new Float32Array(unit.length);
+    for (let i = 0; i < unit.length; i++) elevations[i] = relief * unit[i]!;
     return { z: cover.z, x: cover.x + col, y: cover.y + row, elevations };
   });
   return terrainFromTiles(cover, tiles, 64);

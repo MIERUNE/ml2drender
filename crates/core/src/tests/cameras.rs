@@ -110,6 +110,26 @@ fn projected_camera_uses_css_pixels() {
 }
 
 #[test]
+fn adjacent_projected_tiles_show_the_same_layer_at_minzoom() {
+    let crs = test_crs::projected("Popular Visualisation Pseudo Mercator", test_crs::WGS84, &[]);
+    let style = r#"{"version":8,"sources":{},"layers":[
+        {"id":"bg","type":"background","minzoom":14,"paint":{"background-color":"red"}}
+    ]}"#;
+    let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+    let mut draw = |x, scale: f64| {
+        let half = 6_378_137.0 * std::f64::consts::PI * scale;
+        let grid = reproject::TileMatrixSet::Quad { origin: [-half, half], extent_at_zoom0: 2.0 * half };
+        let view = reproject::ProjectedView::tile(&crs, &grid, 14, x, 6455, 512).unwrap();
+        r.set_projected_view(&view).unwrap();
+        (r.view.zoom, r.render().unwrap()[3])
+    };
+    // Subtracting the rounded bbox edges puts these neighbors just below and just above z14.
+    assert_eq!([draw(1331, 1.0), draw(1332, 1.0)], [(14.0, 255); 2]);
+    // A slightly coarser grid really is below minzoom.
+    assert_eq!(draw(1332, 1.0 + 1e-8).1, 0);
+}
+
+#[test]
 fn line_cache_matches_fresh_after_dpr_round_trip() {
     // At DPR 2 the 5 px line needs triangles. At DPR 1 it uses the segment painter.
     // Cover both the shared painter and per-feature paint, and both bucket creation orders.
