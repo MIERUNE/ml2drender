@@ -7,6 +7,7 @@
 use crate::{
     Error, FeatureIndex, HashMap, Renderer,
     expression::style::LayerType,
+    layer_draw::LayerInput,
     query::{LayerIndex, deferred},
     render::{
         self,
@@ -72,6 +73,15 @@ pub(crate) fn extrusion_triangles(rows: &[[u32; 4]]) -> impl Iterator<Item = [[u
     })
 }
 
+// Shared by all retained building tiles. Style edits and global state changes
+// invalidate this separately, including edits without a session revision.
+#[derive(PartialEq)]
+struct ExtrusionFrame {
+    zoom: u64,
+    bearing: u64,
+    states: render::changes::Revision,
+}
+
 /// What the executor holds, so that a frame can send the difference.
 #[derive(Default)]
 pub(crate) struct Meshes {
@@ -91,6 +101,7 @@ pub(crate) struct Meshes {
     /// And whether they darken the ground.
     buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
+    extrusion_frame: Option<ExtrusionFrame>,
     /// By layer, the triangles of rasters, and the numbers of their paint.
     pictures: HashMap<usize, (u32, usize, Vec<[u32; 5]>)>,
     numbers: HashMap<usize, (u32, usize, Vec<[u32; 1]>)>,
@@ -102,8 +113,8 @@ pub(crate) struct Meshes {
 enum Part {
     Grid(camera::GridView),
     Circles(Vec<CircleRow>),
-    /// How the view shows them, unless they are already in pixels.
-    Buildings(Surface, Option<camera::Tilt>, Option<Ground>),
+    /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
+    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3]),
     Background([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
     Sheets(Vec<render::Sheeted>),
@@ -139,6 +150,10 @@ enum Indexed {
 }
 
 impl Meshes {
+    pub(crate) fn invalidate_extrusion_styles(&mut self) {
+        self.extrusion_frame = None;
+    }
+
     pub(crate) fn holds_any(&self) -> bool {
         !self.live.is_empty()
     }
@@ -167,10 +182,49 @@ impl Run {
     }
 }
 
+/// A frame for the executor: the length of the header, the header, and its payload. The payload stays in
+/// the vectors that it was made in, as a second copy could take as much memory as all tiles.
+pub struct GpuFrame {
+    head: Vec<u8>,
+    payload: Vec<u8>,
+    /// What to insert at which places of `payload`.
+    runs: Vec<(usize, Run)>,
+}
+
+/// A piece of a [`GpuFrame`]. Words are little-endian in the frame.
+pub enum GpuFramePart<'a> {
+    Bytes(&'a [u8]),
+    Words(&'a [u32]),
+}
+
+impl GpuFrame {
+    /// The pieces that make up the frame, one after the other.
+    pub fn parts(&self) -> impl Iterator<Item = GpuFramePart<'_>> {
+        let mut cursor = 0;
+        let runs = self.runs.iter().flat_map(move |(at, run)| {
+            let before = &self.payload[std::mem::replace(&mut cursor, *at)..*at];
+            [GpuFramePart::Bytes(before), GpuFramePart::Words(run.words())]
+        });
+        let rest = self.runs.last().map_or(0, |(at, _)| *at);
+        std::iter::once(GpuFramePart::Bytes(&self.head)).chain(runs).chain([GpuFramePart::Bytes(&self.payload[rest..])])
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in self.parts() {
+            match part {
+                GpuFramePart::Bytes(bytes) => out.extend_from_slice(bytes),
+                GpuFramePart::Words(words) => out.extend(words.iter().flat_map(|w| w.to_le_bytes())),
+            }
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 struct Writer {
     // Small writes and images are copied as they arrive. Surfaces and new meshes
-    // are whole vectors already, so splice them in only when the header size is known.
+    // are whole vectors already, so they stay where they are.
     payload: Vec<u8>,
     runs: Vec<(usize, Run)>,
     run_bytes: usize,
@@ -201,20 +255,13 @@ impl Writer {
         self.runs.push((self.payload.len(), run));
     }
 
-    fn finish(self, header: &[u8]) -> Vec<u8> {
+    fn finish(self, header: &str) -> GpuFrame {
         let size = header.len().next_multiple_of(4);
-        let mut bytes = Vec::with_capacity(4 + size + self.len());
-        bytes.extend_from_slice(&(size as u32).to_le_bytes());
-        bytes.extend_from_slice(header);
-        bytes.resize(4 + size, b' ');
-        let mut cursor = 0;
-        for (at, run) in self.runs {
-            bytes.extend_from_slice(&self.payload[cursor..at]);
-            bytes.extend(run.words().iter().flat_map(|w| w.to_le_bytes()));
-            cursor = at;
-        }
-        bytes.extend_from_slice(&self.payload[cursor..]);
-        bytes
+        let mut head = Vec::with_capacity(4 + size);
+        head.extend_from_slice(&(size as u32).to_le_bytes());
+        head.extend_from_slice(header.as_bytes());
+        head.resize(4 + size, b' ');
+        GpuFrame { head, payload: self.payload, runs: self.runs }
     }
 
     /// Write to `offset` of a buffer. `offset` and the length are multiples of four.
@@ -490,7 +537,7 @@ impl Renderer {
     /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
     /// render. A layer that it cannot draw is left out of both, and listed with the reason in the
     /// header's `skipped`.
-    pub fn gpu_frame(&mut self) -> Result<Vec<u8>, Error> {
+    pub fn gpu_frame(&mut self) -> Result<GpuFrame, Error> {
         self.gpu_frame_at_pitch(0.)
     }
 
@@ -509,7 +556,7 @@ impl Renderer {
     }
 
     /// Tilt a north-up building scene towards the north by 0 to 60 degrees.
-    pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<Vec<u8>, Error> {
+    pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<GpuFrame, Error> {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -531,7 +578,7 @@ impl Renderer {
         oldest: u64,
         now_ms: Option<f64>,
         symbol_fade_duration: f64,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<GpuFrame, Error> {
         let now_ms = now_ms.filter(|t| t.is_finite());
         let symbol_time =
             now_ms.map(|t| t / symbol_fade_duration).filter(|t| t.is_finite() && symbol_fade_duration > 0.);
@@ -554,7 +601,7 @@ impl Renderer {
         pitch: f64,
         now_ms: Option<f64>,
         symbol_time: Option<f64>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<GpuFrame, Error> {
         if !(0.0..=60.).contains(&pitch) {
             return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
         }
@@ -603,7 +650,7 @@ impl Renderer {
         old_sheet: Option<u32>,
         pitch: f64,
         mut clocks: Clocks,
-    ) -> Result<(Vec<u8>, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
+    ) -> Result<(GpuFrame, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
         let [w, h] = self.transform.pixel_size();
         let clip = [0, 0, w, h];
         let ctx = self.ctx();
@@ -624,6 +671,13 @@ impl Renderer {
         let mut refused: HashMap<usize, &str> = HashMap::default();
         let mut effects = Vec::new();
         let mut extrusions = HashMap::default();
+        // A transition also rules out the first stationary frame after it ends.
+        let extrusion_frame = self.paint_transitions.is_empty().then(|| ExtrusionFrame {
+            zoom: self.transform.zoom.to_bits(),
+            bearing: self.transform.bearing_deg.to_bits(),
+            states: self.feature_state.log.now(),
+        });
+        let reuse_styles = extrusion_frame.is_some() && extrusion_frame == meshes.extrusion_frame;
         let light = std::cell::OnceCell::new();
         let scene_light = || light.get_or_init(|| render::ExtrusionLight::new(self.style.light.as_deref(), &ctx));
         if pitch != 0. || meshes.grid.is_some() {
@@ -673,7 +727,10 @@ impl Renderer {
                     idx.terrain(&ground, drape);
                 }
                 if !ground.is_empty() {
-                    tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(Arc::new(ground), None, None)));
+                    tiles.push((
+                        (TERRAIN, render::dummy_tile()),
+                        Part::Buildings(Arc::new(ground), None, None, [0.; 3]),
+                    ));
                 }
             }
         }
@@ -713,8 +770,9 @@ impl Renderer {
                 if let Some(what) = refused.get(&i) {
                     return unsupported(what);
                 }
-                match layer.layer_type() {
-                    LayerType::Background => {
+                let Some(input) = self.layer_input(layer, placed.as_ref()) else { return Ok(()) };
+                match input {
+                    LayerInput::Background => {
                         if i == 0
                             && let Some(color) = render::background_clear(layer, &ctx, w, h)
                         {
@@ -730,33 +788,33 @@ impl Renderer {
                         };
                         tiles.push(((layer.index, render::dummy_tile()), part));
                     }
-                    LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::FillExtrusion => {
-                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                            return Ok(());
-                        };
+                    LayerInput::Features { name, src } => {
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
-                            let (scenes, ao) = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                                render::gpu_extrusions(
-                                    layer,
-                                    &ctx,
-                                    tiles,
-                                    clip,
-                                    &camera,
-                                    scene_light(),
-                                    |tile| meshes.extrusions.get(&(layer.index, *tile)),
-                                    index.as_deref_mut(),
-                                )
-                            })?;
+                            let (scenes, ao, wall) =
+                                self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                    render::gpu_extrusions(
+                                        layer,
+                                        &ctx,
+                                        tiles,
+                                        clip,
+                                        &camera,
+                                        scene_light(),
+                                        reuse_styles,
+                                        |tile| meshes.extrusions.get(&(layer.index, *tile)),
+                                        index.as_deref_mut(),
+                                    )
+                                })?;
                             for (tile, tilt, scene) in scenes {
                                 if !scene.rows.is_empty() {
                                     let view = (!camera.tiled).then_some(tilt);
-                                    let part = Part::Buildings(scene.rows.clone(), view, None);
+                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall);
                                     tiles.push(((layer.index, tile), part));
                                 }
                                 if !scene.effects.is_empty() {
                                     let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
-                                    let part = Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground));
+                                    let part =
+                                        Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), [0.; 3]);
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
                                 if !camera.tiled {
@@ -767,11 +825,18 @@ impl Renderer {
                         }
                         let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
                         shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
-                        let max_zoom = match &src.data {
-                            Data::Tiled(tiles) => tiles.maxzoom,
-                            Data::GeoJson { index, .. } => index.maxzoom(),
-                            _ => 22,
-                        };
+                        if *layer.layer_type() == LayerType::Heatmap {
+                            let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                gpu_heatmap(layer, &ctx, tiles, clip, &shared, held)
+                            })?;
+                            let Some((mut shapes, Heat { intensity, numbers })) = heat else { return Ok(()) };
+                            shapes.iter_mut().for_each(|s| s.intensity = Some(intensity));
+                            tiles.extend(
+                                shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(None, s.into()))),
+                            );
+                            tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(numbers)));
+                            return Ok(());
+                        }
                         let mut in_pixels = Vec::new();
                         let shapes = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                             let shapes = match layer.layer_type() {
@@ -786,10 +851,11 @@ impl Renderer {
                                         }
                                     }
                                 }
-                                _ => {
-                                    let max_zooms = (max_zoom, self.max_zoom);
+                                LayerType::Line => {
+                                    let max_zooms = (src.line_maxzoom().unwrap_or(22), self.max_zoom);
                                     render::gpu_lines(layer, &ctx, tiles, clip, &shared, held, max_zooms)?
                                 }
+                                _ => return unsupported("this feature layer type"),
                             };
                             if let Some(index) = &mut index {
                                 let old = meshes.hits.get(&layer.index);
@@ -816,9 +882,7 @@ impl Renderer {
                             shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(owner(&s), s.into()))),
                         );
                     }
-                    LayerType::Symbol => {
-                        let placed = placed.as_ref().expect("labels are placed");
-                        let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { return Ok(()) };
+                    LayerInput::Symbols { placed, group } => {
                         if placed.debug.get(group).is_some_and(|debug| debug.iter().any(|d| !d.is_empty())) {
                             return unsupported("collision boxes");
                         }
@@ -828,14 +892,11 @@ impl Renderer {
                         let places = (&placed.placements[group][..], shown);
                         let labels = gpu_labels(layer, &ctx, (w, h), buckets, places, &mut shared.sheet.borrow_mut())?;
                         tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l))));
-                        if let (Some(index), Some((name, src))) =
-                            (&mut index, layer.source().and_then(|s| self.sources.get_key_value(s)))
-                        {
-                            let resolved = frame.get(self, name, src);
-                            self.index_symbols(index, layer, &ctx, src, resolved, placed, ((w, h), clip));
+                        if let Some(index) = &mut index {
+                            self.index_symbols(index, layer, &ctx, &mut frame, (placed, group), ((w, h), clip));
                         }
                     }
-                    LayerType::Raster | LayerType::Hillshade | LayerType::ColorRelief => {
+                    LayerInput::Raster | LayerInput::Dem => {
                         let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { return Ok(()) };
                         let animation = clocks.rasters.as_mut().map(|(fades, now)| (&mut **fades, *now));
                         let Some((pictures, numbers, cover)) =
@@ -859,22 +920,7 @@ impl Renderer {
                         let pictures = pictures.into_iter().map(|p| (owner(&p), p)).collect();
                         tiles.push(((layer.index, render::dummy_tile()), Part::Pictures(kind, pictures, numbers)));
                     }
-                    LayerType::Heatmap => {
-                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                            return Ok(());
-                        };
-                        let resolved = frame.get(self, name, src);
-                        let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
-                        shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
-                        let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                            gpu_heatmap(layer, &ctx, tiles, clip, &shared, held)
-                        })?;
-                        let Some((mut shapes, Heat { intensity, numbers })) = heat else { return Ok(()) };
-                        shapes.iter_mut().for_each(|s| s.intensity = Some(intensity));
-                        tiles.extend(shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(None, s.into()))));
-                        tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(numbers)));
-                    }
-                    _ => return unsupported("this layer type"),
+                    LayerInput::Unsupported => return unsupported("this layer type"),
                 }
                 Ok(())
             };
@@ -899,6 +945,7 @@ impl Renderer {
             tiles.splice(first..first, effects);
         }
         meshes.extrusions = extrusions;
+        meshes.extrusion_frame = extrusion_frame;
         let inputs = index.as_mut().and_then(|index| {
             index.finish();
             self.defer_hits(index, (&self.transform, (w, h), false), frame, false)
@@ -1083,7 +1130,7 @@ impl Renderer {
                         "mark":0,"pieces":view.pieces(grid),"grid":view.uniforms()}));
                     continue;
                 }
-                Part::Buildings(rows, view, ground) => {
+                Part::Buildings(rows, view, ground, wall) => {
                     let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), ground.is_some());
                     let old = old_buildings.remove(&slot);
                     let (id, cap) = match &old {
@@ -1112,8 +1159,15 @@ impl Renderer {
                             draw["shadow"] = json!(scene_light().shadow);
                             draw["sun"] = json!(scene_light().sun().map(|v| v * view.meter));
                         } else {
+                            let (dir, ambient, direct) = scene_light().uniforms();
                             draw["heights"] = json!([view.focus, view.scale]);
                             draw["perspective"] = json!(camera.drape().0);
+                            draw["light"] = json!({
+                                "dir": dir,
+                                "ambient": [ambient[0], ambient[1], ambient[2], wall[0]],
+                                "direct": [direct[0], direct[1], direct[2], wall[1]],
+                                "gradient": wall[2],
+                            });
                         }
                     }
                     draws.push(draw);
@@ -1284,7 +1338,7 @@ impl Renderer {
             json!({"width":w,"height":h,"drape":drape.map(|d|d.0),"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
             "draws":draws,"drops":drops,"covers":covers,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
             .to_string();
-        Ok((out.finish(header.as_bytes()), index, inputs))
+        Ok((out.finish(&header), index, inputs))
     }
 }
 

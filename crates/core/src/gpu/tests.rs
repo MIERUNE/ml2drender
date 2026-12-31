@@ -20,7 +20,7 @@ fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
     assert_eq!(out.writes[3]["start"], 40);
     assert_eq!(out.writes[4]["start"], 72);
 
-    let frame = out.finish(b"{}");
+    let frame = out.finish("{}").to_bytes();
     assert_eq!(&frame[..8], b"\x04\0\0\0{}  ");
     let expected: Vec<_> = (0_u32..=9).chain(1..=8).chain([10]).flat_map(u32::to_le_bytes).collect();
     assert_eq!(frame[8..], expected);
@@ -40,7 +40,8 @@ struct Gpu {
 type Triangle = ([Vec<u32>; 3], Vec<u8>);
 
 impl Gpu {
-    fn apply(&mut self, frame: &[u8]) {
+    fn apply(&mut self, frame: &GpuFrame) {
+        let frame = &frame.to_bytes();
         let n = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
         let header: J = serde_json::from_slice(&frame[4..4 + n]).unwrap();
         let payload = &frame[4 + n..];
@@ -199,7 +200,7 @@ impl Gpu {
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
                 let used = pieces[0][1] * if d["kind"] == "circle" { 28 } else { 16 };
                 assert!(used <= mesh["vertex"].len(), "used={used} > vertex.len={}", mesh["vertex"].len());
-                let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"]]);
+                let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"], d["light"]]);
                 return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], mesh["vertex"][..used].to_vec())]);
             }
             if d["kind"] == "point" || d["kind"] == "kernel" {
@@ -1230,6 +1231,31 @@ fn labels() -> Vec<J> {
 }
 
 #[test]
+fn shared_label_layout_preserves_each_layers_hits_on_cpu_and_gpu() {
+    let mut layers = labels();
+    let mut copy = layers[1].clone();
+    copy["id"] = json!("copy");
+    copy["paint"]["text-color"] = json!("#090");
+    let mut hidden = line();
+    hidden["paint"]["line-layer-opacity"] = json!(0);
+    layers.extend([hidden, copy]);
+    let mut r = renderer(&[regular(0, view().center, 0.003, 4)], &layers, view());
+    r.enable_feature_queries();
+    let query = |r: &mut Renderer| {
+        let mut index = r.take_feature_index().unwrap();
+        r.settle_hits();
+        index.complete();
+        let hits: Vec<J> = serde_json::from_str(&index.query_json(r#"{"bounds":[220,220,292,292]}"#).unwrap()).unwrap();
+        hits.into_iter().map(|hit| hit["layer"].clone()).collect::<Vec<_>>()
+    };
+    r.render().unwrap();
+    let cpu = query(&mut r);
+    assert_eq!(cpu, ["copy", "labels", "parcels"]);
+    r.gpu_frame().unwrap();
+    assert_eq!(query(&mut r), cpu);
+}
+
+#[test]
 fn labels_send_what_changed() {
     let mut scene = Scene::with(labels());
     let kinds: Vec<_> = scene.gpu.scene().iter().map(|(.., quads)| quads.len()).collect();
@@ -2198,6 +2224,92 @@ fn one_instance_per_wall_preserves_the_projection_and_pick_triangles() {
 }
 
 #[test]
+fn building_tree_preserves_depth_ties_box_order_and_detached_frames() {
+    // Enough coincident roofs to split the tree, and one outside the first viewport.
+    let layer = json!({"id":"homes","type":"fill-extrusion","source":"s",
+        "paint":{"fill-extrusion-height":100}});
+    let home = View { width: 192, height: 192, ..view() };
+    let away = View { center: [0.071, 0.044], ..home };
+    let mut features: Vec<_> = (0..17).map(|id| regular(id, home.center, 0.003, 4)).collect();
+    features.push(regular(17, away.center, 0.003, 4));
+    let mut r = renderer(&features, &[layer], home);
+    r.enable_feature_queries();
+    let at = |r: &mut Renderer, view| {
+        r.set_view(view);
+        r.gpu_frame().unwrap();
+        r.take_feature_index().unwrap()
+    };
+    let first = at(&mut r, home);
+    let original = building(&r);
+    let moved = at(&mut r, away);
+    assert!(Rc::ptr_eq(&original, &building(&r)));
+    r.update_geojson("s", &[regular(17, home.center, 0.003, 4)], &[]).unwrap();
+    let edited = at(&mut r, away);
+    drop(r);
+    let ids = |index: &FeatureIndex, query: &str| {
+        let hits: Vec<J> = serde_json::from_str(&index.query_json(query).unwrap()).unwrap();
+        hits.iter().map(|hit| hit["id"].as_f64().unwrap() as usize).collect::<Vec<_>>()
+    };
+    let point = r#"{"bounds":[96,96,96,96]}"#;
+    assert!(ids(&edited, point).is_empty());
+    assert_eq!(ids(&moved, point), [17]);
+    assert_eq!(ids(&first, point), [0]);
+    assert!(ids(&first, r#"{"bounds":[96,96,96,96],"filter":["==","key",1]}"#).is_empty());
+    assert_eq!(ids(&first, r#"{"bounds":[92,92,100,100]}"#), (0..17).rev().collect::<Vec<_>>());
+    assert_eq!(ids(&first, r#"{"bounds":[0,0,192,192],"filter":["==","kind",2]}"#), [14, 11, 8, 5, 2]);
+}
+
+#[test]
+fn building_styles_follow_state_zoom_and_replaced_declarations() {
+    let mut layer = json!({"id":"tower","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":["case",["boolean",["feature-state","on"],false],600,100],
+        "fill-extrusion-color":["interpolate",["linear"],["zoom"],12,"#f00",13,"#00f"]}});
+    let features = [regular(1, view().center, 0.007, 4)];
+    let mut r = renderer(&features, std::slice::from_ref(&layer), view());
+    let frame = |r: &mut Renderer| {
+        r.gpu_frame().unwrap();
+        building(r)
+    };
+    let initial = frame(&mut r);
+    r.set_view(View { center: [0.045, 0.044], ..view() });
+    assert!(Rc::ptr_eq(&initial, &frame(&mut r)));
+    r.set_feature_states_json(Some(r#"[{"source":"s","id":1,"state":{"on":true}}]"#)).unwrap();
+    assert_ne!(&*initial.rows, &*frame(&mut r).rows);
+    r.clear_feature_states();
+    assert_eq!(&*initial.rows, &*frame(&mut r).rows);
+    r.set_view(View { zoom: 12.25, ..view() });
+    let zoomed = frame(&mut r);
+    assert_ne!(&*initial.rows, &*zoomed.rows);
+    layer["paint"]["fill-extrusion-height"] = json!(450);
+    let replacement = document(&features, &[layer]);
+    r.set_style(&replacement).unwrap();
+    let replaced = frame(&mut r);
+    assert_ne!(&*zoomed.rows, &*replaced.rows);
+    let mut fresh = Renderer::new(&replacement, View { zoom: 12.25, ..view() }).unwrap();
+    assert_eq!(&*replaced.rows, &*frame(&mut fresh).rows);
+}
+
+#[test]
+fn building_styles_advance_through_the_last_frame_of_a_transition() {
+    let layer = json!({"id":"tower","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":200,"fill-extrusion-color":"#f00"}});
+    let mut r = renderer(&[regular(1, view().center, 0.007, 4)], &[layer], view());
+    let at = |r: &mut Renderer, now| {
+        r.gpu_frame_ms(0., 0, Some(now), 0.).unwrap();
+        building(r)
+    };
+    let red = at(&mut r, 0.);
+    r.apply_layer_edits_json(r##"[{"type":"paint","id":"tower","property":"fill-extrusion-color","value":"#00f"}]"##)
+        .unwrap();
+    at(&mut r, 1000.);
+    let middle = at(&mut r, 1100.);
+    assert_ne!(&*red.rows, &*middle.rows);
+    let blue = at(&mut r, 1400.);
+    assert_ne!(&*middle.rows, &*blue.rows);
+    assert!(Rc::ptr_eq(&blue, &at(&mut r, 1500.)));
+}
+
+#[test]
 fn flat_buildings_keep_vertices_and_update_picks_when_panning() {
     let layers = [json!({"id":"tower","type":"fill-extrusion","source":"s",
         "paint":{"fill-extrusion-height":700}})];
@@ -2302,6 +2414,91 @@ fn an_edited_building_leaves_other_tiles_alone() {
     r.update_geojson("s", &[regular(2, [0.021, -0.02], 0.002, 5)], &[]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert!((1..whole / 2).contains(&gpu.written), "{} of {whole}", gpu.written);
+}
+
+#[test]
+fn extrusion_lighting_wall_ao_and_gradient_update_without_uploading_geometry() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":"gabled"},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-color":"#10a080",
+            "fill-extrusion-roof-color":"#d77f40","fill-extrusion-roof-height":120,
+            "fill-extrusion-ambient-occlusion-wall-intensity":0.5,
+            "fill-extrusion-ambient-occlusion-wall-radius":40}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer])).unwrap();
+    doc["light"] = json!({"anchor":"viewport","position":[1.,90.,45.],"intensity":0.5,
+        "ambient-intensity":0.5,"ambient-color":"#ffffff","color":"#ffffff"});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+    let held = building(&r);
+    // Wall AO no longer splits each wall horizontally into two instances.
+    let wall_instances = held.rows.as_chunks::<3>().0.iter().filter(|row| row[2][0] == WALL_TAG).count();
+    assert_eq!(wall_instances, 6);
+
+    // Viewport-anchored light bearing rotation keeps the mesh and uploads 0 bytes.
+    r.set_view(View { bearing: 45., ..view() });
+    gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+    assert_eq!(gpu.written, 0);
+    assert!(Rc::ptr_eq(&held, &building(&r)));
+
+    // Wall AO intensity/radius and vertical-gradient edits update only draw uniforms.
+    for (property, value) in [
+        ("fill-extrusion-ambient-occlusion-wall-intensity", json!(0.9)),
+        ("fill-extrusion-ambient-occlusion-wall-radius", json!(120)),
+        ("fill-extrusion-vertical-gradient", json!(false)),
+        ("fill-extrusion-vertical-gradient", json!(true)),
+    ] {
+        r.apply_layer_edits_json(
+            &json!([{"type":"paint","id":"houses","property":property,"value":value}]).to_string(),
+        )
+        .unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+        assert_eq!(gpu.written, 0, "{property}");
+        assert!(Rc::ptr_eq(&held, &building(&r)), "{property}");
+    }
+}
+
+#[test]
+fn wall_ao_edits_update_only_the_target_layers_uniforms_across_tiles() {
+    let features = [regular(1, [-0.02, 0.02], 0.002, 4), regular(2, [0.02, 0.02], 0.002, 5)];
+    let layer = |id: &str, color: &str, amount: f64, radius: f64| {
+        json!({
+            "id": id, "source":"s", "type":"fill-extrusion",
+            "paint":{"fill-extrusion-color":color, "fill-extrusion-height":120,
+                "fill-extrusion-ambient-occlusion-wall-radius":radius,
+                "fill-extrusion-ambient-occlusion-wall-intensity":amount}
+        })
+    };
+    let make = |amount, radius| {
+        renderer(
+            &features,
+            &[layer("a", "#f00", amount, radius), layer("b", "#00f", 0.3, 15.)],
+            View { center: [0., 0.02], ..view() },
+        )
+    };
+    let mut r = make(0.4, 10.);
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+    let held = r.gpu.extrusions.clone();
+    // Edit the radius while intensity is zero, then vary intensity at zero radius.
+    for (amount, radius) in [(0.7, 10.), (0., 10.), (0., 20.), (0.2, 20.), (0.2, 0.), (0.8, 0.), (0.8, 10.)] {
+        r.set_paint_property("a", "fill-extrusion-ambient-occlusion-wall-intensity", amount).unwrap();
+        r.set_paint_property("a", "fill-extrusion-ambient-occlusion-wall-radius", radius).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.written, 0);
+        assert!(held.iter().all(|(key, mesh)| Rc::ptr_eq(mesh, &r.gpu.extrusions[key])));
+        let uniforms: Vec<_> = gpu.header["draws"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["kind"] == "extrusion")
+            .map(|d| (d["light"]["ambient"][3].as_f64().unwrap(), d["light"]["direct"][3].as_f64().unwrap()))
+            .collect();
+        assert_eq!(uniforms, [(amount, radius), (amount, radius), (0.3, 15.), (0.3, 15.)]);
+        let mut fresh = Gpu::default();
+        fresh.apply(&make(amount, radius).gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.scene(), fresh.scene());
+    }
 }
 
 #[test]
