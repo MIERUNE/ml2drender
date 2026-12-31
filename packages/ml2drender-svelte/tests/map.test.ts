@@ -200,3 +200,20 @@ test('by default an invalid overlay is logged once and leaves the others alone',
   assert.equal(errors.length, 1, errors.join());
   assert.match(errors[0], /invalid parts/);
 });
+
+test('changing onViewChange after mount keeps canvas attributes aligned with mount-time gestures', async () => {
+  const canvas = () => page.evaluate(() => {
+    const el = document.querySelector('canvas')!;
+    return { takesWheel: window.harness.takesWheel(), touchAction: getComputedStyle(el).touchAction, tabIndex: el.tabIndex };
+  });
+  await set({ still: true });
+  await settle();
+  assert.deepEqual(await canvas(), { takesWheel: true, touchAction: 'none', tabIndex: 0 });
+  await set({ mounted: false });
+  await set({ mounted: true, still: true });
+  await color('#ffff00');
+  await set({ still: false });
+  await settle();
+  assert.deepEqual(await canvas(), { takesWheel: false, touchAction: 'auto', tabIndex: -1 });
+  assert.deepEqual(errors, []);
+});
