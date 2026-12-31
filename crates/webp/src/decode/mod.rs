@@ -113,12 +113,13 @@ impl Group {
             for bits in 0..1 << FAST_BITS {
                 group.fast.push(group.short_code(bits, cache_size, green));
             }
-            // Each entry in the 2^FAST_BITS table corresponds to an equal slice of
-            // bit-space probability in a canonical prefix code. Drop the fast table
-            // when fewer than half of the entries resolve in a single lookup so
-            // high-entropy or large-cache streams skip the failing probe per symbol.
+            // An entry covers an equal share of the bit space, so the counts estimate how
+            // often a lookup resolves. Drop a table that mostly misses, as in streams with
+            // many colors. Keep it if literals or runs hit even occasionally, because they
+            // save more than the failed lookups cost.
             let hits = group.fast.iter().filter(|entry| !matches!(entry, Fast::Slow)).count();
-            if hits < (1 << FAST_BITS) / 2 {
+            let pixels = group.fast.iter().filter(|entry| matches!(entry, Fast::Literal { .. } | Fast::Run { .. }));
+            if hits < (1 << FAST_BITS) / 2 && pixels.count() < (1 << FAST_BITS) / 16 {
                 group.fast.clear();
             }
         }
