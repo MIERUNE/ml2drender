@@ -266,13 +266,14 @@ const countOf = (c: Case) => tileCount || c.tiles || 0;
 const iconView: View = {center: berlin, zoom: 14, width: 1024, height: 1024};
 const globePoleView: View = {center: [0, 90], zoom: -0.5, width: 512, height: 512};
 const globeFillView: View = {center: [0, 0], zoom: 1, width: 256, height: 256};
-// Each grid produces 1024 × 1024 pixels per tile. Cover different source
-// zooms and allocation orders without lengthening the regular CI benchmark.
+// Cover large outputs, different source zooms and allocation orders
+// without lengthening the regular CI benchmark.
 const padded = {pixelRatio: 2, margin: 64};
 const cases: Case[] = tileGrids ? [
   {name: 'basic z14, 4 XYZ, 1024 px', style: 'basic', ...pyramid(14, {tileSize: 1024})},
   {name: 'bright z14–16, 84 XYZ, 512 px @2x, margin 64', style: 'bright', ...pyramid(16, padded)},
   {name: 'basic z17–14, 340 XYZ in reverse, 512 px @2x, margin 64', style: 'basic', ...pyramid(17, padded, true)},
+  {name: 'bright z14, 4 XYZ, 512 px @4x', style: 'bright', ...pyramid(14, {pixelRatio: 4})},
 ] : tileCount ? [
   {name: 'bright z18, 32×32 XYZ', style: 'bright', series: grid(18)},
   {name: 'GeoJSON lines, 8 layers, 2×2 XYZ (reuse)', style: 'lines', series: grid(14)},
@@ -553,7 +554,8 @@ for (const c of selected) {
             const image = await trial.renderer.renderTile!(xyz);
             trial.elapsed += now() - start;
             if (tileGrids) {
-              if (image.data.byteLength !== 1024 * 1024 * 4) throw new Error(`Unexpected RGBA size in ${c.name}`);
+              const size = xyz.tileSize * (xyz.pixelRatio ?? 1);
+              if (image.data.byteLength !== size * size * 4) throw new Error(`Unexpected RGBA size in ${c.name}`);
               const bytes = wasmBytes(trial.renderer);
               if (bytes > trial.run.peak) {
                 trial.run.peak = bytes;
