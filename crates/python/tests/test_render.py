@@ -419,21 +419,21 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             ml2drender.MapRenderer(STYLE, cache_tiles="all")
 
     async def test_line_breaking(self):
+        def varint(n):
+            return bytes([n]) if n < 128 else bytes([n & 127 | 128]) + varint(n >> 7)
+
         def field(tag, data):
-            length = len(data)
-            size = bytes([length]) if length < 128 else bytes([length & 127 | 128, length >> 7])
-            return bytes([tag]) + size + data
+            return bytes([tag]) + varint(len(data)) + data
 
         def glyph(c):
             # A solid 12 px box.
             return field(
-                26, bytes([8, ord(c)]) + field(18, b"\xff" * 324) + bytes([24, 12, 32, 12, 40, 0, 48, 0, 56, 14])
+                26, b"\x08" + varint(ord(c)) + field(18, b"\xff" * 324) + bytes([24, 12, 32, 12, 40, 0, 48, 0, 56, 14])
             )
 
         async def load(url):
-            stack = field(10, b"T") + field(18, b"0") + b"".join(map(glyph, "12/"))
-            size = len(stack)
-            return bytes([10, size & 127 | 128, size >> 7]) + stack
+            stack = field(10, b"T") + field(18, b"0") + b"".join(map(glyph, sorted(set("12/โรงพยาบาลรามาธิบดี"))))
+            return field(10, stack)
 
         style = {
             "version": 8,
@@ -444,13 +444,15 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
                     "id": "l",
                     "type": "symbol",
                     "source": "p",
-                    "layout": {"text-field": "1111/2222", "text-font": ["T"], "text-max-width": 3},
+                    "layout": {"text-font": ["T"]},
                 }
             ],
         }
 
-        async def rows(**options):
-            renderer = ml2drender.MapRenderer(style, load, **options)
+        async def rows(text="1111/2222", width=3, **options):
+            labeled = copy.deepcopy(style)
+            labeled["layers"][0]["layout"].update({"text-field": text, "text-max-width": width})
+            renderer = ml2drender.MapRenderer(labeled, load, **options)
             image = await renderer.render_view(ml2drender.View((0, 0), 0, 160, 80))
             return sum(any(image.data[y * 640 : (y + 1) * 640]) for y in range(80))
 
@@ -459,6 +461,11 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(unicode, 0)
         self.assertEqual(unicode, await rows(line_breaking="unicode"))
         self.assertGreater(await rows(line_breaking="gl-js"), unicode + 10)
+        # Thai puts no spaces between words, so the package has a dictionary.
+        for mode in ("unicode", "gl-js"):
+            word = await rows("โรงพยาบาล", 6, line_breaking=mode)
+            self.assertGreater(word, 0)
+            self.assertGreater(await rows("โรงพยาบาลรามาธิบดี", 6, line_breaking=mode), word + 10)
         with self.assertRaises(TypeError):
             ml2drender.MapRenderer(STYLE, line_breaking="icu")
 

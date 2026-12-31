@@ -6,7 +6,7 @@ status: draft
 
 # Line breaks in Thai, Lao, Khmer and Burmese
 
-These scripts put no spaces between words, so a label can only wrap where a dictionary or a model finds a word boundary. `@ml2drender/wasm` asks the host's `Intl.Segmenter`. The other packages have neither by default and draw a long name on one line. It then collides with more neighbors, and a different set of labels can appear. In Bangkok on Americana, MapLibre GL JS 6.23.1 breaks "โรงพยาบาลรามาธิบดี" into two lines and they do not.
+These scripts put no spaces between words, so a label can only wrap where a dictionary or a model finds a word boundary. `@ml2drender/wasm` asks the host's `Intl.Segmenter`, and `@ml2drender/node` and the Python package have a dictionary. The Swift package has neither by default and draws a long name on one line. It then collides with more neighbors, and a different set of labels can appear. In Bangkok on Americana, MapLibre GL JS 6.23.1 breaks "โรงพยาบาลรามาธิบดี" into two lines and the Swift package does not.
 
 GL JS asks `Intl.Segmenter` for word boundaries. Line breaking does not depend on how a font is supplied, so the `word-breaks` feature, which does the same with ICU4X, is separate from `font-faces`.
 
@@ -38,13 +38,16 @@ Dictionaries also split inside a syllable when they lack a word, as in "ဂျ�
 
 On macOS arm64, `word-breaks` grows the release library of the Node.js addon from 3.07 MB to 3.74 MB after gzip, that of the Python package from 2.76 MB to 3.43 MB, and the static library of the Swift package from 4.43 MB to 5.10 MB. Uncompressed, each grows by 1.1 MB.
 
+With its dictionary, the Node.js addon draws 35 of 40 views of Bangkok, Vientiane, Phnom Penh and Yangon without a pixel that differs from the Wasm package by more than 64. In the other five, at most 0.16% of the pixels do.
+
 ## Direction
 
 The core has one narrow entry point, `Renderer::set_word_breaker`. It takes a function that returns the byte offsets where words start, and asks it only about labels too long for one line with text in these scripts. Each distribution chooses the implementation:
 
 | Distribution | Implementation |
 | --- | --- |
-| Rust, Python, Swift and the Node.js addon | The `word-breaks` Cargo feature. Except in the core crate, `font-faces` enables it. Off by default. |
+| Python and the Node.js addon | The `word-breaks` Cargo feature, on by default. Servers rarely mind 0.7 MB. |
+| Swift, the CLI and Rust | The `word-breaks` Cargo feature, off by default because app size matters more. Except in the core crate, `font-faces` enables it. |
 | `@ml2drender/wasm` | `Intl.Segmenter` through the synchronous import `ml2drender.word_starts` (done) |
 | Hosts with neither | One line, as today |
 
@@ -64,6 +67,6 @@ A host that instantiates the module directly has to supply `ml2drender.word_star
 
 ## Next checks
 
-1. Decide whether the published Python, Swift and Node.js packages should enable `word-breaks`.
+1. Try a system word segmenter for the Swift package through `set_word_breaker`, without a dictionary.
 2. Extend `splits_syllable` to a silent consonant with a vowel, as in "ธิ์".
 3. Check the dictionaries of `Intl.Segmenter` in Deno and Firefox.
