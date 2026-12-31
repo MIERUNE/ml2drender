@@ -77,6 +77,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Sampling tiled rasters on the Globe](globe-raster-runs.md)
 - [Globe fill redraw optimization](globe-redraw.md)
 - [Globe fill and line subdivision](globe-subdivision.md)
+- [Globe tiles in view](globe-tiles-in-view.md)
 - [Projected path refinement](adaptive-edges.md)
 - [Empty cells in projected tile masks](empty-projection-cells.md)
 - [Projected fill pruning and edge reuse](projected-fill-pruning.md)

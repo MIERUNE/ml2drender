@@ -242,6 +242,41 @@ fn globe_cameras_share_buckets_inside_the_horizon() {
 }
 
 #[test]
+fn globe_tiles_are_those_in_view() {
+    let (mut kept, mut seen_tiles, mut all) = (0, 0, 0);
+    for center in [[13.4, 52.52], [178., -20.], [-100., 88.], [0., 0.], [40., -75.]] {
+        for (zoom, bearing) in [(0.4, 0.), (1.7, 200.), (2.6, 20.), (4.3, 0.), (6.8, 45.), (9.5, 100.)] {
+            let view =
+                View { center, zoom, bearing, width: 400, height: 300, tiled: false, ..View::tile(0, 0, 0, 512) };
+            let warp = crate::reproject::Warp::new_globe(&view, 1.).0;
+            let z = zoom as i32 + 1;
+            let n = 2f64.powi(z);
+            let mut seen = std::collections::BTreeSet::new();
+            for [x, y] in warp.pixel_world().filter(|p| p[0].is_finite()) {
+                let row = (y * n).floor().clamp(0., n - 1.);
+                seen.insert(((x * n).floor().rem_euclid(n) as i64, row as i64));
+            }
+            let shows = |x: i64, y: i64| {
+                let (x, y) = (x as f64, y as f64);
+                warp.globe_shows([x / n, y / n, (x + 1.) / n, (y + 1.) / n], 0.)
+            };
+            for &(x, y) in &seen {
+                assert!(shows(x, y), "{z}/{x}/{y} at {center:?}, {zoom}");
+                // The same in every copy of the world.
+                assert!(shows(x + n as i64, y) && shows(x - n as i64, y));
+            }
+            if z <= 6 {
+                let n = n as i64;
+                kept += (0..n * n).filter(|i| shows(i % n, i / n)).count();
+                seen_tiles += seen.len();
+                all += n * n;
+            }
+        }
+    }
+    assert!(kept < seen_tiles * 3 / 2 && kept * 4 < all as usize, "{kept} kept, {seen_tiles} seen of {all}");
+}
+
+#[test]
 fn globe_pattern_shares_a_fill_without_triangles() {
     // The color draws from the rings alone. The pattern above it reads the same bucket.
     let style = r##"{"version":8,"sprite":"/sheet","projection":{"type":"globe"},

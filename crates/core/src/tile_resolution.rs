@@ -250,6 +250,15 @@ impl Renderer {
                 })
             });
         }
+        // The box above is that of the visible ground on the Mercator map. On a globe it also holds tiles
+        // behind the horizon and beside the view, most of all around a pole.
+        if let Some(warp) = self.active_warp().filter(|w| w.is_globe()) {
+            let n = (1u64 << cover_z) as f64;
+            tiles.retain(|&(x, y, wrap)| {
+                let (x, y) = (wrap as f64 * n + x as f64, y as f64);
+                warp.globe_shows([x / n, y / n, (x + 1.0) / n, (y + 1.0) / n], 2.0 * t.pixel_ratio)
+            });
+        }
         let mut out = BTreeSet::new();
         for (x, y, wrap) in tiles {
             let id = TileId { z: cover_z as u8, x: x as u32, y: y as u32 };
