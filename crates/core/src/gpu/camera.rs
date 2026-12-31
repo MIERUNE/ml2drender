@@ -145,7 +145,7 @@ impl HeightField {
 
 /// Inverse of the camera rotation and perspective division. Also sent to
 /// the fragment shader so that a point query samples the same map position.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Drape(pub(crate) [f64; 4]);
 
 impl Drape {
@@ -508,7 +508,7 @@ fn grid_ray_agrees_with_projected_triangles() {
 
 // A query keeps the presented camera, including the subpixel pan offset,
 // even when a later frame reuses the same north-up vertex buffer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Tilt {
     center: [f64; 2],
     /// From units of the tile to device pixels from the middle of the screen: the turn times the size of

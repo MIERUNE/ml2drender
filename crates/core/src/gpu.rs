@@ -53,7 +53,20 @@ struct Ground {
 }
 
 // The same vertices back both the GPU upload and a frame's surface hits.
-pub(crate) type Surface = Arc<Vec<[u32; 4]>>;
+mod surface;
+pub(crate) use surface::{Surface, SurfaceRows};
+
+/// Ranges are valid only against the exact surface used to prepare the patch.
+pub(crate) struct SurfacePatch {
+    base: Weak<SurfaceRows>,
+    pub(crate) ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl SurfacePatch {
+    pub(crate) fn new(base: &Surface) -> Self {
+        Self { base: Arc::downgrade(base), ranges: Vec::new() }
+    }
+}
 
 // An extrusion instance occupies three rows. A triangle holds its three
 // vertices. A wall holds opposite corners A and D, then the height and
@@ -90,6 +103,7 @@ pub(crate) struct Meshes {
     /// And whether they darken the ground.
     buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
+    building_hits: HashMap<usize, render::BuildingHits>,
     /// By layer, the triangles of rasters, and the numbers of their paint.
     pictures: HashMap<usize, (u32, usize, Vec<[u32; 5]>)>,
     numbers: HashMap<usize, (u32, usize, Vec<[u32; 1]>)>,
@@ -102,7 +116,7 @@ enum Part {
     Grid(camera::GridView),
     Circles(Vec<[u32; 13]>),
     /// How the view shows them, unless they are already in pixels.
-    Buildings(Surface, Option<camera::Tilt>, Option<Ground>),
+    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, Option<SurfacePatch>),
     Background([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
     Sheets(Vec<render::Sheeted>),
@@ -153,7 +167,7 @@ impl Meshes {
 }
 
 enum Run {
-    Surface(Surface, Range<usize>),
+    Surface(Arc<Vec<[u32; 4]>>, Range<usize>),
     Words(Vec<u32>),
 }
 
@@ -181,7 +195,7 @@ impl Writer {
         self.payload.len() + self.run_bytes
     }
 
-    fn surface(&mut self, mesh: u32, rows: &Surface, run: Range<usize>) {
+    fn surface(&mut self, mesh: u32, rows: &Arc<Vec<[u32; 4]>>, run: Range<usize>) {
         let start = self.len();
         let offset = run.start * size_of::<[u32; 4]>();
         self.run(Run::Surface(Arc::clone(rows), run));
@@ -504,6 +518,7 @@ impl Renderer {
         };
         self.gpu.grid_changed = true;
         self.gpu.extrusions.clear();
+        self.gpu.building_hits.clear();
         Ok(())
     }
 
@@ -623,6 +638,7 @@ impl Renderer {
         let mut refused: HashMap<usize, &str> = HashMap::default();
         let mut effects = Vec::new();
         let mut extrusions = HashMap::default();
+        let mut building_hits = HashMap::default();
         let light = std::cell::OnceCell::new();
         let scene_light = || light.get_or_init(|| render::ExtrusionLight::new(self.style.light.as_deref(), &ctx));
         if pitch != 0. || meshes.grid.is_some() {
@@ -672,7 +688,10 @@ impl Renderer {
                     idx.terrain(&ground, drape);
                 }
                 if !ground.is_empty() {
-                    tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(Arc::new(ground), None, None)));
+                    tiles.push((
+                        (TERRAIN, render::dummy_tile()),
+                        Part::Buildings(Surface::new(ground.into()), None, None, None),
+                    ));
                 }
             }
         }
@@ -735,27 +754,32 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
-                            let (scenes, ao) = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                                render::gpu_extrusions(
-                                    layer,
-                                    &ctx,
-                                    tiles,
-                                    clip,
-                                    &camera,
-                                    scene_light(),
-                                    |tile| meshes.extrusions.get(&(layer.index, *tile)),
-                                    index.as_deref_mut(),
-                                )
-                            })?;
-                            for (tile, tilt, scene) in scenes {
+                            let (scenes, ao, picks) =
+                                self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                    render::gpu_extrusions(
+                                        layer,
+                                        &ctx,
+                                        tiles,
+                                        clip,
+                                        &camera,
+                                        scene_light(),
+                                        |tile| meshes.extrusions.remove(&(layer.index, *tile)),
+                                        meshes.building_hits.remove(&layer.index),
+                                        index.as_deref_mut(),
+                                    )
+                                })?;
+                            if let Some(picks) = picks {
+                                building_hits.insert(layer.index, picks);
+                            }
+                            for (tile, tilt, scene, [faces, mask]) in scenes {
                                 if !scene.rows.is_empty() {
                                     let view = (!camera.tiled).then_some(tilt);
-                                    let part = Part::Buildings(scene.rows.clone(), view, None);
+                                    let part = Part::Buildings(scene.rows.clone(), view, None, faces);
                                     tiles.push(((layer.index, tile), part));
                                 }
                                 if !scene.effects.is_empty() {
                                     let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
-                                    let part = Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground));
+                                    let part = Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), mask);
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
                                 if !camera.tiled {
@@ -893,6 +917,7 @@ impl Renderer {
             tiles.splice(first..first, effects);
         }
         meshes.extrusions = extrusions;
+        meshes.building_hits = building_hits;
         let inputs = index.as_mut().and_then(|index| {
             index.finish();
             self.defer_hits(index, (&self.transform, (w, h), false), frame, false)
@@ -1077,19 +1102,36 @@ impl Renderer {
                         "mark":0,"pieces":view.pieces(grid),"grid":view.uniforms()}));
                     continue;
                 }
-                Part::Buildings(rows, view, ground) => {
+                Part::Buildings(rows, view, ground, patch) => {
                     let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), ground.is_some());
                     let old = old_buildings.remove(&slot);
-                    let (id, cap) = match &old {
-                        Some((id, cap, prev)) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
-                        _ => write_vertices(
-                            &mut meshes.next,
-                            &mut creates,
-                            &mut drops,
-                            old.as_ref().map(|(id, cap, v)| (*id, *cap, v.as_slice())),
-                            &rows,
-                            |id, run| out.surface(id, &rows, run),
-                        ),
+                    let (id, cap) = match (&old, patch) {
+                        (Some((id, cap, prev)), _) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
+                        (Some((id, cap, prev)), Some(patch)) if patch.base.as_ptr() == Arc::as_ptr(prev) => {
+                            for range in patch.ranges {
+                                let new = rows.section(&range);
+                                for run in changed_records(prev.section(&range), new) {
+                                    out.words(*id, "vertex", (range.start + run.start) * 4, new[run].as_flattened());
+                                }
+                            }
+                            (*id, *cap)
+                        }
+                        _ => {
+                            let vertices = rows.packed();
+                            write_vertices(
+                                &mut meshes.next,
+                                &mut creates,
+                                &mut drops,
+                                old.as_ref().map(|(id, cap, v)| (*id, *cap, v.packed())),
+                                &vertices,
+                                |id, run| match &vertices {
+                                    std::borrow::Cow::Borrowed(_) => out.surface(id, &rows.base, run),
+                                    std::borrow::Cow::Owned(v) => {
+                                        out.words(id, "vertex", run.start * 4, v[run].as_flattened())
+                                    }
+                                },
+                            )
+                        }
                     };
                     let kind = match key.0 {
                         TERRAIN => "terrain",

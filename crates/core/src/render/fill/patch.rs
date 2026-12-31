@@ -8,7 +8,8 @@ use crate::render::{BucketPaths, Ctx, GeomType, Granularity, Layer, TileFeatures
 impl FillBucket {
     /// Read the stale features again. `None` if the bucket must be rebuilt: features joined or left
     /// it, one has another number of polygons, or replaced geometry takes up too much of it.
-    pub(super) fn patched(mut self, layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Self> {
+    pub(super) fn patched(mut self, layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Option<Self> {
+        let mut rounding = super::build::rounding(tf, meters);
         let loader = BucketPaths::loader(ctx, tf, Granularity::Fill);
         let mut rings = BucketPaths::default();
         #[cfg(feature = "gpu-prototype")]
@@ -29,7 +30,7 @@ impl FillBucket {
             #[cfg(feature = "gpu-prototype")]
             changed.push(group);
             let mut polygons = self.groups[group].1.clone();
-            rings.load_with_loader(tf, index, None, &loader);
+            rings.load_with_loader(tf, index, rounding.as_mut(), &loader);
             let mut fits = true;
             each_polygon(&rings, |polygon| match polygons.next() {
                 Some(p) => self.replace_polygon(p, &rings, polygon),

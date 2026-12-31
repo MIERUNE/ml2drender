@@ -297,6 +297,13 @@ struct DeltaBase {
     tombstones: HashSet<(RenderTile, usize)>,
 }
 
+impl DeltaBase {
+    fn key(&self, record: &Record) -> (usize, usize) {
+        let rank = self.tile_order.iter().position(|&tile| tile == record.tile).unwrap_or(usize::MAX);
+        (rank, record.index)
+    }
+}
+
 /// Immutable per-layer picking geometry in output device pixels, shared across frames
 /// when only other layers change on a fixed camera.
 pub(crate) struct LayerIndex {
@@ -339,6 +346,14 @@ impl LayerIndex {
             large: Vec::new(),
             delta: None,
         }
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn matches_layer(&self, layer: &Layer) -> bool {
+        self.style_layer == layer.index
+            && self.info.id == layer.id()
+            && self.info.source == layer.source().unwrap_or_default()
+            && self.info.source_layer.as_deref() == layer.source_layer()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -665,9 +680,14 @@ impl FeatureIndex {
                 })
                 .map_err(json_error)
             };
+            #[cfg(feature = "gpu-prototype")]
+            if layer.info.kind == "fill-extrusion" && bounds[0] == bounds[2] && bounds[1] == bounds[3] {
+                if let Some((_, src, id)) = nearest.filter(|&(i, _, _)| i == _i) {
+                    emit(src, id)?;
+                }
+                continue;
+            }
             if let Some(delta) = &layer.delta {
-                let rank = |tile: RenderTile| delta.tile_order.iter().position(|&t| t == tile).unwrap_or(usize::MAX);
-                let key = |r: &Record| (rank(r.tile), r.index);
                 let mut base_it = delta
                     .base
                     .candidates(bounds)
@@ -681,7 +701,7 @@ impl FeatureIndex {
                 loop {
                     match (base_it.peek().copied(), patch_it.peek().copied()) {
                         (Some(b), Some(p)) => {
-                            if key(&layer.records[p]) >= key(&delta.base.records[b]) {
+                            if delta.key(&layer.records[p]) >= delta.key(&delta.base.records[b]) {
                                 patch_it.next();
                                 emit(layer, p)?;
                             } else {
@@ -701,13 +721,6 @@ impl FeatureIndex {
                     }
                 }
             } else {
-                #[cfg(feature = "gpu-prototype")]
-                if layer.info.kind == "fill-extrusion" && bounds[0] == bounds[2] && bounds[1] == bounds[3] {
-                    if let Some((_, id)) = nearest.filter(|&(i, _)| i == _i) {
-                        emit(layer, id)?;
-                    }
-                    continue;
-                }
                 for id in layer.candidates(bounds).rev() {
                     emit(layer, id)?;
                 }

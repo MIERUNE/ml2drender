@@ -49,19 +49,20 @@ impl FeatureIndex {
 
     // Decide visibility before applying query filters. A hidden building never
     // becomes clickable just because the caller excludes the nearer layer.
-    pub(super) fn visible_building(&self, bounds: Bounds, ground: Option<f64>) -> Option<(usize, usize)> {
-        let (layer, id, z) = self
+    pub(super) fn visible_building(&self, bounds: Bounds, ground: Option<f64>) -> Option<(usize, &LayerIndex, usize)> {
+        let (layer, src, id, z) = self
             .layers
             .iter()
             .enumerate()
             .filter(|(_, l)| l.info.kind == "fill-extrusion")
-            .filter_map(|(i, l)| l.front_building(bounds).map(|(id, z)| (i, id, z)))
-            .min_by(|a, b| a.2.total_cmp(&b.2))?;
+            .filter_map(|(i, l)| l.front_building(bounds).map(|(src, id, z)| (i, src, id, z)))
+            .min_by(|a, b| a.3.total_cmp(&b.3))?;
         if ground.is_some_and(|d| d < z) {
             return None;
         }
-        Some((layer, id))
+        Some((layer, src, id))
     }
+
     pub(crate) fn extrusion(
         &mut self,
         surface: &Surface,
@@ -91,7 +92,7 @@ fn depth(tri: Triangle, x: f64, y: f64) -> Option<f64> {
 
 impl Building {
     fn triangles(&self) -> impl Iterator<Item = Triangle> {
-        triangles(&self.surface[self.range.clone()]).flat_map(|tri| {
+        triangles(self.surface.section(&self.range)).flat_map(|tri| {
             // At most two triangles survive clipping against the near plane.
             let mut pair = [tri, tri];
             let mut count = 0;
@@ -133,19 +134,31 @@ impl Building {
 }
 
 impl LayerIndex {
-    fn front_building(&self, bounds: Bounds) -> Option<(usize, f64)> {
-        self.candidates(bounds)
-            .filter_map(|id| {
-                let Shape::Building(building) = &self.shapes[self.records[id].shapes.start] else { return None };
-                // A grid cell can cover many small buildings. Reject their
-                // individual boxes before projecting any roof or wall.
+    fn front_building(&self, bounds: Bounds) -> Option<(&Self, usize, f64)> {
+        let live = self.candidates(bounds).map(|id| (self, id));
+        let base = self.delta.iter().flat_map(|delta| {
+            delta.base.candidates(bounds).filter_map(move |id| {
+                let record = &delta.base.records[id];
+                (!delta.tombstones.contains(&(record.tile, record.index))).then_some((delta.base.as_ref(), id))
+            })
+        });
+        live.chain(base)
+            .filter_map(|(src, id)| {
+                let Shape::Building(building) = &src.shapes[src.records[id].shapes.start] else { return None };
                 if !overlaps(building.bounds, bounds) {
                     return None;
                 }
                 let z =
                     building.triangles().filter_map(|tri| depth(tri, bounds[0], bounds[1])).min_by(f64::total_cmp)?;
-                Some((id, z))
+                Some((src, id, z))
             })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
+            // Equal-depth fragments keep the first building in the original draw order.
+            .min_by(|a, b| {
+                a.2.total_cmp(&b.2).then_with(|| {
+                    self.delta.as_ref().map_or(std::cmp::Ordering::Equal, |delta| {
+                        delta.key(&a.0.records[a.1]).cmp(&delta.key(&b.0.records[b.1]))
+                    })
+                })
+            })
     }
 }

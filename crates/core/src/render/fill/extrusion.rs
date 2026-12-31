@@ -9,11 +9,13 @@ use lighting::Effects;
 pub(crate) use lighting::ExtrusionLight;
 
 use crate::gpu::{
-    Surface, WALL_TAG,
+    Surface, SurfacePatch, WALL_TAG,
     camera::{Camera, Tilt, tile_meter},
     extrusion_triangles,
 };
-use crate::render::changes::Revision;
+use crate::query::LayerIndex;
+use crate::render::changes::{Changes, Revision};
+use std::{ops::Range, sync::Arc};
 type Vertex = [f64; 3];
 
 // Clip one triangle in tile x/y and metres above ground, before projection. Only the original ring edges become walls, never the cut edges.
@@ -64,9 +66,93 @@ fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
     n.map(|k| k * n[2].signum() / len)
 }
 
-// Keep the last visible mesh per layer and tile. Re-evaluating the small set of
-// style values avoids guessing which expressions depend on state or zoom.
-#[derive(PartialEq)]
+// A tile revision fixes the feature inputs. Host state and paint transitions
+// can change on every frame, including frames on an unchanged camera.
+fn reusable_styles(old: &ex::style::Layer, layer: &Layer) -> bool {
+    use ex::analysis::Dependencies as D;
+    let same = |a: &ex::PropertyValue, b: &ex::PropertyValue| {
+        let fixed = D::FEATURE_PROPERTIES | D::FEATURE_ID | D::GEOMETRY_TYPE | D::GEOMETRY | D::ZOOM;
+        fixed.contains(a.dependencies())
+            && (std::ptr::eq(a, b)
+                || a.as_literal().zip(b.as_literal()).is_some_and(|(x, y)| x.cache_eq(y))
+                || a.as_expression().zip(b.as_expression()).is_some_and(|(x, y)| std::ptr::eq(x, y)))
+    };
+    [
+        Paint::FillExtrusionOpacity,
+        Paint::FillExtrusionHeight,
+        Paint::FillExtrusionBase,
+        Paint::FillExtrusionColor,
+        Paint::FillExtrusionRoofColor,
+        Paint::FillExtrusionRoofHeight,
+    ]
+    .into_iter()
+    .all(|k| {
+        old.paint_properties().is_set(k) == layer.paint_properties().is_set(k) && same(old.paint(k), layer.paint(k))
+    }) && [
+        Layout::FillExtrusionRoofShape,
+        Layout::FillExtrusionRoofDirection,
+        Layout::FillExtrusionRoundedCornerDistance,
+    ]
+    .into_iter()
+    .all(|k| {
+        old.layout_properties().is_set(k) == layer.layout_properties().is_set(k) && same(old.layout(k), layer.layout(k))
+    })
+}
+
+#[derive(Clone, Default)]
+struct Styles {
+    rows: Rc<Vec<Style>>,
+    flat: usize,
+}
+
+impl Styles {
+    fn new(rows: Vec<Style>) -> Self {
+        Self { flat: rows.iter().filter(|s| s.shape == RoofShape::Flat).count(), rows: Rc::new(rows) }
+    }
+
+    fn evaluate(count: usize, changed: Option<(Self, &[usize])>, evaluate: impl Fn(usize) -> Option<Style>) -> Self {
+        let Some((mut old, groups)) = changed else {
+            return Self::new((0..count).filter_map(evaluate).collect());
+        };
+        if groups.is_empty() {
+            return old;
+        }
+        // Keep the flat count so we needn't scan for the last rounded roof.
+        // Groups are sorted. If some become hidden or visible, merge once
+        // instead of shifting all later rows for each insertion or removal.
+        let rows = Rc::make_mut(&mut old.rows);
+        let mut merged = None;
+        let mut start = 0;
+        for &group in groups {
+            let slot = rows.partition_point(|s| s.group < group);
+            let visible = rows.get(slot).is_some_and(|s| s.group == group);
+            let next = evaluate(group);
+            old.flat -= usize::from(visible && rows[slot].shape == RoofShape::Flat);
+            old.flat += usize::from(next.as_ref().is_some_and(|s| s.shape == RoofShape::Flat));
+            if visible != next.is_some() {
+                let dst = merged.get_or_insert_with(|| Vec::with_capacity(count));
+                dst.extend_from_slice(&rows[start..slot]);
+                dst.extend(next);
+                start = slot + usize::from(visible);
+            } else if let Some(style) = next {
+                rows[slot] = style;
+            }
+        }
+        if let Some(mut merged) = merged {
+            merged.extend_from_slice(&rows[start..]);
+            *rows = merged;
+        }
+        old
+    }
+}
+
+impl PartialEq for Styles {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.rows, &other.rows) || self.rows == other.rows
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Style {
     group: usize,
     height: f64,
@@ -79,15 +165,15 @@ struct Style {
     rise: Option<f64>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct TileInput {
     tile: RenderTile,
     revision: Revision,
     rounded: Option<Revision>,
-    styles: Vec<Style>,
+    styles: Styles,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Inputs {
     light: ExtrusionLight,
     gradient: bool,
@@ -97,31 +183,54 @@ struct Inputs {
     tile: TileInput,
 }
 
+#[derive(Clone)]
 struct Pick {
     feature: usize,
-    range: std::ops::Range<usize>,
+    range: Range<usize>,
+    shadows: Range<usize>,
+    contacts: Range<usize>,
     extent: [[f32; 3]; 2],
 }
 
 pub(crate) struct ExtrusionMesh {
     inputs: Inputs,
+    evaluated: Option<(ex::style::Layer, f64)>,
     picks: Vec<Pick>,
     pub(crate) rows: Surface,
     pub(crate) effects: Surface,
     pub(crate) contacts: usize,
 }
 
+#[cfg(test)]
+impl ExtrusionMesh {
+    pub(crate) fn metadata_buffers(&self) -> [*const (); 2] {
+        [self.picks.as_ptr().cast(), self.inputs.tile.styles.rows.as_ptr().cast()]
+    }
+}
+
+type TileMesh = (RenderTile, Tilt, Rc<ExtrusionMesh>, [Option<SurfacePatch>; 2]);
+
+// A mesh belongs to a tile. Depth ties and the order of returned features
+// span tiles, so the projected index still belongs to the whole layer.
+pub(crate) struct BuildingHits {
+    views: Vec<(RenderTile, Tilt)>,
+    bounds: [usize; 4],
+    layer: Arc<LayerIndex>,
+    changed: Vec<(usize, usize)>,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gpu_extrusions<'p>(
+pub(crate) fn gpu_extrusions(
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
     bounds: [usize; 4],
     camera: &Camera,
     light: &ExtrusionLight,
-    previous: impl Fn(&RenderTile) -> Option<&'p Rc<ExtrusionMesh>>,
-    mut index: Option<&mut FeatureIndex>,
-) -> Result<(Vec<(RenderTile, Tilt, Rc<ExtrusionMesh>)>, [f64; 2]), Error> {
+    mut previous: impl FnMut(&RenderTile) -> Option<Rc<ExtrusionMesh>>,
+    saved: Option<BuildingHits>,
+    index: Option<&mut FeatureIndex>,
+) -> Result<(Vec<TileMesh>, [f64; 2], Option<BuildingHits>), Error> {
     let t = ctx.transform;
     let unsupported = |what: &str| Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id()));
     if t.identity {
@@ -148,19 +257,37 @@ pub(crate) fn gpu_extrusions<'p>(
     let contacts = ground_ao > 0. && ground_radius > 0.;
     let mut shaper = super::gpu::Shaper::default();
     let mut scenes = Vec::with_capacity(tiles.len());
-    if let Some(idx) = &mut index {
-        idx.begin_layer(layer, bounds);
-    }
-    for tf in tiles {
-        let mut styles = Vec::new();
-        // A layer can mix pitched and flat roofs. Both buckets have identical
-        // feature ordering, but each has its own polygon and triangle ranges.
+    let mut buckets = Vec::with_capacity(tiles.len());
+    let mut changed = Vec::new();
+    let mut stable = !camera.tiled;
+    let settled = !ctx.has_paint_transition(layer.index);
+    for (i, tf) in tiles.iter().enumerate() {
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
-        let mut rounded = None;
-        for (group, (f, _)) in bucket.groups.iter().enumerate() {
+        let mut old = previous(&tf.tile).filter(|_| !camera.tiled);
+        let dirty = old.as_ref().and_then(|mesh| {
+            let (spec, zoom) = mesh.evaluated.as_ref()?;
+            if !settled || *zoom != t.zoom || !reusable_styles(spec, layer) {
+                return None;
+            }
+            changes(&bucket, mesh.inputs.tile.revision)
+        });
+        let prior = old.as_mut().zip(dirty.as_ref()).map(|(old, groups)| {
+            // A changed revision precludes whole-mesh reuse. Only take the
+            // exclusive tables: presented frames keep their surfaces intact.
+            let styles = if !groups.is_empty()
+                && let Some(mesh) = Rc::get_mut(old)
+            {
+                std::mem::take(&mut mesh.inputs.tile.styles)
+            } else {
+                old.inputs.tile.styles.clone()
+            };
+            (styles, groups.as_slice())
+        });
+        let styles = Styles::evaluate(bucket.groups.len(), prior, |group| {
+            let (f, _) = &bucket.groups[group];
             let feature = &bucket.features[*f];
             if feature.ty != GeomType::Polygon {
-                continue;
+                return None;
             }
             let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
             let layout = |key| ctx.layout(layer, key, Some(feature), &tf.tile);
@@ -168,15 +295,12 @@ pub(crate) fn gpu_extrusions<'p>(
             let base = num(&paint(Paint::FillExtrusionBase)).clamp(0., height);
             let opacity = num(&paint(Paint::FillExtrusionOpacity)).clamp(0., 1.);
             if !height.is_finite() || opacity == 0. {
-                continue;
+                return None;
             }
             let shape = layout(Layout::FillExtrusionRoofShape);
             let shape = RoofShape::parse(shape.as_str());
             let direction = has_dir.then(|| num(&layout(Layout::FillExtrusionRoofDirection)));
             let rise = has_rise.then(|| num(&paint(Paint::FillExtrusionRoofHeight)).max(0.));
-            if shape == RoofShape::Flat && rounding.is_some() {
-                rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
-            }
             let alpha = opacity as f32;
             let tint = |paint: &ex::Value| {
                 let [r, g, b, a] = super::super::color(paint, 1.);
@@ -184,11 +308,10 @@ pub(crate) fn gpu_extrusions<'p>(
             };
             let wall = tint(&paint(Paint::FillExtrusionColor));
             let roof = if roof_color { tint(&paint(Paint::FillExtrusionRoofColor)) } else { wall };
-            styles.push(Style { group, height, base, opacity, wall, roof, shape, direction, rise });
-        }
-        if styles.is_empty() {
-            continue;
-        }
+            Some(Style { group, height, base, opacity, wall, roof, shape, direction, rise })
+        });
+        let rounded =
+            rounding.filter(|_| styles.flat > 0).map(|radius| fill_bucket_for_tile(layer, ctx, tf, Some(radius)));
         let tile = TileInput {
             tile: tf.tile,
             revision: bucket.edits.log.now(),
@@ -197,28 +320,174 @@ pub(crate) fn gpu_extrusions<'p>(
         };
         let inputs = Inputs { light, gradient, wall_ao, wall_radius, contacts, tile };
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
-        let mesh = match previous(&tf.tile) {
-            Some(old) if !camera.tiled && old.inputs == inputs => Rc::clone(old),
-            _ => {
-                let to_world = ctx.tile_to_world(&tf.tile);
+        let tilt = camera.tilt(&tf.tile, translate);
+        let mut patches = [None, None];
+        let mesh = if let Some(old) = old.as_ref().filter(|old| old.inputs == inputs) {
+            Rc::clone(old)
+        } else {
+            let to_world = ctx.tile_to_world(&tf.tile);
+            let mut build = |inputs| {
                 let world = |p| {
                     let [x, y] = to_world(p);
                     [x + translate[0], y + translate[1]]
                 };
-                Rc::new(build_mesh(inputs, (&bucket, rounded.as_ref()), camera, world, &mut shaper))
-            }
+                build_mesh(inputs, (&bucket, rounded.as_ref()), camera, world, &mut shaper)
+            };
+            let mut mesh = if let Some(old) = &mut old
+                && let Some(groups) = dirty
+                && let Some((mesh, updates, slots)) = patch_mesh(old, &inputs, rounded.as_deref(), groups, &mut build)
+            {
+                changed.extend(slots.into_iter().map(|slot| (i, slot)));
+                patches = updates.map(Some);
+                mesh
+            } else {
+                stable = false;
+                build(inputs)
+            };
+            mesh.evaluated = settled.then(|| (layer.spec.clone(), t.zoom));
+            Rc::new(mesh)
         };
-        let tilt = camera.tilt(&tf.tile, translate);
-        if let Some(idx) = &mut index {
-            for pick in &mesh.picks {
-                let tilt = (!camera.tiled).then_some(tilt);
-                idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, tilt);
-                idx.finish_feature(tf, &bucket.features[pick.feature]);
+        scenes.push((tf.tile, tilt, mesh, patches));
+        buckets.push(bucket);
+    }
+
+    let hits = index.map(|idx| {
+        let views: Vec<_> = scenes.iter().map(|(tile, tilt, ..)| (*tile, *tilt)).collect();
+        let mut saved =
+            saved.filter(|s| stable && s.bounds == bounds && s.views == views && s.layer.matches_layer(layer));
+        if changed.is_empty()
+            && let Some(saved) = saved.take()
+        {
+            idx.set_clip(bounds);
+            idx.push_layer(Arc::clone(&saved.layer));
+            return saved;
+        }
+        let base = saved.and_then(|saved| {
+            changed.extend(saved.changed);
+            changed.sort_unstable();
+            changed.dedup();
+            if changed.len() > crate::retained::MAX_QUERY_DELTA {
+                return None;
+            }
+            let order = tiles.iter().map(|tf| tf.tile).collect::<Vec<_>>();
+            let (base, _) = saved.layer.delta_base(&order)?;
+            Some((base, order))
+        });
+        let add = |idx: &mut FeatureIndex, i: usize, pick: &Pick| {
+            if pick.range.is_empty() {
+                return;
+            }
+            let (_, tilt, mesh, _) = &scenes[i];
+            idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, (!camera.tiled).then_some(*tilt));
+            idx.finish_feature(&tiles[i], &buckets[i].features[pick.feature]);
+        };
+        if let Some((base, order)) = base {
+            let replaced = changed
+                .iter()
+                .map(|&(i, slot)| {
+                    let p = &scenes[i].2.picks[slot];
+                    (tiles[i].tile, buckets[i].features[p.feature].index)
+                })
+                .collect();
+            idx.begin_delta_layer(layer, bounds, base, order, replaced);
+            for &(i, slot) in &changed {
+                add(idx, i, &scenes[i].2.picks[slot]);
+            }
+        } else {
+            changed.clear();
+            idx.begin_layer(layer, bounds);
+            for (i, (_, _, mesh, _)) in scenes.iter().enumerate() {
+                for p in &mesh.picks {
+                    add(idx, i, p);
+                }
             }
         }
-        scenes.push((tf.tile, tilt, mesh));
+        BuildingHits { views, bounds, layer: idx.finish_layer().unwrap(), changed }
+    });
+    Ok((scenes, [ground_ao, ground_radius], hits))
+}
+
+fn changes(bucket: &FillBucket, revision: Revision) -> Option<Vec<usize>> {
+    match bucket.edits.log.since(revision) {
+        Changes::Rebuilt => None,
+        Changes::Updated(groups) => Some(groups),
+        Changes::Unchanged => Some(Vec::new()),
     }
-    Ok((scenes, [ground_ao, ground_radius]))
+}
+
+// Each visible style owns one slot, including buffered copies clipped to
+// zero rows. Check every stream before modifying any old table.
+fn patch_mesh(
+    old: &mut Rc<ExtrusionMesh>,
+    inputs: &Inputs,
+    rounded: Option<&FillBucket>,
+    mut dirty: Vec<usize>,
+    build: &mut impl FnMut(Inputs) -> ExtrusionMesh,
+) -> Option<(ExtrusionMesh, [SurfacePatch; 2], Vec<usize>)> {
+    let prior = &old.inputs;
+    if prior.light != inputs.light
+        || prior.gradient != inputs.gradient
+        || prior.wall_ao != inputs.wall_ao
+        || prior.wall_radius != inputs.wall_radius
+        || prior.contacts != inputs.contacts
+        || old.picks.len() != inputs.tile.styles.rows.len()
+    {
+        return None;
+    }
+    match (prior.tile.rounded, rounded) {
+        (None, None) => {}
+        (Some(revision), Some(b)) => {
+            dirty.extend(changes(b, revision)?);
+            dirty.sort_unstable();
+            dirty.dedup();
+        }
+        _ => return None,
+    }
+    if dirty.is_empty() || dirty.len() > old.picks.len() {
+        return None;
+    }
+    let styles = &inputs.tile.styles.rows;
+    let slots = dirty
+        .into_iter()
+        .map(|group| styles.binary_search_by_key(&group, |s| s.group).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let mut subset = inputs.clone();
+    subset.tile.styles = Styles::new(slots.iter().map(|&slot| styles[slot]).collect());
+    let mut part = build(subset);
+    for (&slot, p) in slots.iter().zip(&part.picks) {
+        let prev = &old.picks[slot];
+        if prev.feature != p.feature
+            || prev.range.len() != p.range.len()
+            || prev.shadows.len() != p.shadows.len()
+            || prev.contacts.len() != p.contacts.len()
+        {
+            return None;
+        }
+    }
+    let mut picks = match Rc::get_mut(old) {
+        Some(mesh) => std::mem::take(&mut mesh.picks),
+        None => old.picks.clone(),
+    };
+    let mut rows = old.rows.as_ref().clone();
+    let mut effects = old.effects.as_ref().clone();
+    let mut faces = SurfacePatch::new(&old.rows);
+    let mut mask = SurfacePatch::new(&old.effects);
+    for (&slot, p) in slots.iter().zip(part.picks) {
+        let dest = &mut picks[slot];
+        dest.extent = p.extent;
+        rows.replace(&dest.range, part.rows.section(&p.range));
+        faces.ranges.push(dest.range.clone());
+        for (to, from) in [(&dest.shadows, p.shadows), (&dest.contacts, p.contacts)] {
+            effects.replace(to, part.effects.section(&from));
+            mask.ranges.push(to.clone());
+        }
+    }
+    part.inputs = inputs.clone();
+    part.picks = picks;
+    part.rows = rows.finish();
+    part.effects = effects.finish();
+    part.contacts = old.contacts;
+    Some((part, [faces, mask], slots))
 }
 
 // Fold only losslessly representable quads. The tile clipper can turn a
@@ -246,11 +515,13 @@ fn build_mesh(
     let mut effects = Effects::default();
     let mut rows = Vec::new();
     let mut picks = Vec::new();
-    for &Style { group, height, base, opacity, wall, roof, shape, direction, rise } in &inputs.tile.styles {
+    for &Style { group, height, base, opacity, wall, roof, shape, direction, rise } in inputs.tile.styles.rows.iter() {
         let bucket = if shape == RoofShape::Flat { rounded.unwrap_or(bucket) } else { bucket };
         let (f, polys) = &bucket.groups[group];
         let alpha = opacity as f32;
         let start = rows.len();
+        let shadow_start = effects.shadows.len();
+        let contact_start = effects.contacts.len();
         for polygon in &bucket.polygons[polys.clone()] {
             // Buffered copies in adjacent tiles have no surface here. In
             // particular, do not upload their contact bands a second time.
@@ -384,18 +655,27 @@ fn build_mesh(
                 }
             }
         }
-        if start != rows.len() {
-            let mut lo = [f32::INFINITY; 3];
-            let mut hi = [f32::NEG_INFINITY; 3];
-            for v in extrusion_triangles(&rows[start..]).flatten() {
-                for i in 0..3 {
-                    let a = f32::from_bits(v[i]);
-                    lo[i] = lo[i].min(a);
-                    hi[i] = hi[i].max(a);
-                }
+        // Even a clipped group has a slot, so the next edit can check its ranges.
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for v in extrusion_triangles(&rows[start..]).flatten() {
+            for i in 0..3 {
+                let a = f32::from_bits(v[i]);
+                lo[i] = lo[i].min(a);
+                hi[i] = hi[i].max(a);
             }
-            picks.push(Pick { feature: *f, range: start..rows.len(), extent: [lo, hi] });
         }
+        picks.push(Pick {
+            feature: *f,
+            range: start..rows.len(),
+            extent: [lo, hi],
+            shadows: shadow_start..effects.shadows.len(),
+            contacts: contact_start..effects.contacts.len(),
+        });
+    }
+    for pick in &mut picks {
+        pick.contacts.start += effects.shadows.len();
+        pick.contacts.end += effects.shadows.len();
     }
     let contacts = effects.contacts.len() / 2;
     let mut mask = effects.shadows;
@@ -407,5 +687,12 @@ fn build_mesh(
     // They stay for as long as the tile shows, so keep no room to grow.
     rows.shrink_to_fit();
     mask.shrink_to_fit();
-    ExtrusionMesh { inputs, picks, rows: Surface::new(rows), effects: Surface::new(mask), contacts }
+    ExtrusionMesh {
+        inputs,
+        evaluated: None,
+        picks,
+        rows: Surface::new(rows.into()),
+        effects: Surface::new(mask.into()),
+        contacts,
+    }
 }

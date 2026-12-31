@@ -13,7 +13,7 @@ mod direct;
 pub mod extrusion;
 mod fill;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use fill::{ExtrusionLight, ExtrusionMesh, gpu_extrusions, gpu_fills};
+pub(crate) use fill::{BuildingHits, ExtrusionLight, ExtrusionMesh, gpu_extrusions, gpu_fills};
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
 pub mod heatmap;

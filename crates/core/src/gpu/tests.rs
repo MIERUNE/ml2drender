@@ -1770,6 +1770,80 @@ fn shadows(gpu: &Gpu) -> Vec<[f64; 2]> {
 }
 
 #[test]
+fn sparse_building_edits_match_fresh_buffers_and_picking() {
+    let layer = json!({"id":"blocks","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":12,
+                  "fill-extrusion-roof-shape":["coalesce",["get","profile"],"flat"]},
+        "paint":{"fill-extrusion-height":["coalesce",["get","height"],100],
+                 "fill-extrusion-color":["case",["==",["get","kind"],1],"#480","#abc"],
+                 "fill-extrusion-ambient-occlusion-ground-radius":12,
+                 "fill-extrusion-ambient-occlusion-ground-intensity":0.6}});
+    let mut scene = Scene::with(vec![layer]).defer();
+    let update = |scene: &mut Scene, id: usize, height: usize, profile: &str| {
+        let mut f = scene.features[id].clone();
+        f["properties"] = json!({"height":height,"profile":profile,"kind":height % 3});
+        scene.edit(f);
+    };
+    // Change distant records together, including the first and last. Neither
+    // the offsets of the walls nor the geometry of old query frames may move.
+    for id in [399, 0, 217] {
+        update(&mut scene, id, 130, "flat");
+    }
+    let bytes = scene.show();
+    assert!(bytes > 0 && bytes < scene.r.gpu.extrusions.values().map(|m| m.rows.len()).sum::<usize>() * 16 / 2);
+    // Changing roof topology or removing the walls requires repacking.
+    for (height, profile) in [(0, "flat"), (120, "gabled"), (117, "gabled"), (160, "flat"), (140, "flat")] {
+        update(&mut scene, 217, height, profile);
+        assert!(scene.show() > 0);
+    }
+    while scene.later.as_ref().is_some_and(|held| !held.is_empty()) {
+        scene.ask_first();
+    }
+}
+
+#[test]
+fn building_delta_picks_respect_occlusion_ties_and_old_frames() {
+    let layers = [json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":["coalesce",["get","height"],10]}})];
+    let mut features = parcels();
+    for (id, f) in features[..2].iter_mut().enumerate() {
+        *f = regular(id, view().center, 0.003, 4);
+        f["properties"]["height"] = json!(500);
+    }
+    let mut r = renderer(&features, &layers, view());
+    r.enable_feature_queries();
+    r.update_geojson("s", &features[..1], &[]).unwrap();
+    r.gpu_frame().unwrap();
+    let initial = r.take_feature_index().unwrap();
+    let buffers = building(&r).metadata_buffers();
+    let base = std::sync::Arc::as_ptr(initial.test_layer("houses").unwrap());
+    let point = r#"{"bounds":[256,256,256,256]}"#;
+    let rectangle = r#"{"bounds":[245,245,270,270]}"#;
+    let mut held = Vec::new();
+    // A tie with the unmodified first building must still prefer that building.
+    for (id, h) in [(1, 600), (1, 500), (0, 300), (1, 200), (0, 500)] {
+        features[id]["properties"]["height"] = json!(h);
+        r.update_geojson("s", &features[id..=id], &[]).unwrap();
+        r.gpu_frame().unwrap();
+        let index = r.take_feature_index().unwrap();
+        assert_eq!(buffers, building(&r).metadata_buffers());
+        assert_eq!(index.test_layer("houses").unwrap().delta_base_ptr(), Some(base));
+        let mut fresh = renderer(&features, &layers, view());
+        fresh.enable_feature_queries();
+        fresh.gpu_frame().unwrap();
+        held.push((index, fresh.take_feature_index().unwrap()));
+    }
+    r.gpu_frame_at_pitch(35.).unwrap();
+    assert!(r.take_feature_index().unwrap().test_layer("houses").unwrap().delta_base_ptr().is_none());
+    assert_ne!(initial.query_json(point).unwrap(), "[]");
+    for (snapshot, fresh) in held {
+        for q in [point, rectangle] {
+            assert_eq!(snapshot.query_json(q).unwrap(), fresh.query_json(q).unwrap());
+        }
+    }
+}
+
+#[test]
 fn extrusion_depth_tracks_height_edits_and_frame_queries() {
     let buildings = json!({"id":"houses","source":"s","type":"fill-extrusion",
         "paint":{"fill-extrusion-height":["get","height"],"fill-extrusion-opacity":0.5,"fill-extrusion-base":["get","base"],
@@ -2123,7 +2197,8 @@ fn one_instance_per_wall_preserves_the_projection_and_pick_triangles() {
     r.enable_feature_queries();
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame().unwrap());
-    let surface = &building(&r).rows;
+    let mesh = building(&r);
+    let surface = &*mesh.rows.packed();
     let instances = surface.as_chunks::<3>().0;
     let walls: Vec<_> = instances.iter().filter(|r| r[2][0] == WALL_TAG).collect();
     assert_eq!(walls.len(), 4);
@@ -2230,6 +2305,59 @@ fn buildings_send_only_new_tiles_when_the_view_moves_or_zooms() {
         assert_eq!(check(View { zoom: 12.4, bearing: 20., ..moved(0.003, 0.004) }, 40.), plane);
         let entered = check(moved(0.05, 0.), 0.);
         assert!((1..whole / 3).contains(&entered), "{shape}: {entered} of {whole}");
+    }
+}
+
+#[test]
+fn building_patches_across_four_tiles() {
+    let center = [360. / 4096., 0.];
+    let view = View { center, zoom: 16.6, pixel_ratio: 2., ..view() };
+    let unit = 360. / (512. * 131072.);
+    let mut features: Vec<_> = (0..1024)
+        .map(|i| {
+            let x = (i % 32) as f64 * 16. - 256.;
+            let y = (i / 32) as f64 * 16. - 256.;
+            let point = |dx: f64, dy: f64| [center[0] + (x + dx) * unit, -(y + dy) * unit];
+            let mut f = parcel(i, &[point(0., 0.), point(11., 0.), point(11., 10.), point(0., 10.)]);
+            f["properties"] = json!({"meters":6+i%38, "profile":"flat"});
+            f
+        })
+        .collect();
+    let layer = json!({"id":"blocks","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":2,"fill-extrusion-roof-shape":["get","profile"]},
+        "paint":{"fill-extrusion-height":["get","meters"],
+                 "fill-extrusion-ambient-occlusion-ground-radius":12,
+                 "fill-extrusion-ambient-occlusion-ground-intensity":0.6}});
+    let open = |features: &[J]| {
+        let mut style: J = serde_json::from_str(&document(features, std::slice::from_ref(&layer))).unwrap();
+        style["light"] = json!({"shadow-intensity":0.6});
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.enable_feature_queries();
+        r
+    };
+    let mut r = open(&features);
+    let mut gpu = Gpu::default();
+    // Include buffered features that clip to zero rows, a corner crossing
+    // and a topology change that has to repack the affected tiles.
+    for (id, h) in [(8, 105), (8, 96), (528, 91), (8, 90), (528, 0), (528, 75)] {
+        features[id]["properties"]["meters"] = json!(h);
+        r.update_geojson("s", &features[id..=id], &[]).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let index = r.take_feature_index().unwrap();
+        if matches!(h, 96 | 91 | 90) {
+            assert!(index.test_layer("blocks").unwrap().delta_base_ptr().is_some());
+        }
+        let mut fresh = open(&features);
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.scene() == expected.scene());
+        let reference = fresh.take_feature_index().unwrap();
+        for x in (4..512).step_by(16) {
+            for y in (4..512).step_by(16) {
+                let q = format!(r#"{{"bounds":[{x},{y},{x},{y}]}}"#);
+                assert_eq!(index.query_json(&q).unwrap(), reference.query_json(&q).unwrap());
+            }
+        }
     }
 }
 

@@ -647,7 +647,7 @@ impl TileFeatures<'_> {
         b
     }
 
-    fn store_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
+    pub(super) fn store_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
         let b = Rc::new(value);
         let Some(cache) = self.buckets else {
             #[cfg(test)]
