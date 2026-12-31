@@ -351,22 +351,22 @@ impl GeoJsonIndex {
 
     fn from_features(features: Vec<GFeature>, mut options: Options) -> GeoJsonIndex {
         let mut features = wrap(features, &options);
-        // Clustering only takes the points; other geometries are dropped. Only the positions inside
-        // the world: `getTile` looks across the antimeridian by itself, so a world copy would be
-        // counted twice (geojson-vt `isClustered`).
         let cluster = options.cluster.take().map(|o| {
+            // geojson-vt's `isClustered`. The identity square includes all four edges.
+            // Mercator keeps one copy per point since `getTile` wraps at the antimeridian.
+            let is_clustered = |x, y| {
+                if o.identity { (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) } else { (0.0..1.0).contains(&x) }
+            };
             // The cluster index serves all future tiles, including unclustered leaves.
             let mut points = Vec::new();
             for f in std::mem::take(&mut features).into_iter().flatten() {
                 match f.geom {
-                    Geom::Point([x, y]) => {
-                        if (0.0..1.0).contains(&x) {
-                            points.push(crate::supercluster::Point { id: f.id, xy: [x, y], props: f.props });
-                        }
+                    Geom::Point([x, y]) if is_clustered(x, y) => {
+                        points.push(crate::supercluster::Point { id: f.id, xy: [x, y], props: f.props });
                     }
                     Geom::Points(ps) => {
                         for [x, y, _] in ps {
-                            if (0.0..1.0).contains(&x) {
+                            if is_clustered(x, y) {
                                 points.push(crate::supercluster::Point {
                                     id: f.id.clone(),
                                     xy: [x, y],
