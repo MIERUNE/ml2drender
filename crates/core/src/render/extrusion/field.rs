@@ -467,76 +467,76 @@ fn build(
         Vec::new()
     };
 
+    let cells = width * (y1 - y0) as usize;
     let mut out = Strip {
         y0,
         y1,
         width,
-        solid: Vec::with_capacity(width * (y1 - y0) as usize),
-        dark: Vec::with_capacity(width * (y1 - y0) as usize),
-        band: Vec::new(),
-        ground: Vec::with_capacity(width * (y1 - y0) as usize),
+        solid: vec![0; cells],
+        dark: vec![0; cells],
+        band: if columns.is_some() { vec![[0; 2]; cells] } else { Vec::new() },
+        ground: vec![[0; 2]; cells],
         causes: Vec::new(),
     };
     let drop = field.drop;
+    // Through i32, which vector instructions convert to. The last cast wraps, so clamp before it.
     let steps = 1. / field.step;
-    let pack = |v: f32| (v * steps) as i16;
-    let shadow = |v: f32| (((v - 0.05) / drop).clamp(0., 1.) * 255. + 0.5) as u8;
+    let pack = |v: f32| ((v * steps) as i32).clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+    let byte = |v: f32| (v * 255. + 0.5) as i32 as u8;
+    let shadow = |v: f32| byte(((v - 0.05) / drop).clamp(0., 1.));
     let mut dark = vec![LIT; w];
     let mut band = if columns.is_some() { vec![[LIT; 2]; w] } else { Vec::new() };
-    // The rows of ground shadow above, at and below the one that is stored.
-    let mut ground: [Vec<u8>; 3] = std::array::from_fn(|_| vec![0; w]);
+    let mut raised = vec![None; band.len()];
+    // The rows above, at and below the one whose ground is stored.
+    let mut around_row: [Ground; 3] = std::array::from_fn(|_| Ground::new(w));
+    let mut edges = vec![0; width];
     for y in 0..h {
         let row = &mut solid[y * w..(y + 1) * w];
-        let mut raised = Vec::new();
         if let Some(columns) = &columns {
-            raised = row.iter_mut().enumerate().map(|(x, top)| split(columns, y * w + x, top)).collect();
+            for (x, (raised, top)) in raised.iter_mut().zip(row.iter_mut()).enumerate() {
+                *raised = split(columns, y * w + x, top);
+            }
         }
+        let row = &*row;
+        let below = &mut around_row[2];
         if casts {
-            for (g, &d) in ground[2].iter_mut().zip(&dark) {
+            for (g, &d) in below.shadow.iter_mut().zip(&dark) {
                 *g = shadow(d);
             }
-            for (g, &[low, high]) in ground[2].iter_mut().zip(&band) {
+            for (g, &[low, high]) in below.shadow.iter_mut().zip(&band) {
                 *g = (*g).max(shadow(high.min(drop - low + 0.05)));
             }
         }
-        let stored = y >= before && y < h - side;
-        if stored {
-            out.solid.extend(row[side..side + width].iter().map(|&v| pack(v)));
-            out.dark.extend(dark[side..side + width].iter().map(|&v| pack(v)));
-            out.band.extend(band.iter().skip(side).take(width).map(|v| v.map(pack)));
+        for (open, &top) in below.open.iter_mut().zip(row) {
+            *open = u8::from(top <= 0.);
+        }
+        if !ambient.is_empty() && (around.y0..around.y1).contains(&y) {
+            let i = around.index(around.x0, y);
+            for (a, &v) in below.ambient[around.x0..around.x1].iter_mut().zip(&ambient[i..]) {
+                *a = byte(v);
+            }
+        }
+        if y >= before && y < h - side {
+            let i = (y - before) * width;
+            for (to, &v) in out.solid[i..i + width].iter_mut().zip(&row[side..]) {
+                *to = pack(v);
+            }
+            for (to, &v) in out.dark[i..i + width].iter_mut().zip(&dark[side..]) {
+                *to = pack(v);
+            }
+            for (to, v) in out.band.iter_mut().skip(i).take(width).zip(band.iter().skip(side)) {
+                *to = v.map(pack);
+            }
         }
         // The ground of the row before, now that all its neighbors are known.
         if y > before && y <= h - side {
-            let i = (y - 1) * w;
-            for x in side..side + width {
-                let at = |x: usize, k: usize| {
-                    [ground[k][x], ambient.get(around.index(x, y + k - 2)).map_or(255, |a| (a * 255. + 0.5) as u8)]
-                };
-                let mut value = at(x, 1);
-                // Deep inside of a building nothing reads the ground.
-                if solid[i + x] > 0. && [i + x - 1, i + x + 1, i + x - w, i + x + w].iter().any(|&j| solid[j] <= 0.) {
-                    let (mut sum, mut count) = ([0u32; 2], 0);
-                    for k in 0..3 {
-                        for x in x - 1..=x + 1 {
-                            if solid[i + k * w + x - w] <= 0. {
-                                let v = at(x, k);
-                                sum = [sum[0] + u32::from(v[0]), sum[1] + u32::from(v[1])];
-                                count += 1;
-                            }
-                        }
-                    }
-                    if count > 0 {
-                        value = sum.map(|s| ((s + count / 2) / count) as u8);
-                    }
-                }
-                out.ground.push(value);
-            }
+            let i = (y - 1 - before) * width;
+            continue_ground(&around_row, side, &mut edges, &mut out.ground[i..i + width]);
         }
-        ground.rotate_left(1);
+        around_row.rotate_left(1);
         if casts {
-            let row = &solid[y * w..(y + 1) * w];
             for (d, &s) in dark.iter_mut().zip(row) {
-                *d = d.max(s) - drop;
+                *d = if s > *d { s } else { *d } - drop;
             }
             for (b, r) in band.iter_mut().zip(&raised) {
                 if let Some(r) = r {
@@ -547,6 +547,53 @@ fn build(
         }
     }
     out
+}
+
+/// A row of the ground with its padding.
+struct Ground {
+    shadow: Vec<u8>,
+    ambient: Vec<u8>,
+    /// 1 where nothing stands.
+    open: Vec<u8>,
+}
+
+impl Ground {
+    fn new(w: usize) -> Self {
+        Self { shadow: vec![0; w], ambient: vec![255; w], open: vec![0; w] }
+    }
+}
+
+/// Store the middle row. Below the edge of a building the ground is the mean of the open cells around.
+/// Deeper inside nothing reads it. `edges` is scratch space.
+fn continue_ground(rows: &[Ground; 3], side: usize, edges: &mut [u8], out: &mut [[u8; 2]]) {
+    let [above, row, below] = rows;
+    let width = out.len();
+    for ((to, &shadow), &ambient) in out.iter_mut().zip(&row.shadow[side..]).zip(&row.ambient[side..]) {
+        *to = [shadow, ambient];
+    }
+    let (left, middle, right) = (&row.open[side - 1..], &row.open[side..], &row.open[side + 1..]);
+    let beside = left[..width].iter().zip(&right[..width]).zip(&above.open[side..]).zip(&below.open[side..]);
+    for ((edge, &open), (((a, b), c), d)) in edges.iter_mut().zip(middle).zip(beside) {
+        *edge = (a | b | c | d) & (open ^ 1);
+    }
+    for (start, group) in (0..).step_by(16).zip(edges.chunks(16)) {
+        if group.iter().fold(0, |all, e| all | e) == 0 {
+            continue;
+        }
+        for (x, _) in (start..).zip(group).filter(|(_, edge)| **edge != 0) {
+            let (mut sum, mut count) = ([0u32; 2], 0);
+            for row in rows {
+                for x in x + side - 1..=x + side + 1 {
+                    if row.open[x] != 0 {
+                        sum = [sum[0] + u32::from(row.shadow[x]), sum[1] + u32::from(row.ambient[x])];
+                        count += 1;
+                    }
+                }
+            }
+            // An edge has an open cell beside it.
+            out[x] = sum.map(|s| ((s + count / 2) / count) as u8);
+        }
+    }
 }
 
 /// Leave in `top` what stands on the ground and return the raised rest, from its bottom to its top.
