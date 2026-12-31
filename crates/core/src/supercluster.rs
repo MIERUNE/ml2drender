@@ -374,7 +374,7 @@ impl ClusterIndex {
         (next_coords, next_data)
     }
 
-    /// `getTile`: clusters and points of tile `z/x/y` (world-wrapped at the edges).
+    /// `getTile`: clusters and points of tile `z/x/y`, wrapping only in Mercator.
     pub fn tile(&self, z: u8, x: u32, y: u32) -> Layer {
         let mut layer = Layer { name: String::new(), extent: self.options.extent as u32, features: vec![] };
         let tree = &self.trees[self.zoom_tree[(z as usize).min(self.options.max_zoom as usize + 1)]];
@@ -388,11 +388,13 @@ impl ClusterIndex {
             self.add(&mut layer, tree, ids, tile_x, y, z2);
         };
         add_range((x - p) / z2, (x + 1.0 + p) / z2, x);
-        if x == 0.0 {
-            add_range(1.0 - p / z2, 1.0, z2);
-        }
-        if x == z2 - 1.0 {
-            add_range(0.0, p / z2, -1.0);
+        if !self.options.identity {
+            if x == 0.0 {
+                add_range(1.0 - p / z2, 1.0, z2);
+            }
+            if x == z2 - 1.0 {
+                add_range(0.0, p / z2, -1.0);
+            }
         }
         layer
     }

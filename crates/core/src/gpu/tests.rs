@@ -1714,6 +1714,27 @@ fn circles_send_what_changed() {
 }
 
 #[test]
+fn circle_stroke_channel_survives_until_the_transition_ends() {
+    let mut layer = circle();
+    layer["paint"]["circle-stroke-width"] = json!(2);
+    layer["paint"]["circle-stroke-color"] = json!("#f00");
+    let mut scene = Scene::with(vec![layer]);
+    let at = |scene: &mut Scene, now: f64| {
+        scene.gpu.apply(&scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap());
+        let draws = scene.gpu.scene();
+        let (_, shades) = &draws[0].2[0];
+        // The fill, disk parameters and optional stroke each occupy one vec4f.
+        shades[2 * 16..].to_vec()
+    };
+    let red = [1_f32, 0., 0., 1.].map(f32::to_le_bytes).concat();
+    assert_eq!(at(&mut scene, 0.), red);
+    scene.r.set_paint_property("dots", "circle-stroke-width", J::Null).unwrap();
+    at(&mut scene, 1000.);
+    assert_eq!(at(&mut scene, 1100.), red);
+    assert!(at(&mut scene, 1400.).is_empty());
+}
+
+#[test]
 fn a_heatmap_sends_what_changed() {
     let mut scene = dots(heatmap());
     assert_eq!(scene.show(), 0);
@@ -1729,6 +1750,27 @@ fn a_heatmap_sends_what_changed() {
         scene.set_paint(name, value);
         let sent = scene.show();
         assert!(sent <= limit, "{name}: {sent} bytes");
+    }
+}
+
+#[test]
+fn a_heatmap_of_points_and_paths_changes_its_geometry_mode() {
+    // The points of a tile stay kernels, whatever its polygons become.
+    let mut scene = Scene::with(vec![heatmap()]);
+    let dot = point(1710, [0.0003, 0.0004]);
+    scene.r.update_geojson("s", std::slice::from_ref(&dot), &[]).unwrap();
+    scene.features.push(dot);
+    scene.show();
+    for mode in ["line", "polygon", "point", "line"] {
+        scene.layers[0]["layout"] = json!({"heatmap-geometry-mode":mode});
+        scene.r.set_layout_property("heat", "heatmap-geometry-mode", mode).unwrap();
+        scene.show();
+        let draws = scene.gpu.header["draws"].as_array().unwrap();
+        assert_eq!(draws.last().unwrap()["spans"] == 0, mode == "point");
+        let shown = scene.gpu.scene();
+        let kernels: usize =
+            draws.iter().zip(&shown).filter(|(d, _)| d["kind"] == "kernel").map(|(_, s)| s.2.len()).sum();
+        assert_eq!(kernels == 1, mode != "point", "{mode}: {kernels} kernels");
     }
 }
 

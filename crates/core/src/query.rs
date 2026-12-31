@@ -17,7 +17,7 @@ use crate::{
     expression::{self as ex, analysis::Dependencies as D},
     hash::HashSet,
     mvt::FeatureId,
-    render::{BucketFeature, CircleGrid, Ctx, TileFeatures, circle_triangles},
+    render::{BucketFeature, Ctx, TileFeatures, circle},
     style::Layer,
     symbol::placement::QueryBox,
 };
@@ -89,7 +89,7 @@ impl Renderer {
     }
 }
 
-type Bounds = [f64; 4];
+pub(crate) type Bounds = [f64; 4];
 type Point = [f64; 2];
 
 struct LayerInfo {
@@ -218,14 +218,8 @@ impl Serialize for Geometry {
     }
 }
 
-struct Circle {
-    center: [f64; 2],
-    radius: f64,
-    grid: Option<Box<CircleGrid>>,
-}
-
 enum Shape {
-    Circle(Circle),
+    Circle(circle::Hit),
     Fill(fill::Polygon),
     Line(line::Line),
     Symbol(QueryBox),
@@ -234,7 +228,7 @@ enum Shape {
 impl Shape {
     fn bounds(&self) -> Bounds {
         match self {
-            Self::Circle(Circle { center: [x, y], radius: r, .. }) => [x - r, y - r, x + r, y + r],
+            Self::Circle(circle) => circle.bounds(),
             Self::Fill(polygon) => polygon.bounds,
             Self::Line(line) => line.bounds,
             Self::Symbol(hit) => hit.bounds,
@@ -249,61 +243,6 @@ impl Shape {
             Self::Symbol(hit) => hit.intersects(bounds),
         }
     }
-}
-
-impl Circle {
-    fn intersects(&self, [left, top, right, bottom]: Bounds) -> bool {
-        let [x, y] = self.center;
-        let dx = x - x.clamp(left, right);
-        let dy = y - y.clamp(top, bottom);
-        dx * dx + dy * dy < self.radius * self.radius
-            && self.grid.as_ref().is_none_or(|grid| {
-                circle_triangles(grid).any(|(p, uv)| intersects_triangle(p, uv, [left, top, right, bottom]))
-            })
-    }
-}
-
-// Clip the projected triangle to the query, carrying its unit-disk coordinates.
-// Every triangle lies in one quadrant, so the nearest point to the origin is
-// on a clipped edge. A point query can leave an edge of length zero.
-fn intersects_triangle(p: [[f64; 2]; 3], uv: [[f32; 2]; 3], bounds: Bounds) -> bool {
-    let mut polygon = [[0.0f64; 4]; 7];
-    for i in 0..3 {
-        polygon[i] = [p[i][0], p[i][1], uv[i][0] as f64, uv[i][1] as f64];
-    }
-    let mut len = 3usize;
-    let mut clipped = [[0.0f64; 4]; 7];
-    for (i, edge) in bounds.into_iter().enumerate() {
-        let axis = i % 2;
-        let inside = |v: [f64; 4]| if i < 2 { v[axis] >= edge } else { v[axis] <= edge };
-        if len == 0 {
-            return false;
-        }
-        let mut a = polygon[len - 1];
-        let mut clen = 0usize;
-        for &b in &polygon[..len] {
-            if inside(a) != inside(b) {
-                let t = (edge - a[axis]) / (b[axis] - a[axis]);
-                clipped[clen] = std::array::from_fn(|k| a[k] + t * (b[k] - a[k]));
-                clen += 1;
-            }
-            if inside(b) {
-                clipped[clen] = b;
-                clen += 1;
-            }
-            a = b;
-        }
-        polygon = clipped;
-        len = clen;
-    }
-    let poly = &polygon[..len];
-    poly.iter().zip(poly.iter().cycle().skip(1)).any(|(a, b)| {
-        let (u, v) = (a[2], a[3]);
-        let (du, dv) = (b[2] - u, b[3] - v);
-        let len2 = du * du + dv * dv;
-        let t = if len2 == 0. { 0. } else { (-(u * du + v * dv) / len2).clamp(0., 1.) };
-        (u + t * du).powi(2) + (v + t * dv).powi(2) < 1.
-    })
 }
 
 /// Shared immutable base + tombstone set for O(1) differential picking updates when a few
@@ -521,18 +460,8 @@ impl FeatureIndex {
         self.building.as_mut().expect("active query layer")
     }
 
-    pub(crate) fn circle(&mut self, center: [f64; 2], radius: f64) {
-        let circle = Circle { center, radius, grid: None };
-        if radius > 0. && radius.is_finite() && circle.intersects(self.clip) {
-            self.active().shapes.push(Shape::Circle(circle));
-        }
-    }
-
-    pub(crate) fn globe_circle(&mut self, center: [f64; 2], grid: CircleGrid) {
-        let radius =
-            grid.iter().flatten().flatten().map(|p| (p[0] - center[0]).hypot(p[1] - center[1])).fold(0., f64::max);
-        let circle = Circle { center, radius, grid: Some(Box::new(grid)) };
-        if radius > 0. && circle.intersects(self.clip) {
+    pub(crate) fn circle(&mut self, circle: circle::Hit) {
+        if circle.visible(self.clip) {
             self.active().shapes.push(Shape::Circle(circle));
         }
     }
