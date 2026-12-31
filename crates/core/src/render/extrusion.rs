@@ -365,16 +365,17 @@ impl RoofFace {
 // A roof's height and normal depend on the sample position, not on which
 // triangle owns it. Joining convex pairs removes an internal edge and gives
 // the span kernels longer runs, even for narrow buildings.
-fn append_faces(out: &mut Vec<RoofFace>, points: &[[f64; 2]], indices: &[[usize; 3]]) {
+fn append_faces(out: &mut Vec<RoofFace>, points: &[[f64; 2]], indices: &[[u32; 3]]) {
     let mut triangles = indices.iter().copied().peekable();
     while let Some(a) = triangles.next() {
+        let a_idx = a.map(|i| i as usize);
         if let Some(&b) = triangles.peek()
-            && let Some(q) = raster::convex_quad(a, b, points)
+            && let Some(q) = raster::convex_quad(a_idx, b.map(|i| i as usize), points)
         {
             out.push(RoofFace::Quad(q));
             triangles.next();
         } else {
-            out.push(RoofFace::Triangle(a.map(|i| points[i])));
+            out.push(RoofFace::Triangle(a_idx.map(|i| points[i])));
         }
     }
 }
@@ -4058,7 +4059,7 @@ mod tests {
             let mut faces = Vec::new();
             super::append_faces(&mut faces, &points, &indices);
             assert!(matches!(faces.as_slice(), [RoofFace::Quad(_)]));
-            let triangles = indices.map(|t| RoofFace::Triangle(t.map(|i| points[i])));
+            let triangles = indices.map(|t| RoofFace::Triangle(t.map(|i| points[i as usize])));
             assert_eq!(draw(&faces), draw(&triangles));
         }
         let mut concave = Vec::new();

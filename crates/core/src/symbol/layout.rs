@@ -971,7 +971,7 @@ impl Builder<'_> {
             collision_circle_diameter: None,
             text_box_scale: cfg.text_box_scale_f32,
             reserved: direct.reserved,
-            anchor_offsets: Vec::new(),
+            anchor_offsets: Box::default(),
             #[cfg(feature = "scene-capture")]
             cells: None,
         });
@@ -987,7 +987,7 @@ impl Builder<'_> {
         res: &Resolved,
         inputs: &LayoutInputs,
         shaping_cache: &'c mut ShapingCache<'a>,
-        variable: Option<&[(String, P)]>,
+        variable: Option<&[(&'static str, P)]>,
         allow_vertical: bool,
         [size, size_this_zoom]: [f64; 2],
     ) -> ShapedLabel<'c> {
@@ -1239,20 +1239,21 @@ impl Builder<'_> {
     }
 
     /// `getTextVariableAnchorOffset`: anchors with offsets in em*ONE_EM units.
-    fn variable_anchor_offset(&self, f: &BucketFeature, tile: &RenderTile) -> Option<Vec<(String, P)>> {
+    fn variable_anchor_offset(&self, f: &BucketFeature, tile: &RenderTile) -> Option<Vec<(&'static str, P)>> {
         let layout = self.layer.layout_properties();
         if layout.is_set(crate::expression::style::Layout::TextVariableAnchorOffset)
             && let Value::VariableAnchorOffsetCollection(v) =
                 self.lay(crate::expression::style::Layout::TextVariableAnchorOffset, Some(f), tile)
         {
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(v.len() / 2);
             for pair in v.chunks(2) {
-                let anchor = pair[0].as_str().unwrap_or("center").to_string();
+                let raw = pair[0].as_str().unwrap_or("center");
+                let anchor = shaping::canonical_anchor(raw);
                 let o = num2(&pair[1]);
                 let mut offset = [o[0] * ONE_EM, o[1] * ONE_EM];
-                if anchor.starts_with("top") {
+                if raw.starts_with("top") {
                     offset[1] -= BASELINE_OFFSET;
-                } else if anchor.starts_with("bottom") {
+                } else if raw.starts_with("bottom") {
                     offset[1] += BASELINE_OFFSET;
                 }
                 out.push((anchor, offset));
@@ -1263,7 +1264,7 @@ impl Builder<'_> {
             return None;
         }
         let anchors = match self.lay(crate::expression::style::Layout::TextVariableAnchor, Some(f), tile) {
-            Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>(),
+            Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(shaping::canonical_anchor)).collect::<Vec<_>>(),
             _ => return None,
         };
         let offset = if layout.is_set(crate::expression::style::Layout::TextRadialOffset) {
@@ -1276,7 +1277,7 @@ impl Builder<'_> {
             anchors
                 .into_iter()
                 .map(|a| {
-                    let o = evaluate_variable_offset(&a, offset);
+                    let o = evaluate_variable_offset(a, offset);
                     (a, o)
                 })
                 .collect(),
@@ -1455,15 +1456,10 @@ impl Builder<'_> {
             num_icon_vertices,
             collision_circle_diameter: circle_diameter,
             // `SymbolInstanceArray.textBoxScale` and `TextAnchorOffsetArray.textOffset` are Float32.
-            text_box_scale: c.text_box_scale as f32 as f64,
+            text_box_scale: c.text_box_scale as f32,
             reserved: c.horizontal.iter().any(|(_, l)| l.shaping.is_reserved())
                 || c.vertical.is_some_and(|v| v.is_reserved()),
-            anchor_offsets: c
-                .variable
-                .into_iter()
-                .flatten()
-                .map(|(a, o)| (a.clone(), o.map(|v| v as f32 as f64)))
-                .collect(),
+            anchor_offsets: c.variable.into_iter().flatten().map(|&(a, o)| (a, o.map(|v| v as f32))).collect(),
             #[cfg(feature = "scene-capture")]
             cells: c.cells.cloned(),
         });
@@ -1514,7 +1510,7 @@ struct DirectPointConfig<'a> {
     bottom: f64,
     max_width: f64,
     text_box_scale: f64,
-    text_box_scale_f32: f64,
+    text_box_scale_f32: f32,
     slot: usize,
     text_padding: Option<f64>,
     text_rotate: Option<(f64, bool, f64, f64)>,
@@ -1592,7 +1588,7 @@ impl<'a> DirectPointConfig<'a> {
             bottom,
             max_width,
             text_box_scale,
-            text_box_scale_f32: text_box_scale as f32 as f64,
+            text_box_scale_f32: text_box_scale as f32,
             slot,
             text_padding,
             text_rotate,
@@ -1688,7 +1684,7 @@ struct AddSymbol<'a> {
     layout_icon_size: f64,
     inputs: &'a LayoutInputs<'a>,
     has_icon_text_fit: bool,
-    variable: Option<&'a [(String, P)]>,
+    variable: Option<&'a [(&'static str, P)]>,
     #[cfg(feature = "scene-capture")]
     cells: Option<&'a Arc<crate::scene::CellText>>,
 }
@@ -2561,8 +2557,7 @@ mod tests {
                     panic!("expected text_box");
                 };
                 assert_eq!(db.anchor, gb.anchor);
-                assert!((db.x1 - gb.x1).abs() < 1e-12 && (db.y1 - gb.y1).abs() < 1e-12);
-                assert!((db.x2 - gb.x2).abs() < 1e-12 && (db.y2 - gb.y2).abs() < 1e-12);
+                assert_eq!((db.x1, db.y1, db.x2, db.y2), (gb.x1, gb.y1, gb.x2, gb.y2));
                 for slot in 0..3 {
                     assert_eq!(d_inst.text[slot].is_some(), g_inst.text[slot].is_some());
                     if let (Some(di), Some(gi)) = (d_inst.text[slot], g_inst.text[slot]) {
