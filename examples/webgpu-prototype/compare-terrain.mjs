@@ -75,10 +75,23 @@ try {
           if (d > 8) large++;
           max = Math.max(max, d);
         }
+        // The integer CSS probe can fall exactly on a building edge.
+        // Check the adjacent device pixel centers separately at DPR 2.
+        let adjacentHitDifferences = 0;
+        const differences = [];
+        for (let i = 0; i < a.hits.length; i++) {
+          if (a.hits[i] === b.hits[i]) continue;
+          const x = 8 + (i % 32) * 16, y = 8 + Math.floor(i / 32) * 16;
+          differences.push([x, y, a.hits[i], b.hits[i]]);
+          for (const u of [x - 0.25, x + 0.25]) for (const v of [y - 0.25, y + 0.25]) {
+            if (before.gpu.hits(u, v).join() !== after.gpu.hits(u, v).join()) adjacentHitDifferences++;
+          }
+        }
         rows.push({ samples, pitch, bearing, changed, large, max,
           triangles: b.triangles, buildings: [a.buildings,b.buildings].join(' → '),
           effects: [a.effects,b.effects].join(' → '),
-          differentHits: a.hits.filter((v, i) => v !== b.hits[i]).length,
+          differentHits: differences.length, adjacentHitDifferences,
+          firstMismatch: differences.length ? JSON.stringify(differences[0]) : '',
           beforeMs: +a.time.toFixed(2), afterMs: +b.time.toFixed(2) });
       }
     }

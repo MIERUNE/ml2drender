@@ -122,15 +122,46 @@ Run `node --test --test-name-pattern='terrain block|terrain reuses|a turn with p
 
 ### Cost of camera and scene changes
 
-Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. It excludes GPU completion and display latency.
+Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
 
-#### Integrated prototype
+#### Reusing building surfaces
+
+Open `buildings.html?dense` for 1,024 flat roofs in a 32 × 32 grid. The default scene has 25 buildings with mixed roofs. Both scenes include parcels, roads, transit stops and a 129 × 129 elevation grid. Use Chrome with WebGPU. To reproduce the comparison, create a separate checkout of `d11ad10d` and apply just the changes to `src/buildings.ts` and `measure-terrain.mjs` there. This gives both checkouts the same scene and timing code. Build the prototype Wasm in each checkout and keep its own executor.
+
+Run `node measure-terrain.mjs --dense --queue` in each prototype directory, then repeat in reverse order. Omit `--dense` to measure the original scene. Each slider runs for 10 warm-ups and 31 timed updates in sequence, keeping the final values of earlier sliders. The table gives the range of the two medians from the input handler through queue completion on Apple Metal in Chrome at 1024 × 1024. Bytes include uniforms.
+
+| Buildings | Change | Before (ms) | After (ms) | Before (B) | After (B) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 25 | Pitch | 2.4–3.0 | 1.7–1.9 | 6,656 | 6,912 |
+| 25 | Bearing | 2.9–3.5 | 2.2–2.4 | 6,844 | 7,100 |
+| 25 | Shadow intensity | 2.7–2.8 | 2.1–2.2 | 154,496 | 6,912 |
+| 25 | Ground AO intensity | 2.9–3.4 | 2.1–2.3 | 20,848 | 6,912 |
+| 25 | Ground AO radius | 3.0–3.5 | 2.1–2.5 | 20,848 | 6,912 |
+| 25 | Tower height | 3.0–3.6 | 3.0–3.1 | 10,048 | 10,304 |
+| 25 | Regenerate terrain | 6.7–7.4 | 6.8–7.0 | 469,264 | 469,520 |
+| 25 | Wall AO intensity | 3.5–3.8 | 3.3 | 35,536 | 35,792 |
+| 1,024 | Pitch | 19.1 | 4.4–4.6 | 6,656 | 6,912 |
+| 1,024 | Bearing | 19.8–20.2 | 5.3–6.5 | 6,844 | 7,100 |
+| 1,024 | Shadow intensity | 23.7–24.4 | 5.2–6.9 | 3,849,728 | 6,912 |
+| 1,024 | Ground AO intensity | 24.7–24.9 | 5.8–6.7 | 551,632 | 6,912 |
+| 1,024 | Ground AO radius | 26.2–26.4 | 6.5–6.9 | 551,632 | 6,912 |
+| 1,024 | Tower height | 24.0–24.4 | 21.1–21.2 | 10,048 | 10,304 |
+| 1,024 | Regenerate terrain | 48.7–53.4 | 49.7–50.2 | 6,203,792 | 6,204,048 |
+| 1,024 | Wall AO intensity | 48.6–49.5 | 43.5–44.1 | 982,272 | 982,528 |
+
+In both scenes a separate draw for the second layer adds 256 bytes of uniforms. Reusing the surfaces reduced preparation time on camera changes. Regenerating terrain still rebuilds every dependent building layer.
+
+Run `node compare-terrain.mjs /path/to/previous/examples/webgpu-prototype` from the new checkout with and without `--dense`. The script pairs each core with its own executor. At six camera poses with one and four samples, the mixed scene matched all 12,582,912 pixels and 12,288 ordered point queries. In the dense scene, two pixels differed by one channel level. At 45° pitch and 90° bearing, the probe at (392, 344) CSS pixels returned building 840 instead of 839 at both sample counts. All four adjacent device pixel centers agreed in both runs. Picking now shares the GPU's rounded vertex positions, so a probe on an edge can change sides.
+
+The prototype Wasm grew by 16,611 bytes (4,642 bytes with `gzip -cn9`) relative to `d11ad10d`. The comparison includes the CPU light change from #722.
+
+#### Earlier integration at `d11ad10d`
 
 Ground AO uses one 32-byte instance per wall. The shader expands it into two strips and a twelve-sector cap in the same mask as the shadows. This keeps the north-up coordinates reusable on turns. The Chrome test alternates CPU and GPU rendering between building edits and checks a translucent line layer on flat, draped and multisampled ground.
 
-Run `node measure-terrain.mjs` in each checkout after building its own Wasm. In Chrome on Apple Metal at 1024 × 1024, a ground AO slider update wrote 20,848 bytes, down from 334,432 at `1c553266`. Pitch and bearing still wrote 6,656 and 6,844 bytes respectively. Each value is the median of 31 updates after 10 warm-ups.
+Run `node measure-terrain.mjs` at `d11ad10d` and `1c553266` after building each checkout’s Wasm. In Chrome on Apple Metal at 1024 × 1024, a ground AO slider update wrote 20,848 bytes, down from 334,432 at `1c553266`. Pitch and bearing still wrote 6,656 and 6,844 bytes respectively. Each value is the median of 31 updates after 10 warm-ups.
 
-Run `node compare-terrain.mjs /path/to/earlier/examples/webgpu-prototype` from the integrated checkout. Build Wasm in both checkouts first. The command loads each revision's executor alongside its Wasm because draw commands and buffer layouts are private. Across six poses at one and four samples, 18 of 12,582,912 pixels differed from `1c553266` by one channel level at most. The ordered IDs matched at all 12,288 probes.
+Run `node compare-terrain.mjs /path/to/earlier/examples/webgpu-prototype` from `d11ad10d`. Build Wasm in both checkouts first. The command loads each revision's executor alongside its Wasm because draw commands and buffer layouts are private. Across six poses at one and four samples, 18 of 12,582,912 pixels differed from `1c553266` by one channel level at most. The ordered IDs matched at all 12,288 probes.
 
 #### Camera motion with reusable buildings and visible terrain blocks
 
