@@ -163,7 +163,18 @@ impl Gpu {
                     _ => u32::from_le_bytes(word(&mesh[CLASS[k]], slot)) as usize,
                 }
             };
-            let (stride, channels) = match d["kind"].as_str().unwrap() {
+            let kind_str = d["kind"].as_str().unwrap();
+            let shade_stride = |k: usize| -> usize {
+                match (kind_str, k) {
+                    ("fill" | "outline" | "line" | "dash" | "outlinePattern", 0)
+                    | ("outline" | "outlinePattern", 1)
+                    | ("fillPattern", 0)
+                    | ("point", 0 | 2) => 4,
+                    ("fillPattern", 1) if mesh.contains_key(SHADE[2]) => 4,
+                    _ => 16,
+                }
+            };
+            let (stride, channels) = match kind_str {
                 "heatmap" => {
                     return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
                 }
@@ -198,7 +209,8 @@ impl Gpu {
                     let shade = |k: usize| {
                         let slot = (flags & 0x3fff_ffff) as usize;
                         let class = class_idx(k, slot);
-                        mesh[SHADE[k]][class * 16..][..16].iter().copied()
+                        let stride = shade_stride(k);
+                        mesh[SHADE[k]][class * stride..][..stride].iter().copied()
                     };
                     let shades = (0..3).filter(|k| mesh.contains_key(SHADE[*k])).flat_map(shade).collect();
                     (flags >> 31 == 1).then(|| ([vec![x, y], vec![], vec![]], shades))
@@ -239,7 +251,8 @@ impl Gpu {
                     assert_eq!(next & 0x3fff_ffff, flags & 0x3fff_ffff, "an edge stays within its slot");
                     let slot = (flags & 0x3fff_ffff) as usize;
                     let class = class_idx(k, slot);
-                    ([vec![x, y], vec![xx, yy], vec![]], mesh[SHADE[k]][class * 16..][..16].to_vec())
+                    let stride = shade_stride(k);
+                    ([vec![x, y], vec![xx, yy], vec![]], mesh[SHADE[k]][class * stride..][..stride].to_vec())
                 });
                 return (d["clip"].clone(), json!([d["toScreen"], d["mark"]]), edges.collect());
             }
@@ -257,9 +270,13 @@ impl Gpu {
                 (c[0].0 != c[1].0 || c[1].0 != c[2].0).then(|| {
                     let shade = |k: usize| {
                         let class = class_idx(k, c[0].1);
-                        let shade = &mesh[SHADE[k]][class * 16..][..16];
+                        let stride = shade_stride(k);
+                        let shade = &mesh[SHADE[k]][class * stride..][..stride];
+                        if stride == 4 {
+                            return shade.to_vec();
+                        }
                         let own = floats(shade);
-                        let place = match d["kind"].as_str().unwrap() {
+                        let place = match kind_str {
                             "fillPattern" if k == channels - 1 => Some((0, image(d, &own))),
                             "linePattern" if k == 0 => Some((0, image(d, &own))),
                             "dash" | "gradient" if k == 2 && own[2] != 0. => Some((4, dash(d, &own[1..]))),
@@ -557,7 +574,7 @@ fn colors_are_evaluated_again_only_when_their_inputs_change() {
     let mut scene = Scene::new(json!({}));
     // A third of the parcels share the color that changes.
     scene.set_paint("fill-color", json!(["match", ["get", "kind"], 0, "#f00", 1, "#ff0", "#00f"]));
-    assert_eq!(scene.show(), 16);
+    assert_eq!(scene.show(), 4);
     let mut changed = scene.features[210].clone();
     changed["properties"]["kind"] = json!(1);
     scene.edit(changed);
@@ -565,19 +582,19 @@ fn colors_are_evaluated_again_only_when_their_inputs_change() {
     scene.set_view(View { zoom: 12.5, ..view() });
     assert_eq!(scene.show(), 0);
     scene.set_paint("fill-opacity", json!(["interpolate", ["linear"], ["zoom"], 12, 0.2, 13, 0.4]));
-    assert_eq!(scene.show(), 3 * 16);
+    assert_eq!(scene.show(), 3 * 4);
     scene.set_view(View { zoom: 12.25, ..view() });
-    assert_eq!(scene.show(), 3 * 16, "the opacity depends on the zoom");
+    assert_eq!(scene.show(), 3 * 4, "the opacity depends on the zoom");
     scene.set_paint("fill-color", json!(["interpolate", ["linear"], ["get", "key"], 0, "#f00", 400, "#00f"]));
     // Direct mode needs no class buffer upload.
-    assert_eq!(scene.show(), 400 * 16);
+    assert_eq!(scene.show(), 400 * 4);
     scene.set_paint("fill-color", json!(["step", ["get", "key"], "#f00", 200, "#00f"]));
-    assert_eq!(scene.show(), 3 * 16 + 400 * 4);
+    assert_eq!(scene.show(), 3 * 4 + 400 * 4);
     scene.set_paint("fill-color", json!("#123"));
     scene.set_paint("fill-opacity", json!(0.5));
-    assert_eq!(scene.show(), 16, "shared mode drops the class buffer and uploads one color");
+    assert_eq!(scene.show(), 4, "shared mode drops the class buffer and uploads one color");
     scene.set_paint("fill-opacity", json!(0.6));
-    assert_eq!(scene.show(), 16);
+    assert_eq!(scene.show(), 4);
     assert_eq!(scene.show(), 0);
 }
 
@@ -595,12 +612,12 @@ fn feature_and_global_state_change_colors() {
     };
     frame(&mut r);
     r.set_feature_states_json(Some(r#"[{"source":"s","id":7,"state":{"on":true}}]"#)).unwrap();
-    assert_eq!(frame(&mut r), 16);
+    assert_eq!(frame(&mut r), 4);
     r.set_global_state_json(Some(r#"{"mode":"dark"}"#)).unwrap();
-    assert_eq!(frame(&mut r), 399 * 16);
+    assert_eq!(frame(&mut r), 399 * 4);
     assert_eq!(frame(&mut r), 0);
     r.clear_feature_states();
-    assert_eq!(frame(&mut r), 16);
+    assert_eq!(frame(&mut r), 4);
 }
 
 #[test]
@@ -623,7 +640,7 @@ fn state_keys_find_their_features() {
         for state in [json!([{"source":"s","id":id,"state":on}]), json!([])] {
             r.set_feature_states_json(Some(&state.to_string())).unwrap();
             gpu.apply(&r.gpu_frame().unwrap());
-            assert_eq!(gpu.written, slots * 16, "{id}");
+            assert_eq!(gpu.written, slots * 4, "{id}");
             let mut fresh = Renderer::new(&style(&features, &paint, &json!({})), view()).unwrap();
             fresh.set_feature_states_json(Some(&state.to_string())).unwrap();
             let mut expected = Gpu::default();
@@ -643,7 +660,7 @@ fn a_theme_changes_the_palette_only() {
     let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame().unwrap());
-    for (state, default, bytes) in [("#0f0", "#0f0", 16), ("null", "#f00", 16), ("null", "#f00", 0)] {
+    for (state, default, bytes) in [("#0f0", "#0f0", 4), ("null", "#f00", 4), ("null", "#f00", 0)] {
         let state = if state == "null" { J::Null } else { json!(state) };
         r.set_global_state_json(Some(&json!({"ink":state}).to_string())).unwrap();
         gpu.apply(&r.gpu_frame().unwrap());
@@ -696,14 +713,14 @@ fn the_color_and_the_width_of_a_line_change_apart() {
     scene.set_paint("line-width", json!(6));
     assert_written(&mut scene, [("shade1", 16)]);
     scene.set_paint("line-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
-    assert_written(&mut scene, [("shade0", 16)]);
+    assert_written(&mut scene, [("shade0", 4)]);
     let by_key = |far: u32| json!(["interpolate", ["linear"], ["get", "key"], 0, 1, 400, far]);
     scene.set_paint("line-width", by_key(9));
     assert_written(&mut scene, [("shade1", 400 * 16)]);
     scene.set_paint("line-opacity", json!(0.7));
-    assert_written(&mut scene, [("shade0", 2 * 16)]);
+    assert_written(&mut scene, [("shade0", 2 * 4)]);
     scene.set_paint("line-color", by_key_color());
-    assert_written(&mut scene, [("shade0", 400 * 16)]);
+    assert_written(&mut scene, [("shade0", 400 * 4)]);
     // The plan of the colors outlives an edit of the widths.
     let plan = |scene: &Scene, k: usize| {
         let layer = scene.r.style.layers.iter().find(|l| l.id() == "lines").unwrap();
@@ -719,7 +736,7 @@ fn the_color_and_the_width_of_a_line_change_apart() {
     let mut changed = scene.features[210].clone();
     changed["properties"]["key"] = json!(50);
     scene.edit(changed);
-    assert_written(&mut scene, [("shade0", 16), ("shade1", 16)]);
+    assert_written(&mut scene, [("shade0", 4), ("shade1", 16)]);
     for (name, value) in [("line-gap-width", 3), ("line-offset", 2), ("line-blur", 1), ("line-width", 0)] {
         scene.set_paint(name, json!(value));
         scene.show();
@@ -999,7 +1016,7 @@ fn paint_moves_with_time() {
     // One color for all needs only itself.
     scene.set_paint("line-color", json!("#00f"));
     at(&mut scene, 2000.);
-    assert_eq!(at(&mut scene, 2100.), (16, true));
+    assert_eq!(at(&mut scene, 2100.), (4, true));
     // A frame without a time ends the transition.
     scene.show();
     assert_eq!(scene.gpu.header["pending"], false);
@@ -1052,7 +1069,7 @@ fn dashes_change_apart_from_the_lines() {
     scene.set_paint("line-width", json!(6));
     assert_written(&mut scene, [("shade1", 16), ("shade2", 16)]);
     scene.set_paint("line-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
-    assert_written(&mut scene, [("shade0", 16)]);
+    assert_written(&mut scene, [("shade0", 4)]);
     // Between integer zooms, the stroke grows but the dashes keep their width.
     scene.set_paint("line-width", json!(["interpolate", ["linear"], ["zoom"], 12, 6, 13, 10]));
     scene.show();
@@ -1124,9 +1141,9 @@ fn an_outline_needs_no_upload_of_its_own() {
     scene.show();
     assert_eq!(kinds(&scene)[1].1, 255);
     scene.set_paint("fill-outline-color", json!("#0f0"));
-    assert_written(&mut scene, [("shade1", 16)]);
+    assert_written(&mut scene, [("shade1", 4)]);
     scene.set_paint("fill-color", json!("#321"));
-    assert_written(&mut scene, [("shade0", 16)]);
+    assert_written(&mut scene, [("shade0", 4)]);
     let mut scene = Scene::with(vec![outlined()]);
     scene.edit(regular(210, place(210), 0.004, 4));
     assert_eq!(scene.show(), mesh_bytes(4));
@@ -1604,7 +1621,7 @@ fn circles_send_what_changed() {
     scene.set_paint("circle-translate", json!([3, 1]));
     assert_eq!(scene.show(), 0);
     scene.set_paint("circle-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
-    assert_written(&mut scene, [("shade0", 4 * 16)]);
+    assert_written(&mut scene, [("shade0", 4 * 4)]);
     scene.set_paint("circle-radius", json!(6));
     assert_written(&mut scene, [("shade1", 4 * 16)]);
     scene.set_paint("circle-radius", json!(["case", ["boolean", ["feature-state", "on"], false], 12, 6]));
@@ -1615,7 +1632,7 @@ fn circles_send_what_changed() {
     scene.set_paint("circle-stroke-width", json!(2));
     scene.show();
     scene.set_paint("circle-stroke-color", json!("#f00"));
-    assert_written(&mut scene, [("shade2", 4 * 16)]);
+    assert_written(&mut scene, [("shade2", 4 * 4)]);
 }
 
 #[test]
@@ -1687,7 +1704,7 @@ fn faint_circles_show() {
         scene.set_paint("circle-opacity", opacity);
         scene.show();
         let shown = scene.gpu.scene();
-        assert!(shown[0].2.iter().any(|(_, shades)| shades[12..16] == 0.005f32.to_le_bytes()));
+        assert!(shown[0].2.iter().any(|(_, shades)| shades[3] == 1));
     }
 }
 
@@ -2052,6 +2069,7 @@ fn compact_buffers_use_index16_elide_class_buffers_and_switch_modes() {
     assert_eq!(create["vertex"], 60);
     assert_eq!(create["index"], 12);
     assert_eq!(create["modes"], json!([CLASS_SHARED]));
+    assert_eq!(create["shades"], json!([4]));
     assert!(vgpu.header["writes"].as_array().unwrap().iter().all(|w| w["buffer"] != "class0"));
 
     // Dynamic paint mode transitions on an editable GeoJSON tile without rebuilding the mesh:
@@ -2313,4 +2331,43 @@ fn an_edited_building_leaves_other_tiles_alone() {
     r.update_geojson("s", &[regular(2, [0.021, -0.02], 0.002, 5)], &[]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert!((1..whole / 2).contains(&gpu.written), "{} of {whole}", gpu.written);
+}
+
+#[test]
+fn gpu_frame_evicts_old_tiles_beyond_cache_limit() {
+    let vec_style = json!({
+        "version": 8,
+        "sources": {"v": {"type": "vector", "tiles": ["https://example.test/{z}/{x}/{y}.pbf"], "minzoom": 0, "maxzoom": 14}},
+        "layers": [{
+            "id": "f", "type": "fill", "source": "v", "source-layer": "l",
+            "paint": {"fill-color": "#336699", "fill-antialias": false}
+        }]
+    })
+    .to_string();
+    let tile_bytes = crate::mvt::encode(&[crate::mvt::Layer {
+        name: "l".into(),
+        extent: 4096,
+        features: vec![crate::mvt::Feature {
+            id: Some(crate::mvt::FeatureId::Mvt(1)),
+            ty: crate::mvt::GeomType::Polygon,
+            geometry: crate::mvt::Geometry::from_paths(vec![vec![
+                [100, 100],
+                [500, 100],
+                [500, 500],
+                [100, 500],
+                [100, 100],
+            ]]),
+            properties: crate::expression::Properties::default(),
+        }],
+    }]);
+    let mut r = Renderer::new(&vec_style, View::tile(4, 0, 0, 256)).unwrap();
+    for x in 0..12u32 {
+        r.set_view(View::tile(4, x, 0, 256));
+        for need in r.needs() {
+            r.provide(&need.url, Some(&tile_bytes));
+        }
+        r.gpu_frame().unwrap();
+    }
+    let cached = r.sources["v"].tiled().unwrap().tiles.len();
+    assert!(cached <= crate::source::MAX_CACHED_TILES, "expected <= MAX_CACHED_TILES, got {cached}");
 }

@@ -611,6 +611,8 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
         let (mask, projection) = (tile.tf.mask, &tile.projection);
         let clip_rect = tile.rect.unwrap_or(tile.clip);
         let outline_mask = tile.rect.is_none().then_some(mask);
+        let outline_rows = outline_mask.and_then(raster::Mask::rows_slice);
+        let outline_inner = outline_mask.and_then(raster::Mask::inner_rect);
         let simple_clip = outline_mask.is_none() && scroll == [0; 2];
         let mut cache = projected.as_slice();
         let to_screen = |p: [f64; 2]| tile.to_screen(p);
@@ -669,6 +671,46 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
                             raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |_, _, _, _| true);
                         } else if simple_clip && !occ.is_empty() {
                             raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |_, i, _, _| below(i));
+                        } else if scroll == [0; 2]
+                            && !target.cull
+                            && let Some(rows) = outline_rows
+                        {
+                            let inside_inner = outline_inner.is_some_and(|[il, it, ir, ib]| {
+                                let (l, t, r, b) = (il as f64 + 1.0, it as f64 + 1.0, ir as f64 - 1.0, ib as f64 - 1.0);
+                                ring.iter().all(|p| p[0] >= l && p[0] <= r && p[1] >= t && p[1] <= b)
+                            });
+                            if !outline_hidden {
+                                if inside_inner {
+                                    raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |_, _, _, _| {
+                                        true
+                                    });
+                                } else {
+                                    raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |_, _, x, y| {
+                                        let r = &rows[y];
+                                        x >= r.start && x < r.end
+                                    });
+                                }
+                            } else if pass == Pass::All {
+                                if inside_inner {
+                                    raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |_, i, _, _| {
+                                        !covered.get(i)
+                                    });
+                                } else {
+                                    raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |_, i, x, y| {
+                                        !covered.get(i) && {
+                                            let r = &rows[y];
+                                            x >= r.start && x < r.end
+                                        }
+                                    });
+                                }
+                            } else {
+                                raster::solid_ring(target, clip_rect, ring, open, [0; 2], blender, |t, i, x, y| {
+                                    t.visible(i) && visible(i) && {
+                                        let r = &rows[y];
+                                        x >= r.start && x < r.end
+                                    }
+                                });
+                            }
                         } else {
                             raster::solid_ring(target, clip_rect, ring, open, scroll, blender, |t, i, x, y| {
                                 t.visible(i) && visible(i) && outline_mask.is_none_or(|m| m.get(x, y))

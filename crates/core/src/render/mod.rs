@@ -53,13 +53,14 @@ pub use circle::draw_circle;
 use circle::query_circle;
 pub(crate) use circle::{CircleGrid, circle_triangles};
 use coordinates::CrsOffsets;
+pub(crate) use densify::SMOOTH_BUFFER;
 #[cfg(test)]
 pub use densify::densify_grid;
 pub(crate) use densify::{BEND_PX, Cubic, EDGE_STEPS, SmoothGrids, densify_grid_bounded, grid_crossings};
 #[cfg(test)]
 use densify::{CUBIC_HALF, CUBIC_PX, CheckedEdges, OrthoBend, OrthoChords, SMOOTH_GRID, densify_into, mid, subdivide};
 pub use densify::{Granularity, Split, densify};
-use densify::{PROJECTED_SEGMENT, SMOOTH_BUFFER, UNPROJECTED};
+use densify::{PROJECTED_SEGMENT, UNPROJECTED};
 pub use extrusion::draw_fill_extrusion;
 pub use fill::draw_fill;
 use fill::query_fill;
