@@ -6,6 +6,9 @@ import type { Frame, Hits } from './core.ts';
 import * as pictures from './pictures.ts';
 import * as repeats from './repeats.ts';
 
+// A display-only pane does not request a picking index.
+type PreparedFrame = { bytes: Frame['bytes']; hits?: Hits };
+
 type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1' | 'class2' | 'shade2' | LabelBuffer | SheetBuffer;
 /** The labels of a tile: which quad and record to draw, the place of each label, and their paint. */
 type LabelBuffer = 'instance' | 'record' | 'paint';
@@ -32,6 +35,7 @@ interface Header {
   draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
     /** Rotate north-up geometry, then shift it by the pixel-pan offset. */
     rotation?: [number, number, number, number];
+    heightScale?: number;
     contacts?: number;
     shadow?: number;
     /** Wall color at maximum occlusion. The main stream carries the unoccluded color. */
@@ -216,16 +220,13 @@ fn perspective(xy: vec2f, h: f32) -> vec4f {
   let plane = vec2f(xy.x, h * tilt.x - xy.y * tilt.y);
   return vec4f(plane * (2.0 * focal) / view.size, w - view.camera.w, w);
 }
-fn buildingPosition(p: vec3f) -> vec4f {
-  let r = view.rotation;
-  let xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
-  return perspective(xy, p.z);
-}
-@vertex fn vs(@location(0) p: vec3f, @location(1) word: u32) -> Surface {
+fn projectSurface(p: vec3f, word: u32) -> Surface {
   let pos = vec4f(p.xy * view.transform.xy + view.transform.zw, p.z, 1);
   if (view.terrain == 0.0) {
     if (view.camera.z > 0.0) {
-      return Surface(buildingPosition(p), unpack4x8unorm(word), vec2f(1));
+      let r = view.rotation;
+      let xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
+      return Surface(perspective(xy, p.z * view.scale), unpack4x8unorm(word), vec2f(1));
     }
     return Surface(pos, unpack4x8unorm(word), vec2f(1));
   }
@@ -251,22 +252,57 @@ fn illuminate(color: vec4f, lighting: vec2f) -> vec4f {
   return vec4f(color.rgb * (lighting.x / max(lighting.y, 1e-9)), color.a);
 }
 `;
-const BUILDING = SURFACE + `
+const TERRAIN = SURFACE + `
+@vertex fn vs(@location(0) p: vec3f, @location(1) word: u32) -> Surface {
+  return projectSurface(p, word);
+}
+`;
+const SHADE_SURFACE = `
 @fragment fn fs(in: Surface) -> @location(0) vec4f { return illuminate(in.color, in.lighting); }
+`;
+const PLANE = TERRAIN + SHADE_SURFACE;
+const INSTANCE = SURFACE + SHADE_SURFACE + `
+// One instance per wall or triangle (see pack_wall). Preserve the exact
+// vertex order even for MSAA. A lone triangle has a degenerate second half.
+fn instanceVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
+  var v: vec4u;
+  if (c.x == 0xffffffffu) {
+    let bottom = vec4u(b.xy, a.zw);
+    let top = vec4u(a.xy, c.yz);
+    v = select(select(a, bottom, i == 1u), b, i == 2u || i == 4u);
+    if (i == 5u) { v = top; }
+  } else {
+    v = select(select(a, b, i == 1u), c, i >= 2u);
+  }
+  return v;
+}
+`;
+const BUILDING = INSTANCE + `
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u,
+              @location(1) b: vec4u, @location(2) c: vec4u) -> Surface {
+  let v = instanceVertex(i, a, b, c);
+  return projectSurface(bitcast<vec3f>(v.xyz), v.w);
+}
 `;
 
 // Only the color pass reads the extra endpoint. The depth pass, terrain,
 // and layers without wall AO keep the original 16-byte vertex layout.
-const WALL = BUILDING + `
-@vertex fn wall(@location(0) p: vec3f, @location(1) base: u32, @location(2) full: u32) -> Surface {
-  let color = mix(unpack4x8unorm(base), unpack4x8unorm(full), view.wallAO);
-  return Surface(buildingPosition(p), color, vec2f(1));
+const WALL = INSTANCE + `
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u,
+              @location(1) b: vec4u, @location(2) c: vec4u, @location(3) full: vec3u) -> Surface {
+  let v = instanceVertex(i, a, b, c);
+  // A packed band stores bottom, top right and top left in that order.
+  let band = select(select(full.x, full.y, i == 2u || i == 4u), full.z, i == 5u);
+  let endpoint = select(full[min(i, 2u)], band, c.x == 0xffffffffu);
+  var surface = projectSurface(bitcast<vec3f>(v.xyz), v.w);
+  surface.color = mix(surface.color, unpack4x8unorm(endpoint), view.wallAO);
+  return surface;
 }
 `;
 
 // Invert the perspective division at the fragment depth, just like
 // Drape::map_point. This also works for triangles clipped at the near plane.
-const DRAPE = SURFACE + `
+const DRAPE = TERRAIN + `
 @group(1) @binding(0) var ground: texture_2d<f32>;
 @group(1) @binding(1) var linearSampler: sampler;
 @fragment fn fs(in: Surface) -> @location(0) vec4f {
@@ -453,7 +489,7 @@ export class Executor {
   #depth?: GPUTexture;
   #samples: 1 | 4 = 1;
   #msaa?: SceneMSAA;
-  readonly #terrainPipeline: (samples: 1 | 4, grid: boolean, draped: boolean) => GPURenderPipeline;
+  readonly #terrainPipeline: (samples: 1 | 4, mode: 'depth' | 'opaque' | 'shade', draped: boolean) => GPURenderPipeline;
 
   /** Change coverage sampling for terrain and buildings on the next draw. */
   setSceneSamples(samples: 1 | 4) {
@@ -489,14 +525,16 @@ export class Executor {
   #covers = new Map<string, { texture: GPUTexture; bind: GPUBindGroup; views: GPUBuffer }>();
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
   /** Prepared but not presented. The buffers still hold what is on screen. */
-  #pending: Frame[] = [];
-  #shown?: { header: Header; hits: Hits };
+  #pending: PreparedFrame[] = [];
+  #shown?: { header: Header; hits?: Hits };
   uploaded = 0;
 
-  private constructor(device: GPUDevice, canvas: HTMLCanvasElement) {
+  private constructor(device: GPUDevice, canvas: HTMLCanvasElement | OffscreenCanvas) {
     this.#device = device;
     this.#composites = new Composites(device, 'rgba8unorm');
-    this.#context = canvas.getContext('webgpu') as unknown as GPUCanvasContext;
+    const context = canvas.getContext('webgpu');
+    if (!context || !('configure' in context)) throw new Error('WebGPU canvas is unavailable');
+    this.#context = context;
     this.#context.configure({
       device, format: 'rgba8unorm', alphaMode: 'premultiplied',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
@@ -526,17 +564,18 @@ export class Executor {
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
       ] }));
+      const building = code === BUILDING || code === WALL;
       const buffers: GPUVertexBufferLayout[] = formats.length ? [{
-        arrayStride: code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
-        stepMode: code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
+        arrayStride: building ? 48 : code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
+        stepMode: building || code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
         attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
       }] : [];
-      if (code === WALL) buffers.push({ arrayStride: 4, attributes: [{ shaderLocation: 2, offset: 0, format: 'uint32' }] });
+      if (code === WALL) buffers.push({ arrayStride: 12, stepMode: 'instance', attributes: [{ shaderLocation: 3, offset: 0, format: 'uint32x3' }] });
       return device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: groups }),
-        vertex: { module, buffers, entryPoint: code === WALL ? 'wall' : undefined },
+        vertex: { module, buffers },
         multisample: { count },
-        depthStencil: code === BUILDING || code === WALL || code === DRAPE ? {
+        depthStencil: building || code === PLANE || code === DRAPE ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: mode !== 'shade',
           depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal', stencilFront: stencil, stencilBack: stencil,
         } : { format: 'stencil8', stencilFront: stencil, stencilBack: stencil },
@@ -557,20 +596,22 @@ export class Executor {
     // triangles. Keep the depth/stencil target out of ordinary 2D frames.
     const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['uint32', 12]];
     const terrain = new Map<string, GPURenderPipeline>();
-    this.#terrainPipeline = (samples, grid, draped) => {
-      const key = [samples, grid, draped].join('/');
+    this.#terrainPipeline = (samples, mode, draped) => {
+      const key = [samples, mode, draped].join('/');
       let result = terrain.get(key);
       if (!result) {
-        result = pipeline(draped ? DRAPE : BUILDING, 0, formats,
-          grid ? {} : { compare: 'equal', passOp: 'increment-clamp' }, { mode: grid ? 'opaque' : 'shade', count: samples });
+        result = pipeline(draped ? DRAPE : PLANE, 0, formats,
+          mode === 'shade' ? { compare: 'equal', passOp: 'increment-clamp' } : {},
+          { mode, count: samples });
         terrain.set(key, result);
       }
       return result;
     };
-    this.#wallPipeline = count => pipeline(WALL, 0, formats, { compare: 'equal', passOp: 'increment-clamp' }, { count });
+    const records: [GPUVertexFormat, number][] = [['uint32x4', 0], ['uint32x4', 16], ['uint32x4', 32]];
+    this.#wallPipeline = count => pipeline(WALL, 0, records, { compare: 'equal', passOp: 'increment-clamp' }, { count });
     this.#buildingPipelines = count => {
-      return [pipeline(BUILDING, 0, formats, {}, { mode: 'depth', count }),
-        pipeline(BUILDING, 0, formats, { compare: 'equal', passOp: 'increment-clamp' }, { count })];
+      return [pipeline(BUILDING, 0, records, {}, { mode: 'depth', count }),
+        pipeline(BUILDING, 0, records, { compare: 'equal', passOp: 'increment-clamp' }, { count })];
     };
     const textured = (code: string, corners = true) =>
       pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, { textured: true });
@@ -607,12 +648,17 @@ export class Executor {
     };
   }
 
-  static async create(canvas: HTMLCanvasElement): Promise<Executor> {
+  static async create(canvas: HTMLCanvasElement | OffscreenCanvas): Promise<Executor> {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error('WebGPU is unavailable');
     const device = await adapter.requestDevice();
     device.addEventListener('uncapturederror', event => console.error(event.error.message));
-    return new Executor(device, canvas);
+    try {
+      return new Executor(device, canvas);
+    } catch (error) {
+      device.destroy();
+      throw error;
+    }
   }
 
   /** Layers that the presented frame leaves out, and why. */
@@ -623,15 +669,14 @@ export class Executor {
   /** Glyphs and icons in the presented frame, counting each pass. */
   get quads() { return this.#shown!.header.draws.reduce((n, d) => d.label ? n + d.pieces[0]![1] : n, 0); }
 
+  get lost() { return this.#device.lost; }
   get info() { return this.#device.adapterInfo; }
 
   /** Accept a frame without touching the screen, its buffers or its hits. */
-  prepare(frame: Frame) { this.#pending.push(frame); }
+  prepare(frame: PreparedFrame) { this.#pending.push(frame); }
 
   /** Show the newest prepared frame. Frames it overtakes still contribute their uploads. */
   present() {
-    const drops: number[] = [];
-    const unusedImages: number[] = [];
     this.uploaded = 0;
     for (const { bytes, hits } of this.#pending) {
       const [header, payload] = parse(bytes);
@@ -640,6 +685,16 @@ export class Executor {
       const cache = this.#ground;
       if (cache && (header.writes.some(w => cache.meshes.has(w.mesh))
           || header.resizes.some(r => cache.meshes.has(r.mesh)))) cache.draws = '';
+      // Drops name resources of earlier frames only. Retire them before
+      // allocating replacements, including when presenting several frames at once.
+      for (const id of header.drops) {
+        for (const buffer of Object.values(this.#meshes.get(id)!.buffers)) buffer.destroy();
+        this.#meshes.delete(id);
+      }
+      for (const id of header.unusedImages) {
+        this.#images.get(id)!.texture.destroy();
+        this.#images.delete(id);
+      }
       for (const c of header.creates) this.#create(c);
       for (const { mesh, sheet } of header.grows) this.#grow(this.#meshes.get(mesh)!, sheet);
       for (const { mesh: id, channel, size } of header.resizes) {
@@ -657,22 +712,12 @@ export class Executor {
         this.#device.queue.writeTexture({ texture }, payload, { offset: start, bytesPerRow: width * 4 }, [width, height]);
         this.#images.set(image, { texture, view: texture.createView(), binds: new Map() });
       }
-      unusedImages.push(...header.unusedImages);
       this.uploaded += payload.byteLength;
-      drops.push(...header.drops);
-      this.#shown?.hits.free();
+      this.#shown?.hits?.free();
       this.#shown = { header, hits };
     }
     this.#pending = [];
     this.redraw();
-    for (const id of drops) {
-      for (const buffer of Object.values(this.#meshes.get(id)!.buffers)) buffer.destroy();
-      this.#meshes.delete(id);
-    }
-    for (const id of unusedImages) {
-      this.#images.get(id)!.texture.destroy();
-      this.#images.delete(id);
-    }
   }
 
   /**
@@ -684,8 +729,8 @@ export class Executor {
    * from the CPU.
    */
   change(core: { gpuFrame(): Frame }, edit: () => void) {
-    for (const { hits } of this.#pending) hits.free();
-    this.#shown?.hits.free();
+    for (const { hits } of this.#pending) hits?.free();
+    this.#shown?.hits?.free();
     try {
       edit();
     } finally {
@@ -696,9 +741,9 @@ export class Executor {
 
   /** Forget everything, so that the frames of another core can follow. */
   reset() {
-    for (const { hits } of this.#pending) hits.free();
+    for (const { hits } of this.#pending) hits?.free();
     this.#pending = [];
-    this.#shown?.hits.free();
+    this.#shown?.hits?.free();
     for (const { buffers } of this.#meshes.values()) for (const buffer of Object.values(buffers)) buffer.destroy();
     for (const { texture } of this.#images.values()) texture.destroy();
     for (const map of [this.#meshes, this.#images]) map.clear();
@@ -722,10 +767,13 @@ export class Executor {
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = new Uint32Array(data.buffer);
-    draws.forEach(({ turn, owner, repeat, color, picture, perspective, rotation, shadow, ao, wall }, i) => {
+    draws.forEach(({ turn, owner, repeat, color, picture, perspective, rotation, heightScale, shadow, ao, wall }, i) => {
       if (wall) data[i * 64 + 28] = wall.intensity; // SurfaceView.wallAO
       if (ao) data.set([shadow!, ...ao], i * 64 + 12);
-      if (perspective && rotation) data.set(rotation, i * 64 + 24); // SurfaceView.rotation
+      if (perspective && rotation) {
+        data[i * 64 + 15] = heightScale ?? 1; // SurfaceView.scale
+        data.set(rotation, i * 64 + 24); // SurfaceView.rotation
+      }
       if (!turn) return;
       data.set(repeat?.offset ?? repeat?.gradient ?? (picture && (picture.under?.place ?? [0, 0, 0, 1])) ?? [], i * 64 + 16);
       data.set(color ?? repeat?.dash ?? [+(picture?.under?.nearest ?? 0)], i * 64 + 20);
@@ -734,9 +782,13 @@ export class Executor {
       data.set(turn, i * 64 + 14);
     });
     this.#device.queue.writeBuffer(views.buffer, 0, data);
+    // Flat passes always clear and discard stencil. Let supporting devices
+    // keep it in tile memory, even when a frame contains many such passes.
+    const attachment = GPUTextureUsage.RENDER_ATTACHMENT;
+    const transient = attachment | (GPUTextureUsage.TRANSIENT_ATTACHMENT ?? 0);
     if (this.#stencil?.width !== width || this.#stencil.height !== height) {
       this.#stencil?.destroy();
-      this.#stencil = this.#device.createTexture({ size: [width, height], format: 'stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      this.#stencil = this.#device.createTexture({ size: [width, height], format: 'stencil8', usage: transient });
     }
     const encoder = this.#device.createCommandEncoder();
     const owned = this.#cover(encoder, covers, width, height, views.buffer);
@@ -751,8 +803,9 @@ export class Executor {
       depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
     const samples = this.#samples;
+    const lastSurface = draws.findLastIndex(d => d.kind === 'extrusion' || d.kind === 'terrain');
     if (this.#depth && (this.#depth.width !== width || this.#depth.height !== height ||
-        this.#depth.sampleCount !== samples || !draws.some(d => d.kind === 'extrusion' || d.kind === 'terrain'))) {
+        this.#depth.sampleCount !== samples || lastSurface < 0)) {
       this.#depth.destroy();
       this.#depth = undefined;
       this.#msaa?.color.destroy();
@@ -860,7 +913,7 @@ export class Executor {
     }
     if (drape) {
       if (!this.#ground) {
-        const pipeline = this.#terrainPipeline(samples, draws.some(d => !!d.grid), true);
+        const pipeline = this.#terrainPipeline(samples, draws.some(d => !!d.grid) ? 'opaque' : 'shade', true);
         const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
         const view = texture.createView();
@@ -925,8 +978,6 @@ export class Executor {
       }
       pass?.end();
       pass = undefined;
-      this.#depth ??= this.#device.createTexture({ size: [width, height], sampleCount: samples,
-        format: 'depth24plus-stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
       const aa = samples === 4 ? this.#msaa ??= new SceneMSAA(this.#device, width, height) : undefined;
       const [depth, color] = this.#building[samples] ??= this.#buildingPipelines(samples);
       // Keep the per-sample terrain color until every overlying building
@@ -936,6 +987,17 @@ export class Executor {
         const terrain = draws[i]!.kind === 'terrain';
         let end = next(i + 1);
         if (!terrain) while (draws[end]?.kind === 'extrusion') end = next(end + 1);
+        // Terrain and separated runs of buildings share depth across passes.
+        // A single run (even with 2D overlays above it) needs no backing store.
+        const store = end <= lastSurface ? 'store' : 'discard';
+        if (!hasDepth) {
+          const usage = store === 'discard' ? transient : attachment;
+          if (this.#depth?.usage !== usage) {
+            this.#depth?.destroy();
+            this.#depth = this.#device.createTexture({ size: [width, height], sampleCount: samples,
+              format: 'depth24plus-stencil8', usage });
+          }
+        }
         const resolve = aa && !painted && !surface(end);
         const scene = encoder.beginRenderPass({
           colorAttachments: [{
@@ -943,9 +1005,9 @@ export class Executor {
             loadOp: first && (aa || !painted) ? 'clear' : 'load',
             clearValue: painted ? [0, 0, 0, 0] : { r, g, b, a }, storeOp: resolve ? 'discard' : 'store',
           }],
-          depthStencilAttachment: { view: this.#depth.createView(), depthClearValue: 1,
-            depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: 'store',
-            stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: 'store' },
+          depthStencilAttachment: { view: this.#depth!.createView(), depthClearValue: 1,
+            depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: store,
+            stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: store },
         });
         const draw = (j: number) => {
           const d = draws[j]!;
@@ -955,14 +1017,15 @@ export class Executor {
           if (d.grid) {
             scene.setIndexBuffer(buffers.index!, 'uint32');
             for (const [first, count] of d.pieces) scene.drawIndexed(count, 1, first);
-          } else scene.draw(d.pieces[0]![1]);
+          } else if (d.kind === 'extrusion') scene.draw(6, d.pieces[0]![1] / 3);
+          else scene.draw(d.pieces[0]![1]);
         };
         // The indexed grid is opaque even under a transparent map texture.
         // Shade the closest sample in one pass. Transparent planes and
         // buildings still need the depth prepass to avoid blending twice.
         const grid = draws[i]!.grid;
         if (!haveRoofs && !grid) {
-          scene.setPipeline(depth);
+          scene.setPipeline(terrain ? this.#terrainPipeline(samples, 'depth', false) : depth);
           if (terrain) draw(i);
           else {
             // All layers share depth, including those above a 2D overlay.
@@ -971,10 +1034,10 @@ export class Executor {
           }
         }
         hasDepth = true;
-        if (grid || (terrain && this.#ground)) {
-          scene.setPipeline(this.#terrainPipeline(samples, !!grid, !!this.#ground));
+        if (terrain) {
+          scene.setPipeline(this.#terrainPipeline(samples, grid ? 'opaque' : 'shade', !!this.#ground));
           if (this.#ground) scene.setBindGroup(1, this.#ground.bind);
-        } else if (terrain) scene.setPipeline(color);
+        }
         for (; i < end; i = next(i + 1)) {
           if (!terrain) {
             const wall = draws[i]!.wall;
@@ -997,7 +1060,7 @@ export class Executor {
   }
 
   /** Feature IDs under a point of the presented frame, topmost first. */
-  hits(x: number, y: number) { return this.#shown!.hits.at(x, y); }
+  hits(x: number, y: number) { return this.#shown!.hits?.at(x, y) ?? []; }
 
   /** Read the canvas back. Call in the task that drew it. */
   async pixels(): Promise<Uint8Array> {
@@ -1020,8 +1083,8 @@ export class Executor {
 
   /** Free the hits, the buffers and the device. */
   destroy() {
-    for (const { hits } of this.#pending) hits.free();
-    this.#shown?.hits.free();
+    for (const { hits } of this.#pending) hits?.free();
+    this.#shown?.hits?.free();
     this.#device.destroy();
   }
 

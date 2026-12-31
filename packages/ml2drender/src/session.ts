@@ -3,7 +3,7 @@ import {
   type ReadonlyView, type RenderedImage, type RenderResult, type CameraState, type ScreenCamera, type StyleSpecification, type View,
   coreState, coreView, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, prepareStyle, validateState,
 } from './api.ts';
-import { capture, captureStyle, planEdits } from './snapshot.ts';
+import { capture, captureStyle, planEdits, sameValue } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import {
   disabled, FrameQuery, type ClusterFeature, type ClusterLeavesOptions, type FeatureQueryOptions,
@@ -291,30 +291,6 @@ function changesDownloads(before: StyleSpecification, after: StyleSpecification)
     !!source && !(source.type === 'geojson' && typeof source.data === 'object');
   return [...new Set([...Object.keys(a), ...Object.keys(b)])]
     .some(id => a[id] !== b[id] && (loads(a[id]) || loads(b[id])));
-}
-
-export function sameValue(a: unknown, b: unknown): boolean {
-  // Encoded worker declarations use NaN for an already acknowledged source.
-  if (a === b || (Number.isNaN(a) && Number.isNaN(b))) return true;
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
-    return true;
-  }
-  if (Array.isArray(b)) return false;
-  const oa = a as Record<string, unknown>, ob = b as Record<string, unknown>;
-  let count = 0;
-  for (const key in oa) {
-    if (!Object.hasOwn(oa, key)) continue;
-    count++;
-    if (!Object.hasOwn(ob, key) || !sameValue(oa[key], ob[key])) return false;
-  }
-  for (const key in ob) {
-    if (!Object.hasOwn(ob, key)) continue;
-    if (--count < 0) return false;
-  }
-  return count === 0;
 }
 
 function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Composition): Composition {
@@ -790,7 +766,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (initialized) {
         // The checked constructor has already installed the complete declaration.
       } else if (edits === null) {
-        backend.setStyle(...prepareStyle(next, backend.sourceFilters, !!input.overlays?.length));
+        backend.setStyle(...prepareStyle(next, backend.sourceFilters, input.overlays?.length ? 'composed' : 'session'));
       } else if (edits.length) {
         try {
           backend.editLayers(serializeStylePatch(edits, backend.snapshot.revision), edits);
@@ -800,7 +776,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
           // This also attributes the failure without validating it all on every paint change.
           checkBase();
           if (request.composed && !checkFragments) validateOverlays(backend, input, previous?.input);
-          backend.setStyle(...prepareStyle(next, backend.sourceFilters, !!input.overlays?.length));
+          backend.setStyle(...prepareStyle(next, backend.sourceFilters, input.overlays?.length ? 'composed' : 'session'));
         }
       } else if (staged) {
         // init() is lazy. Materialize a fresh core without fetching resources or invoking editLayers('[]').

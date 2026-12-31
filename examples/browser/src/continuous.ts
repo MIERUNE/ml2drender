@@ -31,8 +31,8 @@ function samePosition(previous: ContinuousView, next: ContinuousView) {
 /** Present the basemap and GeoJSON together. GL JS handles navigation and hit testing. */
 export function continuousView(
   map: MapLibreMap, worker: TileWorker, current: () => Frame, pixelRatio: number,
-  record: (renderMs: number, started: number) => void, status: (message: string) => void,
-  fail: (error: unknown) => void, peer?: MapLibreMap,
+  record: (renderMs: number, started: number, skipped?: string[]) => void, status: (message: string) => void,
+  fail: (error: unknown) => void, peer?: MapLibreMap, snapPan = true,
 ) {
   const canvas = document.createElement('canvas');
   canvas.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none';
@@ -78,7 +78,7 @@ export function continuousView(
     const previous = displayed;
     const sameViewport = previous && displayedCrs === crs?.name && previous.zoom === zoom &&
       previous.bearing === view.bearing && previous.width === width && previous.height === height;
-    if (sameViewport && moving() && !crs && view.bearing === 0 && map.getProjection()?.type === 'mercator') {
+    if (snapPan && sameViewport && moving() && !crs && view.bearing === 0 && map.getProjection()?.type === 'mercator') {
       panOrigin ??= previous.center;
       view.pan = pixelPan(panOrigin, view);
     } else {
@@ -94,7 +94,7 @@ export function continuousView(
     status(`Rendering view · zoom ${zoom.toFixed(2)}`);
     const started = performance.now();
     try {
-      const { bitmap, renderMs, loading: incomplete, fading: more } = await worker.renderView(view, crs, signal);
+      const { bitmap, renderMs, loading: incomplete, fading: more, skipped } = await worker.renderView(view, crs, signal);
       try {
         if (signal.aborted) return;
         if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
@@ -113,7 +113,7 @@ export function continuousView(
       displayedCrs = crs?.name;
       fading = !!more;
       loading = !!incomplete;
-      record(renderMs, started);
+      record(renderMs, started, skipped);
       if (!pending && !animation && fading) animation = requestAnimationFrame(schedule);
       else if (!pending && loading) status(`Loading · zoom ${zoom.toFixed(2)}`);
       else if (!pending && !animation && !moving()) status(`Done · zoom ${zoom.toFixed(2)}`);

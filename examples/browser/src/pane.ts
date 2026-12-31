@@ -7,11 +7,12 @@ import type { Crs } from './projections.ts';
 import { tileMargin } from './tile-options.ts';
 import { TileWorker } from './worker-client.ts';
 
-export type Engine = 'continuous' | 'tiles' | 'gl';
+export type Engine = 'continuous' | 'webgpu' | 'tiles' | 'gl';
 
 export interface Report {
   message: string;
   error?: boolean;
+  skipped?: string[];
   /** The first complete picture since the pane was last set up. */
   loadedMs?: number;
   frameMs?: number;
@@ -28,6 +29,7 @@ export interface SharedView {
   globe: boolean;
   /** The other map can drive the camera in the comparison view. */
   peer: MapLibreMap;
+  onGpuFailure: (error: unknown) => void;
   /** The flat map's CRS, or undefined for Web Mercator. */
   crs?: Crs;
   /** The camera for a map that changes its projection. */
@@ -56,6 +58,7 @@ export class Pane {
   private frames: number[] = [];
   private stop?: () => void;
   private margin = 0;
+  private skipped?: string[];
 
   constructor(name: string, container: HTMLElement, wasm: Promise<WebAssembly.Module>, report: (report: Report) => void) {
     this.scheme = `ml2d-${name}`;
@@ -159,11 +162,12 @@ export class Pane {
 
   private update(message: string) {
     const sorted = [...this.frames].sort((a, b) => a - b);
-    this.report({ message, loadedMs: this.loadedMs, frameMs: sorted[sorted.length >> 1] });
+    this.report({ message, skipped: this.skipped, loadedMs: this.loadedMs, frameMs: sorted[sorted.length >> 1] });
   }
 
   clear() {
     this.revision++;
+    this.worker.clear();
     this.stop?.();
     this.stop = undefined;
     this.started = 0;
@@ -171,12 +175,18 @@ export class Pane {
     this.map.setStyle(empty(), { diff: false });
   }
 
-  async show(source: StyleSpecification, engine: Engine, { globe, crs, camera, localFonts, overlapGlyphs, peer }: SharedView) {
+  async show(source: StyleSpecification, engine: Engine, { globe, crs, camera, localFonts, overlapGlyphs, peer, onGpuFailure }: SharedView) {
     const revision = ++this.revision;
+    const fail = (error: unknown) => {
+      if (revision !== this.revision) return;
+      if (engine === 'webgpu') onGpuFailure(error);
+      else this.fail(error);
+    };
     this.stop?.();
     this.stop = undefined;
     this.override = undefined;
     this.frames = [];
+    this.skipped = undefined;
     this.loadedMs = undefined;
     this.started = 0;
     this.report({ message: 'Loading' });
@@ -186,7 +196,7 @@ export class Pane {
     try {
       // Only a reprojected GL source goes through the Wasm worker. Native
       // GL sources can start loading while the other pane compiles Wasm.
-      const continuous = engine === 'continuous' || (engine === 'tiles' && globe);
+      const continuous = engine === 'continuous' || engine === 'webgpu';
       if (engine !== 'gl' || crs) {
         this.worker.prepare(continuous);
         await this.wasm;
@@ -196,6 +206,7 @@ export class Pane {
       if (engine === 'gl') {
         this.crs = crs;
         if (crs) await this.worker.init(style, false, glyphs);
+        else this.worker.clear();
         if (revision !== this.revision) return;
         this.started = started;
         const drawn = crs
@@ -205,15 +216,15 @@ export class Pane {
         return;
       }
       this.margin = tileMargin(style);
-      await this.worker.init(style, continuous, glyphs);
+      await this.worker.init(style, continuous, glyphs, engine === 'webgpu');
       if (revision !== this.revision) return;
       this.crs = crs;
       this.started = started;
       if (continuous) {
         this.setStyle({ ...empty(), projection }, camera);
         this.stop = continuousView(this.map, this.worker, () => this.override ?? { crs: this.rendererCrs() }, PIXEL_RATIO,
-          ms => { this.frame(ms); this.onPicture?.(this.frameCanvas()); },
-          message => { if (message.startsWith('Done')) this.done(); }, error => this.fail(error), peer);
+          (ms, _, skipped) => { this.skipped = skipped; this.frame(ms); this.onPicture?.(this.frameCanvas()); },
+          message => { if (message.startsWith('Done')) this.done(); }, fail, peer, engine !== 'webgpu');
       } else {
         this.setStyle({
           ...empty(),
@@ -223,7 +234,7 @@ export class Pane {
         }, camera);
       }
     } catch (error) {
-      if (revision === this.revision) this.fail(error);
+      fail(error);
     }
   }
 }

@@ -14,6 +14,8 @@ export function workload(style: string): 'realistic' | 'micro' {
       return 'realistic';
     case 'fill':
     case 'line':
+    case 'buildings':
+    case 'buildings, shadows and ambient occlusion':
     case 'globe-fill':
     case 'lengths':
     case 'lines':

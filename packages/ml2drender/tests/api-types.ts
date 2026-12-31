@@ -1,7 +1,7 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   attachMapCanvas, createCache, createCanvasPresenter, createMapSession, createMercatorMotion, createOverlayCollector,
-  fitMercatorBounds, MapRenderer, transformMercatorView,
+  FeatureSet, fitMercatorBounds, MapRenderer, transformMercatorView,
   type ClusterFeature, type MapCanvasController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult,
   type FeatureState, type InitOptions, type LayerEdit, type MapImage, type OverlayCollector, type OverlayRegistration,
   type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View, type WorkerMapSession,
@@ -257,3 +257,18 @@ function browserHost(canvas: HTMLCanvasElement, worker?: WorkerMapSession) {
   session.dispose();
 }
 void browserHost;
+
+function editSites(features: FeatureSet['data']['features']) {
+  const sites = FeatureSet.from(features, { key: ['line', 'code'] as const });
+  const id = sites.idOf({ line: 'A', code: 1 });
+  const site = sites.get(id);
+  if (!site) return;
+  const moved = sites.update(id, { ...site, geometry: { type: 'Point', coordinates: [139, 35] } });
+  const restored: FeatureSet = moved.remove(id).insert(site);
+  const source: StyleSpecification['sources'][string] = { type: 'geojson', data: restored.data };
+  // @ts-expect-error Select a row by its displayed ID.
+  sites.get({ line: 'A', code: 1 });
+  // @ts-expect-error The session transfer format is private.
+  sites.transfer(moved);
+  return source;
+}

@@ -3,7 +3,7 @@ import {
 } from './api.ts';
 import { projectPoint, unprojectPoint } from './camera.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
-import { capture } from './snapshot.ts';
+import { capture, sameValue } from './snapshot.ts';
 import {
   attachSources, detachSources, encodeSources, sameSources, type DetachedSource, type KnownSources, type SentSource,
 } from './source-transfer.ts';
@@ -13,7 +13,7 @@ import type {
   SourceQueryOptions, SourceQueryResult, SourceTarget,
 } from './query.ts';
 import {
-  frameCamera, interruptFlag, notifyAll, rejected, sameValue, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints, type WorkerHints,
+  frameCamera, interruptFlag, notifyAll, rejected, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints, type WorkerHints,
   type RevisionToken, type SubmitOutcome,
 } from './session.ts';
 
@@ -183,7 +183,7 @@ interface Submission {
   readonly viewOnly?: true;
   readonly reuse?: readonly DeltaField[];
   readonly reuseOverlayStates?: ReadonlySet<string>;
-  /** Immutable sources, held by reference until the message is posted. The snapshot has `null` in their place. */
+  /** Immutable sources and FeatureSets, held by reference until the message is posted. The snapshot has `null` in their place. */
   readonly detached?: readonly DetachedSource[];
 }
 
@@ -220,9 +220,8 @@ function withPlain<T, R>(value: T, use: (value: T) => R): R {
 // our own copy and allocate only changed branches. Versioned sources may have
 // non-JSON placeholders that only the worker can resolve.
 function captureSubmission(message: Submission, previous?: Submission): Submission | SubmitOutcome {
-  if (message.detached) return cloneSubmission(message);
   if (!previous?.snapshot.style || message.snapshot.sourceVersions || previous.snapshot.sourceVersions) {
-    return withPlain(message, value => structuredClone(value));
+    return cloneSubmission(message);
   }
   const { style, ...rest } = message.snapshot;
   let owned: WireSnapshot['style'];
@@ -231,11 +230,11 @@ function captureSubmission(message: Submission, previous?: Submission): Submissi
   } catch (error) {
     return rejected('snapshot', error);
   }
-  const copy = withPlain({ ...message, snapshot: rest }, value => structuredClone(value));
+  const copy = cloneSubmission({ ...message, snapshot: rest });
   return { ...copy, snapshot: { ...copy.snapshot, style: owned } };
 }
 
-/** Copy a message, except for its immutable sources. */
+/** Copy a message, except for its detached sources. */
 function cloneSubmission<T extends Submission>({ detached, ...message }: T): T {
   const copy = withPlain(message, value => structuredClone(value)) as T;
   return detached ? { ...copy, detached } : copy;
@@ -862,11 +861,14 @@ export function createWorkerSession(
     confirmedRefs = sharedRefs;
     submissions++;
     try {
-      const { snapshot, detached } = immutable ? detachSources(encoded) : { snapshot: encoded };
-      const message: Submission = { snapshot, ...(detached && { detached }), ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }) };
+      const { snapshot, detached } = immutable ? detachSources(encoded)
+        : detachSources(encoded, fields => withPlain(fields, value => structuredClone(value)));
+      // After the last FeatureSet is gone, one more message lets both ends forget it.
+      const tracked = immutable || detached.length > 0 || sentSources.size > 0;
+      const message: Submission = { snapshot, ...(tracked && { detached }), ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }) };
       // Capture now, before user code can mutate the snapshot. A shared declaration
       // can still fail validation, in which case every caller receives the rejection.
-      const captured = drawing.size ? captureSubmission(message, held.at(-1)?.latest) : message;
+      const captured = drawing.size ? captureSubmission(message, immutable ? undefined : held.at(-1)?.latest) : message;
       if ('status' in captured) return captured;
       const group = drawing.size ? holdSubmission(captured) : undefined;
       const outcome = await (group?.result ?? rpc<SubmitOutcome>(id => send({ type: 'submit', id, ...captured })));

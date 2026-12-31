@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link id="renderer-wasm" rel="preload" as="fetch" crossorigin href="./node_modules/@ml2drender/wasm/wasm/ml2drender_wasm.wasm">
-<title>ml2drender: MapLibre maps without a GPU</title>
+<title>ml2drender: Compare map renderers</title>
 <link rel="stylesheet" href="./src/main.css">
 </head>
 <body>
 <header>
-  <h1>ml2drender <small>MapLibre styles, drawn on the CPU</small></h1>
+  <h1>ml2drender <small>MapLibre styles on CPU and WebGPU</small></h1>
   <div id="style-group">
     <label id="style-field" title="Map style"><span>Style</span><select id="style"></select></label>
     <button type="button" id="edit" class="tool" aria-label="Edit style JSON" title="Edit style JSON">
@@ -100,8 +100,9 @@
   <div class="pill">
     <b class="side"></b>
     <select class="engine" aria-label="Renderer">
-      <option value="continuous">ml2drender · frames</option>
-      <option value="tiles">ml2drender · tiles</option>
+      <option value="continuous">CPU · frames</option>
+      <option value="webgpu">WebGPU · preview</option>
+      <option value="tiles">CPU · tiles</option>
       <option value="gl">MapLibre GL JS</option>
     </select>
   </div>

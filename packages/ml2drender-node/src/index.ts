@@ -21,6 +21,7 @@ import { createSession, type MapSession, type SnapshotOptions } from '../../ml2d
 import type { StyleEdit } from '../../ml2drender/src/snapshot.ts';
 import { syncImages, type ImageSet } from '../../ml2drender/src/images.ts';
 
+export { FeatureSet } from '../../ml2drender/src/feature-set.ts';
 export { getFrameUpdate, type FrameUpdate } from '../../ml2drender/src/frame-update.ts';
 export type { MapImage } from '../../ml2drender/src/images.ts';
 
@@ -564,16 +565,18 @@ export class MapRenderer extends BaseMapRenderer {
   }
 }
 
-function createBackend(style: StyleSpecification, options: InitOptions, queryable = false) {
+function createBackend(style: StyleSpecification, options: InitOptions, session?: SnapshotOptions) {
   const ttlMs = cacheTtl(options);
   const filters = sourceFiltersJson(options);
-  return new NativeBackend(...prepareStyle(style, filters), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, glJsLineBreaks(options), filters, options.onResourceError);
+  const { queryable = false } = session ?? {};
+  const prepared = prepareStyle(style, filters, session ? 'session' : undefined);
+  return new NativeBackend(...prepared, options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, glJsLineBreaks(options), filters, options.onResourceError);
 }
 
 /** Create a declarative map session. The first submission initializes the renderer. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
   const { queryable, onResourceError = warnFailure } = options;
-  return createSession(async style => createBackend(style, { ...options, onResourceError }, queryable), options);
+  return createSession(async style => createBackend(style, { ...options, onResourceError }, { queryable }), options);
 }
 
 /** Options for a declarative native map session. */

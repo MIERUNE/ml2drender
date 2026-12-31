@@ -12,7 +12,7 @@ use std::cell::RefMut;
 /// The parts of a bucket that drawing completes.
 pub(super) struct BucketCaches<'a> {
     pub(super) outline: RefMut<'a, Vec<[u32; 2]>>,
-    pub(super) triangles: RefMut<'a, Vec<usize>>,
+    pub(super) triangles: RefMut<'a, Vec<u32>>,
     /// Projected outputs only.
     pub(super) edges: Option<RefMut<'a, EdgeCache>>,
     /// `fill-translate` in the world (= 1), for `edges`.
@@ -227,7 +227,7 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
     // Boundary scanning and antialias outlines need only ring vertices.
     let ring_count = ring_lens.iter().sum::<usize>();
     let mut spare = None;
-    let (active_screen, edge_tris): (&[[f64; 2]], Option<&[usize]>) =
+    let (active_screen, edge_tris): (&[[f64; 2]], Option<&[u32]>) =
         match caches.edges.as_mut().zip(ctx.transform.warp()).filter(|_| edge) {
             Some((edges, warp)) => {
                 let key = (i, tile.tf.tile.wrap, caches.tr_key);
@@ -394,8 +394,8 @@ fn draw_triangles<F: Fn([f64; 2]) -> [f64; 2]>(
     tile: &FillTile<F>,
     shape: &FillShape,
     active_screen: &[[f64; 2]],
-    edge_tris: Option<&[usize]>,
-    triangles_buf: &mut Vec<usize>,
+    edge_tris: Option<&[u32]>,
+    triangles_buf: &mut Vec<u32>,
     scratch: &mut FillScratch,
 ) {
     let FillShape { polygon, points, ring_lens, smooth, edge } = *shape;
@@ -408,7 +408,7 @@ fn draw_triangles<F: Fn([f64; 2]) -> [f64; 2]>(
     } else {
         Vec::new()
     };
-    let triangles: &[usize] = match edge_tris {
+    let triangles: &[u32] = match edge_tris {
         Some(t) => t,
         None => polygon.ensure_triangles(
             if rings { &ring_crs } else { points },
@@ -429,13 +429,14 @@ fn draw_triangles<F: Fn([f64; 2]) -> [f64; 2]>(
         scratch.checked.reset(triangles.len());
     }
     for t in triangles.as_chunks::<3>().0 {
-        let p = [active_screen[t[0]], active_screen[t[1]], active_screen[t[2]]];
-        let v = if patterned { [scratch.vary[t[0]], scratch.vary[t[1]], scratch.vary[t[2]]] } else { [[0.; 2]; 3] };
+        let [t0, t1, t2] = [t[0] as usize, t[1] as usize, t[2] as usize];
+        let p = [active_screen[t0], active_screen[t1], active_screen[t2]];
+        let v = if patterned { [scratch.vary[t0], scratch.vary[t1], scratch.vary[t2]] } else { [[0.; 2]; 3] };
         // Projections keep orientation and bend edges gently, except across a
         // singularity (e.g. near the antipode of an azimuthal projection, which spreads
         // a triangle's corners around the rim): its chord triangle would cover the map.
         if check_bent {
-            let tri = [points[t[0]], points[t[1]], points[t[2]]];
+            let tri = [points[t0], points[t1], points[t2]];
             if let Some([lo, hi]) = clip_z0
                 && tri.iter().any(|q| q[0] < lo || q[0] > hi)
             {
@@ -457,8 +458,9 @@ fn draw_triangles<F: Fn([f64; 2]) -> [f64; 2]>(
                 }
                 continue;
             }
+            let idx = [t0, t1, t2];
             if (0..3).any(|i| {
-                scratch.checked.test(t[i], t[(i + 1) % 3], || {
+                scratch.checked.test(idx[i], idx[(i + 1) % 3], || {
                     bent(to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3], BENT_MIN)
                 })
             }) {
@@ -476,7 +478,7 @@ fn draw_globe_poles<F: Fn([f64; 2]) -> [f64; 2]>(
     warp: &Warp,
     tile: &FillTile<F>,
     shape: &FillShape,
-    triangles_buf: &[usize],
+    triangles_buf: &[u32],
     scratch: &mut FillScratch,
 ) {
     let (FillShape { polygon, points, .. }, canonical) = (*shape, tile.tf.tile.canonical);
@@ -496,7 +498,7 @@ fn draw_globe_poles<F: Fn([f64; 2]) -> [f64; 2]>(
     scratch.pole_edges.clear();
     for t in tile_tris.as_chunks::<3>().0 {
         for i in 0..3 {
-            let (ia, ib) = (t[i], t[(i + 1) % 3]);
+            let (ia, ib) = (t[i] as usize, t[(i + 1) % 3] as usize);
             let (a, b) = (points[ia], points[ib]);
             if north.is_some() && a[1] <= 0.0 && b[1] <= 0.0 {
                 scratch.pole_edges.push((ia, ib, true));

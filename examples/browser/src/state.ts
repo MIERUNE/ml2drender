@@ -28,7 +28,7 @@ export interface State {
 }
 
 const layouts: readonly Layout[] = ['single', 'two-up', 'split', 'difference'];
-const engines: readonly Engine[] = ['continuous', 'tiles', 'gl'];
+const engines: readonly Engine[] = ['continuous', 'webgpu', 'tiles', 'gl'];
 
 export const defaults = (): State => ({
   layout: 'two-up',
@@ -80,4 +80,11 @@ export function fromHash(hash: string, styles: readonly string[], crss: readonly
     if (engines.includes(engine)) state[side] = engine;
   }
   return state;
+}
+
+/** Keep the user's flat-map preference while visiting another projection. */
+export function activeEngine(engine: Engine, globe: boolean, projected: boolean, hasGpu: boolean): Engine {
+  if (engine === 'webgpu' && (globe || projected || !hasGpu)) return 'continuous';
+  if (engine === 'tiles' && globe) return 'continuous';
+  return engine;
 }

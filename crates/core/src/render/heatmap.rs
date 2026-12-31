@@ -50,25 +50,169 @@ fn color_ramp(layer: &Layer, ctx: &Ctx) -> [[f32; 4]; 256] {
     })
 }
 
-/// The heatmap's premultiplied color per canvas pixel (to blend in layer order, and again over
-/// later opaque-pass pixels). Empty if nothing is drawn.
-pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> Vec<Rgba> {
+/// Retained quarter-resolution heatmap data used only to reapply a heatmap over later
+/// opaque-pass pixels (`0.25 B/px` + 4 KB ramp, vs `16 B/px` for a full-res RGBA buffer).
+pub struct HeatmapResult {
+    w4: usize,
+    h4: usize,
+    density: Vec<f32>,
+    ramp: [[f32; 4]; 256],
+    opacity: f32,
+    empty: Rgba,
+    globe_mask: Option<BitSet>,
+    has_alpha: bool,
+}
+
+impl HeatmapResult {
+    #[cfg(feature = "scene-capture")]
+    pub(crate) fn has_alpha(&self) -> bool {
+        self.has_alpha
+    }
+
+    #[inline]
+    fn color_at(&self, d: f32) -> Rgba {
+        if d == 0.0 {
+            return self.empty;
+        }
+        let tx = d * 256.0 - 0.5;
+        let i0 = tx.floor();
+        let f = tx - i0;
+        let c = |i: i64| self.ramp[i.clamp(0, 255) as usize];
+        let (a, b) = (c(i0 as i64), c(i0 as i64 + 1));
+        std::array::from_fn(|k| (a[k] * (1.0 - f) + b[k] * f) * self.opacity)
+    }
+
+    fn blend_all(&mut self, target: &mut Target) {
+        let non_zero = |c: Rgba| c[0] != 0.0 || c[1] != 0.0 || c[2] != 0.0 || c[3] != 0.0;
+        let empty_non_zero = non_zero(self.empty);
+        if self.density.is_empty() {
+            if !empty_non_zero {
+                return;
+            }
+            self.has_alpha = self.empty[3] > 0.0;
+            match &self.globe_mask {
+                Some(mask) => {
+                    for (word_idx, &word) in mask.words().iter().enumerate() {
+                        let mut w = word;
+                        let base = word_idx << 6;
+                        while w != 0 {
+                            let i = base + w.trailing_zeros() as usize;
+                            w &= w - 1;
+                            target.blend(i, self.empty);
+                        }
+                    }
+                }
+                None => {
+                    for i in 0..target.w * target.h {
+                        target.blend(i, self.empty);
+                    }
+                }
+            }
+            return;
+        }
+        let (w4, h4) = (self.w4, self.h4);
+        let xs: Vec<_> = (0..target.w).map(|x| sample_axis(x, target.w, w4)).collect();
+        let mut has_alpha = false;
+        for y in 0..target.h {
+            let (y0, y1, fy) = sample_axis(y, target.h, h4);
+            let a = &self.density[y0 * w4..(y0 + 1) * w4];
+            let b = &self.density[y1 * w4..(y1 + 1) * w4];
+            let row_base = y * target.w;
+            for (x, &(x0, x1, fx)) in xs.iter().enumerate() {
+                let idx = row_base + x;
+                if let Some(mask) = &self.globe_mask
+                    && !mask.get(idx)
+                {
+                    continue;
+                }
+                let (a0, a1, b0, b1) = (a[x0], a[x1], b[x0], b[x1]);
+                if a0 == 0.0 && a1 == 0.0 && b0 == 0.0 && b1 == 0.0 {
+                    if empty_non_zero {
+                        has_alpha |= self.empty[3] > 0.0;
+                        target.blend(idx, self.empty);
+                    }
+                    continue;
+                }
+                let d = (a0 * (1.0 - fx) + a1 * fx) * (1.0 - fy) + (b0 * (1.0 - fx) + b1 * fx) * fy;
+                let c = self.color_at(d);
+                if non_zero(c) {
+                    has_alpha |= c[3] > 0.0;
+                    target.blend(idx, c);
+                }
+            }
+        }
+        self.has_alpha = has_alpha;
+    }
+
+    fn blend_masked(&self, target: &mut Target, only: &BitSet) {
+        let non_zero = |c: Rgba| c[0] != 0.0 || c[1] != 0.0 || c[2] != 0.0 || c[3] != 0.0;
+        let empty_non_zero = non_zero(self.empty);
+        let (tw, th, w4, h4) = (target.w, target.h, self.w4, self.h4);
+        for (word_idx, &word) in only.words().iter().enumerate() {
+            let mut w = word;
+            let base = word_idx << 6;
+            while w != 0 {
+                let idx = base + w.trailing_zeros() as usize;
+                w &= w - 1;
+                if idx >= tw * th {
+                    continue;
+                }
+                if let Some(mask) = &self.globe_mask
+                    && !mask.get(idx)
+                {
+                    continue;
+                }
+                if self.density.is_empty() {
+                    if empty_non_zero {
+                        target.blend(idx, self.empty);
+                    }
+                    continue;
+                }
+                let x = idx % tw;
+                let y = idx / tw;
+                let (x0, x1, fx) = sample_axis(x, tw, w4);
+                let (y0, y1, fy) = sample_axis(y, th, h4);
+                let a = &self.density[y0 * w4..(y0 + 1) * w4];
+                let b = &self.density[y1 * w4..(y1 + 1) * w4];
+                let d = (a[x0] * (1.0 - fx) + a[x1] * fx) * (1.0 - fy) + (b[x0] * (1.0 - fx) + b[x1] * fx) * fy;
+                let c = self.color_at(d);
+                if non_zero(c) {
+                    target.blend(idx, c);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn sample_axis(p: usize, size: usize, texels: usize) -> (usize, usize, f32) {
+    let u = (p as f32 + 0.5) / size as f32 * texels as f32 - 0.5;
+    let i = u.floor() as i64;
+    let clamp = |x: i64| x.clamp(0, texels as i64 - 1) as usize;
+    (clamp(i), clamp(i + 1), u - u.floor())
+}
+
+/// Draw a heatmap directly into `target` without allocating a full-resolution RGBA buffer.
+/// Returns compact quarter-resolution data if the heatmap drew anything (to reapply over later
+/// opaque-pass pixels).
+pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> Option<HeatmapResult> {
     let t = ctx.transform;
     let dummy = super::dummy_tile();
     let opacity = num(&ctx.paint(layer, Paint::HeatmapOpacity, None, &dummy)) as f32;
     if opacity == 0.0 {
-        return Vec::new();
+        return None;
     }
     let intensity = num(&ctx.paint(layer, Paint::HeatmapIntensity, None, &dummy)) as f32;
     // The offscreen framebuffer is a quarter of the canvas (sizes truncated like GLsizei).
     let (w4, h4) = (target.w / 4, target.h / 4);
     if w4 == 0 || h4 == 0 {
-        return Vec::new();
+        return None;
     }
     let (sx, sy) = (w4 as f64 / target.w as f64, h4 as f64 / target.h as f64);
     let mut density: Vec<f32> = Vec::new();
     let mut any_density = false;
     let globe_warp = t.warp().filter(|w| w.is_globe());
+    let axis_aligned = globe_warp.is_none() && (t.is_projected() || t.bearing_rad == 0.0);
     // A transition can still depend on a feature through the previous value.
     let shared = |key| !ctx.has_paint_transition_key(layer.index, key) && layer.paint(key).is_feature_constant();
     let shared_weight = shared(Paint::HeatmapWeight);
@@ -78,6 +222,7 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
     // Reuse up to four vertices across all 18 triangles per globe point.
     // Allocate only when a triangle reaches the visible hemisphere.
     let mut clipped: Vec<([f64; 2], [f32; 2])> = Vec::new();
+    let mut gx_buf: Vec<f32> = Vec::new();
     for tf in tiles {
         if globe_warp.is_some() && !seen_tiles.insert(tf.tile.canonical) {
             continue;
@@ -216,6 +361,36 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
                 if density.is_empty() {
                     density.resize(w4 * h4, 0.0);
                 }
+                if axis_aligned && pos[1][0] > pos[0][0] && pos[2][1] > pos[0][1] {
+                    // Axis-aligned Gaussian kernel: factor `exp(-4.5 * (vx² + vy²))` into
+                    // `exp(-4.5 * vx²) * exp(-4.5 * vy²)` (O(rx + ry) exp() calls vs O(rx * ry)).
+                    let x0 = (min_x - 0.5).ceil().max(0.0) as usize;
+                    let x1 = (max_x - 0.5).ceil().clamp(0.0, w4 as f64) as usize;
+                    let y0 = ((min_y - 0.5).floor() + 1.0).max(0.0) as usize;
+                    let y1 = ((max_y - 0.5).floor() + 1.0).clamp(0.0, h4 as f64) as usize;
+                    if x0 < x1 && y0 < y1 {
+                        let inv_w = 2.0 / (max_x - min_x);
+                        let inv_h = 2.0 / (max_y - min_y);
+                        gx_buf.clear();
+                        gx_buf.extend((x0..x1).map(|x| {
+                            let vx = ((x as f64 + 0.5 - min_x) * inv_w - 1.0) as f32 * s;
+                            (-4.5 * vx * vx).exp()
+                        }));
+                        for y in y0..y1 {
+                            let vy = ((y as f64 + 0.5 - min_y) * inv_h - 1.0) as f32 * s;
+                            let wy = val0 * (-4.5 * vy * vy).exp();
+                            let row = &mut density[y * w4 + x0..y * w4 + x1];
+                            for (dst, &wx) in row.iter_mut().zip(&gx_buf) {
+                                let next = f16(*dst + f16(wy * wx));
+                                if next != 0.0 {
+                                    *dst = next;
+                                    any_density = true;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let vary = corners.map(|e| [e[0] * s, e[1] * s]);
                 for tri in [[0, 3, 1], [0, 2, 3]] {
                     raster::for_each_pixel(w4, h4, tri.map(|i| pos[i]), |x, y, b| {
@@ -236,97 +411,41 @@ pub fn draw_heatmap(target: &Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeat
             }
         }
     }
-    // `heatmap_texture`: upsample the density (LINEAR, clamp) and look up the ramp.
+    // Apply opacity after interpolation, matching the shader's rounding for translucent layers.
     let ramp = color_ramp(layer, ctx);
-    let ramp_at = |u: f32| -> Rgba {
-        let tx = u * 256.0 - 0.5;
-        let i0 = tx.floor();
-        let f = tx - i0;
-        let c = |i: i64| ramp[i.clamp(0, 255) as usize];
-        let (a, b) = (c(i0 as i64), c(i0 as i64 + 1));
-        std::array::from_fn(|k| a[k] * (1.0 - f) + b[k] * f)
+    let empty = ramp[0].map(|v| v * opacity);
+    if !any_density && empty == [0.0; 4] {
+        return None;
+    }
+    let globe_mask = globe_warp.filter(|w| w.size == [target.w, target.h]).map(|w| {
+        let mut mask = BitSet::zeroed(target.w * target.h);
+        for (i, world) in w.pixel_world().enumerate() {
+            if world[0].is_finite() {
+                mask.set(i);
+            }
+        }
+        mask
+    });
+    let mut result = HeatmapResult {
+        w4,
+        h4,
+        density: if any_density { density } else { Vec::new() },
+        ramp,
+        opacity,
+        empty,
+        globe_mask,
+        has_alpha: false,
     };
-    // Empty regions can be colored by a custom ramp.
-    let color = |d| ramp_at(d).map(|v| v * opacity);
-    let empty = color(0.);
-    let mut globe_pixels = globe_warp.filter(|w| w.size == [target.w, target.h]).map(|w| w.pixel_world());
-    if !any_density {
-        if empty == [0.0; 4] {
-            return Vec::new();
-        }
-        let mut out = vec![[0.0; 4]; target.w * target.h];
-        match globe_pixels {
-            Some(gp) => {
-                for (pixel, world) in out.iter_mut().zip(gp) {
-                    if world[0].is_finite() {
-                        *pixel = empty;
-                    }
-                }
-            }
-            None => out.fill(empty),
-        }
-        return out;
-    }
-    let sample_axis = |p: usize, size: usize, texels: usize| {
-        let u = (p as f32 + 0.5) / size as f32 * texels as f32 - 0.5;
-        let i = u.floor() as i64;
-        let clamp = |x: i64| x.clamp(0, texels as i64 - 1) as usize;
-        (clamp(i), clamp(i + 1), u - u.floor())
-    };
-    let xs: Vec<_> = (0..target.w).map(|x| sample_axis(x, target.w, w4)).collect();
-    let mut out = vec![[0.0; 4]; target.w * target.h];
-    let row = |y: usize| &density[y * w4..(y + 1) * w4];
-    for y in 0..target.h {
-        let (y0, y1, fy) = sample_axis(y, target.h, h4);
-        let (a, b) = (row(y0), row(y1));
-        let dst = &mut out[y * target.w..(y + 1) * target.w];
-        for (pixel, &(x0, x1, fx)) in dst.iter_mut().zip(&xs) {
-            if let Some(gp) = globe_pixels.as_mut()
-                && !gp.next().unwrap()[0].is_finite()
-            {
-                continue;
-            }
-            let d = (a[x0] * (1.0 - fx) + a[x1] * fx) * (1.0 - fy) + (b[x0] * (1.0 - fx) + b[x1] * fx) * fy;
-            *pixel = if d == 0. { empty } else { color(d) };
-        }
-    }
-    out
-}
-
-/// Blend a heatmap's colors, at all pixels or only where `only` is set.
-pub fn blend(target: &mut Target, colors: &[Rgba], only: Option<&BitSet>) {
-    match only {
-        None => {
-            for (i, c) in colors.iter().enumerate() {
-                if c.iter().any(|&v| v != 0.0) {
-                    target.blend(i, *c);
-                }
-            }
-        }
-        Some(only) => {
-            for (word_idx, &word) in only.words().iter().enumerate() {
-                let mut w = word;
-                let base = word_idx << 6;
-                while w != 0 {
-                    let i = base + w.trailing_zeros() as usize;
-                    w &= w - 1;
-                    if let Some(c) = colors.get(i)
-                        && c.iter().any(|&v| v != 0.0)
-                    {
-                        target.blend(i, *c);
-                    }
-                }
-            }
-        }
-    }
+    result.blend_all(target);
+    Some(result)
 }
 
 /// Blend the heatmaps again over the pixels the last layer wrote in the opaque pass.
-pub fn reapply(target: &mut Target, heatmaps: &[Vec<Rgba>]) {
+pub fn reapply(target: &mut Target, heatmaps: &[HeatmapResult]) {
     let only = std::mem::take(&mut target.opaque);
     if only.any() {
-        for colors in heatmaps {
-            blend(target, colors, Some(&only));
+        for hm in heatmaps {
+            hm.blend_masked(target, &only);
         }
     }
 }
@@ -408,6 +527,95 @@ mod tests {
         assert_eq!(&globe_rgba[..4], &[0, 0, 0, 0]);
         let center = (128 * 256 + 128) * 4;
         assert_eq!(&globe_rgba[center..center + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn heatmap_reapplies_over_opaque_fill_and_matches_separable_gaussian() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+
+        let pts = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}},
+                {"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [0.0004, -0.0003]}}
+            ]
+        });
+        let poly = json!({
+            "type": "Feature",
+            "properties": {},
+            "geometry": {"type": "Polygon", "coordinates": [[[-0.002, -0.002], [0.002, -0.002], [0.002, 0.002], [-0.002, 0.002], [-0.002, -0.002]]]}
+        });
+        // Opaque fill ABOVE heatmap in style order is drawn in the opaque pass, so `reapply`
+        // must re-blend the heatmap over non-occluded pixels while keeping the fill opaque on top.
+        let style = json!({
+            "version": 8,
+            "sources": {
+                "p": {"type": "geojson", "data": pts},
+                "f": {"type": "geojson", "data": poly}
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#ffffff"}},
+                {"id": "base", "type": "fill", "source": "f", "paint": {"fill-color": "#204060"}},
+                {"id": "heat", "type": "heatmap", "source": "p", "paint": {
+                    "heatmap-radius": 24,
+                    "heatmap-opacity": 0.75,
+                    "heatmap-color": ["interpolate", ["linear"], ["heatmap-density"],
+                        0, "rgba(0,0,0,0)", 0.5, "rgba(255,128,0,0.8)", 1, "rgba(255,0,0,1)"]
+                }}
+            ]
+        });
+        let view = View {
+            center: [0.0, 0.0],
+            zoom: 15.0,
+            bearing: 0.0,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let img = Renderer::new(&style.to_string(), view).unwrap().render().unwrap();
+        // Center pixel sits over the opaque fill (#204060 = [32, 64, 96]) AND the heatmap peak:
+        // red rises well above blue, and matches a non-opaque-pass base within rounding.
+        let c = (64 * 128 + 64) * 4;
+        assert!(
+            img[c] > 90 && img[c] > img[c + 2] + 30,
+            "expected heatmap blended over opaque fill at center, got {:?}",
+            &img[c..c + 4]
+        );
+        let mut translucent_base = style.clone();
+        translucent_base["layers"][1]["paint"]["fill-opacity"] = json!(0.999);
+        let ref_img = Renderer::new(&translucent_base.to_string(), view).unwrap().render().unwrap();
+        let max_reapply_diff = img.iter().zip(&ref_img).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+        assert!(max_reapply_diff <= 2, "opaque-pass heatmap differed from translucent base by {max_reapply_diff}");
+        // Compare against a 180-degree rotated view (takes the non-axis-aligned triangle path) for point at origin.
+        let mut rot_view = view;
+        rot_view.bearing = 180.0;
+        let single_style = json!({
+            "version": 8,
+            "sources": {"p": {"type": "geojson", "data": {"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}}}},
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#ffffff"}},
+                {"id": "heat", "type": "heatmap", "source": "p", "paint": {
+                    "heatmap-radius": 20,
+                    "heatmap-color": ["interpolate", ["linear"], ["heatmap-density"], 0, "rgba(0,0,0,0)", 1, "rgba(0,0,255,1)"]
+                }}
+            ]
+        });
+        let a = Renderer::new(&single_style.to_string(), view).unwrap().render().unwrap();
+        let b = Renderer::new(&single_style.to_string(), rot_view).unwrap().render().unwrap();
+        let mut max_diff = 0i32;
+        for y in 0..128 {
+            for x in 0..128 {
+                let ia = (y * 128 + x) * 4;
+                let ib = ((127 - y) * 128 + (127 - x)) * 4;
+                for ch in 0..4 {
+                    max_diff = max_diff.max((i32::from(a[ia + ch]) - i32::from(b[ib + ch])).abs());
+                }
+            }
+        }
+        assert!(max_diff <= 2, "separable Gaussian differed from triangle path by {max_diff}");
     }
 
     #[test]

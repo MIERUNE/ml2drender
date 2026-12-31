@@ -3,9 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "typecheck": "tsc --noEmit"
+    "dev": "pnpm --filter demo-webgpu-prototype build:wasm && vite",
+    "build": "pnpm --filter demo-webgpu-prototype build:wasm && vite build",
+    "typecheck": "tsc --noEmit",
+    "test:gpu": "node --test webgpu.test.ts"
   },
   "dependencies": {
     "@codemirror/lang-json": "6.0.2",

@@ -11,6 +11,7 @@
 
 - One Svelte flush coalesces base style, view, and overlay changes into one `session.submit()`.
 - Nested `$state` mutations (such as `view.center[0]` or paint properties) are tracked automatically without forcing callers to clone. Camera updates use `session.submitView()` and never scan the sources. Pass `sourceVersions` for large stable GeoJSON sources so that other updates skip them too.
+- Pass the `data` of a `FeatureSet` as it is. It works in `$state` and `$state.raw`, needs no `sourceVersions`, and only the edited features are compared. `$state.snapshot()`, a spread or a clone turns it into ordinary GeoJSON.
 - `getPresentedMap()` gives components inside `<Map>` the displayed frame, for projecting coordinates and querying features.
 - `layerSlot` names one of the `slots` of `<Map>`. It is `slot` in the session API and in React, but Svelte reserves that attribute.
 - `<Marker>` subscribes directly to `session.presented` so HTML markers stay aligned with the painted canvas and hide automatically when behind a globe horizon.

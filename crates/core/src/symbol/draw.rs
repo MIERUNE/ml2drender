@@ -276,7 +276,7 @@ fn capture_cells(
             let halo = (paint.halo_width > 0.0 && paint.halo[3] > 0.0)
                 .then(|| crate::scene::rgba8(paint.halo.map(|v| v * alpha)));
             let justify = text.justify.unwrap_or_else(|| {
-                let anchor = p.variable.as_ref().map_or("center", |v| v.anchor.as_str());
+                let anchor = p.variable.as_deref().map_or("center", |v| v.anchor);
                 shaping::justification(shaping::anchor_justification(anchor))
             });
             let (layer_id, text) = (layer.index, text.clone());
@@ -384,7 +384,7 @@ fn collect_pass_items(
                 // `markUsedJustification`: the shaping of the placed anchor's justification (or
                 // the vertical one); without such a shaping every shaping stays in use.
                 let used =
-                    p.variable.as_ref().map(|v| match (p.orientation, shaping::anchor_justification(&v.anchor)) {
+                    p.variable.as_deref().map(|v| match (p.orientation, shaping::anchor_justification(v.anchor)) {
                         (Some(WritingMode::Vertical), _) => inst.vertical_text,
                         (_, "right") => inst.text[0],
                         (_, "center") => inst.text[1],
@@ -504,9 +504,9 @@ fn collect_pass_items(
                     symbol_rotation = map_aligned_angle;
                 }
                 let shift_source = if is_text {
-                    has_variable.then_some(placement.variable.as_ref())
+                    has_variable.then_some(placement.variable.as_deref())
                 } else if update_text_fit_icon {
-                    Some(placement.variable.as_ref())
+                    Some(placement.variable.as_deref())
                 } else {
                     None
                 };
@@ -531,7 +531,7 @@ fn collect_pass_items(
                                 .map_or(sym.size, |&s| bucket.text[s].size),
                         ) * persp
                             / ONE_EM;
-                        let (h, vv) = shaping::anchor_alignment(&v.anchor);
+                        let (h, vv) = shaping::anchor_alignment(v.anchor);
                         let shift = [
                             (-(h - 0.5) * v.width / v.text_box_scale + v.text_offset[0]) * render_size,
                             (-(vv - 0.5) * v.height / v.text_box_scale + v.text_offset[1]) * render_size,
