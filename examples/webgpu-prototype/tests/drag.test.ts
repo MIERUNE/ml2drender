@@ -448,6 +448,13 @@ for (const layers of ['line', 'both'] as const) test(`changes that are shown at 
   assert.match(asked, /given up/);
 });
 
+test('a failed upload releases the rejected and queued hit indexes', async () => {
+  const result = await run('failedUpload');
+  assert.equal(result.failed, true);
+  assert.deepEqual(result.released, [true, true]);
+  assert.ok(Array.isArray(result.hits));
+});
+
 test('a pan and a turn upload no geometry', async t => {
   const result = await run('panAndTurn');
   t.diagnostic(JSON.stringify(result));

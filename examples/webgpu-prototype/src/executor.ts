@@ -822,10 +822,16 @@ export class Executor {
   #drain() {
     const pending = this.#pending;
     this.#pending = [];
-    for (const { bytes, hits } of pending) {
-      const header = this.#upload(bytes);
-      this.#shown?.hits?.free();
-      this.#shown = { header, hits };
+    let i = 0;
+    try {
+      for (; i < pending.length; ++i) {
+        const { bytes, hits } = pending[i]!;
+        const header = this.#upload(bytes);
+        this.#shown?.hits?.free();
+        this.#shown = { header, hits };
+      }
+    } finally {
+      for (; i < pending.length; ++i) pending[i]!.hits?.free();
     }
   }
 
