@@ -408,8 +408,10 @@ fn vertex_buffer<const N: usize>(
     old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
 ) -> (u32, usize) {
-    write_vertices(next, creates, drops, old, rows, |id, run| {
-        out.words(id, "vertex", run.start * N, rows[run].as_flattened());
+    write_vertices(next, creates, drops, old, rows, |id, _, previous| {
+        for run in changed_records(previous, rows) {
+            out.words(id, "vertex", run.start * N, rows[run].as_flattened());
+        }
     })
 }
 
@@ -419,15 +421,13 @@ fn write_vertices<const N: usize>(
     drops: &mut Vec<u32>,
     old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
-    mut write: impl FnMut(u32, Range<usize>),
+    write: impl FnOnce(u32, usize, &[[u32; N]]),
 ) -> (u32, usize) {
     let mut prev_cap = 0;
     if let Some((id, cap, previous)) = old {
         let previous = previous.as_ref();
         if rows.len() <= cap && rows.len() * 4 >= cap {
-            for run in changed_records(previous, rows) {
-                write(id, run);
-            }
+            write(id, cap, previous);
             return (id, cap);
         }
         prev_cap = cap;
@@ -436,7 +436,7 @@ fn write_vertices<const N: usize>(
     let cap = if prev_cap > 0 && rows.len() > prev_cap { rows.len().max(prev_cap + prev_cap / 2) } else { rows.len() };
     *next += 1;
     creates.push(json!({"mesh":*next,"vertices":cap * std::mem::size_of::<[u32; N]>()}));
-    write(*next, 0..rows.len());
+    write(*next, cap, &[]);
     (*next, cap)
 }
 
@@ -448,6 +448,9 @@ fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: 
 }
 
 fn changed_records<const N: usize>(old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Range<usize>> {
+    if old.is_empty() {
+        return (!new.is_empty()).then_some(0..new.len()).into_iter().collect();
+    }
     let mut runs = runs(new.len(), |i| old.get(i) != Some(&new[i]));
     runs.dedup_by(|b, a| {
         let near = b.start - a.end < GAP;
@@ -1124,12 +1127,7 @@ impl Renderer {
                                 &mut drops,
                                 old.as_ref().map(|(id, cap, v)| (*id, *cap, v.packed())),
                                 &vertices,
-                                |id, run| match &vertices {
-                                    std::borrow::Cow::Borrowed(_) => out.surface(id, &rows.base, run),
-                                    std::borrow::Cow::Owned(v) => {
-                                        out.words(id, "vertex", run.start * 4, v[run].as_flattened())
-                                    }
-                                },
+                                |id, cap, prev| out.update_surface(id, cap, prev, &vertices, &rows.base),
                             )
                         }
                     };

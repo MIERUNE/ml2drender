@@ -14,7 +14,11 @@ type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1' | '
 type LabelBuffer = 'instance' | 'record' | 'paint';
 /** What all labels share: the quads of glyphs and icons, and their pixels. */
 type SheetBuffer = 'quads' | 'texels';
-interface Write { mesh: number; buffer: Buffer; offset: number; start: number; length: number }
+interface Write {
+  mesh: number; buffer: Buffer; offset: number; start: number; length: number;
+  /** Absolute (word index, value) pairs affecting bytes in [offset, scatterEnd). */
+  scatterEnd?: number;
+}
 interface MeshSizes { mesh: number; vertex: number; index: number; index16?: boolean; class: number; modes?: number[]; shades: number[] }
 interface Header {
   width: number;
@@ -746,9 +750,27 @@ export class Executor {
           mesh.binds = {};
         }
       }
+      // Each scattered write owns a different vertex buffer for this frame.
+      // Submit before the next queued frame can overwrite or drop any of them.
+      let scatter: GPUCommandEncoder | undefined;
+      const sources: GPUBuffer[] = [];
       for (const w of header.writes) {
-        this.#effects?.invalidate(w.mesh, w.offset, w.length);
-        this.#device.queue.writeBuffer(this.#meshes.get(w.mesh)!.buffers[w.buffer]!, w.offset, payload, w.start, w.length);
+        const buffer = this.#meshes.get(w.mesh)!.buffers[w.buffer]!;
+        if (w.scatterEnd !== undefined) {
+          this.#effects?.invalidate(w.mesh, w.offset, w.scatterEnd - w.offset);
+          scatter ??= this.#device.createCommandEncoder();
+          const source = this.#buffer(w.length, GPUBufferUsage.STORAGE);
+          sources.push(source);
+          this.#device.queue.writeBuffer(source, 0, payload, w.start, w.length);
+          this.#scatter(scatter, source, buffer);
+        } else {
+          this.#effects?.invalidate(w.mesh, w.offset, w.length);
+          this.#device.queue.writeBuffer(buffer, w.offset, payload, w.start, w.length);
+        }
+      }
+      if (scatter) {
+        this.#device.queue.submit([scatter.finish()]);
+        for (const source of sources) source.destroy();
       }
       for (const { image, start, width, height } of header.images) {
         const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
@@ -1167,6 +1189,31 @@ export class Executor {
   }
 
   idle() { return this.#device.queue.onSubmittedWorkDone(); }
+
+  #scatterPipeline?: GPUComputePipeline;
+  #scatter(encoder: GPUCommandEncoder, source: GPUBuffer, target: GPUBuffer) {
+    const pipeline = this.#scatterPipeline ??= this.#device.createComputePipeline({
+      layout: 'auto',
+      compute: { module: this.#device.createShaderModule({ code: `
+        @group(0) @binding(0) var<storage, read> pairs: array<vec2u>;
+        @group(0) @binding(1) var<storage, read_write> vertices: array<u32>;
+        @compute @workgroup_size(64)
+        fn update(@builtin(global_invocation_id) id: vec3u) {
+          if (id.x >= arrayLength(&pairs)) { return; }
+          let pair = pairs[id.x];
+          vertices[pair.x] = pair.y;
+        }
+      ` }) },
+    });
+    const pass = encoder.beginComputePass({ label: 'update surface words' });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.#device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [source, target].map((buffer, binding) => ({ binding, resource: { buffer } })),
+    }));
+    pass.dispatchWorkgroups(Math.ceil(source.size / (8 * 64)));
+    pass.end();
+  }
 
   #buffer(size: number, usage: number) {
     return this.#device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });

@@ -146,11 +146,27 @@ Each layer contributes its own shadows and ground AO to a single mask. Taking th
 
 The executor reuses the mask when all transformations, effect parameters and mesh data are unchanged. For a partial change, it caches the maximum of the unchanged tile draws. Shadows and ground AO have separate ranges, so a height edit can keep the contact bands of the same tile. Each subsequent edit of the same ranges restores the cached R8 texture and draws only the changed contributions. This clears old shadows when a tower shrinks. Taking the maximum before filtering preserves the draped result at edges. Even a frame that never reaches the screen invalidates the ranges it writes.
 
-Run `node --test --test-name-pattern='height edits restore|panning flat buildings|terrain block|terrain reuses|a turn with pitch|4x MSAA|two layers share|roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
+Run `node --test --test-name-pattern='scattered wall colors|height edits restore|panning flat buildings|terrain block|terrain reuses|a turn with pitch|4x MSAA|two layers share|roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
 
 ### Cost of camera and scene changes
 
-Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
+Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts calls and bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
+
+#### Changing terrain and wall AO across a district
+
+In the 1,024-building scene, changing the hill height or the wall AO intensity can change one word in each of thousands of vertex records. The renderer checks for more than 32 separate writes to a rebuilt surface buffer. When the pairs fit within the original upload size and WebGPU limits, one compute dispatch per buffer applies the changed words by index. The temporary GPU buffer costs eight bytes per changed word. Each frame submits its updates before the next frame can overwrite the vertices, including when presentation skips a frame. For denser edits the renderer can join runs across gaps of up to 1 KiB. This can increase bytes on individual updates.
+
+The core writes uncut wall instances directly when the lower edge is level. Flat roofs ignore rise and direction during style evaluation. The demo also keeps 512 KiB of unit elevations to avoid recomputing the synthetic hills. It still scales each sample before rounding to Float32 and rebuilding the terrain grid.
+
+Build each checkout's Wasm and keep its matching executor. Copy only this version of `measure-terrain.mjs` to the `086422d7` checkout to count writes. Run `node measure-terrain.mjs --dense --queue` in each directory, then repeat in reverse order. These Chrome results at 1024 × 1024 give the range of two medians, each over 31 updates after 10 warm-ups. Times include the input handler and queue completion. Hill height includes generating the demo elevations.
+
+| Change | Queue done at `086422d7` (ms) | Queue done after (ms) | Writes before → after | Bytes before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Hill height | 47.2–48.7 | 14.8–16.2 | 16,045 → 27 | 4,648,272 → 3,353,552 |
+| Wall AO intensity | 37.2–39.8 | 10.5 | 14,349 → 21 | 273,760 → 133,512 |
+| Roof rise on flat roofs | 16.6–16.7 | 4.9 | 1 → 1 | 8,448 → 8,448 |
+
+In a separate `--dense --passes` run, the compute passes averaged 77.3 µs per hill update and 47.7 µs per wall AO update across 50 measured frames. Run `node compare-terrain.mjs /path/to/previous/examples/webgpu-prototype` with and without `--edits`, then repeat both with `--dense`. The 60 frames across camera poses, terrain and wall edits at one and four samples matched on all 62,914,560 pixels and 61,440 ordered point queries.
 
 #### Editing one building in a dense scene
 

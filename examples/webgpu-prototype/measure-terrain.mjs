@@ -21,6 +21,7 @@ try {
     const send = GPUQueue.prototype.writeBuffer;
     GPUQueue.prototype.writeBuffer = function (...args) {
       window.mapQueue = this;
+      window.writeCount++;
       const [, , data, offset = 0, length] = args;
       const unit = data.BYTES_PER_ELEMENT ?? 1;
       window.written += length == null ? data.byteLength - offset * unit : length * unit;
@@ -92,16 +93,16 @@ async function measureSliders(page) {
       const rows = [];
       for (let i = 0; i < 41; i++) {
         await new Promise(requestAnimationFrame);
-        window.written = 0;
+        window.written = window.writeCount = 0;
         slider.value = String(start + (i % (id === 'road' ? 10 : 20)));
         const before = performance.now();
         slider.dispatchEvent(new Event('input'));
         const ms = performance.now() - before;
         if (queue) await window.mapQueue.onSubmittedWorkDone();
-        if (i >= 10) rows.push([ms, window.written, performance.now() - before]);
+        if (i >= 10) rows.push([ms, window.written, performance.now() - before, window.writeCount]);
       }
       const median = j => rows.map(row => row[j]).sort((a, b) => a - b)[15];
-      results[id] = { milliseconds: +median(0).toFixed(2), bytes: median(1),
+      results[id] = { milliseconds: +median(0).toFixed(2), bytes: median(1), writes: median(3),
         ...(queue ? { throughQueueMs: +median(2).toFixed(2) } : {}) };
     }
     return results;
@@ -124,16 +125,18 @@ function instrumentPasses() {
     const resolve = device.createBuffer({ size: count * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     const read = device.createBuffer({ size: count * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     let labels;
-    const begin = GPUCommandEncoder.prototype.beginRenderPass;
-    GPUCommandEncoder.prototype.beginRenderPass = function (pass) {
-      if (!labels) return begin.call(this, pass);
-      const i = labels.length * 2;
-      if (i >= count) throw new Error('Too many passes for the timestamp query set');
-      labels.push(pass.label || 'other');
-      return begin.call(this, { ...pass, timestampWrites: {
-        querySet: queries, beginningOfPassWriteIndex: i, endOfPassWriteIndex: i + 1,
-      } });
-    };
+    for (const method of ['beginRenderPass', 'beginComputePass']) {
+      const begin = GPUCommandEncoder.prototype[method];
+      GPUCommandEncoder.prototype[method] = function (pass = {}) {
+        if (!labels) return begin.call(this, pass);
+        const i = labels.length * 2;
+        if (i >= count) throw new Error('Too many passes for the timestamp query set');
+        labels.push(pass.label || 'other');
+        return begin.call(this, { ...pass, timestampWrites: {
+          querySet: queries, beginningOfPassWriteIndex: i, endOfPassWriteIndex: i + 1,
+        } });
+      };
+    }
     window.timePasses = async draw => {
       labels = [];
       draw();
@@ -163,7 +166,7 @@ async function measurePasses(page) {
   const rows = await page.evaluate(async () => {
     if (!window.timePasses) throw new Error('This adapter does not offer timestamp-query');
     const rows = [];
-    for (const [id, initial] of [['height', 90], ['pitch', 35], ['road', 3], ['lighting', 70]]) {
+    for (const [id, initial] of [['height', 90], ['pitch', 35], ['road', 3], ['lighting', 70], ['hill', 42], ['wall', 30]]) {
       const slider = document.getElementById(id);
       const totals = {};
       for (let i = 0; i < 60; i++) {

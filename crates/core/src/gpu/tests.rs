@@ -3,6 +3,39 @@ use crate::View;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
+fn surface_uploads_batch_sparse_words_and_dense_runs() {
+    let mut gpu = Gpu::default();
+    let mut old = vec![[0; 4]; 960];
+    let mut new = old.clone();
+    for stage in 0..4 {
+        for i in (0..200).step_by(10).chain((400..800).step_by(10)) {
+            match stage {
+                0 if i < 200 => new[i][3] = 1,
+                1 => new[i][2] = 42,
+                2 => new[i] = [2; 4],
+                3 => new[i] = [0; 4],
+                _ => {}
+            }
+        }
+        let mut out = Writer::default();
+        let rows = Arc::new(new.clone());
+        out.update_surface(1, new.len(), &old, &rows, &rows);
+        let creates = if stage == 0 { vec![json!({"mesh":1, "vertices":960*16})] } else { vec![] };
+        let header = json!({"creates":creates, "writes":out.writes, "drops":[], "resizes":[], "grows":[]});
+        gpu.apply(&out.finish(&serde_json::to_vec(&header).unwrap()));
+        let writes = header["writes"].as_array().unwrap();
+        assert_eq!(writes.len(), [20, 1, 2, 2][stage]);
+        if stage == 1 {
+            assert_eq!(writes[0]["scatterEnd"], 791 * 16);
+            assert_eq!(gpu.written, 60 * 8);
+        }
+        let expected: Vec<_> = new.as_flattened().iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(gpu.meshes[&1]["vertex"], expected);
+        old.clone_from(&new);
+    }
+}
+
+#[test]
 fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
     let rows = Arc::new(vec![[0; 4], [1, 2, 3, 4], [5, 6, 7, 8]]);
     let mut out = Writer::default();
@@ -103,8 +136,20 @@ impl Gpu {
         for w in header["writes"].as_array().unwrap() {
             let [offset, start, length] = ["offset", "start", "length"].map(|k| w[k].as_u64().unwrap() as usize);
             let mesh = self.meshes.get_mut(&w["mesh"].as_u64().unwrap()).unwrap();
-            mesh.get_mut(w["buffer"].as_str().unwrap()).unwrap()[offset..offset + length]
-                .copy_from_slice(&payload[start..start + length]);
+            let dest = mesh.get_mut(w["buffer"].as_str().unwrap()).unwrap();
+            let data = &payload[start..start + length];
+            if let Some(end) = w["scatterEnd"].as_u64() {
+                let mut previous = offset;
+                assert_eq!(length % 8, 0);
+                for pair in data.as_chunks::<8>().0 {
+                    let at = u32::from_le_bytes(pair[..4].try_into().unwrap()) as usize * 4;
+                    assert!(at >= previous && at + 4 <= end as usize);
+                    dest[at..at + 4].copy_from_slice(&pair[4..]);
+                    previous = at + 4;
+                }
+            } else {
+                dest[offset..offset + length].copy_from_slice(data);
+            }
         }
         for id in header["drops"].as_array().unwrap() {
             let id = id.as_u64().unwrap();

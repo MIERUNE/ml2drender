@@ -29,7 +29,7 @@ try {
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
-  const results = await page.evaluate(async () => {
+  const results = await page.evaluate(async edits => {
     const { Core, loadCore } = await import('/src/core.ts');
     const { Executor } = await import('/src/executor.ts');
     const { style, landscape } = await import('/src/buildings.ts');
@@ -61,9 +61,23 @@ try {
       for (let y = 8; y < 512; y += 16) for (let x = 8; x < 512; x += 16) hits.push(gpu.hits(x, y).join());
       return { pixels, hits, time: performance.now() - start, triangles, buildings: uploaded('extrusion'), effects: uploaded('effects') };
     };
+    const steps = edits
+      ? [[60, 0.75], [43], [79], [0], [60], [null, 0.3], [null, 0.8], [null, 0], [null, 0.75]]
+      : [[0,0], [25,0], [42,17], [45,90], [60,-37], [60,170]];
     for (const samples of [1, 4]) {
       for (const { gpu } of [before, after]) gpu.setSceneSamples(samples);
-      for (const [pitch, bearing] of [[0,0], [25,0], [42,17], [45,90], [60,-37], [60,170]]) {
+      for (const step of steps) {
+        const [pitch, bearing] = edits ? [42, 17] : step;
+        if (edits) {
+          const [hill, wall] = step;
+          const terrain = hill == null ? null : landscape(hill);
+          for (const { core } of [before, after]) {
+            if (terrain) core.setTerrain(terrain);
+            if (wall != null) core.edit(['blocks', 'tower'].map(id => ({
+              type: 'paint', id, property: 'fill-extrusion-ambient-occlusion-wall-intensity', value: wall,
+            })));
+          }
+        }
         const camera = { ...view(), zoom: 16.6, pixelRatio: 2, pitch, bearing };
         const a = await sample(before, camera);
         const b = await sample(after, camera);
@@ -87,7 +101,7 @@ try {
             if (before.gpu.hits(u, v).join() !== after.gpu.hits(u, v).join()) adjacentHitDifferences++;
           }
         }
-        rows.push({ samples, pitch, bearing, changed, large, max,
+        rows.push({ samples, ...(edits ? { hill: step[0], wall: step[1] } : { pitch, bearing }), changed, large, max,
           triangles: b.triangles, buildings: [a.buildings,b.buildings].join(' → '),
           effects: [a.effects,b.effects].join(' → '),
           differentHits: differences.length, adjacentHitDifferences,
@@ -100,7 +114,7 @@ try {
       gpu.destroy();
     }
     return rows;
-  });
+  }, process.argv.includes('--edits'));
   if (errors.length) throw new Error(errors.join('\n'));
   console.table(results);
 } finally {

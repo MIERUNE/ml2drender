@@ -74,6 +74,66 @@ impl SurfaceRows {
     }
 }
 
+impl super::Writer {
+    pub(super) fn update_surface(&mut self, id: u32, capacity: usize, old: &[Row], rows: &[Row], base: &Arc<Vec<Row>>) {
+        let mut runs = super::changed_records(old, rows);
+        if runs.len() > 32 {
+            // A wall color or elevation can change at thousands of isolated
+            // locations. Send the differing words in one compute dispatch.
+            if let Some(pairs) = scatter(capacity, old, rows, &runs) {
+                let start = self.len();
+                let offset = runs[0].start * size_of::<Row>();
+                let end = runs.last().unwrap().end * size_of::<Row>();
+                self.run(super::Run::Words(pairs));
+                self.record(id, "vertex", offset, start);
+                self.writes.last_mut().unwrap()["scatterEnd"] = end.into();
+                return;
+            }
+            // For dense edits, bridge at most 1 KiB of unchanged vertices.
+            runs.dedup_by(|b, a| {
+                if b.start - a.end > 64 {
+                    return false;
+                }
+                a.end = b.end;
+                true
+            });
+        }
+        for run in runs {
+            if std::ptr::eq(rows, base.as_slice()) {
+                self.surface(id, base, run);
+            } else {
+                self.words(id, "vertex", run.start * 4, rows[run].as_flattened());
+            }
+        }
+    }
+}
+
+// Absolute word offsets are unique, so all stores can run independently.
+// Stay within WebGPU's default storage binding and workgroup limits. Stop
+// collecting if pairs would exceed the byte count of the original runs.
+fn scatter(capacity: usize, old: &[Row], new: &[Row], runs: &[Range<usize>]) -> Option<Vec<u32>> {
+    if capacity > (128 << 20) / size_of::<Row>() {
+        return None;
+    }
+    let changed = runs.iter().map(Range::len).sum::<usize>();
+    let limit = (2 * changed).min(65_535 * 64);
+    let mut pairs = Vec::with_capacity(2 * changed.min(limit));
+    for run in runs {
+        for i in run.clone() {
+            for j in 0..4 {
+                let word = new[i][j];
+                if old.get(i).is_none_or(|row| row[j] != word) {
+                    if pairs.len() / 2 >= limit {
+                        return None;
+                    }
+                    pairs.extend([(i * 4 + j) as u32, word]);
+                }
+            }
+        }
+    }
+    Some(pairs)
+}
+
 #[test]
 fn surface_snapshots_share_the_base_until_compaction() {
     let n = 3 * crate::retained::MAX_QUERY_DELTA + 1;

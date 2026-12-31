@@ -623,6 +623,46 @@ const tests = {
     return out;
   },
 
+  async skippedWallColors() {
+    const property = 'fill-extrusion-ambient-occlusion-wall-intensity';
+    const camera = { ...view(), pitch: 48 };
+    const features = Array.from({ length: 64 }, (_, id) => {
+      const x = 16 + id % 8 * 29, y = 16 + Math.floor(id / 8) * 29;
+      const ring = [toLngLat(x, y), toLngLat(x + 18, y), toLngLat(x + 18, y + 16), toLngLat(x, y + 16)];
+      return { type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[...ring, ring[0]]] } };
+    });
+    const scene = (intensity: number) => ({
+      version: 8,
+      sources: { city: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
+      layers: [{ id: 'blocks', type: 'fill-extrusion', source: 'city', paint: {
+        'fill-extrusion-height': 360, 'fill-extrusion-color': '#cc8844',
+        'fill-extrusion-ambient-occlusion-wall-radius': 180, [property]: intensity,
+      } }],
+    });
+    const live = await gpu(), fresh = await gpu();
+    const core = new Core(wasm, scene(0.2), camera), reference = new Core(wasm, scene(0.9), camera);
+    live.prepare(core.gpuFrame());
+    live.present();
+    const initial = await live.pixels();
+    core.edit([{ type: 'paint', id: 'blocks', property, value: 0.9 }]);
+    const frame = core.gpuFrame();
+    const length = new DataView(frame.bytes.buffer, frame.bytes.byteOffset).getUint32(0, true);
+    const { writes } = JSON.parse(new TextDecoder().decode(frame.bytes.subarray(4, 4 + length)));
+    live.prepare(frame);
+    live.prepare(core.gpuFrame());
+    live.present();
+    fresh.prepare(reference.gpuFrame());
+    fresh.present();
+    const [actual, expected] = await Promise.all([live.pixels(), fresh.pixels()]);
+    const changed = actual.some((v, i) => v !== initial[i]);
+    const equal = actual.every((v, i) => v === expected[i]);
+    core.free();
+    reference.free();
+    live.destroy();
+    fresh.destroy();
+    return { changed, equal, scattered: writes.some((w: { scatterEnd?: number }) => w.scatterEnd !== undefined) };
+  },
+
   async effectEdits() {
     const tower = (id: number, x: number, height: number) => ({
       type: 'Feature', id, properties: { height }, geometry: { type: 'Polygon', coordinates: [[

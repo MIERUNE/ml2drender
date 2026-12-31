@@ -259,6 +259,10 @@ test('pitch, shared depth and a foreground ridge agree with visible building hit
   assert.notDeepEqual(states[0]!.south.color, states[1]!.south.color);
 });
 
+test('scattered wall colors survive a skipped frame', async () => {
+  assert.deepEqual(await run('skippedWallColors'), { changed: true, equal: true, scattered: true });
+});
+
 test('height edits restore unchanged ground AO and skipped uploads invalidate it', async () => {
   const states = await run('effectEdits');
   for (const s of states) {
