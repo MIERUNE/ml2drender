@@ -6,9 +6,7 @@ status: draft
 
 # Sharing logic between the 2D CPU renderer and the WebGPU prototype
 
-This issue tracks where the 2D CPU renderer on `main` (`5c359eaf`, including orthographic `fill-extrusion` from #709) and the integrated WebGPU prototype (`feat/webgpu-rendering-prototype`, `d11ad10d`, #721) duplicate rendering logic, and where staying separate is intentional. It complements the broader backend boundary discussion in [Rendering backends](rendering-backends.md).
-
-Overall, the prototype already shares the heaviest geometry and layout work with the CPU renderer rather than forking the core pipeline. One major duplication emerged once both backends added `fill-extrusion` independently, alongside several medium-sized areas that will drift as more style properties land.
+The CPU renderer and the WebGPU prototype share style evaluation, geometry buckets and label placement. This issue tracks the remaining differences and complements [Rendering backends](rendering-backends.md).
 
 ## What is already shared or intentionally separate
 
@@ -20,12 +18,11 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 
 ## Duplications to track
 
-| Area | Severity | CPU path (`main`) | WebGPU path (#721 `d11ad10d`) | Risk |
+| Area | Severity | CPU path | WebGPU path | Risk |
 | --- | --- | --- | --- | --- |
-| `fill-extrusion` roofs, lighting, and properties | High | [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | `render/fill/extrusion.rs`, `lighting.rs`, `roof.rs` | Roof shapes, light parsing, and paint defaults diverge between orthographic CPU and pitched GPU views. |
+| `fill-extrusion` roofs, lighting, and properties | High | [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | `render/fill/extrusion.rs`, `lighting.rs`, `roof.rs` | Roof profiles and shading can differ between orthographic CPU and pitched GPU views. |
 | Frame layer dispatch and hit wiring | Medium | [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) | `gpu.rs` (`build_gpu_frame`) | New layer types, compositing rules, or query hooks can be added to one loop and missed in the other. |
-| Paint thresholds, dash keys, and circle disk params | Medium | [`render/fill/paint.rs`](../../crates/core/src/render/fill/paint.rs), [`render/line/style.rs`](../../crates/core/src/render/line/style.rs), [`render/circle.rs`](../../crates/core/src/render/circle.rs) | `render/gpu.rs`, `render/line/gpu.rs`, `render/circle/gpu.rs` | Subtle visual mismatches on opacity cutoffs, integer-zoom dash keys, dash scaling, or circle stroke edges. |
-| Symbol pass iteration and quad walk | Low–Medium | [`symbol/draw.rs`](../../crates/core/src/symbol/draw.rs) | `symbol/draw/gpu.rs` | Drift in icon/text pass skipping, bucket chunking, `shader_size`, or SDF edge gamma. |
+| Symbol pass iteration and quad walk | Low–Medium | [`symbol/draw.rs`](../../crates/core/src/symbol/draw.rs) | `symbol/draw/gpu.rs` | Drift in icon/text pass skipping or bucket chunking. |
 | Fragment/vertex shading math in WGSL | Structural | `render/line/`, `render/raster/`, `render/dem.rs`, `symbol/draw/sdf.rs` | `examples/webgpu-prototype/src/executor.ts`, `pictures.ts` | Unavoidable across Rust and WGSL; needs parity tests rather than shared source. |
 
 ### 1. `fill-extrusion` roofs, lighting, and property evaluation
@@ -40,12 +37,10 @@ Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fi
 
 ### 3. Paint thresholds, dash scaling, circle disk parameters, and scene light
 
-The previously duplicated style helpers are now unified in single definitions shared by both CPU and WebGPU paths:
-
-- `MIN_OPACITY` (`0.01`) in [`render/mod.rs`](../../crates/core/src/render/mod.rs), shared by [`render/fill/paint.rs`](../../crates/core/src/render/fill/paint.rs), [`render/line/style.rs`](../../crates/core/src/render/line/style.rs), and `render/gpu.rs`.
-- `dash_along_scale`, `eval_dasharray`, and `dash_is_round` in [`render/line/style.rs`](../../crates/core/src/render/line/style.rs), shared by [`render/line/strip.rs`](../../crates/core/src/render/line/strip.rs) and `render/line/gpu.rs`.
-- `MIN_STROKE_WIDTH` and `CircleDisk` in [`render/circle.rs`](../../crates/core/src/render/circle.rs), shared by `draw_circle`, `gpu_circles`, and `render/circle/gpu.rs::disk`.
-- `SceneLight` in [`render/fill/buildings.rs`](../../crates/core/src/render/fill/buildings.rs), shared by [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) and `render/fill/extrusion/lighting.rs` (including anchor rotation parity tests).
+- [`MIN_OPACITY`](../../crates/core/src/render/mod.rs) sets the same cutoff for fills and lines in both backends.
+- [Line style](../../crates/core/src/render/line/style.rs) computes dash and pattern scale from the integer camera zoom and canonical tile zoom. For a shared dash array, only a feature-independent cap can make the dashes round. Both renderers use `dash_is_round` for shared and per-feature arrays.
+- [`CircleDisk`](../../crates/core/src/render/circle.rs) computes the screen radius, blur and optional stroke edge. The scalar and SIMD paths use that edge directly. Both WebGPU paths encode a missing edge as `-1` for the shader.
+- [`SceneLight`](../../crates/core/src/render/light.rs) evaluates building lighting and preserves the distinction between unset and zero ambient intensity. The [globe atmosphere](../../crates/core/src/render/atmosphere.rs) uses the same position parser and defaults while evaluating its own transitions. The CPU shades buildings in screen space and WebGPU shades them in north-up map space.
 
 ### 4. Symbol pass traversal
 

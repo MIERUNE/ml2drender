@@ -32,13 +32,13 @@ pub(in crate::render) fn disk([radius, stroke_width, blur]: [f64; 3], pixel_rati
     if !(size > 0. && size.is_finite()) {
         return [if size < 0. { size } else { 0. }, 0., 0., 0.];
     }
-    [size, d.blur, d.edge, 0.]
+    [size, d.blur, d.shader_edge(), 0.]
 }
 
 /// Whether circles must be placed in pixels: a tile's own buffer cannot interleave
 /// circles of another tile between its own.
 pub(crate) fn needs_pixels(layer: &Layer, _ctx: &Ctx, tiles: &[TileFeatures]) -> bool {
-    tiles.len() > 1 && !layer.layout(ex::style::Layout::CircleSortKey).is_feature_constant()
+    super::sorts_across_tiles(layer, tiles)
 }
 
 impl CircleBucket {

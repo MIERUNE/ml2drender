@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
@@ -19,6 +20,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       # On main, ci-macos.yml runs the macOS jobs, so that their long queue does not hold back the others.
+      # The merge queue leaves them out for the same reason: they have run on the pull request.
       runners: ${{ github.event_name == 'pull_request' && 'all' || 'other' }}
 
   fuzz:

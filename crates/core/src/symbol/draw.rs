@@ -321,7 +321,12 @@ fn collect_pass_items(
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
     let along_line = rotation_alignment != "viewport" && res.placement != "point";
     let has_variable = !res.text_along_line()
-        && ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
+        && [
+            crate::expression::style::Layout::TextVariableAnchor,
+            crate::expression::style::Layout::TextVariableAnchorOffset,
+        ]
+        .iter()
+        .any(|&k| layer.layout_properties().is_set(k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
     let lay_now = |n: crate::expression::style::Layout| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let has_icon_text_fit =
@@ -366,6 +371,7 @@ fn collect_pass_items(
         let text_size = &bucket.text_size;
         // Keep only visible owners. One-based indices leave zero for a hidden symbol.
         let mut owner = vec![0usize; symbols.len()];
+        let mut any_visible = false;
         let (listed, all) = match which {
             #[cfg(feature = "gpu-prototype")]
             Which::Listed(shown) => (Some(shown[bi].iter().map(|&i| i as usize).collect::<Vec<_>>()), 0..0),
@@ -395,20 +401,39 @@ fn collect_pass_items(
                     let visible = p.text && !horizontal_hidden && in_use(*s);
                     if visible || owner[*s] != 0 {
                         owner[*s] = ii + 1;
+                        any_visible = true;
                     }
                 }
                 if let Some(s) = inst.vertical_text {
-                    owner[s] = if p.text && !vertical_hidden && in_use(s) { ii + 1 } else { 0 };
+                    if p.text && !vertical_hidden && in_use(s) {
+                        owner[s] = ii + 1;
+                        any_visible = true;
+                    } else {
+                        owner[s] = 0;
+                    }
                 }
             } else {
                 let use_horizontal = !(has_icon_text_fit && inst.vertical_icon.is_some() && horizontal_hidden);
                 if let Some(s) = inst.icon {
-                    owner[s] = if p.icon && use_horizontal { ii + 1 } else { 0 };
+                    if p.icon && use_horizontal {
+                        owner[s] = ii + 1;
+                        any_visible = true;
+                    } else {
+                        owner[s] = 0;
+                    }
                 }
                 if let Some(s) = inst.vertical_icon {
-                    owner[s] = if p.icon && !use_horizontal { ii + 1 } else { 0 };
+                    if p.icon && !use_horizontal {
+                        owner[s] = ii + 1;
+                        any_visible = true;
+                    } else {
+                        owner[s] = 0;
+                    }
                 }
             }
+        }
+        if !any_visible {
+            continue;
         }
         // In the order of the symbols, those of the listed instances.
         let listed: Option<Vec<usize>> = listed.map(|instances: Vec<usize>| {
@@ -601,7 +626,12 @@ fn capture_scene_labels(
 ) {
     let t = ctx.transform;
     let has_variable = !res.text_along_line()
-        && ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
+        && [
+            crate::expression::style::Layout::TextVariableAnchor,
+            crate::expression::style::Layout::TextVariableAnchorOffset,
+        ]
+        .iter()
+        .any(|&k| layer.layout_properties().is_set(k));
     let label_layout = |bucket: &SymbolBucket, fi: usize| {
         use crate::expression::style::Layout;
         // Placement already shifted variable anchors and positioned line glyphs.
@@ -1052,6 +1082,8 @@ fn draw_symbol(
     };
     let mut paint_cache: Option<(usize, Paint, SdfParams)> = None;
     let patches = bucket.quads.patches(sym.quads);
+    let plain_scale = font_scale.max(0.0);
+    let unrotated = uniform_sincos == Some((0.0, 1.0));
     for (qi, q) in bucket.quads(sym).iter().enumerate() {
         let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
         let (paint, params) = if let Some((paint, params)) = &shared {
@@ -1071,43 +1103,74 @@ fn draw_symbol(
         if paint.opacity < 0.1 || item.opacity == 0. {
             continue;
         }
-        let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
-        let mfs = [patch.min_font_scale[0] as f64 * (1.0 / 256.0), patch.min_font_scale[1] as f64 * (1.0 / 256.0)];
-        let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
-        let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
         let mut inverse_depth = [1.0f32; 4];
-        let pts = if let Some(warp) = globe_pitched {
-            let (anchor_tile, proj_scale, (sin, cos)) = uniform_pitched.unwrap_or_else(|| {
-                let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
-                pitched(warp, pos.map(|x| x * to_tile), glyph_angle, to_tile)
-            });
-            let mut corner = |i: usize, px: [i16; 2]| {
-                let o = q.corners[i];
-                let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
-                let v =
-                    [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
-                let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
-                let world = to_world([anchor_tile[0] + r[0] * proj_scale, anchor_tile[1] + r[1] * proj_scale]);
-                let (screen, scale) = warp.globe_symbol_vertex(world.map(|s| s / t.world_size));
-                inverse_depth[i] = scale;
-                screen
+        let (pts, rect) = if patches.is_none() && globe_pitched.is_none() {
+            let (rw, rh) = q.tex.rect_size();
+            let rect = [0., 0., rw as f32, rh as f32];
+            let pts = if unrotated {
+                let corner = |i: usize| {
+                    let o = q.corners[i];
+                    let vx = (o[0] as f64 * (1.0 / 32.0)) * plain_scale;
+                    let vy = (o[1] as f64 * (1.0 / 32.0)) * plain_scale;
+                    [(pos[0] + vx) * screen_scale[0], (pos[1] + vy) * screen_scale[1]]
+                };
+                [corner(0), corner(1), corner(2), corner(3)]
+            } else {
+                let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
+                let corner = |i: usize| {
+                    let o = q.corners[i];
+                    let vx = (o[0] as f64 * (1.0 / 32.0)) * plain_scale;
+                    let vy = (o[1] as f64 * (1.0 / 32.0)) * plain_scale;
+                    let rx = vx * cos - vy * sin;
+                    let ry = vx * sin + vy * cos;
+                    [(pos[0] + rx) * screen_scale[0], (pos[1] + ry) * screen_scale[1]]
+                };
+                [corner(0), corner(1), corner(2), corner(3)]
             };
-            let pts = [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)];
-            if pts.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
-                continue;
-            }
-            pts
+            (pts, rect)
         } else {
-            let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
-            let corner = |i: usize, px: [i16; 2]| {
-                let o = q.corners[i];
-                let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
-                let v =
-                    [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
-                let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
-                [(pos[0] + r[0]) * screen_scale[0], (pos[1] + r[1]) * screen_scale[1]]
+            let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
+            let mfs = [patch.min_font_scale[0] as f64 * (1.0 / 256.0), patch.min_font_scale[1] as f64 * (1.0 / 256.0)];
+            let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
+            let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
+            let pts = if let Some(warp) = globe_pitched {
+                let (anchor_tile, proj_scale, (sin, cos)) = uniform_pitched.unwrap_or_else(|| {
+                    let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
+                    pitched(warp, pos.map(|x| x * to_tile), glyph_angle, to_tile)
+                });
+                let mut corner = |i: usize, px: [i16; 2]| {
+                    let o = q.corners[i];
+                    let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
+                    let v = [
+                        off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0),
+                        off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0),
+                    ];
+                    let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
+                    let world = to_world([anchor_tile[0] + r[0] * proj_scale, anchor_tile[1] + r[1] * proj_scale]);
+                    let (screen, scale) = warp.globe_symbol_vertex(world.map(|s| s / t.world_size));
+                    inverse_depth[i] = scale;
+                    screen
+                };
+                let pts = [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)];
+                if pts.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
+                    continue;
+                }
+                pts
+            } else {
+                let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
+                let corner = |i: usize, px: [i16; 2]| {
+                    let o = q.corners[i];
+                    let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
+                    let v = [
+                        off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0),
+                        off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0),
+                    ];
+                    let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
+                    [(pos[0] + r[0]) * screen_scale[0], (pos[1] + r[1]) * screen_scale[1]]
+                };
+                [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)]
             };
-            [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)]
+            (pts, patch.rect)
         };
         let crossfade = if let Some(f) = fades.as_deref_mut() {
             let overlap = item.opacity < 1. && f.visit(pts, target.clip, item.outgoing);
@@ -1118,7 +1181,6 @@ fn draw_symbol(
         } else {
             false
         };
-        let rect = patch.rect;
         // Fast direct blit for axis-aligned non-SDF color icons (no triangle split, hoisted UV).
         if !crossfade
             && globe_pitched.is_none()

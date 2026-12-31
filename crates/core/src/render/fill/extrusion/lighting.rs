@@ -1,6 +1,6 @@
 //! Scene light and a ground-space mesh for cast shadows and contact darkening.
-use super::super::buildings::SceneLight;
 use super::{Ctx, Vertex, ex};
+use crate::render::light::SceneLight;
 use ex::style::{Light, RootProperties};
 
 #[derive(Clone, Copy, PartialEq)]

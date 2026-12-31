@@ -20,6 +20,8 @@ use atlas::{DashEntry, Gradient};
 #[cfg(test)]
 use atlas::{LINE_ATLAS_WIDTH, make_dash};
 use strip::StripPainter;
+#[cfg(feature = "gpu-prototype")]
+pub(super) use style::dash_is_round;
 use style::{LinePaint, LineStyle, PAINT_KEYS};
 #[cfg(test)]
 use tessellate::offset_distances;
@@ -573,8 +575,7 @@ impl LineBucket {
                     }
                 }
                 LineGeom::Tessellated(tess) => {
-                    for vertices in tess.slice(fl).paths() {
-                        let path = vertices.iter().filter(|v| v.source_point()).map(|v| v.pos);
+                    for path in tess.slice(fl).source_paths() {
                         index.line_path(offset_path(path, offset).map(project), radius);
                     }
                 }
@@ -646,8 +647,7 @@ impl LineBucket {
                     let Some(lp) = paint_of(f) else { continue };
                     let w = lp.width * transform.pixel_ratio;
                     let c = crate::scene::rgba8(lp.c);
-                    for vertices in tess.slice(fl).paths() {
-                        let path = vertices.iter().filter(|v| v.source_point()).map(|v| v.pos);
+                    for path in tess.slice(fl).source_paths() {
                         scene.push_line(c, w, offset_path(path, lp.offset).map(project), clip);
                     }
                 }
@@ -864,7 +864,6 @@ fn draw_tessellated(
     let mut get_rotations = || Rc::clone(cached_rotations.get_or_insert_with(|| ctx.rotations(&tf.tile)));
     let warped = tile.warped.as_ref();
     let crs = warped.filter(|w| tile.quad.is_none() && w.cacheable).map(|w| tess.crs_points(|p| w.to_crs(p)));
-    let zoom_scale = 2f64.powf(ctx.transform.zoom - style.floor_zoom.max(0.0));
     for (i, &fl) in tess.lines.iter().enumerate().skip(from) {
         let f = &bucket.features[fl.feature_index()];
         let Some(values) = paints.visible(fl, f) else { continue };
@@ -895,7 +894,7 @@ fn draw_tessellated(
                     });
                     tile.draw_thin_strip(&painter, target, affine, tess, fl, dash, &mut scratch.segments);
                     continue;
-                } else if tile.quad.is_some()
+                } else if let Some(quad) = tile.quad
                     && tile.thin_warp
                     && texture.length > 0.0
                     && values.width * dpr <= 3.0
@@ -903,21 +902,17 @@ fn draw_tessellated(
                     && layout.cap != super::line_segment::Cap::Square
                     && let Some(painter) = style.thin_painter(values, layout, false, &tf.tile, tile.clip)
                 {
-                    let quad = tile.quad.unwrap();
                     let width = style.dash_width(f, &tf.tile, values.width);
-                    let gamma = (1.0 / dpr / texture.length) as f32;
-                    let scale = 1.0 / (texture.length * width * dpr * zoom_scale);
-                    if tile.draw_quad_dashed_tess(
+                    let dash = style.projected_dash(texture, width);
+                    if tile.draw_quad_paths(
                         &painter,
                         target,
                         quad,
-                        tess,
-                        fl,
-                        texture,
-                        gamma,
-                        width as f32,
-                        scale,
-                        scratch,
+                        tess.slice(fl).source_paths(),
+                        fl.is_polygon(),
+                        dash,
+                        &mut scratch.segments,
+                        &mut scratch.vertices,
                     ) {
                         continue;
                     }
@@ -1353,6 +1348,88 @@ mod tests {
         }
         assert!(expected.px.iter().any(|p| p[3] != 0));
         assert!(actual.px == expected.px);
+    }
+
+    #[test]
+    fn projected_thin_dashes_survive_bucket_tessellation() {
+        let (_, roads, transform, tile) = projected_line_fixture(vec![
+            vec![[-128, 4000], [3200, 4096], [3200, 4096], [8320, 4200]],
+            vec![[1000, 4900], [4000, 4750], [6200, 4900]],
+        ]);
+        let images = crate::sprite::ImageMap::default();
+        let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
+        for dash in [[3, 2], [3, 0]] {
+            let style = crate::style::Style::parse(serde_json::json!({
+                "version":8, "sources":{"s":{"type":"vector"}},
+                "layers":[{"id":"l","type":"line","source":"s","source-layer":"roads",
+                    "paint":{"line-width":2,"line-opacity":0.5,"line-dasharray":dash}}]
+            }));
+            let layer = &style.layers[0];
+            let ctx = Ctx::new(&transform, &images);
+            let buckets = Default::default();
+            let tf = TileFeatures { tile, layer: &roads, mask: &mask, buckets: Some(&buckets) };
+            let draw = || {
+                let mut target = Target::new(512, 512);
+                draw_line(
+                    &mut target,
+                    layer,
+                    &ctx,
+                    std::slice::from_ref(&tf),
+                    9,
+                    22.,
+                    false,
+                    false,
+                    None,
+                    None,
+                    #[cfg(feature = "scene-capture")]
+                    None,
+                );
+                target.px
+            };
+            let raw = draw();
+            assert!(raw.iter().any(|p| p[3] != 0));
+            let bucket = cached_lines(layer, &ctx, &tf).unwrap();
+            assert!(matches!(*bucket.geom.borrow(), LineGeom::Raw(_)));
+            bucket.ensure_tessellated(layer, &ctx, &tile);
+            assert!(draw() == raw, "dasharray {dash:?}");
+        }
+    }
+
+    #[test]
+    fn projected_thin_dashes_fall_back_before_blending_any_path() {
+        let (style, roads, transform, tile) = projected_line_fixture(vec![vec![[0, 4096], [8192, 4096]]]);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let mut target = Target::new(512, 512);
+        let style = LineStyle::new(&style.layers[0], &ctx, &target, false, false);
+        let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
+        let tf = TileFeatures { tile, layer: &roads, mask: &mask, buckets: None };
+        let paint = style.paint(None, &tile).unwrap();
+        let line = LineTile::new(&style, &tf, (target.clip, None), Some(paint), &mut vec![]);
+        let painter = style.thin_painter(paint, line.thin_layout.unwrap(), false, &tile, target.clip).unwrap();
+        let texture = make_dash(&[3., 2.], false);
+        let dash = style.projected_dash(&texture, paint.width);
+        assert!(dash.is_some());
+        let mut scratch = LineScratch::default();
+        let mut draw = |target: &mut Target, paths: &[[P; 2]]| {
+            line.draw_quad_paths(
+                &painter,
+                target,
+                line.quad.unwrap(),
+                paths.iter().map(|p| p.iter().copied()),
+                false,
+                dash,
+                &mut scratch.segments,
+                &mut scratch.vertices,
+            )
+        };
+        let valid = [[0., 4096.], [8192., 4096.]];
+        let outside = [[4096., 5200.], [EXTENT * 2., 5200.]];
+        assert!(!draw(&mut target, &[outside]));
+        assert!(!draw(&mut target, &[valid, outside]));
+        assert!(target.px.iter().all(|p| p[3] == 0));
+        assert!(draw(&mut target, &[valid]));
+        assert!(target.px.iter().any(|p| p[3] != 0));
     }
 
     #[test]

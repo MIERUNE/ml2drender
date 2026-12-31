@@ -551,40 +551,6 @@ impl PathPainter {
         Self { paint, layout, shift, max_pad, clip_f }
     }
 
-    /// Return false without touching the target if any path needs tessellation.
-    pub(super) fn draw_quad_raw_feature<'a>(
-        &self,
-        target: &mut Target,
-        mask: Option<&Mask>,
-        quad: super::TileScreenQuad,
-        paths: impl Iterator<Item = &'a [[f64; 2]]> + Clone,
-        is_polygon: bool,
-        scratch: &mut Scratch,
-    ) -> bool {
-        let project = |&p: &[f64; 2]| {
-            let range = -super::SMOOTH_BUFFER..=super::EXTENT + super::SMOOTH_BUFFER;
-            if !range.contains(&p[0]) || !range.contains(&p[1]) {
-                return None;
-            }
-            let sp = quad.eval(p);
-            (sp[0].is_finite() && sp[1].is_finite()).then_some(sp)
-        };
-        // Fallback restarts the entire feature. The first path is checked while
-        // filling scratch, so a single-path feature needs just one projection pass.
-        if paths.clone().skip(1).flatten().any(|p| project(p).is_none()) {
-            return false;
-        }
-        for path in paths {
-            scratch.clear_pts();
-            for p in path {
-                let Some(sp) = project(p) else { return false };
-                scratch.push_pt(sp);
-            }
-            self.draw_path(target, mask, is_polygon, scratch, None);
-        }
-        true
-    }
-
     pub(super) fn draw_raw_path(
         &self,
         target: &mut Target,

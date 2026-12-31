@@ -4,7 +4,7 @@ mod lighting;
 mod roof;
 use super::*;
 use crate::{Error, FeatureIndex, expression::style::Paint};
-use ex::style::Layout;
+use ex::{analysis::Dependencies, style::Layout};
 use lighting::Effects;
 pub(crate) use lighting::ExtrusionLight;
 
@@ -13,7 +13,7 @@ use crate::gpu::{
     camera::{Camera, Tilt, tile_meter},
     extrusion_triangles,
 };
-use crate::query::LayerIndex;
+use crate::query::BuildingTile;
 use crate::render::changes::{Changes, Revision};
 use std::{ops::Range, sync::Arc};
 type Vertex = [f64; 3];
@@ -200,6 +200,7 @@ pub(crate) struct ExtrusionMesh {
     inputs: Inputs,
     evaluated: Option<(ex::style::Layer, f64)>,
     picks: Vec<Pick>,
+    query: Option<Arc<BuildingTile>>,
     pub(crate) rows: Surface,
     pub(crate) effects: Surface,
     pub(crate) contacts: usize,
@@ -214,15 +215,6 @@ impl ExtrusionMesh {
 
 type TileMesh = (RenderTile, Tilt, Rc<ExtrusionMesh>, [Option<SurfacePatch>; 2]);
 
-// A mesh belongs to a tile. Depth ties and the order of returned features
-// span tiles, so the projected index still belongs to the whole layer.
-pub(crate) struct BuildingHits {
-    views: Vec<(RenderTile, Tilt)>,
-    bounds: [usize; 4],
-    layer: Arc<LayerIndex>,
-    changed: Vec<(usize, usize)>,
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_extrusions(
     layer: &Layer,
@@ -232,10 +224,10 @@ pub(crate) fn gpu_extrusions(
     camera: &Camera,
     previous_ground: Option<&Camera>,
     light: &ExtrusionLight,
+    reuse_styles: bool,
     mut previous: impl FnMut(&RenderTile) -> Option<Rc<ExtrusionMesh>>,
-    saved: Option<BuildingHits>,
-    index: Option<&mut FeatureIndex>,
-) -> Result<(Vec<TileMesh>, [f64; 2], Option<BuildingHits>), Error> {
+    mut index: Option<&mut FeatureIndex>,
+) -> Result<(Vec<TileMesh>, [f64; 2]), Error> {
     let t = ctx.transform;
     let unsupported = |what: &str| Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id()));
     if t.identity {
@@ -260,16 +252,34 @@ pub(crate) fn gpu_extrusions(
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
     let light = light.geometry_light();
     let contacts = ground_ao > 0. && ground_radius > 0.;
+    // The frame tracks zoom, bearing and state. A bucket revision covers feature
+    // inputs, and the tile key includes the overscaled zoom used for layout.
+    let untracked = Dependencies::AVAILABLE_IMAGES
+        | Dependencies::SUPPORTED_SCRIPT
+        | Dependencies::DISTANCE_FROM_CAMERA
+        | Dependencies::PITCH;
+    let reuse_styles = reuse_styles
+        && !layer
+            .layout_properties()
+            .values()
+            .chain(layer.paint_properties().values())
+            .any(|p| p.dependencies().intersects(untracked));
     let mut shaper = super::gpu::Shaper::default();
     let mut scenes = Vec::with_capacity(tiles.len());
-    let mut buckets = Vec::with_capacity(tiles.len());
-    let mut changed = Vec::new();
-    let mut stable = !camera.tiled;
+    if let Some(idx) = &mut index {
+        idx.begin_layer(layer, bounds);
+    }
+    let queries = index.is_some();
     let settled = !ctx.has_paint_transition(layer.index);
-    for (i, tf) in tiles.iter().enumerate() {
+    for tf in tiles {
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
-        let mut old = previous(&tf.tile).filter(|_| !camera.tiled);
+        let mut old = previous(&tf.tile).filter(|mesh| !camera.tiled && mesh.query.is_some() == queries);
         let dirty = old.as_ref().and_then(|mesh| {
+            // State-dependent expressions can be reused across a pan, but
+            // a new bucket revision requires checking their dependencies.
+            if reuse_styles && mesh.inputs.tile.revision == bucket.edits.log.now() {
+                return Some(Vec::new());
+            }
             let (spec, zoom) = mesh.evaluated.as_ref()?;
             let styles = &mesh.inputs.tile.styles;
             if !settled || *zoom != t.zoom || !reusable_styles(spec, layer, styles.flat == styles.rows.len()) {
@@ -350,78 +360,35 @@ pub(crate) fn gpu_extrusions(
                 };
                 build_mesh(inputs, (&bucket, rounded.as_ref()), camera, world, &mut shaper)
             };
+            let wire_id = layer.source_layer().is_some();
+            let record =
+                |p: &Pick| (!p.range.is_empty()).then(|| (&bucket.features[p.feature], p.range.clone(), p.extent));
             let mut mesh = if let Some(old) = &mut old
                 && let Some(groups) = dirty
                 && let Some((mesh, updates, slots)) = patch_mesh(old, &inputs, rounded.as_deref(), groups, &mut build)
             {
-                changed.extend(slots.into_iter().map(|slot| (i, slot)));
+                let mut mesh = mesh;
+                if let Some(query) = &old.query {
+                    let edits = slots.into_iter().filter_map(|slot| record(&mesh.picks[slot]));
+                    mesh.query = query.patched(tf, wire_id, edits).map(Arc::new);
+                }
                 patches = updates.map(Some);
                 mesh
             } else {
-                stable = false;
                 build(inputs)
             };
+            if queries && mesh.query.is_none() {
+                mesh.query = Some(Arc::new(BuildingTile::new(tf, wire_id, mesh.picks.iter().filter_map(record))));
+            }
             mesh.evaluated = settled.then(|| (layer.spec.clone(), t.zoom));
             Rc::new(mesh)
         };
+        if let (Some(idx), Some(query)) = (&mut index, &mesh.query) {
+            idx.buildings(&mesh.rows, query, (!camera.tiled).then_some(tilt));
+        }
         scenes.push((tf.tile, tilt, mesh, patches));
-        buckets.push(bucket);
     }
-
-    let hits = index.map(|idx| {
-        let views: Vec<_> = scenes.iter().map(|(tile, tilt, ..)| (*tile, *tilt)).collect();
-        let mut saved =
-            saved.filter(|s| stable && s.bounds == bounds && s.views == views && s.layer.matches_layer(layer));
-        if changed.is_empty()
-            && let Some(saved) = saved.take()
-        {
-            idx.set_clip(bounds);
-            idx.push_layer(Arc::clone(&saved.layer));
-            return saved;
-        }
-        let base = saved.and_then(|saved| {
-            changed.extend(saved.changed);
-            changed.sort_unstable();
-            changed.dedup();
-            if changed.len() > crate::retained::MAX_QUERY_DELTA {
-                return None;
-            }
-            let order = tiles.iter().map(|tf| tf.tile).collect::<Vec<_>>();
-            let (base, _) = saved.layer.delta_base(&order)?;
-            Some((base, order))
-        });
-        let add = |idx: &mut FeatureIndex, i: usize, pick: &Pick| {
-            if pick.range.is_empty() {
-                return;
-            }
-            let (_, tilt, mesh, _) = &scenes[i];
-            idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, (!camera.tiled).then_some(*tilt));
-            idx.finish_feature(&tiles[i], &buckets[i].features[pick.feature]);
-        };
-        if let Some((base, order)) = base {
-            let replaced = changed
-                .iter()
-                .map(|&(i, slot)| {
-                    let p = &scenes[i].2.picks[slot];
-                    (tiles[i].tile, buckets[i].features[p.feature].index)
-                })
-                .collect();
-            idx.begin_delta_layer(layer, bounds, base, order, replaced);
-            for &(i, slot) in &changed {
-                add(idx, i, &scenes[i].2.picks[slot]);
-            }
-        } else {
-            changed.clear();
-            idx.begin_layer(layer, bounds);
-            for (i, (_, _, mesh, _)) in scenes.iter().enumerate() {
-                for p in &mesh.picks {
-                    add(idx, i, p);
-                }
-            }
-        }
-        BuildingHits { views, bounds, layer: idx.finish_layer().unwrap(), changed }
-    });
-    Ok((scenes, [ground_ao, ground_radius], hits))
+    Ok((scenes, [ground_ao, ground_radius]))
 }
 
 fn outside_tile(polygon: &FillPolygon) -> bool {
@@ -784,6 +751,7 @@ fn build_mesh(
     ExtrusionMesh {
         inputs,
         evaluated: None,
+        query: None,
         picks,
         rows: Surface::new(rows.into()),
         effects: Surface::new(mask.into()),

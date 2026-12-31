@@ -84,6 +84,15 @@ pub(crate) fn extrusion_triangles(rows: &[[u32; 4]]) -> impl Iterator<Item = [[u
     })
 }
 
+// Shared by all retained building tiles. Style edits and global state changes
+// invalidate this separately, including edits without a session revision.
+#[derive(PartialEq)]
+struct ExtrusionFrame {
+    zoom: u64,
+    bearing: u64,
+    states: render::changes::Revision,
+}
+
 /// What the executor holds, so that a frame can send the difference.
 #[derive(Default)]
 pub(crate) struct Meshes {
@@ -105,7 +114,7 @@ pub(crate) struct Meshes {
     /// And whether they darken the ground.
     buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
-    building_hits: HashMap<usize, render::BuildingHits>,
+    extrusion_frame: Option<ExtrusionFrame>,
     /// By layer, the triangles of rasters, and the numbers of their paint.
     pictures: HashMap<usize, (u32, usize, Vec<[u32; 5]>)>,
     numbers: HashMap<usize, (u32, usize, Vec<[u32; 1]>)>,
@@ -154,6 +163,10 @@ enum Indexed {
 }
 
 impl Meshes {
+    pub(crate) fn invalidate_extrusion_styles(&mut self) {
+        self.extrusion_frame = None;
+    }
+
     pub(crate) fn holds_any(&self) -> bool {
         !self.live.is_empty()
     }
@@ -647,7 +660,13 @@ impl Renderer {
         let mut refused: HashMap<usize, &str> = HashMap::default();
         let mut effects = Vec::new();
         let mut extrusions = HashMap::default();
-        let mut building_hits = HashMap::default();
+        // A transition also rules out the first stationary frame after it ends.
+        let extrusion_frame = self.paint_transitions.is_empty().then(|| ExtrusionFrame {
+            zoom: self.transform.zoom.to_bits(),
+            bearing: self.transform.bearing_deg.to_bits(),
+            states: self.feature_state.log.now(),
+        });
+        let reuse_styles = extrusion_frame.is_some() && extrusion_frame == meshes.extrusion_frame;
         let light = std::cell::OnceCell::new();
         let scene_light = || light.get_or_init(|| render::ExtrusionLight::new(self.style.light.as_deref(), &ctx));
         if pitch != 0. || meshes.grid.is_some() {
@@ -763,24 +782,20 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
-                            let (scenes, ao, picks) =
-                                self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                                    render::gpu_extrusions(
-                                        layer,
-                                        &ctx,
-                                        tiles,
-                                        clip,
-                                        &camera,
-                                        previous_ground.as_ref(),
-                                        scene_light(),
-                                        |tile| meshes.extrusions.remove(&(layer.index, *tile)),
-                                        meshes.building_hits.remove(&layer.index),
-                                        index.as_deref_mut(),
-                                    )
-                                })?;
-                            if let Some(picks) = picks {
-                                building_hits.insert(layer.index, picks);
-                            }
+                            let (scenes, ao) = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                render::gpu_extrusions(
+                                    layer,
+                                    &ctx,
+                                    tiles,
+                                    clip,
+                                    &camera,
+                                    previous_ground.as_ref(),
+                                    scene_light(),
+                                    reuse_styles,
+                                    |tile| meshes.extrusions.remove(&(layer.index, *tile)),
+                                    index.as_deref_mut(),
+                                )
+                            })?;
                             for (tile, tilt, scene, [faces, mask]) in scenes {
                                 if !scene.rows.is_empty() {
                                     let view = (!camera.tiled).then_some(tilt);
@@ -928,7 +943,7 @@ impl Renderer {
         }
         let previous_grid = std::mem::replace(&mut meshes.scene_grid, meshes.grid.clone());
         meshes.extrusions = extrusions;
-        meshes.building_hits = building_hits;
+        meshes.extrusion_frame = extrusion_frame;
         let inputs = index.as_mut().and_then(|index| {
             index.finish();
             self.defer_hits(index, (&self.transform, (w, h), false), frame, false)

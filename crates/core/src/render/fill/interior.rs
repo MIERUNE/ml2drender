@@ -238,6 +238,7 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
     };
     // Boundary scanning and antialias outlines need only ring vertices.
     let ring_count = ring_lens.iter().sum::<usize>();
+    let undivided = polygon.ring_outline && polygon.triangles.get().is_none();
     let mut spare = None;
     let (active_screen, edge_tris): (&[[f64; 2]], Option<&[u32]>) =
         match caches.edges.as_mut().zip(ctx.transform.warp()).filter(|_| edge) {
@@ -344,6 +345,26 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
             let clip = painter.rect.unwrap_or(clip);
             scene.push_fill(crate::scene::rgba8(c), None, &active_screen[..ring_count], ring_lens, clip);
         }
+    } else if undivided {
+        // Rare: another layer's pattern, or a corner next to a pixel center.
+        let key = (i, tile.tf.tile.wrap, caches.tr_key);
+        let (screen, triangles) = caches.edges.as_mut().unwrap().mesh(key, &mut spare, || {
+            edge_triangles(
+                ctx,
+                &tile.to_world,
+                tile.tf,
+                ctx.transform.warp().unwrap(),
+                points,
+                ring_lens,
+                scratch.earcut.get_or_insert_with(earcut::Earcut::new),
+                &mut scratch.earcut_holes,
+                &mut scratch.earcut_indices,
+            )
+        });
+        let size = painter.fill.paint.pattern_size();
+        update_vary(&mut scratch.vary, tile.pattern.as_ref(), size, screen, screen);
+        let shape = FillShape { edge: true, ..shape };
+        draw_triangles(painter, tile, &shape, screen, Some(triangles), &mut caches.triangles, scratch);
     } else {
         let active_screen = if globe_outline.is_some() {
             extend_screen(screen, ctx.transform, &points[ring_count..], &tile.to_world, |p| tile.to_screen(p));

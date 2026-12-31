@@ -10,26 +10,29 @@ use super::{
 };
 
 /// Stroke widths below this render no circle stroke, matching GL JS.
-pub(super) const MIN_STROKE_WIDTH: f32 = 0.01;
+const MIN_STROKE_WIDTH: f32 = 0.01;
 
 /// Screen-space disk extent, soft-edge width, and inner stroke boundary shared by CPU and GPU circles.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct CircleDisk {
-    pub(super) size: f64,
-    pub(super) blur: f32,
-    pub(super) edge: f32,
-    pub(super) has_stroke: bool,
+struct CircleDisk {
+    size: f64,
+    blur: f32,
+    edge: Option<f32>,
 }
 
 impl CircleDisk {
     #[inline]
-    pub(super) fn new(radius: f32, stroke_width: f32, blur: f32, pixel_ratio: f64) -> Self {
+    fn new(radius: f32, stroke_width: f32, blur: f32, pixel_ratio: f64) -> Self {
         let total = radius + stroke_width;
         let size = f64::from(total) * pixel_ratio;
-        let has_stroke = stroke_width >= MIN_STROKE_WIDTH;
         let blur = (1.0 / pixel_ratio as f32 / total).max(blur);
-        let edge = if has_stroke { radius / total } else { -1.0 };
-        Self { size, blur, edge, has_stroke }
+        let edge = (stroke_width >= MIN_STROKE_WIDTH).then(|| radius / total);
+        Self { size, blur, edge }
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    fn shader_edge(&self) -> f32 {
+        self.edge.unwrap_or(-1.0)
     }
 }
 
@@ -43,18 +46,18 @@ pub(super) fn query_circle(
 ) {
     use ex::style::Paint;
     let dpr = ctx.transform.pixel_ratio;
-    let sort_tiles =
-        tiles.len() > 1 && !layer.layout(crate::expression::style::Layout::CircleSortKey).is_feature_constant();
-    let const_size = (layer.paint(Paint::CircleRadius).is_feature_constant()
-        && layer.paint(Paint::CircleStrokeWidth).is_feature_constant())
-    .then(|| {
-        let dummy = dummy_tile();
-        let r = num(&ctx.eval(layer.paint(Paint::CircleRadius), None, &dummy, ctx.transform.zoom)) as f32;
-        let sw = num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, ctx.transform.zoom)) as f32;
-        (r, sw)
-    });
+    // On the way from one size to another, each feature has its own.
+    let const_size = [Paint::CircleRadius, Paint::CircleStrokeWidth]
+        .iter()
+        .all(|&key| layer.paint(key).is_feature_constant() && !ctx.has_paint_transition_key(layer.index, key))
+        .then(|| {
+            let dummy = dummy_tile();
+            let r = num(&ctx.eval(layer.paint(Paint::CircleRadius), None, &dummy, ctx.transform.zoom)) as f32;
+            let sw = num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, ctx.transform.zoom)) as f32;
+            (r, sw)
+        });
     let const_pad = const_size.and_then(|(r, sw)| circle_paint_pad_px(r as f64, sw as f64, dpr));
-    let mut index_feature =
+    let index_feature =
         |tf: &TileFeatures, to_world: &dyn Fn([f64; 2]) -> [f64; 2], tr: [f64; 2], f: &BucketFeature, size: f64| {
             for pt in tf.points_in_tile(f.index) {
                 let w = to_world(pt);
@@ -69,59 +72,92 @@ pub(super) fn query_circle(
             }
             index.finish_feature(tf, f);
         };
+    let read = |tf: &TileFeatures, tr| {
+        if let Some(subset) = subset_in_tile(subset, tf.tile) {
+            return subset.iter().filter_map(|&(_, i)| ctx.prepare_bucket_feature(layer, tf, i)).collect();
+        }
+        circles_in_clip(layer, ctx, tf, tr, clip, const_pad)
+    };
+    let size_of = |tf: &TileFeatures, f: &BucketFeature| {
+        let (r, sw) = const_size.unwrap_or_else(|| {
+            [Paint::CircleRadius, Paint::CircleStrokeWidth]
+                .map(|key| num(&ctx.paint(layer, key, Some(f), &tf.tile)) as f32)
+                .into()
+        });
+        (r + sw) as f64 * dpr
+    };
+    visit_in_order(layer, ctx, tiles, read, size_of, index_feature);
+}
+
+/// Whether circles of several tiles must be sorted together.
+pub(super) fn sorts_across_tiles(layer: &Layer, tiles: &[TileFeatures]) -> bool {
+    tiles.len() > 1 && !layer.layout(ex::style::Layout::CircleSortKey).is_feature_constant()
+}
+
+/// The sorted features of a tile that can reach the clip, if their padding is known.
+fn circles_in_clip(
+    layer: &Layer,
+    ctx: &Ctx,
+    tf: &TileFeatures,
+    tr: [f64; 2],
+    clip: [usize; 4],
+    pad: Option<f64>,
+) -> Vec<BucketFeature> {
+    let bounds = match pad.map(|pad| circle_raw_clip(ctx, tf, tr, clip, pad)) {
+        Some(RawTileClip::Empty) => return Vec::new(),
+        Some(RawTileClip::Bounds(b)) => Some(b),
+        Some(RawTileClip::All) | None => None,
+    };
+    ctx.bucket_features_in_bounds(layer, tf, Some("circle-sort-key"), bounds)
+}
+
+/// Visit the features that `read` finds in each tile, with their values, in the order in which they are
+/// drawn. Drawing and queries share it, so that the topmost circle is also the first hit.
+fn visit_in_order<P: Copy>(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    read: impl Fn(&TileFeatures, [f64; 2]) -> Vec<BucketFeature>,
+    mut value: impl FnMut(&TileFeatures, &BucketFeature) -> P,
+    mut visit: impl FnMut(&TileFeatures, &dyn Fn([f64; 2]) -> [f64; 2], [f64; 2], &BucketFeature, P),
+) {
+    let sort_tiles = sorts_across_tiles(layer, tiles);
     let mut batches = Vec::new();
     for tf in tiles {
-        let subset = subset_in_tile(subset, tf.tile);
-        if subset.is_some_and(<[_]>::is_empty) {
-            continue;
-        }
         let tr = ctx.translate(layer, "circle", &tf.tile);
-        let features = if let Some(subset) = subset {
-            subset.iter().filter_map(|&(_, i)| ctx.prepare_bucket_feature(layer, tf, i)).collect()
-        } else {
-            let raw_bounds = match const_pad.map(|pad| circle_raw_clip(ctx, tf, tr, clip, pad)) {
-                Some(RawTileClip::Empty) => continue,
-                Some(RawTileClip::Bounds(b)) => Some(b),
-                Some(RawTileClip::All) | None => None,
-            };
-            ctx.bucket_features_in_bounds(layer, tf, Some("circle-sort-key"), raw_bounds)
-        };
+        let features = read(tf, tr);
         if features.is_empty() {
             continue;
         }
         let to_world = ctx.tile_to_world(&tf.tile);
-        let size_of = |f: &BucketFeature| match const_size {
-            Some((r, sw)) => (r + sw) as f64 * dpr,
-            None => {
-                let r = num(&ctx.paint(layer, Paint::CircleRadius, Some(f), &tf.tile)) as f32;
-                let sw = num(&ctx.paint(layer, Paint::CircleStrokeWidth, Some(f), &tf.tile)) as f32;
-                (r + sw) as f64 * dpr
-            }
-        };
         if sort_tiles {
-            let sizes: Vec<f64> = features.iter().map(size_of).collect();
-            batches.push((tf, to_world, tr, features, sizes));
+            let values: Vec<P> = features.iter().map(|f| value(tf, f)).collect();
+            batches.push((tf, to_world, tr, features, values));
         } else {
             for f in &features {
-                index_feature(tf, &to_world, tr, f, size_of(f));
+                let v = value(tf, f);
+                visit(tf, &to_world, tr, f, v);
             }
         }
     }
+
+    // Each tile is already sorted. Stable sorting equal-key runs preserves
+    // tile order on ties and keeps the values with their source tile.
     let mut runs = Vec::new();
-    for (tf, to_world, tr, features, sizes) in &batches {
+    for (tf, to_world, tr, features, values) in &batches {
         let mut offset = 0;
         for run in features.chunk_by(|a, b| a.sort_key == b.sort_key) {
             let end = offset + run.len();
-            runs.push((*tf, to_world, *tr, run, &sizes[offset..end]));
+            runs.push((*tf, to_world, *tr, run, &values[offset..end]));
             offset = end;
         }
     }
     crate::sort_cold_by(&mut runs, |(_, _, _, a, _), (_, _, _, b, _)| {
         a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal)
     });
-    for (tf, to_world, tr, run, sizes) in runs {
-        for (f, &size) in run.iter().zip(sizes) {
-            index_feature(tf, to_world, tr, f, size);
+    for (tf, to_world, tr, run, values) in runs {
+        for (f, &v) in run.iter().zip(values) {
+            visit(tf, to_world, tr, f, v);
         }
     }
 }
@@ -243,24 +279,21 @@ pub fn draw_circle(
                         f: &BucketFeature,
                         p: CirclePaint| {
         let CirclePaint { radius, blur, stroke_width, fill, stroke } = p;
-        let disk = CircleDisk::new(radius, stroke_width, blur, dpr);
-        let base_size = disk.size;
-        let aa_blur = -disk.blur;
+        let CircleDisk { size: base_size, blur, edge } = CircleDisk::new(radius, stroke_width, blur, dpr);
+        let aa_blur = -blur;
         // The color where `opacity_t` is 1 and `color_t` 0 (see `shade`), with its visibility.
         let interior: Rgba = std::array::from_fn(|k| 1.0 * (fill[k] + (stroke[k] - fill[k]) * 0.0));
         let interior = interior.iter().any(|&x| x >= 0.5 / 255.0).then_some(interior);
         let opaque_interior = interior.and_then(raster::opaque_pixel);
-        let has_stroke = disk.has_stroke;
-        let edge = disk.edge;
-        let core_norm = if has_stroke { edge + aa_blur } else { 1.0 + aa_blur };
-        let core_r = if aa_blur.is_finite() && aa_blur < 0.0 && core_norm > 0.0 && (!has_stroke || edge.is_finite()) {
+        let core_norm = edge.unwrap_or(1.0) + aa_blur;
+        let core_r = if aa_blur.is_finite() && aa_blur < 0.0 && core_norm > 0.0 && core_norm.is_finite() {
             (core_norm as f64 - 1e-5).max(0.0)
         } else {
             0.0
         };
         let core_r2 = core_r * core_r;
         #[cfg(simd)]
-        let circle4 = x4::Circle::new(fill, stroke, radius, stroke_width, aa_blur, interior);
+        let circle4 = x4::Circle::new(fill, stroke, edge, aa_blur, interior);
         for pt in tf.points_in_tile(f.index) {
             let w = to_world(pt);
             let Some(c) = ctx.transform.on_map(w) else {
@@ -271,22 +304,22 @@ pub fn draw_circle(
             if !c[0].is_finite() {
                 continue;
             }
-            let mut shade = |e: &[f32; 2]| {
-                let len2 = e[0] * e[0] + e[1] * e[1];
+            let shade_at = |len2: f32| {
                 // Outside the unit circle `opacity_t` is 0 (`aa_blur` < 0), so nothing is drawn.
                 if len2 >= 1.0 {
                     return None;
                 }
                 let len = len2.sqrt();
                 // `smoothstep(0, aa_blur, x)` is 1 for x <= aa_blur < 0: x / aa_blur >= 1.
-                if !has_stroke && aa_blur.is_finite() && len - 1.0 <= aa_blur {
+                if edge.is_none() && aa_blur.is_finite() && len - 1.0 <= aa_blur {
                     return interior;
                 }
                 let opacity_t = raster::smoothstep(0.0, aa_blur, len - 1.0);
-                let color_t = if !has_stroke { 0.0 } else { raster::smoothstep(aa_blur, 0.0, len - edge) };
+                let color_t = edge.map_or(0., |r| raster::smoothstep(aa_blur, 0., len - r));
                 let c: Rgba = std::array::from_fn(|k| opacity_t * (fill[k] + (stroke[k] - fill[k]) * color_t));
                 (c.iter().any(|&x| x >= 0.5 / 255.0)).then_some(c)
             };
+            let mut shade = |e: &[f32; 2]| shade_at(e[0] * e[0] + e[1] * e[1]);
             if let Some(warp) = globe_warp
                 && pitch_with_map
             {
@@ -362,21 +395,7 @@ pub fn draw_circle(
                             continue;
                         }
                         let ex = ((x as f64 + 0.5 - c[0]) * inv_size) as f32;
-                        let len2 = ex * ex + ey2;
-                        if len2 >= 1.0 {
-                            continue;
-                        }
-                        let len = len2.sqrt();
-                        let col = if !has_stroke && aa_blur.is_finite() && len - 1.0 <= aa_blur {
-                            interior
-                        } else {
-                            let opacity_t = raster::smoothstep(0.0, aa_blur, len - 1.0);
-                            let color_t = if !has_stroke { 0.0 } else { raster::smoothstep(aa_blur, 0.0, len - edge) };
-                            let col: Rgba =
-                                std::array::from_fn(|k| opacity_t * (fill[k] + (stroke[k] - fill[k]) * color_t));
-                            col.iter().any(|&v| v >= 0.5 / 255.0).then_some(col)
-                        };
-                        if let Some(col) = col {
+                        if let Some(col) = shade_at(ex * ex + ey2) {
                             target.blend(i, col);
                         }
                     }
@@ -471,7 +490,8 @@ pub(crate) fn gpu_circles(
         #[cfg(feature = "scene-capture")]
         false,
         |tf, to_world, tr, f, p| {
-            let CircleDisk { size, blur, edge, .. } = CircleDisk::new(p.radius, p.stroke_width, p.blur, dpr);
+            let disk = CircleDisk::new(p.radius, p.stroke_width, p.blur, dpr);
+            let (size, blur, edge) = (disk.size, disk.blur, disk.shader_edge());
             let fill = pack(p.fill);
             let stroke = pack(p.stroke);
             for pt in tf.points_in_tile(f.index) {
@@ -517,7 +537,7 @@ fn visit_circles(
     clip: [usize; 4],
     mut pad_hint: Option<PaintPadHint<'_>>,
     #[cfg(feature = "scene-capture")] capturing: bool,
-    mut draw_feature: impl FnMut(&TileFeatures, &dyn Fn([f64; 2]) -> [f64; 2], [f64; 2], &BucketFeature, CirclePaint),
+    draw_feature: impl FnMut(&TileFeatures, &dyn Fn([f64; 2]) -> [f64; 2], [f64; 2], &BucketFeature, CirclePaint),
 ) {
     use ex::style::Paint;
     const KEYS: [Paint; 7] = [
@@ -537,8 +557,6 @@ fn visit_circles(
         stroke: color(&row[5], num(&row[6])),
     };
     let dpr = ctx.transform.pixel_ratio;
-    let sort_tiles =
-        tiles.len() > 1 && !layer.layout(crate::expression::style::Layout::CircleSortKey).is_feature_constant();
     let transitioning = ctx.has_paint_transition(layer.index);
     let shared_paint = !transitioning && KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
     let shared = shared_paint.then(|| {
@@ -586,69 +604,43 @@ fn visit_circles(
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let mut scan = None;
     let observe_per_feature = matches!(pad_hint, Some(PaintPadHint::Observe(_))) && const_circle_size.is_none();
-    let mut batches = Vec::new();
-    for tf in tiles {
-        let tr = ctx.translate(layer, "circle", &tf.tile);
-        let raw_bounds = match clip_pad_px.map(|pad| circle_raw_clip(ctx, tf, tr, clip, pad)) {
-            Some(RawTileClip::Empty) => continue,
-            Some(RawTileClip::Bounds(b)) => Some(b),
-            Some(RawTileClip::All) | None => None,
-        };
-        let features = ctx.bucket_features_in_bounds(layer, tf, Some("circle-sort-key"), raw_bounds);
-        if features.is_empty() {
-            continue;
-        }
-        let to_world = ctx.tile_to_world(&tf.tile);
-        if !transitioning && shared.is_none() && scan.is_none() {
-            let plan = layer.circle_plan.get_or_init(|| Rc::new(layer.property_plan(KEYS)));
-            scan = Some(PaintScan::new(ctx, layer, plan, &env));
-        }
-        let mut eval_paint = |scan: &mut Option<PaintScan<'_>>, f: &BucketFeature| {
-            let p = if let Some(p) = shared {
-                p
-            } else if transitioning {
-                let row = KEYS.map(|k| ctx.paint(layer, k, Some(f), &tf.tile));
-                paint_from(&row)
-            } else {
-                let scan = scan.as_mut().expect("circle scan initialized");
-                paint_from(scan.evaluate(f))
-            };
-            if observe_per_feature && let Some(PaintPadHint::Observe(max_pad)) = &mut pad_hint {
-                match circle_paint_pad_px(f64::from(p.radius), f64::from(p.stroke_width), dpr) {
-                    Some(pad) => **max_pad = max_pad.max(pad),
-                    None => **max_pad = f64::INFINITY,
-                }
-            }
+    let read = |tf: &TileFeatures, tr| circles_in_clip(layer, ctx, tf, tr, clip, clip_pad_px);
+    let eval_paint = |tf: &TileFeatures, f: &BucketFeature| {
+        let p = if let Some(p) = shared {
             p
-        };
-        if sort_tiles {
-            let paints: Vec<CirclePaint> = features.iter().map(|f| eval_paint(&mut scan, f)).collect();
-            batches.push((tf, to_world, tr, features, paints));
+        } else if transitioning {
+            let row = KEYS.map(|k| ctx.paint(layer, k, Some(f), &tf.tile));
+            paint_from(&row)
         } else {
-            for f in &features {
-                let p = eval_paint(&mut scan, f);
-                draw_feature(tf, &to_world, tr, f, p);
+            let scan = scan.get_or_insert_with(|| {
+                let plan = layer.circle_plan.get_or_init(|| Rc::new(layer.property_plan(KEYS)));
+                PaintScan::new(ctx, layer, plan, &env)
+            });
+            paint_from(scan.evaluate(f))
+        };
+        if observe_per_feature && let Some(PaintPadHint::Observe(max_pad)) = &mut pad_hint {
+            match circle_paint_pad_px(f64::from(p.radius), f64::from(p.stroke_width), dpr) {
+                Some(pad) => **max_pad = max_pad.max(pad),
+                None => **max_pad = f64::INFINITY,
             }
         }
-    }
+        p
+    };
+    visit_in_order(layer, ctx, tiles, read, eval_paint, draw_feature);
+}
 
-    // Each tile is already sorted. Stable sorting equal-key runs preserves
-    // tile order on ties and keeps the paint bindings with their source tile.
-    let mut runs = Vec::new();
-    for (tf, to_world, tr, features, paints) in &batches {
-        let mut offset = 0;
-        for run in features.chunk_by(|a, b| a.sort_key == b.sort_key) {
-            let end = offset + run.len();
-            runs.push((*tf, to_world, *tr, run, &paints[offset..end]));
-            offset = end;
-        }
-    }
-    crate::sort_cold_by(&mut runs, |(_, _, _, a, _), (_, _, _, b, _)| {
-        a[0].sort_key.partial_cmp(&b[0].sort_key).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    for (tf, to_world, tr, run, paints) in runs {
-        for (f, &p) in run.iter().zip(paints) {
-            draw_feature(tf, to_world, tr, f, p);
-        }
+#[cfg(test)]
+mod tests {
+    use super::CircleDisk;
+
+    #[test]
+    fn circle_stroke_threshold_and_antialiasing_use_css_pixels() {
+        let disk = CircleDisk::new(3., 0.009, 0., 2.);
+        assert_eq!(disk.edge, None);
+        assert_eq!(disk.size, f64::from(3.009f32) * 2.);
+        assert_eq!(disk.blur, 0.5 / 3.009);
+        let disk = CircleDisk::new(3., 0.01, 0.4, 2.);
+        assert_eq!(disk.edge, Some(3. / 3.01));
+        assert_eq!(disk.blur, 0.4);
     }
 }

@@ -13,7 +13,7 @@ mod direct;
 pub mod extrusion;
 mod fill;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use fill::{BuildingHits, ExtrusionLight, ExtrusionMesh, gpu_extrusions, gpu_fills};
+pub(crate) use fill::{ExtrusionLight, ExtrusionMesh, gpu_extrusions, gpu_fills};
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
 pub mod heatmap;
@@ -21,6 +21,7 @@ pub mod heatmap;
 mod kernel;
 #[cfg(simd)]
 mod libm4;
+mod light;
 mod line;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use line::{dash_rows, gpu_lines};
@@ -236,6 +237,8 @@ pub struct Ctx<'a> {
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
     /// `tile_cubic` of each tile (it does not depend on the overscaled zoom).
     cubics: RefCell<HashMap<crate::tile::TileId, Option<Rc<Cubic>>>>,
+    /// Partial Mercator meshes reused by the opaque and outline passes of one frame.
+    clipped_fills: RefCell<HashMap<usize, HashMap<RenderTile, ([f32; 4], Rc<fill::FillBucket>)>>>,
     /// Inputs required by all layers sharing each layout group's buckets.
     bucket_inputs: Option<&'a HashMap<usize, BucketInputs>>,
     queryable: bool,
@@ -274,6 +277,7 @@ impl<'a> Ctx<'a> {
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
             cubics: RefCell::default(),
+            clipped_fills: RefCell::default(),
             bucket_inputs: None,
             queryable: false,
             keep_buckets: true,
@@ -708,6 +712,14 @@ pub fn rgba_from_color(c: &crate::expression::color::Color, opacity: f64) -> Rgb
 /// Premultiplied color times opacity.
 pub fn color(v: &Value, opacity: f64) -> Rgba {
     v.as_color().map_or([0.0; 4], |c| rgba_from_color(c, opacity))
+}
+
+/// Straight RGB for light and extrusion colors, whose alpha is ignored.
+fn opaque_rgb(v: &Value) -> Option<[f32; 3]> {
+    v.as_color()?;
+    let [r, g, b, a] = color(v, 1.);
+    let a = if a > 0. { a } else { 1. };
+    Some([r, g, b].map(|c| (c / a).clamp(0., 1.)))
 }
 
 pub(crate) fn dummy_tile() -> RenderTile {
