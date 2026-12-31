@@ -182,3 +182,24 @@ On WASM, alternate the order each frame. Use a 180 ms fade, compare all 241 fram
 All 1,446 WASM frames matched in RGBA and fade status. Peak linear memory was unchanged for each sweep. WASM gzip -9nc grew from 1,292,806 to 1,293,566 bytes (+760). The native fixture report was unchanged, including 30 existing GL JS differences. All 1,163 reuse checks matched.
 
 The full paired thread-CPU benchmark passed with 31 matching image checks. The 340-tile series changed by −1.2% on Bright (9/9 faster) and −1.8% on Basic (8/9 faster, inconclusive by the benchmark criterion).
+
+## Outlines without triangulation
+
+A solid fill needs only the outline, but every polygon with a hole or a concave ring of more than 16 corners was still triangulated to find it. On basemap.at at z11.3, 27,874 polygons (487,478 points) took this path in one render, and triangulating and cancelling edges was about 30% of the CPU time.
+
+`RingCheck` now takes the ring edges themselves, the outer ring in one direction and holes in the other, once it has shown that no two edges cross or overlap. Rings may share a corner without crossing there: 4,747 of those polygons, with half of the points, do. Up to 32 edges are compared in pairs, larger polygons in the cells of a grid. Anything else is triangulated as before.
+
+First render at 800 × 600, compared with b61fb786. Instructions are retired by Node per render with `--no-liftoff`, from the difference of 10 and 2 renders with a new renderer each.
+
+| View | b61fb786 | Without triangulation |
+| --- | ---: | ---: |
+| basemap.at z11.3 | 1,793 M | 1,533 M |
+| swisstopo z11.3 | 787 M | 761 M |
+| Americana z11.3 | 673 M | 653 M |
+| GSI standard z15.6 | 455 M | 446 M |
+| OpenFreeMap Liberty z15.6 | 363 M | 359 M |
+| VersaTiles z6 (globe) | 1,122 M | 1,127 M |
+
+The median CPU time of the first basemap.at render fell from 141 to 118 ms (11 renders each). Repeated renders take the same time. WASM gzip -9nc grew from 2,045,221 to 2,048,043 bytes (+2,822).
+
+Of 198 views of public styles, 196 are identical. The other two are basemap.at at z11.3, where 48 and 203 pixels change. For the 14 polygons whose triangles have another area than their rings, earcut had covered part of a hole or covered an area twice, and the area inside the rings matches the new outline.

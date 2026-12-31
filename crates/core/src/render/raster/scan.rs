@@ -340,7 +340,7 @@ impl Scan {
         f: &mut impl FnMut(usize, usize, usize, usize),
     ) -> bool {
         let [a, b, c, d, ..] = p else { return false };
-        // simple_ring_outline emits either orientation in vertex order.
+        // convex_ring_outline emits either orientation in vertex order.
         let (b, d) = match outline {
             [[0, 1], [1, 2], [2, 3], [3, 0]] => (b, d),
             [[1, 0], [2, 1], [3, 2], [0, 3]] => (d, b),
