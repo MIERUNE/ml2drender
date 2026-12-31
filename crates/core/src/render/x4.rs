@@ -451,6 +451,16 @@ pub(crate) fn blend_gray_unit4<const ALL_DRAW: bool>(
     unsafe { v128_store(dst, if ALL_DRAW { out } else { v128_bitselect(out, orig, draw) }) };
 }
 
+/// Store four opaque pixels from pre-scaled `[0, 255] + bias` float channels directly to `t.px[i..i+4]`.
+#[inline(always)]
+pub(crate) fn store_opaque_255_biased4(t: &mut Target, i: usize, rgb_255_bias: [v128; 3], alpha_ff: v128) {
+    let b0 = i32x4_trunc_sat_f32x4(rgb_255_bias[0]);
+    let b1 = i32x4_trunc_sat_f32x4(rgb_255_bias[1]);
+    let b2 = i32x4_trunc_sat_f32x4(rgb_255_bias[2]);
+    let out = v128_or(v128_or(b0, u32x4_shl(b1, 8)), v128_or(u32x4_shl(b2, 16), alpha_ff));
+    unsafe { v128_store(t.px[i..i + 4].as_mut_ptr() as *mut v128, out) };
+}
+
 /// `f32::clamp(x, 0, 1)` per lane (NaN stays NaN, -0 stays -0).
 #[inline]
 pub fn clamp01(x: v128, k: &K) -> v128 {

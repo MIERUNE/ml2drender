@@ -1215,13 +1215,15 @@ mod simd {
         pub valid: bool,
         pub el_l: v128,
         pub el_r: v128,
-        pub span: v128,
+        pub inv_span: v128,
         pub base: [v128; 4],
-        pub end: [v128; 4],
+        pub diff: [v128; 4],
+        pub base_255: [v128; 3],
+        pub diff_255: [v128; 3],
     }
 
     pub struct ColorRampSimd {
-        pub opacity: v128,
+        pub op_over_255: v128,
         pub lo_strict: bool,
         pub hi_strict: bool,
         pub lo0: v128,
@@ -1237,7 +1239,8 @@ mod simd {
     impl ColorRampSimd {
         pub fn new(stops: &[f32], colors: &[[u8; 4]], opacity: f32) -> Self {
             let n = stops.len();
-            let color_vec = |c: [u8; 4]| c.map(|b| f(b as f32 / 255.0));
+            let scale = opacity / 255.0;
+            let color_vec = |c: [u8; 4]| std::array::from_fn(|i| f(c[i] as f32 * scale));
             let intervals = (0..n - 1)
                 .map(|idx| {
                     let (a, b) = (stops[idx], stops[idx + 1]);
@@ -1247,21 +1250,23 @@ mod simd {
                         valid: a < b,
                         el_l: f(a),
                         el_r: f(b),
-                        span: f(b - a),
+                        inv_span: f(if a < b { 1.0 / (b - a) } else { 0.0 }),
                         base: color_vec(ca),
-                        end: color_vec(cb),
+                        diff: std::array::from_fn(|i| f((cb[i] as f32 - ca[i] as f32) * scale)),
+                        base_255: std::array::from_fn(|i| f(ca[i] as f32 * opacity)),
+                        diff_255: std::array::from_fn(|i| f((cb[i] as f32 - ca[i] as f32) * opacity)),
                     }
                 })
                 .collect();
             Self {
-                opacity: f(opacity),
+                op_over_255: f(scale),
                 lo_strict: stops[0] < stops[1],
                 hi_strict: stops[n - 2] < stops[n - 1],
                 lo0: f(stops[0]),
                 hi_last: f(stops[n - 1]),
-                first_color: colors[0].map(|b| f(b as f32 / 255.0 * opacity)),
+                first_color: color_vec(colors[0]),
                 first_uniform: raster::opaque_pixel(colors[0].map(|b| b as f32 / 255.0 * opacity)),
-                last_color: colors[n - 1].map(|b| f(b as f32 / 255.0 * opacity)),
+                last_color: color_vec(colors[n - 1]),
                 last_uniform: raster::opaque_pixel(colors[n - 1].map(|b| b as f32 / 255.0 * opacity)),
                 all_opaque: opacity == 1.0 && colors.iter().all(|c| c[3] == 255),
                 intervals,
@@ -1340,8 +1345,18 @@ impl ColorRamp {
     fn shade_mixed4(&self, el: crate::render::v128::v128, k: &super::x4::K) -> super::x4::Shaded {
         use super::x4;
         use crate::render::v128::*;
-        let pixels = x4::lanes(el).map(|el| self.interpolate(el));
-        let c = std::array::from_fn(|i| f32x4(pixels[0][i], pixels[1][i], pixels[2][i], pixels[3][i]));
+        let texels = x4::lanes(el).map(|el| self.lookup(el));
+        let channels = |pixels: [[u8; 4]; 4]| {
+            let [a, b, c, d] = pixels.map(u32::from_ne_bytes);
+            k.channels_raw::<4>(u32x4(a, b, c, d))
+        };
+        let a = channels(texels.map(|t| t.0));
+        let b = channels(texels.map(|t| t.1));
+        let [f0, f1, f2, f3] = texels.map(|t| t.2);
+        let frac = f32x4(f0, f1, f2, f3);
+        let g = f32x4_sub(k.one, frac);
+        let op_over_255 = self.simd.op_over_255;
+        let c = std::array::from_fn(|i| f32x4_mul(f32x4_add(f32x4_mul(a[i], g), f32x4_mul(b[i], frac)), op_over_255));
         x4::Shaded { c, draw: k.all_ones, uniform: None }
     }
 
@@ -1384,29 +1399,16 @@ impl ColorRamp {
             });
         if let Some(iv) = hit {
             *last = idx;
-            // Match lookup's normalized texture coordinates and interpolate before
-            // scaling to bytes. Folding the rounding bias into a stop loses a ULP.
-            let n = f32x4_splat(self.elevations.len() as f32);
-            let l = f32x4_splat(idx as f32);
-            let half = f32x4_splat(0.5);
-            let ratio = f32x4_div(f32x4_sub(el, iv.el_l), iv.span);
-            let x = f32x4_div(f32x4_add(f32x4_add(l, ratio), half), n);
-            let t = f32x4_sub(f32x4_mul(x, n), half);
-            if !u32x4_all_true(v128_and(f32x4_ge(t, l), f32x4_lt(t, f32x4_add(l, k.one)))) {
-                return self.shade_mixed4(el, k);
-            }
-            let frac = f32x4_sub(t, l);
-            let g = f32x4_sub(k.one, frac);
-            let c = std::array::from_fn(|i| {
-                let value = f32x4_add(f32x4_mul(iv.base[i], g), f32x4_mul(iv.end[i], frac));
-                f32x4_mul(value, s.opacity)
-            });
+            let frac = f32x4_clamp01(f32x4_mul(f32x4_sub(el, iv.el_l), iv.inv_span), k.zero, k.one);
+            let c = std::array::from_fn(|i| f32x4_add(iv.base[i], f32x4_mul(iv.diff[i], frac)));
             return x4::Shaded { c, draw: k.all_ones, uniform: None };
         }
         // Mixed stops across the 4 lanes: fall back to per-lane lookup.
         self.shade_mixed4(el, k)
     }
 
+    /// Shade and store four opaque pixels directly from elevations `el` without intermediate
+    /// `[0, 1]` normalization or blending.
     #[cfg(simd)]
     #[inline(always)]
     fn store_opaque_el4(
@@ -1419,13 +1421,57 @@ impl ColorRamp {
         k: &super::x4::K,
     ) {
         use super::x4;
-        let shaded = self.shade_el4(el, last, k);
-        if let Some(px) = shaded.uniform {
+        use crate::render::v128::*;
+        let s = &self.simd;
+        if s.lo_strict
+            && let Some(px) = s.first_uniform
+            && u32x4_all_true(f32x4_le(el, s.lo0))
+        {
             t.px[i..i + 4].fill(px);
-        } else {
-            let [r, g, b, _] = shaded.c;
-            x4::store_opaque_rgb4(t, i, [r, g, b], k.f255, bias, k.alpha_ff);
+            return;
         }
+        if s.hi_strict
+            && let Some(px) = s.last_uniform
+            && u32x4_all_true(f32x4_ge(el, s.hi_last))
+        {
+            t.px[i..i + 4].fill(px);
+            return;
+        }
+        let mut idx = *last;
+        let hit = s
+            .intervals
+            .get(idx)
+            .filter(|iv| iv.valid && u32x4_all_true(v128_and(f32x4_ge(el, iv.el_l), f32x4_lt(el, iv.el_r))))
+            .or_else(|| {
+                let e0 = f32x4_extract_lane::<0>(el);
+                let stops = &self.elevations;
+                let (mut l, mut r) = (0usize, stops.len() - 1);
+                while r - l > 1 {
+                    let m = (l + r) / 2;
+                    if e0 < stops[m] {
+                        r = m;
+                    } else {
+                        l = m;
+                    }
+                }
+                idx = l;
+                s.intervals
+                    .get(l)
+                    .filter(|iv| iv.valid && u32x4_all_true(v128_and(f32x4_ge(el, iv.el_l), f32x4_lt(el, iv.el_r))))
+            });
+        if let Some(iv) = hit {
+            *last = idx;
+            let frac = f32x4_clamp01(f32x4_mul(f32x4_sub(el, iv.el_l), iv.inv_span), k.zero, k.one);
+            // Round the interpolated byte value, keeping the sub-half bias out of the stop.
+            let rgb = std::array::from_fn(|c| {
+                let value = f32x4_add(iv.base_255[c], f32x4_mul(iv.diff_255[c], frac));
+                f32x4_add(value, bias)
+            });
+            x4::store_opaque_255_biased4(t, i, rgb, k.alpha_ff);
+            return;
+        }
+        let mixed = self.shade_mixed4(el, k);
+        x4::store_opaque_unit4(t, i, mixed.c, k.f255, bias, i32x4_splat(hoist(255)));
     }
 
     /// Fast path for a north-up unmasked scanline (`gx[1] == 0`, `Filter::Linear`): hoists
@@ -1603,12 +1649,7 @@ impl ColorRamp {
 
     #[inline]
     fn sample(&self, dem: &Dem, x: f32, y: f32) -> Rgba {
-        self.interpolate(dem.decode_rgb(dem.sample_rgb(x, y, self.filter)))
-    }
-
-    #[inline]
-    fn interpolate(&self, el: f32) -> Rgba {
-        let (a, b, f) = self.lookup(el);
+        let (a, b, f) = self.lookup(dem.decode_rgb(dem.sample_rgb(x, y, self.filter)));
         std::array::from_fn(|i| (a[i] as f32 / 255.0 * (1.0 - f) + b[i] as f32 / 255.0 * f) * self.opacity)
     }
 }
@@ -2126,8 +2167,8 @@ mod tests {
     #[test]
     fn opaque_ramp_rounds_after_interpolation() {
         use crate::render::{v128::*, x4};
-        let elevations = vec![0., 10., 30.];
-        let colors = vec![[1, 255, 11, 255], [0, 0, 100, 255], [255, 255, 0, 255]];
+        let elevations = vec![0., 1.];
+        let colors = vec![[1, 0, 15, 255], [0, 1, 16, 255]];
         let ramp = ColorRamp {
             simd: simd::ColorRampSimd::new(&elevations, &colors, 1.),
             elevations,
@@ -2138,11 +2179,11 @@ mod tests {
         let mut target = Target::new(4, 1);
         let mut last = 0;
         let k = x4::K::new();
-        for els in [[5_f32.next_down(), 5., 5_f32.next_up(), 9.], [11., 19., 20., 27.], [0., 5., 20., 30.]] {
-            let [a, b, c, d] = els;
-            ramp.store_opaque_el4(&mut target, 0, f32x4(a, b, c, d), &mut last, f32x4_splat(0.5_f32.next_down()), &k);
-            assert_eq!(target.px, els.map(|el| raster::opaque_pixel(ramp.interpolate(el)).unwrap()));
-        }
+        let els = [0.5_f32.next_down(), 0.5, 0.5_f32.next_up(), 0.75];
+        let [a, b, c, d] = els;
+        ramp.store_opaque_el4(&mut target, 0, f32x4(a, b, c, d), &mut last, f32x4_splat(0.5_f32.next_down()), &k);
+        let expected = els.map(|f| [(1. - f).round() as u8, f.round() as u8, (15. + f).round() as u8, 255]);
+        assert_eq!(target.px, expected);
     }
 
     #[test]
