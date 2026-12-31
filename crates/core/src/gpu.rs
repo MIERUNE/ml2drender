@@ -7,6 +7,7 @@
 use crate::{
     Error, FeatureIndex, HashMap, Renderer,
     expression::style::LayerType,
+    layer_draw::LayerInput,
     query::{LayerIndex, deferred},
     render::{
         self,
@@ -768,8 +769,9 @@ impl Renderer {
                 if let Some(what) = refused.get(&i) {
                     return unsupported(what);
                 }
-                match layer.layer_type() {
-                    LayerType::Background => {
+                let Some(input) = self.layer_input(layer, placed.as_ref()) else { return Ok(()) };
+                match input {
+                    LayerInput::Background => {
                         if i == 0
                             && let Some(color) = render::background_clear(layer, &ctx, w, h)
                         {
@@ -785,10 +787,7 @@ impl Renderer {
                         };
                         tiles.push(((layer.index, render::dummy_tile()), part));
                     }
-                    LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::FillExtrusion => {
-                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                            return Ok(());
-                        };
+                    LayerInput::Features { name, src } => {
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
                             let (scenes, ao, wall) =
@@ -825,11 +824,18 @@ impl Renderer {
                         }
                         let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
                         shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
-                        let max_zoom = match &src.data {
-                            Data::Tiled(tiles) => tiles.maxzoom,
-                            Data::GeoJson { index, .. } => index.maxzoom(),
-                            _ => 22,
-                        };
+                        if *layer.layer_type() == LayerType::Heatmap {
+                            let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                gpu_heatmap(layer, &ctx, tiles, clip, &shared, held)
+                            })?;
+                            let Some((mut shapes, Heat { intensity, numbers })) = heat else { return Ok(()) };
+                            shapes.iter_mut().for_each(|s| s.intensity = Some(intensity));
+                            tiles.extend(
+                                shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(None, s.into()))),
+                            );
+                            tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(numbers)));
+                            return Ok(());
+                        }
                         let mut in_pixels = Vec::new();
                         let shapes = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                             let shapes = match layer.layer_type() {
@@ -839,10 +845,11 @@ impl Renderer {
                                     return Ok(Vec::new());
                                 }
                                 LayerType::Circle => render::gpu_points(layer, &ctx, tiles, clip, &shared, held)?,
-                                _ => {
-                                    let max_zooms = (max_zoom, self.max_zoom);
+                                LayerType::Line => {
+                                    let max_zooms = (src.line_maxzoom().unwrap_or(22), self.max_zoom);
                                     render::gpu_lines(layer, &ctx, tiles, clip, &shared, held, max_zooms)?
                                 }
+                                _ => return unsupported("this feature layer type"),
                             };
                             if let Some(index) = &mut index {
                                 let old = meshes.hits.get(&layer.index);
@@ -869,9 +876,7 @@ impl Renderer {
                             shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(owner(&s), s.into()))),
                         );
                     }
-                    LayerType::Symbol => {
-                        let placed = placed.as_ref().expect("labels are placed");
-                        let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { return Ok(()) };
+                    LayerInput::Symbols { placed, group } => {
                         if placed.debug.get(group).is_some_and(|debug| debug.iter().any(|d| !d.is_empty())) {
                             return unsupported("collision boxes");
                         }
@@ -881,14 +886,11 @@ impl Renderer {
                         let places = (&placed.placements[group][..], shown);
                         let labels = gpu_labels(layer, &ctx, (w, h), buckets, places, &mut shared.sheet.borrow_mut())?;
                         tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l))));
-                        if let (Some(index), Some((name, src))) =
-                            (&mut index, layer.source().and_then(|s| self.sources.get_key_value(s)))
-                        {
-                            let resolved = frame.get(self, name, src);
-                            self.index_symbols(index, layer, &ctx, src, resolved, placed, ((w, h), clip));
+                        if let Some(index) = &mut index {
+                            self.index_symbols(index, layer, &ctx, &mut frame, (placed, group), ((w, h), clip));
                         }
                     }
-                    LayerType::Raster | LayerType::Hillshade | LayerType::ColorRelief => {
+                    LayerInput::Raster | LayerInput::Dem => {
                         let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { return Ok(()) };
                         let animation = clocks.rasters.as_mut().map(|(fades, now)| (&mut **fades, *now));
                         let Some((pictures, numbers, cover)) =
@@ -912,22 +914,7 @@ impl Renderer {
                         let pictures = pictures.into_iter().map(|p| (owner(&p), p)).collect();
                         tiles.push(((layer.index, render::dummy_tile()), Part::Pictures(kind, pictures, numbers)));
                     }
-                    LayerType::Heatmap => {
-                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                            return Ok(());
-                        };
-                        let resolved = frame.get(self, name, src);
-                        let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
-                        shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
-                        let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                            gpu_heatmap(layer, &ctx, tiles, clip, &shared, held)
-                        })?;
-                        let Some((mut shapes, Heat { intensity, numbers })) = heat else { return Ok(()) };
-                        shapes.iter_mut().for_each(|s| s.intensity = Some(intensity));
-                        tiles.extend(shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(None, s.into()))));
-                        tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(numbers)));
-                    }
-                    _ => return unsupported("this layer type"),
+                    LayerInput::Unsupported => return unsupported("this layer type"),
                 }
                 Ok(())
             };

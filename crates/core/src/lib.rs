@@ -1729,11 +1729,8 @@ impl Renderer {
                         );
                     }
                     LayerType::Line => {
-                        let maxzoom = match &src.data {
-                            Data::Tiled(tj) => tj.maxzoom,
-                            Data::GeoJson { index, .. } => index.maxzoom(),
-                            _ => return Err(Error::Unsupported("overdraw line source".into())),
-                        };
+                        let maxzoom =
+                            src.line_maxzoom().ok_or_else(|| Error::Unsupported("overdraw line source".into()))?;
                         render::draw_line(
                             &mut target,
                             layer,

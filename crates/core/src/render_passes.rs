@@ -10,8 +10,8 @@ use crate::render::raster_layer::ParentFade;
 use crate::source::{Data, Source, TileData};
 use crate::tile::{RenderTile, TileId};
 use crate::{
-    ActiveProjection, FeatureIndex, FrameTiles, Renderer, ResolvedTiles, expression, image_tile, image_warp, mvt,
-    render, reproject, source, style, symbol, tile,
+    ActiveProjection, FeatureIndex, FrameTiles, Renderer, expression, image_tile, image_warp, mvt, render, reproject,
+    source, style, symbol, tile,
 };
 
 /// The last placement of labels, for frames that change none of its inputs, such as a new color.
@@ -116,19 +116,18 @@ impl Renderer {
     }
 
     /// Adds the placed icons and labels of a layer to the query index.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn index_symbols(
-        &self,
+    pub(crate) fn index_symbols<'a>(
+        &'a self,
         index: &mut FeatureIndex,
         layer: &style::Layer,
         ctx: &render::Ctx,
-        src: &Source,
-        resolved: &ResolvedTiles,
-        placed: &symbol::fade::Placed,
+        frame: &mut FrameTiles<'a>,
+        (placed, group): (&symbol::fade::Placed, usize),
         (size, clip): ((usize, usize), [usize; 4]),
     ) {
-        let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { return };
         let Some(boxes) = placed.queries.as_ref().and_then(|rows| rows.get(group)) else { return };
+        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { return };
+        let resolved = frame.get(self, name, src);
         let buckets = &placed.layers[group].1;
         index.begin_layer(layer, clip);
         index.symbols(ctx, size, buckets, boxes, &|bi| {

@@ -467,6 +467,15 @@ pub(crate) fn requirements_cover(
 }
 
 impl Source {
+    /// Source zoom limit used to scale overzoomed lines.
+    pub(crate) fn line_maxzoom(&self) -> Option<u8> {
+        match &self.data {
+            Data::Tiled(tiles) => Some(tiles.maxzoom),
+            Data::GeoJson { index, .. } => Some(index.maxzoom()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn from_compiled(def: CompiledSource) -> Self {
         let origin = match &def.data {
             Data::Pending(url, config) => Some((url.clone(), config.clone())),
