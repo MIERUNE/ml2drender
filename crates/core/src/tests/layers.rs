@@ -503,3 +503,36 @@ fn dem_layers_share_tiles_in_any_order() {
     assert_ne!(alone, both(true));
     assert_eq!(both(true), both(false));
 }
+
+#[test]
+fn dem_borders_follow_the_drawn_neighbors() {
+    // Every view has other neighbors at the edges, and the world copies of one tile differ too.
+    let style = serde_json::json!({"version":8,"sources":{"dem":{"type":"raster-dem","tiles":["{z}/{x}/{y}"],
+            "tileSize":64,"encoding":"terrarium"}},
+        "layers":[{"id":"relief","type":"color-relief","source":"dem","paint":{"color-relief-opacity":0.5,
+            "color-relief-color":["interpolate",["linear"],["elevation"],0,"blue",300,"lime",800,"red"]}},
+            {"id":"shade","type":"hillshade","source":"dem"}]})
+    .to_string();
+    let load = |r: &mut Renderer| {
+        for need in r.needs() {
+            let id: Vec<u32> = need.url.split('/').map(|n| n.parse().unwrap()).collect();
+            let rgba: Vec<u8> = (0..64 * 64u32)
+                .flat_map(|i| [128 + (id[1] + id[2]) as u8, ((i % 64 + id[1] * 64) * 3) as u8, (i / 64 * 5) as u8, 255])
+                .collect();
+            r.provide(&need.url, Some(&ml2d_png::encode_rgba8(&rgba, 64, 64).unwrap()));
+        }
+    };
+    let views = [(0., 0., 0.), (60., 20., 1.), (175., 0., 1.), (0., 0., -3.), (-60., -20., 1.), (0., 0., 0.)]
+        .map(|(lng, lat, zoom)| View { center: [lng, lat], zoom, width: 160, height: 96, ..View::tile(0, 0, 0, 256) });
+    for keep in [true, false] {
+        let mut reused = Renderer::new(&style, views[0]).unwrap();
+        reused.set_keep_buckets(keep);
+        for view in views {
+            reused.set_view(view);
+            load(&mut reused);
+            let mut fresh = Renderer::new(&style, view).unwrap();
+            load(&mut fresh);
+            assert_eq!(reused.render().unwrap(), fresh.render().unwrap(), "{keep} {view:?}");
+        }
+    }
+}

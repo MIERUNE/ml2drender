@@ -428,7 +428,7 @@ impl Renderer {
         resolved: &[(RenderTile, TileId)],
         direct: bool,
     ) -> Vec<Option<Rc<render::dem::DemTile>>> {
-        let raw: Vec<Option<&Rc<render::dem::Dem>>> = resolved
+        let raw: Vec<Option<&Rc<render::dem::SharedDem>>> = resolved
             .iter()
             .map(|(_, id)| match src.tile(id) {
                 Some(Some(TileData::Dem(d))) => Some(d),
