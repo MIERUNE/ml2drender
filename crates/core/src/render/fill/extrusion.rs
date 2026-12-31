@@ -86,6 +86,12 @@ struct TileInput {
 }
 
 #[derive(PartialEq)]
+enum WallAo {
+    Baked(f64),
+    Uniform,
+}
+
+#[derive(PartialEq)]
 struct Inputs {
     // North-up coordinates are offsets in device pixels. Pitch and bearing
     // only affect the draw transform unless they also change style inputs.
@@ -94,7 +100,7 @@ struct Inputs {
     pixel_ratio: f64,
     light: ExtrusionLight,
     gradient: bool,
-    wall_ao: f64,
+    wall_ao: WallAo,
     wall_radius: f64,
     contacts: bool,
     tiles: Vec<TileInput>,
@@ -112,6 +118,8 @@ pub(crate) struct ExtrusionMesh {
     picks: Vec<Pick>,
     pub(crate) rows: Surface,
     pub(crate) effects: Surface,
+    // Full occlusion endpoint for each vertex. The hit index only needs rows.
+    pub(crate) occluded: Option<Rc<Vec<[u32; 1]>>>,
     pub(crate) contacts: usize,
 }
 
@@ -125,7 +133,7 @@ pub(crate) fn gpu_extrusions(
     light: &ExtrusionLight,
     previous: Option<&Rc<ExtrusionMesh>>,
     index: Option<&mut FeatureIndex>,
-) -> Result<(Rc<ExtrusionMesh>, [f64; 2]), Error> {
+) -> Result<(Rc<ExtrusionMesh>, [f64; 2], f64), Error> {
     let t = ctx.transform;
     let unsupported = |what: &str| Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id()));
     if t.identity {
@@ -155,7 +163,15 @@ pub(crate) fn gpu_extrusions(
         pixel_ratio: t.pixel_ratio,
         light: light.geometry_light(),
         gradient,
-        wall_ao,
+        // Zero removes the horizontal wall split. Keep that topology change
+        // and the clipped, tile-only output on the ordinary path.
+        wall_ao: if wall_radius == 0. {
+            WallAo::Baked(0.)
+        } else if !camera.tiled && wall_ao > 0. && light.linear_wall_light() {
+            WallAo::Uniform
+        } else {
+            WallAo::Baked(wall_ao)
+        },
         wall_radius,
         contacts: ground_ao > 0. && ground_radius > 0.,
         tiles: Vec::with_capacity(tiles.len()),
@@ -233,7 +249,7 @@ pub(crate) fn gpu_extrusions(
             idx.finish_feature(&tiles[*i], &bucket.features[pick.feature]);
         }
     }
-    Ok((mesh, [ground_ao, ground_radius]))
+    Ok((mesh, [ground_ao, ground_radius], wall_ao))
 }
 
 type Buckets = (usize, Rc<FillBucket>, Option<Rc<FillBucket>>);
@@ -265,7 +281,11 @@ fn wall_strip<T: Copy>(
 
 fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -> ExtrusionMesh {
     let t = ctx.transform;
-    let Inputs { gradient, wall_ao, wall_radius, ref light, .. } = inputs;
+    let Inputs { gradient, ref wall_ao, wall_radius, ref light, .. } = inputs;
+    let (intensity, mut occluded) = match wall_ao {
+        WallAo::Uniform => (1., Some(Vec::new())),
+        WallAo::Baked(value) => (*value, None),
+    };
     let mut effects = Effects::default();
     let mut rows = Vec::new();
     let mut shaper = super::gpu::Shaper::default();
@@ -298,20 +318,24 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                 let (low, anchor) = camera.foundation(points, &to_world);
                 let foot = if base == 0. && height > 0. { low - anchor } else { base };
                 let cast = light.shadow > 0. && height > 0.;
-                let shade = |normal: Vertex, wall_side: bool, elevation: f64| {
+                let shade = |normal: Vertex, wall_side: bool, elevation: f64, rgb| {
                     let above = (elevation - anchor - foot).max(0.);
                     let grad =
                         if wall_side && gradient && height > foot { 0.72 + 0.28 * above / (height - foot) } else { 1. };
                     let ao =
-                        if wall_side && wall_radius > 0. { wall_ao * (1. - above / wall_radius).max(0.) } else { 0. };
-                    light.factor(normal, ao).map(|c| c * grad as f32)
+                        if wall_side && wall_radius > 0. { intensity * (1. - above / wall_radius).max(0.) } else { 0. };
+                    let color = |amount| tint(rgb, alpha, light.factor(normal, amount).map(|c| c * grad as f32));
+                    let full = color(ao);
+                    let base = if ao > 0. && matches!(wall_ao, WallAo::Uniform) { color(0.) } else { full };
+                    (base, full)
                 };
                 let face = |tri: [Vertex; 3],
                             rgb: [f32; 3],
                             normal: Option<Vertex>,
                             wall_side: bool,
                             effects: &mut Effects,
-                            rows: &mut Vec<Row>| {
+                            rows: &mut Vec<Row>,
+                            occluded: &mut Option<Vec<[u32; 1]>>| {
                     let mut emit = |tri: [Vertex; 3]| {
                         if cast {
                             effects.shadows.extend(
@@ -325,10 +349,13 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                             let [u, v] = to_world([x, y]);
                             [u + translate[0], v + translate[1], anchor + h]
                         });
-                        let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
-                            rows.push([x.to_bits(), y.to_bits(), z.to_bits(), tint(rgb, alpha, [lr, lg, lb])]);
+                        let mut write = |[x, y, z]: [f32; 3], (color, full)| {
+                            rows.push([x.to_bits(), y.to_bits(), z.to_bits(), color]);
+                            if let Some(extra) = occluded {
+                                extra.push([full]);
+                            }
                         };
-                        let mut surface = |vertices: [(Vertex, f64); 3], shade: &dyn Fn(f64) -> [f32; 3]| {
+                        let mut surface = |vertices: [(Vertex, f64); 3], shade: &dyn Fn(f64) -> (u32, u32)| {
                             if camera.tiled {
                                 camera.clip_triangle(vertices, |p, v| write(p, shade(v)));
                             } else {
@@ -346,10 +373,13 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                                 let n = profile.smooth_normal([x, y], meter);
                                 (world[i], light.incidence(n))
                             });
-                            surface(lit, &|cos| light.diffuse(cos, 0.));
+                            surface(lit, &|cos| {
+                                let color = tint(rgb, alpha, light.diffuse(cos, 0.));
+                                (color, color)
+                            });
                             return;
                         };
-                        surface(world.map(|p| (p, p[2])), &|elevation| shade(normal, wall_side, elevation));
+                        surface(world.map(|p| (p, p[2])), &|elevation| shade(normal, wall_side, elevation, rgb));
                     };
                     if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
                         emit(tri);
@@ -369,7 +399,7 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                 for tri in tris.as_chunks::<3>().0 {
                     profile.triangles([0, 1, 2].map(|i| points[tri[i]]), |facet| {
                         let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
-                        face(facet, roof, normal, false, &mut effects, &mut rows);
+                        face(facet, roof, normal, false, &mut effects, &mut rows, &mut occluded);
                     });
                 }
                 if foot == height {
@@ -394,7 +424,7 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                         let normal = [dy / len, -dx / len, 0.];
                         profile.edge(p, q, |c, d| {
                             // Keep a horizontal break so AO fades over meters rather than the entire facade.
-                            let split = (wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]))
+                            let split = (intensity > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]))
                                 .then_some(foot + wall_radius);
                             let top = [c[2], d[2]];
                             let ends = [[c[0], c[1]], [d[0], d[1]]];
@@ -403,16 +433,29 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                                 // Share the middle pair and expand only the packed rows, in draw order.
                                 let xy = ends.map(local);
                                 let pair = |heights: [f64; 2]| {
-                                    let color = |i: usize| tint(wall, alpha, shade(normal, true, anchor + heights[i]));
+                                    let color = |i: usize| shade(normal, true, anchor + heights[i], wall);
                                     let left = color(0);
                                     let colors = [left, if heights[0] == heights[1] { left } else { color(1) }];
                                     std::array::from_fn(|i| {
                                         let [x, y] = xy[i];
                                         let z = camera.elevation(anchor + heights[i]);
-                                        [(x as f32).to_bits(), (y as f32).to_bits(), (z as f32).to_bits(), colors[i]]
+                                        (
+                                            [
+                                                (x as f32).to_bits(),
+                                                (y as f32).to_bits(),
+                                                (z as f32).to_bits(),
+                                                colors[i].0,
+                                            ],
+                                            colors[i].1,
+                                        )
                                     })
                                 };
-                                wall_strip(foot, top, split, pair, |band| rows.extend(band));
+                                wall_strip(foot, top, split, pair, |band| {
+                                    rows.extend(band.map(|(row, _)| row));
+                                    if let Some(extra) = &mut occluded {
+                                        extra.extend(band.map(|(_, full)| [full]));
+                                    }
+                                });
                                 if cast {
                                     wall_strip(
                                         foot,
@@ -434,7 +477,15 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                                     |[left, right]| [[c[0], c[1], left], [d[0], d[1], right]],
                                     |band| {
                                         for tri in band.as_chunks::<3>().0 {
-                                            face(*tri, wall, Some(normal), true, &mut effects, &mut rows);
+                                            face(
+                                                *tri,
+                                                wall,
+                                                Some(normal),
+                                                true,
+                                                &mut effects,
+                                                &mut rows,
+                                                &mut occluded,
+                                            );
                                         }
                                     },
                                 );
@@ -464,7 +515,15 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
     } else {
         mask.extend(effects.contacts);
     }
-    ExtrusionMesh { inputs, picks, rows: Surface::new(rows), effects: Surface::new(mask), contacts }
+    debug_assert!(occluded.as_ref().is_none_or(|colors| colors.len() == rows.len()));
+    ExtrusionMesh {
+        inputs,
+        picks,
+        occluded: occluded.map(Rc::new),
+        rows: Surface::new(rows),
+        effects: Surface::new(mask),
+        contacts,
+    }
 }
 
 #[cfg(test)]

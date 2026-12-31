@@ -29,7 +29,7 @@ try {
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
-  const results = await page.evaluate(async edits => {
+  const results = await page.evaluate(async ({ edits, wall }) => {
     const { Core, loadCore } = await import('/src/core.ts');
     const { Executor } = await import('/src/executor.ts');
     const { style, landscape } = await import('/src/buildings.ts');
@@ -45,6 +45,9 @@ try {
     const before = await init('/before.wasm', (await import('/before.js')).Executor);
     const after = await init('/ml2drender_wasm.wasm', Executor);
     const rows = [];
+    const setWall = (core, value) => core.edit(['tower', 'blocks'].map(id => ({
+      type: 'paint', id, property: 'fill-extrusion-ambient-occlusion-wall-intensity', value,
+    })));
     if (edits) {
       // Keep both builds in the same tab and alternate which one goes first.
       // Only the renderer under test submits work during a timed update.
@@ -52,9 +55,7 @@ try {
       const actions = {
         pitch: (core, i) => core.setView({ ...camera, pitch: 30 + i % 20 }),
         hill: (core, i) => core.setTerrain(landscape(42 + i % 20)),
-        wall: (core, i) => core.edit(['tower', 'blocks'].map(id => ({
-          type: 'paint', id, property: 'fill-extrusion-ambient-occlusion-wall-intensity', value: (30 + i % 20) / 100,
-        }))),
+        wall: (core, i) => setWall(core, (30 + i % 20) / 100),
       };
       const median = v => {
         v.sort((a, b) => a - b);
@@ -62,7 +63,7 @@ try {
         return +((v[mid - 1] + v[mid]) / 2).toFixed(2);
       };
       for (const [operation, change] of Object.entries(actions)) {
-        const times = [[], []], done = [[], []];
+        const times = [[], []], done = [[], []], bytes = [[], []];
         for (let i = 0; i < 50; i++) {
           for (const j of i % 2 ? [1, 0] : [0, 1]) {
             await new Promise(requestAnimationFrame);
@@ -74,20 +75,23 @@ try {
             if (i >= 10) {
               times[j].push(sent - start);
               done[j].push(performance.now() - start);
+              bytes[j].push(gpu.uploaded);
             }
           }
         }
         rows.push({ operation, beforeMs: median(times[0]), afterMs: median(times[1]),
-          beforeQueueMs: median(done[0]), afterQueueMs: median(done[1]) });
+          beforeQueueMs: median(done[0]), afterQueueMs: median(done[1]),
+          beforePayload: median(bytes[0]), afterPayload: median(bytes[1]) });
       }
     }
-    const sample = async ({ core, gpu }, camera) => {
-      core.setView(camera);
+    const sample = async ({ core, gpu }, camera, intensity) => {
+      if (camera) core.setView(camera);
+      if (intensity != null) setWall(core, intensity);
       const frame = core.gpuFrame();
       const n = new DataView(frame.bytes.buffer, frame.bytes.byteOffset).getUint32(0, true);
       const { draws, writes } = JSON.parse(new TextDecoder().decode(frame.bytes.subarray(4, 4 + n)));
       const uploaded = kind => writes.reduce((sum, w) =>
-        sum + (draws.some(d => d.mesh === w.mesh && d.kind === kind) ? w.length : 0), 0);
+        sum + (draws.some(d => d.kind === kind && (d.mesh === w.mesh || d.wall?.mesh === w.mesh)) ? w.length : 0), 0);
       const triangles = draws.find(d => d.grid)?.pieces.reduce((sum, [, count]) => sum + count / 3, 0);
       gpu.prepare(frame);
       gpu.present();
@@ -99,10 +103,13 @@ try {
     };
     if (!edits) for (const samples of [1, 4]) {
       for (const { gpu } of [before, after]) gpu.setSceneSamples(samples);
-      for (const [pitch, bearing] of [[0,0], [25,0], [42,17], [45,90], [60,-37], [60,170]]) {
-        const camera = { ...view(), zoom: 16.6, pixelRatio: 2, pitch, bearing };
-        const a = await sample(before, camera);
-        const b = await sample(after, camera);
+      const poses = wall ? [0.75, 0.01, 0.3, 0.5, 0.99, 1, 0, 0.75].map(i => [42, 17, i])
+        : [[0,0], [25,0], [42,17], [45,90], [60,-37], [60,170]];
+      for (const [pitch, bearing, intensity] of poses) {
+        const camera = !wall || !rows.length
+          ? { ...view(), zoom: 16.6, pixelRatio: 2, pitch, bearing } : undefined;
+        const a = await sample(before, camera, intensity);
+        const b = await sample(after, camera, intensity);
         let changed = 0, large = 0, max = 0;
         for (let i = 0; i < a.pixels.length; i += 4) {
           let d = 0;
@@ -123,7 +130,7 @@ try {
             if (before.gpu.hits(u, v).join() !== after.gpu.hits(u, v).join()) adjacentHitDifferences++;
           }
         }
-        rows.push({ samples, pitch, bearing, changed, large, max,
+        rows.push({ samples, pitch, bearing, ...(wall ? { intensity } : {}), changed, large, max,
           triangles: b.triangles, buildings: [a.buildings,b.buildings].join(' → '),
           effects: [a.effects,b.effects].join(' → '),
           differentHits: differences.length, adjacentHitDifferences,
@@ -136,7 +143,7 @@ try {
       gpu.destroy();
     }
     return rows;
-  }, process.argv.includes('--edits'));
+  }, { edits: process.argv.includes('--edits'), wall: process.argv.includes('--wall') });
   if (errors.length) throw new Error(errors.join('\n'));
   console.table(results);
 } finally {

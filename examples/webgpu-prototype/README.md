@@ -116,7 +116,7 @@ Pitch and terrain require a Mercator viewport. The same Wasm instance can also r
 
 The core retains the last mesh of each visible building layer in a Mercator viewport. It checks footprint revisions and evaluated style values each frame. A new elevation grid, center, zoom, pixel ratio, footprint or baked surface value invalidates the mesh. Changing the height of one building can still rebuild its whole layer. Each query index shares the immutable vertex buffer and keeps the camera of its own frame. It projects bounding boxes up front and clips the triangles of candidate buildings at query time. This can retain offscreen triangles until the last frame using them is released.
 
-Each layer contributes its own shadows and ground AO to a single mask. Taking the maximum across layers avoids darkening overlaps twice. While the effects remain enabled, shadow intensity, ground AO intensity and ground AO radius are uniforms. Turning them off can remove geometry. Wall AO affects the surface itself and can change its topology.
+Each layer contributes its own shadows and ground AO to a single mask. Taking the maximum across layers avoids darkening overlaps twice. While the effects remain enabled, shadow intensity, ground AO intensity and ground AO radius are uniforms. Turning them off can remove geometry. Changing wall AO radius or switching wall AO on or off can split or merge wall triangles. [Positive intensity edits](#changing-wall-ao-intensity) can reuse the same mesh.
 
 Run `node --test --test-name-pattern='terrain block|terrain reuses|a turn with pitch|4x MSAA|two layers share|roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
 
@@ -124,9 +124,28 @@ Run `node --test --test-name-pattern='terrain block|terrain reuses|a turn with p
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
 
+#### Changing wall AO intensity
+
+For viewport layers with a positive wall AO radius and intensity, the vertex shader interpolates between colors at zero and full intensity. The layer intensity fits in the existing view uniform. Only the color pass reads the extra buffer. Tile output and lights that could saturate a wall color before interpolation keep CPU shading. Setting intensity to zero removes the extra buffer.
+
+The tradeoff is four additional bytes per building vertex in both the cached mesh and its GPU copy, including roof vertices. At 1,024 buildings the initial building upload rose from 3,859,968 to 4,824,960 bytes. Regenerating terrain also rebuilds both colors. The optimized prototype Wasm grew by 1,238 bytes (1,192 with `gzip -cn9`).
+
+Build this version and `64fb9aa1` using `pnpm --filter demo-webgpu-prototype build:wasm`. From this directory run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --edits`. Omit `--dense` for 25 mixed roofs. Chrome alternates the two builds in one tab at 1024 × 1024. Each cell gives the range of run medians before and after the change (two runs, 10 warm-ups and 40 measured pairs per operation). Timings start at the edit and exclude presentation. Payload counts exclude per-frame uniforms. The wall edit changes both layers between 0.30 and 0.49. Terrain timing includes generating the elevation grid.
+
+| Buildings | Edit | Through submission (ms) | Through GPU queue completion (ms) | Payload (bytes) |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | Wall AO intensity | 27.10–27.55 → 3.30 | 44.40–44.85 → 4.90–5.00 | 971,352 → 0 |
+| 1,024 | Terrain | 35.20–35.75 → 38.05–38.80 | 48.65–49.65 → 53.05–53.95 | 6,197,136 → 6,225,906 |
+| 1,024 | Pitch | 3.20–3.30 → 3.20–3.30 | 4.90 → 4.90–5.00 | 0 → 0 |
+| 25 | Wall AO intensity | 1.70–1.80 → 0.80 | 3.40 → 1.90 | 29,064 → 0 |
+| 25 | Terrain | 5.75–5.80 → 5.80–5.90 | 7.50–7.70 → 7.80–8.00 | 462,528 → 463,978 |
+| 25 | Pitch | 0.70 → 0.70 | 1.80–1.90 → 1.80–1.90 | 0 → 0 |
+
+For each scene, replace `--edits` with `--wall` to compare eight intensity changes, then omit both flags to compare six camera poses. At one and four samples, all 57,344 ordered point queries matched across 56 frame pairs. Interpolating packed endpoints changed some pixels by at most one level per RGBA channel.
+
 #### Rebuilding walls during edits
 
-For a wall inside a tile, the viewport renderer projects both endpoints once and shades each height along the edge. Two triangles share a diagonal. A wall with an AO break has four triangles but only six distinct vertices. The renderer expands the packed vertices in the same order for the wall and its shadow. Tile output and walls that need clipping still use the triangle path. The frame format and upload size are unchanged.
+For a wall inside a tile, the viewport renderer projects both endpoints once and shades each height along the edge. Two triangles share a diagonal. A wall with an AO break has four triangles but only six distinct vertices. The renderer expands the packed vertices in the same order for the wall and its shadow. Tile output and walls that need clipping still use the triangle path. That vertex reuse step preserved the frame format and upload size.
 
 Build the Wasm prototype in this checkout and at `c25a19c4`. From this directory run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --edits`. Omit `--dense` for the 25-building scene. The two renderers share a Chrome tab and alternate which one runs first on each pair. The script measures 40 updates per build after 10 warm-ups for each operation. The terrain measurement includes synthesizing elevations. The wall control changes AO intensity on both building layers. Each measurement runs from the edit through submission or through GPU queue completion, excluding display latency.
 

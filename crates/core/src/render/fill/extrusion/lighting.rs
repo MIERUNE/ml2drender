@@ -56,6 +56,13 @@ impl ExtrusionLight {
         Self { shadow: if self.shadow > 0. { 1. } else { 0. }, ..*self }
     }
 
+    // Only the ambient term varies with wall AO. Interpolating its endpoints
+    // is valid until diffuse() clips a channel. A vertical wall has no Z normal.
+    pub(super) fn linear_wall_light(&self) -> bool {
+        let horizontal = self.direction[0].hypot(self.direction[1]);
+        self.default_light || (0..3).all(|i| self.ambient[i] + horizontal * self.direct[i] <= 1.)
+    }
+
     pub(super) fn factor(&self, normal: Vertex, ao: f64) -> [f32; 3] {
         // Preserve the prototype's unmodified top color and wall contrast
         // when the style has no explicit light.

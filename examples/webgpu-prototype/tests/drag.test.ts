@@ -288,6 +288,14 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   assert.equal(at('gableAgain').hash, at('gabled').hash);
   assert.notEqual(at('rotated').hash, at('gabled').hash);
   assert.notEqual(at('pitch').hash, at('wall').hash);
+  assert.equal(at('wallHalf').bytes, 0);
+  assert.equal(at('wallRestored').bytes, 0);
+  assert.notEqual(at('wallHalf').hash, at('wall').hash);
+  assert.notEqual(at('wallHalf').hash, at('pitch').hash);
+  assert.deepEqual(at('wallHalf').center, at('wall').center);
+  assert.equal(at('wallRestored').hash, at('wall').hash);
+  assert.equal(at('wallOff').hash, at('pitch').hash);
+  assert.equal(at('wallOn').hash, at('wall').hash);
   assert.notEqual(at('wall').hash, at('draped').hash);
   assert.equal(at('wall').hash, at('noShadow').hash);
   assert.deepEqual(at('hidden').center, []);

@@ -751,6 +751,10 @@ const tests = {
     await capture('noRise', () => edit('roof-height', 0));
     await capture('pitch', () => core.setView({ ...view(), pitch: 45 }));
     await capture('wall', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('wallHalf', () => edit('ambient-occlusion-wall-intensity', 0.5));
+    await capture('wallRestored', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('wallOff', () => edit('ambient-occlusion-wall-intensity', 0));
+    await capture('wallOn', () => edit('ambient-occlusion-wall-intensity', 1));
     await capture('draped', () => core.setGlobalState({ darkness: 0.6 }));
     await capture('noShadow', () => core.setGlobalState({ darkness: 0 }));
     await capture('hidden', () => edit('opacity', ['case', ['==', ['id'], 42], 0, 1]));

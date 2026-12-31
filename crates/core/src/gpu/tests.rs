@@ -66,7 +66,10 @@ impl Gpu {
     /// What each draw shows, whatever the room between features.
     fn scene(&self) -> Vec<(J, J, Vec<Triangle>)> {
         let draws = self.header["draws"].as_array().unwrap();
-        let used = draws.iter().flat_map(|d| [&d["mesh"], &d["label"]["sheet"], &d["sheet"]]).filter_map(J::as_u64);
+        let used = draws
+            .iter()
+            .flat_map(|d| [&d["mesh"], &d["label"]["sheet"], &d["sheet"], &d["wall"]["mesh"]])
+            .filter_map(J::as_u64);
         let held: BTreeSet<u64> = self.meshes.iter().filter(|(_, m)| !m.contains_key("quads")).map(|m| *m.0).collect();
         let used: BTreeSet<u64> = used.collect();
         assert!(used.is_superset(&held) && self.meshes.len() <= held.len() + 1, "no mesh leaks");
@@ -120,8 +123,14 @@ impl Gpu {
             }
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
                 assert_eq!(pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 }, mesh["vertex"].len());
-                let camera = json!([d["rotation"], d["perspective"]]);
-                return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
+                let camera = json!([d["rotation"], d["perspective"], d["wall"]["intensity"]]);
+                let mut bytes = mesh["vertex"].clone();
+                if let Some(id) = d["wall"]["mesh"].as_u64() {
+                    let colors = &self.meshes[&id]["vertex"];
+                    assert_eq!(colors.len(), pieces[0][1] * 4);
+                    bytes.extend(colors);
+                }
+                return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], bytes)]);
             }
             if d["kind"] == "point" || d["kind"] == "kernel" {
                 let circles = pieces.iter().flat_map(|&[first, count]| first..first + count);
@@ -1714,6 +1723,63 @@ fn contact_edits_keep_the_mesh_but_geometry_edits_replace_it() {
     gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
     assert!(gpu.written > 0);
     assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+}
+
+#[test]
+fn wall_ao_edits_keep_geometry_and_both_color_endpoints_until_the_split_changes() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-color":"#f5cd73","fill-extrusion-height":150,"fill-extrusion-ambient-occlusion-wall-radius":10,
+                 "fill-extrusion-ambient-occlusion-wall-intensity":0.6}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    let held = Rc::clone(&r.gpu.extrusions[&1]);
+    let colors = held.occluded.as_ref().unwrap();
+    assert!(colors.iter().zip(held.rows.iter()).any(|(full, row)| full[0] != row[3]));
+    let first = gpu.scene();
+    let edit = |r: &mut Renderer, key: &str, value: f64| {
+        let property = format!("fill-extrusion-ambient-occlusion-wall-{key}");
+        r.apply_layer_edits_json(
+            &json!([{"type":"paint","id":"houses","property":property,"value":value}]).to_string(),
+        )
+        .unwrap();
+    };
+    for value in [0.1, 1., 0.6] {
+        edit(&mut r, "intensity", value);
+        gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+        assert!(Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+        assert_eq!(gpu.written, 0);
+        assert_eq!(first == gpu.scene(), value == 0.6);
+    }
+    edit(&mut r, "radius", 25.);
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+    assert!(gpu.written > 0);
+    edit(&mut r, "intensity", 0.);
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    assert!(r.gpu.wall_colors.is_empty());
+    gpu.scene(); // The extra buffer has been dropped.
+    edit(&mut r, "radius", 10.);
+    edit(&mut r, "intensity", 0.6);
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    assert!(first == gpu.scene());
+}
+
+#[test]
+fn saturated_direct_and_ambient_light_keep_the_nonlinear_wall_evaluation() {
+    let layer = json!({"id":"homes","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-color":"#f5cd73","fill-extrusion-height":450,"fill-extrusion-ambient-occlusion-wall-radius":20,
+        "fill-extrusion-ambient-occlusion-wall-intensity":["global-state","amount"]}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(1, view().center, 0.002, 4)], &[layer])).unwrap();
+    doc["light"] = json!({"position":[2,90,75],"intensity":1,"ambient-intensity":0.8});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let mut gpu = Gpu::default();
+    for amount in [0.25, 0.7] {
+        r.set_global_state_json(Some(&json!({"amount":amount}).to_string())).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+        assert!(r.gpu.extrusions[&1].occluded.is_none());
+        assert!(gpu.written > 0);
+    }
 }
 
 #[test]

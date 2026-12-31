@@ -34,6 +34,8 @@ interface Header {
     rotation?: [number, number, number, number];
     contacts?: number;
     shadow?: number;
+    /** Wall color at maximum occlusion. The main stream carries the unoccluded color. */
+    wall?: { mesh: number; intensity: number };
     ao?: [number, number];
     perspective?: [number, number, number, number];
     /** View-relative Mercator origin and sample offsets in device pixels. */
@@ -200,7 +202,7 @@ const SURFACE = `
 struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
   groundMix: f32, terrain: f32, focus: f32, scale: f32,
-  origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f,
+  origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f, wallAO: f32,
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
 struct Surface {
@@ -214,13 +216,16 @@ fn perspective(xy: vec2f, h: f32) -> vec4f {
   let plane = vec2f(xy.x, h * tilt.x - xy.y * tilt.y);
   return vec4f(plane * (2.0 * focal) / view.size, w - view.camera.w, w);
 }
+fn buildingPosition(p: vec3f) -> vec4f {
+  let r = view.rotation;
+  let xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
+  return perspective(xy, p.z);
+}
 @vertex fn vs(@location(0) p: vec3f, @location(1) word: u32) -> Surface {
   let pos = vec4f(p.xy * view.transform.xy + view.transform.zw, p.z, 1);
   if (view.terrain == 0.0) {
     if (view.camera.z > 0.0) {
-      let r = view.rotation;
-      let xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
-      return Surface(perspective(xy, p.z), unpack4x8unorm(word), vec2f(1));
+      return Surface(buildingPosition(p), unpack4x8unorm(word), vec2f(1));
     }
     return Surface(pos, unpack4x8unorm(word), vec2f(1));
   }
@@ -248,6 +253,15 @@ fn illuminate(color: vec4f, lighting: vec2f) -> vec4f {
 `;
 const BUILDING = SURFACE + `
 @fragment fn fs(in: Surface) -> @location(0) vec4f { return illuminate(in.color, in.lighting); }
+`;
+
+// Only the color pass reads the extra endpoint. The depth pass, terrain,
+// and layers without wall AO keep the original 16-byte vertex layout.
+const WALL = BUILDING + `
+@vertex fn wall(@location(0) p: vec3f, @location(1) base: u32, @location(2) full: u32) -> Surface {
+  let color = mix(unpack4x8unorm(base), unpack4x8unorm(full), view.wallAO);
+  return Surface(buildingPosition(p), color, vec2f(1));
+}
 `;
 
 // Invert the perspective division at the fragment depth, just like
@@ -462,6 +476,8 @@ export class Executor {
     if (!(mix >= 0 && mix <= 1)) throw new RangeError('Ground lighting must be between 0 and 1');
     this.#groundLighting = mix;
   }
+  readonly #wallPipeline: (samples: 1 | 4) => GPURenderPipeline;
+  readonly #walls: Partial<Record<1 | 4, GPURenderPipeline>> = {};
   readonly #buildingPipelines: (samples: 1 | 4) => GPURenderPipeline[];
   readonly #building: Partial<Record<1 | 4, GPURenderPipeline[]>> = {};
   readonly #noCover: GPUTextureView;
@@ -510,18 +526,17 @@ export class Executor {
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
       ] }));
+      const buffers: GPUVertexBufferLayout[] = formats.length ? [{
+        arrayStride: code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
+        stepMode: code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
+        attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
+      }] : [];
+      if (code === WALL) buffers.push({ arrayStride: 4, attributes: [{ shaderLocation: 2, offset: 0, format: 'uint32' }] });
       return device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: groups }),
-        vertex: {
-          module,
-          buffers: formats.length ? [{
-            arrayStride: code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
-            stepMode: code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
-            attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
-          }] : [],
-        },
+        vertex: { module, buffers, entryPoint: code === WALL ? 'wall' : undefined },
         multisample: { count },
-        depthStencil: code === BUILDING || code === DRAPE ? {
+        depthStencil: code === BUILDING || code === WALL || code === DRAPE ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: mode !== 'shade',
           depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal', stencilFront: stencil, stencilBack: stencil,
         } : { format: 'stencil8', stencilFront: stencil, stencilBack: stencil },
@@ -552,6 +567,7 @@ export class Executor {
       }
       return result;
     };
+    this.#wallPipeline = count => pipeline(WALL, 0, formats, { compare: 'equal', passOp: 'increment-clamp' }, { count });
     this.#buildingPipelines = count => {
       return [pipeline(BUILDING, 0, formats, {}, { mode: 'depth', count }),
         pipeline(BUILDING, 0, formats, { compare: 'equal', passOp: 'increment-clamp' }, { count })];
@@ -706,7 +722,8 @@ export class Executor {
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = new Uint32Array(data.buffer);
-    draws.forEach(({ turn, owner, repeat, color, picture, perspective, rotation, shadow, ao }, i) => {
+    draws.forEach(({ turn, owner, repeat, color, picture, perspective, rotation, shadow, ao, wall }, i) => {
+      if (wall) data[i * 64 + 28] = wall.intensity; // SurfaceView.wallAO
       if (ao) data.set([shadow!, ...ao], i * 64 + 12);
       if (perspective && rotation) data.set(rotation, i * 64 + 24); // SurfaceView.rotation
       if (!turn) return;
@@ -957,8 +974,17 @@ export class Executor {
         if (grid || (terrain && this.#ground)) {
           scene.setPipeline(this.#terrainPipeline(samples, !!grid, !!this.#ground));
           if (this.#ground) scene.setBindGroup(1, this.#ground.bind);
-        } else scene.setPipeline(color);
-        for (; i < end; i = next(i + 1)) draw(i);
+        } else if (terrain) scene.setPipeline(color);
+        for (; i < end; i = next(i + 1)) {
+          if (!terrain) {
+            const wall = draws[i]!.wall;
+            if (wall) {
+              scene.setPipeline(this.#walls[samples] ??= this.#wallPipeline(samples));
+              scene.setVertexBuffer(1, this.#meshes.get(wall.mesh)!.buffers.vertex!);
+            } else scene.setPipeline(color);
+          }
+          draw(i);
+        }
         scene.end();
         first = false;
       }
