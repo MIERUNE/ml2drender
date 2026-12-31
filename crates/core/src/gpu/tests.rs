@@ -95,6 +95,17 @@ impl Gpu {
                 _ => (3, 1),
             };
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
+            if !d["grid"].is_null() {
+                assert_eq!(pieces[0][1] * 4, mesh["index"].len());
+                let triangles = mesh["index"].as_chunks::<12>().0.iter().map(|tri| {
+                    let points = [0, 1, 2].map(|k| {
+                        let i = u32::from_le_bytes(word(tri, k)) as usize;
+                        [0, 1, 2, 3].map(|j| u32::from_le_bytes(word(&mesh["vertex"], 4 * i + j))).to_vec()
+                    });
+                    (points, Vec::new())
+                });
+                return (d["clip"].clone(), d["grid"].clone(), triangles.collect());
+            }
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
                 assert_eq!(pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 }, mesh["vertex"].len());
                 return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);

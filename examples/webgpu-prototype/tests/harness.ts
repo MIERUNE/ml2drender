@@ -320,6 +320,39 @@ const tests = {
     return out;
   },
 
+  async residentGrid() {
+    const [west, north] = toLngLat(0, 0), [east, south] = toLngLat(512, 512);
+    const core = new Core(wasm, { version: 8, sources: {}, layers: [] }, view());
+    const executor = await gpu();
+    executor.setGroundLighting(1);
+    const grid = (columns: number, rows: number, peak: number) => {
+      const elevations = new Float32Array(columns * rows);
+      elevations[Math.floor(elevations.length / 2)] = peak;
+      core.setTerrain({ bounds: [west, south, east, north], columns, rows, elevations });
+    };
+    const states = [];
+    for (const stage of ['first', 'pitch', 'turn', 'pan', 'zoom', 'edit', 'resize', 'clear', 'restore']) {
+      if (stage === 'first' || stage === 'restore') grid(5, 3, 500);
+      if (stage === 'pitch') core.setView({ ...view(), pitch: 40 });
+      if (stage === 'turn') core.setView({ ...view(), pitch: 40, bearing: 33 });
+      if (stage === 'pan') core.setView({ ...view(25), pitch: 40, bearing: 33 });
+      if (stage === 'zoom') core.setView({ ...view(25), pitch: 40, bearing: 33, zoom: 12.25 });
+      if (stage === 'edit') grid(5, 3, 1500);
+      if (stage === 'resize') grid(3, 5, 1500);
+      if (stage === 'clear') {
+        core.setView(view());
+        core.setTerrain();
+      }
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      const pixels = await executor.pixels();
+      states.push({ stage, uploaded: executor.uploaded, hash: pixels.reduce((a, b) => Math.imul(a, 31) + b | 0, 0) });
+    }
+    executor.destroy();
+    core.free();
+    return states;
+  },
+
   async groundLighting(draped: boolean) {
     // One ridge. The west slope faces the light, the east slope faces away.
     const [west, north] = toLngLat(0, 0), [east, south] = toLngLat(512, 512);

@@ -28,6 +28,8 @@ interface Header {
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of points, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
   draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
+    /** View-relative Mercator origin and sample offsets in device pixels. */
+    grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
     /** The cosine and the sine of the angle by which the tile is turned. */
     turn?: [number, number];
     /** An item of `covers`, and the number in it of the tile that owns the pixels. */
@@ -223,7 +225,8 @@ const BACKGROUND = `
 const SURFACE = `
 struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
-  groundMix: f32, terrain: f32,
+  groundMix: f32, terrain: f32, focus: f32, scale: f32,
+  origin: vec2f, stepX: vec2f, stepY: vec2f,
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
 struct Surface {
@@ -235,10 +238,25 @@ struct Surface {
   if (view.terrain == 0.0) {
     return Surface(pos, unpack4x8unorm(word), vec2f(1));
   }
+  let base = vec4f(202, 219, 184, 255) / 255.0;
+  if (view.terrain == 2.0) {
+    // The GPU clips before dividing by w. Interpolate the light in
+    // perspective directly, using the same metric slopes as the CPU.
+    let xy = view.origin + f32(word & 65535u) * view.stepX + f32(word >> 16u) * view.stepY;
+    let h = (p.z - view.focus) * view.scale;
+    let tilt = view.camera.xy;
+    let focal = view.camera.z;
+    let w = focal - dot(vec2f(xy.y, h), tilt);
+    let plane = vec2f(xy.x, h * tilt.x - xy.y * tilt.y);
+    let clip = vec4f(plane * (2.0 * focal) / view.size, w - view.camera.w, w);
+    let slope = p.xy * view.scale / vec2f(length(view.stepX), length(view.stepY));
+    let cosine = (1.0 + dot(slope, vec2f(0.55, 0.45))) * inverseSqrt(1.0 + dot(slope, slope));
+    let light = 0.55 + 0.45 * clamp(cosine, 0.0, 1.2);
+    return Surface(clip, base, vec2f(mix(1.0, light, view.groundMix), 1.0));
+  }
   // CPU projection already divided by w. Recover near/w from depth to
   // interpolate light in perspective even on coarse, tilted triangles.
   let q = 1.0 - p.z;
-  let base = vec4f(202, 219, 184, 255) / 255.0;
   if (word == 0u) { return Surface(pos, vec4f(0), vec2f(1)); }
   return Surface(pos, base, vec2f(mix(1.0, bitcast<f32>(word), view.groundMix) * q, q));
 }
@@ -257,7 +275,7 @@ const DRAPE = SURFACE + `
 @group(1) @binding(1) var linearSampler: sampler;
 @fragment fn fs(in: Surface) -> @location(0) vec4f {
   let center = view.size * 0.5;
-  let w = view.camera.w / (1.0 - in.pos.z);
+  let w = select(view.camera.w / (1.0 - in.pos.z), 1.0 / in.pos.w, view.terrain == 2.0);
   let p = (in.pos.xy - center) * (w / view.camera.z);
   let xy = center + vec2f(p.x, p.y * view.camera.y + (view.camera.z - w) * view.camera.x);
   if (any(xy < vec2f(0)) || any(xy >= view.size)) { return illuminate(in.color, in.lighting); }
@@ -687,10 +705,11 @@ export class Executor {
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     const views = this.#view(draws.length);
     const data = new Float32Array(draws.length * 64);
-    draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], dash, label, picture, intensity }, i) =>
+    draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], dash, label, picture, intensity, grid }, i) =>
       data.set(kind === 'background' ? [sx, sy, tx, ty] : kind === 'point' ? [sx, sy, tx, ty, 0, 0, width, height] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
-        ...(kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
+        ...(grid ? [...grid.camera, this.#groundLighting, 2, grid.focus, grid.scale, ...grid.origin, ...grid.x, ...grid.y]
+          : kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
           : dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows, pixelRatio]
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio])], i * 64));
@@ -878,9 +897,13 @@ export class Executor {
         });
         const draw = (j: number) => {
           const d = draws[j]!;
-          scene.setVertexBuffer(0, this.#meshes.get(d.mesh)!.buffers.vertex!);
+          const buffers = this.#meshes.get(d.mesh)!.buffers;
+          scene.setVertexBuffer(0, buffers.vertex!);
           scene.setBindGroup(0, views.bind, [j * 256]);
-          scene.draw(d.pieces[0]![1]);
+          if (d.grid) {
+            scene.setIndexBuffer(buffers.index!, 'uint32');
+            scene.drawIndexed(d.pieces[0]![1]);
+          } else scene.draw(d.pieces[0]![1]);
         };
         if (!haveRoofs) {
           scene.setPipeline(depth);

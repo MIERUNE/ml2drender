@@ -103,6 +103,15 @@ for (const [name, layout, paint] of [
   }
 });
 
+test('terrain reuses both buffers during camera motion and indices during elevation edits', async t => {
+  const states = await run('residentGrid');
+  t.diagnostic(JSON.stringify(states));
+  const vertices = 5 * 3 * 16, mesh = vertices + 4 * 2 * 6 * 4;
+  assert.deepEqual(states.map(s => s.uploaded), [mesh, 0, 0, 0, 0, vertices, mesh, 0, mesh]);
+  assert.equal(states.at(-1)!.hash, states[0]!.hash);
+  assert.equal(new Set(states.map(s => s.hash)).size, states.length - 1);
+});
+
 test('ground lighting is opt-in and smooth with and without a map texture', async t => {
   for (const draped of [false, true]) {
     const { states, invalid } = await run('groundLighting', draped);

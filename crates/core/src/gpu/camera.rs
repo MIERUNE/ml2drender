@@ -12,7 +12,8 @@ const CIRCUMFERENCE: f64 = 2. * std::f64::consts::PI * 6_371_008.8;
 pub(crate) struct HeightField {
     origin: [f64; 2],
     step: [f64; 2],
-    size: [usize; 2],
+    pub(super) size: [usize; 2],
+    max_height: f64,
     samples: Vec<f32>,
 }
 
@@ -36,7 +37,8 @@ impl HeightField {
         if step.iter().any(|&d| d <= 0.) {
             return Err(Error::Unsupported("empty GPU elevation grid".into()));
         }
-        Ok(Self { origin, step, size, samples })
+        let max_height = samples.iter().fold(0_f64, |m, h| m.max(f64::from(h.abs())));
+        Ok(Self { origin, step, size, samples, max_height })
     }
 
     fn z(&self, x: usize, y: usize) -> f64 {
@@ -45,11 +47,39 @@ impl HeightField {
 
     // One normal per sample, shared across cell diagonals and grid edges.
     // Use one-sided differences on the perimeter and meters on both axes.
-    fn light(&self, x: usize, y: usize, dx: f64, dy: f64) -> f64 {
+    fn gradient(&self, x: usize, y: usize) -> [f64; 2] {
         let (l, r) = (x.saturating_sub(1), (x + 1).min(self.size[0] - 1));
         let (t, b) = (y.saturating_sub(1), (y + 1).min(self.size[1] - 1));
-        let u = (self.z(r, y) - self.z(l, y)) / ((r - l) as f64 * dx);
-        let v = (self.z(x, b) - self.z(x, t)) / ((b - t) as f64 * dy);
+        [(self.z(r, y) - self.z(l, y)) / (r - l) as f64, (self.z(x, b) - self.z(x, t)) / (b - t) as f64]
+    }
+
+    pub(super) fn vertices(&self) -> Vec<[u32; 4]> {
+        let [w, h] = self.size;
+        let mut rows = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let [u, v] = self.gradient(x, y).map(|d| (d as f32).to_bits());
+                rows.push([u, v, self.samples[y * w + x].to_bits(), (x | (y << 16)) as u32]);
+            }
+        }
+        rows
+    }
+
+    pub(super) fn indices(&self) -> Vec<u32> {
+        let [w, h] = self.size.map(|n| n as u32);
+        let mut indices = Vec::with_capacity(((w - 1) * (h - 1) * 6) as usize);
+        for y in 0..h - 1 {
+            for x in 0..w - 1 {
+                let a = y * w + x;
+                indices.extend([a, a + 1, a + w + 1, a, a + w + 1, a + w]);
+            }
+        }
+        indices
+    }
+
+    fn light(&self, x: usize, y: usize, dx: f64, dy: f64) -> f64 {
+        let [du, dv] = self.gradient(x, y);
+        let (u, v) = (du / dx, dv / dy);
         // Fixed north-west light, scaled so level ground keeps its original color.
         0.55 + 0.45 * ((1. + 0.55 * u + 0.45 * v) / (1. + u * u + v * v).sqrt()).clamp(0., 1.2)
     }
@@ -182,6 +212,34 @@ impl<'a> Camera<'a> {
         Drape([self.sin, self.cos, self.focal, self.focal * 0.01])
     }
 
+    // Keep the origin relative to the view in f64 until the last step.
+    // Prefer CPU clipping if huge off-screen distances would lose subpixel detail.
+    pub(super) fn grid_view(&self) -> Option<GridView> {
+        let g = self.grid?;
+        let [u, v] = self.t.world_to_screen(g.origin.map(|p| p * self.t.world_size));
+        let origin = [u - self.center[0], v - self.center[1]];
+        let [dx, dy] = g.step.map(|p| p * self.t.world_size * self.t.pixel_ratio);
+        let (s, c) = self.t.bearing_rad.sin_cos();
+        const LIMIT: f64 = 65536.;
+        if origin.iter().any(|v| v.abs() > LIMIT)
+            || dx * g.size[0] as f64 > LIMIT
+            || dy * g.size[1] as f64 > LIMIT
+            || g.max_height * self.scale > LIMIT
+            || dx.min(dy) < 1e-6
+        {
+            return None;
+        }
+        Some(GridView {
+            camera: self.drape(),
+            center: self.center,
+            origin,
+            x: [c * dx, s * dx],
+            y: [-s * dy, c * dy],
+            focus: self.focus_z,
+            scale: self.scale,
+        })
+    }
+
     pub(super) fn ground_mesh(&self, need_plane: bool) -> Vec<[u32; 4]> {
         let mut rows = Vec::new();
         let Some(g) = self.grid else {
@@ -230,6 +288,87 @@ impl<'a> Camera<'a> {
     }
 }
 
+/// The same local Mercator frame is used by the vertex shader and the
+/// displayed frame's query index. No reference to a mutable renderer.
+#[derive(Clone, Copy)]
+pub(crate) struct GridView {
+    camera: Drape,
+    center: [f64; 2],
+    origin: [f64; 2],
+    x: [f64; 2],
+    y: [f64; 2],
+    focus: f64,
+    scale: f64,
+}
+
+impl GridView {
+    pub(super) fn uniforms(self) -> serde_json::Value {
+        serde_json::json!({"camera":self.camera.0, "focus":self.focus, "scale":self.scale,
+            "origin":self.origin,"x":self.x,"y":self.y})
+    }
+
+    // Parameterize the pick ray by eye distance / focal length. In grid
+    // coordinates all three components are affine in this parameter. Clip
+    // against row strips so only cells under the ray need triangle tests.
+    pub(crate) fn depth(self, g: &HeightField, screen: [f64; 2]) -> Option<f64> {
+        let [sin, cos, focal, near] = self.camera.0;
+        let [u, v] = [screen[0] - self.center[0], screen[1] - self.center[1]];
+        let component = |[x, y]: [f64; 2]| {
+            let norm = x * x + y * y;
+            [
+                (-self.origin[0] * x + (focal * sin - self.origin[1]) * y) / norm,
+                (u * x + (v * cos - focal * sin) * y) / norm,
+            ]
+        };
+        let ([x, dx], [y, dy]) = (component(self.x), component(self.y));
+        let z = self.focus + focal * cos / self.scale;
+        let dz = -(focal * cos + v * sin) / self.scale;
+        let [cols, rows] = g.size.map(|n| n - 1);
+        let mut first = f64::INFINITY;
+        for j in 0..rows {
+            let (lo, hi) = if dy.abs() < 1e-12 {
+                if !(j as f64..=(j + 1) as f64).contains(&y) {
+                    continue;
+                }
+                (near / focal, first)
+            } else {
+                let a = (j as f64 - y) / dy;
+                let b = (j as f64 + 1. - y) / dy;
+                (a.min(b).max(near / focal), a.max(b).min(first))
+            };
+            if lo > hi {
+                continue;
+            }
+            let l = x + dx * lo;
+            let r = if dx == 0. { x } else { x + dx * hi };
+            if l.max(r) < 0. || l.min(r) > cols as f64 {
+                continue;
+            }
+            for i in (l.min(r) as usize).min(cols - 1)..=(l.max(r) as usize).min(cols - 1) {
+                let (a, b, c, d) = (g.z(i, j), g.z(i + 1, j), g.z(i, j + 1), g.z(i + 1, j + 1));
+                // Both planes pass through NW. Keep the intersection on
+                // the correct side of the NW-SE diagonal and inside the cell.
+                for (sx, sy, upper) in [(b - a, d - b, true), (d - c, c - a, false)] {
+                    let t = (a - z + sx * (x - i as f64) + sy * (y - j as f64)) / (dz - sx * dx - sy * dy);
+                    if !(near / focal..first).contains(&t) {
+                        continue;
+                    }
+                    let p = x + t * dx - i as f64;
+                    let q = y + t * dy - j as f64;
+                    const EPS: f64 = 1e-8;
+                    if (-EPS..=1. + EPS).contains(&p)
+                        && (-EPS..=1. + EPS).contains(&q)
+                        && if upper { p + EPS >= q } else { q + EPS >= p }
+                    {
+                        first = t;
+                    }
+                }
+            }
+        }
+        first.is_finite().then(|| 1. - near / (focal * first))
+    }
+}
+
 #[test]
 fn sampling_follows_the_rendered_diagonal() {
     let g = HeightField::new([-1., -1., 1., 1.], [2, 2], vec![0., 40., 80., 0.]).unwrap();
@@ -254,4 +393,40 @@ fn ground_lighting_uses_metric_slopes_even_at_grid_edges() {
     g.samples = vec![0., 2., 0., 0., 2., 0., 0., 2., 0.];
     assert_eq!(g.light(1, 1, 2., 4.), 1.);
     assert!(g.light(2, 1, 2., 4.) < 1.);
+}
+
+#[test]
+fn grid_ray_agrees_with_projected_triangles() {
+    use crate::query::FeatureIndex;
+
+    let mut checks = 0;
+    // Include a peak beyond the near plane and slopes with multiple intersections.
+    let grid = HeightField::new(
+        [-0.07, -0.05, 0.07, 0.05],
+        [11, 7],
+        (0..77).map(|i| if i == 59 { 35000. } else { ((i * 71) % 17) as f32 * 550. - 500. }).collect(),
+    )
+    .unwrap();
+    for (bearing, pitch) in [(0., 0.), (0., 60.), (90., 45.), (-33., 32.), (178., 60.)] {
+        let transform = Transform::new([0., 0.], 12., bearing, 512., 384., 1.5);
+        let camera = Camera::new(&transform, pitch, Some(&grid), false);
+        let view = camera.grid_view().unwrap();
+        let mut index = FeatureIndex::default();
+        index.terrain(&camera.ground_mesh(true), None);
+        for x in (0..768).step_by(11) {
+            for y in (0..576).step_by(13) {
+                let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+                let old = index.terrain_depth([x, y, x, y]);
+                let new = view.depth(&grid, [x, y]);
+                assert_eq!(old.is_some(), new.is_some(), "{bearing} {pitch} {x} {y}");
+                if let Some(z) = old {
+                    checks += 1;
+                    assert!((new.unwrap() - z).abs() < 1e-6, "{bearing} {pitch} {x} {y}");
+                }
+            }
+        }
+    }
+    assert!(checks > 1000);
+    let zoomed = Transform::new([0., 0.], 23., 0., 512., 384., 1.);
+    assert!(Camera::new(&zoomed, 45., Some(&grid), false).grid_view().is_none());
 }

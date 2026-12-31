@@ -1,6 +1,8 @@
 //! Pick the same surface that won the layer's depth test. The index holds
-//! projected triangles, independent of later camera changes and GPU buffers.
+//! projected triangles or the height field and camera, independent of later camera changes and GPU buffers.
 use super::{Bounds, FeatureIndex, LayerIndex, Shape};
+use crate::gpu::camera::{Drape, GridView, HeightField};
+use std::sync::Arc;
 
 type Triangle = [[f32; 3]; 3];
 pub(super) struct Building {
@@ -8,15 +10,31 @@ pub(super) struct Building {
     triangles: Vec<Triangle>,
 }
 
+pub(super) enum Terrain {
+    Grid(Arc<HeightField>, Box<GridView>),
+    Projected(Vec<Triangle>),
+}
+
 impl FeatureIndex {
-    pub(crate) fn terrain(&mut self, words: &[[u32; 4]], drape: Option<crate::gpu::camera::Drape>) {
+    pub(crate) fn terrain(&mut self, words: &[[u32; 4]], drape: Option<Drape>) {
         self.drape = drape;
-        self.terrain =
+        let triangles =
             words.as_chunks::<3>().0.iter().map(|tri| tri.map(|v| [v[0], v[1], v[2]].map(f32::from_bits))).collect();
+        self.terrain = Some(Terrain::Projected(triangles));
     }
 
-    pub(super) fn terrain_depth(&self, bounds: Bounds) -> Option<f64> {
-        self.terrain.iter().filter_map(|&tri| depth(tri, bounds[0], bounds[1])).min_by(f64::total_cmp)
+    pub(crate) fn grid_terrain(&mut self, grid: Arc<HeightField>, view: GridView, drape: Option<Drape>) {
+        self.drape = drape;
+        self.terrain = Some(Terrain::Grid(grid, Box::new(view)));
+    }
+
+    pub(crate) fn terrain_depth(&self, bounds: Bounds) -> Option<f64> {
+        match self.terrain.as_ref()? {
+            Terrain::Grid(grid, view) => view.depth(grid, [bounds[0], bounds[1]]),
+            Terrain::Projected(tris) => {
+                tris.iter().filter_map(|&tri| depth(tri, bounds[0], bounds[1])).min_by(f64::total_cmp)
+            }
+        }
     }
 
     // Decide visibility before applying query filters. A hidden building never

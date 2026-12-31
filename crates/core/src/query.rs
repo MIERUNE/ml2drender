@@ -379,7 +379,7 @@ impl LayerIndex {
 #[derive(Default)]
 pub struct FeatureIndex {
     #[cfg(feature = "gpu-prototype")]
-    terrain: Vec<[[f32; 3]; 3]>,
+    terrain: Option<extrusion::Terrain>,
     #[cfg(feature = "gpu-prototype")]
     drape: Option<crate::gpu::camera::Drape>,
     css: [f64; 2],

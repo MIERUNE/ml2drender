@@ -1,5 +1,6 @@
 import { chromium } from 'playwright-core';
 import { createServer } from 'vite';
+import { resolve } from 'node:path';
 
 // Time the synchronous input handler and count bytes passed to writeBuffer.
 // Neither number measures presentation or GPU completion.
@@ -12,6 +13,11 @@ try {
     args: ['--enable-unsafe-webgpu'],
   });
   const page = await browser.newPage();
+  const wasm = process.argv.indexOf('--wasm');
+  if (wasm !== -1) {
+    const path = resolve(process.argv[wasm + 1]);
+    await page.route('**/ml2drender_wasm.wasm', route => route.fulfill({ path, contentType: 'application/wasm' }));
+  }
   await page.addInitScript(() => {
     const send = GPUQueue.prototype.writeBuffer;
     GPUQueue.prototype.writeBuffer = function (...args) {

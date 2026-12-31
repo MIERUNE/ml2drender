@@ -38,7 +38,9 @@ const GROUND_EFFECTS: usize = usize::MAX - 1;
 /// What the executor holds, so that a frame can send the difference.
 #[derive(Default)]
 pub(crate) struct Meshes {
-    grid: Option<camera::HeightField>,
+    grid: Option<Arc<camera::HeightField>>,
+    grid_mesh: Option<(u32, [usize; 2])>,
+    grid_changed: bool,
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
     dashes: Vec<Dashes>,
@@ -59,6 +61,7 @@ pub(crate) struct Meshes {
 }
 
 enum Part {
+    Grid(camera::GridView),
     Circles(Vec<[u32; 13]>),
     Buildings(Vec<[u32; 4]>),
     Background([f32; 4]),
@@ -297,8 +300,9 @@ impl Renderer {
         self.gpu.grid = if size == [0, 0] && samples.is_empty() {
             None
         } else {
-            Some(camera::HeightField::new(bounds, size, samples)?)
+            Some(Arc::new(camera::HeightField::new(bounds, size, samples)?))
         };
+        self.gpu.grid_changed = true;
         Ok(())
     }
 
@@ -357,7 +361,7 @@ impl Renderer {
         let mut clear = [0u8; 4];
         let mut tiles = Vec::new();
         let mut hits = HashMap::default();
-        let camera = camera::Camera::new(&self.transform, pitch, meshes.grid.as_ref(), self.tiled());
+        let camera = camera::Camera::new(&self.transform, pitch, meshes.grid.as_deref(), self.tiled());
         let mut drape = None;
         // The layers that this frame leaves out, by their position, and why.
         let mut refused: HashMap<usize, &str> = HashMap::default();
@@ -396,12 +400,19 @@ impl Renderer {
                     _ => _ = refused.insert(i, "this layer type with pitch or terrain"),
                 }
             }
-            let ground = camera.ground_mesh(drape.is_some());
-            if let Some(idx) = &mut index {
-                idx.terrain(&ground, drape);
-            }
-            if !ground.is_empty() {
-                tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(ground)));
+            if let Some(view) = camera.grid_view() {
+                if let Some(idx) = &mut index {
+                    idx.grid_terrain(meshes.grid.as_ref().unwrap().clone(), view, drape);
+                }
+                tiles.push(((TERRAIN, render::dummy_tile()), Part::Grid(view)));
+            } else {
+                let ground = camera.ground_mesh(drape.is_some());
+                if let Some(idx) = &mut index {
+                    idx.terrain(&ground, drape);
+                }
+                if !ground.is_empty() {
+                    tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(ground)));
+                }
             }
         }
         // All labels compete for room, so they are placed before any layer is prepared.
@@ -606,6 +617,7 @@ impl Renderer {
         let mut out = Writer::default();
         let (mut creates, mut resizes, mut draws) = (Vec::new(), Vec::new(), Vec::new());
         let mut old = std::mem::take(&mut meshes.live);
+        let mut old_grid = meshes.grid_mesh.take();
         let mut old_buildings = std::mem::take(&mut meshes.buildings);
         let mut old_circles = std::mem::take(&mut meshes.circles);
         let mut old_pictures = std::mem::take(&mut meshes.pictures);
@@ -712,6 +724,30 @@ impl Renderer {
                     );
                     draws.push(json!({"kind":"circle","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]}));
                     meshes.circles.insert(key.0, (id, rows));
+                    continue;
+                }
+                Part::Grid(view) => {
+                    let grid = meshes.grid.as_ref().unwrap();
+                    let [cols, rows] = grid.size;
+                    let count = (cols - 1) * (rows - 1) * 6;
+                    let id = if old_grid.is_some_and(|(_, size)| size == grid.size) {
+                        old_grid.take().unwrap().0
+                    } else {
+                        meshes.next += 1;
+                        creates.push(
+                            json!({"mesh":meshes.next,"vertex":cols*rows*16,"index":count*4,"class":0,"shades":[]}),
+                        );
+                        out.words(meshes.next, "index", 0, &grid.indices());
+                        meshes.grid_changed = true;
+                        meshes.next
+                    };
+                    if meshes.grid_changed {
+                        out.words(id, "vertex", 0, grid.vertices().as_flattened());
+                        meshes.grid_changed = false;
+                    }
+                    meshes.grid_mesh = Some((id, grid.size));
+                    draws.push(json!({"kind":"terrain","mesh":id,"clip":clip,"toScreen":[1,1,0,0],
+                        "mark":0,"pieces":[[0,count]],"grid":view.uniforms()}));
                     continue;
                 }
                 Part::Buildings(rows) => {
@@ -841,6 +877,7 @@ impl Renderer {
         }
         draws.append(&mut outlines);
         drops.extend(old.into_values().map(|(id, _)| id));
+        drops.extend(old_grid.map(|(id, _)| id));
         drops.extend(old_buildings.into_values().map(|(id, _)| id));
         drops.extend(old_circles.into_values().map(|(id, _)| id));
         drops.extend(old_pictures.into_values().map(|(id, _)| id));

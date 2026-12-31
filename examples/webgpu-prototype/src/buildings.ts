@@ -76,7 +76,7 @@ const buildings = Array.from({ length: 25 }, (_, i) => {
   return { type: 'Feature', id, properties: { meters: 6 + i * 29 % 44, profile: i % 3 === 0 ? 'flat' : profiles[i % profiles.length] },
     geometry: { type: 'Polygon', coordinates } };
 });
-const style = {
+export const style = {
   version: 8,
   state: Object.fromEntries(Object.entries(lightInputs()).map(([key, value]) => [key, { default: value }])),
   light: {
@@ -130,7 +130,7 @@ const style = {
 };
 // The camera is centered at the junction of four synthetic z16 DEM tiles.
 // Each spans 1024 local z17 pixels. The grid and the city use the same origin.
-function landscape(relief: number) {
+export function landscape(relief: number) {
   const cover = { z: 16, x: 32783, y: 32767, across: 2, down: 2 };
   const size = 128;
   const tiles = Array.from({ length: 4 }, (_, k) => {
