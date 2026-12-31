@@ -448,7 +448,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             tile,
             to_world,
             solid_mask: solid_line_mask(tf.mask, clip),
-            tileratio: super::style::dash_along_scale(style.floor_zoom, tf.tile.canonical.z),
+            tileratio: super::style::dash_along_scale(style.ctx.transform.zoom, &tf.tile),
             gradient,
             globe: warp.filter(|w| w.is_globe()),
             world_x: warp.and_then(|w| w.world_range(&tf.tile)).map(|r| r.map(|x| x as f32)),

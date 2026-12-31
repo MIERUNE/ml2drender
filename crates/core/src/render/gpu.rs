@@ -722,8 +722,8 @@ impl<'a, 's> Painter<'a, 's> {
                 return shared.image(ctx, &paint(keys[1], whole), num(&paint(keys[0], zoom)), MIN_OPACITY);
             }
             Channel::Dash => {
-                let cap = ctx.layout(layer, crate::expression::style::Layout::LineCap, Some(feature), tile);
-                let [at, rows, length] = shared.dash(&paint(keys[1], zoom), cap.as_str() == Some("round"));
+                let round = line::dash_is_round(layer, ctx, Some(feature), tile);
+                let [at, rows, length] = shared.dash(&paint(keys[1], zoom), round);
                 return [num(&paint(keys[0], zoom)) as f32, at, rows, length];
             }
             _ => {}

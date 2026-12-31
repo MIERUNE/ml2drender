@@ -113,7 +113,10 @@ const CASES = {
     { paint: ['line-width', by(5, 16, ['%', ['id'], 3])] }, { paint: ['line-offset', 5] }, { paint: ['line-gap-width', 6] }, ...turns, ...mixed]],
   'dashes by feature': [{ type: 'line', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-dasharray': byId(['literal', [2, 1]], ['literal', [4, 1, 1, 1]], ['literal', [1, 0]]), 'line-width': 6 } },
     source('squares', 'vector'), [{ view: { zoom: 12.4 } }, { paint: ['line-width', by(3, 9, ['%', ['id'], 3])] }, { layout: ['line-cap', 'round'] }, ...turns, { paint: ['line-dasharray', byId(['literal', [0, 0]], ['literal', [4, 1, 1, 1]], ['literal', [1, 0]])] }, { paint: ['line-dasharray', ['literal', [1, 2]]] },
-      { paint: ['line-dasharray', ['step', ['zoom'], ['literal', [3, 1]], 12, ['literal', [1, 1]]]] }, { view: { zoom: 11.6 } }]],
+      { paint: ['line-dasharray', ['step', ['zoom'], ['literal', [3, 1]], 12, ['literal', [1, 1]]]] }, { view: { zoom: 11.6 } },
+      // A per-feature cap only changes the dash texture when the array also depends on the feature.
+      { layout: ['line-cap', byId('round', 'butt', 'square')] },
+      { paint: ['line-dasharray', byId(['literal', [2, 2]], ['literal', [3, 2]], ['literal', [1, 2]])] }]],
   gradient: [{ type: 'line', layout: { 'line-miter-limit': 100 }, paint: { 'line-gradient': ramp(['interpolate', ['linear'], ['line-progress']], 0, '#f00', 0.5, '#0f0', 1, '#00f'), 'line-width': 8 } },
     { type: 'geojson', lineMetrics: true, data: { type: 'FeatureCollection', features: wires() } }, [
       { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['line-opacity', by(0.3, 1)] }, ...turns, { paint: ['line-gradient', ['step', ['line-progress'], '#f00', 0.3, '#0a0', 0.7, 'rgba(0,0,255,0.5)']] },

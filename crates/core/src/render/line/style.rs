@@ -18,8 +18,8 @@ use std::rc::Rc;
 
 /// Tile-unit to integer-zoom CSS-pixel ratio along a stroke for `line-dasharray` and `line-pattern`.
 #[inline]
-pub(super) fn dash_along_scale(floor_zoom: f64, canonical_z: u8) -> f64 {
-    512.0 * 2f64.powf(floor_zoom.max(0.0) - canonical_z as f64) / EXTENT
+pub(super) fn dash_along_scale(zoom: f64, tile: &RenderTile) -> f64 {
+    512.0 * 2f64.powf(zoom.floor().max(0.0) - f64::from(tile.canonical.z)) / EXTENT
 }
 
 /// Evaluate `line-dasharray` at the integer camera zoom.
@@ -37,14 +37,8 @@ pub(super) fn eval_dasharray(
 /// Whether `line-cap` makes a dash pattern round. A non-data-driven dasharray uses the layer's cap
 /// only when `line-cap` is feature-constant too.
 #[inline]
-pub(super) fn dash_is_round(
-    layer: &Layer,
-    ctx: &Ctx,
-    shared_dash: bool,
-    f: Option<&BucketFeature>,
-    tile: &RenderTile,
-) -> bool {
-    (!shared_dash || layer.layout(Layout::LineCap).is_feature_constant())
+pub(in crate::render) fn dash_is_round(layer: &Layer, ctx: &Ctx, f: Option<&BucketFeature>, tile: &RenderTile) -> bool {
+    (f.is_some() || layer.layout(Layout::LineCap).is_feature_constant())
         && ctx.layout(layer, Layout::LineCap, f, tile).as_str() == Some("round")
 }
 
@@ -182,7 +176,7 @@ impl<'a> LineStyle<'a> {
         if a.is_empty() {
             return None;
         }
-        let round = dash_is_round(layer, ctx, self.shared_dash, f, tile);
+        let round = dash_is_round(layer, ctx, f, tile);
         let found = dashes.iter().position(|d| {
             d.round == round && d.lengths.len() == a.len() && d.lengths.iter().copied().eq(a.iter().map(num))
         });
@@ -251,5 +245,20 @@ impl<'a> LineStyle<'a> {
             corner: sharp_corner_offset(overscaling(tile)) * ctx.tile_px(tile) * dpr / EXTENT,
         };
         Some(PathPainter::new(clip, layout, values.c, outset_px, blur_px, shift, ctx.transform.pan.is_some()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dash_scale_uses_the_integer_camera_zoom_and_canonical_tile() {
+        let mut tile = dummy_tile();
+        assert_eq!(dash_along_scale(-0.5, &tile), 512. / EXTENT);
+        tile.canonical.z = 12;
+        tile.overscaled_z = 15;
+        assert_eq!(dash_along_scale(15.75, &tile), 4096. / EXTENT);
+        assert_eq!(dash_along_scale(16., &tile), 8192. / EXTENT);
     }
 }

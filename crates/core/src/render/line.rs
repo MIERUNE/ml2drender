@@ -20,6 +20,8 @@ use atlas::{DashEntry, Gradient};
 #[cfg(test)]
 use atlas::{LINE_ATLAS_WIDTH, make_dash};
 use strip::StripPainter;
+#[cfg(feature = "gpu-prototype")]
+pub(super) use style::dash_is_round;
 use style::{LinePaint, LineStyle, PAINT_KEYS};
 #[cfg(test)]
 use tessellate::offset_distances;

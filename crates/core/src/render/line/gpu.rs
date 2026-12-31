@@ -181,7 +181,7 @@ pub(crate) fn dash_rows(lengths: &[f64], round: bool) -> (Vec<u8>, bool) {
 fn shared_dash(layer: &Layer, ctx: &Ctx, shared: &Shared) -> [f32; 3] {
     let tile = dummy_tile();
     let lengths = super::style::eval_dasharray(layer, ctx, None, &tile, ctx.transform.zoom.floor());
-    let round = super::style::dash_is_round(layer, ctx, true, None, &tile);
+    let round = super::style::dash_is_round(layer, ctx, None, &tile);
     shared.dash(&lengths, round)
 }
 
@@ -222,7 +222,6 @@ pub(crate) fn gpu_lines<'a>(
     };
     let own = dashed && !layer.paint(Paint::LineDasharray).is_feature_constant();
     let dash = if own { None } else { Some(if dashed { shared_dash(layer, ctx, shared) } else { [0.; 3] }) };
-    let zoom = ctx.transform.zoom.floor().max(0.);
     let mut ramps = ramps.into_inner();
     for shapes in &mut shapes {
         let gradient = ramps.remove(&shapes.tile).map(|(clips, width)| {
@@ -236,7 +235,7 @@ pub(crate) fn gpu_lines<'a>(
         });
         // The same scales as `StripPainter`.
         shapes.repeat = Some(Repeat::Line {
-            along: super::style::dash_along_scale(zoom, shapes.tile.canonical.z),
+            along: super::style::dash_along_scale(ctx.transform.zoom, &shapes.tile),
             pattern,
             offset: EXTENT / ctx.tile_px(&shapes.tile),
             soft: if gradient.is_some() { 1. } else { 1. / ctx.transform.pixel_ratio },
