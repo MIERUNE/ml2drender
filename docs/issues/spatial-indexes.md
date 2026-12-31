@@ -18,6 +18,7 @@ When does an extra spatial index save enough work before the data changes or lea
 | Which points form a cluster? | [Supercluster](../../crates/core/src/supercluster.rs) uses a KDBush KD-tree. Traversal affects feature order and property reduction. | Zoom levels can share a tree when clustering leaves it unchanged. |
 | Does a label collide? | [GridIndex](../../crates/core/src/symbol/placement.rs) tests boxes and circles in screen space. | A new placement can reuse storage while rebuilding occupancy. |
 | What did the user click? | [Deferred picking](../../crates/core/src/query/deferred.rs) can build vector hits on demand and reuse a padded index across nearby pixel pans. | A compatible shift can reuse vector geometry. Symbols follow the placement of the displayed frame. |
+| Which WebGPU building is visible at a point? | A [tile-space hierarchy](../measurements/building-styles.md#reusing-the-building-index-across-frames) narrows the search before clipping triangles and comparing depth. | Each frame keeps its camera and shares the immutable index with other frames using the same mesh. |
 
 The [point experiments](../measurements/spatial-candidates.md) found that a coordinate scan captured most of the saving on a narrow strip. A retained grid helped more before GeoJSON tiling. Those synthetic tests used an earlier baseline and excluded index maintenance after edits. Compare against the current chunk checks and deferred picking before drawing conclusions about a new index.
 

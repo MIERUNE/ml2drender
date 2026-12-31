@@ -114,16 +114,7 @@ impl PositionedQuad<'_> {
     /// Scale the glyph or stretchable part first, then add the fixed icon offsets before rotation.
     #[inline]
     fn offsets(&self, font_scale: f64, (sin, cos): (f64, f64)) -> [P; 4] {
-        let Some(patch) = self.patch else {
-            let scale = font_scale.max(0.) / 32.;
-            // Keep all four quantized corners even for unrotated point labels.
-            // Layout may have already rotated the glyph.
-            let scaled = self.quad.corners.map(|[x, y]| [f64::from(x) * scale, f64::from(y) * scale]);
-            if (sin, cos) == (0., 1.) {
-                return scaled;
-            }
-            return scaled.map(|[x, y]| [x * cos - y * sin, x * sin + y * cos]);
-        };
+        let patch = self.texture_patch();
         let scale = patch.min_font_scale.map(|v| (f64::from(v) / 256.).max(font_scale));
         let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
         let pixels = [tl, [br[0], tl[1]], [tl[0], br[1]], br];
@@ -137,9 +128,22 @@ impl PositionedQuad<'_> {
     }
 
     #[inline]
-    fn screen_corners(&self, font_scale: f64, rotation: (f64, f64), screen_scale: P) -> [P; 4] {
-        self.offsets(font_scale, rotation)
-            .map(|[x, y]| [(self.pos[0] + x) * screen_scale[0], (self.pos[1] + y) * screen_scale[1]])
+    fn screen_corners(&self, font_scale: f64, (sin, cos): (f64, f64), screen_scale: P) -> [P; 4] {
+        let screen = |[x, y]: P| [(self.pos[0] + x) * screen_scale[0], (self.pos[1] + y) * screen_scale[1]];
+        if self.patch.is_some() {
+            return self.offsets(font_scale, (sin, cos)).map(screen);
+        }
+        // Ordinary glyphs and icons need no stretch correction. Keep the flat path
+        // in one pass over the four corners, which layout may have rotated already.
+        let scale = font_scale.max(0.);
+        let scaled = |[x, y]: [i16; 2]| [f64::from(x) / 32. * scale, f64::from(y) / 32. * scale];
+        if (sin, cos) == (0., 1.) {
+            return self.quad.corners.map(|corner| screen(scaled(corner)));
+        }
+        self.quad.corners.map(|corner| {
+            let [x, y] = scaled(corner);
+            screen([x * cos - y * sin, x * sin + y * cos])
+        })
     }
 }
 
@@ -383,7 +387,12 @@ fn collect_pass_items(
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
     let along_line = rotation_alignment != "viewport" && res.placement != "point";
     let has_variable = !res.text_along_line()
-        && ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
+        && [
+            crate::expression::style::Layout::TextVariableAnchor,
+            crate::expression::style::Layout::TextVariableAnchorOffset,
+        ]
+        .iter()
+        .any(|&k| layer.layout_properties().is_set(k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
     let lay_now = |n: crate::expression::style::Layout| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let has_icon_text_fit =
@@ -428,6 +437,7 @@ fn collect_pass_items(
         let text_size = &bucket.text_size;
         // Keep only visible owners. One-based indices leave zero for a hidden symbol.
         let mut owner = vec![0usize; symbols.len()];
+        let mut any_visible = false;
         let (listed, all) = match which {
             #[cfg(feature = "gpu-prototype")]
             Which::Listed(shown) => (Some(shown[bi].iter().map(|&i| i as usize).collect::<Vec<_>>()), 0..0),
@@ -457,20 +467,39 @@ fn collect_pass_items(
                     let visible = p.text && !horizontal_hidden && in_use(*s);
                     if visible || owner[*s] != 0 {
                         owner[*s] = ii + 1;
+                        any_visible = true;
                     }
                 }
                 if let Some(s) = inst.vertical_text {
-                    owner[s] = if p.text && !vertical_hidden && in_use(s) { ii + 1 } else { 0 };
+                    if p.text && !vertical_hidden && in_use(s) {
+                        owner[s] = ii + 1;
+                        any_visible = true;
+                    } else {
+                        owner[s] = 0;
+                    }
                 }
             } else {
                 let use_horizontal = !(has_icon_text_fit && inst.vertical_icon.is_some() && horizontal_hidden);
                 if let Some(s) = inst.icon {
-                    owner[s] = if p.icon && use_horizontal { ii + 1 } else { 0 };
+                    if p.icon && use_horizontal {
+                        owner[s] = ii + 1;
+                        any_visible = true;
+                    } else {
+                        owner[s] = 0;
+                    }
                 }
                 if let Some(s) = inst.vertical_icon {
-                    owner[s] = if p.icon && !use_horizontal { ii + 1 } else { 0 };
+                    if p.icon && !use_horizontal {
+                        owner[s] = ii + 1;
+                        any_visible = true;
+                    } else {
+                        owner[s] = 0;
+                    }
                 }
             }
+        }
+        if !any_visible {
+            continue;
         }
         // In the order of the symbols, those of the listed instances.
         let listed: Option<Vec<usize>> = listed.map(|instances: Vec<usize>| {
@@ -663,7 +692,12 @@ fn capture_scene_labels(
 ) {
     let t = ctx.transform;
     let has_variable = !res.text_along_line()
-        && ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
+        && [
+            crate::expression::style::Layout::TextVariableAnchor,
+            crate::expression::style::Layout::TextVariableAnchorOffset,
+        ]
+        .iter()
+        .any(|&k| layer.layout_properties().is_set(k));
     let label_layout = |bucket: &SymbolBucket, fi: usize| {
         use crate::expression::style::Layout;
         // Placement already shifted variable anchors and positioned line glyphs.
@@ -1225,7 +1259,10 @@ mod tests {
         let glyph = PositionedQuad { quad: &quad, patch: None, pos: [10., 20.], angle: 0. };
         let patched = PositionedQuad { patch: Some(&full), ..glyph };
         for rotation in [(0., 1.), 0.7_f64.sin_cos()] {
-            assert_eq!(glyph.offsets(0.625, rotation), patched.offsets(0.625, rotation));
+            assert_eq!(
+                glyph.screen_corners(0.625, rotation, [1.5, 2.]),
+                patched.screen_corners(0.625, rotation, [1.5, 2.])
+            );
         }
     }
 
