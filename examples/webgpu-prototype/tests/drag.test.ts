@@ -161,6 +161,42 @@ test('pitch, shared depth and a foreground ridge agree with visible building hit
   assert.notDeepEqual(states[0]!.south.color, states[1]!.south.color);
 });
 
+test('roof styles, rounding, wall AO and ground shadows survive edits', async t => {
+  const frames = await run('roofStyles');
+  for (const f of frames) t.diagnostic(JSON.stringify(f));
+  const at = (name: string) => frames.find(f => f.stage === name)!;
+  assert.equal(at('flat').hash, at('clear').hash);
+  assert.equal(at('flat').hash, at('noRise').hash);
+  assert.deepEqual(at('flat').corner, [42]);
+  assert.deepEqual(at('corners').corner, []);
+  assert.equal(at('shadow').west, 255);
+  assert.ok(at('eastLight').west < 200);
+  assert.equal(at('eastLight').far, 255);
+  assert.equal(at('ambient').far, 255);
+  assert.deepEqual(at('ambient').rise, [215, 215]);
+  assert.deepEqual(at('tinted').rise, [0, 0]);
+  assert.ok(at('shadow').far < 200);
+  assert.deepEqual(at('shadow').east, []);
+  assert.equal(at('shadow').hash, at('repeat').hash);
+  assert.equal(at('repeat').bytes, 0);
+  assert.ok(at('contact').near < 255);
+  assert.equal(at('contact').far, 255);
+  // Four edges with 4 strip triangles and 12 cap triangles each. The
+  // buffered copies of this block in adjacent tiles must not be uploaded.
+  assert.ok(at('contact').bytes <= 4 * (4 + 12) * 3 * 16);
+  const roofs = frames.slice(6, 16);
+  assert.equal(new Set(roofs.map(f => f.hash)).size, 10);
+  for (const roof of roofs) assert.deepEqual(roof.center, [42]);
+  assert.equal(at('gableAgain').hash, at('gabled').hash);
+  assert.notEqual(at('rotated').hash, at('gabled').hash);
+  assert.notEqual(at('pitch').hash, at('wall').hash);
+  assert.notEqual(at('wall').hash, at('draped').hash);
+  assert.equal(at('wall').hash, at('noShadow').hash);
+  assert.deepEqual(at('hidden').center, []);
+  assert.equal(at('shown').hash, at('noShadow').hash);
+  assert.deepEqual(at('shown').center, at('wall').center);
+});
+
 test('extrusions use depth for drawing and picking and blend a translucent layer once', async t => {
   const white = { color: [255, 255, 255, 255], hits: [] };
   for (const f of await run('buildings')) {
@@ -253,6 +289,13 @@ test('the building demo changes height and opacity', async () => {
   await demo.locator('#lighting').press('Home');
   assert.equal(await demo.textContent('#lightingValue'), '0%');
   assert.equal(await demo.textContent('#hit'), 'Building 9 · 105 m');
+  await demo.locator('#shape').selectOption('mansard');
+  await demo.locator('#shadow').press('Home');
+  assert.equal(await demo.textContent('#shadowValue'), '0%');
+  await demo.locator('#direction').press('End');
+  assert.equal(await demo.textContent('#directionValue'), '360°');
+  await demo.locator('#wall').press('Home');
+  assert.equal(await demo.textContent('#wallValue'), '0%');
   await demo.locator('#pitch').press('End');
   assert.equal(await demo.textContent('#pitchValue'), '60°');
   await demo.locator('#hill').press('Home');

@@ -117,6 +117,10 @@ impl<'a> Camera<'a> {
         }
     }
 
+    pub(crate) fn meter(&self) -> f64 {
+        self.scale
+    }
+
     pub(crate) fn foundation(&self, points: &[[f64; 2]], to_world: impl Fn([f64; 2]) -> [f64; 2]) -> (f64, f64) {
         let Some(grid) = self.grid else { return (0., 0.) };
         points

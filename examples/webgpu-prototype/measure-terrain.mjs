@@ -25,7 +25,8 @@ try {
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
   const out = await page.evaluate(async () => {
     const results = {};
-    for (const [id, start] of [['pitch', 30], ['height', 90], ['hill', 42], ['road', 3], ['lighting', 70]]) {
+    for (const [id, start] of [['pitch', 30], ['height', 90], ['hill', 42], ['road', 3], ['lighting', 70],
+      ['rise', 3], ['direction', 50], ['shadow', 20], ['wall', 30], ['ground', 30]]) {
       const slider = document.getElementById(id);
       const rows = [];
       for (let i = 0; i < 41; i++) {

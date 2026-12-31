@@ -356,6 +356,75 @@ const tests = {
     return out;
   },
 
+  async roofStyles() {
+    // One block inside one tile. At z12 near the equator, 19.1 m is about a pixel.
+    const polygon = { type: 'Polygon', coordinates: [[toLngLat(90, 110), toLngLat(190, 110),
+      toLngLat(190, 210), toLngLat(90, 210), toLngLat(90, 110)]] };
+    const core = new Core(wasm, { version: 8,
+      state: { darkness: { default: 0 }, sunPosition: { default: [1, 270, 45] },
+        skyTint: { default: '#ffffff' }, ambient: { default: 0.5 }, direct: { default: 0.5 } },
+      light: { position: ['global-state', 'sunPosition'], 'shadow-intensity': ['global-state', 'darkness'],
+        intensity: ['global-state', 'direct'], 'ambient-color': ['global-state', 'skyTint'],
+        'ambient-intensity': ['global-state', 'ambient'] },
+      sources: { s: { type: 'geojson', data: { type: 'Feature', id: 42, properties: {}, geometry: polygon } } },
+      layers: [
+        { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        { id: 'b', type: 'fill-extrusion', source: 's', paint: {
+          'fill-extrusion-color': '#10a080', 'fill-extrusion-height': 800,
+          'fill-extrusion-roof-color': '#d77f40', 'fill-extrusion-roof-height': 430,
+          'fill-extrusion-ambient-occlusion-wall-radius': 300,
+          'fill-extrusion-ambient-occlusion-ground-radius': 300,
+        } },
+      ] }, view());
+    const executor = await gpu();
+    const edit = (property: string, value: unknown, type = 'paint') =>
+      core.edit([{ type, id: 'b', property: 'fill-extrusion-' + property, value }]);
+    const probes: { stage: string; hash: number; near: number; far: number; west: number; corner: number[]; center: number[]; east: number[]; rise: number[]; bytes: number }[] = [];
+    const capture = async (stage: string, change: () => void) => {
+      executor.change(core, change);
+      const pixels = await executor.pixels();
+      const at = (x: number, y: number) => pixels[(y * 512 + x) * 4]!;
+      let hash = 0;
+      for (const v of pixels) hash = Math.imul(hash ^ v, 16777619);
+      probes.push({ stage, hash, near: at(194, 160), far: at(213, 160), west: at(70, 160),
+        corner: executor.hits(84, 104), center: executor.hits(140, 160), east: executor.hits(213, 160),
+        rise: [at(112, 150), at(166, 150)], bytes: executor.uploaded });
+    };
+    await capture('flat', () => {});
+    await capture('shadow', () => core.setGlobalState({ darkness: 0.6 }));
+    await capture('repeat', () => {});
+    await capture('contact', () => {
+      core.setGlobalState({ darkness: 0 });
+      edit('ambient-occlusion-ground-intensity', 0.8);
+    });
+    await capture('clear', () => edit('ambient-occlusion-ground-intensity', 0));
+    await capture('corners', () => edit('rounded-corner-distance', 650, 'layout'));
+    for (const shape of ['skillion', 'gabled', 'hipped', 'half_hipped', 'pyramidal', 'mansard', 'gambrel', 'saltbox', 'round', 'dome']) {
+      await capture(shape, () => edit('roof-shape', shape, 'layout'));
+    }
+    await capture('gableAgain', () => {
+      edit('rounded-corner-distance', 0, 'layout');
+      edit('roof-shape', 'gabled', 'layout');
+    });
+    await capture('rotated', () => edit('roof-direction', 37, 'layout'));
+    await capture('noRise', () => edit('roof-height', 0));
+    await capture('pitch', () => core.setView({ ...view(), pitch: 45 }));
+    await capture('wall', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('draped', () => core.setGlobalState({ darkness: 0.6 }));
+    await capture('noShadow', () => core.setGlobalState({ darkness: 0 }));
+    await capture('hidden', () => edit('opacity', ['case', ['==', ['id'], 42], 0, 1]));
+    await capture('shown', () => edit('opacity', ['case', ['==', ['id'], 42], 1, 0]));
+    await capture('eastLight', () => {
+      core.setView(view());
+      core.setGlobalState({ darkness: 0.6, sunPosition: [1, 90, 45] });
+    });
+    await capture('ambient', () => core.setGlobalState({ direct: 0, ambient: 1, darkness: 0.6 }));
+    await capture('tinted', () => core.setGlobalState({ direct: 0, ambient: 1, skyTint: '#00ffff' }));
+    executor.destroy();
+    core.free();
+    return probes;
+  },
+
   async buildings() {
     const rect = (l: number, t: number, r: number, b: number) =>
       [toLngLat(l,t), toLngLat(r,t), toLngLat(r,b), toLngLat(l,b), toLngLat(l,t)];

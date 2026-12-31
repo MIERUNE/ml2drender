@@ -91,7 +91,7 @@ impl Gpu {
                 _ => (3, 1),
             };
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
-            if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" {
+            if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
                 assert_eq!(pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 }, mesh["vertex"].len());
                 return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
             }

@@ -1,4 +1,5 @@
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
+import { GroundEffects } from './ground-effects.ts';
 import type { Frame, Hits } from './core.ts';
 
 type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1' | 'class2' | 'shade2' | LabelBuffer | SheetBuffer;
@@ -24,7 +25,7 @@ interface Header {
   writes: Write[];
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
-  draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash; label?: Label }[];
+  draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash; label?: Label }[];
   drops: number[];
   /** New dash patterns: rows of 256 bytes. */
   dashes: { dash: number; start: number; length: number }[];
@@ -373,6 +374,7 @@ export class Executor {
   };
   /** Number of times this executor repainted its flat map texture. */
   groundPasses = 0;
+  #effects?: GroundEffects;
   #groundLighting = 0;
 
   /** Apply slope lighting to the composed ground on the next draw. */
@@ -571,9 +573,18 @@ export class Executor {
       this.#depth.destroy();
       this.#depth = undefined;
     }
+    const effectIndex = draws.findIndex(d => d.kind === 'effects');
+    if (effectIndex < 0) this.#effects?.release();
+    const darken = (view: GPUTextureView) => {
+      if (effectIndex < 0) return;
+      const d = draws[effectIndex]!;
+      this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
+      this.#effects.draw(encoder, view, width, height, views.bind, effectIndex * 256,
+        this.#meshes.get(d.mesh)!.buffers.vertex!, d.pieces[0]![1]);
+    };
     const flat = (pass: GPURenderPassEncoder, i: number) => {
       const { mesh: id, kind, mark, pieces, dash, label, clip: [x0, y0, x1, y1] } = draws[i]!;
-      if (kind === 'extrusion' || kind === 'terrain') return;
+      if (kind === 'extrusion' || kind === 'terrain' || kind === 'effects') return;
       pass.setPipeline(this.#pipelines[kind]);
       pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
       pass.setBindGroup(0, views.bind, [i * 256]);
@@ -636,6 +647,7 @@ export class Executor {
         });
         draws.forEach((_, i) => flat(ground, i));
         ground.end();
+        darken(this.#ground.view);
         this.#ground.draws = signature;
         this.#ground.meshes = new Set(map.map(d => d.mesh));
         this.groundPasses++;
@@ -680,7 +692,11 @@ export class Executor {
         pass = begin('load');
         return;
       }
-      if (!drape) flat(pass, i);
+      if (!drape && kind === 'effects') {
+        pass.end();
+        darken(target);
+        pass = begin('load');
+      } else if (!drape) flat(pass, i);
     });
     pass.end();
     this.#device.queue.submit([encoder.finish()]);

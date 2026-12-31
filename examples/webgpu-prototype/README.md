@@ -1,6 +1,6 @@
 # WebGPU rendering prototype
 
-A bounded experiment that draws solid fills, flat-roof buildings, lines, circles and labels with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private.
+A bounded experiment that draws solid fills, buildings with shaped roofs, lines, circles and labels with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private.
 
 ```sh
 pnpm install
@@ -11,11 +11,21 @@ pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 
 `loadCore(url, memoryLimit)` lets Wasm memory grow up to 512 MiB by default. Pass a limit in bytes to override it. GPU buffers and JavaScript allocations have separate budgets.
 
-## Flat-roof buildings
+## Buildings and terrain
 
-With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Tilt the camera, raise the hills and adjust the ground lighting, road width, tower height or building opacity. Point at a building, road, river or parcel to identify it. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and a synthetic elevation grid.
+With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Compare roof profiles at a fixed camera angle, change the ridge direction and rise, or adjust shadows and ambient occlusion (AO). The orange tower keeps a flat roof so you can compare rounded corners with the surrounding pitched roofs. Point at a building, road, river or parcel to identify it. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and a synthetic elevation grid.
 
-The prototype evaluates `fill-extrusion-height`, base, color, optional roof color, opacity, translation and vertical gradient. It reuses the footprint triangles for roofs and builds walls along exterior and courtyard rings. Interactive frames use perspective with a single meter scale at the view center. Tile output uses an orthographic view of roofs so each tile does not introduce its own perspective.
+The prototype evaluates height, base, wall and roof colors, opacity, translation and vertical gradient. Interactive frames use perspective with a single meter scale at the view center. Tile output uses an orthographic view so each tile does not introduce its own perspective.
+
+### Experimental extrusion styles
+
+Set `fill-extrusion-roof-shape` in layout to `flat`, `skillion`, `gabled`, `hipped`, `half_hipped`, `pyramidal`, `mansard`, `gambrel`, `saltbox`, `round` or `dome`. The demo uses a feature property for mixed roofs. Layout also sets `fill-extrusion-roof-direction` in degrees clockwise from north and `fill-extrusion-rounded-corner-distance` in meters for flat roofs. With no explicit direction the longest outer edge determines the ridge orientation.
+
+Paint sets `fill-extrusion-roof-color` and `fill-extrusion-roof-height`. The rise comes out of the total height and cannot extend below the base. An omitted rise defaults to a quarter of the shorter projected footprint span along the roof axes. A zero rise produces a flat top. The mesh splits footprint triangles at changes of slope and uses the same profile along walls, including courtyard edges. Curved roofs use planar facets. A dome uses an elliptical cap on a rounded footprint and tapers to all four edges on a rectangle. A profile spans each polygon's oriented bounds, so concave or clipped outlines can cut off the ridge or change the eaves.
+
+Open **Building light and AO radii** in the demo to change the sun position, colors, intensity and contact distances. The root `light` controls direction, direct and ambient color and intensity, and `shadow-intensity`. Without a light the original flat roof and wall colors are preserved. Shadow strength is zero by default. The renderer projects roof and wall triangles onto the map at the building's base elevation, then drapes the result on the terrain. Shadows fall on the ground only. Terrain and neighboring buildings do not intercept the light.
+
+Set `fill-extrusion-ambient-occlusion-wall-intensity` and `-wall-radius` to darken the ambient contribution near the foot of a wall. The corresponding `-ground-intensity` and `-ground-radius` add a contact band around grounded footprints. Both radii are in meters. This local approximation ignores nearby occluders. A shared R8 mask takes the maximum of ground AO and cast shadows so overlapping triangles never darken the same pixel twice. It costs one extra byte per device pixel when active. Neither effect adds a query target.
 
 ### Camera and elevation input
 
@@ -32,7 +42,7 @@ core.setView({ ...view, pitch: 45 });
 
 The host provides one decoded grid at a time. Bounds in degrees locate the outer sample centers. Samples are regularly spaced in Web Mercator. Each dimension accepts 2 to 257 samples. Call `core.setTerrain()` to remove the grid. The surface ends at the grid boundary and height lookups clamp to its edges. The renderer does not fetch or stitch DEM tiles for this mesh.
 
-The two triangles in each cell and the elevation sampler share the same diagonal. A flat roof stands above the highest sampled footprint vertex. Grounded walls reach the lowest sampled vertex. Long edges over valleys and footprints clipped differently in neighboring tiles can still leave gaps or steps.
+The two triangles in each cell and the elevation sampler share the same diagonal. Building heights use the highest sampled footprint vertex as their reference. Grounded walls reach the lowest sampled vertex. Long edges over valleys and footprints clipped differently in neighboring tiles can still leave gaps or steps.
 
 ### Ground fills and roads
 
@@ -40,7 +50,7 @@ For scenes with pitch or a height grid, use a solid background first, then the g
 
 The executor draws fills, outlines, road casings and dashes into a transparent RGBA8 texture in style order. It costs four bytes per device pixel (4 MiB at 1024 × 1024). At the visible terrain depth the shader reverses perspective and camera rotation to find the point to sample. The texture covers only the flat viewport. Ground outside this rectangle keeps its terrain color. Extending coverage at high pitch will need more map data.
 
-The executor reuses the texture when only pitch, elevation or buildings change. It compares ground draw descriptions, including tile transforms, clips and dash parameters. Mesh writes and buffer resizes invalidate it even in frames that never reach the screen. Resizing the viewport or leaving the draped view releases the texture.
+The executor reuses the texture when only pitch or elevation changes. Building edits can also reuse it when they leave shadows and ground AO unchanged. It compares ground draw descriptions, including tile transforms, clips and dash parameters. Mesh writes and buffer resizes invalidate it even in frames that never reach the screen. Resizing the viewport or leaving the draped view releases the texture.
 
 Point queries use the same inverse projection to search the existing flat index. A foreground ridge or building hides the ground behind it. Picking follows vector geometry, so a partially covered edge or a dash gap can differ from the sampled color. Box queries in a draped scene return an unsupported error.
 
@@ -61,25 +71,32 @@ This control belongs to the prototype executor. It does not parse an experimenta
 
 WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use projected triangles from the presented frame, including terrain occlusion, before applying layer filters. Without a draped map, box queries report intersecting geometry including hidden surfaces.
 
-Pitch and terrain currently require a north-up Mercator viewport. Symbols and circles still require the flat view. The CPU renderer skips extrusions. The prototype uses fixed lighting and has no label occlusion. Patterns, shaped roofs, rounded corners and ambient occlusion are unsupported. The core projects and packs the mesh on the CPU for every new frame, even when no vertex bytes change. An executor-only redraw reuses that mesh. The 2D editing timings below do not measure this work.
+Pitch and terrain currently require a north-up Mercator viewport. Symbols and circles still require the flat view. The CPU renderer skips extrusions. Label occlusion and extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. The core projects and packs the mesh on the CPU for every new frame, even when no vertex bytes change. An executor-only redraw reuses that mesh. The 2D editing timings below do not measure this work.
 
-Run `node --test --test-name-pattern='extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change.
+Run `node --test --test-name-pattern='roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change.
 
 ### Cost of camera and scene changes
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. It excludes GPU completion and display latency.
 
-One local run with 25 buildings, 25 parcels, a river, 12 roads, a 129 × 129 synthetic grid and a 1024 × 1024 output gave these medians over 31 updates after 10 warm-ups per control. The controls run in table order and keep their last value between measurements.
+One local run with 25 buildings using mixed roof profiles, shadows and both AO controls enabled, 25 parcels, a river, 12 roads, a 129 × 129 synthetic grid and a 1024 × 1024 output gave these medians over 31 updates after 10 warm-ups per control. The controls run in table order and keep their last value between measurements.
 
 | Control | Handler time | Bytes written |
 | --- | ---: | ---: |
-| Camera pitch | 1.4 ms | 155,360 |
-| One tower height | 1.5 ms | 6,368 |
-| Hill height | 2.0 ms | 126,608 |
-| Road width | 1.4 ms | 6,016 |
-| Ground lighting | 0.2 ms | 5,888 |
+| Camera pitch | 2.3 ms | 281,952 |
+| One tower height | 2.3 ms | 9,536 |
+| Hill height | 3.1 ms | 297,936 |
+| Road width | 2.2 ms | 6,272 |
+| Ground lighting | 0.2 ms | 6,144 |
+| Roof rise | 2.5 ms | 85,232 |
+| Roof direction | 2.5 ms | 639,744 |
+| Shadow intensity | 2.6 ms | 153,984 |
+| Wall AO intensity | 2.8 ms | 35,024 |
+| Ground AO intensity | 2.9 ms | 333,920 |
 
-Lighting changes write only the per-draw uniforms. The map texture, terrain mesh and hit index stay in place. The screen-space mesh changes with the camera. A future world-space mesh could keep positions on the GPU and send a camera transform. Compare hit accuracy and CPU picking cost before making that change.
+Roof rotation can change the mesh topology. A ground AO edit changes the strengths stored with the vertices of the contact bands. The one-block Chrome test checks that copies outside neighboring tile boundaries add no contact triangles. A rectangle sends 3,072 bytes for these bands, down from 12,288 when all four tile copies contributed. Dense cities and long cast shadows still need separate measurements.
+
+Terrain lighting changes write only the per-draw uniforms. The map texture, terrain mesh and hit index stay in place. The screen-space mesh changes with the camera. A future world-space mesh could keep positions on the GPU and send a camera transform. Compare hit accuracy and CPU picking cost before making that change.
 
 ## How it works
 

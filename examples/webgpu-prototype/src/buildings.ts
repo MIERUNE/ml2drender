@@ -41,6 +41,29 @@ function streets() {
 }
 const source = (features: object[]) => ({ type: 'geojson', data: { type: 'FeatureCollection', features } });
 
+const shape = document.querySelector<HTMLSelectElement>('#shape')!;
+const profiles = Array.from(shape.options).slice(1).map(o => o.value);
+const shadow = document.querySelector<HTMLInputElement>('#shadow')!;
+const controls = [
+  ['rise', 'paint', 'roof-height', ' m'],
+  ['direction', 'layout', 'roof-direction', '°'],
+  ['corners', 'layout', 'rounded-corner-distance', ' m'],
+  ['wall', 'paint', 'ambient-occlusion-wall-intensity', '%'],
+  ['ground', 'paint', 'ambient-occlusion-ground-intensity', '%'],
+  ['wallRadius', 'paint', 'ambient-occlusion-wall-radius', ' m'],
+  ['groundRadius', 'paint', 'ambient-occlusion-ground-radius', ' m'],
+] as const;
+const slider = (id: string) => document.querySelector<HTMLInputElement>('#' + id)!;
+function lightInputs() {
+  return {
+    shadow: shadow.valueAsNumber / 100,
+    sunPosition: [1.15, slider('sun').valueAsNumber, 90 - slider('elevation').valueAsNumber],
+    direct: slider('direct').valueAsNumber / 100,
+    ambient: slider('ambient').valueAsNumber / 100,
+    sunTint: slider('sunTint').value,
+    skyTint: slider('skyTint').value,
+  };
+}
 const tower = 9;
 const buildings = Array.from({ length: 25 }, (_, i) => {
   const id = i + 1;
@@ -48,11 +71,17 @@ const buildings = Array.from({ length: 25 }, (_, i) => {
   const w = 50 + (i * 7 % 20), h = 46 + (i * 17 % 22);
   const coordinates = [ring(x, y, w, h)];
   if (i % 3 === 0) coordinates.push(ring(x + 12, y + 12, w - 24, h - 24).reverse());
-  return { type: 'Feature', id, properties: { meters: 6 + i * 29 % 44 },
+  return { type: 'Feature', id, properties: { meters: 6 + i * 29 % 44, profile: i % 3 === 0 ? 'flat' : profiles[i % profiles.length] },
     geometry: { type: 'Polygon', coordinates } };
 });
 const style = {
   version: 8,
+  state: Object.fromEntries(Object.entries(lightInputs()).map(([key, value]) => [key, { default: value }])),
+  light: {
+    anchor: 'map', position: ['global-state', 'sunPosition'], 'shadow-intensity': ['global-state', 'shadow'],
+    intensity: ['global-state', 'direct'], 'ambient-intensity': ['global-state', 'ambient'],
+    color: ['global-state', 'sunTint'], 'ambient-color': ['global-state', 'skyTint'],
+  },
   sources: { city: source(buildings), land: source(districts()), roads: source(streets()) },
   layers: [
     { id: 'ground', type: 'background', paint: { 'background-color': '#e3e8e5' } },
@@ -69,7 +98,18 @@ const style = {
     ...[true, false].map(isTower => ({
       id: isTower ? 'tower' : 'blocks', type: 'fill-extrusion', source: 'city',
       filter: [isTower ? '==' : '!=', ['id'], tower],
+      layout: {
+        'fill-extrusion-roof-shape': isTower ? 'flat' : ['get', 'profile'],
+        'fill-extrusion-roof-direction': slider('direction').valueAsNumber,
+        'fill-extrusion-rounded-corner-distance': slider('corners').valueAsNumber,
+      },
       paint: {
+        'fill-extrusion-roof-color': isTower ? '#ef7333' : '#e4ad7b',
+        'fill-extrusion-roof-height': slider('rise').valueAsNumber,
+        'fill-extrusion-ambient-occlusion-wall-intensity': slider('wall').valueAsNumber / 100,
+        'fill-extrusion-ambient-occlusion-wall-radius': slider('wallRadius').valueAsNumber,
+        'fill-extrusion-ambient-occlusion-ground-intensity': slider('ground').valueAsNumber / 100,
+        'fill-extrusion-ambient-occlusion-ground-radius': slider('groundRadius').valueAsNumber,
         'fill-extrusion-height': ['get', 'meters'],
         'fill-extrusion-color': ['case', ['==', ['id'], tower], '#ef7333',
           ['interpolate', ['linear'], ['get', 'meters'], 6, '#b9d3cc', 50, '#237378']],
@@ -138,6 +178,26 @@ try {
     pick();
   };
   canvas.onpointerleave = () => { pointer = undefined; pick(); };
+  function update(id: string, unit: string) {
+    document.querySelector('#' + id + 'Value')!.textContent = slider(id).value + unit;
+  }
+  shape.onchange = () => gpu.change(core, () => core.edit([{ type: 'layout', id: 'blocks',
+    property: 'fill-extrusion-roof-shape', value: shape.value === 'mixed' ? ['get', 'profile'] : shape.value }]));
+  for (const [name, type, key, unit] of controls) {
+    update(name, unit);
+    slider(name).oninput = () => {
+      const value = slider(name).valueAsNumber / (unit === '%' ? 100 : 1);
+      gpu.change(core, () => core.edit(['blocks', 'tower'].map(id => ({ type, id, property: 'fill-extrusion-' + key, value }))));
+      update(name, unit);
+    };
+  }
+  for (const [id, unit] of Object.entries({ shadow: '%', sun: '°', elevation: '°', direct: '%', ambient: '%', sunTint: '', skyTint: '' })) {
+    if (unit) update(id, unit);
+    slider(id).oninput = () => {
+      gpu.change(core, () => core.setGlobalState(lightInputs()));
+      if (unit) update(id, unit);
+    };
+  }
   function setLighting() {
     gpu.setGroundLighting(lighting.valueAsNumber / 100);
     document.querySelector('#lightingValue')!.textContent = lighting.value + '%';
