@@ -1,4 +1,4 @@
-//! Orthographic (`pitch = 0`) 2.5D `fill-extrusion` renderer for tile mode and flat views.
+//! `fill-extrusion` at `pitch` 0: orthographic for map tiles, and with walls in `perspective` for other views.
 //!
 //! Draws extruded building roofs into a per-layer height buffer (`height`, sloped `z(x, y)` for
 //! `fill-extrusion-roof-*` shapes, and `base`), evaluates ground ambient occlusion from scanline
@@ -6,11 +6,16 @@
 //! along the sun vector (including detached shadows for elevated `fill-extrusion-base > 0` spans),
 //! and composites once with `fill-extrusion-opacity`.
 
-use super::fill::{RoofShape, opaque_rgb, visit_buildings};
+use super::fill::{Building, RoofShape, opaque_rgb, visit_buildings};
 use super::{Ctx, Layer, Target, TileFeatures, num, raster};
 use crate::expression::Value;
 use crate::expression::style::{Light, Paint, RootProperties};
 use crate::tile::mercator_lat;
+
+mod field;
+mod perspective;
+
+pub(crate) use field::Kept;
 
 const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.685_578_49;
 const MAX_PAD_PX: usize = 256;
@@ -22,6 +27,8 @@ struct LightParams {
     dir: [f32; 3],
     /// Unit shadow travel direction in screen XY (away from light).
     shadow_xy: [f64; 2],
+    /// Clockwise from north to the light.
+    azimuth_deg: f64,
     /// `tan(polar)`: shadow length in pixels per pixel of vertical height.
     tan_polar: f64,
     /// Directional sunlight RGB in `[0, 1]`.
@@ -98,6 +105,7 @@ impl LightParams {
         Self {
             dir: [(radius * sa * sp) as f32, (-radius * ca * sp) as f32, (radius * cp) as f32],
             shadow_xy: [-sa, ca],
+            azimuth_deg: if anchor_map { azimuth_deg } else { azimuth_deg + ctx.transform.bearing_deg },
             tan_polar: polar.tan(),
             color,
             intensity,
@@ -115,8 +123,7 @@ impl LightParams {
         let luminance = 0.2126 * base[0] + 0.7152 * base[1] + 0.0722 * base[2];
         let peak = (1.0 - luminance + self.intensity).max(1.0);
         let low = 1.0 - self.intensity;
-        let ndotl = (n[0] * self.dir[0] + n[1] * self.dir[1] + n[2] * self.dir[2]).clamp(0.0, 1.0);
-        let facing = ndotl * (1.0 - shadow * self.shadow_intensity);
+        let facing = self.facing(n) * (1.0 - shadow * self.shadow_intensity);
         let direct = (peak - low) * facing;
         let mut out = [0u8; 3];
         if let Some(amb) = self.explicit_ambient {
@@ -134,6 +141,35 @@ impl LightParams {
             }
         }
         out
+    }
+
+    /// How much a surface with unit normal `n` faces the sun, as GL JS counts it.
+    fn facing(&self, n: [f32; 3]) -> f32 {
+        (n[0] * self.dir[0] + n[1] * self.dir[1] + n[2] * self.dir[2]).clamp(0.0, 1.0)
+    }
+
+    fn up(&self) -> f32 {
+        self.facing([0.0, 0.0, 1.0])
+    }
+
+    /// The color of a surface as in the vertex shader of GL JS. `shade` darkens a wall towards the ground.
+    fn surface(&self, base: [u8; 3], facing: f32, shade: f32, shadow: f32) -> [f32; 3] {
+        let base = base.map(|v| f32::from(v) / 255.0);
+        let [ambient, direct] = self.shares(base, facing);
+        let sun = 1.0 - shadow * self.shadow_intensity;
+        std::array::from_fn(|c| ((base[c] + 0.03) * (ambient[c] + direct[c] * sun) * shade).clamp(self.darkest(c), 1.0))
+    }
+
+    /// Ambient light and sunlight on a surface with a color in `[0, 1]`.
+    fn shares(&self, base: [f32; 3], facing: f32) -> [[f32; 3]; 2] {
+        let luminance = 0.2126 * base[0] + 0.7152 * base[1] + 0.0722 * base[2];
+        let low = 1.0 - self.intensity;
+        let direct = ((1.0 - luminance + self.intensity).max(1.0) - low) * facing;
+        [self.explicit_ambient.unwrap_or(self.color.map(|c| c * low)), self.color.map(|c| c * direct)]
+    }
+
+    fn darkest(&self, c: usize) -> f32 {
+        if self.explicit_ambient.is_some() { 0.0 } else { 0.3 * (1.0 - self.color[c]) }
     }
 
     /// Light multiplier for ground pixels: Ground AO attenuates only ambient light while
@@ -425,7 +461,8 @@ impl RoofFrame {
                 let dx = p1[0] - p0[0];
                 let dy = p1[1] - p0[1];
                 let len2 = dx * dx + dy * dy;
-                if len2 > best_len2 {
+                // Opposite walls are as long. The first one wins in every view, whatever their rounding.
+                if len2 > best_len2 * (1.0 + 1e-6) {
                     best_len2 = len2;
                     let len = len2.sqrt();
                     best_v = [dx / len, dy / len];
@@ -461,8 +498,54 @@ fn meters_per_pixel(ctx: &Ctx) -> f64 {
     (EARTH_CIRCUMFERENCE_M * cos_lat) / (t.world_size * t.pixel_ratio)
 }
 
-/// Draw an orthographic (`pitch = 0`) `fill-extrusion` layer with ground AO and directional shadows.
-pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) {
+fn clockwise(ring: &[[f64; 2]]) -> bool {
+    ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() > 0.
+}
+
+/// Whether a footprint lies in the buffer of its tile while the tile that has all of it is drawn too.
+/// The buffer cuts footprints, and a raised roof would follow the cut one.
+fn repeated(tiles: &[TileFeatures], i: usize, outer: &[[f64; 2]]) -> bool {
+    let beyond =
+        |k: usize| i64::from(outer.iter().all(|p| p[k] > super::EXTENT)) - i64::from(outer.iter().all(|p| p[k] < 0.0));
+    let (dx, dy) = (beyond(0), beyond(1));
+    if dx == 0 && dy == 0 {
+        return false;
+    }
+    let place = |tile: &super::RenderTile| {
+        let id = tile.canonical;
+        (id.z, i64::from(id.x) + (i64::from(tile.wrap) << id.z), i64::from(id.y))
+    };
+    let (z, x, y) = place(&tiles[i].tile);
+    tiles.iter().any(|tf| place(&tf.tile) == (z, x + dx, y + dy))
+}
+
+/// The frame of a roof over `outer` in output pixels, the height of its eaves, and its radial faces.
+fn raise(
+    building: &Building,
+    outer: &[[f64; 2]],
+    bearing_deg: f64,
+    m_per_px: f64,
+) -> (RoofFrame, f32, Option<RadialFootprint>) {
+    let (height, base) = (building.height as f32, building.base as f32);
+    if building.shape == RoofShape::Flat {
+        return (RoofFrame::default(), height, None);
+    }
+    let direction = building.roof_direction.map(|deg| (deg - bearing_deg).to_radians());
+    let frame = RoofFrame::compute(outer, direction);
+    let rise = building.roof_height.map_or_else(
+        || {
+            let span_m = (2.0 * frame.half_u.min(frame.half_v) * m_per_px) as f32;
+            (0.35 * span_m).min(height - base)
+        },
+        |rise| rise as f32,
+    );
+    let eaves = (height - rise.max(0.0)).max(base);
+    (frame, eaves, uses_radial_wedges(building.shape).then(|| RadialFootprint::from_ring(outer)).flatten())
+}
+
+/// Draw a `fill-extrusion` layer at `pitch` 0 with ground AO and directional shadows. Map tiles look at
+/// every roof from straight above, so that separate tiles meet. Other views have a `perspective`.
+pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], perspective: bool) {
     if ctx.transform.is_projected() || tiles.is_empty() {
         return;
     }
@@ -483,6 +566,49 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     if cx0 >= cx1 || cy0 >= cy1 {
         return;
     }
+    if perspective {
+        let field = (ao_radius_px > 0.0 || light.shadow_intensity > 0.0).then(|| {
+            let ao = field::Ao {
+                intensity: if ao_radius_px > 0.0 { ao_intensity * opacity } else { 0.0 },
+                radius_m: ao_radius_m,
+            };
+            // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
+            let partial = target.clip != [0, 0, target.w, target.h];
+            field::field(layer, ctx, tiles, &light, &ao, m_per_px, partial, |height| {
+                let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
+                [[cx0 as f64 - l, cy0 as f64 - t], [cx1 as f64 + r, cy1 as f64 + b]]
+            })
+        });
+        let field = field.flatten();
+        let seen = field.as_ref().map(|(f, g)| (f, g));
+        // Opaque buildings leave less ground to darken.
+        let opaque = opacity >= 1.0;
+        if opaque {
+            perspective::draw(target, layer, ctx, tiles, &light, opacity, seen);
+        }
+        if let Some((field, grid)) = &field {
+            for y in cy0..cy1 {
+                let row = y * target.w;
+                let mut x = cx0;
+                while x < cx1 {
+                    let shown = |x: usize| target.visible(row + x) && !(opaque && target.depth[row + x] > 0.0);
+                    let from = x;
+                    let show = shown(x);
+                    while x < cx1 && shown(x) == show {
+                        x += 1;
+                    }
+                    if show {
+                        field.shade_row(grid, &light, from, y, &mut target.px[row + from..row + x]);
+                    }
+                }
+            }
+        }
+        if !opaque {
+            perspective::draw(target, layer, ctx, tiles, &light, opacity, seen);
+        }
+        return;
+    }
+
     let cw = cx1 - cx0;
     let ch = cy1 - cy0;
     let cull_min_x = cx0 as f64 - MAX_PAD_PX as f64;
@@ -496,13 +622,15 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let mut faces = Vec::new();
     let mut screen = Vec::new();
     visit_buildings(layer, ctx, tiles, |i, building| {
+        if !building.is_area() {
+            return;
+        }
         let tile = &tiles[i].tile;
         let tr = ctx.translate(layer, "fill-extrusion", tile);
         let to_world = ctx.tile_to_world(tile);
         let (height, base) = (building.height as f32, building.base as f32);
-        let direction = building.roof_direction.map(|deg| (deg - ctx.transform.bearing_deg).to_radians());
         for footprint in building.footprints() {
-            if footprint.triangles.is_empty() {
+            if footprint.triangles.is_empty() || repeated(tiles, i, &footprint.points[..footprint.ring_lens[0]]) {
                 continue;
             }
             screen.clear();
@@ -524,23 +652,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             }
             any_elevated |= base > 0.01 && height > base;
             max_height_m = max_height_m.max(height);
-            let frame = if building.shape == RoofShape::Flat {
-                RoofFrame::default()
-            } else {
-                RoofFrame::compute(outer, direction)
-            };
-            let eaves = if building.shape == RoofShape::Flat {
-                height
-            } else {
-                let rise = building.roof_height.map_or_else(
-                    || {
-                        let span_m = (2.0 * frame.half_u.min(frame.half_v) * m_per_px) as f32;
-                        (0.35 * span_m).min(height - base)
-                    },
-                    |rise| rise as f32,
-                );
-                (height - rise.max(0.0)).max(base)
-            };
+            let (frame, eaves, radial) = raise(building, outer, ctx.transform.bearing_deg, m_per_px);
             let first = faces.len();
             append_faces(&mut faces, &screen, footprint.triangles.as_chunks::<3>().0);
             shapes.push(FeatureShape {
@@ -552,7 +664,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
                 color: building.roof,
                 roof_shape: building.shape,
                 frame,
-                radial: uses_radial_wedges(building.shape).then(|| RadialFootprint::from_ring(outer)).flatten(),
+                radial,
             });
         }
     });
@@ -3746,6 +3858,7 @@ fn smooth4<S: fearless_simd::Simd>(simd: S, raw: &[f32], height: &[f32], w: usiz
 
 #[cfg(test)]
 mod tests {
+    use super::{RadialFootprint, RoofFrame, RoofShape, perspective, uses_radial_wedges};
     use crate::{Renderer, View};
     use serde_json::json;
 
@@ -3844,6 +3957,7 @@ mod tests {
         let light = super::LightParams {
             dir: [0., 0., 1.],
             shadow_xy: [1., 0.],
+            azimuth_deg: 0.0,
             tan_polar: 1.,
             color: [1.; 3],
             intensity: 1.,
@@ -4215,7 +4329,7 @@ mod tests {
     }
 
     fn ortho_view(center: [f64; 2], zoom: f64, width: u32, height: u32) -> View {
-        View { center, zoom, bearing: 0.0, width, height, pixel_ratio: 1.0, margin: 0, tiled: false }
+        View { center, zoom, bearing: 0.0, width, height, pixel_ratio: 1.0, margin: 0, tiled: true }
     }
 
     fn render_geojson(style: serde_json::Value, view: View) -> Vec<u8> {
@@ -4845,6 +4959,7 @@ mod tests {
                 let light = super::LightParams {
                     dir: [0.3, -0.4, dir_z],
                     shadow_xy: [0.6, 0.8],
+                    azimuth_deg: 0.0,
                     tan_polar: 1.0,
                     color: [1.0, 0.94, 0.85],
                     intensity: 0.72,
@@ -4954,6 +5069,302 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn blocks(features: Vec<serde_json::Value>, paint: serde_json::Value) -> serde_json::Value {
+        let mut all = json!({"fill-extrusion-color": ["get", "c"], "fill-extrusion-height": ["get", "h"],
+            "fill-extrusion-base": ["coalesce", ["get", "base"], 0]});
+        all.as_object_mut().unwrap().extend(paint.as_object().unwrap().clone());
+        json!({"version": 8,
+            "sources": {"b": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+            "layers": [{"id": "bg", "type": "background", "paint": {"background-color": "#fff"}},
+                {"id": "b", "type": "fill-extrusion", "source": "b", "paint": all}]})
+    }
+
+    fn camera_view(center: [f64; 2], bearing: f64) -> View {
+        View { bearing, tiled: false, ..ortho_view(center, 16.5, 256, 256) }
+    }
+
+    #[test]
+    fn perspective_shows_walls_and_the_nearest_surface_in_any_order() {
+        let low = rect_feature(0.0006, -0.0002, 0.0009, 0.0002, json!({"h": 20, "c": "#00f"}));
+        let tall = rect_feature(0.0003, -0.0002, 0.0005, 0.0002, json!({"h": 150, "c": "#f00"}));
+        let draw = |features| render_geojson(blocks(features, json!({})), camera_view([0.0, 0.0], 0.0));
+        let picture = draw(vec![low.clone(), tall.clone()]);
+        assert_eq!(picture, draw(vec![tall.clone(), low.clone()]));
+        // The tall roof leans over the low building, and its wall faces the center.
+        let blue = |px: &[u8]| px.as_chunks::<4>().0.iter().filter(|p| p[2] > p[0]).count();
+        assert!(blue(&picture) < blue(&draw(vec![low])));
+        let red: std::collections::HashSet<_> =
+            picture.as_chunks::<4>().0.iter().filter(|p| p[0] > 40 && p[1] < 40 && p[2] < 40).collect();
+        // The wall runs straight north, so it has one shade.
+        assert_eq!(red.len(), 2, "a wall and a roof");
+        let turned = render_geojson(blocks(vec![tall], json!({})), camera_view([0.0004, -0.0004], 0.0));
+        let shades: std::collections::HashSet<_> = turned.as_chunks::<4>().0.iter().collect();
+        assert!(shades.len() > 10, "a wall gets darker towards the ground");
+    }
+
+    #[test]
+    fn translucent_perspective_blends_one_surface_per_pixel() {
+        let features = || {
+            (0..6)
+                .map(|i| {
+                    let x = 0.0002 + 0.0001 * i as f64;
+                    rect_feature(x, -0.0003, x + 0.0002, 0.0003, json!({"h": 30 + 20 * i, "c": "#000"}))
+                })
+                .collect()
+        };
+        let dark = json!({"fill-extrusion-opacity": 0.5, "fill-extrusion-vertical-gradient": false});
+        let mut style = blocks(features(), dark);
+        style["light"] = json!({"intensity": 0});
+        let picture = render_geojson(style, camera_view([0.0, 0.0], 0.0));
+        let shades: std::collections::HashSet<_> = picture.as_chunks::<4>().0.iter().collect();
+        assert_eq!(shades.len(), 2, "{shades:?}");
+    }
+
+    #[test]
+    fn perspective_cuts_buildings_that_reach_the_camera() {
+        let around = |h: f64, base: f64| {
+            let props = json!({"h": h, "base": base, "c": "#f00"});
+            render_geojson(
+                blocks(vec![rect_feature(-0.0004, -0.0004, 0.0004, 0.0004, props)], json!({})),
+                camera_view([0.0, 0.0], 0.0),
+            )
+        };
+        let white = |px: &[u8]| px.as_chunks::<4>().0.iter().filter(|p| p[..3] == [255; 3]).count();
+        assert_eq!(white(&around(2000.0, 1000.0)), 256 * 256);
+        // The camera is inside. Every wall shows its back, which GL JS leaves out.
+        assert_eq!(white(&around(2000.0, 0.0)), 256 * 256);
+    }
+
+    #[test]
+    fn kept_perspective_matches_a_new_renderer() {
+        let style = |taller: f64| {
+            let mut style = town(taller);
+            style["layers"][1]["layout"] = json!({});
+            style
+        };
+        let mut r = Renderer::new(&style(0.0).to_string(), camera_view([0.0, 0.0], 0.0)).unwrap();
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
+        let changed = style(60.0)["sources"]["b"]["data"]["features"][27].clone();
+        r.update_geojson("b", &[changed], &[]).unwrap();
+        for v in [camera_view([0.0, 0.0], 0.0), camera_view([0.0003, 0.0], 0.0), camera_view([0.0003, 0.0], 25.0)] {
+            r.set_view(v);
+            assert!(r.needs().is_empty());
+            let kept = r.render().unwrap();
+            assert_eq!(kept, render_geojson(style(60.0), v));
+            assert_ne!(kept, render_geojson(style(60.0), View { tiled: true, ..v }));
+        }
+    }
+
+    #[test]
+    fn a_raised_roof_near_a_tile_edge_has_one_direction() {
+        // The buffer of the tile to the south cuts this building to a shape that is wider than long.
+        let house = rect_feature(0.0014, 0.0003, 0.0018, 0.0008, json!({"h": 80, "c": "#8c9fb1"}));
+        let mut style = blocks(vec![house], json!({}));
+        style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape": "gabled"});
+        for tiled in [true, false] {
+            let view = View { tiled, ..ortho_view([0.0016, 0.00055], 17.6, 200, 200) };
+            let picture = render_geojson(style.clone(), view);
+            for x in [70, 130] {
+                let shades: std::collections::HashSet<_> =
+                    (60..140).map(|y| &picture[(y * 200 + x) * 4..][..4]).collect();
+                assert_eq!(shades.len(), 1, "column {x}, tiled {tiled}");
+            }
+        }
+    }
+
+    #[test]
+    fn roof_facets_cover_the_footprint_and_follow_its_heights() {
+        let shapes = [
+            RoofShape::Skillion,
+            RoofShape::Gabled,
+            RoofShape::Saltbox,
+            RoofShape::Round,
+            RoofShape::Hipped,
+            RoofShape::Pyramidal,
+            RoofShape::Dome,
+        ];
+        let box_ = vec![[10., 20.], [90., 30.], [84., 78.], [4., 68.]];
+        // The centroid does not see every edge, so there are no radial faces.
+        let hook = vec![[0., 0.], [90., 0.], [90., 90.], [70., 90.], [70., 8.], [0., 8.]];
+        for ring in [box_, hook] {
+            let area = |p: &[[f64; 2]]| {
+                let next = p.iter().cycle().skip(1);
+                p.iter().zip(next).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() * 0.5
+            };
+            let (mut indices, mut cut) = (Vec::new(), earcut::Earcut::new());
+            cut.earcut(ring.iter().copied(), &[], &mut indices);
+            for shape in shapes {
+                let radial = uses_radial_wedges(shape).then(|| RadialFootprint::from_ring(&ring)).flatten();
+                let frame = RoofFrame::compute(&ring, None);
+                let roof = perspective::Roof { shape, frame, radial, eaves: 5., rise: 20., m_per_px: 1. };
+                let creases = roof.creases();
+                let mut covered = 0.;
+                for t in indices.as_chunks::<3>().0 {
+                    roof.facets(t.map(|i: usize| ring[i]), &creases, &mut |part| {
+                        covered += area(part).abs();
+                        let n = part.len() as f64;
+                        let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / n);
+                        let mean = part.iter().map(|&p| f64::from(roof.at(p).0)).sum::<f64>() / n;
+                        let miss = (f64::from(roof.at(middle).0) - mean).abs();
+                        assert!(miss < if roof.curved() { 1. } else { 1e-3 }, "{shape:?}: {miss} at {middle:?}");
+                    });
+                }
+                assert!((covered - area(&ring).abs()).abs() < 1e-3, "{shape:?}: {covered}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shadow_climbs_a_sunlit_wall_and_leaves_its_top_lit() {
+        let paint = json!({"fill-extrusion-vertical-gradient": false});
+        let house = rect_feature(0.0003, 0.0003, 0.0007, 0.0007, json!({"h": 60, "c": "#ccc"}));
+        let front = |h: f64, base: f64| {
+            rect_feature(0.0001, -0.0001, 0.0005, 0.0001, json!({"h": h, "base": base, "c": "#ccc"}))
+        };
+        let draw = |features: Vec<serde_json::Value>, paint: &serde_json::Value| {
+            let mut style = blocks(features, paint.clone());
+            style["light"] = json!({"anchor": "map", "position": [1.15, 180, 45], "intensity": 0.6,
+                "shadow-intensity": 1.0});
+            render_geojson(style, View { zoom: 17.0, ..camera_view([0.0, -0.0003], 0.0) })
+        };
+        let column = |px: &[u8]| (0..256).map(|y| px[(y * 256 + 218) * 4]).collect::<Vec<_>>();
+        let alone = column(&draw(vec![house.clone()], &paint));
+        let shaded = column(&draw(vec![house.clone(), front(40.0, 0.0)], &paint));
+        // The wall faces south, so it has one shade between the roof and the ground.
+        let foot = alone.iter().rposition(|&v| v != 255).unwrap();
+        let wall: Vec<_> = (0..=foot).rev().take_while(|&y| alone[y] == alone[foot]).collect();
+        let dark = wall.iter().take_while(|&&y| shaded[y] < alone[y]).count();
+        assert!(wall[dark + 1..].iter().all(|&y| shaded[y] == alone[y]), "one edge");
+        // The gap is 22 m, so the light over the 40 m block meets the wall 18 m above the ground. The foot is
+        // 112 pixels from the center, and the wall leans out by 8% up to there.
+        assert!((8..=10).contains(&dark), "{dark} of {}", wall.len());
+        let occlusion = json!({"fill-extrusion-vertical-gradient": false,
+            "fill-extrusion-ambient-occlusion-wall-intensity": 1.0,
+            "fill-extrusion-ambient-occlusion-wall-radius": 20.0});
+        let foot = column(&draw(vec![house], &occlusion));
+        assert!(foot.iter().zip(&alone).all(|(a, b)| a <= b));
+        assert!(foot.iter().zip(&alone).any(|(a, b)| a < b), "the foot of the wall is darker");
+    }
+
+    #[test]
+    fn a_partial_redraw_of_perspective_buildings_matches_a_new_renderer() {
+        let mut style = town(0.0);
+        style["layers"][1]["layout"]["fill-extrusion-rounded-corner-distance"] = json!(4);
+        style["layers"][1]["paint"]["fill-extrusion-ambient-occlusion-wall-intensity"] = json!(0.6);
+        let marker = |x: f64| rect_feature(x, 0.0021, x + 0.0004, 0.0025, json!({}));
+        let with = |x: f64| {
+            let mut style = style.clone();
+            let mut f = marker(x);
+            f["id"] = json!(1);
+            style["sources"]["m"] = json!({"type": "geojson", "data": {"type": "FeatureCollection", "features": [f]}});
+            style["layers"]
+                .as_array_mut()
+                .unwrap()
+                .insert(1, json!({"id": "m", "type": "fill", "source": "m", "paint": {"fill-color": "#f00"}}));
+            style
+        };
+        let view = View { zoom: 15.6, ..camera_view([0.0, 0.0], 20.0) };
+        let mut r = Renderer::new(&with(0.0021).to_string(), view).unwrap();
+        for x in [0.0021, 0.0019, 0.0012] {
+            let mut f = marker(x);
+            f["id"] = json!(1);
+            r.update_geojson("m", &[f], &[]).unwrap();
+            assert!(r.needs().is_empty());
+            assert_eq!(r.render().unwrap(), render_geojson(with(x), view), "{x}");
+        }
+    }
+
+    /// Buildings of many heights with bridges between them, which cast long shadows.
+    fn bridges(changed: Option<usize>) -> serde_json::Value {
+        let features = (0..120usize)
+            .map(|i| {
+                let (x, y) = ((i % 12) as f64 * 0.0006 - 0.0036, (i / 12) as f64 * 0.0007 - 0.0035);
+                let h = 8. + (i * 37 % 60) as f64 + if changed == Some(i) { 45. } else { 0. };
+                let base = if i % 5 == 2 { h * 0.6 } else { 0. };
+                let mut f = rect_feature(x, y, x + 0.0004, y + 0.0003, json!({"h": h, "base": base, "c": "#cba"}));
+                f["id"] = json!(i + 1);
+                f
+            })
+            .collect();
+        let mut style = blocks(
+            features,
+            json!({"fill-extrusion-ambient-occlusion-ground-intensity": 0.7,
+                "fill-extrusion-ambient-occlusion-ground-radius": 9}),
+        );
+        style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape": "gabled"});
+        style["light"] = json!({"anchor": "map", "position": [1.15, 220, 62], "shadow-intensity": 0.8});
+        style
+    }
+
+    #[test]
+    fn kept_shadows_match_new_ones_wherever_the_view_was_before() {
+        let base = camera_view([0.0, 0.0], 0.0);
+        let mut r = Renderer::new(&bridges(None).to_string(), base).unwrap();
+        let mut changed = None;
+        let steps = [(0.0, 0.0, 16.5, 0.0), (0.0004, 0.0, 16.5, 0.0), (0.0008, 0.0003, 16.5, 0.0)]
+            .into_iter()
+            .chain([(0.0008, 0.0021, 16.5, 0.0), (0.0008, 0.0021, 16.6, 0.0), (0.0001, 0.0012, 17.2, 0.0)])
+            .chain([(0.0001, 0.0012, 17.2, 33.0), (-0.0022, -0.0012, 15.7, 33.0), (0.0, 0.0, 16.5, 0.0)]);
+        for (i, (x, y, zoom, bearing)) in steps.enumerate() {
+            let view = View { center: [x, y], zoom, bearing, ..base };
+            r.set_view(view);
+            assert!(r.needs().is_empty());
+            assert!(r.render().unwrap() == render_geojson(bridges(changed), view), "view {i}");
+            let next = 47 + i;
+            let mut features = vec![bridges(Some(next))["sources"]["b"]["data"]["features"][next].clone()];
+            if let Some(last) = changed {
+                features.push(bridges(None)["sources"]["b"]["data"]["features"][last as usize].clone());
+            }
+            r.update_geojson("b", &features, &[]).unwrap();
+            changed = Some(next);
+            assert!(r.needs().is_empty());
+            assert!(r.render().unwrap() == render_geojson(bridges(changed), view), "edit {i}");
+        }
+    }
+
+    #[test]
+    fn an_edit_and_a_small_move_leave_other_strips_alone() {
+        let view = View { width: 700, height: 500, ..camera_view([0.0, 0.0], 0.0) };
+        let mut r = Renderer::new(&bridges(None).to_string(), view).unwrap();
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
+        let (first, _) = r.shadow_strips.borrow().shared(&Default::default());
+        assert!(first > 6, "{first}");
+        let before = r.shadow_strips.take();
+        *r.shadow_strips.borrow_mut() = before.clone();
+        let feature = bridges(Some(66))["sources"]["b"]["data"]["features"][66].clone();
+        r.update_geojson("b", &[feature], &[]).unwrap();
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
+        let (all, shared) = r.shadow_strips.borrow().shared(&before);
+        assert!(shared < all && shared * 2 >= all, "{shared} of {all} after an edit");
+        // The strips that were rebuilt have room, and the others are rebuilt once.
+        r.set_view(View { center: [0.00001, 0.0], ..view });
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
+        let before = r.shadow_strips.borrow().clone();
+        r.set_view(View { center: [0.00004, 0.00002], zoom: 16.52, ..view });
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
+        let (all, shared) = r.shadow_strips.borrow().shared(&before);
+        assert!(shared + 1 >= all, "{shared} of {all} after a move");
+        r.set_keep_buckets(false);
+        r.render().unwrap();
+        assert_eq!(r.shadow_strips.borrow().shared(&before), (0, 0));
+    }
+
+    #[test]
+    fn a_square_roof_keeps_its_direction_in_every_view() {
+        let ring = [[0., 0.], [20., 0.], [20., 20.], [0., 20.]];
+        for deg in 0..360 {
+            let (s, c) = (f64::from(deg) + 0.3).to_radians().sin_cos();
+            let turned = ring.map(|[x, y]| [x * c - y * s + 1234.5, x * s + y * c + 987.6]);
+            let v = RoofFrame::compute(&turned, None).v;
+            assert!(v[0] * c + v[1] * s < -0.999, "{deg}: {v:?}");
         }
     }
 }

@@ -636,6 +636,7 @@ pub struct Renderer {
     /// The collision grid of the last placement, cleared and reused by the next.
     collision: std::cell::RefCell<Option<symbol::placement::CollisionIndex>>,
     last_placement: std::cell::RefCell<Option<render_passes::LastPlacement>>,
+    shadow_strips: std::cell::RefCell<render::extrusion::Kept>,
     /// Tile URLs returned by `needs()` and not yet provided, with their source, tile and density.
     /// `provide` matches against these, so a view change in between does not lose them.
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
@@ -822,6 +823,7 @@ impl Renderer {
             glyph_preview: false,
             collision: Default::default(),
             last_placement: Default::default(),
+            shadow_strips: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
             requested: Default::default(),
@@ -1344,6 +1346,7 @@ impl Renderer {
         self.invalidate_frame();
         self.keep_buckets = keep;
         *self.last_placement.get_mut() = None;
+        *self.shadow_strips.get_mut() = Default::default();
         self.glyphs.store.set_keep_files(keep);
         if keep {
             self.output_space.disarm();
@@ -1412,6 +1415,7 @@ impl Renderer {
         self.invalidate_frame();
         self.output_space.reset(!self.keep_buckets);
         *self.last_placement.get_mut() = None;
+        *self.shadow_strips.get_mut() = Default::default();
         self.raster_fades = None;
         self.requested.get_mut().clear();
         self.glyphs.clear_requests();
@@ -1620,6 +1624,7 @@ impl Renderer {
         ctx.text_quality = self.text_quality;
         ctx.line_breaking = self.line_breaking;
         ctx.keep_buckets = self.keep_buckets;
+        ctx.shadow_strips = Some(&self.shadow_strips);
         ctx.light = self.style.light.as_deref();
         ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]

@@ -39,9 +39,11 @@ impl RoofShape {
 }
 
 pub(in crate::render) struct Building<'a> {
+    pub(in crate::render) feature: &'a BucketFeature,
     /// Metres above the ground.
     pub(in crate::render) height: f64,
     pub(in crate::render) base: f64,
+    pub(in crate::render) wall: [u8; 3],
     pub(in crate::render) roof: [u8; 3],
     pub(in crate::render) shape: RoofShape,
     pub(in crate::render) roof_height: Option<f64>,
@@ -61,6 +63,11 @@ pub(in crate::render) struct Footprint<'a> {
 }
 
 impl Building<'_> {
+    /// Whether it has a roof. Lines only have walls.
+    pub(in crate::render) fn is_area(&self) -> bool {
+        self.feature.ty == GeomType::Polygon
+    }
+
     pub(in crate::render) fn footprints(&self) -> impl Iterator<Item = Footprint<'_>> {
         self.polygons.iter().map(|p| Footprint {
             points: &self.bucket.points[p.points.clone()],
@@ -91,14 +98,13 @@ pub(in crate::render) fn visit_buildings(
     let roof_height = paint_set(Paint::FillExtrusionRoofHeight);
     let roof_shape = layout_set(Layout::FillExtrusionRoofShape);
     let roof_direction = layout_set(Layout::FillExtrusionRoofDirection);
+    let rounding = layout_set(Layout::FillExtrusionRoundedCornerDistance)
+        .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
     let (mut earcut, mut holes, mut scratch) = (None, Vec::new(), Vec::new());
     for (i, tf) in tiles.iter().enumerate() {
-        let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
+        let bucket = fill_bucket_for_tile(layer, ctx, tf, rounding);
         for (feature, range) in &bucket.groups {
             let feature = &bucket.features[*feature];
-            if feature.ty != GeomType::Polygon {
-                continue;
-            }
             let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
             let layout = |key| ctx.eval(layer.layout(key), Some(feature), &tf.tile, ctx.transform.zoom);
             let rgb = |v: &Value| opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8));
@@ -111,11 +117,13 @@ pub(in crate::render) fn visit_buildings(
             let roof = roof_color.then(|| rgb(&paint(Paint::FillExtrusionRoofColor))).flatten().unwrap_or(wall);
             let polygons = &bucket.polygons[range.clone()];
             let mut storage = bucket.triangles.borrow_mut();
-            for p in polygons {
+            for p in polygons.iter().filter(|_| feature.ty == GeomType::Polygon) {
                 let (points, rings) = (&bucket.points[p.points.clone()], &bucket.ring_lens[p.ring_lens.clone()]);
                 p.ensure_triangles(points, rings, &mut storage, &mut earcut, &mut holes, &mut scratch);
             }
             let building = Building {
+                feature,
+                wall,
                 height,
                 base,
                 roof,
