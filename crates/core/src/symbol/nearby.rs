@@ -26,9 +26,8 @@ impl Spots {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn cache_bytes(&self) -> usize {
-        crate::cache_profile::bytes(&self.anchors)
+        crate::vec_bytes(&self.anchors)
     }
 
     pub(super) fn reach(&self) -> f64 {

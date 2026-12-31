@@ -109,6 +109,12 @@ use source::{
     CompiledSource, Data, LayerRequirements, Source, SourceKind, TileData, TileJson, promoted_key, property_keys_cover,
     stamp,
 };
+/// Heap bytes owned by `v`, counting capacity so growth slack is included once per buffer.
+#[inline]
+pub(crate) fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity() * size_of::<T>()
+}
+
 #[cfg(test)]
 use source::{MAX_CACHED_TILES, geojson_index};
 use std::collections::BTreeSet;
@@ -1415,13 +1421,40 @@ impl Renderer {
         }
     }
 
-    /// Drops the least recently needed tiles of each source beyond `MAX_CACHED_TILES`, with
-    /// everything built from them. Tiles needed by ticket `oldest` or later stay; 0 (no tickets)
+    /// Drops the least recently needed tiles of each source beyond `MAX_CACHED_TILES`, and then
+    /// evicts globally oldest tiles across all sources whenever retained tile + bucket memory
+    /// exceeds `MAX_CACHED_BYTES`. Tiles needed by ticket `oldest` or later stay; 0 (no tickets)
     /// keeps only those of the current view.
     fn evict(&mut self, oldest: u64) {
         let keep_since = if oldest == 0 { self.clock } else { oldest.min(self.clock) };
         for src in self.sources.values_mut() {
             src.evict(keep_since);
+        }
+        self.evict_over_budget(keep_since, source::MAX_CACHED_BYTES);
+    }
+
+    fn evict_over_budget(&mut self, keep_since: u64, budget: usize) {
+        let mut total: usize = self.sources.values().map(source::Source::cached_bytes).sum();
+        if total <= budget {
+            return;
+        }
+        let mut names: Vec<String> = self.sources.keys().cloned().collect();
+        names.sort_unstable();
+        let mut candidates = Vec::new();
+        for (src_idx, name) in names.iter().enumerate() {
+            if let Some(src) = self.sources.get(name) {
+                src.evictable_entries(keep_since, src_idx, &mut candidates);
+            }
+        }
+        crate::sort_cold_by(&mut candidates, |a, b| (a.clock, a.src_idx, a.entry).cmp(&(b.clock, b.src_idx, b.entry)));
+        for candidate in candidates {
+            if total <= budget {
+                break;
+            }
+            if let Some(src) = self.sources.get_mut(&names[candidate.src_idx]) {
+                let freed = src.evict_entry(candidate.entry);
+                total = total.saturating_sub(freed);
+            }
         }
     }
 
