@@ -30,9 +30,12 @@ mod patch;
 mod pattern;
 pub mod raster;
 pub mod raster_layer;
+mod roof;
 mod rounded;
 #[cfg(simd)]
 mod simd;
+#[cfg(simd)]
+pub(crate) use simd::pitch_row;
 mod tile_warp;
 #[cfg(simd)]
 pub(crate) mod v128;

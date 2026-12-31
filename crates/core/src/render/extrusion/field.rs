@@ -181,11 +181,11 @@ struct Shapes {
 }
 
 /// The rows that a convex polygon has between two columns.
-fn rows(polygon: &[Point; 4], left: f64, right: f64) -> Option<[f64; 2]> {
+fn rows(polygon: &[Point], left: f64, right: f64) -> Option<[f64; 2]> {
     let mut out = [f64::INFINITY, f64::NEG_INFINITY];
     let mut add = |y: f64| out = [out[0].min(y), out[1].max(y)];
     for (i, a) in polygon.iter().enumerate() {
-        let b = polygon[(i + 1) % 4];
+        let b = polygon[(i + 1) % polygon.len()];
         if (left..=right).contains(&a[0]) {
             add(a[1]);
         }
@@ -236,8 +236,13 @@ pub(super) fn field(
     key.write_u64(ctx.transform.crs_key().unwrap_or(0));
     let key = key.finish();
 
-    let [lo, hi] = area(f64::from(max_height));
-    let polygon = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]].map(|p| grid.at(p));
+    let polygon = if let Some(camera) = &ctx.transform.pitch {
+        camera.receivers()
+    } else {
+        let [lo, hi] = area(f64::from(max_height));
+        [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]], lo]
+    }
+    .map(|p| grid.at(p));
     let shift = (4 * pad).next_power_of_two().trailing_zeros().clamp(6, 9);
     let width = f64::from(1u32 << shift);
     let across = polygon.map(|p| p[0]);
@@ -282,6 +287,22 @@ pub(super) fn field(
             continue;
         };
         let (mut y0, mut y1) = (a.floor() as i64 - 2, b.ceil() as i64 + 2);
+        if store.is_none() {
+            // A one-shot image never reuses lit rows. Include neighbors for
+            // bilinear sampling and for continuing the ground under an edge.
+            let mut start = y1;
+            let mut end = y0;
+            for (_, cause) in &touching {
+                start = start.min(cause.top - 2);
+                end = end.max(cause.bottom + 2);
+            }
+            y0 = y0.max(start);
+            y1 = y1.min(end);
+            if y0 >= y1 {
+                field.strips.push(None);
+                continue;
+            }
+        }
         let (indices, causes): (Vec<_>, Vec<_>) = touching.into_iter().unzip();
         if let Some(old) = &old {
             let kept = usize::try_from(s - old.first).ok().and_then(|i| old.strips.get(i)).and_then(Option::as_ref);

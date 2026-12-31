@@ -50,15 +50,32 @@ impl Camera {
         ([self.focus[0] - self.center[0] * scale, self.focus[1] + dy * scale / self.cos], scale)
     }
 
-    fn composite(&self, ground: &mut Target, out: &mut Target) {
+    /// Ground positions that can receive shadows. A point on a visible wall
+    /// lies on the ray between the camera and its intercept with the ground.
+    pub(crate) fn receivers(&self) -> [[f64; 2]; 5] {
+        let ([l, top], _) = self.row(0.);
+        let ([r, bottom], _) = self.row(self.size[1] as f64);
+        let [x, y] = self.focus;
+        let eye = (y + self.focal * self.sin).max(bottom);
+        [[l, top], [2. * x - l, top], [2. * x - r, bottom], [x, eye], [r, bottom]]
+    }
+
+    fn composite(&self, ground: &Target, out: &mut Target) {
         for (y, row) in out.px.chunks_exact_mut(out.w).enumerate() {
             let ([left, v], step) = self.row(y as f64 + 0.5);
-            for (x, p) in row.iter_mut().enumerate() {
+            let start = if cfg!(simd) { row.len() / 4 * 4 } else { 0 };
+            #[cfg(simd)]
+            {
+                let groups = row.as_chunks_mut::<4>().0;
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    crate::render::pitch_row(simd,ground,groups,left,step,v-0.5);
+                });
+            }
+            for (x, p) in row.iter_mut().enumerate().skip(start) {
                 let u = left + (x as f64 + 0.5) * step;
                 *p = crate::render::raster::blend_pixel(*p, crate::reproject::sample(ground, u - 0.5, v - 0.5));
             }
         }
-        ground.px.fill([0; 4]);
     }
 }
 
@@ -110,7 +127,7 @@ impl PitchedRenderer {
         let [w, h] = camera.size;
         let [gw, gh] = r.transform.pixel_size();
         let mut out = Target::new(w, h);
-        let mut ground = Target::new(gw, gh);
+        let mut ground = None;
         let ctx = r.ctx();
         let mut frame = FrameTiles::default();
         let eval = r.eval_context(r.transform.zoom);
@@ -128,20 +145,18 @@ impl PitchedRenderer {
             #[cfg(feature = "scene-capture")]
             scene: None,
         };
-        let mut pending = false;
         for (i, layer) in r.style.layers.iter().enumerate() {
             if !visible[i] {
                 continue;
             }
             let target = if layer.layer_type() == &LayerType::FillExtrusion {
-                if pending {
-                    camera.composite(&mut ground, &mut out);
-                    pending = false;
+                // Release the ground before allocating the shadow field.
+                if let Some(image) = ground.take() {
+                    camera.composite(&image, &mut out);
                 }
                 &mut out
             } else {
-                pending = true;
-                &mut ground
+                ground.get_or_insert_with(|| Target::new(gw, gh))
             };
             let raster = if layer.layer_type() == &LayerType::Raster {
                 r.raster_input(layer, &ctx).map(|(source, params)| (source, params, r.layer_blend(layer)))
@@ -161,8 +176,8 @@ impl PitchedRenderer {
             // No opaque prepass on the ground, so heatmaps never need replay.
             full.heatmaps.clear();
         }
-        if pending {
-            camera.composite(&mut ground, &mut out);
+        if let Some(image) = ground {
+            camera.composite(&image, &mut out);
         }
         out.finish_clip(false);
         Ok(out.px.into_flattened())
@@ -220,6 +235,78 @@ mod tests {
         let mut r = PitchedRenderer::new(&style.to_string(), view, angle).unwrap();
         assert!(r.needs().is_empty());
         r.render().unwrap()
+    }
+
+    #[test]
+    fn ground_rows_match_scalar_bilinear_over_partial_alpha_and_tails() {
+        use crate::render::raster::blend_pixel;
+        for pitch in [0.1, 32., 50., 60.] {
+            for w in [1, 4, 7, 79, 108] {
+                let camera = Camera::new([w, 41], pitch, 0.).unwrap();
+                let [gw, gh] = camera.focus.map(|v| (v * 2.) as usize);
+                let mut src = Target::new(gw, gh);
+                for (i, p) in src.px.iter_mut().enumerate() {
+                    let a = [0, 67, 128, 255, 255][i / 5 % 5];
+                    *p = [(i * 13) as u8 & a, (i * 31) as u8 & a, a / 2, a];
+                }
+                let bg = [25, 73, 19, 149];
+                let mut out = Target::cleared(w, 41, bg);
+                camera.composite(&src, &mut out);
+                for (y, row) in out.px.chunks_exact(w).enumerate() {
+                    let ([left, v], step) = camera.row(y as f64 + 0.5);
+                    for (x, &p) in row.iter().enumerate() {
+                        let u = left + (x as f64 + 0.5) * step;
+                        let expected = blend_pixel(bg, crate::reproject::sample(&src, u - 0.5, v - 0.5));
+                        assert_eq!(p, expected, "{pitch}° {w} at {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_roof_shapes_have_distinct_pitched_images() {
+        let mut style = town(vec![block(0., 40., "#aaccee")]);
+        style["layers"][0]["paint"]["fill-extrusion-roof-height"] = json!(12);
+        let mut images = Vec::new();
+        for shape in [
+            "flat",
+            "gabled",
+            "gambrel",
+            "saltbox",
+            "hipped",
+            "half_hipped",
+            "mansard",
+            "round",
+            "dome",
+            "skillion",
+            "pyramidal",
+        ] {
+            style["layers"][0]["layout"] = json!({"fill-extrusion-roof-shape":shape});
+            let pixels = render(&style, View { bearing: 23., ..view() }, 50.);
+            assert!(!images.contains(&pixels), "{shape}");
+            images.push(pixels);
+        }
+    }
+
+    #[test]
+    fn cropped_shadow_strips_match_uncropped_ones() {
+        let mut style =
+            town(vec![block(-140., 70., "#deb887"), block(-9., 42., "#ccddee"), block(85., 36., "#e8b2ac")]);
+        style["layers"][0]["paint"]["fill-extrusion-ambient-occlusion-ground-intensity"] = json!(0.6);
+        style["layers"][0]["paint"]["fill-extrusion-ambient-occlusion-ground-radius"] = json!(6);
+        style["layers"][0]["layout"] = json!({"fill-extrusion-roof-shape":"mansard"});
+        style["layers"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"id":"bg","type":"background","paint":{"background-color":"#fff"}}));
+        for (angle, bearing, sun) in [(10., 0., 30.), (45., 29., 163.), (60., -43., 220.)] {
+            style["light"] = json!({"anchor":"map","position":[1.5,sun,70.],"shadow-intensity":0.8});
+            let view = View { bearing, ..view() };
+            let mut reference = PitchedRenderer::new(&style.to_string(), view, angle).unwrap();
+            reference.inner.set_keep_buckets(true);
+            assert!(render(&style, view, angle) == reference.render().unwrap(), "{angle} {bearing} {sun}");
+        }
     }
 
     #[test]

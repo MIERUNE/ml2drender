@@ -22,7 +22,7 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 
 | Area | Severity | CPU path (`main`) | WebGPU path (#721 `d11ad10d`) | Risk |
 | --- | --- | --- | --- | --- |
-| `fill-extrusion` roofs, lighting, and properties | High | [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | `render/fill/extrusion.rs`, `lighting.rs`, `roof.rs` | Roof shapes, light parsing, and paint defaults diverge between orthographic CPU and pitched GPU views. |
+| `fill-extrusion` roofs, lighting, and properties | High | [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | `render/fill/extrusion.rs`, `lighting.rs`, `roof.rs` | Planar profiles, roof splitting and light parsing are shared. Curved surfaces and lighting still use different representations. |
 | Frame layer dispatch and hit wiring | Medium | [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) | `gpu.rs` (`build_gpu_frame`) | New layer types, compositing rules, or query hooks can be added to one loop and missed in the other. |
 | Paint thresholds, dash keys, and circle disk params | Medium | [`render/fill/paint.rs`](../../crates/core/src/render/fill/paint.rs), [`render/line/style.rs`](../../crates/core/src/render/line/style.rs), [`render/circle.rs`](../../crates/core/src/render/circle.rs) | `render/gpu.rs`, `render/line/gpu.rs`, `render/circle/gpu.rs` | Subtle visual mismatches on opacity cutoffs, integer-zoom dash keys, dash scaling, or circle stroke edges. |
 | Symbol pass iteration and quad walk | Low–Medium | [`symbol/draw.rs`](../../crates/core/src/symbol/draw.rs) | `symbol/draw/gpu.rs` | Drift in icon/text pass skipping, bucket chunking, `shader_size`, or SDF edge gamma. |
@@ -30,7 +30,9 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 
 ### 1. `fill-extrusion` roofs, lighting, and property evaluation
 
-Both renderers use cached `FillBucket` footprints and parse roof names with [`RoofShape`](../../crates/core/src/render/fill/buildings.rs). WebGPU retains the enum in its building styles, avoiding an owned string for every pitched roof. Its mesh builder preserves changes of pitch for gambrel, half-hipped and mansard roofs. The CPU renderer uses its gabled and hipped profiles for those styles.
+Both renderers use cached `FillBucket` footprints and parse roof names with [`RoofShape`](../../crates/core/src/render/fill/buildings.rs). [`render/roof.rs`](../../crates/core/src/render/roof.rs) gives both backends the normalized height and creases of skillion, gabled, saltbox, gambrel, hipped, half-hipped and mansard roofs. Both split triangles and wall edges at the creases. The CPU also uses the profile gradient for shading and the same height for casting shadows. This makes all eleven named shapes distinct in the [pitched snapshot test](../../crates/core/src/pitch.rs).
+
+The CPU now uses the WebGPU saltbox ridge offset and hip aspect limits. Default roof rise and inferred axis direction still depend on the backend. CPU pyramids and domes can follow radial wedges of an irregular footprint. WebGPU builds them over the footprint axes. The [CPU measurements](../measurements/cpu-pitch.md) cover ground sampling, shadow coverage and pitched roofs.
 
 A typical map runs one backend. Keep projected geometry, culling and invalidation local to that backend. For example, the CPU needs heights and normals for orthographic shading while WebGPU can retain wall instances across pans. Measure each path separately. The comparison demo is useful for checking style interpretation, but does not justify a second runtime cache.
 

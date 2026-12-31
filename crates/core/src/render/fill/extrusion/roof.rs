@@ -1,16 +1,14 @@
 //! Split footprint triangles along ridges and changes of pitch. Starting from
 //! the triangulated footprint preserves cutouts and concave boundaries.
 use super::{RoofShape, Vertex};
+use crate::render::roof::{Profile as Planar, edge_cuts, mix, side as dot, split};
 
 type Point = [f64; 2];
 
 #[derive(Clone, Copy)]
 enum Profile {
     Flat,
-    Skillion,
-    Gable(f64),
-    Gambrel,
-    Hip { aspect: f64, end: f64, mansard: bool },
+    Planar(Planar),
     Round,
     Dome { rectangular: bool },
 }
@@ -21,14 +19,6 @@ pub(super) struct Roof {
     rise: f64,
     axes: [Vertex; 2],
     cuts: Vec<Vertex>,
-}
-
-fn dot([a, b, c]: Vertex, [x, y]: Point) -> f64 {
-    a * x + b * y + c
-}
-
-fn lerp(a: Point, b: Point, t: f64) -> Point {
-    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
 impl Roof {
@@ -86,34 +76,6 @@ impl Roof {
             cuts.push(line);
         };
         let profile = match shape {
-            RoofShape::Skillion => Profile::Skillion,
-            RoofShape::Gabled | RoofShape::Saltbox => {
-                let ridge = if shape == RoofShape::Saltbox { -0.35 } else { 0. };
-                cut(1., 0., -ridge);
-                Profile::Gable(ridge)
-            }
-            RoofShape::Gambrel => {
-                for k in [-0.65, 0., 0.65] {
-                    cut(1., 0., k);
-                }
-                Profile::Gambrel
-            }
-            RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Pyramidal | RoofShape::Mansard => {
-                let aspect = if shape == RoofShape::Pyramidal { 1. } else { (half[1] / half[0]).clamp(1.2, 100.) };
-                let end = if shape == RoofShape::HalfHipped { 0.5 } else { 0. };
-                let mansard = shape == RoofShape::Mansard;
-                cut(1., 0., 0.);
-                for sign in [-1., 1.] {
-                    for side in [-1., 1.] {
-                        cut(sign, -aspect * side, aspect + end - 1.);
-                    }
-                    if mansard {
-                        cut(1., 0., sign * 0.65);
-                        cut(0., aspect, sign * (aspect - 0.35));
-                    }
-                }
-                Profile::Hip { aspect, end, mansard }
-            }
             RoofShape::Round | RoofShape::Dome => {
                 for i in 1..12 {
                     let x = (std::f64::consts::PI * i as f64 / 12.).cos();
@@ -136,6 +98,11 @@ impl Roof {
                 }
             }
             RoofShape::Flat => return flat(),
+            _ => {
+                let profile = Planar::new(shape, half[0], half[1]);
+                profile.creases(cut);
+                Profile::Planar(profile)
+            }
         };
         Self { profile, top, rise, axes, cuts }
     }
@@ -175,22 +142,9 @@ impl Roof {
 
     fn vertex(&self, p: Point) -> Vertex {
         let [u, v] = self.uv(p);
-        let broken = |r: f64| if r < 0.65 { 1. - 0.3 * r / 0.65 } else { 2. * (1. - r) };
         let h = match self.profile {
             Profile::Flat => 1.,
-            Profile::Skillion => (1. - u) * 0.5,
-            Profile::Gable(r) => {
-                if u < r {
-                    (1. + u) / (1. + r)
-                } else {
-                    (1. - u) / (1. - r)
-                }
-            }
-            Profile::Gambrel => broken(u.abs()),
-            Profile::Hip { aspect, end, mansard } => {
-                let r = u.abs().max(1. - aspect * (1. - v.abs()) - end);
-                if mansard { broken(r) } else { 1. - r }
-            }
+            Profile::Planar(profile) => profile.surface(u, v).0,
             Profile::Round => (1. - u * u).max(0.).sqrt(),
             Profile::Dome { rectangular: true } => ((1. - u * u) * (1. - v * v)).sqrt(),
             Profile::Dome { rectangular: false } => (1. - u * u - v * v).max(0.).sqrt(),
@@ -199,56 +153,24 @@ impl Roof {
     }
 
     pub(super) fn triangles(&self, tri: [Point; 3], mut emit: impl FnMut([Vertex; 3])) {
-        self.split(&tri, &self.cuts, &mut emit)
-    }
-
-    fn split(&self, polygon: &[Point], mut cuts: &[Vertex], emit: &mut impl FnMut([Vertex; 3])) {
-        while let Some((&plane, rest)) = cuts.split_first() {
-            cuts = rest;
-            if !polygon.iter().any(|&p| dot(plane, p) > 1e-9) || !polygon.iter().any(|&p| dot(plane, p) < -1e-9) {
-                continue;
+        split(&tri, &self.cuts, &mut |part| {
+            let first = self.vertex(part[0]);
+            let mut prev = self.vertex(part[1]);
+            for &p in &part[2..] {
+                let next = self.vertex(p);
+                emit([first, prev, next]);
+                prev = next;
             }
-            let (mut left, mut right) = (Vec::new(), Vec::new());
-            let mut prev = polygon[polygon.len() - 1];
-            let mut a = dot(plane, prev);
-            for &p in polygon {
-                let b = dot(plane, p);
-                if a * b < 0. {
-                    let q = lerp(prev, p, a / (a - b));
-                    left.push(q);
-                    right.push(q);
-                }
-                if b <= 0. {
-                    left.push(p);
-                }
-                if b >= 0. {
-                    right.push(p);
-                }
-                (prev, a) = (p, b);
-            }
-            self.split(&left, cuts, emit);
-            self.split(&right, cuts, emit);
-            return;
-        }
-        for edge in polygon[1..].windows(2) {
-            emit([polygon[0], edge[0], edge[1]].map(|p| self.vertex(p)));
-        }
+        });
     }
 
     // Split walls at exactly the roof's creases. Gable ends use the wall paint.
     pub(super) fn edge(&self, a: Point, b: Point, mut emit: impl FnMut(Vertex, Vertex)) {
         let mut ts = Vec::new();
-        for &plane in &self.cuts {
-            let (u, v) = (dot(plane, a), dot(plane, b));
-            if u * v < 0. {
-                ts.push(u / (u - v));
-            }
-        }
-        ts.sort_unstable_by(f64::total_cmp);
-        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
+        edge_cuts(&mut ts, &self.cuts, a, b, 1);
         let mut start = self.vertex(a);
         for t in ts {
-            let end = self.vertex(lerp(a, b, t));
+            let end = self.vertex(mix(a, b, t));
             emit(start, end);
             start = end;
         }

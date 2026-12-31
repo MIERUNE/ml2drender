@@ -380,6 +380,48 @@ pub(super) fn composite_normal<S: Simd>(
     }
 }
 
+/// Bilinear samples along one scanline of a pitched ground plane. The camera
+/// includes a texel of padding, so both taps are inside each source row.
+pub(crate) fn pitch_row<S: Simd>(
+    simd: S,
+    ground: &super::raster::Target,
+    dest: &mut [[[u8; 4]; 4]],
+    left: f64,
+    step: f64,
+    y: f64,
+) {
+    let j = y.floor() as usize;
+    let rows = &ground.px[j * ground.w..][..2 * ground.w];
+    let (top, bottom) = rows.split_at(ground.w);
+    let fy = f32x4::splat(simd, (y - j as f64) as f32);
+    let one = f32x4::splat(simd, 1.);
+    let scale = f32x4::splat(simd, 1. / 255.);
+    let mask = u32x4::splat(simd, 255);
+    for (group, dst) in dest.iter_mut().enumerate() {
+        // Keep the coordinate arithmetic in f64 to match reproject::sample.
+        let x = [0, 1, 2, 3].map(|lane| left + ((4 * group + lane) as f64 + 0.5) * step - 0.5);
+        let i = x.map(|v| v as usize);
+        let taps = |row: &[[u8; 4]], offset| u32x4::from_slice(simd, &i.map(|j| u32::from_le_bytes(row[j + offset])));
+        let (a, b, c, d) = (taps(top, 0), taps(top, 1), taps(bottom, 0), taps(bottom, 1));
+        if (a.simd_eq(b) & a.simd_eq(c) & a.simd_eq(d)).all_true() {
+            if (a >> 24).simd_eq(mask).all_true() {
+                *dst = a.to_array().map(u32::to_le_bytes);
+                continue;
+            }
+            if a.simd_eq(u32x4::splat(simd, 0)).all_true() {
+                continue;
+            }
+        }
+        let fx = f32x4::from_slice(simd, &[0, 1, 2, 3].map(|k| (x[k] - i[k] as f64) as f32));
+        let w = [(one - fx) * (one - fy) * scale, fx * (one - fy) * scale, (one - fx) * fy * scale, fx * fy * scale];
+        let rgba = [0, 8, 16, 24].map(|shift| {
+            let channel = |p: u32x4<S>| ((p >> shift) & mask).to_float::<f32x4<S>>();
+            channel(a) * w[0] + channel(b) * w[1] + channel(c) * w[2] + channel(d) * w[3]
+        });
+        blend(simd, dst, rgba, rgba[3].simd_gt(f32x4::splat(simd, 0.)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

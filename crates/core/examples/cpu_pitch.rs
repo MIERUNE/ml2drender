@@ -1,4 +1,7 @@
-//! Offline CPU snapshot. Pass pitch in degrees, then an output PNG path.
+//! Offline CPU snapshot. Pass pitch in degrees, then an output PNG path
+//! or --bench to time repeated renders and print the RGBA checksum.
+#[path = "support/time.rs"]
+mod time;
 use ml2drender::{PitchedRenderer, View, encode_png};
 use serde_json::json;
 
@@ -6,6 +9,18 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let pitch = args.next().map_or(50., |s| s.parse::<f64>().expect("pitch in degrees"));
     let path = args.next().unwrap_or_else(|| "cpu-pitch.png".into());
+    if path == "--bench" {
+        benchmark(pitch);
+        return;
+    }
+    let (style, view) = town();
+    let mut renderer = PitchedRenderer::new(&style.to_string(), view, pitch).unwrap();
+    assert!(renderer.needs().is_empty());
+    let rgba = renderer.render().unwrap();
+    std::fs::write(path, encode_png(&rgba, view.width, view.height).unwrap()).unwrap();
+}
+
+fn town() -> (serde_json::Value, View) {
     let mut houses = Vec::new();
     for j in -5..=6 {
         for i in -5..=5 {
@@ -41,8 +56,42 @@ fn main() {
         margin: 0,
         tiled: false,
     };
-    let mut renderer = PitchedRenderer::new(&style.to_string(), view, pitch).unwrap();
-    assert!(renderer.needs().is_empty());
-    let rgba = renderer.render().unwrap();
-    std::fs::write(path, encode_png(&rgba, view.width, view.height).unwrap()).unwrap();
+    (style, view)
+}
+
+// Time only the renderer. Keep the pixels observable and compare them between builds.
+fn benchmark(pitch: f64) {
+    for case in ["ground", "buildings", "shadows", "profiles"] {
+        let (mut style, view) = town();
+        match case {
+            "ground" => {
+                style["layers"].as_array_mut().unwrap().pop();
+            }
+            "buildings" => {
+                style["light"]["shadow-intensity"] = json!(0);
+                style["layers"][2]["paint"]["fill-extrusion-ambient-occlusion-ground-intensity"] = json!(0);
+            }
+            "profiles" => {
+                for (i, f) in
+                    style["sources"]["town"]["data"]["features"].as_array_mut().unwrap().iter_mut().enumerate()
+                {
+                    f["properties"]["roof"] = json!((["gambrel", "half_hipped", "mansard"][i % 3]));
+                }
+            }
+            _ => {}
+        }
+        let mut renderer = PitchedRenderer::new(&style.to_string(), view, pitch).unwrap();
+        assert!(renderer.needs().is_empty());
+        let reference = renderer.render().unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..21 {
+            let start = time::now();
+            let rgba = renderer.render().unwrap();
+            samples.push((time::now() - start) / 1000);
+            assert!(rgba == reference);
+        }
+        samples.sort_unstable();
+        let hash = reference.iter().fold(0u64, |h, &v| h.wrapping_mul(31).wrapping_add(u64::from(v)));
+        println!("{pitch} {case} {} us {hash:016x}", samples[samples.len() / 2]);
+    }
 }

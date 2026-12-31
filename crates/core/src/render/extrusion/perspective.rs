@@ -10,6 +10,7 @@ use crate::render::fill::Buildings;
 use crate::render::{EXTENT, dummy_tile};
 
 use super::field::{Field, Grid};
+use crate::render::roof::{edge_cuts, mix, side, split};
 
 type Point = [f64; 2];
 
@@ -32,84 +33,6 @@ pub(super) struct Roof {
     pub(super) eaves: f32,
     pub(super) rise: f32,
     pub(super) m_per_px: f64,
-}
-
-/// The value of `a * x + b * y + c`.
-fn side([a, b, c]: [f64; 3], [x, y]: Point) -> f64 {
-    a * x + b * y + c
-}
-
-fn mix(a: Point, b: Point, t: f64) -> Point {
-    [0, 1].map(|k| a[k] + (b[k] - a[k]) * t)
-}
-
-/// The corners of a convex polygon.
-#[derive(Clone, Copy)]
-struct Part {
-    points: [Point; MAX_CORNERS],
-    len: usize,
-}
-
-/// The creases of a roof run in up to four directions, and a part has at most two sides along each of
-/// them besides the three of the triangle.
-const MAX_CORNERS: usize = 16;
-
-impl Part {
-    fn new(points: &[Point]) -> Self {
-        let mut part = Self { points: [[0.; 2]; MAX_CORNERS], len: 0 };
-        points.iter().for_each(|&p| part.push(p));
-        part
-    }
-
-    fn push(&mut self, p: Point) {
-        if self.len < MAX_CORNERS {
-            self.points[self.len] = p;
-            self.len += 1;
-        }
-    }
-
-    fn all(&self) -> &[Point] {
-        &self.points[..self.len]
-    }
-}
-
-/// Emit the parts of a convex polygon between the lines.
-fn split(polygon: &[Point], mut lines: &[[f64; 3]], emit: &mut impl FnMut(&[Point])) {
-    while let Some((&line, rest)) = lines.split_first() {
-        lines = rest;
-        let (mut below, mut above) = (false, false);
-        for &p in polygon {
-            let d = side(line, p);
-            below |= d <= -1e-9;
-            above |= d >= 1e-9;
-        }
-        if !(below && above) {
-            continue;
-        }
-        let (mut left, mut right) = (Part::new(&[]), Part::new(&[]));
-        for (i, &p) in polygon.iter().enumerate() {
-            let d = side(line, p);
-            if d <= 0. {
-                left.push(p);
-            }
-            if d >= 0. {
-                right.push(p);
-            }
-            let q = polygon[(i + 1) % polygon.len()];
-            let e = side(line, q);
-            if d * e < 0. {
-                let cut = mix(p, q, d / (d - e));
-                left.push(cut);
-                right.push(cut);
-            }
-        }
-        split(left.all(), lines, emit);
-        split(right.all(), lines, emit);
-        return;
-    }
-    if polygon.len() > 2 {
-        emit(polygon);
-    }
 }
 
 /// The strips of a curved profile from its ridge to the eaves.
@@ -135,21 +58,10 @@ impl Roof {
         let bend = |i: usize| (std::f64::consts::FRAC_PI_2 * i as f64 / STRIPS as f64).sin();
         let mut out = Vec::new();
         match self.shape {
-            RoofShape::Flat | RoofShape::Skillion => {}
-            RoofShape::Gabled | RoofShape::Gambrel => out.push(line(1., 0., 0.)),
-            RoofShape::Saltbox => out.push(line(1., 0., 0.3 * half_u)),
+            RoofShape::Flat => {}
             RoofShape::Round => {
                 out.push(line(1., 0., 0.));
                 out.extend((1..STRIPS).flat_map(|i| [-1., 1.].map(|s| line(1., 0., s * bend(i) * half_u))));
-            }
-            RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Mansard => {
-                let along = half_v >= half_u;
-                let ridge = (half_v - half_u).abs();
-                let line = |long: f64, short: f64, c| if along { line(short, long, c) } else { line(long, short, c) };
-                out.push(line(0., 1., 0.));
-                for s in [-1., 1.] {
-                    out.extend([-1., 1.].map(|t| line(s, t, -ridge)));
-                }
             }
             RoofShape::Pyramidal | RoofShape::Dome if self.radial.is_none() => {
                 out.extend([-1., 1.].map(|s| line(1. / half_u, s / half_v, 0.)));
@@ -161,6 +73,8 @@ impl Roof {
                 }
             }
             RoofShape::Pyramidal | RoofShape::Dome => {}
+            shape => crate::render::roof::Profile::new(shape, half_u, half_v)
+                .creases(|a, b, c| out.push(line(a / half_u, b / half_v, c))),
         }
         out
     }
@@ -364,6 +278,7 @@ pub(super) fn draw(
     let m_per_px = meters_per_pixel(ctx);
     let (mut screen, mut placed) = (Vec::new(), None);
 
+    let mut cuts = Vec::new();
     buildings.visit(|i, building| {
         let tile = &tiles[i].tile;
         if placed.as_ref().is_none_or(|&(of, _)| of != i) {
@@ -586,18 +501,9 @@ pub(super) fn draw(
                         continue;
                     };
                     // The wall ends at the roof, which can bend above it.
-                    let mut cuts: Vec<f64> = creases
-                        .iter()
-                        .filter_map(|&line| {
-                            let (d, e) = (side(line, a), side(line, b));
-                            (d * e < 0.).then(|| d / (d - e))
-                        })
-                        .collect();
-                    // Around a courtyard, a radial roof can bend anywhere.
-                    if roof.radial.is_some() && k != 0 {
-                        cuts.extend((1..STRIPS).map(|i| i as f64 / STRIPS as f64));
-                    }
-                    cuts.sort_unstable_by(f64::total_cmp);
+                    // Around a courtyard a radial roof can bend anywhere.
+                    let strips = if roof.radial.is_some() && k != 0 { STRIPS } else { 1 };
+                    edge_cuts(&mut cuts, &creases, a, b, strips);
                     let rim = |p: Point| {
                         // The distance to a radial roof can miss 1 at the edge by its rounding.
                         let z = if roof.radial.is_some() && k == 0 { roof.eaves } else { roof.at(p).0 };
@@ -605,7 +511,7 @@ pub(super) fn draw(
                         [z, (z - base_px) / (height_px - base_px)]
                     };
                     let (mut p, mut start) = (a, rim(a));
-                    for q in cuts.into_iter().map(|t| mix(a, b, t)).chain([b]) {
+                    for q in cuts.iter().map(|&t| mix(a, b, t)).chain([b]) {
                         let end = rim(q);
                         if start[1] > 0. || end[1] > 0. {
                             panel(p, q, [start, end]);

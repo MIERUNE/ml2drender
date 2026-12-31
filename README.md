@@ -1029,6 +1029,8 @@ ground image at the center zoom. At 60° this image takes about 11 times the out
 area. The renderer rejects a ground buffer larger than 64 MiB. Faraway details can
 alias and labels and circles tilt with the ground regardless of pitch alignment.
 Terrain, interactive sessions and host bindings are outside this experiment.
+The [CPU pitch benchmark](docs/measurements/cpu-pitch.md) compares ground sampling,
+buildings and shadows at 50° and 60°.
 
 ### Editing layers in Rust
 

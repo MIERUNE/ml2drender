@@ -619,9 +619,6 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
             let partial = target.clip != [0, 0, target.w, target.h];
             field::field(layer, ctx, tiles, &buildings, &light, &ao, m_per_px, partial, |height| {
-                if let Some(camera) = &ctx.transform.pitch {
-                    return [[0.; 2], camera.focus.map(|c| c * 2.)];
-                }
                 let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
                 [[cx0 as f64 - l, cy0 as f64 - t], [cx1 as f64 + r, cy1 as f64 + b]]
             })
@@ -1428,7 +1425,9 @@ fn rasterize_roof(
     let rise = shape.height - shape.eaves;
     let frame = shape.frame;
     let track_ao = !ao_emitter.is_empty() && ao_strength > 0.0;
-    let in_window = shape.bbox[2] > origin_x + window.x0 as f64
+    let in_window = window.x0 < window.x1
+        && window.y0 < window.y1
+        && shape.bbox[2] > origin_x + window.x0 as f64
         && shape.bbox[0] < origin_x + window.x1 as f64
         && shape.bbox[3] > origin_y + window.y0 as f64
         && shape.bbox[1] < origin_y + window.y1 as f64;
@@ -1440,15 +1439,30 @@ fn rasterize_roof(
         let mut run = |y: usize, left: usize, right: usize| {
             let (x0, x1) = (bw - right, bw - left);
             let row = y * bw;
-            let ao_y = track_ao && (ao_win.y0..ao_win.y1).contains(&y);
-            for x in x0..x1 {
-                let idx = row + x;
-                if ao_y && (ao_win.x0..ao_win.x1).contains(&x) {
-                    let ai = ao_win.index(x, y);
-                    if ao_strength > ao_emitter[ai] {
-                        ao_emitter[ai] = ao_strength;
+            // The AO footprint is independent of the roof profile. Contiguous
+            // max updates let the compiler vectorize both constant spans.
+            if track_ao && (ao_win.y0..ao_win.y1).contains(&y) {
+                let left = x0.max(ao_win.x0);
+                let right = x1.min(ao_win.x1);
+                if left < right {
+                    let first = ao_win.index(left, y);
+                    for value in &mut ao_emitter[first..first + right - left] {
+                        if ao_strength > *value {
+                            *value = ao_strength;
+                        }
                     }
                 }
+            }
+            if flat && columns.is_none() {
+                for value in &mut height_buf[row + x0..row + x1] {
+                    if shape.height >= *value {
+                        *value = shape.height;
+                    }
+                }
+                return;
+            }
+            for x in x0..x1 {
+                let idx = row + x;
                 let z = if flat {
                     shape.height
                 } else {
@@ -1919,6 +1933,9 @@ fn rasterize_roof_scalar(
     }
 }
 
+// The shadow field needs only heights. Inlining removes the gradient and
+// normal normalization there, while the color pass consumes both results.
+#[inline]
 fn eval_pitched_roof(
     shape: RoofShape,
     frame: RoofFrame,
@@ -1934,34 +1951,22 @@ fn eval_pitched_roof(
     let dv = rx * frame.v[0] + ry * frame.v[1];
 
     match shape {
-        RoofShape::Skillion => {
-            // Linearly descends along +u from -half_u (height) to +half_u (eaves).
-            let t = ((du + frame.half_u) / (2.0 * frame.half_u)).clamp(0.0, 1.0) as f32;
-            let z = eaves + rise * (1.0 - t);
-            let slope = rise / (2.0 * frame.half_u * m_per_px) as f32;
-            let n = normalize3([frame.u[0] as f32 * slope, frame.u[1] as f32 * slope, 1.0]);
-            (z, n)
-        }
-        // Orthographic shading approximates the extra changes in pitch.
-        RoofShape::Gabled | RoofShape::Gambrel => {
-            // Ridge runs along `v` at `du = 0`; descends symmetrically along `+/- u`.
-            let t = (du.abs() / frame.half_u).clamp(0.0, 1.0) as f32;
-            let z = eaves + rise * (1.0 - t);
-            let sign = if du >= 0.0 { 1.0f32 } else { -1.0 };
-            let slope = rise / (frame.half_u * m_per_px) as f32;
-            let n = normalize3([frame.u[0] as f32 * sign * slope, frame.u[1] as f32 * sign * slope, 1.0]);
-            (z, n)
-        }
-        RoofShape::Saltbox => {
-            // Asymmetric ridge offset toward -u (`ridge_u = -0.3 * half_u`): short steep side, long gentle side.
-            let ridge_u = -0.3 * frame.half_u;
-            let (span, sign) =
-                if du >= ridge_u { (frame.half_u - ridge_u, 1.0f32) } else { (frame.half_u + ridge_u, -1.0) };
-            let t = ((du - ridge_u).abs() / span.max(1e-3)).clamp(0.0, 1.0) as f32;
-            let z = eaves + rise * (1.0 - t);
-            let slope = rise / (span.max(1e-3) * m_per_px) as f32;
-            let n = normalize3([frame.u[0] as f32 * sign * slope, frame.u[1] as f32 * sign * slope, 1.0]);
-            (z, n)
+        RoofShape::Skillion
+        | RoofShape::Gabled
+        | RoofShape::Gambrel
+        | RoofShape::Saltbox
+        | RoofShape::Hipped
+        | RoofShape::HalfHipped
+        | RoofShape::Mansard => {
+            let profile = super::roof::Profile::new(shape, frame.half_u, frame.half_v);
+            let u = (du / frame.half_u).clamp(-1., 1.);
+            let v = (dv / frame.half_v).clamp(-1., 1.);
+            let (height, [su, sv]) = profile.surface(u, v);
+            let slope = f64::from(rise) / m_per_px;
+            let x = su * slope / frame.half_u;
+            let y = sv * slope / frame.half_v;
+            let [nx, ny] = [0, 1].map(|k| (x * frame.u[k] + y * frame.v[k]) as f32);
+            (eaves + rise * height as f32, normalize3([nx, ny, 1.]))
         }
         RoofShape::Round => {
             // Barrel vault arched across `u`, running along ridge `v`.
@@ -1970,28 +1975,6 @@ fn eval_pitched_roof(
             let z = eaves + rise * h_frac;
             let dz_du_m = -(nu as f32 * rise) / ((frame.half_u * m_per_px) as f32 * h_frac.max(0.18));
             let n = normalize3([-frame.u[0] as f32 * dz_du_m, -frame.u[1] as f32 * dz_du_m, 1.0]);
-            (z, n)
-        }
-        RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Mansard => {
-            // Ridge along longer axis; slopes down on all 4 sides at equal pitch.
-            let (long_d, long_h, short_d, short_h, long_axis, short_axis) = if frame.half_v >= frame.half_u {
-                (dv, frame.half_v, du, frame.half_u, frame.v, frame.u)
-            } else {
-                (du, frame.half_u, dv, frame.half_v, frame.u, frame.v)
-            };
-            let ridge_half = (long_h - short_h).max(0.0);
-            let end_dist = (long_d.abs() - ridge_half).max(0.0);
-            let side_dist = short_d.abs();
-            let d = end_dist.max(side_dist);
-            let t = (d / short_h).clamp(0.0, 1.0) as f32;
-            let z = eaves + rise * (1.0 - t);
-            let slope = rise / (short_h * m_per_px) as f32;
-            let (axis, sign) = if end_dist > side_dist {
-                (long_axis, if long_d >= 0.0 { 1.0f32 } else { -1.0 })
-            } else {
-                (short_axis, if short_d >= 0.0 { 1.0f32 } else { -1.0 })
-            };
-            let n = normalize3([axis[0] as f32 * sign * slope, axis[1] as f32 * sign * slope, 1.0]);
             (z, n)
         }
         RoofShape::Pyramidal => {
