@@ -7,7 +7,7 @@ title: Open design issues
 
 | Topic | Open question | Next check |
 | --- | --- | --- |
-| [Rendering backends](rendering-backends.md) | Which drawing operations can the CPU, terminal and a possible WebGPU renderer share? | Try solid fills without a framebuffer, then draw the same geometry with WebGPU. |
+| [Rendering backends](rendering-backends.md) | Which drawing operations can the CPU, terminal and WebGPU renderers share? | Run the [WebGPU prototype](../../examples/webgpu-prototype/README.md)'s commands in a native host before opening the interface. |
 | [Interactive map roadmap](interactive-map-roadmap.md) | Which workflows can each binding support today? | Check implementation limits and evidence for the target workflow. |
 | [MapRenderer slimming](map-renderer-slimming.md) | What has to move before edits and continuous frames leave `MapRenderer` in 2.0? | List the remaining users in the demo, tests and benchmarks. |
 | [Draft session contract](interactive-map-api.md) | Which guarantees can framework adapters rely on? | Compare submission, presentation and query behavior with [MapSession results](../measurements/map-session/README.md). |
