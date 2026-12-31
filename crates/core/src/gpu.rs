@@ -1235,6 +1235,7 @@ impl Renderer {
                                 "ambient": [ambient[0], ambient[1], ambient[2], wall[0]],
                                 "direct": [direct[0], direct[1], direct[2], wall[1]],
                                 "gradient": wall[2],
+                                "explicitAmbient": scene_light().explicit_ambient,
                             });
                         }
                     }

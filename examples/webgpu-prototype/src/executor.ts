@@ -47,7 +47,7 @@ interface Header {
     shadow?: number;
     ao?: [number, number];
     perspective?: [number, number, number, number];
-    light?: { dir: [number, number, number, number]; ambient: [number, number, number, number]; direct: [number, number, number, number]; gradient: number };
+    light?: { dir: [number, number, number, number]; ambient: [number, number, number, number]; direct: [number, number, number, number]; gradient: number; explicitAmbient: boolean };
     /** View-relative Mercator origin and sample offsets in device pixels. */
     grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
     /** The cosine and the sine of the angle by which the tile is turned. */
@@ -261,7 +261,7 @@ struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
   groundMix: f32, terrain: f32, focus: f32, scale: f32,
   origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f,
-  lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f,
+  lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f, shadowRay: vec4f,
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
 struct Surface {
@@ -317,12 +317,14 @@ const SHADE_SURFACE = `
 `;
 const PLANE = TERRAIN + SHADE_SURFACE;
 const BUILDING = SURFACE + `
+@group(1) @binding(0) var casterHeight: texture_2d<f32>;
 struct BuildingOut {
   @builtin(position) pos: vec4f,
   @location(0) @interpolate(linear) tiledColor: vec4f,
   @location(1) @interpolate(flat) baseColor: vec4f,
   @location(2) @interpolate(flat) flatInfo: vec4f,
   @location(3) @interpolate(perspective) vary: vec4f,
+  @location(4) receiver: vec3f,
 }
 fn unpackS10(bits: u32) -> f32 { return (f32(bits & 1023u) - 511.0) / 511.0; }
 fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(xy, xy)))); }
@@ -342,8 +344,20 @@ fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(x
   }
   let p = bitcast<vec3f>(v.xyz);
   let surf = projectSurface(p, v.w);
+  var receiver = vec3f(0.);
+  if (view.shadowRay.z > 0.) {
+    // Use the same map plane as the ground mask, before perspective.
+    var xy = p.xy;
+    var h = (1. - p.z) * 100000.; // inverse of the orthographic tile depth
+    if (view.wallParams.z != 0.) {
+      let r = view.rotation;
+      xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw + view.size * 0.5;
+      h = p.z;
+    }
+    receiver = vec3f(xy + h * view.shadowRay.xy, h);
+  }
   if (view.wallParams.z == 0.0) {
-    return BuildingOut(surf.pos, surf.color, vec4f(0.0), vec4f(0.0), vec4f(0.0));
+    return BuildingOut(surf.pos, surf.color, vec4f(0.0), vec4f(0.0), vec4f(0.0), receiver);
   }
   let baseColor = unpack4x8unorm(a.w);
   if (isWall) {
@@ -352,12 +366,12 @@ fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(x
     let wn = select(vec2f(0.0, 1.0), vec2f(d.y, -d.x) / len, len > 0.0);
     let above = p.z - bitcast<f32>(a.z);
     let wallH = bitcast<f32>(b.w);
-    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(wn, 0.0, 2.0), vec4f(above, wallH, 0.0, 0.0));
+    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(wn, 0.0, 2.0), vec4f(above, wallH, 0.0, 0.0), receiver);
   }
   let curved = (c.w >> 30u) != 0u;
   let n0 = unpackNormal(vec2f(unpackS10(b.w), unpackS10(b.w >> 10u)));
   if (!curved) {
-    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(n0, 0.0), vec4f(0.0));
+    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(n0, 0.0), vec4f(0.0), receiver);
   }
   var vn = n0;
   if (i == 1u) {
@@ -365,10 +379,18 @@ fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(x
   } else if (i >= 2u) {
     vn = unpackNormal(vec2f(unpackS10(c.w >> 8u), unpackS10(c.w >> 18u)));
   }
-  return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(0.0, 0.0, 0.0, 1.0), vec4f(vn, 0.0));
+  return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(0.0, 0.0, 0.0, 1.0), vec4f(vn, 0.0), receiver);
 }
 @fragment fn fs(in: BuildingOut) -> @location(0) vec4f {
-  if (view.wallParams.z == 0.0) { return in.tiledColor; }
+  var sun = 1.;
+  let p = in.receiver;
+  if (view.shadowRay.z > 0. && all(p.xy >= vec2f(0.)) && all(p.xy < view.size)) {
+    let h = textureLoad(casterHeight, vec2i(p.xy), 0).r;
+    // Allow for half-float height quantization and a texel of slope.
+    let bias = max(0.01, abs(p.z) * 0.001) + view.shadowRay.w * (1. - in.flatInfo.z);
+    if (h > p.z + bias) { sun -= view.shadowRay.z; }
+  }
+  if (view.wallParams.z == 0.0) { return vec4f(in.tiledColor.rgb * sun, in.tiledColor.a); }
   let kind = in.flatInfo.w;
   var n = in.flatInfo.xyz;
   var ao = 0.0;
@@ -385,20 +407,16 @@ fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(x
       ao = view.lightAmbient.w * max(1.0 - above / view.lightDirect.w, 0.0);
     }
   }
-  let cosVal = max(dot(n, view.lightDir.xyz), 0.0);
-  var lit: vec3f;
-  if (view.lightDir.w > 0.0) {
-    // GL JS default white light, including the CPU color lift before opacity.
-    let luminance = dot(in.baseColor.rgb, vec3f(0.2126, 0.7152, 0.0722));
-    let low = view.lightAmbient.x;
-    let peak = max(2.0 - luminance - low, 1.0);
-    let facing = min(cosVal * view.lightDir.w, 1.0);
-    lit = (in.baseColor.rgb + vec3f(0.03)) * (low * (1.0 - ao) + (peak - low) * facing);
-  } else {
-    let factor = clamp((1.0 - ao) * view.lightAmbient.xyz + view.lightDirect.xyz * cosVal, vec3f(0.0), vec3f(1.0));
-    lit = in.baseColor.rgb * factor;
-  }
-  let rgb = clamp(lit * grad, vec3f(0.0), vec3f(1.0)) * in.baseColor.a;
+  // Match CPU surface shading. AO dims the ambient contribution and a
+  // shadow attenuates only the direct component, after clamping incidence.
+  let intensity = view.lightDir.w;
+  let facing = clamp(dot(n, view.lightDir.xyz), 0., 1.);
+  let luminance = dot(in.baseColor.rgb, vec3f(0.2126, 0.7152, 0.0722));
+  let peak = max(1. - luminance + intensity, 1.);
+  let direct = (peak - (1. - intensity)) * facing * sun;
+  let light = view.lightAmbient.xyz * (1. - ao) + view.lightDirect.xyz * direct;
+  let minimum = select(0.3 * (vec3f(1.) - view.lightDirect.xyz), vec3f(0.), view.wallParams.x > 0.);
+  let rgb = clamp((in.baseColor.rgb + vec3f(0.03)) * light * grad, minimum, vec3f(1.)) * in.baseColor.a;
   return vec4f(rgb, in.baseColor.a);
 }
 `;
@@ -683,6 +701,9 @@ export class Executor {
     this.#nearestSampler = device.createSampler({ minFilter: 'nearest', magFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.#linearSampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.#noDarkness = device.createTexture({ size: [1, 1], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
+    const shadowLayout = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+    ] });
     const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { mode = 'shade', count = 1, textured = false, sheet = 0, stencilMask = 0xff } = {}) => {
       const module = device.createShaderModule({ code });
       const readOnly = { type: 'read-only-storage' as const };
@@ -697,6 +718,7 @@ export class Executor {
       ] }));
       if (storages) groups.push(layout(...storage));
       if (sheet) groups.push(layout(...Array.from({ length: sheet }, () => readOnly)));
+      if (code === BUILDING) groups.push(shadowLayout);
       if (code === DRAPE) groups.push(device.createBindGroupLayout({ entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
@@ -974,8 +996,25 @@ export class Executor {
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : spanShift ? [...spanShift, 0, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
+    // For flat Mercator views every tile has the same shadow offset in
+    // device pixels per meter. Terrain uses different foundation elevations.
+    const effectIndex = draws.findIndex(d => d.kind === 'effects');
+    let effectEnd = effectIndex;
+    while (draws[effectEnd]?.kind === 'effects') effectEnd++;
+    const caster = effectIndex < 0 ? undefined : draws.slice(effectIndex, effectEnd)
+      .find(d => d.shadow && d.pieces[0]![1] > 2 * (d.contacts ?? 0));
+    let ray: number[] | undefined;
+    if (caster && !draws.some(d => d.grid)) {
+      const [x, y] = caster.sun!;
+      const [c, s] = caster.rotation!;
+      ray = [x * c - y * s, x * s + y * c, caster.shadow!, 0];
+    }
     const whole = this.#viewWords;
     draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun, light }, i) => {
+      if (kind === 'extrusion' && ray) {
+        data.set(ray, i * 64 + 44);
+        if (heights) data[i * 64 + 47] = 1 / heights[1];
+      }
       if (ao) data.set([shadow!, ...ao, 0, ...sun!], i * 64 + 12);
       if (perspective && rotation) {
         data.set(heights!, i * 64 + 14); // SurfaceView.focus and scale
@@ -984,7 +1023,7 @@ export class Executor {
           data.set(light.dir, i * 64 + 28);
           data.set(light.ambient, i * 64 + 32);
           data.set(light.direct, i * 64 + 36);
-          data.set([0, light.gradient, 1, 0], i * 64 + 40);
+          data.set([+light.explicitAmbient, light.gradient, 1, 0], i * 64 + 40);
         }
       }
       if (!turn) return;
@@ -1040,9 +1079,6 @@ export class Executor {
     }
     // The layers have independent contact radii and intensities, but
     // all contribute to one max mask, composited once before the buildings.
-    const effectIndex = draws.findIndex(d => d.kind === 'effects');
-    let effectEnd = effectIndex;
-    while (draws[effectEnd]?.kind === 'effects') effectEnd++;
     if (effectIndex < 0) this.#effects?.release();
     const effectLayers = () => draws.slice(effectIndex, effectEnd).map((d, i) => ({
       offset: (effectIndex + i) * 256, vertices: this.#meshes.get(d.mesh)!.buffers.vertex!,
@@ -1052,7 +1088,7 @@ export class Executor {
     const darken = (view: GPUTextureView) => {
       if (effectIndex < 0) return;
       this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
-      this.#effects.draw(encoder, view, width, height, views.bind, effectLayers());
+      this.#effects.draw(encoder, view, width, height, views.bind, effectLayers(), !!ray);
     };
     const flat = (pass: GPURenderPassEncoder, i: number) => {
       const { mesh: id, kind, mark, pieces, label, sheet, picture, owner, clip: [x0, y0, x1, y1] } = draws[i]!;
@@ -1146,7 +1182,7 @@ export class Executor {
       let darknessView = this.#noDarkness;
       if (effectIndex >= 0) {
         this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
-        darknessView = this.#effects.renderMask(encoder, width, height, views.bind, effectLayers());
+        darknessView = this.#effects.renderMask(encoder, width, height, views.bind, effectLayers(), !!ray);
       }
       if (!this.#ground) {
         const pipeline = this.#terrainPipeline(samples, draws.some(d => !!d.grid) ? 'opaque' : 'shade', true);
@@ -1202,6 +1238,7 @@ export class Executor {
     };
     let pass: GPURenderPassEncoder | undefined;
     let hasDepth = false, haveRoofs = false, painted = false;
+    let shadowBind: GPUBindGroup | undefined;
     for (let i = next(0); i < draws.length;) {
       if (!surface(i)) {
         pass ??= begin(painted ? 'load' : 'clear');
@@ -1224,6 +1261,8 @@ export class Executor {
       pass = undefined;
       const aa = samples === 4 ? this.#msaa ??= new SceneMSAA(this.#device, width, height) : undefined;
       const [depth, color] = this.#building[samples] ??= this.#buildingPipelines(samples);
+      shadowBind ??= this.#device.createBindGroup({ layout: color!.getBindGroupLayout(1),
+        entries: [{ binding: 0, resource: this.#effects?.heights ?? this.#noDarkness }] });
       // Merge consecutive terrain and extrusion draws into a single render pass
       // so 4x MSAA color and depth stay on-chip in TBDR tile memory.
       let runEnd = i;
@@ -1274,6 +1313,7 @@ export class Executor {
           scene.setPipeline(terrain ? this.#terrainPipeline(samples, 'depth', false) : depth);
           if (terrain) draw(i);
           else {
+            scene.setBindGroup(1, shadowBind);
             // All layers share depth, including those above a 2D overlay.
             draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j); });
             haveRoofs = true;
@@ -1286,6 +1326,7 @@ export class Executor {
           if (this.#ground) scene.setBindGroup(1, this.#ground.bind);
         } else {
           scene.setPipeline(color);
+          scene.setBindGroup(1, shadowBind);
           scene.setStencilReference(2);
         }
         for (; i < end; i = next(i + 1)) draw(i);

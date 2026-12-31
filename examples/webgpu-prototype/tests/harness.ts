@@ -896,6 +896,41 @@ const tests = {
     return frames;
   },
 
+  async roofShadows() {
+    const block = (id: number, left: number, right: number, h: number) => ({
+      type: 'Feature', id, properties: { h }, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(left, 120), toLngLat(right, 120), toLngLat(right, 200),
+        toLngLat(left, 200), toLngLat(left, 120),
+      ]] },
+    });
+    const core = new Core(wasm, { version: 8, state: { darkness: { default: 0 } },
+      light: { position: [1, 270, 45], 'shadow-intensity': ['global-state', 'darkness'],
+        intensity: 0.7, 'ambient-intensity': 0.3 },
+      sources: { s: { type: 'geojson', data: { type: 'FeatureCollection',
+        features: [block(1, 90, 150, 1000), block(2, 160, 242, 100)] } } },
+      layers: [{ type: 'fill-extrusion', id: 'b', source: 's', paint: {
+        'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-color': '#eeeeee',
+      } }],
+    }, view());
+    const executor = await gpu();
+    const out = [];
+    for (const [darkness, height] of [[0], [1], [1], [1, 100], [1, 1000], [0]] as const) {
+      executor.change(core, () => {
+        core.setGlobalState({ darkness });
+        if (height) core.edit([{ type: 'update-geojson', id: 's', upsert: [block(1, 90, 150, height)], remove: [] }]);
+      });
+      const rgba = await executor.pixels();
+      const cpu = core.render();
+      const colors = (bytes: Uint8Array | Uint8ClampedArray) =>
+        [120, 175, 226].map(x => bytes[(160 * 512 + x) * 4]!);
+      out.push({ gpu: colors(rgba), cpu: colors(cpu.bytes), hits: executor.hits(175, 160) });
+      cpu.hits.free();
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
   async roofStyles() {
     // One block inside one tile. At z12 near the equator, 19.1 m is about a pixel.
     // A square has a zero-length hip ridge, identical to a pyramid.
@@ -999,7 +1034,7 @@ const tests = {
         'fill-extrusion-ambient-occlusion-wall-radius': 20,
         'fill-extrusion-ambient-occlusion-wall-intensity': id === 'high' ? 0.6 : 0 },
     });
-    // Use white ambient light so the center tests one blend of pure red over white.
+    // Use white ambient light to isolate one blend of the lit red roof over white.
     const core = new Core(wasm, { version: 8, light: { intensity: 0 }, sources: { s: { type: 'geojson', data } }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': '#000' } },
       { id: 'land', type: 'fill', source: 's', filter: ['==', ['id'], 2], paint: { 'fill-color': '#fff' } },

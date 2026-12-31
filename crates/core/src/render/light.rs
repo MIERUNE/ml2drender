@@ -20,8 +20,6 @@ pub(super) fn position(value: Option<&Value>) -> [f64; 3] {
 /// Parsed `light` root properties shared by CPU orthographic and WebGPU extrusion shading.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SceneLight {
-    #[cfg(feature = "gpu-prototype")]
-    pub(super) is_default: bool,
     pub(super) anchor_map: bool,
     pub(super) radius: f64,
     pub(super) azimuth_deg: f64,
@@ -52,8 +50,6 @@ impl SceneLight {
             .then(|| eval_prop(Light::AmbientIntensity).map(|v| num(&v).clamp(0.0, 1.0) as f32))
             .flatten();
         Self {
-            #[cfg(feature = "gpu-prototype")]
-            is_default: light.is_none(),
             anchor_map,
             radius,
             azimuth_deg,
@@ -64,6 +60,14 @@ impl SceneLight {
             explicit_ambient_color,
             explicit_ambient_intensity,
         }
+    }
+
+    /// Either ambient property switches on independent sky lighting.
+    pub(super) fn ambient(&self) -> Option<[f32; 3]> {
+        (self.explicit_ambient_color.is_some() || self.explicit_ambient_intensity.is_some()).then(|| {
+            let intensity = self.explicit_ambient_intensity.unwrap_or(1. - self.intensity);
+            self.explicit_ambient_color.unwrap_or([1.; 3]).map(|c| c * intensity)
+        })
     }
 
     /// Light azimuth in screen space (radians clockwise from top of viewport).

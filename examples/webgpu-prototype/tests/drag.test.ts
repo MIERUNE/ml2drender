@@ -302,6 +302,27 @@ test('two layers share one ground mask with independent AO strengths and radii',
   assert.deepEqual(both, [short![0], long![1]]);
 });
 
+test('a taller building shadows a lower roof without shadowing itself or changing hits', async t => {
+  const frames = await run('roofShadows');
+  t.diagnostic(JSON.stringify(frames));
+  assert.deepEqual(frames[0], frames[5]);
+  assert.deepEqual(frames[1], frames[2]);
+  // Lowering the caster to the same height clears the shadow, even though
+  // the ground mask still contains a shadow and the receiver did not move.
+  assert.deepEqual(frames[0], frames[3]);
+  assert.deepEqual(frames[1], frames[4]);
+  for (const frame of frames) {
+    assert.deepEqual(frame.hits, [2]);
+    frame.gpu.forEach((v, i) => assert.ok(Math.abs(v - frame.cpu[i]!) <= 1));
+  }
+  for (const key of ['cpu', 'gpu'] as const) {
+    const before = frames[0]![key], after = frames[1]![key];
+    assert.equal(after[0], before[0]);
+    assert.ok(after[1]! < before[1]! - 50);
+    assert.equal(after[2], before[2]);
+  }
+});
+
 test('roof styles, rounding, wall AO and ground shadows survive edits', async t => {
   const frames = await run('roofStyles');
   for (const f of frames) t.diagnostic(JSON.stringify(f));
@@ -314,7 +335,7 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   assert.ok(at('eastLight').west < 200);
   assert.equal(at('eastLight').far, 255);
   assert.equal(at('ambient').far, 255);
-  assert.deepEqual(at('ambient').rise, [215, 215]);
+  assert.deepEqual(at('ambient').rise, [223, 223]);
   assert.deepEqual(at('tinted').rise, [0, 0]);
   assert.ok(at('shadow').far < 200);
   assert.deepEqual(at('shadow').east, []);
@@ -370,7 +391,8 @@ test('4x MSAA smooths the silhouette without double blending or changing hits', 
     assert.equal(on!.ground, off!.ground);
     assert.ok(on!.partial > off!.partial + 100);
     assert.deepEqual(on!.color, off!.color);
-    assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 127) <= 1 && Math.abs(on!.color[2]! - 127) <= 1);
+    // White ambient light adds 0.03 to red's two empty channels before blending.
+    assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 131) <= 1 && Math.abs(on!.color[2]! - 131) <= 1);
   }
 });
 

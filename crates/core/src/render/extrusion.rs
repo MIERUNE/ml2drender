@@ -66,15 +66,7 @@ impl LightParams {
         let (sa, ca) = alpha.sin_cos();
         let (sp, cp) = polar.sin_cos();
 
-        // Either ambient property enables separate ambient and direct lighting.
-        let explicit_ambient = if parsed.explicit_ambient_color.is_some() || parsed.explicit_ambient_intensity.is_some()
-        {
-            let ac = parsed.explicit_ambient_color.unwrap_or([1.0, 1.0, 1.0]);
-            let ai = parsed.explicit_ambient_intensity.unwrap_or(1.0 - intensity);
-            Some([ac[0] * ai, ac[1] * ai, ac[2] * ai])
-        } else {
-            None
-        };
+        let explicit_ambient = parsed.ambient();
 
         // Separate horizontal ground irradiance into ambient (occluded by Ground AO) and direct
         // sunlight (occluded by directional shadow):
