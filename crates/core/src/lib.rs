@@ -638,6 +638,7 @@ pub struct Renderer {
     /// The collision grid of the last placement, cleared and reused by the next.
     collision: std::cell::RefCell<Option<symbol::placement::CollisionIndex>>,
     last_placement: std::cell::RefCell<Option<render_passes::LastPlacement>>,
+    #[cfg(feature = "cpu-extrusion")]
     shadow_strips: std::cell::RefCell<render::extrusion::Kept>,
     /// Tile URLs returned by `needs()` and not yet provided, with their source, tile and density.
     /// `provide` matches against these, so a view change in between does not lose them.
@@ -825,6 +826,7 @@ impl Renderer {
             glyph_preview: false,
             collision: Default::default(),
             last_placement: Default::default(),
+            #[cfg(feature = "cpu-extrusion")]
             shadow_strips: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
@@ -1352,7 +1354,10 @@ impl Renderer {
         self.invalidate_frame();
         self.keep_buckets = keep;
         *self.last_placement.get_mut() = None;
-        *self.shadow_strips.get_mut() = Default::default();
+        #[cfg(feature = "cpu-extrusion")]
+        {
+            *self.shadow_strips.get_mut() = Default::default();
+        }
         self.glyphs.store.set_keep_files(keep);
         if keep {
             self.output_space.disarm();
@@ -1421,7 +1426,10 @@ impl Renderer {
         self.invalidate_frame();
         self.output_space.reset(!self.keep_buckets);
         *self.last_placement.get_mut() = None;
-        *self.shadow_strips.get_mut() = Default::default();
+        #[cfg(feature = "cpu-extrusion")]
+        {
+            *self.shadow_strips.get_mut() = Default::default();
+        }
         self.raster_fades = None;
         self.requested.get_mut().clear();
         self.glyphs.clear_requests();
@@ -1541,8 +1549,7 @@ impl Renderer {
             let Some(id) = layer.source() else { continue };
             let Some(html) = self.sources.get(id).and_then(|s| s.attribution.as_deref()) else { continue };
             if *layer.layer_type() == LayerType::Background
-                || !layer_traits::traits(layer.layer_type()).drawn
-                || (layer.layer_type() == &LayerType::FillExtrusion && self.active_warp().is_some_and(|w| w.is_globe()))
+                || !self.draws_layer(layer)
                 || seen.contains(id)
                 || html.trim().is_empty()
                 || layer.is_hidden(&ctx)
@@ -1584,13 +1591,23 @@ impl Renderer {
         }
     }
 
+    fn draws_layer(&self, layer: &style::Layer) -> bool {
+        layer_traits::traits(layer.layer_type()).drawn
+            && (*layer.layer_type() != LayerType::FillExtrusion || !self.active_warp().is_some_and(|w| w.is_globe()))
+    }
+
     /// Sources referenced by layers visible at the current zoom.
     fn used_sources(&self) -> BTreeSet<&str> {
         if let Some(id) = &self.export {
             return BTreeSet::from([id.as_str()]);
         }
         let eval_ctx = self.eval_context(self.transform.zoom);
-        self.style.layers.iter().filter(|l| !l.is_hidden(&eval_ctx)).filter_map(|l| l.source()).collect()
+        self.style
+            .layers
+            .iter()
+            .filter(|l| self.draws_layer(l) && !l.is_hidden(&eval_ctx))
+            .filter_map(|l| l.source())
+            .collect()
     }
 
     /// Freeze a loaded GeoJSON source's tile IDs for GL JS render tests.
@@ -1630,8 +1647,11 @@ impl Renderer {
         ctx.text_quality = self.text_quality;
         ctx.line_breaking = self.line_breaking;
         ctx.keep_buckets = self.keep_buckets;
-        ctx.shadow_strips = Some(&self.shadow_strips);
-        ctx.light = self.style.light.as_deref();
+        #[cfg(feature = "cpu-extrusion")]
+        {
+            ctx.shadow_strips = Some(&self.shadow_strips);
+            ctx.light = self.style.light.as_deref();
+        }
         ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]
         {
@@ -1701,7 +1721,7 @@ impl Renderer {
         let [w, h] = t.pixel_size();
         let ctx = self.ctx();
         let eval = self.eval_context(t.zoom);
-        let mut layers = self.style.layers.iter().filter(|l| !l.is_hidden(&eval));
+        let mut layers = self.style.layers.iter().filter(|l| self.draws_layer(l) && !l.is_hidden(&eval));
         if self.active_warp().is_some()
             || self.view.margin != 0
             || !layers.next().is_some_and(|l| l.layer_type() == &LayerType::Background)
@@ -2124,7 +2144,8 @@ impl Renderer {
             self.evict(oldest);
         }
         let visible_ctx = self.eval_context(self.transform.zoom);
-        let mut visible: Vec<bool> = self.style.layers.iter().map(|l| !l.is_hidden(&visible_ctx)).collect();
+        let mut visible: Vec<bool> =
+            self.style.layers.iter().map(|l| self.draws_layer(l) && !l.is_hidden(&visible_ctx)).collect();
         let candidates = self.take_frame_candidates();
         let view = draw_view::DrawView::new(self, &visible);
         let [w, h] = view.size;

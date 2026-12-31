@@ -1855,6 +1855,26 @@ fn shadows(gpu: &Gpu) -> Vec<[f64; 2]> {
 }
 
 #[test]
+fn null_roof_attributes_use_the_same_mesh_as_omitted_properties() {
+    let mut feature = regular(1, [0.044, 0.044], 0.01, 4);
+    feature["properties"] = json!({"rise":null,"direction":null});
+    let mesh = |layer: &J| {
+        let mut r = renderer(std::slice::from_ref(&feature), std::slice::from_ref(layer), view());
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame().unwrap());
+        gpu.meshes.first_key_value().unwrap().1["vertex"].clone()
+    };
+    let mut layer = json!({"id":"house","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":"skillion"},"paint":{"fill-extrusion-height":600}});
+    let default = mesh(&layer);
+    layer["layout"]["fill-extrusion-roof-direction"] = json!(["get", "direction"]);
+    layer["paint"]["fill-extrusion-roof-height"] = json!(["get", "rise"]);
+    assert!(mesh(&layer) == default);
+    layer["paint"]["fill-extrusion-roof-height"] = json!(0);
+    assert!(mesh(&layer) != default);
+}
+
+#[test]
 fn extrusion_depth_tracks_height_edits_and_frame_queries() {
     let buildings = json!({"id":"houses","source":"s","type":"fill-extrusion",
         "paint":{"fill-extrusion-height":["get","height"],"fill-extrusion-opacity":0.5,"fill-extrusion-base":["get","base"],

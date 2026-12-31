@@ -305,6 +305,7 @@ impl Renderer {
                     scene,
                 );
             }
+            #[cfg(feature = "cpu-extrusion")]
             LayerType::FillExtrusion => {
                 render::draw_fill_extrusion(target, layer, ctx, tiles, !self.tiled());
             }

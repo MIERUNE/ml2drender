@@ -41,7 +41,9 @@ jobs:
       - run: cargo clippy --locked -p ml2drender --features word-breaks -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features font-faces -- -D warnings
       - run: cargo clippy --locked -p ml2drender --lib --tests --features gpu-prototype -- -D warnings
+      - run: cargo clippy --locked -p ml2drender --lib --tests --features cpu-extrusion -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features gpu-prototype -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features cpu-extrusion -- -D warnings
       - run: uv run --project crates/python --only-group dev ruff check crates/python
       - run: uv run --project crates/python --only-group dev ruff format --check crates/python
 
@@ -66,6 +68,7 @@ jobs:
       - run: cargo test --release --locked
       - run: cargo test --release --locked -p ml2drender -p ml2drender-cli --features font-faces
       - run: cargo test --release --locked -p ml2drender --lib --features gpu-prototype
+      - run: cargo test --release --locked -p ml2drender --lib --features cpu-extrusion
       - run: python3 scripts/test_hyab.py
       - name: Restore exact PR base distances
         if: github.event_name == 'pull_request'

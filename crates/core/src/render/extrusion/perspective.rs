@@ -137,7 +137,7 @@ impl Roof {
         match self.shape {
             RoofShape::Flat | RoofShape::Skillion => {}
             RoofShape::Gabled | RoofShape::Gambrel => out.push(line(1., 0., 0.)),
-            RoofShape::Saltbox => out.push(line(1., 0., 0.3 * half_u)),
+            RoofShape::Saltbox => out.push(line(1., 0., -RoofShape::SALTBOX_RIDGE * half_u)),
             RoofShape::Round => {
                 out.push(line(1., 0., 0.));
                 out.extend((1..STRIPS).flat_map(|i| [-1., 1.].map(|s| line(1., 0., s * bend(i) * half_u))));

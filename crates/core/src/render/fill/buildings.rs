@@ -22,6 +22,31 @@ pub(in crate::render) enum RoofShape {
 }
 
 impl RoofShape {
+    /// Position along the downhill axis, in units of half the footprint width.
+    pub(in crate::render) const SALTBOX_RIDGE: f64 = -0.35;
+
+    pub(in crate::render) fn default_rise(half_width_m: f64) -> f64 {
+        0.7 * half_width_m
+    }
+
+    /// Use the first longest edge, including the closing edge. The sign matters
+    /// for skillion and saltbox roofs. Tile and screen coordinates both point down.
+    pub(in crate::render) fn default_axis(ring: &[[f64; 2]]) -> [f64; 2] {
+        let mut best = 0.;
+        let mut normal = [0., 1.];
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len2 = dx * dx + dy * dy;
+            // Opposite walls can differ slightly after a rotation.
+            if len2 > best * (1. + 1e-6) {
+                let len = len2.sqrt();
+                normal = [-dy / len, dx / len];
+                best = len2;
+            }
+        }
+        normal
+    }
+
     pub(super) fn parse(s: Option<&str>) -> Self {
         match s {
             Some("skillion") => Self::Skillion,

@@ -289,7 +289,10 @@ impl<const E: usize> Setup<E> {
             }
         }
     }
+}
 
+#[cfg(any(test, feature = "cpu-extrusion"))]
+impl<const E: usize> Setup<E> {
     /// Banded variant of `runs` for tall convex triangles/quads (such as 3x supersampled roofs):
     /// splits `y0..=y1` at edge endpoints so interior bands evaluate only one left and one right
     /// edge per row without per-row edge loops, span checks, or sign branches.
@@ -519,6 +522,7 @@ impl<const E: usize> Setup<E> {
     }
 }
 
+#[cfg(any(test, feature = "cpu-extrusion"))]
 #[derive(Clone, Copy)]
 enum Band {
     Single(i64),
@@ -538,11 +542,13 @@ enum Band {
     },
 }
 
+#[cfg(any(test, feature = "cpu-extrusion"))]
 struct Bands {
     items: [Band; 9],
     len: usize,
 }
 
+#[cfg(any(test, feature = "cpu-extrusion"))]
 impl Bands {
     fn empty() -> Self {
         Self { items: [Band::Single(0); 9], len: 0 }

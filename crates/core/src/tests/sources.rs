@@ -223,8 +223,8 @@ fn overzoom_keeps_shared_layers_and_exports() {
         assert_eq!(initialized(), names.len());
         names
     };
-    // At z2 only the low-zoom land fill expires. Labels still need roads, and
-    // buildings are consumed exclusively by the orthographic extrusion layer.
+    // The synthetic parent already contains every layer, including ones
+    // without a consumer. Only the low-zoom land fill expires at z2.
     assert_eq!(layers(512, false), ["roads", "buildings"]);
     assert_eq!(layers(256, false), ["land", "roads", "buildings"]);
     assert_eq!(layers(512, true), ["land", "roads", "buildings"]);
@@ -516,10 +516,17 @@ fn extrusion_only_attribution_follows_supported_views() {
     });
     let view = View::tile(2, 1, 1, 512);
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
-    assert_eq!(r.attributions(), [Attribution { source: "s", html: "Survey" }]);
+    if cfg!(feature = "cpu-extrusion") {
+        assert_eq!(r.attributions(), [Attribution { source: "s", html: "Survey" }]);
+        assert!(!r.needs().is_empty());
+    } else {
+        assert!(r.attributions().is_empty());
+        assert!(r.needs().is_empty());
+    }
     style["projection"] = serde_json::json!({"type":"globe"});
     r.set_style(&style.to_string()).unwrap();
     assert!(r.attributions().is_empty());
+    assert!(r.needs().is_empty());
 }
 
 #[test]

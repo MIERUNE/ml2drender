@@ -845,6 +845,7 @@ impl Warp {
     }
 
     /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
+    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
         let b = self.bbox;
         let corner = self.crs_to_screen([b[0], b[3]]);
@@ -860,6 +861,7 @@ impl Warp {
     }
 
     /// Metres of an output pixel at the center of the view, on the sphere of Web Mercator. `None` off the map.
+    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn meters_per_pixel(&self) -> Option<f64> {
         const STEP: f64 = 1e-6;
         let b = self.bbox;

@@ -50,17 +50,7 @@ impl Roof {
             let (s, c) = angle.to_radians().sin_cos();
             [s, -c]
         } else {
-            let mut best = 0.;
-            let mut normal = [1., 0.];
-            for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-                let len = dx.hypot(dy);
-                if len > best {
-                    normal = [-dy / len, dx / len];
-                    best = len;
-                }
-            }
-            normal
+            RoofShape::default_axis(ring)
         };
         let mut axes = [[x, y, 0.], [-y, x, 0.]];
         let mut half = [0.; 2];
@@ -78,7 +68,8 @@ impl Roof {
             axis[2] = -(hi + lo) * 0.5;
             *axis = axis.map(|v| v / *width);
         }
-        let rise = height.unwrap_or(half[0].min(half[1]) * meters * 0.7).clamp(0., top - base);
+        let rise =
+            height.unwrap_or_else(|| RoofShape::default_rise(half[0].min(half[1]) * meters)).clamp(0., top - base);
         let mut cuts = Vec::new();
         let mut cut = |a: f64, b: f64, c: f64| {
             let mut line: Vertex = std::array::from_fn(|i| a * axes[0][i] + b * axes[1][i]);
@@ -88,7 +79,7 @@ impl Roof {
         let profile = match shape {
             RoofShape::Skillion => Profile::Skillion,
             RoofShape::Gabled | RoofShape::Saltbox => {
-                let ridge = if shape == RoofShape::Saltbox { -0.35 } else { 0. };
+                let ridge = if shape == RoofShape::Saltbox { RoofShape::SALTBOX_RIDGE } else { 0. };
                 cut(1., 0., -ridge);
                 Profile::Gable(ridge)
             }
@@ -339,6 +330,17 @@ mod tests {
             assert!((area - 32.).abs() < 1e-8, "{shape}: {area}");
             assert!((peak - 15.).abs() < 1e-8, "{shape}: {peak}");
         }
+    }
+
+    #[test]
+    fn longest_edge_sets_downhill_direction_and_saltbox_ridge() {
+        let roof = |shape| Roof::new(shape, &RING, None, None, 10., 0., 1.);
+        let slope = roof(RoofShape::Skillion);
+        assert!((slope.vertex([-2., 0.])[2] - 8.6).abs() < 1e-10);
+        assert_eq!(slope.vertex([2., 0.])[2], 10.);
+        let saltbox = roof(RoofShape::Saltbox);
+        assert_eq!(saltbox.vertex([0.7, 0.])[2], 10.);
+        assert!(saltbox.vertex([-0.7, 0.])[2] < 10.);
     }
 
     #[test]

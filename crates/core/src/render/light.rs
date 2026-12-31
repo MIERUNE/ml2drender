@@ -1,5 +1,8 @@
 //! Style values before choosing a coordinate system or shading a surface.
-use super::{Ctx, Value, num, opaque_rgb};
+use super::Value;
+#[cfg(feature = "cpu-extrusion")]
+use super::{Ctx, num, opaque_rgb};
+#[cfg(feature = "cpu-extrusion")]
 use crate::expression::style::{Light, RootProperties};
 
 /// Radius, clockwise azimuth from north or viewport up, and polar angle from vertical. Both angles are in degrees.
@@ -13,6 +16,7 @@ pub(super) fn position(value: Option<&Value>) -> [f64; 3] {
     }
 }
 
+#[cfg(feature = "cpu-extrusion")]
 /// Parsed `light` root properties shared by CPU orthographic and WebGPU extrusion shading.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SceneLight {
@@ -29,6 +33,7 @@ pub(super) struct SceneLight {
     pub(super) explicit_ambient_intensity: Option<f32>,
 }
 
+#[cfg(feature = "cpu-extrusion")]
 impl SceneLight {
     pub(super) fn eval(light: Option<&RootProperties<Light>>, ctx: &Ctx) -> Self {
         let env = ctx.eval_environment(ctx.transform.zoom);
@@ -77,7 +82,7 @@ impl SceneLight {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu-extrusion"))]
 mod tests {
     use super::*;
     use crate::style::Style;

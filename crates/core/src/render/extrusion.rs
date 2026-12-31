@@ -462,24 +462,7 @@ impl RoofFrame {
             // Azimuth clockwise from north -> screen (sin, -cos)
             [rad.sin(), -rad.cos()]
         } else {
-            // Infer ridge from the longest polygon edge (including closing edge), so slope axis `u`
-            // is perpendicular to it.
-            let mut best_len2 = 0.0;
-            let mut best_v = [1.0, 0.0];
-            for i in 0..m {
-                let p0 = pts[i];
-                let p1 = pts[(i + 1) % m];
-                let dx = p1[0] - p0[0];
-                let dy = p1[1] - p0[1];
-                let len2 = dx * dx + dy * dy;
-                // Opposite walls are as long. The first one wins in every view, whatever their rounding.
-                if len2 > best_len2 * (1.0 + 1e-6) {
-                    best_len2 = len2;
-                    let len = len2.sqrt();
-                    best_v = [dx / len, dy / len];
-                }
-            }
-            [-best_v[1], best_v[0]]
+            RoofShape::default_axis(pts)
         };
         let v = [-u[1], u[0]];
         let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -601,8 +584,8 @@ impl Raised {
         let frame = RoofFrame::compute(outer, direction.map(|deg| (deg - bearing_deg).to_radians()));
         let rise = roof_height.map_or_else(
             || {
-                let span_m = (2.0 * frame.half_u.min(frame.half_v) * m_per_px) as f32;
-                (0.35 * span_m).min(height - base)
+                let half_m = frame.half_u.min(frame.half_v) * m_per_px;
+                (RoofShape::default_rise(half_m) as f32).min(height - base)
             },
             |rise| rise as f32,
         );
@@ -2434,8 +2417,7 @@ fn eval_pitched_roof(
             (z, n)
         }
         RoofShape::Saltbox => {
-            // Asymmetric ridge offset toward -u (`ridge_u = -0.3 * half_u`): short steep side, long gentle side.
-            let ridge_u = -0.3 * frame.half_u;
+            let ridge_u = RoofShape::SALTBOX_RIDGE * frame.half_u;
             let (span, sign) =
                 if du >= ridge_u { (frame.half_u - ridge_u, 1.0f32) } else { (frame.half_u + ridge_u, -1.0) };
             let t = ((du - ridge_u).abs() / span.max(1e-3)).clamp(0.0, 1.0) as f32;
