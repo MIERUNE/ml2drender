@@ -10,21 +10,27 @@ pub(in crate::render) enum RoofShape {
     Flat,
     Skillion,
     Gabled,
+    Gambrel,
     Saltbox,
     Round,
     Hipped,
+    HalfHipped,
+    Mansard,
     Pyramidal,
     Dome,
 }
 
 impl RoofShape {
-    fn parse(s: Option<&str>) -> Self {
+    pub(super) fn parse(s: Option<&str>) -> Self {
         match s {
             Some("skillion") => Self::Skillion,
-            Some("gabled" | "gambrel") => Self::Gabled,
+            Some("gabled") => Self::Gabled,
+            Some("gambrel") => Self::Gambrel,
             Some("saltbox") => Self::Saltbox,
             Some("round") => Self::Round,
-            Some("hipped" | "half_hipped" | "mansard") => Self::Hipped,
+            Some("hipped") => Self::Hipped,
+            Some("half_hipped") => Self::HalfHipped,
+            Some("mansard") => Self::Mansard,
             Some("pyramidal") => Self::Pyramidal,
             Some("dome") => Self::Dome,
             _ => Self::Flat,
