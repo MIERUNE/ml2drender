@@ -9,7 +9,7 @@ mod tile;
 pub(crate) use source::SourceSnapshot;
 
 use crate::{
-    Error, HashMap, J, LayerRequirements, PropertyKeys, RenderTile, Renderer, ScreenCamera,
+    ActiveProjection, Error, HashMap, J, LayerRequirements, PropertyKeys, RenderTile, Renderer, ScreenCamera,
     expression::{self as ex, analysis::Dependencies as D},
     hash::HashSet,
     mvt::FeatureId,
@@ -41,7 +41,7 @@ pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>
 }
 
 impl Renderer {
-    /// Collect circle, fill, line and symbol hits on subsequent style-camera draws. Call before `needs`.
+    /// Collect circle, fill, line and symbol hits on subsequent draws. Call before `needs`.
     pub fn enable_feature_queries(&mut self) {
         if self.queries_enabled {
             return;
@@ -59,6 +59,19 @@ impl Renderer {
                 self.glyphs.invalidate_plan();
             }
         }
+    }
+
+    pub(super) fn new_feature_index(&self) -> Option<Box<FeatureIndex>> {
+        self.queries_enabled.then(|| {
+            Box::new(match self.projection.active() {
+                // An explicit CRS has no style camera. Use the requested CSS
+                // viewport, independent of the Mercator camera for tile coverage.
+                Some(ActiveProjection::Projected(view, _)) => {
+                    FeatureIndex { css: [view.width as f64, view.height as f64], ..FeatureIndex::default() }
+                }
+                _ => FeatureIndex::new(self.screen_camera()),
+            })
+        })
     }
 
     /// Take the index immediately after a successful draw. It outlives this renderer.
@@ -388,13 +401,6 @@ impl FeatureIndex {
         Self { css, identity, ..Self::default() }
     }
 
-    /// Explicit projected views have no style camera. Supply its missing CSS extent
-    /// only in tests that exercise the captured geometry in such a view.
-    #[cfg(test)]
-    pub(crate) fn set_test_viewport(&mut self, css: [f64; 2]) {
-        self.css = css;
-    }
-
     #[cfg(test)]
     pub(crate) fn test_layer(&self, id: &str) -> Option<&Arc<LayerIndex>> {
         self.layers.iter().find(|l| l.info.id == id)
@@ -711,6 +717,38 @@ mod proptests;
 mod spatial_tests {
     use crate::{Renderer, View};
     use serde_json::{Value, json};
+
+    #[test]
+    fn projected_hits_use_the_output_css_viewport() {
+        use crate::{projection::test_crs, reproject::ProjectedView};
+
+        let style = json!({
+            "version":8,
+            "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"bottom","type":"circle","source":"s"},{"id":"top","type":"circle","source":"s"}]
+        });
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+        r.enable_feature_queries();
+        r.set_projected_view(&ProjectedView {
+            projjson: test_crs::projected("Equal Earth", test_crs::WGS84, &[]),
+            bbox: [-300000., -225000., 100000., 75000.],
+            width: 200,
+            height: 150,
+            pixel_ratio: 1.5,
+            margin: 4,
+            bearing: 0.,
+            tiled: false,
+        })
+        .unwrap();
+        let rgba = r.render().unwrap();
+        // The origin is three quarters across and one quarter down the output.
+        assert_ne!(rgba[(56 * 300 + 225) * 4 + 3], 0);
+        let index = r.take_feature_index().unwrap();
+        let hits = index.query_json(r#"{"bounds":[150,37.5,150,37.5]}"#).unwrap();
+        let hits: Vec<Value> = serde_json::from_str(&hits).unwrap();
+        assert_eq!(hits.iter().map(|h| &h["layer"]).collect::<Vec<_>>(), ["top", "bottom"]);
+        assert_eq!(index.query_json(r#"{"bounds":[225,56,225,56]}"#).unwrap(), "[]");
+    }
 
     #[test]
     fn detached_query_uses_geometry_after_a_filter_only_bucket_is_gone() {
