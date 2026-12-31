@@ -10,7 +10,7 @@ pub(crate) use lighting::ExtrusionLight;
 
 use crate::gpu::{
     Surface, WALL_TAG,
-    camera::{Camera, Tilt},
+    camera::{Camera, Tilt, tile_meter},
     extrusion_triangles,
 };
 use crate::render::changes::Revision;
@@ -64,7 +64,7 @@ fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
     n.map(|k| k * n[2].signum() / len)
 }
 
-// Keep the last visible mesh per layer. Re-evaluating the small set of
+// Keep the last visible mesh per layer and tile. Re-evaluating the small set of
 // style values avoids guessing which expressions depend on state or zoom.
 #[derive(PartialEq)]
 struct Style {
@@ -84,27 +84,20 @@ struct TileInput {
     tile: RenderTile,
     revision: Revision,
     rounded: Option<Revision>,
-    translate: [f64; 2],
     styles: Vec<Style>,
 }
 
 #[derive(PartialEq)]
 struct Inputs {
-    // World CSS pixels. North-up device offsets are relative to this point.
-    origin: [f64; 2],
-    meter_heights: bool,
-    world_size: f64,
-    pixel_ratio: f64,
     light: ExtrusionLight,
     gradient: bool,
     wall_ao: f64,
     wall_radius: f64,
     contacts: bool,
-    tiles: Vec<TileInput>,
+    tile: TileInput,
 }
 
 struct Pick {
-    tile: usize,
     feature: usize,
     range: std::ops::Range<usize>,
     extent: [[f32; 3]; 2],
@@ -118,42 +111,17 @@ pub(crate) struct ExtrusionMesh {
     pub(crate) contacts: usize,
 }
 
-impl ExtrusionMesh {
-    pub(crate) fn tilt(&self, camera: &Camera) -> Tilt {
-        camera.tilt(self.inputs.origin, self.inputs.meter_heights)
-    }
-}
-
-// Use the middle of the contributing tiles, independent of pan history.
-// Fall back to a camera-relative mesh for oversized or distant tiles so
-// subtracting two large f32 offsets cannot lose subpixel precision.
-fn tile_anchor(ctx: &Ctx, tiles: &[TileInput]) -> Option<[f64; 2]> {
-    let mut lo = [f64::INFINITY; 2];
-    let mut hi = [f64::NEG_INFINITY; 2];
-    for input in tiles {
-        let start = ctx.tile_origin(&input.tile);
-        let size = ctx.tile_px(&input.tile);
-        for i in 0..2 {
-            lo[i] = lo[i].min(start[i]);
-            hi[i] = hi[i].max(start[i] + size);
-        }
-    }
-    let t = ctx.transform;
-    let origin = [0, 1].map(|i| (lo[i] + hi[i]) * 0.5);
-    (0..2).all(|i| (hi[i] - lo[i]).max((origin[i] - t.center[i]).abs()) * t.pixel_ratio <= 16384.).then_some(origin)
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gpu_extrusions(
+pub(crate) fn gpu_extrusions<'p>(
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
     bounds: [usize; 4],
     camera: &Camera,
     light: &ExtrusionLight,
-    previous: Option<&Rc<ExtrusionMesh>>,
-    index: Option<&mut FeatureIndex>,
-) -> Result<(Rc<ExtrusionMesh>, [f64; 2]), Error> {
+    previous: impl Fn(&RenderTile) -> Option<&'p Rc<ExtrusionMesh>>,
+    mut index: Option<&mut FeatureIndex>,
+) -> Result<(Vec<(RenderTile, Tilt, Rc<ExtrusionMesh>)>, [f64; 2]), Error> {
     let t = ctx.transform;
     let unsupported = |what: &str| Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id()));
     if t.identity {
@@ -168,7 +136,7 @@ pub(crate) fn gpu_extrusions(
     let wall_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallIntensity)).clamp(0., 1.);
     let wall_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallRadius)).max(0.);
     let ground_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundIntensity)).clamp(0., 1.);
-    let ground_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundRadius)).max(0.) * camera.meter();
+    let ground_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundRadius)).max(0.);
     let roof_color = layer.paint_properties().is_set(Paint::FillExtrusionRoofColor);
     let has_rise = layer.paint_properties().is_set(Paint::FillExtrusionRoofHeight);
     let has_dir = layer.layout_properties().is_set(Layout::FillExtrusionRoofDirection);
@@ -176,29 +144,19 @@ pub(crate) fn gpu_extrusions(
         .layout_properties()
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
-    let mut buckets = Vec::with_capacity(tiles.len());
-    let mut inputs = Inputs {
-        origin: t.center,
-        meter_heights: false,
-        world_size: t.world_size,
-        pixel_ratio: t.pixel_ratio,
-        light: light.geometry_light(),
-        gradient,
-        wall_ao,
-        wall_radius,
-        contacts: ground_ao > 0. && ground_radius > 0.,
-        tiles: Vec::with_capacity(tiles.len()),
-    };
-    // Sloped roofs, shadows, terrain and rounding can bake the camera's
-    // meters-to-pixels scale into geometry or lighting. Keep their old path.
-    let mut anchored = camera.flat_view() && light.shadow == 0. && !inputs.contacts && rounding.is_none();
-    for (i, tf) in tiles.iter().enumerate() {
+    let light = light.geometry_light();
+    let contacts = ground_ao > 0. && ground_radius > 0.;
+    let mut shaper = super::gpu::Shaper::default();
+    let mut scenes = Vec::with_capacity(tiles.len());
+    if let Some(idx) = &mut index {
+        idx.begin_layer(layer, bounds);
+    }
+    for tf in tiles {
         let mut styles = Vec::new();
         // A layer can mix pitched and flat roofs. Both buckets have identical
         // feature ordering, but each has its own polygon and triangle ranges.
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
         let mut rounded = None;
-        let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
         for (group, (f, _)) in bucket.groups.iter().enumerate() {
             let feature = &bucket.features[*f];
             if feature.ty != GeomType::Polygon {
@@ -214,7 +172,6 @@ pub(crate) fn gpu_extrusions(
             }
             let shape = layout(Layout::FillExtrusionRoofShape);
             let shape = RoofShape::parse(shape.as_str());
-            anchored &= shape == RoofShape::Flat;
             let direction = has_dir.then(|| num(&layout(Layout::FillExtrusionRoofDirection)));
             let rise = has_rise.then(|| num(&paint(Paint::FillExtrusionRoofHeight)).max(0.));
             if shape == RoofShape::Flat && rounding.is_some() {
@@ -229,45 +186,40 @@ pub(crate) fn gpu_extrusions(
             let roof = if roof_color { tint(&paint(Paint::FillExtrusionRoofColor)) } else { wall };
             styles.push(Style { group, height, base, opacity, wall, roof, shape, direction, rise });
         }
-        // A turn can bring empty tiles into view. Keep the picks indexed
-        // relative to contributing tiles, even when the cover changes.
         if styles.is_empty() {
             continue;
         }
-        inputs.tiles.push(TileInput {
+        let tile = TileInput {
             tile: tf.tile,
             revision: bucket.edits.log.now(),
             rounded: rounded.as_ref().map(|b| b.edits.log.now()),
-            translate,
             styles,
-        });
-        buckets.push((i, bucket, rounded));
-    }
-    if anchored
-        && !inputs.tiles.is_empty()
-        && let Some(origin) = tile_anchor(ctx, &inputs.tiles)
-    {
-        inputs.origin = origin;
-        inputs.meter_heights = true;
-    }
-    let mesh = if let Some(old) = previous.filter(|old| !camera.tiled && old.inputs == inputs) {
-        Rc::clone(old)
-    } else {
-        Rc::new(build_mesh(inputs, &buckets, ctx, camera))
-    };
-    if let Some(idx) = index {
-        idx.begin_layer(layer, bounds);
-        let tilt = (!camera.tiled).then(|| mesh.tilt(camera));
-        for pick in &mesh.picks {
-            idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, tilt);
-            let (i, bucket, _) = &buckets[pick.tile];
-            idx.finish_feature(&tiles[*i], &bucket.features[pick.feature]);
+        };
+        let inputs = Inputs { light, gradient, wall_ao, wall_radius, contacts, tile };
+        let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
+        let mesh = match previous(&tf.tile) {
+            Some(old) if !camera.tiled && old.inputs == inputs => Rc::clone(old),
+            _ => {
+                let to_world = ctx.tile_to_world(&tf.tile);
+                let world = |p| {
+                    let [x, y] = to_world(p);
+                    [x + translate[0], y + translate[1]]
+                };
+                Rc::new(build_mesh(inputs, (&bucket, rounded.as_ref()), camera, world, &mut shaper))
+            }
+        };
+        let tilt = camera.tilt(&tf.tile, translate);
+        if let Some(idx) = &mut index {
+            for pick in &mesh.picks {
+                let tilt = (!camera.tiled).then_some(tilt);
+                idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, tilt);
+                idx.finish_feature(tf, &bucket.features[pick.feature]);
+            }
         }
+        scenes.push((tf.tile, tilt, mesh));
     }
-    Ok((mesh, [ground_ao, ground_radius]))
+    Ok((scenes, [ground_ao, ground_radius]))
 }
-
-type Buckets = (usize, Rc<FillBucket>, Option<Rc<FillBucket>>);
 
 // Fold only losslessly representable quads. The tile clipper can turn a
 // band into an arbitrary fan, and a sloped AO break can have unequal feet.
@@ -281,181 +233,168 @@ fn pack_wall(rows: &mut Vec<[u32; 4]>, start: usize) {
     }
 }
 
-fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -> ExtrusionMesh {
-    let t = ctx.transform;
+fn build_mesh(
+    inputs: Inputs,
+    (bucket, rounded): (&Rc<FillBucket>, Option<&Rc<FillBucket>>),
+    camera: &Camera,
+    to_world: impl Fn([f64; 2]) -> [f64; 2],
+    shaper: &mut super::gpu::Shaper,
+) -> ExtrusionMesh {
+    let tile = &inputs.tile.tile;
+    let meter = tile_meter(tile);
     let Inputs { gradient, wall_ao, wall_radius, ref light, .. } = inputs;
     let mut effects = Effects::default();
     let mut rows = Vec::new();
-    let mut shaper = super::gpu::Shaper::default();
     let mut picks = Vec::new();
-    for (tile, (input, (_, bucket, rounded))) in inputs.tiles.iter().zip(buckets).enumerate() {
-        let translate = input.translate;
-        let to_world = ctx.tile_to_world(&input.tile);
-        let meter = camera.meter() * EXTENT / (ctx.tile_px(&input.tile) * t.pixel_ratio);
-        let local = |p| {
-            let [x, y] = to_world(p);
-            camera.local([x + translate[0], y + translate[1]])
-        };
-        for &Style { group, height, base, opacity, wall, roof, shape, direction, rise } in &input.styles {
-            let bucket = if shape == RoofShape::Flat { rounded.as_ref().unwrap_or(bucket) } else { bucket };
-            let (f, polys) = &bucket.groups[group];
-            let alpha = opacity as f32;
-            let start = rows.len();
-            for polygon in &bucket.polygons[polys.clone()] {
-                // Buffered copies in adjacent tiles have no surface here. In
-                // particular, do not upload their contact bands a second time.
-                let [x0, y0, x1, y1] = polygon.bounds.map(f64::from);
-                if x1 < 0. || y1 < 0. || x0 > EXTENT || y0 > EXTENT {
-                    continue;
-                }
-                let points = &bucket.points[polygon.points.clone()];
-                let lens = &bucket.ring_lens[polygon.ring_lens.clone()];
-                let Some(&outer) = lens.first() else { continue };
-                let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
-                let (low, anchor) = camera.foundation(points, &to_world);
-                let foot = if base == 0. && height > 0. { low - anchor } else { base };
-                let face = |tri: [Vertex; 3],
-                            rgb: [f32; 3],
-                            normal: Option<Vertex>,
-                            wall_side: bool,
-                            rows: &mut Vec<[u32; 4]>,
-                            effects: &mut Effects| {
-                    let mut emit = |tri: [Vertex; 3]| {
-                        if light.shadow > 0. && height > 0. {
-                            light.cast(
-                                tri.map(|[x, y, h]| {
-                                    let [u, v] = local([x, y]);
-                                    [u, v, h]
-                                }),
-                                camera.meter(),
-                                opacity,
-                                effects,
-                            );
-                        }
-                        if wall_side && camera.tiled {
-                            return;
-                        }
-                        let world = tri.map(|[x, y, h]| {
-                            let [u, v] = to_world([x, y]);
-                            [u + translate[0], v + translate[1], anchor + h]
-                        });
-                        let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
-                            let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
-                                .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-                            rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
-                        };
-                        let mut surface = |vertices: [(Vertex, f64); 3], shade: &dyn Fn(f64) -> [f32; 3]| {
-                            if camera.tiled {
-                                camera.clip_triangle(vertices, |p, v| write(p, shade(v)));
-                            } else {
-                                for ([x, y, h], value) in vertices {
-                                    let u = (x - inputs.origin[0]) * t.pixel_ratio;
-                                    let v = (y - inputs.origin[1]) * t.pixel_ratio;
-                                    let z = if inputs.meter_heights { h } else { camera.elevation(h) };
-                                    write([u as f32, v as f32, z as f32], shade(value));
-                                }
-                            }
-                        };
-                        let Some(normal) = normal else {
-                            // Shared roof vertices must get the same lighting regardless
-                            // of which footprint triangle or tile emitted them.
-                            let lit = std::array::from_fn(|i| {
-                                let [x, y, _] = tri[i];
-                                let n = profile.smooth_normal([x, y], meter);
-                                (world[i], light.incidence(n))
-                            });
-                            surface(lit, &|cos| light.diffuse(cos, 0.));
-                            return;
-                        };
-                        surface(world.map(|p| (p, p[2])), &|elevation| {
-                            let above = (elevation - anchor - foot).max(0.);
-                            let grad = if wall_side && gradient && height > foot {
-                                0.72 + 0.28 * above / (height - foot)
-                            } else {
-                                1.
-                            };
-                            let ao = if wall_side && wall_radius > 0. {
-                                wall_ao * (1. - above / wall_radius).max(0.)
-                            } else {
-                                0.
-                            };
-                            light.factor(normal, ao).map(|c| c * grad as f32)
-                        });
-                    };
-                    if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
-                        emit(tri);
-                    } else {
-                        clip(&tri, emit);
+    for &Style { group, height, base, opacity, wall, roof, shape, direction, rise } in &inputs.tile.styles {
+        let bucket = if shape == RoofShape::Flat { rounded.unwrap_or(bucket) } else { bucket };
+        let (f, polys) = &bucket.groups[group];
+        let alpha = opacity as f32;
+        let start = rows.len();
+        for polygon in &bucket.polygons[polys.clone()] {
+            // Buffered copies in adjacent tiles have no surface here. In
+            // particular, do not upload their contact bands a second time.
+            let [x0, y0, x1, y1] = polygon.bounds.map(f64::from);
+            if x1 < 0. || y1 < 0. || x0 > EXTENT || y0 > EXTENT {
+                continue;
+            }
+            let points = &bucket.points[polygon.points.clone()];
+            let lens = &bucket.ring_lens[polygon.ring_lens.clone()];
+            let Some(&outer) = lens.first() else { continue };
+            let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
+            let (low, anchor) = camera.foundation(points, tile);
+            let foot = if base == 0. && height > 0. { low - anchor } else { base };
+            let face = |tri: [Vertex; 3],
+                        rgb: [f32; 3],
+                        normal: Option<Vertex>,
+                        wall_side: bool,
+                        rows: &mut Vec<[u32; 4]>,
+                        effects: &mut Effects| {
+                let mut emit = |tri: [Vertex; 3]| {
+                    if light.shadow > 0. && height > 0. {
+                        effects.cast(tri, opacity);
                     }
+                    if wall_side && camera.tiled {
+                        return;
+                    }
+                    let lifted = tri.map(|[x, y, h]| [x, y, anchor + h]);
+                    let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
+                        let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
+                            .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+                        rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
+                    };
+                    let mut surface = |vertices: [(Vertex, f64); 3], shade: &dyn Fn(f64) -> [f32; 3]| {
+                        if camera.tiled {
+                            let world = vertices.map(|([x, y, h], value)| {
+                                let [x, y] = to_world([x, y]);
+                                ([x, y, h], value)
+                            });
+                            camera.clip_triangle(world, |p, v| write(p, shade(v)));
+                        } else {
+                            for (p, value) in vertices {
+                                write(p.map(|v| v as f32), shade(value));
+                            }
+                        }
+                    };
+                    let Some(normal) = normal else {
+                        // Shared roof vertices must get the same lighting regardless
+                        // of which footprint triangle or tile emitted them.
+                        let lit = std::array::from_fn(|i| {
+                            let [x, y, _] = tri[i];
+                            let n = profile.smooth_normal([x, y], meter);
+                            (lifted[i], light.incidence(n))
+                        });
+                        surface(lit, &|cos| light.diffuse(cos, 0.));
+                        return;
+                    };
+                    surface(lifted.map(|p| (p, p[2])), &|elevation| {
+                        let above = (elevation - anchor - foot).max(0.);
+                        let grad = if wall_side && gradient && height > foot {
+                            0.72 + 0.28 * above / (height - foot)
+                        } else {
+                            1.
+                        };
+                        let ao = if wall_side && wall_radius > 0. {
+                            wall_ao * (1. - above / wall_radius).max(0.)
+                        } else {
+                            0.
+                        };
+                        light.factor(normal, ao).map(|c| c * grad as f32)
+                    });
                 };
-                let mut storage = bucket.triangles.borrow_mut();
-                let tris = polygon.ensure_triangles(
-                    points,
-                    lens,
-                    &mut storage,
-                    &mut shaper.earcut,
-                    &mut shaper.holes,
-                    &mut shaper.scratch,
-                );
-                for tri in tris.as_chunks::<3>().0 {
-                    profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
-                        let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
-                        face(facet, roof, normal, false, &mut rows, &mut effects);
+                if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
+                    emit(tri);
+                } else {
+                    clip(&tri, emit);
+                }
+            };
+            let mut storage = bucket.triangles.borrow_mut();
+            let tris = polygon.ensure_triangles(
+                points,
+                lens,
+                &mut storage,
+                &mut shaper.earcut,
+                &mut shaper.holes,
+                &mut shaper.scratch,
+            );
+            for tri in tris.as_chunks::<3>().0 {
+                profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
+                    let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
+                    face(facet, roof, normal, false, &mut rows, &mut effects);
+                });
+            }
+            if foot == height {
+                continue;
+            }
+            let mut offset = 0;
+            for &len in lens {
+                let ring = &points[offset..offset + len];
+                offset += len;
+                for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                    let [dx, dy] = [q[0] - p[0], q[1] - p[1]];
+                    let len = dx.hypot(dy);
+                    if len == 0. {
+                        continue;
+                    }
+                    if base == 0. && inputs.contacts {
+                        effects.contact(p, q, opacity);
+                    }
+                    if camera.tiled && light.shadow == 0. {
+                        continue;
+                    }
+                    let normal = [dy / len, -dx / len, 0.];
+                    profile.edge(p, q, |c, d| {
+                        let a = [c[0], c[1], foot];
+                        let b = [d[0], d[1], foot];
+                        let mut quad = |a, b, c, d| {
+                            let start = rows.len();
+                            face([a, b, d], wall, Some(normal), true, &mut rows, &mut effects);
+                            face([a, d, c], wall, Some(normal), true, &mut rows, &mut effects);
+                            pack_wall(&mut rows, start);
+                        };
+                        // Add a horizontal break so AO fades over meters, not the entire facade.
+                        if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
+                            let at = |[x, y, h]: Vertex| [x, y, h.min(foot + wall_radius)];
+                            quad(a, b, at(c), at(d));
+                            quad(at(c), at(d), c, d);
+                        } else {
+                            quad(a, b, c, d);
+                        }
                     });
                 }
-                if foot == height {
-                    continue;
-                }
-                let mut offset = 0;
-                for &len in lens {
-                    let ring = &points[offset..offset + len];
-                    offset += len;
-                    for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                        let [dx, dy] = [q[0] - p[0], q[1] - p[1]];
-                        let len = dx.hypot(dy);
-                        if len == 0. {
-                            continue;
-                        }
-                        if base == 0. && inputs.contacts {
-                            effects.contact(local(p), local(q), opacity);
-                        }
-                        if camera.tiled && light.shadow == 0. {
-                            continue;
-                        }
-                        let normal = [dy / len, -dx / len, 0.];
-                        profile.edge(p, q, |c, d| {
-                            let a = [c[0], c[1], foot];
-                            let b = [d[0], d[1], foot];
-                            let mut quad = |a, b, c, d| {
-                                let start = rows.len();
-                                face([a, b, d], wall, Some(normal), true, &mut rows, &mut effects);
-                                face([a, d, c], wall, Some(normal), true, &mut rows, &mut effects);
-                                pack_wall(&mut rows, start);
-                            };
-                            // Add a horizontal break so AO fades over meters, not the entire facade.
-                            if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
-                                let at = |[x, y, h]: Vertex| [x, y, h.min(foot + wall_radius)];
-                                quad(a, b, at(c), at(d));
-                                quad(at(c), at(d), c, d);
-                            } else {
-                                quad(a, b, c, d);
-                            }
-                        });
-                    }
+            }
+        }
+        if start != rows.len() {
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for v in extrusion_triangles(&rows[start..]).flatten() {
+                for i in 0..3 {
+                    let a = f32::from_bits(v[i]);
+                    lo[i] = lo[i].min(a);
+                    hi[i] = hi[i].max(a);
                 }
             }
-            if start != rows.len() {
-                let mut lo = [f32::INFINITY; 3];
-                let mut hi = [f32::NEG_INFINITY; 3];
-                for v in extrusion_triangles(&rows[start..]).flatten() {
-                    for i in 0..3 {
-                        let a = f32::from_bits(v[i]);
-                        lo[i] = lo[i].min(a);
-                        hi[i] = hi[i].max(a);
-                    }
-                }
-                picks.push(Pick { tile, feature: *f, range: start..rows.len(), extent: [lo, hi] });
-            }
+            picks.push(Pick { feature: *f, range: start..rows.len(), extent: [lo, hi] });
         }
     }
     let contacts = effects.contacts.len() / 2;

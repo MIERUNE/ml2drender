@@ -87,8 +87,9 @@ pub(crate) struct Meshes {
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
     /// By layer, those that `needs_pixels`: `(mesh_id, capacity_rows, rows)`.
     circles: HashMap<usize, (u32, usize, Vec<[u32; 13]>)>,
-    buildings: HashMap<(usize, bool), (u32, usize, Surface)>,
-    extrusions: HashMap<usize, Rc<render::ExtrusionMesh>>,
+    /// And whether they darken the ground.
+    buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
+    extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
     /// By layer, the triangles of rasters, and the numbers of their paint.
     pictures: HashMap<usize, (u32, usize, Vec<[u32; 5]>)>,
     numbers: HashMap<usize, (u32, usize, Vec<[u32; 1]>)>,
@@ -100,7 +101,8 @@ pub(crate) struct Meshes {
 enum Part {
     Grid(camera::GridView),
     Circles(Vec<[u32; 13]>),
-    Buildings(Surface, Option<Ground>),
+    /// How the view shows them, unless they are already in pixels.
+    Buildings(Surface, Option<camera::Tilt>, Option<Ground>),
     Background([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
     Sheets(Vec<render::Sheeted>),
@@ -620,7 +622,7 @@ impl Renderer {
                     idx.terrain(&ground, drape);
                 }
                 if !ground.is_empty() {
-                    tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(Arc::new(ground), None)));
+                    tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(Arc::new(ground), None, None)));
                 }
             }
         }
@@ -683,7 +685,7 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
-                            let (scene, ao) = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                            let (scenes, ao) = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                                 render::gpu_extrusions(
                                     layer,
                                     &ctx,
@@ -691,25 +693,24 @@ impl Renderer {
                                     clip,
                                     &camera,
                                     scene_light(),
-                                    meshes.extrusions.get(&layer.index),
+                                    |tile| meshes.extrusions.get(&(layer.index, *tile)),
                                     index.as_deref_mut(),
                                 )
                             })?;
-                            if !scene.rows.is_empty() {
-                                tiles.push((
-                                    (layer.index, render::dummy_tile()),
-                                    Part::Buildings(scene.rows.clone(), None),
-                                ));
-                            }
-                            if !scene.effects.is_empty() {
-                                let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
-                                effects.push((
-                                    (GROUND_EFFECTS, render::dummy_tile()),
-                                    Part::Buildings(scene.effects.clone(), Some(ground)),
-                                ));
-                            }
-                            if !camera.tiled {
-                                extrusions.insert(layer.index, scene);
+                            for (tile, tilt, scene) in scenes {
+                                if !scene.rows.is_empty() {
+                                    let view = (!camera.tiled).then_some(tilt);
+                                    let part = Part::Buildings(scene.rows.clone(), view, None);
+                                    tiles.push(((layer.index, tile), part));
+                                }
+                                if !scene.effects.is_empty() {
+                                    let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
+                                    let part = Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground));
+                                    effects.push(((GROUND_EFFECTS, tile), part));
+                                }
+                                if !camera.tiled {
+                                    extrusions.insert((layer.index, tile), scene);
+                                }
                             }
                             return Ok(());
                         }
@@ -1026,8 +1027,8 @@ impl Renderer {
                         "mark":0,"pieces":view.pieces(grid),"grid":view.uniforms()}));
                     continue;
                 }
-                Part::Buildings(rows, ground) => {
-                    let slot = (ground.as_ref().map_or(key.0, |g| g.layer), ground.is_some());
+                Part::Buildings(rows, view, ground) => {
+                    let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), ground.is_some());
                     let old = old_buildings.remove(&slot);
                     let (id, cap) = match &old {
                         Some((id, cap, prev)) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
@@ -1046,18 +1047,18 @@ impl Renderer {
                         _ => "extrusion",
                     };
                     let mut draw = json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]});
-                    if key.0 == GROUND_EFFECTS {
-                        draw["rotation"] = json!(camera.rotation());
-                    } else if key.0 != TERRAIN && !camera.tiled {
-                        let tilt = meshes.extrusions[&key.0].tilt(&camera);
-                        draw["rotation"] = json!(tilt.rotation);
-                        draw["heightScale"] = json!(tilt.height_scale);
-                        draw["perspective"] = json!(camera.drape().0);
-                    }
-                    if let Some(ground) = ground {
-                        draw["contacts"] = json!(ground.contacts);
-                        draw["ao"] = json!(ground.ao);
-                        draw["shadow"] = json!(scene_light().shadow);
+                    if let Some(view) = view {
+                        draw["rotation"] = json!(view.rotation);
+                        if let Some(Ground { contacts, ao: [ao, radius], .. }) = ground {
+                            // Lengths on the ground in units of the tile.
+                            draw["contacts"] = json!(contacts);
+                            draw["ao"] = json!([ao, radius * view.meter]);
+                            draw["shadow"] = json!(scene_light().shadow);
+                            draw["sun"] = json!(scene_light().sun().map(|v| v * view.meter));
+                        } else {
+                            draw["heights"] = json!([view.focus, view.scale]);
+                            draw["perspective"] = json!(camera.drape().0);
+                        }
                     }
                     draws.push(draw);
                     meshes.buildings.insert(slot, (id, cap, rows));

@@ -1,7 +1,8 @@
 //! Perspective in the rotated map plane shared by terrain, roofs, walls and their pick triangles.
 use crate::{
     Error,
-    tile::{Transform, mercator_x, mercator_y},
+    render::EXTENT,
+    tile::{RenderTile, Transform, mercator_x, mercator_y},
 };
 
 type Point = [f64; 3];
@@ -30,6 +31,13 @@ impl Block {
     fn count(&self) -> usize {
         (self.end[0] - self.start[0]) * (self.end[1] - self.start[1]) * 6
     }
+}
+
+/// Units of a tile per meter at its middle, whatever the view.
+pub(crate) fn tile_meter(tile: &RenderTile) -> f64 {
+    let count = (1u64 << tile.canonical.z) as f64;
+    let y = (0.5 - (tile.canonical.y as f64 + 0.5) / count) * std::f64::consts::TAU;
+    EXTENT * count * y.cosh() / CIRCUMFERENCE
 }
 
 impl HeightField {
@@ -181,15 +189,14 @@ impl<'a> Camera<'a> {
         }
     }
 
-    pub(crate) fn meter(&self) -> f64 {
-        self.scale
-    }
-
-    pub(crate) fn foundation(&self, points: &[[f64; 2]], to_world: impl Fn([f64; 2]) -> [f64; 2]) -> (f64, f64) {
+    /// The lowest and the highest ground below points of a tile.
+    pub(crate) fn foundation(&self, points: &[[f64; 2]], tile: &RenderTile) -> (f64, f64) {
         let Some(grid) = self.grid else { return (0., 0.) };
+        let count = (1u64 << tile.canonical.z) as f64;
+        let corner = [tile.canonical.x as f64 + tile.wrap as f64 * count, tile.canonical.y as f64];
         points
             .iter()
-            .map(|&p| grid.sample(to_world(p).map(|v| v / self.t.world_size)))
+            .map(|&p| grid.sample(std::array::from_fn(|i| (corner[i] + p[i] / EXTENT) / count)))
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), z| (lo.min(z), hi.max(z)))
     }
 
@@ -212,33 +219,24 @@ impl<'a> Camera<'a> {
         emit_clipped(camera, self.center, self.focal, self.tiled, emit);
     }
 
-    pub(crate) fn flat_view(&self) -> bool {
-        !self.tiled && self.grid.is_none()
-    }
-
-    pub(crate) fn tilt(&self, origin: [f64; 2], meters: bool) -> Tilt {
-        let [x, y] = self.t.world_to_screen(origin);
+    /// How the view shows buildings, whose vertices are units of a tile and meters above sea level. No
+    /// vertex depends on the camera, so that it can move without rewriting the surface buffers.
+    pub(crate) fn tilt(&self, tile: &RenderTile, translate: [f64; 2]) -> Tilt {
+        let size = self.t.world_size / (1u64 << tile.canonical.z) as f64;
+        let [x, y] = self.t.world_to_screen([
+            tile.canonical.x as f64 * size + tile.wrap as f64 * self.t.world_size + translate[0],
+            tile.canonical.y as f64 * size + translate[1],
+        ]);
         let (s, c) = self.t.bearing_rad.sin_cos();
+        let unit = size / EXTENT * self.t.pixel_ratio;
         Tilt {
             center: self.center,
-            rotation: [c, s, x - self.center[0], y - self.center[1]],
-            height_scale: if meters { self.scale as f32 } else { 1. },
+            rotation: [c * unit, s * unit, x - self.center[0], y - self.center[1]],
+            focus: self.focus_z as f32,
+            scale: self.scale as f32,
+            meter: self.scale / unit,
             drape: self.drape(),
         }
-    }
-
-    // Store north-up device offsets. Rotation around the target and
-    // perspective can then change without rewriting the surface buffers.
-    pub(crate) fn local(&self, [x, y]: [f64; 2]) -> [f64; 2] {
-        [(x - self.t.center[0]) * self.t.pixel_ratio, (y - self.t.center[1]) * self.t.pixel_ratio]
-    }
-
-    pub(crate) fn elevation(&self, h: f64) -> f64 {
-        (h - self.focus_z) * self.scale
-    }
-
-    pub(super) fn rotation(&self) -> [f64; 4] {
-        self.tilt(self.t.center, false).rotation
     }
 
     pub(super) fn drape(&self) -> Drape {
@@ -513,15 +511,21 @@ fn grid_ray_agrees_with_projected_triangles() {
 #[derive(Clone, Copy)]
 pub(crate) struct Tilt {
     center: [f64; 2],
+    /// From units of the tile to device pixels from the middle of the screen: the turn times the size of
+    /// a unit, and the shift.
     pub(super) rotation: [f64; 4],
-    pub(super) height_scale: f32,
+    /// The elevation of the view's center, and device pixels per meter.
+    pub(super) focus: f32,
+    pub(super) scale: f32,
+    /// Units of the tile per meter.
+    pub(super) meter: f64,
     drape: Drape,
 }
 
 impl Tilt {
     fn transform(&self, [x, y, z]: Point) -> Point {
         let [c, s, dx, dy] = self.rotation;
-        let z = f64::from(z as f32 * self.height_scale);
+        let z = f64::from((z as f32 - self.focus) * self.scale);
         let [sin, cos, focal, _] = self.drape.0;
         let v = x * s + y * c + dy;
         [x * c - y * s + dx, v * cos - z * sin, focal - v * sin - z * cos]

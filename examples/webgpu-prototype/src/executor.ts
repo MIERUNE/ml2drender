@@ -33,9 +33,12 @@ interface Header {
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of points, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
   draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
-    /** Rotate north-up geometry, then shift it by the pixel-pan offset. */
+    /** From units of a tile to pixels from the middle of the screen: a turn that also scales, and a shift. */
     rotation?: [number, number, number, number];
-    heightScale?: number;
+    /** The elevation of the view's center in meters, and pixels per meter. */
+    heights?: [number, number];
+    /** The shift of a shadow in units of a tile, for each meter of height. */
+    sun?: [number, number];
     contacts?: number;
     shadow?: number;
     ao?: [number, number];
@@ -236,7 +239,7 @@ fn projectSurface(p: vec3f, word: u32) -> Surface {
     if (view.camera.z > 0.0) {
       let r = view.rotation;
       let xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
-      return Surface(perspective(xy, p.z * view.scale), unpack4x8unorm(word), vec2f(1));
+      return Surface(perspective(xy, (p.z - view.focus) * view.scale), unpack4x8unorm(word), vec2f(1));
     }
     return Surface(pos, unpack4x8unorm(word), vec2f(1));
   }
@@ -795,10 +798,10 @@ export class Executor {
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = new Uint32Array(data.buffer);
-    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heightScale, shadow, ao }, i) => {
-      if (ao) data.set([shadow!, ...ao], i * 64 + 12);
+    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun }, i) => {
+      if (ao) data.set([shadow!, ...ao, 0, ...sun!], i * 64 + 12);
       if (perspective && rotation) {
-        data[i * 64 + 15] = heightScale ?? 1; // SurfaceView.scale
+        data.set(heights!, i * 64 + 14); // SurfaceView.focus and scale
         data.set(rotation, i * 64 + 24); // SurfaceView.rotation
       }
       if (!turn) return;

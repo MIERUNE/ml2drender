@@ -410,6 +410,16 @@ test('a pan and a turn upload no geometry', async t => {
   }
 });
 
+test('buildings that a pan or a zoom keeps look like new ones', async t => {
+  for (const f of await run('heldBuildings')) {
+    t.diagnostic(JSON.stringify(f));
+    assert.ok(f.found > 100);
+    assert.ok(f.hits <= 2, `${f.hits} of 400 hits differ`);
+    assert.ok(f.pixels <= 600, `${f.pixels} pixels differ`);
+    if (f.step !== 'start') assert.ok(f.uploaded < f.whole / 100, `${f.uploaded} of ${f.whole} bytes`);
+  }
+});
+
 test('the building demo changes height and opacity', async () => {
   const demo = await browser.newPage();
   demo.on('pageerror', error => errors.push(String(error)));
