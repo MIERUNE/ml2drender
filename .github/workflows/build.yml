@@ -68,7 +68,7 @@ jobs:
       - run: cargo test --release --locked
       - run: cargo test --release --locked -p ml2drender -p ml2drender-cli --features font-faces
       - run: cargo test --release --locked -p ml2drender --lib --features gpu-prototype
-      - run: cargo test --release --locked -p ml2drender --lib --features cpu-extrusion
+      - run: cargo test --release --locked -p ml2drender --lib
       - run: python3 scripts/test_hyab.py
       - name: Restore exact PR base distances
         if: github.event_name == 'pull_request'
