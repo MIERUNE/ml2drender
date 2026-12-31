@@ -617,7 +617,11 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         } else {
             compute_horizon_shadows(&height_buf, bw, bh, light.shadow_xy, m_per_px, light.tan_polar)
         };
-        smooth_shadows_depth_aware(&raw, &height_buf, bw, bh)
+        // A partially covered pixel can sample a direct neighbor. The
+        // smoothing kernel can still read the original shadow beyond it.
+        let bounds =
+            [pad_l.saturating_sub(1), pad_t.saturating_sub(1), (pad_l + cw + 1).min(bw), (pad_t + ch + 1).min(bh)];
+        smooth_shadows_depth_aware(raw, &height_buf, bw, bh, bounds)
     } else {
         Vec::new()
     };
@@ -1466,91 +1470,104 @@ fn ray_step_bounds(start: isize, slope: f64, steps: usize, limit: isize) -> (usi
     (s0, s1)
 }
 
-/// Depth-aware 3x3 tent filter to softly antialias diagonal shadow edges without bleeding across
-/// building roof/ground discontinuities.
-fn smooth_shadows_depth_aware(raw: &[f32], height_buf: &[f32], bw: usize, bh: usize) -> Vec<f32> {
+/// A depth-aware 3x3 tent. A ground pixel never borrows a roof's shadow,
+/// and roofs only share shadows within a two metre height difference.
+fn smooth_shadows_depth_aware(
+    mut raw: Vec<f32>,
+    height_buf: &[f32],
+    bw: usize,
+    bh: usize,
+    [x0, y0, x1, y1]: [usize; 4],
+) -> Vec<f32> {
     if bw < 3 || bh < 3 {
-        return raw.to_vec();
+        return raw;
     }
-    let mut out = vec![0.0f32; bw * bh];
-    const KERNEL: [[f32; 3]; 3] = [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]];
-    for y in 0..bh {
+    // Delay writeback by one row so all nine taps see unfiltered shadows.
+    let mut pending = vec![0.0; x1 - x0];
+    let mut next = vec![0.0; x1 - x0];
+    for y in y0..y1 {
         let row = y * bw;
-        let interior_y = y > 0 && y + 1 < bh;
-        for x in 0..bw {
-            let idx = row + x;
-            let c0 = raw[idx];
-            if interior_y && x > 0 && x + 1 < bw {
-                let sum9 = raw[idx - bw - 1]
-                    + raw[idx - bw]
-                    + raw[idx - bw + 1]
-                    + raw[idx - 1]
-                    + c0
-                    + raw[idx + 1]
-                    + raw[idx + bw - 1]
-                    + raw[idx + bw]
-                    + raw[idx + bw + 1];
-                if sum9 == 0.0 {
-                    continue;
-                }
-                if sum9 == 9.0 {
-                    out[idx] = 1.0;
-                    continue;
-                }
+        let mut x = x0;
+        while x < x1 {
+            #[cfg(simd)]
+            if x > 0 && y > 0 && y + 1 < bh && x + 4 <= x1.min(bw - 1) {
+                let count = (x1.min(bw - 1) - x) / 4 * 4;
+                let start = row - bw + x - 1;
+                let dst = &mut next[x - x0..x - x0 + count];
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                    smooth4(simd, &raw[start..], &height_buf[start..], bw, dst));
+                x += count;
+                continue;
             }
-            let h0 = height_buf[idx];
-            if interior_y && x > 0 && x + 1 < bw && h0 < 0.0 {
-                let above = idx - bw;
-                let below = idx + bw;
-                if height_buf[above - 1] < 0.0
-                    && height_buf[above] < 0.0
-                    && height_buf[above + 1] < 0.0
-                    && height_buf[idx - 1] < 0.0
-                    && height_buf[idx + 1] < 0.0
-                    && height_buf[below - 1] < 0.0
-                    && height_buf[below] < 0.0
-                    && height_buf[below + 1] < 0.0
-                {
-                    out[idx] = (raw[above - 1]
-                        + 2.0 * raw[above]
-                        + raw[above + 1]
-                        + 2.0 * raw[idx - 1]
-                        + 4.0 * c0
-                        + 2.0 * raw[idx + 1]
-                        + raw[below - 1]
-                        + 2.0 * raw[below]
-                        + raw[below + 1])
-                        * (1.0 / 16.0);
-                    continue;
-                }
-            }
-            let mut acc = 0.0f32;
-            let mut wsum = 0.0f32;
-            for dy in 0..3usize {
-                let ny = y as isize + dy as isize - 1;
-                if ny < 0 || ny >= bh as isize {
-                    continue;
-                }
-                let nrow = (ny as usize) * bw;
-                for dx in 0..3usize {
-                    let nx = x as isize + dx as isize - 1;
-                    if nx < 0 || nx >= bw as isize {
-                        continue;
-                    }
-                    let nidx = nrow + nx as usize;
-                    let hn = height_buf[nidx];
-                    let same_surface = (h0 < 0.0 && hn < 0.0) || (h0 >= 0.0 && hn >= 0.0 && (h0 - hn).abs() <= 2.0);
-                    if same_surface {
-                        let w = KERNEL[dy][dx];
-                        acc += raw[nidx] * w;
-                        wsum += w;
+            let i = row + x;
+            let h = height_buf[i];
+            let mut sum = 0.0;
+            let mut acc = 0.0;
+            let mut weights = 0.0;
+            for ny in y.saturating_sub(1)..=(y + 1).min(bh - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(bw - 1) {
+                    let j = ny * bw + nx;
+                    sum += raw[j];
+                    let other = height_buf[j];
+                    if (h < 0.0) == (other < 0.0) && (h - other).abs() <= 2.0 {
+                        let weight = if nx == x { 2.0 } else { 1.0 } * if ny == y { 2.0 } else { 1.0 };
+                        acc += raw[j] * weight;
+                        weights += weight;
                     }
                 }
             }
-            out[idx] = if wsum > 0.0 { acc / wsum } else { c0 };
+            next[x - x0] = if sum == 9.0 { 1.0 } else { acc / weights };
+            x += 1;
         }
+        if y > y0 {
+            raw[row - bw + x0..row - bw + x1].copy_from_slice(&pending);
+        }
+        std::mem::swap(&mut pending, &mut next);
     }
-    out
+    let last = (y1 - 1) * bw;
+    raw[last + x0..last + x1].copy_from_slice(&pending);
+    raw
+}
+
+#[cfg(simd)]
+#[inline(always)]
+fn smooth4<S: fearless_simd::Simd>(simd: S, raw: &[f32], height: &[f32], w: usize, out: &mut [f32]) {
+    use fearless_simd::{f32x4, prelude::*};
+    let splat = |v| f32x4::splat(simd, v);
+    let zero = splat(0.0);
+    for (i, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = i * 4;
+        let taps = |src: &[f32]| {
+            let row = |pos| {
+                let r = &src[pos..pos + 6];
+                [0, 1, 2].map(|j| f32x4::from_slice(simd, &r[j..j + 4]))
+            };
+            [row(x), row(x + w), row(x + 2 * w)]
+        };
+        // Preserve scalar addition order, including the fully shadowed shortcut.
+        let [[a, b, c], [d, e, f], [g, h, i]] = taps(raw);
+        let total = a + b + c + d + e + f + g + h + i;
+        if total.simd_eq(zero).all_true() {
+            *dst = [0.; 4];
+            continue;
+        }
+        let full = total.simd_eq(splat(9.0));
+        if full.all_true() {
+            *dst = [1.; 4];
+            continue;
+        }
+        let [[aa, bb, cc], [dd, center, ff], [gg, hh, ii]] = taps(height);
+        let ground = center.simd_lt(zero);
+        let same = |h: f32x4<S>, w| {
+            let keep = !(ground ^ h.simd_lt(zero)) & (h - center).abs().simd_le(splat(2.0));
+            keep.select(splat(w), zero)
+        };
+        let (wa, wb, wc, wd) = (same(aa, 1.), same(bb, 2.), same(cc, 1.), same(dd, 2.));
+        let (wf, wg, wh, wi) = (same(ff, 2.), same(gg, 1.), same(hh, 2.), same(ii, 1.));
+        let weights = wa + wb + wc + wd + splat(4.) + wf + wg + wh + wi;
+        let acc = a * wa + b * wb + c * wc + d * wd + e * splat(4.) + f * wf + g * wg + h * wh + i * wi;
+        *dst = full.select(splat(1.0), acc / weights).to_array();
+    }
 }
 
 #[cfg(test)]
@@ -1586,6 +1603,44 @@ mod tests {
                         }
                         assert_eq!(value, expected, "{w}x{h} r={r} mixed={mixed} pixel={p}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_filter_matches_unmodified_neighbors_across_clips_and_lane_tails() {
+        for w in 3..24 {
+            let h = 9;
+            let n = w * h;
+            let heights: Vec<_> = (0..n).map(|i| [-1., -1., 0., 1., 3., 8., -1.][i % 7]).collect();
+            let raw: Vec<_> = (0..n)
+                .map(|i| match i / w {
+                    0..=2 => 1.0,
+                    6.. => 0.0,
+                    _ => ((i * 13) % 17) as f32 / 17.,
+                })
+                .collect();
+            for [x0, y0, x1, y1] in [[0, 0, w, h], [1, 1, w - 1, h - 1], [w / 3, 0, w, 5]] {
+                let result = super::smooth_shadows_depth_aware(raw.clone(), &heights, w, h, [x0, y0, x1, y1]);
+                for (p, &actual) in result.iter().enumerate() {
+                    let (x, y) = (p % w, p / w);
+                    if !(x0..x1).contains(&x) || !(y0..y1).contains(&y) {
+                        assert_eq!(actual, raw[p]);
+                        continue;
+                    }
+                    let mut weight = 0.;
+                    let mut sum = 0.;
+                    for (q, &v) in raw.iter().enumerate() {
+                        let (dx, dy) = (x.abs_diff(q % w), y.abs_diff(q / w));
+                        let (a, b): (f32, f32) = (heights[p], heights[q]);
+                        if dx <= 1 && dy <= 1 && ((a < 0. && b < 0.) || (a >= 0. && b >= 0. && (a - b).abs() <= 2.)) {
+                            let k = ((2 - dx) * (2 - dy)) as f32;
+                            weight += k;
+                            sum += k * v;
+                        }
+                    }
+                    assert_eq!(actual, sum / weight, "width={w} x={x} y={y}");
                 }
             }
         }
