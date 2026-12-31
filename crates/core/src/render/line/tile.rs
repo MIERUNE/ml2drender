@@ -376,7 +376,7 @@ impl<'a> LineTile<'a> {
             (sp[0].is_finite() && sp[1].is_finite()).then_some(sp)
         };
         let slice = tess.slice(fl);
-        if slice.vertices.iter().any(|v| v.source_point && project(v.pos).is_none()) {
+        if slice.vertices.iter().any(|v| v.source_point() && project(v.pos).is_none()) {
             return false;
         }
         let LineScratch { segments, vertices, .. } = scratch;
@@ -387,7 +387,7 @@ impl<'a> LineTile<'a> {
                 segments.clear_pts();
                 let mut prev = None;
                 for v in path {
-                    if !v.source_point || prev == Some(v.pos) {
+                    if !v.source_point() || prev == Some(v.pos) {
                         continue;
                     }
                     prev = Some(v.pos);
@@ -399,7 +399,7 @@ impl<'a> LineTile<'a> {
             vertices.points.clear();
             let mut any_crossing = false;
             for v in path {
-                if !v.source_point {
+                if !v.source_point() {
                     continue;
                 }
                 let p = v.pos;
