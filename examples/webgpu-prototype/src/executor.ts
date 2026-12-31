@@ -12,7 +12,7 @@ type LabelBuffer = 'instance' | 'record' | 'paint';
 /** What all labels share: the quads of glyphs and icons, and their pixels. */
 type SheetBuffer = 'quads' | 'texels';
 interface Write { mesh: number; buffer: Buffer; offset: number; start: number; length: number }
-interface MeshSizes { mesh: number; vertex: number; index: number; class: number; shades: number[] }
+interface MeshSizes { mesh: number; vertex: number; index: number; index16?: boolean; class: number; modes?: number[]; shades: number[] }
 interface Header {
   width: number;
   height: number;
@@ -24,8 +24,8 @@ interface Header {
   creates: (MeshSizes | { mesh: number; vertices: number } | { mesh: number; label: Record<LabelBuffer, number> } | { mesh: number; sheet: Record<SheetBuffer, number> })[];
   /** Larger buffers for the sheet, which keep what the old ones hold. */
   grows: { mesh: number; sheet: Record<SheetBuffer, number> }[];
-  /** New shade buffers, whose contents follow in the writes. */
-  resizes: { mesh: number; channel: 0 | 1 | 2; size: number }[];
+  /** New shade buffers or class mode changes, whose contents follow in the writes. */
+  resizes: { mesh: number; channel: 0 | 1 | 2; size?: number; classMode?: number; classSize?: number }[];
   writes: Write[];
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of points, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
@@ -77,11 +77,11 @@ interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; 
 /** What repeats. That of a fill or a background has an offset, and that of a line the lengths in repeats.ts. */
 interface Repeat { along: number; offset?: [number, number, number, number]; outlined?: boolean;
   shift?: number; soft?: number; dash?: [number, number, number] | null; gradient?: [number, number, number] | null }
-interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind, GPUBindGroup>> }
+interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind, GPUBindGroup>>; indexFormat?: GPUIndexFormat; modes?: number[] }
 
 const PLACE = `
 struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, dash: vec4f, ratio: f32, owner: u32, turn: vec2f,
-  offset: vec4f, color: vec4f, along: f32 }
+  offset: vec4f, color: vec4f, along: f32, modes: u32 }
 @group(0) @binding(0) var<uniform> view: View;
 /** Which tile owns each pixel, for tiles that do not own a rectangle. */
 @group(0) @binding(1) var owners: texture_2d<u32>;
@@ -90,12 +90,18 @@ fn place(p: vec2f) -> vec2f { return turned(p) * view.scale + view.shift; }
 fn foreign(p: vec4f) -> bool { return view.owner != 0 && textureLoad(owners, vec2i(p.xy), 0).x != view.owner; }`;
 const VIEW = `${PLACE}
 @group(1) @binding(0) var<storage, read> classes: array<u32>;
-@group(1) @binding(1) var<storage, read> colors: array<vec4f>;`;
+@group(1) @binding(1) var<storage, read> colors: array<vec4f>;
+fn pick0(slot: u32) -> u32 {
+  let m = view.modes & 3u;
+  if (m == 1u) { return 0u; }
+  if (m == 2u) { return slot; }
+  return classes[slot];
+}`;
 
 const FILL = `${VIEW}
 struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat) color: vec4f }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) slot: u32) -> Out {
-  return Out(vec4f(place(p), 0, 1), colors[classes[slot & 0x3fffffff]]);
+  return Out(vec4f(place(p), 0, 1), colors[pick0(slot & 0x3fffffff)]);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -147,7 +153,7 @@ struct Out {
 }
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
   let edge = edgeOf(i);
-  return Out(edge.position, colors[classes[edge.slot & 0x3fffffff]], edge.ends);
+  return Out(edge.position, colors[pick0(edge.slot & 0x3fffffff)], edge.ends);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -161,6 +167,12 @@ const LINE = `${VIEW}
 @group(1) @binding(2) var<storage, read> strokeClasses: array<u32>;
 /** How far a line reaches from its center, how far its gap does, its soft edge, and its offset. */
 @group(1) @binding(3) var<storage, read> strokes: array<vec4f>;
+fn pickStroke(slot: u32) -> u32 {
+  let m = (view.modes >> 2u) & 3u;
+  if (m == 1u) { return 0u; }
+  if (m == 2u) { return slot; }
+  return strokeClasses[slot];
+}
 struct Out {
   @builtin(position) position: vec4f,
   @location(0) @interpolate(flat) color: vec4f,
@@ -170,10 +182,10 @@ struct Out {
 @vertex fn vertex(@location(0) p: vec2f, @location(1) bytes: vec4i, @location(2) flags: u32) -> Out {
   let slot = flags & 0x3fffffff;
   let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
-  let stroke = strokes[strokeClasses[slot]];
+  let stroke = strokes[pickStroke(slot)];
   let extrude = vec4f(bytes) / 63;
   let shift = stroke.w * side.y * extrude.zw + stroke.x * extrude.xy;
-  return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), colors[classes[slot]], stroke.xyz, side);
+  return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), colors[pick0(slot)], stroke.xyz, side);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -303,18 +315,30 @@ ${VIEW}
 @group(1) @binding(3) var<storage, read> disks: array<vec4f>;
 @group(1) @binding(4) var<storage, read> strokeClasses: array<u32>;
 @group(1) @binding(5) var<storage, read> strokeColors: array<vec4f>;
+fn pickDisk(slot: u32) -> u32 {
+  let m = (view.modes >> 2u) & 3u;
+  if (m == 1u) { return 0u; }
+  if (m == 2u) { return slot; }
+  return diskClasses[slot];
+}
+fn pickStroke(slot: u32) -> u32 {
+  let m = (view.modes >> 4u) & 3u;
+  if (m == 1u) { return 0u; }
+  if (m == 2u) { return slot; }
+  return strokeClasses[slot];
+}
 @vertex fn vs(@builtin(vertex_index) i: u32, @location(0) p: vec2f, @location(1) flags: u32) -> Disk {
   let nothing = Disk(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec4f(), 0);
   // Room to spare has no flag.
   if (flags >> 31 == 0) { return nothing; }
   let slot = flags & 0x3fffffff;
-  let disk = disks[diskClasses[slot]];
+  let disk = disks[pickDisk(slot)];
   if (disk.x <= 0) { return nothing; }
   let center = p * view.scale + view.shift;
   let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
   let screen = center + (vec2f(corner) * 2.0 - 1.0) * disk.x;
-  return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(center, disk.xy), colors[classes[slot]],
-    strokeColors[strokeClasses[slot]], disk.z);
+  return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(center, disk.xy), colors[pick0(slot)],
+    strokeColors[pickStroke(slot)], disk.z);
 }
 `;
 
@@ -465,6 +489,7 @@ export class Executor {
   readonly #buildingPipelines: (samples: 1 | 4) => GPURenderPipeline[];
   readonly #building: Partial<Record<1 | 4, GPURenderPipeline[]>> = {};
   readonly #noCover: GPUTextureView;
+  readonly #zeroClass: GPUBuffer;
   #images = new Map<number, Image>();
   /** The sums of the kernels of each heatmap of the frame. */
   #densities: Image[] = [];
@@ -494,6 +519,7 @@ export class Executor {
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
     ] });
     this.#noCover = this.#coverTexture(1, 1).createView();
+    this.#zeroClass = this.#buffer(4, GPUBufferUsage.STORAGE);
     const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { mode = 'shade', count = 1, textured = false, sheet = 0 } = {}) => {
       const module = device.createShaderModule({ code });
       const readOnly = { type: 'read-only-storage' as const };
@@ -626,11 +652,23 @@ export class Executor {
           || header.resizes.some(r => cache.meshes.has(r.mesh)))) cache.draws = '';
       for (const c of header.creates) this.#create(c);
       for (const { mesh, sheet } of header.grows) this.#grow(this.#meshes.get(mesh)!, sheet);
-      for (const { mesh: id, channel, size } of header.resizes) {
+      for (const { mesh: id, channel, size, classMode, classSize } of header.resizes) {
         const mesh = this.#meshes.get(id)!;
-        mesh.buffers[`shade${channel}`]!.destroy();
-        mesh.buffers[`shade${channel}`] = this.#buffer(size, GPUBufferUsage.STORAGE);
-        mesh.binds = {};
+        if (size !== undefined) {
+          mesh.buffers[`shade${channel}`]!.destroy();
+          mesh.buffers[`shade${channel}`] = this.#buffer(size, GPUBufferUsage.STORAGE);
+          mesh.binds = {};
+        }
+        if (classMode !== undefined) {
+          mesh.modes![channel] = classMode;
+          mesh.buffers[`class${channel}`]?.destroy();
+          if (classMode === 0) {
+            mesh.buffers[`class${channel}`] = this.#buffer(classSize!, GPUBufferUsage.STORAGE);
+          } else {
+            delete mesh.buffers[`class${channel}`];
+          }
+          mesh.binds = {};
+        }
       }
       for (const w of header.writes) {
         this.#device.queue.writeBuffer(this.#meshes.get(w.mesh)!.buffers[w.buffer]!, w.offset, payload, w.start, w.length);
@@ -706,13 +744,15 @@ export class Executor {
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = new Uint32Array(data.buffer);
-    draws.forEach(({ turn, owner, repeat, color, picture, perspective, rotation, shadow, ao }, i) => {
+    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, shadow, ao }, i) => {
       if (ao) data.set([shadow!, ...ao], i * 64 + 12);
       if (perspective && rotation) data.set(rotation, i * 64 + 24); // SurfaceView.rotation
       if (!turn) return;
       data.set(repeat?.offset ?? repeat?.gradient ?? (picture && (picture.under?.place ?? [0, 0, 0, 1])) ?? [], i * 64 + 16);
       data.set(color ?? repeat?.dash ?? [+(picture?.under?.nearest ?? 0)], i * 64 + 20);
       data[i * 64 + 24] = repeat?.outlined ? -repeat.along : repeat?.along ?? 0;
+      const m = this.#meshes.get(mesh);
+      if (m?.modes) whole[i * 64 + 25] = this.#modes(kind as Kind, m);
       whole[i * 64 + 13] = owner?.[1] ?? 0;
       data.set(turn, i * 64 + 14);
     });
@@ -818,8 +858,9 @@ export class Executor {
         for (const [first, count] of pieces) pass.draw(count * 6, 1, first * 6);
         return;
       }
+      if (!pieces.length) return;
       pass.setVertexBuffer(0, vertex!);
-      pass.setIndexBuffer(index!, 'uint32');
+      pass.setIndexBuffer(index!, mesh.indexFormat ?? 'uint32');
       for (const [first, count] of pieces) pass.drawIndexed(count, 1, first);
     };
     // A layer that is composited as a whole has a pass of its own.
@@ -932,11 +973,12 @@ export class Executor {
         });
         const draw = (j: number) => {
           const d = draws[j]!;
-          const buffers = this.#meshes.get(d.mesh)!.buffers;
+          const mesh = this.#meshes.get(d.mesh)!;
+          const buffers = mesh.buffers;
           scene.setVertexBuffer(0, buffers.vertex!);
           scene.setBindGroup(0, views.bind, [j * 256]);
           if (d.grid) {
-            scene.setIndexBuffer(buffers.index!, 'uint32');
+            scene.setIndexBuffer(buffers.index!, mesh.indexFormat ?? 'uint32');
             for (const [first, count] of d.pieces) scene.drawIndexed(count, 1, first);
           } else scene.draw(d.pieces[0]![1]);
         };
@@ -1013,24 +1055,42 @@ export class Executor {
     return sheet.binds.dash ??= this.#group('dash', 2, [sheet.buffers.texels!]);
   }
 
-  #bind(kind: Exclude<Kind, Flat | Textured>, { vertex, class0, shade0, class1 = class0, shade1 = shade0, class2, shade2, record, paint }: Mesh['buffers']) {
-    const strip = [class0, shade0, class1, shade1, class2, shade2];
+  #modes(kind: Kind, { buffers, modes }: Mesh): number {
+    if (!modes) return 0;
+    const m0 = modes[0] ?? 0;
+    const m1 = buffers.shade1 ? (modes[1] ?? 0) : m0;
+    const m2 = buffers.shade2 ? (modes[2] ?? 0) : m0;
+    switch (kind) {
+      case 'outline': return m1;
+      case 'fillPattern': return m0 | ((buffers.shade2 ? m2 : m1) << 2);
+      case 'outlinePattern': return (buffers.shade2 ? m1 : m0) | ((buffers.shade2 ? m2 : m1) << 2);
+      default: return m0 | (m1 << 2) | (m2 << 4);
+    }
+  }
+
+  #bind(kind: Exclude<Kind, Flat | Textured>, { vertex, class0, shade0, class1, shade1, class2, shade2, record, paint }: Mesh['buffers']) {
+    const c0 = class0 ?? this.#zeroClass;
+    const c1 = shade1 ? (class1 ?? this.#zeroClass) : c0;
+    const s1 = shade1 ?? shade0;
+    const c2 = shade2 ? (class2 ?? this.#zeroClass) : c0;
+    const s2 = shade2 ?? shade0;
+    const strip = [c0, shade0, c1, s1, c2, s2];
     // An outline without a color of its own has that of the interior.
-    const outlined = class2 ? [class1, shade1] : [class0, shade0];
-    const image = class2 ? [class2, shade2] : [class1, shade1];
+    const outlined = shade2 ? [c1, s1] : [c0, shade0];
+    const image = shade2 ? [c2, s2] : [c1, s1];
     const buffers = {
-      fillPattern: [class0, shade0, ...image],
+      fillPattern: [c0, shade0, ...image],
       outlinePattern: [...outlined, vertex, ...image],
       linePattern: strip,
       gradient: strip,
-      fill: [class0, shade0],
-      kernel: [class0, shade0],
+      fill: [c0, shade0],
+      kernel: [c0, shade0],
       // The color of the interior, if the outline has none.
-      outline: [class1, shade1, vertex],
-      line: [class0, shade0, class1, shade1],
+      outline: [c1, s1, vertex],
+      line: [c0, shade0, c1, s1],
       dash: strip,
       // Any color, if the circles have no stroke.
-      point: [class0, shade0, class1, shade1, class2 ?? class0, shade2 ?? shade0],
+      point: [c0, shade0, c1, s1, c2, s2],
       label: [record, paint],
     }[kind] as GPUBuffer[];
     return this.#group(kind, 1, buffers);
@@ -1079,15 +1139,16 @@ export class Executor {
       return;
     }
     const buffers: Mesh['buffers'] = {
-      vertex: this.#buffer(c.vertex, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE),
-      index: this.#buffer(c.index, GPUBufferUsage.INDEX),
+      vertex: this.#buffer(Math.max(c.vertex, 4), GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE),
+      ...(c.index > 0 ? { index: this.#buffer(c.index, GPUBufferUsage.INDEX) } : {}),
     };
+    const modes = c.modes ?? c.shades.map(() => 0);
     c.shades.forEach((size, i) => {
       const channel = i as 0 | 1 | 2;
-      buffers[`class${channel}`] = this.#buffer(c.class, GPUBufferUsage.STORAGE);
+      if (modes[i] === 0) buffers[`class${channel}`] = this.#buffer(Math.max(c.class, 4), GPUBufferUsage.STORAGE);
       buffers[`shade${channel}`] = this.#buffer(size, GPUBufferUsage.STORAGE);
     });
-    this.#meshes.set(c.mesh, { buffers, binds: {} });
+    this.#meshes.set(c.mesh, { buffers, binds: {}, indexFormat: c.index16 ? 'uint16' : 'uint32', modes });
   }
 
   #coverTexture(width: number, height: number) {
