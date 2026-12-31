@@ -611,11 +611,9 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
 
     // 3. Grounded geometry needs only a running horizon. Elevated geometry can leave gaps.
     let shadow_buf = if shadows {
-        let raw = if let Some(columns) = columns {
-            compute_interval_shadows(&height_buf, &columns, bw, bh, light.shadow_xy, m_per_px, light.tan_polar)
-        } else {
-            compute_horizon_shadows(&height_buf, bw, bh, light.shadow_xy, m_per_px, light.tan_polar)
-        };
+        let sweep = ShadowSweep::new(bw, bh, light.shadow_xy, (m_per_px / light.tan_polar) as f32);
+        let raw = sweep.shadows(&height_buf, columns.as_ref());
+        drop(columns);
         // A partially covered pixel can sample a direct neighbor. The
         // smoothing kernel can still read the original shadow beyond it.
         let bounds =
@@ -1144,125 +1142,429 @@ fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
     }
 }
 
-/// O(W*H) continuous-ray supercover DDA horizon sweep along `shadow_xy` over the 2.5D height buffer
-/// (fast path when all buildings are grounded, `base == 0`).
-///
-/// Each parallel ray tracks its exact continuous minor coordinate (`minor_ex`) and checks the exact
-/// intermediate corner pixel whenever it crosses both a column and row boundary (`t_x = 0.5` vs
-/// `t_minor`), recording the exact subpixel exit distance `d_exit` along the ray. Shadow coverage is
-/// then linearly splatted across the two straddling pixels `(y_floor, y_floor + 1)` so horizontal,
-/// vertical, and arbitrary-angle shadow edges stay smooth with zero periodic sawtooth ripples.
-fn compute_horizon_shadows(
-    height_buf: &[f32],
-    bw: usize,
-    bh: usize,
-    shadow_xy: [f64; 2],
-    m_per_px: f64,
-    tan_polar: f64,
-) -> Vec<f32> {
-    let mut shadow = vec![0.0f32; bw * bh];
-    let k = (m_per_px / tan_polar) as f32;
-    let inv_k = 1.0 / k.max(1e-4);
-    let bias = 0.05f32;
-    let [sx, sy] = shadow_xy;
-    let x_major = sx.abs() >= sy.abs();
-    let slope = if x_major { sy / sx.abs() } else { sx / sy.abs() };
-    let dh_step = ((1.0 + slope * slope).sqrt() as f32) * k;
-    let pos_dir = if x_major { sx >= 0.0 } else { sy >= 0.0 };
-    let (maj_len, min_len) = if x_major { (bw, bh) } else { (bh, bw) };
-    let min_i = min_len as isize;
-    let shift_max = (maj_len as f64 * slope.abs()).ceil() as isize + 2;
+/// March parallel rays one row at a time. The horizon lives in ray coordinates.
+/// Only two rows of heights are needed even for horizontal light.
+struct ShadowSweep {
+    width: usize,
+    rows: usize,
+    across: bool,
+    forward: bool,
+    slope: f64,
+    dh_step: f32,
+    inv_k: f32,
+    k: f32,
+}
 
-    let read_h = |maj: usize, min: isize| -> f32 {
-        if min < 0 || min >= min_i {
-            return 0.0;
+impl ShadowSweep {
+    fn new(bw: usize, bh: usize, [sx, sy]: [f64; 2], k: f32) -> Self {
+        let across = sx.abs() >= sy.abs();
+        let (width, rows, major, minor) = if across { (bh, bw, sx, sy) } else { (bw, bh, sy, sx) };
+        let slope = minor / major.abs();
+        Self {
+            width,
+            rows,
+            across,
+            forward: major >= 0.,
+            slope,
+            dh_step: (1. + slope * slope).sqrt() as f32 * k,
+            k,
+            inv_k: 1. / k.max(1e-4),
         }
-        let idx = if x_major { (min as usize) * bw + maj } else { maj * bw + (min as usize) };
-        height_buf[idx].max(0.0)
-    };
+    }
 
-    for m0 in -shift_max..=(min_i + shift_max) {
-        let (s_start, s_end) = ray_step_bounds(m0, slope, maj_len, min_i);
-        if s_start >= s_end {
-            continue;
+    // Ray zero starts at the first pixel. Leave enough room on either
+    // side for a one-pixel shift per step and the DDA's endpoint padding.
+    fn origin(&self) -> usize {
+        self.rows + 2
+    }
+
+    fn ray_count(&self) -> usize {
+        self.width + 2 * self.origin() + 1
+    }
+
+    fn shared_steps(&self) -> bool {
+        // Adding a ray's integer origin can change round() at a half pixel,
+        // or flip which side of a corner is visited first. Keep those directions
+        // on the original per-ray DDA. Axis and diagonal steps are exact.
+        if self.slope == 0. || self.slope.abs() == 1. {
+            return true;
         }
-        let mut max_k = f32::NEG_INFINITY;
-        let mut prev_maj = 0usize;
-        let mut prev_min = 0isize;
-        let mut prev_ex = 0.0f64;
-        let mut prev_h = 0.0f32;
-        let mut has_prev = false;
+        // The ray clipper treats nearly axial angles as exactly axial.
+        if self.slope.abs() < 1e-9 {
+            return false;
+        }
+        let eps = (self.width + self.rows) as f64 * f64::EPSILON * 8.;
+        (1..self.rows).all(|step| {
+            let d = self.slope * step as f64;
+            let f = (d - d.round()).abs();
+            let prev = self.slope * (step - 1) as f64;
+            let corner = prev.round() != d.round() && ((prev + d) - (prev.round() + d.round())).abs() <= eps;
+            !corner && (f == 0. || f > eps) && f < 0.5 - eps
+        })
+    }
 
-        for step in s_start..s_end {
-            let maj = if pos_dir { step } else { maj_len - 1 - step };
-            let min_ex = m0 as f64 + step as f64 * slope;
-            let min_near = min_ex.round() as isize;
-            let d = step as f32 * dh_step;
+    fn row(&self, step: usize) -> usize {
+        if self.forward { step } else { self.rows - 1 - step }
+    }
 
-            // True 2D DDA transition from previous pixel to current pixel: check exact horizontal/
-            // vertical face crossing so walls at arbitrary slopes exit at exact subpixel `d_exit`.
-            if has_prev {
-                let d_prev = d - dh_step;
-                if min_near != prev_min {
-                    let edge = 0.5 * (prev_min + min_near) as f64;
-                    let t_min = ((edge - prev_ex) / (min_ex - prev_ex)).clamp(0.0, 1.0);
-                    let (t_first, t_second, mid_h) = if t_min < 0.5 {
-                        (t_min as f32, 0.5f32, read_h(prev_maj, min_near))
+    // Advance a full row of rays at once. Entries in the two height rows
+    // include a halo for the two splat taps and the DDA corner sample.
+    fn run(&self, heights: &[f32], shadow: &mut [f32], mask: Option<&[bool]>) {
+        let w = self.width;
+        let mut horizon = vec![f32::NEG_INFINITY; self.ray_count()];
+        let mut prev = vec![f32::NEG_INFINITY; w + 6];
+        let mut curr = prev.clone();
+        let mut incoming = vec![0.; w + 1];
+        let mut result = vec![0.; w];
+        let mut last = 0.0f64;
+        for step in 0..self.rows {
+            let row = self.row(step);
+            for (i, h) in curr[3..3 + w].iter_mut().enumerate() {
+                let z = if self.across { heights[i * self.rows + row] } else { heights[row * w + i] };
+                *h = if z > 0. { z } else { f32::NEG_INFINITY };
+            }
+            let x = step as f64 * self.slope;
+            let low = x.floor();
+            let frac = (x - low) as f32;
+            let left = 1. - frac;
+            let d = step as f32 * self.dh_step;
+            let d_prev = d - self.dh_step;
+            let near = x.round();
+            let before = last.round();
+            let t = if near == before { 0.5 } else { ((0.5 * (before + near) - last) / (x - last)).clamp(0., 1.) };
+            let first = t.min(0.5) as f32 * self.dh_step;
+            let second = t.max(0.5) as f32 * self.dh_step;
+            // Include one ray to the left: it splats into pixel zero.
+            let start = (self.origin() as isize - 1 - low as isize) as usize;
+            let rays = &mut horizon[start..start + w + 1];
+            // The first ray starts one pixel before the visible row, at
+            // index 2 in the three-pixel halo. Align both nearest samples
+            // with that ray, including a possible intermediate corner.
+            let old = (2. + before - low) as usize;
+            let cur = (2. + near - low) as usize;
+            let mid = if t < 0.5 { &prev[cur..] } else { &curr[old..] };
+            let prior = &prev[old..old + w + 1];
+            let next = &curr[cur..cur + w + 1];
+            let middle = &mid[..w + 1];
+            for i in 0..=w {
+                let mut h = rays[i];
+                // Match the order of additions in the two scalar paths:
+                // interval rays compute the exit distance before adding height.
+                if mask.is_some() {
+                    h = h.max(prior[i] + (d_prev + first));
+                    if before != near {
+                        h = h.max(middle[i] + (d_prev + second));
+                    }
+                } else {
+                    h = h.max(prior[i] + d_prev + first);
+                    if before != near {
+                        h = h.max(middle[i] + d_prev + second);
+                    }
+                }
+                incoming[i] = h;
+                rays[i] = h.max(next[i] + d);
+            }
+            // Only the outgoing edge can still receive a splat after a ray ends.
+            let edge = if self.slope > 0. { w } else { 0 };
+            let ray = edge as isize - 1 - low as isize;
+            if step >= ray_step_bounds(ray, self.slope, self.rows, w as isize).1 {
+                incoming[edge] = f32::NEG_INFINITY;
+            }
+            if let Some(mask) = mask {
+                for (v, &skip) in incoming.iter_mut().zip(&mask[start..]) {
+                    if skip {
+                        *v = f32::NEG_INFINITY;
+                    }
+                }
+            }
+            // Gather the contributions from adjacent rays in splat order.
+            for i in 0..w {
+                let z = curr[3 + i].max(0.) + d;
+                let coverage = |v: f32| ((v - z - 0.05) * self.inv_k).clamp(0., 1.);
+                result[i] = (coverage(incoming[i]) * frac + coverage(incoming[i + 1]) * left).min(1.);
+            }
+            if self.across {
+                for (i, &v) in result.iter().enumerate() {
+                    shadow[i * self.rows + row] = v;
+                }
+            } else {
+                shadow[row * w..(row + 1) * w].copy_from_slice(&result);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+            last = x;
+        }
+    }
+
+    fn elevated_rays(&self, columns: &ShadowColumns) -> Vec<bool> {
+        let mut mask = vec![false; self.ray_count()];
+        for (i, col) in columns.heads.iter().enumerate() {
+            if col.0 == 0 {
+                continue;
+            }
+            let (major, minor) =
+                if self.across { (i % self.rows, i / self.rows) } else { (i / self.width, i % self.width) };
+            let step = self.row(major);
+            let center = (minor + self.origin()) as isize - (step as f64 * self.slope).round() as isize;
+            // Corner crossings may also sample the adjacent rays.
+            mask[center as usize - 1..=center as usize + 1].fill(true);
+        }
+        mask
+    }
+
+    fn shadows(&self, heights: &[f32], columns: Option<&ShadowColumns>) -> Vec<f32> {
+        let mut shadow = vec![0.; heights.len()];
+        if let Some(columns) = columns {
+            // Only rays that touch an elevated solid need an interval list.
+            // Avoid a second pass if most rays would need one anyway.
+            // The interval coverage uses a minimum scale for shallow rays.
+            // Below that scale even a grounded span can be partly transparent.
+            if self.shared_steps() && self.k >= 1e-4 {
+                let mask = self.elevated_rays(columns);
+                let rays = self.width + (self.rows as f64 * self.slope.abs()).ceil() as usize;
+                if mask.iter().filter(|&&e| e).count() * 2 < rays {
+                    self.run(heights, &mut shadow, Some(&mask));
+                    self.interval_rays(heights, columns, &mut shadow, Some(&mask));
+                    return shadow;
+                }
+            }
+            self.interval_rays(heights, columns, &mut shadow, None);
+        } else if self.shared_steps() {
+            self.run(heights, &mut shadow, None);
+        } else {
+            self.horizon_rays(heights, &mut shadow);
+        }
+        shadow
+    }
+
+    /// Per-ray DDA for grounded geometry at ambiguous crossings.
+    ///
+    /// Each parallel ray tracks its exact continuous minor coordinate (`minor_ex`) and checks the exact
+    /// intermediate corner pixel whenever it crosses both a column and row boundary (`t_x = 0.5` vs
+    /// `t_minor`), recording the exact subpixel exit distance `d_exit` along the ray. Shadow coverage is
+    /// then linearly splatted across the two straddling pixels `(y_floor, y_floor + 1)` so horizontal,
+    /// vertical, and arbitrary-angle shadow edges stay smooth with zero periodic sawtooth ripples.
+    fn horizon_rays(&self, height_buf: &[f32], shadow: &mut [f32]) {
+        let Self { across: x_major, forward: pos_dir, rows: maj_len, width: min_len, slope, dh_step, inv_k, .. } =
+            *self;
+        let bias = 0.05f32;
+        let bw = if x_major { maj_len } else { min_len };
+        let min_i = min_len as isize;
+        let shift_max = (maj_len as f64 * slope.abs()).ceil() as isize + 2;
+        let read_h = |maj: usize, min: isize| -> f32 {
+            if min < 0 || min >= min_i {
+                return 0.0;
+            }
+            let idx = if x_major { (min as usize) * bw + maj } else { maj * bw + (min as usize) };
+            height_buf[idx].max(0.0)
+        };
+
+        for m0 in -shift_max..=(min_i + shift_max) {
+            let (s_start, s_end) = ray_step_bounds(m0, slope, maj_len, min_i);
+            if s_start >= s_end {
+                continue;
+            }
+            let mut max_k = f32::NEG_INFINITY;
+            let mut prev_maj = 0usize;
+            let mut prev_min = 0isize;
+            let mut prev_ex = 0.0f64;
+            let mut prev_h = 0.0f32;
+            let mut has_prev = false;
+
+            for step in s_start..s_end {
+                let maj = if pos_dir { step } else { maj_len - 1 - step };
+                let min_ex = m0 as f64 + step as f64 * slope;
+                let min_near = min_ex.round() as isize;
+                let d = step as f32 * dh_step;
+
+                // True 2D DDA transition from previous pixel to current pixel: check exact horizontal/
+                // vertical face crossing so walls at arbitrary slopes exit at exact subpixel `d_exit`.
+                if has_prev {
+                    let d_prev = d - dh_step;
+                    if min_near != prev_min {
+                        let edge = 0.5 * (prev_min + min_near) as f64;
+                        let t_min = ((edge - prev_ex) / (min_ex - prev_ex)).clamp(0.0, 1.0);
+                        let (t_first, t_second, mid_h) = if t_min < 0.5 {
+                            (t_min as f32, 0.5f32, read_h(prev_maj, min_near))
+                        } else {
+                            (0.5f32, t_min as f32, read_h(maj, prev_min))
+                        };
+                        if prev_h > 0.0 {
+                            max_k = max_k.max(prev_h + d_prev + t_first * dh_step);
+                        }
+                        if mid_h > 0.0 {
+                            max_k = max_k.max(mid_h + d_prev + t_second * dh_step);
+                        }
+                    } else if prev_h > 0.0 {
+                        max_k = max_k.max(prev_h + d_prev + 0.5 * dh_step);
+                    }
+                }
+
+                // No receiver is below ground. Even the lowest one cannot
+                // be shadowed once the horizon has dropped to its height.
+                if max_k - d > bias {
+                    // Linearly splat shadow coverage across the two pixels straddling `min_ex` so
+                    // consecutive rays blend smoothly without a periodic sawtooth jump.
+                    let m_lo = min_ex.floor() as isize;
+                    let frac = (min_ex - m_lo as f64) as f32;
+                    let w_lo = 1.0 - frac;
+                    let w_hi = frac;
+
+                    for &(m_pix, weight) in &[(m_lo, w_lo), (m_lo + 1, w_hi)] {
+                        if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
+                            continue;
+                        }
+                        let h = read_h(maj, m_pix);
+                        let cur_k = h + d;
+                        let excess = max_k - cur_k;
+                        if excess > bias {
+                            let cov = ((excess - bias) * inv_k).min(1.0);
+                            let idx = if x_major { (m_pix as usize) * bw + maj } else { maj * bw + (m_pix as usize) };
+                            shadow[idx] += cov * weight;
+                        }
+                    }
+                }
+                let cur_h = read_h(maj, min_near);
+                if cur_h > 0.0 {
+                    max_k = max_k.max(cur_h + d);
+                }
+                prev_maj = maj;
+                prev_min = min_near;
+                prev_ex = min_ex;
+                prev_h = cur_h;
+                has_prev = true;
+            }
+        }
+        for s in shadow {
+            if *s > 1.0 {
+                *s = 1.0;
+            }
+        }
+    }
+
+    /// Sweep disjoint intervals for floating structures that let light through underneath.
+    fn interval_rays(&self, height_buf: &[f32], columns: &ShadowColumns, shadow: &mut [f32], mask: Option<&[bool]>) {
+        let k = self.k;
+        let Self { across: x_major, forward: pos_dir, rows: maj_len, width: min_len, slope, dh_step, inv_k, .. } =
+            *self;
+        let bias = 0.05f32;
+        let bw = if x_major { maj_len } else { min_len };
+        let min_i = min_len as isize;
+        let shift_max = (maj_len as f64 * slope.abs()).ceil() as isize + 2;
+        let mut spans: Vec<[f32; 2]> = Vec::with_capacity(8);
+
+        // Keep the sampled column for both the center and exit of each pixel.
+        let pixel = |maj: usize, min: isize| {
+            if min < 0 || min >= min_i {
+                return (0.0, Column::default());
+            }
+            let idx = if x_major { (min as usize) * bw + maj } else { maj * bw + (min as usize) };
+            (height_buf[idx], columns.heads[idx])
+        };
+
+        let push_span = |spans: &mut Vec<[f32; 2]>, lo: f32, hi: f32| {
+            for span in spans.iter_mut() {
+                if lo <= span[1] + 0.05 && hi >= span[0] - 0.05 {
+                    span[0] = span[0].min(lo);
+                    span[1] = span[1].max(hi);
+                    return;
+                }
+            }
+            spans.push([lo, hi]);
+        };
+
+        let cast = |spans: &mut Vec<[f32; 2]>, (top, column): (f32, Column), d: f32| {
+            if top > 0.0 {
+                columns.for_each(column, top, |lo, hi| push_span(spans, lo + d, hi + d));
+            }
+        };
+
+        for m0 in -shift_max..=(min_i + shift_max) {
+            if mask.is_some_and(|m| !m[(m0 + self.origin() as isize) as usize]) {
+                continue;
+            }
+            let (s_start, s_end) = ray_step_bounds(m0, slope, maj_len, min_i);
+            if s_start >= s_end {
+                continue;
+            }
+            spans.clear();
+            let mut prev_maj = 0usize;
+            let mut prev_min = 0isize;
+            let mut prev_ex = 0.0f64;
+            let mut prev_pixel = (0.0, Column::default());
+            let mut has_prev = false;
+
+            for step in s_start..s_end {
+                let maj = if pos_dir { step } else { maj_len - 1 - step };
+                let min_ex = m0 as f64 + step as f64 * slope;
+                let min_near = min_ex.round() as isize;
+                let d = step as f32 * dh_step;
+
+                // 2D DDA transition: record exact subpixel exit span of `prev` and intermediate corner pixel.
+                if has_prev {
+                    let d_prev = d - dh_step;
+                    if min_near != prev_min {
+                        let edge = 0.5 * (prev_min + min_near) as f64;
+                        let t_min = ((edge - prev_ex) / (min_ex - prev_ex)).clamp(0.0, 1.0);
+                        let (t_first, t_second, mid_pixel) = if t_min < 0.5 {
+                            (t_min as f32, 0.5f32, pixel(prev_maj, min_near))
+                        } else {
+                            (0.5f32, t_min as f32, pixel(maj, prev_min))
+                        };
+                        cast(&mut spans, prev_pixel, d_prev + t_first * dh_step);
+                        cast(&mut spans, mid_pixel, d_prev + t_second * dh_step);
                     } else {
-                        (0.5f32, t_min as f32, read_h(maj, prev_min))
-                    };
-                    if prev_h > 0.0 {
-                        max_k = max_k.max(prev_h + d_prev + t_first * dh_step);
+                        cast(&mut spans, prev_pixel, d_prev + 0.5 * dh_step);
                     }
-                    if mid_h > 0.0 {
-                        max_k = max_k.max(mid_h + d_prev + t_second * dh_step);
-                    }
-                } else if prev_h > 0.0 {
-                    max_k = max_k.max(prev_h + d_prev + 0.5 * dh_step);
                 }
-            }
 
-            // No receiver is below ground. Even the lowest one cannot
-            // be shadowed once the horizon has dropped to its height.
-            if max_k - d > bias {
-                // Linearly splat shadow coverage across the two pixels straddling `min_ex` so
-                // consecutive rays blend smoothly without a periodic sawtooth jump.
-                let m_lo = min_ex.floor() as isize;
-                let frac = (min_ex - m_lo as f64) as f32;
-                let w_lo = 1.0 - frac;
-                let w_hi = frac;
-
-                for &(m_pix, weight) in &[(m_lo, w_lo), (m_lo + 1, w_hi)] {
-                    if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
-                        continue;
+                if !spans.is_empty() {
+                    // Discard spans whose top has fallen below ground.
+                    let mut write = 0;
+                    for read in 0..spans.len() {
+                        if spans[read][1] > d - k + bias {
+                            spans[write] = spans[read];
+                            write += 1;
+                        }
                     }
-                    let h = read_h(maj, m_pix);
-                    let cur_k = h + d;
-                    let excess = max_k - cur_k;
-                    if excess > bias {
-                        let cov = ((excess - bias) * inv_k).min(1.0);
+                    spans.truncate(write);
+
+                    let m_lo = min_ex.floor() as isize;
+                    let frac = (min_ex - m_lo as f64) as f32;
+                    for &(m_pix, weight) in &[(m_lo, 1.0 - frac), (m_lo + 1, frac)] {
+                        if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
+                            continue;
+                        }
                         let idx = if x_major { (m_pix as usize) * bw + maj } else { maj * bw + (m_pix as usize) };
-                        shadow[idx] += cov * weight;
+                        let cur_k = height_buf[idx].max(0.0) + d;
+                        let mut cov = 0.0f32;
+                        for &[lo, hi] in &spans {
+                            let from_top = (hi - cur_k - bias) * inv_k;
+                            let from_bot = (cur_k - lo + k) * inv_k;
+                            let c = from_top.min(from_bot).clamp(0.0, 1.0);
+                            if c > cov {
+                                cov = c;
+                            }
+                        }
+                        if cov > 0.0 {
+                            shadow[idx] += cov * weight;
+                        }
                     }
                 }
+
+                prev_pixel = pixel(maj, min_near);
+                cast(&mut spans, prev_pixel, d);
+                prev_maj = maj;
+                prev_min = min_near;
+                prev_ex = min_ex;
+                has_prev = true;
             }
-            let cur_h = read_h(maj, min_near);
-            if cur_h > 0.0 {
-                max_k = max_k.max(cur_h + d);
+        }
+        for s in shadow {
+            if *s > 1.0 {
+                *s = 1.0;
             }
-            prev_maj = maj;
-            prev_min = min_near;
-            prev_ex = min_ex;
-            prev_h = cur_h;
-            has_prev = true;
         }
     }
-    for s in &mut shadow {
-        if *s > 1.0 {
-            *s = 1.0;
-        }
-    }
-    shadow
 }
 
 /// The top of each column is the visible roof. Store the other end in one word:
@@ -1376,144 +1678,6 @@ impl ShadowColumns {
         }
         visit(f32::from_bits(column.0), top);
     }
-}
-
-/// Exact 1D interval sweep along `shadow_xy` when some features have `fill-extrusion-base > 0`.
-/// Floating structures cast detached shadows while letting sunlight pass underneath their `base`,
-/// using the same 2D supercover DDA exit accuracy and linear splatting as `compute_horizon_shadows`.
-fn compute_interval_shadows(
-    height_buf: &[f32],
-    columns: &ShadowColumns,
-    bw: usize,
-    bh: usize,
-    shadow_xy: [f64; 2],
-    m_per_px: f64,
-    tan_polar: f64,
-) -> Vec<f32> {
-    let mut shadow = vec![0.0f32; bw * bh];
-    let k = (m_per_px / tan_polar) as f32;
-    let inv_k = 1.0 / k.max(1e-4);
-    let bias = 0.05f32;
-    let [sx, sy] = shadow_xy;
-    let x_major = sx.abs() >= sy.abs();
-    let slope = if x_major { sy / sx.abs() } else { sx / sy.abs() };
-    let dh_step = ((1.0 + slope * slope).sqrt() as f32) * k;
-    let pos_dir = if x_major { sx >= 0.0 } else { sy >= 0.0 };
-    let (maj_len, min_len) = if x_major { (bw, bh) } else { (bh, bw) };
-    let min_i = min_len as isize;
-    let shift_max = (maj_len as f64 * slope.abs()).ceil() as isize + 2;
-    let mut spans: Vec<[f32; 2]> = Vec::with_capacity(8);
-
-    // Keep the sampled column for both the center and exit of each pixel.
-    let pixel = |maj: usize, min: isize| {
-        if min < 0 || min >= min_i {
-            return (0.0, Column::default());
-        }
-        let idx = if x_major { (min as usize) * bw + maj } else { maj * bw + (min as usize) };
-        (height_buf[idx], columns.heads[idx])
-    };
-
-    let push_span = |spans: &mut Vec<[f32; 2]>, lo: f32, hi: f32| {
-        for span in spans.iter_mut() {
-            if lo <= span[1] + 0.05 && hi >= span[0] - 0.05 {
-                span[0] = span[0].min(lo);
-                span[1] = span[1].max(hi);
-                return;
-            }
-        }
-        spans.push([lo, hi]);
-    };
-
-    let cast = |spans: &mut Vec<[f32; 2]>, (top, column): (f32, Column), d: f32| {
-        if top > 0.0 {
-            columns.for_each(column, top, |lo, hi| push_span(spans, lo + d, hi + d));
-        }
-    };
-
-    for m0 in -shift_max..=(min_i + shift_max) {
-        let (s_start, s_end) = ray_step_bounds(m0, slope, maj_len, min_i);
-        if s_start >= s_end {
-            continue;
-        }
-        spans.clear();
-        let mut prev_maj = 0usize;
-        let mut prev_min = 0isize;
-        let mut prev_ex = 0.0f64;
-        let mut prev_pixel = (0.0, Column::default());
-        let mut has_prev = false;
-
-        for step in s_start..s_end {
-            let maj = if pos_dir { step } else { maj_len - 1 - step };
-            let min_ex = m0 as f64 + step as f64 * slope;
-            let min_near = min_ex.round() as isize;
-            let d = step as f32 * dh_step;
-
-            // 2D DDA transition: record exact subpixel exit span of `prev` and intermediate corner pixel.
-            if has_prev {
-                let d_prev = d - dh_step;
-                if min_near != prev_min {
-                    let edge = 0.5 * (prev_min + min_near) as f64;
-                    let t_min = ((edge - prev_ex) / (min_ex - prev_ex)).clamp(0.0, 1.0);
-                    let (t_first, t_second, mid_pixel) = if t_min < 0.5 {
-                        (t_min as f32, 0.5f32, pixel(prev_maj, min_near))
-                    } else {
-                        (0.5f32, t_min as f32, pixel(maj, prev_min))
-                    };
-                    cast(&mut spans, prev_pixel, d_prev + t_first * dh_step);
-                    cast(&mut spans, mid_pixel, d_prev + t_second * dh_step);
-                } else {
-                    cast(&mut spans, prev_pixel, d_prev + 0.5 * dh_step);
-                }
-            }
-
-            if !spans.is_empty() {
-                // Discard spans whose top has fallen below ground.
-                let mut write = 0;
-                for read in 0..spans.len() {
-                    if spans[read][1] > d - k + bias {
-                        spans[write] = spans[read];
-                        write += 1;
-                    }
-                }
-                spans.truncate(write);
-
-                let m_lo = min_ex.floor() as isize;
-                let frac = (min_ex - m_lo as f64) as f32;
-                for &(m_pix, weight) in &[(m_lo, 1.0 - frac), (m_lo + 1, frac)] {
-                    if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
-                        continue;
-                    }
-                    let idx = if x_major { (m_pix as usize) * bw + maj } else { maj * bw + (m_pix as usize) };
-                    let cur_k = height_buf[idx].max(0.0) + d;
-                    let mut cov = 0.0f32;
-                    for &[lo, hi] in &spans {
-                        let from_top = (hi - cur_k - bias) * inv_k;
-                        let from_bot = (cur_k - lo + k) * inv_k;
-                        let c = from_top.min(from_bot).clamp(0.0, 1.0);
-                        if c > cov {
-                            cov = c;
-                        }
-                    }
-                    if cov > 0.0 {
-                        shadow[idx] += cov * weight;
-                    }
-                }
-            }
-
-            prev_pixel = pixel(maj, min_near);
-            cast(&mut spans, prev_pixel, d);
-            prev_maj = maj;
-            prev_min = min_near;
-            prev_ex = min_ex;
-            has_prev = true;
-        }
-    }
-    for s in &mut shadow {
-        if *s > 1.0 {
-            *s = 1.0;
-        }
-    }
-    shadow
 }
 
 #[inline]
@@ -1633,6 +1797,36 @@ fn smooth4<S: fearless_simd::Simd>(simd: S, raw: &[f32], height: &[f32], w: usiz
 mod tests {
     use crate::{Renderer, View};
     use serde_json::json;
+
+    #[test]
+    fn batched_shadows_match_individual_rays_in_both_axes_and_at_edges() {
+        use super::{ShadowColumns, ShadowSweep};
+        let (w, h) = (41, 29);
+        let mut heights: Vec<_> = (0..w * h)
+            .map(|i| match (i * 17 + i / w) % 13 {
+                0..=4 => -1.,
+                5..=8 => 2.5,
+                _ => 17.,
+            })
+            .collect();
+        let mut columns = ShadowColumns::new(w * h);
+        let bridge = 13 * w + 19;
+        columns.insert(bridge, 0., 4., 12.);
+        columns.insert(bridge, 12., 17., 20.);
+        heights[bridge] = 20.;
+        for slope in [0., 1e-11, 0.039, -0.121, 0.2, -0.5, 0.73, -0.93, 1.] {
+            for dir in [[1., slope], [-1., slope], [slope, 1.], [slope, -1.]] {
+                let sweep = ShadowSweep::new(w, h, dir, 1.25);
+                assert_eq!(sweep.shared_steps(), slope != 1e-11 && slope != 0.2 && slope != -0.5);
+                let mut expected = vec![0.; w * h];
+                sweep.horizon_rays(&heights, &mut expected);
+                assert_eq!(sweep.shadows(&heights, None), expected, "ground {dir:?}");
+                expected.fill(0.);
+                sweep.interval_rays(&heights, &columns, &mut expected, None);
+                assert_eq!(sweep.shadows(&heights, Some(&columns)), expected, "bridge {dir:?}");
+            }
+        }
+    }
 
     #[test]
     fn ao_segments_and_wide_distance_transform_match_point_emitters() {
