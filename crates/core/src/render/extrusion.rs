@@ -1249,7 +1249,7 @@ fn short_ao(distance: &[u8], w: usize, radius: f32, strength: f32, out: &mut [f3
     // The center candidate is at most limit². For limit <= 15 this
     // fits in a byte, so saturating any larger sum cannot change the minimum.
     #[cfg(simd)]
-    if limit <= 15 {
+    if limit <= 15 && w >= 16 {
         return ao_rows(distance, w, r, &light, out, nearest16);
     }
     ao_rows(distance, w, r, &light, out, nearest8);
@@ -1293,21 +1293,33 @@ macro_rules! nearest_columns {
     ($name:ident, $word:ty, $vector:ident, $lanes:literal) => {
         #[inline]
         fn $name(squared: &[$word], r: usize, light: &[f32], dst: &mut [f32]) -> usize {
-            let groups = dst.as_chunks_mut::<$lanes>().0;
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
                 use fearless_simd::{prelude::*, $vector};
-                for (i, group) in groups.iter_mut().enumerate() {
-                    let x = i * $lanes + r;
+                let scan = |x: usize| {
                     let load = |j: usize| $vector::from_slice(simd, &squared[j..j + $lanes]);
                     let mut best = load(x);
                     for dx in 1..=r {
                         let dy2 = load(x - dx).min(load(x + dx));
                         best = best.min(dy2.saturating_add($vector::splat(simd, (dx * dx) as $word)));
                     }
-                    *group = best.to_array().map(|d2| light[d2 as usize]);
+                    best.to_array().map(|d2| light[d2 as usize])
+                };
+                let (groups, tail) = dst.as_chunks_mut::<$lanes>();
+                for (i, group) in groups.iter_mut().enumerate() {
+                    *group = scan(i * $lanes + r);
                 }
-            });
-            groups.len() * $lanes
+                let done = groups.len() * $lanes;
+                // Only squared is read, so overlapping the last complete
+                // vector rewrites identical values without reading past the row.
+                // One to three leftover pixels are cheaper to finish directly.
+                if done != 0 && tail.len() >= 4 {
+                    let last = dst.len() - $lanes;
+                    dst[last..].copy_from_slice(&scan(last + r));
+                    dst.len()
+                } else {
+                    done
+                }
+            })
         }
     };
 }
@@ -1337,6 +1349,29 @@ impl AoStrengths {
             self.peak = self.peak.max(s);
         }
     }
+}
+
+// Full-strength emitters already covered by the distance transform
+// and empty ground both need no work in the remaining scanline pass.
+// Stop before a group containing even one weaker wall.
+#[cfg(simd)]
+#[inline(always)]
+fn skip_handled(row: &[f32], handled: f32) -> usize {
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        use fearless_simd::{f32x4, prelude::*};
+        let zero = f32x4::splat(simd, 0.);
+        let done = f32x4::splat(simd, handled);
+        let groups = row.as_chunks::<4>().0;
+        let mut n = 0;
+        for group in groups {
+            let s = f32x4::from_slice(simd, group);
+            if !(s.simd_eq(zero) | s.simd_eq(done)).all_true() {
+                break;
+            }
+            n += 4;
+        }
+        n
+    })
 }
 
 /// Equal-strength emitters on a scanline form a segment. The nearest point
@@ -1407,6 +1442,10 @@ fn compute_ground_ao(mut emitters: Vec<f32>, w: usize, h: usize, radius: f32, st
             let strength = row[x];
             if strength <= 0.0 || strength == handled {
                 x += 1;
+                #[cfg(simd)]
+                if x + 4 <= w {
+                    x += skip_handled(&row[x..], handled);
+                }
                 continue;
             }
             let start = x;
@@ -2388,7 +2427,7 @@ mod tests {
 
     #[test]
     fn ao_reuses_uniform_storage_and_saturates_far_candidates() {
-        // A 16-pixel group plus a scalar tail. Beyond the wall, a candidate
+        // Two overlapping 16-pixel groups. Beyond the wall, a candidate
         // with dy² + dx² > 255 must never wrap to a nearby wall.
         let (w, h) = (31, 32);
         for radius in [15., 15.01, 25.] {
@@ -2429,8 +2468,30 @@ mod tests {
     }
 
     #[test]
+    fn sparse_walls_survive_skips_over_ground_and_strong_emitters() {
+        // The last wall can be in any SIMD lane, or the scalar tail. With
+        // no strong walls the same scan handles sparse input by itself.
+        for strong in [0., 0.75] {
+            for x in 17..35 {
+                let mut emitters = vec![0.; 35];
+                for i in (0..12).step_by(2) {
+                    emitters[i] = strong;
+                }
+                emitters[x] = 0.25;
+                let mut bounds = super::AoStrengths::default();
+                bounds.include(strong);
+                bounds.include(0.25);
+                let light = super::compute_ground_ao(emitters, 35, 1, 3., bounds);
+                assert_eq!(light[x], 0.75);
+                assert!(light[x - 1] < 1.);
+                assert_eq!(light[x - 3], 1.);
+            }
+        }
+    }
+
+    #[test]
     fn ao_segments_and_wide_distance_transform_match_point_emitters() {
-        for (w, h) in [(1, 7), (13, 9), (29, 4), (264, 2)] {
+        for (w, h) in [(1, 7), (13, 9), (19, 5), (20, 5), (29, 4), (264, 2)] {
             for mixed in [false, true] {
                 let mut strengths = vec![0.0; w * h];
                 for (i, s) in strengths.iter_mut().enumerate() {
