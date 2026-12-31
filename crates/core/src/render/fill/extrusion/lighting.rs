@@ -78,18 +78,13 @@ impl ExtrusionLight {
         std::array::from_fn(|i| ((1. - ao) * self.ambient[i] + self.direct[i] * cos).clamp(0., 1.) as f32)
     }
 
-    pub(super) fn cast(&self, triangle: [Vertex; 3], meter: f64, alpha: f64, effects: &mut Effects) {
-        let [x, y] = self.shadow_xy;
-        let z = self.direction[2];
-        let points = triangle.map(|[u, v, h]| {
-            let d = h.max(0.) * meter / z;
-            [u - x * d, v - y * d, alpha * self.shadow]
-        });
-        effects.triangle(points);
+    /// Where a point casts its shadow, for each unit of its height.
+    pub(crate) fn sun(&self) -> [f64; 2] {
+        if self.shadow > 0. { self.shadow_xy.map(|v| -v / self.direction[2]) } else { [0.; 2] }
     }
 }
 
-// North-up device offsets on the flat map, before rotation and draping. The GPU takes
+// Units of a tile on the flat map, before rotation and draping. The GPU takes
 // the maximum darkness so overlaps and shared edges never stack.
 #[derive(Default)]
 pub(crate) struct Effects {
@@ -98,9 +93,9 @@ pub(crate) struct Effects {
 }
 
 impl Effects {
-    fn triangle(&mut self, points: [Vertex; 3]) {
-        self.shadows
-            .extend(points.map(|[x, y, a]| [(x as f32).to_bits(), (y as f32).to_bits(), (a as f32).to_bits(), 0]));
+    /// Points with their heights in meters. The shader casts them to the ground.
+    pub(super) fn cast(&mut self, points: [Vertex; 3], alpha: f64) {
+        self.shadows.extend(points.map(|[x, y, h]| [x, y, h.max(0.), alpha].map(|v| (v as f32).to_bits())));
     }
 
     pub(super) fn contact(&mut self, a: [f64; 2], b: [f64; 2], alpha: f64) {

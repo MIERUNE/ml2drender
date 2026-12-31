@@ -8,7 +8,7 @@ export class GroundEffects {
 
   constructor(private readonly device: GPUDevice, viewLayout: GPUBindGroupLayout) {
     const mask = device.createShaderModule({ code: `
-      struct View { transform: vec4f, pixel: vec2f, size: vec2f, rotation: vec4f, shadow: f32, ao: f32, radius: f32 }
+      struct View { transform: vec4f, pixel: vec2f, size: vec2f, rotation: vec4f, shadow: f32, ao: f32, radius: f32, sun: vec2f }
       @group(0) @binding(0) var<uniform> view: View;
       struct Pixel { @builtin(position) pos: vec4f, @location(0) strength: f32 }
       fn project(p: vec3f) -> Pixel {
@@ -19,7 +19,8 @@ export class GroundEffects {
         }
         return Pixel(vec4f(xy * view.transform.xy + view.transform.zw, 0, 1), p.z);
       }
-      @vertex fn vs(@location(0) p: vec3f) -> Pixel { return project(vec3f(p.xy, p.z * view.shadow)); }
+      // A corner, its height in meters and the opacity.
+      @vertex fn vs(@location(0) p: vec4f) -> Pixel { return project(vec3f(p.xy + p.z * view.sun, p.w * view.shadow)); }
       // A contact instance stores two endpoints, a unit perpendicular
       // and the feature opacity. Expand the two strips and a cap at the first
       // endpoint. Every vertex of the closed ring starts exactly one edge.
@@ -54,7 +55,7 @@ export class GroundEffects {
       targets: [{ format: 'r8unorm', blend: { color: max, alpha: max } }] };
     this.#mask = device.createRenderPipeline({ layout, fragment,
       vertex: { module: mask, entryPoint: 'vs', buffers: [
-        { arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
+        { arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }] },
       ] },
     });
     this.#contact = device.createRenderPipeline({ layout, fragment,

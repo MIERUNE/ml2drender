@@ -188,7 +188,7 @@ impl Gpu {
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
                 let used = pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 };
                 assert!(used <= mesh["vertex"].len(), "used={used} > vertex.len={}", mesh["vertex"].len());
-                let camera = json!([d["rotation"], d["perspective"], d["heightScale"]]);
+                let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"]]);
                 return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], mesh["vertex"][..used].to_vec())]);
             }
             if d["kind"] == "point" || d["kind"] == "kernel" {
@@ -1727,6 +1727,31 @@ fn circles_release_empty_layers() {
     assert!(scene.gpu.meshes.is_empty());
 }
 
+/// The mesh of a layer of buildings in the only tile that has some.
+fn building(r: &Renderer) -> Rc<render::ExtrusionMesh> {
+    let mut meshes = r.gpu.extrusions.values().filter(|m| !m.rows.is_empty());
+    let mesh = Rc::clone(meshes.next().unwrap());
+    assert!(meshes.next().is_none());
+    mesh
+}
+
+/// Where shadows fall, in device pixels from the middle of the flat map.
+fn shadows(gpu: &Gpu) -> Vec<[f64; 2]> {
+    let draws = gpu.header["draws"].as_array().unwrap().iter().filter(|d| d["kind"] == "effects");
+    draws
+        .flat_map(|d| {
+            let [c, s, dx, dy]: [f64; 4] = serde_json::from_value(d["rotation"].clone()).unwrap();
+            let sun: [f64; 2] = serde_json::from_value(d["sun"].clone()).unwrap();
+            let vertices = &gpu.meshes[&d["mesh"].as_u64().unwrap()]["vertex"];
+            vertices.as_chunks::<16>().0.iter().map(move |v| {
+                let [x, y, h] = [0, 4, 8].map(|i| f64::from(f32::from_le_bytes(v[i..i + 4].try_into().unwrap())));
+                let (x, y) = (x + sun[0] * h, y + sun[1] * h);
+                [x * c - y * s + dx, x * s + y * c + dy]
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn extrusion_depth_tracks_height_edits_and_frame_queries() {
     let buildings = json!({"id":"houses","source":"s","type":"fill-extrusion",
@@ -1766,7 +1791,7 @@ fn contact_edits_keep_the_mesh_but_geometry_edits_replace_it() {
     let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
-    let held = Rc::clone(&r.gpu.extrusions[&1]);
+    let held = building(&r);
     for (key, value) in [("intensity", 0.4), ("radius", 25.)] {
         let property = format!("fill-extrusion-ambient-occlusion-ground-{key}");
         r.apply_layer_edits_json(
@@ -1775,12 +1800,12 @@ fn contact_edits_keep_the_mesh_but_geometry_edits_replace_it() {
         .unwrap();
         gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
         assert_eq!(gpu.written, 0);
-        assert!(Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+        assert!(Rc::ptr_eq(&held, &building(&r)));
     }
     r.update_geojson("s", &[regular(1, [0.048, 0.044], 0.01, 4)], &[]).unwrap();
     gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
     assert!(gpu.written > 0);
-    assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+    assert!(!Rc::ptr_eq(&held, &building(&r)));
 }
 
 #[test]
@@ -1793,11 +1818,11 @@ fn pitch_keeps_building_vertices_and_picks_with_each_frames_camera() {
     r.set_global_state_json(Some(r#"{"h":3000}"#)).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     let original = r.take_feature_index().unwrap();
-    let held = Rc::clone(&r.gpu.extrusions[&1]);
+    let held = building(&r);
     gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
     let tilted = r.take_feature_index().unwrap();
     assert_eq!(gpu.written, 0);
-    assert!(Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+    assert!(Rc::ptr_eq(&held, &building(&r)));
     r.set_global_state_json(Some(r#"{"h":20}"#)).unwrap();
     gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
     assert!(gpu.written > 0);
@@ -1921,13 +1946,10 @@ fn map_light_turns_with_the_footprint_and_viewport_light_stays_fixed() {
         gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
         assert_eq!(gpu.header["skipped"], json!([]));
         let effect = gpu.header["draws"].as_array().unwrap().iter().find(|d| d["kind"] == "effects").unwrap();
-        let bytes = &gpu.meshes[&effect["mesh"].as_u64().unwrap()]["vertex"];
-        let [c, s, tx, ty]: [f64; 4] = serde_json::from_value(effect["rotation"].clone()).unwrap();
+        assert!(!effect["sun"].is_null());
         let mut far = [0_f64; 2];
-        for v in bytes.as_chunks::<16>().0 {
-            let [x, y] = [0, 4].map(|i| f32::from_le_bytes(v[i..i + 4].try_into().unwrap()) as f64);
-            far[0] = far[0].max(x * c - y * s + tx);
-            far[1] = far[1].max(x * s + y * c + ty);
+        for [x, y] in shadows(&gpu) {
+            far = [far[0].max(x), far[1].max(y)];
         }
         far
     };
@@ -1975,7 +1997,7 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame().unwrap());
     let first = gpu.scene();
-    let held = Rc::clone(&r.gpu.extrusions[&1]);
+    let held = building(&r);
     assert_eq!(first.len(), 3);
     assert!(first[0].2.len() < 128 * 128 / 2);
     for (pitch, bearing) in [(42., 0.), (42., 29.), (60., 90.), (0., 0.)] {
@@ -1983,7 +2005,7 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
         gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
         assert_eq!(gpu.written, 0);
         let scene = gpu.scene();
-        assert!(Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+        assert!(Rc::ptr_eq(&held, &building(&r)));
         assert_eq!(scene == first, pitch == 0.);
         assert!(!scene[0].2.is_empty());
         let index = r.take_feature_index().unwrap();
@@ -1991,7 +2013,7 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     }
     r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![15.; 129 * 129]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
-    assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+    assert!(!Rc::ptr_eq(&held, &building(&r)));
 }
 
 #[test]
@@ -2083,7 +2105,7 @@ fn one_instance_per_wall_preserves_the_projection_and_pick_triangles() {
     r.enable_feature_queries();
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame().unwrap());
-    let surface = &r.gpu.extrusions[&1].rows;
+    let surface = &building(&r).rows;
     let instances = surface.as_chunks::<3>().0;
     let walls: Vec<_> = instances.iter().filter(|r| r[2][0] == WALL_TAG).collect();
     assert_eq!(walls.len(), 4);
@@ -2111,14 +2133,14 @@ fn flat_buildings_keep_vertices_and_update_picks_when_panning() {
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
     let first = r.take_feature_index().unwrap();
-    let held = Rc::clone(&r.gpu.extrusions[&1]);
+    let held = building(&r);
     let mut last = Vec::new();
     for center in [[0.055, 35.693], [0.055, 35.681], start.center] {
         let moved = View { center, ..start };
         r.set_view(moved);
         gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
         assert_eq!(gpu.written, 0);
-        assert!(Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+        assert!(Rc::ptr_eq(&held, &building(&r)));
 
         let mut fresh = renderer(&features, &layers, moved);
         fresh.enable_feature_queries();
@@ -2133,20 +2155,76 @@ fn flat_buildings_keep_vertices_and_update_picks_when_panning() {
         last = current;
     }
     assert_hits(&mut r, first, &last);
-    r.set_view(View { zoom: 12.25, ..start });
-    gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
-    assert!(gpu.written > 0);
 }
 
 #[test]
-fn sloped_roofs_rebuild_when_the_meter_scale_changes() {
-    let layers = [json!({"id":"tower","type":"fill-extrusion","source":"s",
-        "layout":{"fill-extrusion-roof-shape":"gabled"},"paint":{"fill-extrusion-height":300}})];
-    let mut r = renderer(&[regular(1, view().center, 0.01, 4)], &layers, view());
+fn buildings_send_only_new_tiles_when_the_view_moves_or_zooms() {
+    let layer = |shape: &str| {
+        json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":shape,"fill-extrusion-rounded-corner-distance":5},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-ambient-occlusion-wall-intensity":0.5,
+            "fill-extrusion-ambient-occlusion-wall-radius":40,"fill-extrusion-ambient-occlusion-ground-intensity":0.5,
+            "fill-extrusion-ambient-occlusion-ground-radius":20,"fill-extrusion-translate":[7,-4]}})
+    };
+    // One in each of the four tiles around the corner, and one in a fifth.
+    let at = [[0.02, 0.02], [-0.02, 0.02], [0.02, -0.02], [-0.02, -0.02], [0.13, 0.02]];
+    let features: Vec<_> = (0..5).map(|i| regular(i, at[i], 0.002, 4)).collect();
+    let home = View { center: [0., 0.], ..view() };
+    for (shape, hills) in [("flat", false), ("gabled", false), ("dome", true)] {
+        let mut doc: J = serde_json::from_str(&document(&features, &[layer(shape)])).unwrap();
+        doc["light"] = json!({"anchor":"map","position":[1.,30.,45.],"shadow-intensity":0.4});
+        let start = |view: View| {
+            let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+            if hills {
+                r.set_gpu_terrain([-0.3, -0.3, 0.3, 0.3], [2, 2], vec![400., 0., 0., 300.]).unwrap();
+            }
+            r.enable_feature_queries();
+            r
+        };
+        let mut r = start(home);
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame().unwrap());
+        let whole = gpu.written;
+        let mut check = |view: View, pitch: f64| {
+            r.set_view(view);
+            gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
+            let mut fresh = start(view);
+            let mut expected = Gpu::default();
+            expected.apply(&fresh.gpu_frame_at_pitch(pitch).unwrap());
+            assert!(gpu.scene() == expected.scene(), "{shape}: triangles or places differ");
+            // A draped map answers only points.
+            let [kept, new] = [&mut r, &mut fresh].map(|r| r.take_feature_index().unwrap());
+            let mut found = 0;
+            for (x, y) in (0..512).step_by(8).flat_map(|x| (0..512).step_by(8).map(move |y| (x, y))) {
+                let [kept, new] =
+                    [&kept, &new].map(|i| i.query_json(&json!({"bounds":[x, y, x, y]}).to_string()).unwrap());
+                assert_eq!(kept, new, "{shape}: hits at {x}, {y}");
+                found += usize::from(new != "[]");
+            }
+            assert!(found > 0);
+            gpu.written
+        };
+        let moved = |x: f64, y: f64| View { center: [x, y], ..home };
+        assert_eq!(check(moved(0.003, -0.002), 0.), 0);
+        assert_eq!(check(View { pixel_ratio: 1.5, zoom: 12.8, ..home }, 0.), 0);
+        // A tilted flat map is a plane of two triangles.
+        let plane = if hills { 0 } else { 6 * 16 };
+        assert_eq!(check(View { zoom: 12.4, bearing: 20., ..moved(0.003, 0.004) }, 40.), plane);
+        let entered = check(moved(0.05, 0.), 0.);
+        assert!((1..whole / 3).contains(&entered), "{shape}: {entered} of {whole}");
+    }
+}
+
+#[test]
+fn an_edited_building_leaves_other_tiles_alone() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":300}});
+    let at = [[0.02, 0.02], [-0.02, 0.02], [0.02, -0.02], [-0.02, -0.02]];
+    let features: Vec<_> = (0..4).map(|i| regular(i, at[i], 0.002, 4)).collect();
+    let mut r = renderer(&features, &[layer], View { center: [0., 0.], ..view() });
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame().unwrap());
-    let held = Rc::clone(&r.gpu.extrusions[&1]);
-    r.set_view(View { center: [0.044, 0.05], ..view() });
+    let whole = gpu.written;
+    r.update_geojson("s", &[regular(2, [0.021, -0.02], 0.002, 5)], &[]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
-    assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+    assert!((1..whole / 2).contains(&gpu.written), "{} of {whole}", gpu.written);
 }

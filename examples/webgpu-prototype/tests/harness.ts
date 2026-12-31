@@ -905,6 +905,56 @@ const tests = {
     return out;
   },
 
+  /** Move the view over held buildings, and compare each frame with that of a new core. */
+  async heldBuildings() {
+    const features = Array.from({ length: 900 }, (_, id) => {
+      const [x, y] = [-200 + id % 30 * 32, -200 + Math.floor(id / 30) * 32];
+      const ring = [[x, y], [x + 20, y], [x + 20, y + 18], [x, y + 18], [x, y]].map(([x, y]) => toLngLat(x!, y!));
+      return { type: 'Feature', id, properties: { height: 80 + id * 37 % 300 }, geometry: { type: 'Polygon', coordinates: [ring] } };
+    });
+    const doc = { version: 8, light: { anchor: 'map', position: [1.15, 210, 40], 'shadow-intensity': 0.4 },
+      sources: { s: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
+      layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#eee' } },
+        { id: 'houses', type: 'fill-extrusion', source: 's', paint: {
+          'fill-extrusion-height': ['get', 'height'], 'fill-extrusion-opacity': 0.7,
+          'fill-extrusion-color': ['case', ['==', ['%', ['id'], 2], 0], '#c84', '#48c'],
+          'fill-extrusion-ambient-occlusion-ground-intensity': 0.5, 'fill-extrusion-ambient-occlusion-ground-radius': 20,
+        } }] };
+    const home = view();
+    const [x, y] = home.center;
+    const steps: [string, View][] = [
+      ['start', home], ['pan', { ...home, center: [x + 0.0031, y - 0.0017] }],
+      ['zoom', { ...home, zoom: home.zoom + 0.37 }],
+      ['tilt', { ...home, center: [x - 0.002, y + 0.001], zoom: home.zoom + 0.2, bearing: 33, pitch: 45 }],
+      ['back', home],
+    ];
+    const probes = Array.from({ length: 400 }, (_, i) => [i % 20 * 25 + 13.3, Math.floor(i / 20) * 25 + 11.7] as const);
+    // Read the pixels right after the draw, before the browser presents the canvas.
+    const draw = async (executor: Executor, core: Core, camera: View) => {
+      executor.change(core, () => core.setView(camera));
+      return { uploaded: executor.uploaded, rgba: await executor.pixels(), hits: probes.map(at => JSON.stringify(executor.hits(...at))) };
+    };
+    const core = new Core(wasm, doc, home);
+    const held = await gpu();
+    const kept = [];
+    for (const [, camera] of steps) kept.push(await draw(held, core, camera));
+    held.destroy();
+    core.free();
+    const out = [];
+    for (const [i, [step, camera]] of steps.entries()) {
+      const [fresh, executor] = [new Core(wasm, doc, camera), await gpu()];
+      const [a, b] = [kept[i]!, await draw(executor, fresh, camera)];
+      let pixels = 0;
+      for (let k = 0; k < b.rgba.length; k += 4) pixels += +[0, 1, 2].some(c => Math.abs(a.rgba[k + c]! - b.rgba[k + c]!) > 1);
+      out.push({ step, uploaded: a.uploaded, whole: b.uploaded, pixels, hits: b.hits.filter((hit, k) => hit !== a.hits[k]).length,
+        // The scene shows buildings, not only the background.
+        found: b.hits.filter(hit => hit !== '[]').length });
+      executor.destroy();
+      fresh.free();
+    }
+    return out;
+  },
+
   async circles(sorted: boolean) {
     const list = points(1200);
     list[1] = label(2, 252, 260);
