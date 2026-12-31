@@ -894,8 +894,7 @@ pub fn shape_text(
         });
         input.section.resize(input.chars.len(), ctx.sections.len() - 1);
     }
-    input.trim();
-    if input.chars.is_empty() {
+    if input.chars.iter().all(|&c| unicode::is_whitespace(c)) {
         return None;
     }
     #[cfg(feature = "font-faces")]
@@ -1803,7 +1802,7 @@ mod tests {
         let g = latin_cjk_glyphs();
         let images = crate::sprite::ImageMap::default();
         let lh = ONE_EM * 1.2;
-        let run = |text: &str, max_width: f64, anchor: &str, justify: &str| {
+        let shape = |text: &str, max_width: f64, anchor: &str, justify: &str, breaking: LineBreaking| {
             shape_text(
                 &Formatted::from(text.to_owned()),
                 &g,
@@ -1819,9 +1818,12 @@ mod tests {
                 false,
                 24.0,
                 24.0,
-                LineBreaking::GlJs,
+                breaking,
             )
             .unwrap()
+        };
+        let run = |text: &str, max_width: f64, anchor: &str, justify: &str| {
+            shape(text, max_width, anchor, justify, LineBreaking::GlJs)
         };
 
         // Explicit newline forces a break even with infinite max_width.
@@ -1839,12 +1841,13 @@ mod tests {
         let middle_ws = run("foo\n  \nbar", f64::INFINITY, "center", "center");
         assert_eq!(line_glyph_counts(&middle_ws), vec![3, 0, 3]);
 
-        // Leading/trailing newlines and spaces are trimmed before breaking (no spurious empty lines).
-        let outer = run("\n  foo  \n\n", 40.0, "top-left", "left");
-        assert_eq!(line_glyph_counts(&outer), vec![3]);
-        assert_eq!(outer.text, "foo");
-        assert!((outer.bottom - outer.top - lh).abs() < 1e-9);
-        assert!((outer.left - 0.0).abs() < 1e-9 && (outer.right - 30.0).abs() < 1e-9);
+        // Outer blank lines take up space, as with `\n` between a missing and a present name.
+        for breaking in [LineBreaking::GlJs, LineBreaking::Unicode] {
+            let outer = shape("\n  foo  \n\n", 40.0, "top-left", "left", breaking);
+            assert_eq!(line_glyph_counts(&outer), vec![0, 3, 0]);
+            assert!((outer.bottom - outer.top - 3.0 * lh).abs() < 1e-9);
+            assert!((outer.left - 0.0).abs() < 1e-9 && (outer.right - 30.0).abs() < 1e-9);
+        }
 
         // Hyphen and slash break opportunities wrap cleanly.
         let hyphen = run("north-south", 70.0, "center", "center");
