@@ -102,12 +102,75 @@ impl Buildings {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> Self {
         let paint_set = |key| layer.paint_properties().is_set(key);
         let layout_set = |key| layer.layout_properties().is_set(key);
-        let roof_color = paint_set(Paint::FillExtrusionRoofColor);
-        let roof_height = paint_set(Paint::FillExtrusionRoofHeight);
-        let roof_shape = layout_set(Layout::FillExtrusionRoofShape);
-        let roof_direction = layout_set(Layout::FillExtrusionRoofDirection);
+        let has_base =
+            paint_set(Paint::FillExtrusionBase) || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionBase);
+        let has_color = paint_set(Paint::FillExtrusionColor)
+            || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionColor);
+        let has_roof_color = paint_set(Paint::FillExtrusionRoofColor)
+            || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionRoofColor);
+        let has_roof_height = paint_set(Paint::FillExtrusionRoofHeight)
+            || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionRoofHeight);
+        let has_roof_shape = layout_set(Layout::FillExtrusionRoofShape);
+        let has_roof_direction = layout_set(Layout::FillExtrusionRoofDirection);
         let rounding = layout_set(Layout::FillExtrusionRoundedCornerDistance)
             .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
+
+        let dummy = dummy_tile();
+        let paint_const =
+            |key: Paint| layer.paint(key).is_feature_constant() && !ctx.has_paint_transition_key(layer.index, key);
+        let rgb = |v: &Value| opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8));
+
+        let const_height = paint_const(Paint::FillExtrusionHeight)
+            .then(|| num(&ctx.paint(layer, Paint::FillExtrusionHeight, None, &dummy)).max(0.));
+        if let Some(h) = const_height
+            && !h.is_finite()
+        {
+            return Self { buckets: Vec::new(), all: Vec::new() };
+        }
+        let const_base = if !has_base {
+            Some(0.0)
+        } else if paint_const(Paint::FillExtrusionBase) {
+            Some(num(&ctx.paint(layer, Paint::FillExtrusionBase, None, &dummy)).max(0.))
+        } else {
+            None
+        };
+        let const_wall = (!has_color || paint_const(Paint::FillExtrusionColor))
+            .then(|| rgb(&ctx.paint(layer, Paint::FillExtrusionColor, None, &dummy)).unwrap_or_default());
+        let const_roof = if !has_roof_color {
+            const_wall
+        } else if paint_const(Paint::FillExtrusionRoofColor) {
+            match rgb(&ctx.paint(layer, Paint::FillExtrusionRoofColor, None, &dummy)) {
+                Some(c) => Some(c),
+                None => const_wall,
+            }
+        } else {
+            None
+        };
+        let const_shape = if !has_roof_shape {
+            Some(RoofShape::Flat)
+        } else if layer.layout(Layout::FillExtrusionRoofShape).is_feature_constant() {
+            Some(RoofShape::parse(
+                ctx.eval(layer.layout(Layout::FillExtrusionRoofShape), None, &dummy, ctx.transform.zoom).as_str(),
+            ))
+        } else {
+            None
+        };
+        let const_roof_height = if !has_roof_height {
+            Some(None)
+        } else if paint_const(Paint::FillExtrusionRoofHeight) {
+            let v = ctx.paint(layer, Paint::FillExtrusionRoofHeight, None, &dummy);
+            Some((!matches!(v, Value::Null)).then(|| num(&v).max(0.)))
+        } else {
+            None
+        };
+        let const_roof_direction = if !has_roof_direction {
+            Some(None)
+        } else if layer.layout(Layout::FillExtrusionRoofDirection).is_feature_constant() {
+            Some(ctx.eval(layer.layout(Layout::FillExtrusionRoofDirection), None, &dummy, ctx.transform.zoom).as_f64())
+        } else {
+            None
+        };
+
         let (mut earcut, mut holes, mut scratch) = (None, Vec::new(), Vec::new());
         let mut out = Self { buckets: Vec::with_capacity(tiles.len()), all: Vec::new() };
         for (tile, tf) in tiles.iter().enumerate() {
@@ -117,14 +180,15 @@ impl Buildings {
                 let feature = &bucket.features[index];
                 let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
                 let layout = |key| ctx.eval(layer.layout(key), Some(feature), &tf.tile, ctx.transform.zoom);
-                let rgb = |v: &Value| opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8));
-                let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
+                let height = const_height.unwrap_or_else(|| num(&paint(Paint::FillExtrusionHeight)).max(0.));
                 if !height.is_finite() {
                     continue;
                 }
-                let base = num(&paint(Paint::FillExtrusionBase)).max(0.).min(height);
-                let wall = rgb(&paint(Paint::FillExtrusionColor)).unwrap_or_default();
-                let roof = roof_color.then(|| rgb(&paint(Paint::FillExtrusionRoofColor))).flatten().unwrap_or(wall);
+                let base = const_base.unwrap_or_else(|| num(&paint(Paint::FillExtrusionBase)).max(0.)).min(height);
+                let wall = const_wall.unwrap_or_else(|| rgb(&paint(Paint::FillExtrusionColor)).unwrap_or_default());
+                let roof = const_roof.unwrap_or_else(|| {
+                    has_roof_color.then(|| rgb(&paint(Paint::FillExtrusionRoofColor))).flatten().unwrap_or(wall)
+                });
                 if feature.ty == GeomType::Polygon {
                     for p in &bucket.polygons[polygons.clone()] {
                         let points = &bucket.points[p.points.clone()];
@@ -140,18 +204,17 @@ impl Buildings {
                     base,
                     wall,
                     roof,
-                    shape: if roof_shape {
-                        RoofShape::parse(layout(Layout::FillExtrusionRoofShape).as_str())
-                    } else {
-                        RoofShape::Flat
-                    },
-                    roof_height: roof_height
-                        .then(|| paint(Paint::FillExtrusionRoofHeight))
-                        .filter(|v| !matches!(v, Value::Null))
-                        .map(|v| num(&v).max(0.)),
-                    roof_direction: roof_direction
-                        .then(|| layout(Layout::FillExtrusionRoofDirection).as_f64())
-                        .flatten(),
+                    shape: const_shape
+                        .unwrap_or_else(|| RoofShape::parse(layout(Layout::FillExtrusionRoofShape).as_str())),
+                    roof_height: const_roof_height.unwrap_or_else(|| {
+                        has_roof_height
+                            .then(|| paint(Paint::FillExtrusionRoofHeight))
+                            .filter(|v| !matches!(v, Value::Null))
+                            .map(|v| num(&v).max(0.))
+                    }),
+                    roof_direction: const_roof_direction.unwrap_or_else(|| {
+                        has_roof_direction.then(|| layout(Layout::FillExtrusionRoofDirection).as_f64()).flatten()
+                    }),
                 });
             }
             drop(triangles);

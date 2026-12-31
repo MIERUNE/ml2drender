@@ -43,6 +43,12 @@ struct LightParams {
     ground_amb_share: [f32; 3],
     /// Direct share of total horizontal ground illumination (`dir / (amb + dir)`), attenuated by shadow.
     ground_dir_share: [f32; 3],
+    /// True when all three RGB channels share the same ground illumination weights (gray/white light).
+    #[cfg(simd)]
+    ground_gray: bool,
+    /// True when using implicit ambient with pure white directional light (`color == [1, 1, 1]`).
+    #[cfg(simd)]
+    white_light: bool,
 }
 
 impl LightParams {
@@ -86,6 +92,14 @@ impl LightParams {
             ground_dir_share[c] = dir / total;
         }
 
+        #[cfg(simd)]
+        let ground_gray = ground_amb_share[0] == ground_amb_share[1]
+            && ground_amb_share[1] == ground_amb_share[2]
+            && ground_dir_share[0] == ground_dir_share[1]
+            && ground_dir_share[1] == ground_dir_share[2];
+        #[cfg(simd)]
+        let white_light = explicit_ambient.is_none() && color == [1.0, 1.0, 1.0];
+
         Self {
             dir: [(radius * sa * sp) as f32, (-radius * ca * sp) as f32, (radius * cp) as f32],
             shadow_xy: [-sa, ca],
@@ -97,6 +111,10 @@ impl LightParams {
             explicit_ambient,
             ground_amb_share,
             ground_dir_share,
+            #[cfg(simd)]
+            ground_gray,
+            #[cfg(simd)]
+            white_light,
         }
     }
 
@@ -348,12 +366,12 @@ impl RoofFace {
         match *self {
             Self::Triangle(t) => {
                 if let Some(setup) = raster::Setup::new(clip, t.map(project)) {
-                    setup.runs(run);
+                    setup.runs_banded(run);
                 }
             }
             Self::Quad(q) => {
                 if let Some(setup) = raster::Setup::quad(clip, q.map(project)) {
-                    setup.runs(run);
+                    setup.runs_banded(run);
                 }
             }
         }
@@ -363,21 +381,30 @@ impl RoofFace {
     // height, material and edge coverage are updated once per pixel row.
     #[inline(always)]
     fn pixel_rows(&self, bounds: (f64, f64, usize, usize), mut flush: impl FnMut(usize, [(usize, usize); 3])) {
-        let mut current = None;
+        let mut current = usize::MAX;
+        let mut row_end = 0usize;
         let mut sub = [(0, 0); 3];
         self.runs(bounds, |sy, left, right| {
-            let y = sy / 3;
-            if current != Some(y) {
-                if let Some(prev) = current {
-                    flush(prev, sub);
+            if sy >= row_end {
+                if current != usize::MAX {
+                    flush(current, sub);
+                    if sy < row_end + 3 {
+                        current += 1;
+                        row_end += 3;
+                    } else {
+                        current = sy / 3;
+                        row_end = current * 3 + 3;
+                    }
+                } else {
+                    current = sy / 3;
+                    row_end = current * 3 + 3;
                 }
-                current = Some(y);
                 sub = [(0, 0); 3];
             }
-            sub[sy % 3] = (left, right);
+            sub[sy - (row_end - 3)] = (left, right);
         });
-        if let Some(y) = current {
-            flush(y, sub);
+        if current != usize::MAX {
+            flush(current, sub);
         }
     }
 }
@@ -633,18 +660,46 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         }
         if let Some((field, grid)) = &field {
             let shades = field::Shades::new(&light);
-            for y in cy0..cy1 {
-                let row = y * target.w;
-                let mut x = cx0;
-                while x < cx1 {
-                    let shown = |x: usize| target.visible(row + x) && !(opaque && target.depth[row + x] > 0.0);
-                    let from = x;
-                    let show = shown(x);
-                    while x < cx1 && shown(x) == show {
-                        x += 1;
+            let step = field::Field::row_step(grid);
+            if !target.cull && opaque {
+                for y in cy0..cy1 {
+                    let row = y * target.w;
+                    let depths = &target.depth[row + cx0..row + cx1];
+                    let mut i = 0;
+                    while i < depths.len() {
+                        while i < depths.len() && depths[i] > 0.0 {
+                            i += 1;
+                        }
+                        let from = i;
+                        while i < depths.len() && depths[i] <= 0.0 {
+                            i += 1;
+                        }
+                        if from < i {
+                            field.shade_row(
+                                grid,
+                                step,
+                                &shades,
+                                cx0 + from,
+                                y,
+                                &mut target.px[row + cx0 + from..row + cx0 + i],
+                            );
+                        }
                     }
-                    if show {
-                        field.shade_row(grid, &shades, from, y, &mut target.px[row + from..row + x]);
+                }
+            } else {
+                for y in cy0..cy1 {
+                    let row = y * target.w;
+                    let mut x = cx0;
+                    while x < cx1 {
+                        let shown = |x: usize| target.visible(row + x) && !(opaque && target.depth[row + x] > 0.0);
+                        let from = x;
+                        let show = shown(x);
+                        while x < cx1 && shown(x) == show {
+                            x += 1;
+                        }
+                        if show {
+                            field.shade_row(grid, step, &shades, from, y, &mut target.px[row + from..row + x]);
+                        }
                     }
                 }
             }
@@ -657,10 +712,13 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
 
     let cw = cx1 - cx0;
     let ch = cy1 - cy0;
-    let cull_min_x = cx0 as f64 - MAX_PAD_PX as f64;
-    let cull_max_x = cx1 as f64 + MAX_PAD_PX as f64;
-    let cull_min_y = cy0 as f64 - MAX_PAD_PX as f64;
-    let cull_max_y = cy1 as f64 + MAX_PAD_PX as f64;
+    let ao_pad = (ao_radius_px.ceil() as usize).min(MAX_PAD_PX);
+    let maybe_shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4;
+    let cull_pad = if maybe_shadows { MAX_PAD_PX } else { ao_pad.max(1) };
+    let cull_min_x = cx0 as f64 - cull_pad as f64;
+    let cull_max_x = cx1 as f64 + cull_pad as f64;
+    let cull_min_y = cy0 as f64 - cull_pad as f64;
+    let cull_max_y = cy1 as f64 + cull_pad as f64;
 
     let mut shapes: Vec<FeatureShape> = Vec::new();
     let mut max_height_m: f32 = 0.0;
@@ -726,8 +784,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     // Pad the height/AO buffer so buildings just outside the tile/clip cast AO and shadows seamlessly in.
     // Cap the border before adding it to window coordinates. The radius
     // itself still controls the falloff, even when it exceeds usize::MAX.
-    let ao_pad = (ao_radius_px.ceil() as usize).min(MAX_PAD_PX);
-    let shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4 && max_height_m > 0.0;
+    let shadows = maybe_shadows && max_height_m > 0.0;
     let shadow_reach =
         if shadows { ((f64::from(max_height_m) / m_per_px) * light.tan_polar).ceil() as usize } else { 0 };
     let sun_x = -light.shadow_xy[0];
@@ -763,15 +820,24 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let ao_n = ao_win.width() * (ao_win.y1 - ao_win.y0);
     let n = bw * bh;
     let flat = shapes.iter().all(|s| s.height <= s.eaves + 1e-4);
+    let same_color = shapes.iter().all(|s| s.color == shapes[0].color);
     let unlit = flat && !shadows && ao_radius_px <= 0.0;
-    if unlit && shapes.iter().all(|s| s.color == shapes[0].color) {
+    if unlit && same_color {
         // It does not matter which roof a pixel shows, only how much of it they cover.
         // Without shadows and occlusion there is no padding either.
         let mut coverage = vec![0u16; n];
+        #[cfg(simd)]
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            for face in &faces {
+                face.pixel_rows((origin_x, origin_y, bw, bh), |y, sub| {
+                    mark_pixel_row_simd(simd, sub, &mut coverage[y * bw..(y + 1) * bw]);
+                });
+            }
+        });
+        #[cfg(not(simd))]
         for face in &faces {
-            face.runs((origin_x, origin_y, bw, bh), |sy, start, end| {
-                let row = sy / 3 * bw;
-                mark_run(start, end, 3 * (sy % 3), &mut coverage[row..row + bw]);
+            face.pixel_rows((origin_x, origin_y, bw, bh), |y, sub| {
+                mark_pixel_row_scalar(sub, &mut coverage[y * bw..(y + 1) * bw]);
             });
         }
         let paint = [RoofPaint::new(&light, shapes[0].color)];
@@ -780,21 +846,98 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         }
         return;
     }
+
+    // Precompute per-shape AO strengths so we can pack `ao_emitter` into a 1-byte sorted palette
+    // (4x smaller memory & cache footprint) whenever <= 255 distinct positive strengths occur.
+    let mut strengths = AoStrengths::default();
+    let mut shape_ao: Vec<f32> = Vec::new();
+    let mut palette: Vec<f32> = Vec::new();
+    if ao_radius_px > 0.0 && ao_radius_m > 0.0 {
+        let r = ao_radius_m as f32;
+        shape_ao.reserve(shapes.len());
+        for shape in &shapes {
+            let in_bounds = shape.bbox[2] > origin_x
+                && shape.bbox[0] < origin_x + bw as f64
+                && shape.bbox[3] > origin_y
+                && shape.bbox[1] < origin_y + bh as f64;
+            let s = if in_bounds {
+                let lifted = 1.0 - (shape.base / r).clamp(0.0, 1.0);
+                let wall_ratio = ((shape.height - shape.base) / r).clamp(0.0, 1.0);
+                ao_intensity * opacity * lifted * lifted.sqrt() * wall_ratio
+            } else {
+                0.0
+            };
+            shape_ao.push(s);
+            if s > 0.0 {
+                strengths.include(s);
+                if palette.len() <= 255 && !palette.contains(&s) {
+                    palette.push(s);
+                }
+            }
+        }
+        if palette.len() <= 255 {
+            palette.sort_by(f32::total_cmp);
+        }
+    }
+
     let mut height_buf = vec![-1.0f32; n];
     let mut columns = (shadows && any_elevated).then(|| ShadowColumns::new(n));
-    // Keep the strongest ground occlusion per pixel. Short walls and raised bases
-    // contribute less as the clearance approaches the occlusion radius.
-    let mut ao_emitter = if ao_radius_px > 0.0 { vec![0.0f32; ao_n] } else { Vec::new() };
+    let mut ao_emitter = if strengths.peak <= 0.0 {
+        AoEmitter::Empty
+    } else if palette.len() <= 255 {
+        let ao_h = ao_win.y1 - ao_win.y0;
+        AoEmitter::Indexed {
+            buf: vec![0u8; ao_n],
+            palette,
+            weak_rows: if strengths.mixed { vec![(usize::MAX, 0); ao_h] } else { Vec::new() },
+        }
+    } else {
+        AoEmitter::F32(vec![0.0f32; ao_n])
+    };
     let mut normal_buf = if flat { Vec::new() } else { vec![[0.0f32, 0.0, 1.0]; visible] };
     let mut roof_ids = vec![0u32; visible];
     let mut coverage = vec![0u16; visible];
-    let mut paints = Vec::with_capacity(shapes.len());
-
-    let mut strengths = AoStrengths::default();
+    let paints: Vec<RoofPaint> = if same_color {
+        vec![RoofPaint::new(&light, shapes[0].color)]
+    } else {
+        shapes.iter().map(|s| RoofPaint::new(&light, s.color)).collect()
+    };
 
     // 1. Rasterize roofs into the 2.5D height buffer (higher elevation wins; ties follow style order).
+    #[cfg(simd)]
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        for (id, shape) in shapes.iter().enumerate() {
+            if shape.bbox[2] <= origin_x
+                || shape.bbox[0] >= origin_x + bw as f64
+                || shape.bbox[3] <= origin_y
+                || shape.bbox[1] >= origin_y + bh as f64
+            {
+                continue;
+            }
+            let ao_strength = shape_ao.get(id).copied().unwrap_or(0.0);
+            let ao_code = ao_emitter.code_for(ao_strength, shape.bbox, (origin_x, origin_y), ao_win);
+            rasterize_roof(
+                simd,
+                &shapes,
+                &faces[shape.faces.clone()],
+                window,
+                ao_win,
+                ao_strength,
+                ao_code,
+                m_per_px,
+                (origin_x, origin_y, bw, bh),
+                &mut height_buf,
+                columns.as_mut(),
+                &mut ao_emitter,
+                &mut normal_buf,
+                &mut roof_ids,
+                &mut coverage,
+                id as u32,
+            );
+        }
+    });
+    #[cfg(not(simd))]
     for (id, shape) in shapes.iter().enumerate() {
-        paints.push(RoofPaint::new(&light, shape.color));
         if shape.bbox[2] <= origin_x
             || shape.bbox[0] >= origin_x + bw as f64
             || shape.bbox[3] <= origin_y
@@ -802,21 +945,15 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         {
             continue;
         }
-        let ao_strength = if ao_radius_px > 0.0 && ao_radius_m > 0.0 {
-            let r = ao_radius_m as f32;
-            let lifted = 1.0 - (shape.base / r).clamp(0.0, 1.0);
-            let wall_ratio = ((shape.height - shape.base) / r).clamp(0.0, 1.0);
-            ao_intensity * opacity * lifted * lifted.sqrt() * wall_ratio
-        } else {
-            0.0
-        };
-        strengths.include(ao_strength);
+        let ao_strength = shape_ao.get(id).copied().unwrap_or(0.0);
+        let ao_code = ao_emitter.code_for(ao_strength, shape.bbox, (origin_x, origin_y), ao_win);
         rasterize_roof(
             &shapes,
             &faces[shape.faces.clone()],
             window,
             ao_win,
             ao_strength,
+            ao_code,
             m_per_px,
             (origin_x, origin_y, bw, bh),
             &mut height_buf,
@@ -833,6 +970,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     // Solve AO directly into `window` (relative to `ao_win`) before allocating shadow buffers.
     drop(shapes);
     drop(faces);
+    drop(shape_ao);
     let ao_buf = if strengths.peak > 0.0 {
         let local = RoofWindow {
             x0: window.x0 - ao_win.x0,
@@ -840,7 +978,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             x1: window.x1 - ao_win.x0,
             y1: window.y1 - ao_win.y0,
         };
-        compute_ground_ao_window(ao_emitter, ao_win.width(), ao_win.y1 - ao_win.y0, ao_radius_px, local, strengths)
+        compute_ground_ao_emitter(ao_emitter, ao_win.width(), ao_win.y1 - ao_win.y0, ao_radius_px, local, strengths)
     } else {
         drop(ao_emitter);
         Vec::new()
@@ -863,7 +1001,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     // 4. Composite ground shadows/AO and shaded roofs once onto target.px inside `target.clip`.
     if unlit {
         for (y, (masks, ids)) in (cy0..cy1).zip(coverage.chunks_exact(bw).zip(roof_ids.chunks_exact(bw))) {
-            blend_roofs(target, y, masks, Some(ids), &paints, opacity);
+            blend_roofs(target, y, masks, (!same_color).then_some(ids), &paints, opacity);
         }
         return;
     }
@@ -873,6 +1011,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         target,
         &light,
         &paints,
+        same_color,
         &coverage,
         &roof_ids,
         &normal_buf,
@@ -890,6 +1029,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         target,
         &light,
         &paints,
+        same_color,
         &coverage,
         &roof_ids,
         &normal_buf,
@@ -911,6 +1051,7 @@ fn composite_rows<S: fearless_simd::Simd>(
     target: &mut Target,
     light: &LightParams,
     paints: &[RoofPaint],
+    same_color: bool,
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
@@ -924,51 +1065,93 @@ fn composite_rows<S: fearless_simd::Simd>(
     flat: bool,
 ) {
     let [cx0, cy0, cx1, cy1] = target.clip;
+    let cw = cx1 - cx0;
     let w = target.w;
     let layer_id = target.layer;
     let cull = target.cull;
+    let has_ground_fx = !shadow_buf.is_empty() || !ao_buf.is_empty();
+    let fast_flat_roof = flat && opacity >= 1.0;
+    let wx_off = pad_l - window.x0;
     for y in cy0..cy1 {
         let by = (y - cy0) + pad_t;
-        let row_t = y * w;
-        let row_b = by * bw;
+        let row_t = y * w + cx0;
+        let row_b = by * bw + pad_l;
         let row_v = window.index(pad_l, by);
-        let mut x = cx0;
-        while x < cx1 {
-            let t_idx = row_t + x;
-            let b_idx = row_b + (x - cx0) + pad_l;
-            let v_idx = row_v + (x - cx0);
-            if x + 4 <= cx1 {
-                let masks = &coverage[v_idx..v_idx + 4];
-                let visible = || !cull || target.occ[t_idx..t_idx + 4].iter().all(|&id| id <= layer_id);
-                if masks == [0; 4] && visible() {
-                    if !shadow_buf.is_empty() || !ao_buf.is_empty() {
-                        let dst = &mut target.px[t_idx..t_idx + 4];
-                        let shadows = shadow_buf.get(b_idx..b_idx + 4);
-                        let ao = ao_buf.get(v_idx..v_idx + 4);
-                        shade_ground4(simd, light, dst, shadows, ao);
+        let cov_row = &coverage[row_v..row_v + cw];
+        let ids_row = &roof_ids[row_v..row_v + cw];
+        let sh_row = if shadow_buf.is_empty() { None } else { Some(&shadow_buf[row_b..row_b + cw]) };
+        let ao_row = if ao_buf.is_empty() { None } else { Some(&ao_buf[row_v..row_v + cw]) };
+        let mut dx = 0usize;
+        while dx < cw {
+            if dx + 4 <= cw {
+                let masks = &cov_row[dx..dx + 4];
+                if masks == [0; 4] {
+                    if !cull || target.occ[row_t + dx..row_t + dx + 4].iter().all(|&id| id <= layer_id) {
+                        if has_ground_fx {
+                            let dst = &mut target.px[row_t + dx..row_t + dx + 4];
+                            let shadows = sh_row.map(|s| &s[dx..dx + 4]);
+                            let ao = ao_row.map(|a| &a[dx..dx + 4]);
+                            shade_ground4(simd, light, dst, shadows, ao);
+                        }
+                        dx += 4;
+                        continue;
                     }
-                    x += 4;
-                    continue;
-                }
-                if flat && opacity >= 1. && masks == [0x1ff; 4] && visible() {
-                    let id = roof_ids[v_idx];
-                    if roof_ids[v_idx..v_idx + 4] == [id; 4] {
-                        let paint = &paints[id as usize];
-                        let dst = &mut target.px[t_idx..t_idx + 4];
-                        let shadows = shadow_buf.get(b_idx..b_idx + 4);
+                } else if fast_flat_roof
+                    && masks == [0x1ff; 4]
+                    && (!cull || target.occ[row_t + dx..row_t + dx + 4].iter().all(|&id| id <= layer_id))
+                {
+                    let paint = if same_color {
+                        Some(&paints[0])
+                    } else {
+                        let id = ids_row[dx];
+                        (ids_row[dx..dx + 4] == [id; 4]).then(|| &paints[id as usize])
+                    };
+                    if let Some(paint) = paint {
+                        let dst = &mut target.px[row_t + dx..row_t + dx + 4];
+                        let shadows = sh_row.map(|s| &s[dx..dx + 4]);
                         shade_flat_roof4(simd, light, paint, dst, shadows);
-                        x += 4;
+                        dx += 4;
                         continue;
                     }
                 }
             }
-            x += 1;
+            let t_idx = row_t + dx;
+            let mask = cov_row[dx];
             if cull && target.occ[t_idx] > layer_id {
+                dx += 1;
                 continue;
             }
+            if mask == 0 {
+                if has_ground_fx {
+                    let ground_shadow = sh_row.map_or(0.0, |s| s[dx]);
+                    let ao = ao_row.map_or(1.0, |a| a[dx]);
+                    if ground_shadow > 0.0 || ao < 1.0 {
+                        let factor = light.ground_factor(ground_shadow, ao);
+                        let dst = &mut target.px[t_idx];
+                        let a = dst[3];
+                        for c in 0..3 {
+                            dst[c] = ((f32::from(dst[c]) * factor[c]).round() as u8).min(a);
+                        }
+                    }
+                }
+                dx += 1;
+                continue;
+            }
+            if fast_flat_roof && mask == 0x1ff {
+                let shadow = sh_row.map_or(0.0, |s| s[dx]);
+                let paint = if same_color { &paints[0] } else { &paints[ids_row[dx] as usize] };
+                let lit = paint.lit_flat(light, shadow);
+                target.px[t_idx] = [lit[0], lit[1], lit[2], 255];
+                dx += 1;
+                continue;
+            }
+            let b_idx = row_b + dx;
+            let v_idx = row_v + dx;
+            let wx = wx_off + dx;
+            dx += 1;
             composite_one(
-                target, t_idx, b_idx, v_idx, bw, window, light, paints, coverage, roof_ids, normal_buf, shadow_buf,
-                ao_buf, opacity, flat,
+                target, t_idx, b_idx, v_idx, wx, bw, window, light, paints, same_color, coverage, roof_ids, normal_buf,
+                shadow_buf, ao_buf, opacity, flat,
             );
         }
     }
@@ -980,6 +1163,7 @@ fn composite_rows_scalar(
     target: &mut Target,
     light: &LightParams,
     paints: &[RoofPaint],
+    same_color: bool,
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
@@ -1008,9 +1192,10 @@ fn composite_rows_scalar(
             }
             let b_idx = row_b + (x - cx0) + pad_l;
             let v_idx = row_v + (x - cx0);
+            let wx = (pad_l - window.x0) + (x - cx0);
             composite_one(
-                target, t_idx, b_idx, v_idx, bw, window, light, paints, coverage, roof_ids, normal_buf, shadow_buf,
-                ao_buf, opacity, flat,
+                target, t_idx, b_idx, v_idx, wx, bw, window, light, paints, same_color, coverage, roof_ids, normal_buf,
+                shadow_buf, ao_buf, opacity, flat,
             );
         }
     }
@@ -1022,10 +1207,12 @@ fn composite_one(
     t_idx: usize,
     b_idx: usize,
     v_idx: usize,
+    wx: usize,
     bw: usize,
     window: RoofWindow,
     light: &LightParams,
     paints: &[RoofPaint],
+    same_color: bool,
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
@@ -1042,7 +1229,7 @@ fn composite_one(
         // roof's shadow for the exposed ground leaves a bright seam.
         let mut ground = (b_idx, v_idx);
         if mask != 0 {
-            let peer = window.edge_neighbor(b_idx, v_idx, bw, coverage, roof_ids);
+            let peer = window.edge_neighbor(b_idx, v_idx, wx, bw, coverage, roof_ids);
             if !center_roof {
                 lighting = peer;
             } else {
@@ -1063,11 +1250,8 @@ fn composite_one(
     if mask != 0 {
         let opacity = if mask == 0x1ff { opacity } else { opacity * (mask.count_ones() as f32 / 9.0) };
         let shadow = shadow_buf.get(lighting.0).copied().unwrap_or(0.0);
-        let lit = if flat {
-            paints[roof_ids[v_idx] as usize].lit_flat(light, shadow)
-        } else {
-            paints[roof_ids[v_idx] as usize].lit(light, normal_buf[lighting.1], shadow)
-        };
+        let paint = if same_color { &paints[0] } else { &paints[roof_ids[v_idx] as usize] };
+        let lit = if flat { paint.lit_flat(light, shadow) } else { paint.lit(light, normal_buf[lighting.1], shadow) };
         if opacity >= 1.0 {
             target.px[t_idx] = [lit[0], lit[1], lit[2], 255];
         } else {
@@ -1119,6 +1303,14 @@ fn shade_flat_roof4<S: fearless_simd::Simd>(
                 splat(paint.base_plus[c]) * (splat(amb[c]) + direct * splat(light.color[c])),
             );
             out |= super::simd::round_bytes(simd, v * splat(255.0)) << (8 * c) as u32;
+        }
+    } else if light.white_light {
+        let implicit_light = splat(1.0 - light.intensity) + direct;
+        let one = splat(1.0);
+        let f255 = splat(255.0);
+        for c in 0..3 {
+            let v = (splat(paint.base_plus[c]) * implicit_light).min_precise(one);
+            out |= super::simd::round_bytes(simd, v * f255) << (8 * c) as u32;
         }
     } else {
         let implicit_light = splat(1.0 - light.intensity) + direct;
@@ -1204,15 +1396,28 @@ fn shade_ground4<S: fearless_simd::Simd>(
     let pixels = &mut dst.as_chunks_mut::<4>().0[0];
     let rgba = u32x4::from_slice(simd, &pixels.map(u32::from_le_bytes));
     let alpha = rgba >> 24;
+    let mask255 = u32x4::splat(simd, 255);
     let mut out = alpha << 24;
-    for c in 0..3 {
-        let shift = (8 * c) as u32;
+    if light.ground_gray {
         let factor = super::simd::clamp01(
             simd,
-            splat(light.ground_amb_share[c]) * ambient + splat(light.ground_dir_share[c]) * sun,
+            splat(light.ground_amb_share[0]) * ambient + splat(light.ground_dir_share[0]) * sun,
         );
-        let value = ((rgba >> shift) & u32x4::splat(simd, 255)).to_float::<f32x4<S>>();
-        out |= super::simd::round_bytes(simd, value * factor).min(alpha) << shift;
+        for c in 0..3 {
+            let shift = (8 * c) as u32;
+            let value = ((rgba >> shift) & mask255).to_float::<f32x4<S>>();
+            out |= super::simd::round_bytes(simd, value * factor).min(alpha) << shift;
+        }
+    } else {
+        for c in 0..3 {
+            let shift = (8 * c) as u32;
+            let factor = super::simd::clamp01(
+                simd,
+                splat(light.ground_amb_share[c]) * ambient + splat(light.ground_dir_share[c]) * sun,
+            );
+            let value = ((rgba >> shift) & mask255).to_float::<f32x4<S>>();
+            out |= super::simd::round_bytes(simd, value * factor).min(alpha) << shift;
+        }
     }
     *pixels = active.select(out, rgba).to_array().map(u32::to_le_bytes);
 }
@@ -1238,10 +1443,17 @@ impl RoofWindow {
     // includes every neighbor of a visible pixel inside the padded image.
     // Bit 4 (0x10) of the 3x3 coverage mask is the pixel center sample, which
     // is set iff `height_buf >= 0.0`.
-    fn edge_neighbor(self, i: usize, v: usize, stride: usize, coverage: &[u16], ids: &[u32]) -> (usize, usize) {
+    fn edge_neighbor(
+        self,
+        i: usize,
+        v: usize,
+        x: usize,
+        stride: usize,
+        coverage: &[u16],
+        ids: &[u32],
+    ) -> (usize, usize) {
         let roof = (coverage[v] & 0x10) != 0;
         let w = self.width();
-        let x = v % w;
         for (valid, j, u) in [
             (x > 0, i.wrapping_sub(1), v.wrapping_sub(1)),
             (x + 1 < w, i + 1, v + 1),
@@ -1256,8 +1468,205 @@ impl RoofWindow {
     }
 }
 
+/// AO emitter strength map over `ao_win`: either empty, a 1-byte sorted palette (`1..=K`,
+/// `K <= 255`) preserving order for exact `max`, or raw `f32` fallback for `> 255` strengths.
+enum AoEmitter {
+    Empty,
+    Indexed { buf: Vec<u8>, palette: Vec<f32>, weak_rows: Vec<(usize, usize)> },
+    F32(Vec<f32>),
+}
+
+impl AoEmitter {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn code_for(&mut self, strength: f32, bbox: [f64; 4], (origin_x, origin_y): (f64, f64), ao_win: RoofWindow) -> u8 {
+        if strength <= 0.0 {
+            return 0;
+        }
+        if let Self::Indexed { palette, weak_rows, .. } = self {
+            let code = (palette.partition_point(|&v| v < strength) + 1) as u8;
+            if code < palette.len() as u8 && !weak_rows.is_empty() {
+                let bx0 = ((bbox[0] - origin_x).floor() as isize - 1).max(ao_win.x0 as isize) as usize;
+                let bx1 = ((bbox[2] - origin_x).ceil() as isize + 1).clamp(0, ao_win.x1 as isize) as usize;
+                let by0 = ((bbox[1] - origin_y).floor() as isize - 1).max(ao_win.y0 as isize) as usize;
+                let by1 = ((bbox[3] - origin_y).ceil() as isize + 1).clamp(0, ao_win.y1 as isize) as usize;
+                if bx0 < bx1 && by0 < by1 {
+                    let lx0 = bx0 - ao_win.x0;
+                    let lx1 = bx1 - ao_win.x0;
+                    for (lo, hi) in &mut weak_rows[by0 - ao_win.y0..by1 - ao_win.y0] {
+                        if lx0 < *lo {
+                            *lo = lx0;
+                        }
+                        if lx1 > *hi {
+                            *hi = lx1;
+                        }
+                    }
+                }
+            }
+            code
+        } else {
+            0
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_f32_run(buf: &mut [f32], start: usize, len: usize, strength: f32) {
+        for e in &mut buf[start..start + len] {
+            if strength > *e {
+                *e = strength;
+            }
+        }
+    }
+
+    #[cfg(simd)]
+    #[inline]
+    fn write_run_simd<S: fearless_simd::Simd>(&mut self, simd: S, start: usize, len: usize, strength: f32, code: u8) {
+        use fearless_simd::{prelude::*, u8x16};
+        match self {
+            Self::Empty => {}
+            Self::Indexed { buf, .. } => {
+                let slice = &mut buf[start..start + len];
+                let (groups, tail) = slice.as_chunks_mut::<16>();
+                if !groups.is_empty() {
+                    let v = u8x16::splat(simd, code);
+                    for g in groups {
+                        *g = v.max(u8x16::from_slice(simd, g)).to_array();
+                    }
+                }
+                for b in tail {
+                    if code > *b {
+                        *b = code;
+                    }
+                }
+            }
+            Self::F32(buf) => Self::write_f32_run(buf, start, len, strength),
+        }
+    }
+
+    #[cfg(not(simd))]
+    #[inline(always)]
+    fn write_run_scalar(&mut self, start: usize, len: usize, strength: f32, code: u8) {
+        match self {
+            Self::Empty => {}
+            Self::Indexed { buf, .. } => {
+                for b in &mut buf[start..start + len] {
+                    if code > *b {
+                        *b = code;
+                    }
+                }
+            }
+            Self::F32(buf) => Self::write_f32_run(buf, start, len, strength),
+        }
+    }
+}
+
+#[cfg(simd)]
+#[inline(always)]
+fn mark_pixel_row_simd<S: fearless_simd::Simd>(simd: S, sub: [(usize, usize); 3], cov_row: &mut [u16]) {
+    let mut min_a = usize::MAX;
+    let mut max_b = 0usize;
+    for &(sk, ek) in &sub {
+        if sk < ek {
+            if sk < min_a {
+                min_a = sk;
+            }
+            if ek > max_b {
+                max_b = ek;
+            }
+        }
+    }
+    if min_a >= max_b {
+        return;
+    }
+    let lo = min_a / 3;
+    let hi = max_b.div_ceil(3);
+    let all_nonempty = sub[0].0 < sub[0].1 && sub[1].0 < sub[1].1 && sub[2].0 < sub[2].1;
+    let full_lo = if all_nonempty { sub[0].0.max(sub[1].0).max(sub[2].0).div_ceil(3) } else { hi };
+    let full_hi = if all_nonempty { sub[0].1.min(sub[1].1).min(sub[2].1) / 3 } else { lo };
+    if full_lo < full_hi {
+        for x in lo..full_lo {
+            cov_row[x] |= pixel_submask(x, sub[0].0, sub[0].1)
+                | (pixel_submask(x, sub[1].0, sub[1].1) << 3)
+                | (pixel_submask(x, sub[2].0, sub[2].1) << 6);
+        }
+        cov_row[full_lo..full_hi].fill(0x1ff);
+        for x in full_hi..hi {
+            cov_row[x] |= pixel_submask(x, sub[0].0, sub[0].1)
+                | (pixel_submask(x, sub[1].0, sub[1].1) << 3)
+                | (pixel_submask(x, sub[2].0, sub[2].1) << 6);
+        }
+    } else if hi - lo <= 8 {
+        for x in lo..hi {
+            cov_row[x] |= pixel_submask(x, sub[0].0, sub[0].1)
+                | (pixel_submask(x, sub[1].0, sub[1].1) << 3)
+                | (pixel_submask(x, sub[2].0, sub[2].1) << 6);
+        }
+    } else {
+        for (k, &(sk, ek)) in sub.iter().enumerate() {
+            if sk < ek {
+                mark_run_simd(simd, sk, ek, 3 * k, cov_row);
+            }
+        }
+    }
+}
+
+#[cfg(not(simd))]
+#[inline(always)]
+fn mark_pixel_row_scalar(sub: [(usize, usize); 3], cov_row: &mut [u16]) {
+    let mut min_a = usize::MAX;
+    let mut max_b = 0usize;
+    for &(sk, ek) in &sub {
+        if sk < ek {
+            if sk < min_a {
+                min_a = sk;
+            }
+            if ek > max_b {
+                max_b = ek;
+            }
+        }
+    }
+    if min_a >= max_b {
+        return;
+    }
+    let lo = min_a / 3;
+    let hi = max_b.div_ceil(3);
+    let all_nonempty = sub[0].0 < sub[0].1 && sub[1].0 < sub[1].1 && sub[2].0 < sub[2].1;
+    let full_lo = if all_nonempty { sub[0].0.max(sub[1].0).max(sub[2].0).div_ceil(3) } else { hi };
+    let full_hi = if all_nonempty { sub[0].1.min(sub[1].1).min(sub[2].1) / 3 } else { lo };
+    if full_lo < full_hi {
+        for x in lo..full_lo {
+            cov_row[x] |= pixel_submask(x, sub[0].0, sub[0].1)
+                | (pixel_submask(x, sub[1].0, sub[1].1) << 3)
+                | (pixel_submask(x, sub[2].0, sub[2].1) << 6);
+        }
+        cov_row[full_lo..full_hi].fill(0x1ff);
+        for x in full_hi..hi {
+            cov_row[x] |= pixel_submask(x, sub[0].0, sub[0].1)
+                | (pixel_submask(x, sub[1].0, sub[1].1) << 3)
+                | (pixel_submask(x, sub[2].0, sub[2].1) << 6);
+        }
+    } else if hi - lo <= 8 {
+        for x in lo..hi {
+            cov_row[x] |= pixel_submask(x, sub[0].0, sub[0].1)
+                | (pixel_submask(x, sub[1].0, sub[1].1) << 3)
+                | (pixel_submask(x, sub[2].0, sub[2].1) << 6);
+        }
+    } else {
+        for (k, &(sk, ek)) in sub.iter().enumerate() {
+            if sk < ek {
+                mark_run(sk, ek, 3 * k, cov_row);
+            }
+        }
+    }
+}
+
 // Each run is one of three subrows. The two ends can cover part of
 // a pixel, all samples between them form a contiguous strip.
+#[cfg(any(test, not(simd)))]
 #[inline]
 fn mark_run(start: usize, end: usize, shift: usize, masks: &mut [u16]) {
     let first = start / 3;
@@ -1373,18 +1782,10 @@ fn fringe_owners_simd<S: fearless_simd::Simd>(
 }
 
 /// Flat, grounded roofs need just a height and material per center sample.
-/// Equal heights keep the last material. All walls contribute to AO.
+/// Equal heights keep the last material.
 #[cfg(simd)]
 #[inline(always)]
-fn flat_centers<S: fearless_simd::Simd>(
-    simd: S,
-    heights: &mut [f32],
-    owners: &mut [u32],
-    emitters: &mut [f32],
-    z: f32,
-    id: u32,
-    strength: f32,
-) {
+fn flat_centers<S: fearless_simd::Simd>(simd: S, heights: &mut [f32], owners: &mut [u32], z: f32, id: u32) {
     use fearless_simd::{f32x4, prelude::*, u32x4};
     let z = f32x4::splat(simd, z);
     let id = u32x4::splat(simd, id);
@@ -1394,24 +1795,22 @@ fn flat_centers<S: fearless_simd::Simd>(
         *h = keep.select(z, old).to_array();
         *owner = keep.select(id, u32x4::from_slice(simd, owner)).to_array();
     }
-    let strength = f32x4::splat(simd, strength);
-    for e in emitters.as_chunks_mut::<4>().0 {
-        *e = strength.max_precise(f32x4::from_slice(simd, e)).to_array();
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rasterize_roof(
+fn rasterize_roof<#[cfg(simd)] S: fearless_simd::Simd>(
+    #[cfg(simd)] simd: S,
     shapes: &[FeatureShape],
     faces: &[RoofFace],
     window: RoofWindow,
     ao_win: RoofWindow,
     ao_strength: f32,
+    ao_code: u8,
     m_per_px: f64,
     (origin_x, origin_y, bw, bh): (f64, f64, usize, usize),
     height_buf: &mut [f32],
     mut columns: Option<&mut ShadowColumns>,
-    ao_emitter: &mut [f32],
+    ao_emitter: &mut AoEmitter,
     normal_buf: &mut [[f32; 3]],
     roof_ids: &mut [u32],
     coverage: &mut [u16],
@@ -1428,23 +1827,55 @@ fn rasterize_roof(
         && shape.bbox[1] < origin_y + window.y1 as f64;
 
     if !in_window {
-        // Padding-only caster: no coverage/material/normals needed, so rasterize at 1x resolution.
+        // Padding-only caster (and perspective shadow-field strips): no coverage/material/normals
+        // needed, so rasterize at 1x resolution with banded scan conversion and SIMD row fills.
         let clip = [0, 0, bw, bh];
         let project = |p: [f64; 2]| [bw as f64 - (p[0] - origin_x), p[1] - origin_y];
+        let shape_height = shape.height;
         let mut run = |y: usize, left: usize, right: usize| {
             let (x0, x1) = (bw - right, bw - left);
             let row = y * bw;
-            let ao_y = track_ao && (ao_win.y0..ao_win.y1).contains(&y);
-            for x in x0..x1 {
-                let idx = row + x;
-                if ao_y && (ao_win.x0..ao_win.x1).contains(&x) {
-                    let ai = ao_win.index(x, y);
-                    if ao_strength > ao_emitter[ai] {
-                        ao_emitter[ai] = ao_strength;
+            if track_ao && (ao_win.y0..ao_win.y1).contains(&y) {
+                let ax0 = x0.max(ao_win.x0);
+                let ax1 = x1.min(ao_win.x1);
+                if ax0 < ax1 {
+                    let ai = ao_win.index(ax0, y);
+                    #[cfg(simd)]
+                    ao_emitter.write_run_simd(simd, ai, ax1 - ax0, ao_strength, ao_code);
+                    #[cfg(not(simd))]
+                    ao_emitter.write_run_scalar(ai, ax1 - ax0, ao_strength, ao_code);
+                }
+            }
+            if flat && columns.is_none() {
+                let slice = &mut height_buf[row + x0..row + x1];
+                #[cfg(simd)]
+                {
+                    use fearless_simd::{f32x4, prelude::*};
+                    let (chunks, tail) = slice.as_chunks_mut::<4>();
+                    if !chunks.is_empty() {
+                        let zv = f32x4::splat(simd, shape_height);
+                        for c in chunks {
+                            *c = zv.max_precise(f32x4::from_slice(simd, c)).to_array();
+                        }
+                    }
+                    for h in tail {
+                        if shape_height > *h {
+                            *h = shape_height;
+                        }
                     }
                 }
+                #[cfg(not(simd))]
+                for h in slice {
+                    if shape_height > *h {
+                        *h = shape_height;
+                    }
+                }
+                return;
+            }
+            for x in x0..x1 {
+                let idx = row + x;
                 let z = if flat {
-                    shape.height
+                    shape_height
                 } else {
                     eval_pitched_roof(
                         shape.roof_shape,
@@ -1469,12 +1900,12 @@ fn rasterize_roof(
             match face {
                 RoofFace::Triangle(t) => {
                     if let Some(setup) = raster::Setup::new(clip, t.map(project)) {
-                        setup.runs(&mut run);
+                        setup.runs_banded(&mut run);
                     }
                 }
                 RoofFace::Quad(q) => {
                     if let Some(setup) = raster::Setup::quad(clip, q.map(project)) {
-                        setup.runs(&mut run);
+                        setup.runs_banded(&mut run);
                     }
                 }
             }
@@ -1483,13 +1914,14 @@ fn rasterize_roof(
     }
 
     #[cfg(simd)]
-    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => rasterize_roof_simd(
+    rasterize_roof_simd(
         simd,
         shapes,
         faces,
         window,
         ao_win,
         ao_strength,
+        ao_code,
         m_per_px,
         (origin_x, origin_y, bw, bh),
         height_buf,
@@ -1499,7 +1931,7 @@ fn rasterize_roof(
         roof_ids,
         coverage,
         id,
-    ));
+    );
     #[cfg(not(simd))]
     rasterize_roof_scalar(
         shapes,
@@ -1507,6 +1939,7 @@ fn rasterize_roof(
         window,
         ao_win,
         ao_strength,
+        ao_code,
         m_per_px,
         (origin_x, origin_y, bw, bh),
         height_buf,
@@ -1536,11 +1969,12 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
     window: RoofWindow,
     ao_win: RoofWindow,
     ao_strength: f32,
+    ao_code: u8,
     m_per_px: f64,
     (origin_x, origin_y, bw, bh): (f64, f64, usize, usize),
     height_buf: &mut [f32],
     mut columns: Option<&mut ShadowColumns>,
-    ao_emitter: &mut [f32],
+    ao_emitter: &mut AoEmitter,
     normal_buf: &mut [[f32; 3]],
     roof_ids: &mut [u32],
     coverage: &mut [u16],
@@ -1554,6 +1988,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
     let win_w = window.width();
     let wx0_3 = 3 * window.x0;
     let wx1_3 = 3 * window.x1;
+    let shape_height = shape.height;
 
     let mut flush_row = |y: usize, sub: [(usize, usize); 3]| {
         let row = y * bw;
@@ -1565,8 +2000,8 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
         if visible_y {
             let mut a = [0usize; 3];
             let mut b = [0usize; 3];
-            let mut lo = usize::MAX;
-            let mut hi = 0usize;
+            let mut min_a = usize::MAX;
+            let mut max_b = 0usize;
             for k in 0..3 {
                 let (sk, ek) = sub[k];
                 if sk < ek {
@@ -1575,23 +2010,42 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
                     if ak < bk {
                         a[k] = ak;
                         b[k] = bk;
-                        lo = lo.min(ak / 3);
-                        hi = hi.max(bk.div_ceil(3));
+                        if ak < min_a {
+                            min_a = ak;
+                        }
+                        if bk > max_b {
+                            max_b = bk;
+                        }
                     }
                 }
             }
-            if lo < hi {
+            if min_a < max_b {
+                let lo = min_a / 3;
+                let hi = max_b.div_ceil(3);
                 let base = window.index(window.x0, y);
                 let mut fringe = |xs: std::ops::Range<usize>| {
+                    let len = xs.end - xs.start;
                     let range = base + (xs.start - window.x0)..base + (xs.end - window.x0);
-                    fringe_owners_simd(
-                        simd,
-                        &mut roof_ids[range.clone()],
-                        &height_buf[row + xs.start..row + xs.end],
-                        &coverage[range],
-                        shapes,
-                        id,
-                    );
+                    if len < 4 {
+                        for ((owner, &height), &mask) in roof_ids[range.clone()]
+                            .iter_mut()
+                            .zip(&height_buf[row + xs.start..row + xs.end])
+                            .zip(&coverage[range])
+                        {
+                            if height < 0.0 && (mask == 0 || shape_height >= shapes[*owner as usize].height) {
+                                *owner = id;
+                            }
+                        }
+                    } else {
+                        fringe_owners_simd(
+                            simd,
+                            &mut roof_ids[range.clone()],
+                            &height_buf[row + xs.start..row + xs.end],
+                            &coverage[range],
+                            shapes,
+                            id,
+                        );
+                    }
                 };
                 // Pixels whose center is covered by this face have `z >= 0 > -1`, so the center
                 // pass below unconditionally wins ownership over any empty-center fringe write.
@@ -1645,28 +2099,27 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
         if c_lo >= c_hi {
             return;
         }
-        let mut tails = [c_lo..c_hi, 0..0];
+        // Update AO emitters once across the contiguous covered run in `ao_win`.
+        if track_ao && (ao_win.y0..ao_win.y1).contains(&y) {
+            let ax0 = c_lo.max(ao_win.x0);
+            let ax1 = c_hi.min(ao_win.x1);
+            if ax0 < ax1 {
+                ao_emitter.write_run_simd(simd, ao_win.index(ax0, y), ax1 - ax0, ao_strength, ao_code);
+            }
+        }
         if flat && normal_buf.is_empty() && visible_y {
             let win_lo = c_lo.max(window.x0);
             let win_hi = c_hi.min(window.x1);
-            if win_lo + 4 <= win_hi {
-                let count = (win_hi - win_lo) / 4 * 4;
-                if let Some(cols) = columns.as_deref_mut() {
+            if let Some(cols) = columns.as_deref_mut() {
+                if win_lo < win_hi {
+                    let count = (win_hi - win_lo) / 4 * 4;
                     let mut x = win_lo;
                     let end = win_lo + count;
                     while x < end {
                         let i = row + x;
                         let vi = window.index(x, y);
                         if shape.base == 0.0 && cols.heads[i..i + 4] == [Column::default(); 4] {
-                            let heights = &mut height_buf[i..i + 4];
-                            let owners = &mut roof_ids[vi..vi + 4];
-                            let emitters = if track_ao {
-                                let ai = ao_win.index(x, y);
-                                &mut ao_emitter[ai..ai + 4]
-                            } else {
-                                &mut [][..]
-                            };
-                            flat_centers(simd, heights, owners, emitters, shape.height, id, ao_strength);
+                            flat_centers(simd, &mut height_buf[i..i + 4], &mut roof_ids[vi..vi + 4], shape_height, id);
                         } else if shape.base > 0.0
                             && height_buf[i] <= 0.0
                             && height_buf[i + 1] <= 0.0
@@ -1674,85 +2127,108 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
                             && height_buf[i + 3] <= 0.0
                         {
                             cols.heads[i..i + 4].fill(Column::base(shape.base));
-                            height_buf[i..i + 4].fill(shape.height);
+                            height_buf[i..i + 4].fill(shape_height);
                             roof_ids[vi..vi + 4].fill(id);
-                            if track_ao {
-                                let ai = ao_win.index(x, y);
-                                for e in &mut ao_emitter[ai..ai + 4] {
-                                    if ao_strength > *e {
-                                        *e = ao_strength;
-                                    }
-                                }
-                            }
                         } else {
                             for dx in 0..4 {
                                 let idx = i + dx;
-                                if track_ao {
-                                    let ai = ao_win.index(x + dx, y);
-                                    if ao_strength > ao_emitter[ai] {
-                                        ao_emitter[ai] = ao_strength;
-                                    }
-                                }
-                                cols.insert(idx, height_buf[idx], shape.base, shape.height);
-                                if shape.height >= height_buf[idx] {
-                                    height_buf[idx] = shape.height;
+                                cols.insert(idx, height_buf[idx], shape.base, shape_height);
+                                if shape_height >= height_buf[idx] {
+                                    height_buf[idx] = shape_height;
                                     roof_ids[vi + dx] = id;
                                 }
                             }
                         }
                         x += 4;
                     }
-                } else {
-                    let i = row + win_lo;
-                    let heights = &mut height_buf[i..i + count];
-                    let vi = window.index(win_lo, y);
-                    let owners = &mut roof_ids[vi..vi + count];
-                    let emitters = if track_ao {
-                        let ai = ao_win.index(win_lo, y);
-                        &mut ao_emitter[ai..ai + count]
-                    } else {
-                        &mut [][..]
-                    };
-                    flat_centers(simd, heights, owners, emitters, shape.height, id, ao_strength);
-                }
-                tails = [c_lo..win_lo, win_lo + count..c_hi];
-            }
-        }
-        let ao_y = track_ao && (ao_win.y0..ao_win.y1).contains(&y);
-        for xs in tails {
-            for x in xs {
-                let idx = row + x;
-                if ao_y && (ao_win.x0..ao_win.x1).contains(&x) {
-                    let ai = ao_win.index(x, y);
-                    if ao_strength > ao_emitter[ai] {
-                        ao_emitter[ai] = ao_strength;
-                    }
-                }
-                let (z, normal) = if flat {
-                    (shape.height, [0.0f32, 0.0, 1.0])
-                } else {
-                    eval_pitched_roof(
-                        shape.roof_shape,
-                        frame,
-                        shape.radial.as_ref(),
-                        [x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y],
-                        shape.eaves,
-                        rise,
-                        m_per_px,
-                    )
-                };
-                if let Some(cols) = columns.as_deref_mut() {
-                    cols.insert(idx, height_buf[idx], shape.base, z);
-                }
-                if z >= height_buf[idx] {
-                    height_buf[idx] = z;
-                    if visible_y && (window.x0..window.x1).contains(&x) {
-                        let vi = window.index(x, y);
-                        if !normal_buf.is_empty() {
-                            normal_buf[vi] = normal;
+                    for xs in [c_lo..win_lo, end..c_hi] {
+                        for x in xs {
+                            let idx = row + x;
+                            cols.insert(idx, height_buf[idx], shape.base, shape_height);
+                            if shape_height >= height_buf[idx] {
+                                height_buf[idx] = shape_height;
+                                if (window.x0..window.x1).contains(&x) {
+                                    roof_ids[window.index(x, y)] = id;
+                                }
+                            }
                         }
-                        roof_ids[vi] = id;
                     }
+                } else {
+                    for x in c_lo..c_hi {
+                        let idx = row + x;
+                        cols.insert(idx, height_buf[idx], shape.base, shape_height);
+                        if shape_height >= height_buf[idx] {
+                            height_buf[idx] = shape_height;
+                        }
+                    }
+                }
+            } else if win_lo < win_hi {
+                // Fast grounded flat path: 4-wide SIMD inside `window`, tight branch-free tails.
+                let count = (win_hi - win_lo) / 4 * 4;
+                if count > 0 {
+                    let i = row + win_lo;
+                    let vi = window.index(win_lo, y);
+                    flat_centers(simd, &mut height_buf[i..i + count], &mut roof_ids[vi..vi + count], shape_height, id);
+                }
+                let tail_start = win_lo + count;
+                if tail_start < win_hi {
+                    let vi_base = window.index(tail_start, y);
+                    for (dx, x) in (tail_start..win_hi).enumerate() {
+                        let h = &mut height_buf[row + x];
+                        if shape_height >= *h {
+                            *h = shape_height;
+                            roof_ids[vi_base + dx] = id;
+                        }
+                    }
+                }
+                for x in c_lo..win_lo {
+                    let h = &mut height_buf[row + x];
+                    if shape_height >= *h {
+                        *h = shape_height;
+                    }
+                }
+                for x in win_hi..c_hi {
+                    let h = &mut height_buf[row + x];
+                    if shape_height >= *h {
+                        *h = shape_height;
+                    }
+                }
+            } else {
+                for x in c_lo..c_hi {
+                    let h = &mut height_buf[row + x];
+                    if shape_height >= *h {
+                        *h = shape_height;
+                    }
+                }
+            }
+            return;
+        }
+        for x in c_lo..c_hi {
+            let idx = row + x;
+            let (z, normal) = if flat {
+                (shape_height, [0.0f32, 0.0, 1.0])
+            } else {
+                eval_pitched_roof(
+                    shape.roof_shape,
+                    frame,
+                    shape.radial.as_ref(),
+                    [x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y],
+                    shape.eaves,
+                    rise,
+                    m_per_px,
+                )
+            };
+            if let Some(cols) = columns.as_deref_mut() {
+                cols.insert(idx, height_buf[idx], shape.base, z);
+            }
+            if z >= height_buf[idx] {
+                height_buf[idx] = z;
+                if visible_y && (window.x0..window.x1).contains(&x) {
+                    let vi = window.index(x, y);
+                    if !normal_buf.is_empty() {
+                        normal_buf[vi] = normal;
+                    }
+                    roof_ids[vi] = id;
                 }
             }
         }
@@ -1771,11 +2247,12 @@ fn rasterize_roof_scalar(
     window: RoofWindow,
     ao_win: RoofWindow,
     ao_strength: f32,
+    ao_code: u8,
     m_per_px: f64,
     (origin_x, origin_y, bw, bh): (f64, f64, usize, usize),
     height_buf: &mut [f32],
     mut columns: Option<&mut ShadowColumns>,
-    ao_emitter: &mut [f32],
+    ao_emitter: &mut AoEmitter,
     normal_buf: &mut [[f32; 3]],
     roof_ids: &mut [u32],
     coverage: &mut [u16],
@@ -1799,8 +2276,8 @@ fn rasterize_roof_scalar(
         if visible_y {
             let mut a = [0usize; 3];
             let mut b = [0usize; 3];
-            let mut lo = usize::MAX;
-            let mut hi = 0usize;
+            let mut min_a = usize::MAX;
+            let mut max_b = 0usize;
             for k in 0..3 {
                 let (sk, ek) = sub[k];
                 if sk < ek {
@@ -1809,12 +2286,18 @@ fn rasterize_roof_scalar(
                     if ak < bk {
                         a[k] = ak;
                         b[k] = bk;
-                        lo = lo.min(ak / 3);
-                        hi = hi.max(bk.div_ceil(3));
+                        if ak < min_a {
+                            min_a = ak;
+                        }
+                        if bk > max_b {
+                            max_b = bk;
+                        }
                     }
                 }
             }
-            if lo < hi {
+            if min_a < max_b {
+                let lo = min_a / 3;
+                let hi = max_b.div_ceil(3);
                 let base = window.index(window.x0, y);
                 let mut fringe = |xs: std::ops::Range<usize>| {
                     let range = base + (xs.start - window.x0)..base + (xs.end - window.x0);
@@ -1870,15 +2353,18 @@ fn rasterize_roof_scalar(
             }
         }
 
-        let ao_y = track_ao && (ao_win.y0..ao_win.y1).contains(&y);
+        if c_lo >= c_hi {
+            return;
+        }
+        if track_ao && (ao_win.y0..ao_win.y1).contains(&y) {
+            let ax0 = c_lo.max(ao_win.x0);
+            let ax1 = c_hi.min(ao_win.x1);
+            if ax0 < ax1 {
+                ao_emitter.write_run_scalar(ao_win.index(ax0, y), ax1 - ax0, ao_strength, ao_code);
+            }
+        }
         for x in c_lo..c_hi {
             let idx = row + x;
-            if ao_y && (ao_win.x0..ao_win.x1).contains(&x) {
-                let ai = ao_win.index(x, y);
-                if ao_strength > ao_emitter[ai] {
-                    ao_emitter[ai] = ao_strength;
-                }
-            }
             let (z, normal) = if flat {
                 (shape.height, [0.0f32, 0.0, 1.0])
             } else {
@@ -2048,12 +2534,53 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
 
 // A vertical distance above the radius cannot contribute. One byte per
 // pixel suffices for the entire short-radius path, including the reverse scan.
-fn distances_above(emitters: &[f32], w: usize, limit: u8, strength: f32, uniform: bool) -> Vec<u8> {
-    let mut distance = vec![0; emitters.len()];
+fn distances_above_u8(emitters: &[u8], w: usize, limit: u8, target: u8, uniform: bool) -> Vec<u8> {
+    let mut distance = vec![0u8; emitters.len()];
     let mut prev = vec![limit; w];
+    #[cfg(simd)]
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        use fearless_simd::{prelude::*, u8x16};
+        let zero = u8x16::splat(simd, 0);
+        let one = u8x16::splat(simd, 1);
+        let lim = u8x16::splat(simd, limit);
+        let tgt = u8x16::splat(simd, target);
+        for (row, src) in distance.chunks_exact_mut(w).zip(emitters.chunks_exact(w)) {
+            let (dst_c, dst_t) = row.as_chunks_mut::<16>();
+            let (prev_c, prev_t) = prev.as_chunks_mut::<16>();
+            let (src_c, src_t) = src.as_chunks::<16>();
+            if uniform {
+                for ((d, p), s) in dst_c.iter_mut().zip(prev_c).zip(src_c) {
+                    let sv = u8x16::from_slice(simd, s);
+                    let pv = u8x16::from_slice(simd, p);
+                    let next = pv.saturating_add(one).min(lim);
+                    let out = sv.simd_eq(zero).select(next, zero).to_array();
+                    *p = out;
+                    *d = out;
+                }
+                for ((dst, d), &s) in dst_t.iter_mut().zip(prev_t).zip(src_t) {
+                    *d = if s != 0 { 0 } else { (*d + 1).min(limit) };
+                    *dst = *d;
+                }
+            } else {
+                for ((d, p), s) in dst_c.iter_mut().zip(prev_c).zip(src_c) {
+                    let sv = u8x16::from_slice(simd, s);
+                    let pv = u8x16::from_slice(simd, p);
+                    let next = pv.saturating_add(one).min(lim);
+                    let out = sv.simd_eq(tgt).select(zero, next).to_array();
+                    *p = out;
+                    *d = out;
+                }
+                for ((dst, d), &s) in dst_t.iter_mut().zip(prev_t).zip(src_t) {
+                    *d = if s == target { 0 } else { (*d + 1).min(limit) };
+                    *dst = *d;
+                }
+            }
+        }
+    });
+    #[cfg(not(simd))]
     for (row, src) in distance.chunks_exact_mut(w).zip(emitters.chunks_exact(w)) {
         for ((dst, d), &s) in row.iter_mut().zip(&mut prev).zip(src) {
-            *d = if (uniform && s > 0.0) || s == strength { 0 } else { (*d + 1).min(limit) };
+            *d = if (uniform && s != 0) || s == target { 0 } else { (*d + 1).min(limit) };
             *dst = *d;
         }
     }
@@ -2080,9 +2607,100 @@ fn short_ao(distance: &[u8], w: usize, radius: f32, strength: f32, out: &mut [f3
     // fits in a byte, so saturating any larger sum cannot change the minimum.
     #[cfg(simd)]
     if limit <= 15 && window.width() >= 16 {
-        return ao_rows(distance, w, r, &light, out, window, nearest16);
+        return ao_rows_u8_simd(distance, w, r, &light, out, window);
     }
     ao_rows(distance, w, r, &light, out, window, nearest8);
+}
+
+#[cfg(simd)]
+fn ao_rows_u8_simd(distance: &[u8], w: usize, r: usize, light: &[f32], out: &mut [f32], window: RoofWindow) {
+    use crate::render::v128::{u8x16 as v_u8x16, u8x16_swizzle, v128_load, v128_store};
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        use fearless_simd::{prelude::*, u8x16};
+        let limit = (r + 1) as u8;
+        let limit_sq = limit * limit;
+        let mut prev = vec![limit; w];
+        let mut squared = vec![limit_sq; w + 2 * r];
+        let one = u8x16::splat(simd, 1);
+        let zero = u8x16::splat(simd, 0);
+        let far_v = u8x16::splat(simd, limit_sq);
+        let sq_lut = v_u8x16(0, 1, 4, 9, 16, 25, 36, 49, 64, 81, 100, 121, 144, 169, 196, 225);
+        let light0 = [light[0]; 16];
+        let ones16 = [1.0f32; 16];
+        let dx2_lut: [u8x16<_>; 16] = std::array::from_fn(|dx| u8x16::splat(simd, (dx * dx) as u8));
+
+        for (y, row) in distance.chunks_exact(w).enumerate().skip(window.y0).rev() {
+            let (prev_c, prev_t) = prev.as_chunks_mut::<16>();
+            let (row_c, row_t) = row.as_chunks::<16>();
+            let (sq_c, sq_t) = squared[r..r + w].as_chunks_mut::<16>();
+            for ((p, above), sq) in prev_c.iter_mut().zip(row_c).zip(sq_c) {
+                let d = u8x16::from_slice(simd, above).min(u8x16::from_slice(simd, p).saturating_add(one));
+                let d_arr = d.to_array();
+                *p = d_arr;
+                // SAFETY: `d_arr` and `sq` are `[u8; 16]` (16 bytes).
+                unsafe {
+                    let dv = v128_load(d_arr.as_ptr() as *const _);
+                    v128_store(sq.as_mut_ptr() as *mut _, u8x16_swizzle(sq_lut, dv));
+                }
+            }
+            for ((d, &above), v) in prev_t.iter_mut().zip(row_t).zip(sq_t) {
+                *d = above.min(*d + 1);
+                *v = *d * *d;
+            }
+            if y >= window.y1 {
+                continue;
+            }
+            let offset = (y - window.y0) * window.width();
+            let dst = &mut out[offset..offset + window.width()];
+            let sq_win = &squared[window.x0..window.x1 + 2 * r];
+            let scan = |x: usize| -> [f32; 16] {
+                let load = |j: usize| u8x16::from_slice(simd, &sq_win[j..j + 16]);
+                let mut best = load(x);
+                if best.simd_eq(zero).all_true() {
+                    return light0;
+                }
+                // `r <= 14 < 16`, so `[x - r .. x - r + 16]`, `[x .. x + 16]`, and `[x + r .. x + r + 16]`
+                // cover the full `[x - r .. x + 16 + r)` neighborhood. If its minimum equals `limit_sq`,
+                // no wall lies within radius `r` horizontally or vertically.
+                if best.min(load(x - r)).min(load(x + r)).simd_eq(far_v).all_true() {
+                    return ones16;
+                }
+                for dx in 1..=r {
+                    let dx2 = dx2_lut[dx];
+                    if best.simd_le(dx2).all_true() {
+                        break;
+                    }
+                    let dy2 = load(x - dx).min(load(x + dx));
+                    best = best.min(dy2.saturating_add(dx2));
+                }
+                if best.simd_eq(far_v).all_true() {
+                    return ones16;
+                }
+                best.to_array().map(|d2| light[d2 as usize])
+            };
+            let (groups, tail) = dst.as_chunks_mut::<16>();
+            for (i, group) in groups.iter_mut().enumerate() {
+                *group = scan(i * 16 + r);
+            }
+            let mut done = groups.len() * 16;
+            if done != 0 && tail.len() >= 4 {
+                let last = dst.len() - 16;
+                dst[last..].copy_from_slice(&scan(last + r));
+                done = dst.len();
+            }
+            for (i, v) in dst.iter_mut().enumerate().skip(done) {
+                let mut best = u16::from(sq_win[i + r]);
+                for dx in 1..=r {
+                    if best <= (dx * dx) as u16 {
+                        break;
+                    }
+                    let dy2 = u16::from(sq_win[i + r - dx]).min(u16::from(sq_win[i + r + dx]));
+                    best = best.min(dy2 + (dx * dx) as u16);
+                }
+                *v = light[best as usize];
+            }
+        }
+    });
 }
 
 fn ao_rows<D>(
@@ -2168,12 +2786,229 @@ macro_rules! nearest_columns {
 }
 
 #[cfg(simd)]
-nearest_columns!(nearest16, u8, u8x16, 16);
-#[cfg(simd)]
 nearest_columns!(nearest8, u16, u16x8, 8);
 #[cfg(not(simd))]
 fn nearest8(_: &[u16], _: usize, _: &[f32], _: &mut [f32]) -> usize {
     0
+}
+
+#[cfg(simd)]
+#[inline(always)]
+fn skip_handled_u8(row: &[u8], handled: u8) -> usize {
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        use fearless_simd::{prelude::*, u8x16};
+        let zero = u8x16::splat(simd, 0);
+        let done = u8x16::splat(simd, handled);
+        let mut n = 0;
+        for group in row.as_chunks::<16>().0 {
+            let s = u8x16::from_slice(simd, group);
+            if !(s.simd_eq(zero) | s.simd_eq(done)).all_true() {
+                break;
+            }
+            n += 16;
+        }
+        n
+    })
+}
+
+fn compute_ground_ao_emitter(
+    emitter: AoEmitter,
+    w: usize,
+    h: usize,
+    radius: f32,
+    window: RoofWindow,
+    strengths: AoStrengths,
+) -> Vec<f32> {
+    match emitter {
+        AoEmitter::Empty => vec![1.0; window.width() * (window.y1 - window.y0)],
+        AoEmitter::F32(emitters) => compute_ground_ao_window(emitters, w, h, radius, window, strengths),
+        AoEmitter::Indexed { buf, palette, weak_rows } => {
+            compute_ground_ao_indexed(buf, &palette, &weak_rows, w, h, radius, window, strengths)
+        }
+    }
+}
+
+struct AoKernel {
+    inv: f32,
+    r2: f32,
+    r: usize,
+    side: usize,
+    kernel: Vec<(f32, f32)>,
+    max_dx_for_dy: Vec<Option<usize>>,
+}
+
+impl AoKernel {
+    fn new(radius: f32, w: usize, h: usize) -> Self {
+        let inv = 1.0 / radius;
+        let r2 = radius * radius;
+        let r = (radius.ceil() as usize).saturating_sub(1).min(w.max(h));
+        let falloff = |dx: usize, dy: usize| {
+            let d2 = (dx as f32) * (dx as f32) + (dy as f32) * (dy as f32);
+            let a = if d2 < r2 { (1.0 - d2.sqrt() * inv).clamp(0.0, 1.0) } else { 0.0 };
+            // Keep both factors so strength * a * sqrt(a) rounds as before.
+            (a, a.sqrt())
+        };
+        let side = (r + 1).min(MAX_PAD_PX + 1);
+        let mut kernel = Vec::with_capacity(side * side);
+        for dy in 0..side {
+            kernel.extend((0..side).map(|dx| falloff(dx, dy)));
+        }
+        let mut max_dx_for_dy = Vec::with_capacity(r + 1);
+        for dy in 0..=r {
+            let dy2 = (dy as f32) * (dy as f32);
+            if dy2 >= r2 {
+                max_dx_for_dy.push(None);
+            } else {
+                let mut mdx = ((r2 - dy2).sqrt().ceil() as usize).saturating_sub(1).min(w);
+                while mdx > 0 && (mdx as f32) * (mdx as f32) + dy2 >= r2 {
+                    mdx -= 1;
+                }
+                max_dx_for_dy.push(Some(mdx));
+            }
+        }
+        Self { inv, r2, r, side, kernel, max_dx_for_dy }
+    }
+
+    #[inline]
+    fn splat_run(&self, y: usize, start: usize, end: usize, s: f32, window: RoofWindow, out: &mut [f32]) {
+        let win_w = window.width();
+        let ny_lo = y.saturating_sub(self.r).max(window.y0);
+        let ny_hi = y.saturating_add(self.r).min(window.y1 - 1);
+        for ny in ny_lo..=ny_hi {
+            let dy = y.abs_diff(ny);
+            let Some(max_dx) = self.max_dx_for_dy[dy] else {
+                continue;
+            };
+            let light = |dx: usize| {
+                let (a, root) = if dx < self.side && dy < self.side {
+                    self.kernel[dy * self.side + dx]
+                } else {
+                    let d2 = (dx as f32) * (dx as f32) + (dy as f32) * (dy as f32);
+                    let a = if d2 < self.r2 { (1.0 - d2.sqrt() * self.inv).clamp(0.0, 1.0) } else { 0.0 };
+                    (a, a.sqrt())
+                };
+                1.0 - s * a * root
+            };
+            let dst = &mut out[(ny - window.y0) * win_w..(ny - window.y0 + 1) * win_w];
+            let center = light(0);
+            let mid_lo = start.max(window.x0);
+            let mid_hi = end.min(window.x1);
+            if mid_lo < mid_hi {
+                for v in &mut dst[mid_lo - window.x0..mid_hi - window.x0] {
+                    *v = v.min(center);
+                }
+            }
+            if max_dx > 0 {
+                let left_lo = start.saturating_sub(max_dx).max(window.x0);
+                let left_hi = start.min(window.x1);
+                for nx in left_lo..left_hi {
+                    let v = &mut dst[nx - window.x0];
+                    *v = v.min(light(start - nx));
+                }
+                let right_lo = end.max(window.x0);
+                let right_hi = end.saturating_add(max_dx).min(window.x1);
+                for nx in right_lo..right_hi {
+                    let v = &mut dst[nx - window.x0];
+                    *v = v.min(light(nx - end + 1));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_ground_ao_indexed(
+    emitters: Vec<u8>,
+    palette: &[f32],
+    weak_rows: &[(usize, usize)],
+    w: usize,
+    h: usize,
+    radius: f32,
+    window: RoofWindow,
+    strengths: AoStrengths,
+) -> Vec<f32> {
+    let win_w = window.width();
+    let len = win_w * (window.y1 - window.y0);
+    let Some(&first_code) = emitters.iter().find(|&&c| c != 0) else {
+        return vec![1.0; len];
+    };
+    let first = palette[first_code as usize - 1];
+    let uniform = !strengths.mixed
+        || palette.iter().all(|&s| (s - first).abs() <= 1e-4)
+        || emitters.iter().all(|&c| c == 0 || (palette[c as usize - 1] - first).abs() <= 1e-4);
+    if uniform && radius > 24.0 {
+        let f32_buf: Vec<f32> = emitters.into_iter().map(|c| if c != 0 { first } else { 0.0 }).collect();
+        return uniform_ao(f32_buf, w, radius, first, window);
+    }
+    let mut out = Vec::new();
+    let mut handled_code = 0u8;
+    if radius <= 24.0 && radius > 1.0 {
+        let strong_code =
+            if uniform || first == strengths.peak { first_code } else { emitters.iter().copied().max().unwrap_or(0) };
+        let strong = palette[strong_code as usize - 1];
+        let mut count = 0usize;
+        let dense = emitters.chunks(2048).any(|chunk| {
+            count += if uniform {
+                chunk.iter().filter(|&&c| c != 0).count()
+            } else {
+                chunk.iter().filter(|&&c| c == strong_code).count()
+            };
+            count > emitters.len() / 16
+        });
+        if dense {
+            let distance = distances_above_u8(&emitters, w, radius.ceil() as u8, strong_code, uniform);
+            out = vec![0.0; len];
+            short_ao(&distance, w, radius, strong, &mut out, window);
+            if uniform {
+                return out;
+            }
+            handled_code = strong_code;
+        }
+    }
+    if out.is_empty() {
+        out = vec![1.0; len];
+    }
+    let ak = AoKernel::new(radius, w, h);
+    let y_lo = window.y0.saturating_sub(ak.r);
+    let y_hi = window.y1.saturating_add(ak.r).min(h);
+    let x_lo = window.x0.saturating_sub(ak.r);
+    let x_hi = window.x1.saturating_add(ak.r).min(w);
+    let use_weak_bounds = handled_code == palette.len() as u8 && weak_rows.len() == h;
+    for y in y_lo..y_hi {
+        let (rx_lo, rx_hi) = if use_weak_bounds {
+            let (wx0, wx1) = weak_rows[y];
+            if wx0 >= wx1 {
+                continue;
+            }
+            (x_lo.max(wx0), x_hi.min(wx1))
+        } else {
+            (x_lo, x_hi)
+        };
+        if rx_lo >= rx_hi {
+            continue;
+        }
+        let row = &emitters[y * w..(y + 1) * w];
+        let mut x = rx_lo;
+        while x < rx_hi {
+            let code = row[x];
+            if code == 0 || code == handled_code {
+                x += 1;
+                #[cfg(simd)]
+                if x + 16 <= rx_hi {
+                    x += skip_handled_u8(&row[x..rx_hi], handled_code);
+                }
+                continue;
+            }
+            let start = x;
+            x += 1;
+            while x < rx_hi && row[x] == code {
+                x += 1;
+            }
+            let s = if uniform { first } else { palette[code as usize - 1] };
+            ak.splat_run(y, start, x, s, window, &mut out);
+        }
+    }
+    out
 }
 
 // Bounds on positive emitter strengths across shapes. Rasterization only
@@ -2194,29 +3029,7 @@ impl AoStrengths {
     }
 }
 
-// Full-strength emitters already covered by the distance transform
-// and empty ground both need no work in the remaining scanline pass.
-// Stop before a group containing even one weaker wall.
-#[cfg(simd)]
-#[inline(always)]
-fn skip_handled(row: &[f32], handled: f32) -> usize {
-    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-        use fearless_simd::{f32x4, prelude::*};
-        let zero = f32x4::splat(simd, 0.);
-        let done = f32x4::splat(simd, handled);
-        let groups = row.as_chunks::<4>().0;
-        let mut n = 0;
-        for group in groups {
-            let s = f32x4::from_slice(simd, group);
-            if !(s.simd_eq(zero) | s.simd_eq(done)).all_true() {
-                break;
-            }
-            n += 4;
-        }
-        n
-    })
-}
-
+#[cfg(test)]
 #[cfg(test)]
 fn compute_ground_ao(emitters: Vec<f32>, w: usize, h: usize, radius: f32, strengths: AoStrengths) -> Vec<f32> {
     compute_ground_ao_window(emitters, w, h, radius, RoofWindow { x0: 0, y0: 0, x1: w, y1: h }, strengths)
@@ -2226,6 +3039,8 @@ fn compute_ground_ao(emitters: Vec<f32>, w: usize, h: usize, radius: f32, streng
 /// on it determines the strongest occlusion: directly above or below the
 /// segment, or at one of its endpoints. Overlapping segments take the minimum
 /// remaining light, including where walls have different strengths.
+#[cold]
+#[inline(never)]
 fn compute_ground_ao_window(
     mut emitters: Vec<f32>,
     w: usize,
@@ -2245,84 +3060,33 @@ fn compute_ground_ao_window(
     if uniform && radius > 24.0 {
         return uniform_ao(emitters, w, radius, first, window);
     }
-    // At building scales most walls reach full strength. Solve that group
-    // once, then add shorter walls and raised decks as runs. Sparse emitters
-    // cost less to handle directly.
-    let mut out = vec![];
-    let mut handled = 0.0;
-    if radius <= 24.0 && radius > 1.0 {
-        // The first occupied pixel proves the peak is present when it
-        // reaches the shape bound. Otherwise find the peak inside the clip.
-        let strong =
-            if uniform || first == strengths.peak { first } else { emitters.iter().copied().fold(0.0, f32::max) };
-        // Count in blocks so the inner reduction can vectorize and dense
-        // maps stop as soon as more than 1/16 of the pixels qualify.
-        let mut count = 0usize;
-        let dense = emitters.chunks(2048).any(|chunk| {
-            count += chunk.iter().filter(|&&s| s == strong).count();
-            count > emitters.len() / 16
-        });
-        if dense {
-            let distance = distances_above(&emitters, w, radius.ceil() as u8, strong, uniform);
-            if uniform {
-                // The upward distances now contain all information from the emitters.
-                emitters.truncate(len);
-                short_ao(&distance, w, radius, strong, &mut emitters, window);
-                return emitters;
+    if uniform && radius > 1.0 {
+        let limit = radius.ceil() as u8;
+        let mut distance = vec![0u8; emitters.len()];
+        let mut prev = vec![limit; w];
+        for (row, src) in distance.chunks_exact_mut(w).zip(emitters.chunks_exact(w)) {
+            for ((dst, d), &s) in row.iter_mut().zip(&mut prev).zip(src) {
+                *d = if s > 0.0 { 0 } else { (*d + 1).min(limit) };
+                *dst = *d;
             }
-            out = vec![0.; len];
-            short_ao(&distance, w, radius, strong, &mut out, window);
-            handled = strong;
         }
+        emitters.truncate(len);
+        short_ao(&distance, w, radius, first, &mut emitters, window);
+        return emitters;
     }
-    if out.is_empty() {
-        out = vec![1.0; len];
-    }
-    let inv = 1.0 / radius;
-    let r2 = radius * radius;
-    let r = (radius.ceil() as usize).saturating_sub(1).min(w.max(h));
-    let falloff = |dx: usize, dy: usize| {
-        let d2 = (dx as f32) * (dx as f32) + (dy as f32) * (dy as f32);
-        let a = if d2 < r2 { (1.0 - d2.sqrt() * inv).clamp(0.0, 1.0) } else { 0.0 };
-        // Keep both factors so strength * a * sqrt(a) rounds as before.
-        (a, a.sqrt())
-    };
-    // Bound scratch space even at extreme zoom. A larger radius still uses
-    // the requested falloff beyond the table.
-    let side = (r + 1).min(MAX_PAD_PX + 1);
-    let mut kernel = Vec::with_capacity(side * side);
-    for dy in 0..side {
-        kernel.extend((0..side).map(|dx| falloff(dx, dy)));
-    }
-    let mut max_dx_for_dy = Vec::with_capacity(r + 1);
-    for dy in 0..=r {
-        let dy2 = (dy as f32) * (dy as f32);
-        if dy2 >= r2 {
-            max_dx_for_dy.push(None);
-        } else {
-            let mut mdx = ((r2 - dy2).sqrt().ceil() as usize).saturating_sub(1).min(w);
-            while mdx > 0 && (mdx as f32) * (mdx as f32) + dy2 >= r2 {
-                mdx -= 1;
-            }
-            max_dx_for_dy.push(Some(mdx));
-        }
-    }
-
-    let y_lo = window.y0.saturating_sub(r);
-    let y_hi = window.y1.saturating_add(r).min(h);
-    let x_lo = window.x0.saturating_sub(r);
-    let x_hi = window.x1.saturating_add(r).min(w);
+    let mut out = vec![1.0; len];
+    let ak = AoKernel::new(radius, w, h);
+    let y_lo = window.y0.saturating_sub(ak.r);
+    let y_hi = window.y1.saturating_add(ak.r).min(h);
+    let x_lo = window.x0.saturating_sub(ak.r);
+    let x_hi = window.x1.saturating_add(ak.r).min(w);
     for y in y_lo..y_hi {
         let row = &emitters[y * w..(y + 1) * w];
         let mut x = x_lo;
         while x < x_hi {
             let strength = row[x];
-            if strength <= 0.0 || strength == handled {
+            if strength <= 0.0 {
                 x += 1;
-                #[cfg(simd)]
-                if x + 4 <= x_hi {
-                    x += skip_handled(&row[x..x_hi], handled);
-                }
                 continue;
             }
             let start = x;
@@ -2331,41 +3095,7 @@ fn compute_ground_ao_window(
                 x += 1;
             }
             let s = if uniform { first } else { strength };
-            let ny_lo = y.saturating_sub(r).max(window.y0);
-            let ny_hi = y.saturating_add(r).min(window.y1 - 1);
-            for ny in ny_lo..=ny_hi {
-                let dy = y.abs_diff(ny);
-                let Some(max_dx) = max_dx_for_dy[dy] else {
-                    continue;
-                };
-                let light = |dx| {
-                    let (a, root) = if dx < side && dy < side { kernel[dy * side + dx] } else { falloff(dx, dy) };
-                    1.0 - s * a * root
-                };
-                let dst = &mut out[(ny - window.y0) * win_w..(ny - window.y0 + 1) * win_w];
-                let center = light(0);
-                let mid_lo = start.max(window.x0);
-                let mid_hi = x.min(window.x1);
-                if mid_lo < mid_hi {
-                    for v in &mut dst[mid_lo - window.x0..mid_hi - window.x0] {
-                        *v = v.min(center);
-                    }
-                }
-                if max_dx > 0 {
-                    let left_lo = start.saturating_sub(max_dx).max(window.x0);
-                    let left_hi = start.min(window.x1);
-                    for nx in left_lo..left_hi {
-                        let v = &mut dst[nx - window.x0];
-                        *v = v.min(light(start - nx));
-                    }
-                    let right_lo = x.max(window.x0);
-                    let right_hi = x.saturating_add(max_dx).min(window.x1);
-                    for nx in right_lo..right_hi {
-                        let v = &mut dst[nx - window.x0];
-                        *v = v.min(light(nx - x + 1));
-                    }
-                }
-            }
+            ak.splat_run(y, start, x, s, window, &mut out);
         }
     }
     out
@@ -2674,22 +3404,38 @@ impl ShadowSweep {
             let d_prev_first = splat(d_prev + first);
             let d_prev_second = splat(d_prev + second);
             let mut i = 0;
-            while i + 4 <= rays.len() {
-                let load = |v: &[f32]| f32x4::from_slice(simd, &v[i..i + 4]);
-                let mut h = if mask.is_some() {
-                    load(rays).max_precise(load(prior) + d_prev_first)
-                } else {
-                    load(rays).max_precise(load(prior) + d_prev_v + first_v)
-                };
-                if before != near {
-                    let e2 =
-                        if mask.is_some() { load(middle) + d_prev_second } else { load(middle) + d_prev_v + second_v };
-                    h = h.max_precise(e2);
+            if mask.is_some() {
+                while i + 4 <= rays.len() {
+                    let load = |v: &[f32]| f32x4::from_slice(simd, &v[i..i + 4]);
+                    let mut h = load(rays).max_precise(load(prior) + d_prev_first);
+                    if before != near {
+                        h = h.max_precise(load(middle) + d_prev_second);
+                    }
+                    incoming[i..i + 4].copy_from_slice(&h.to_array());
+                    let top = h.max_precise(load(next) + d_v);
+                    rays[i..i + 4].copy_from_slice(&top.to_array());
+                    i += 4;
                 }
-                incoming[i..i + 4].copy_from_slice(&h.to_array());
-                let top = h.max_precise(load(next) + d_v);
-                rays[i..i + 4].copy_from_slice(&top.to_array());
-                i += 4;
+            } else if before != near {
+                while i + 4 <= rays.len() {
+                    let load = |v: &[f32]| f32x4::from_slice(simd, &v[i..i + 4]);
+                    let h = load(rays)
+                        .max_precise(load(prior) + d_prev_v + first_v)
+                        .max_precise(load(middle) + d_prev_v + second_v);
+                    incoming[i..i + 4].copy_from_slice(&h.to_array());
+                    let top = h.max_precise(load(next) + d_v);
+                    rays[i..i + 4].copy_from_slice(&top.to_array());
+                    i += 4;
+                }
+            } else {
+                while i + 4 <= rays.len() {
+                    let load = |v: &[f32]| f32x4::from_slice(simd, &v[i..i + 4]);
+                    let h = load(rays).max_precise(load(prior) + d_prev_v + first_v);
+                    incoming[i..i + 4].copy_from_slice(&h.to_array());
+                    let top = h.max_precise(load(next) + d_v);
+                    rays[i..i + 4].copy_from_slice(&top.to_array());
+                    i += 4;
+                }
             }
             for i in i..=w {
                 let mut h = rays[i];
@@ -4016,6 +4762,10 @@ mod tests {
             explicit_ambient: None,
             ground_amb_share: [0., 0.5, 0.8],
             ground_dir_share: [1., 0.5, 0.2],
+            #[cfg(simd)]
+            ground_gray: false,
+            #[cfg(simd)]
+            white_light: true,
         };
         for shadows in [None, Some([0., 0.5, 1., 0.3])] {
             for ao in [None, Some([1., 0.25, 0., 0.8])] {
@@ -4192,18 +4942,41 @@ mod tests {
             let mut heights = [-1.; 19 * 7];
             let mut ids = [0; 19 * 7];
             let mut coverage = [0; 19 * 7];
-            let mut ao = [0.; 19 * 7];
+            let mut ao = super::AoEmitter::F32(vec![0.; 19 * 7]);
             // One scanline crosses a bridge. Other scanlines are grounded.
             let bridge = 3 * 19 + 8;
             let mut columns = ShadowColumns::new(heights.len());
             columns.insert(bridge, -1., 15., 20.);
             heights[bridge] = 20.;
+            #[cfg(simd)]
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                super::rasterize_roof(
+                    simd,
+                    &shapes,
+                    faces,
+                    RoofWindow { x0: 0, y0: 0, x1: 19, y1: 7 },
+                    RoofWindow { x0: 0, y0: 0, x1: 19, y1: 7 },
+                    0.6,
+                    0,
+                    1.,
+                    (0., 0., 19, 7),
+                    &mut heights,
+                    Some(&mut columns),
+                    &mut ao,
+                    &mut [],
+                    &mut ids,
+                    &mut coverage,
+                    1,
+                );
+            });
+            #[cfg(not(simd))]
             super::rasterize_roof(
                 &shapes,
                 faces,
                 RoofWindow { x0: 0, y0: 0, x1: 19, y1: 7 },
                 RoofWindow { x0: 0, y0: 0, x1: 19, y1: 7 },
                 0.6,
+                0,
                 1.,
                 (0., 0., 19, 7),
                 &mut heights,
@@ -4217,6 +4990,7 @@ mod tests {
             let mut intervals = Vec::new();
             columns.for_each(columns.heads[bridge], heights[bridge], |lo, hi| intervals.push((lo, hi)));
             assert_eq!(intervals, [(15., 20.), (0., 8.)]);
+            let super::AoEmitter::F32(ao) = ao else { unreachable!() };
             (heights, ids, coverage, ao)
         };
         let indices = [[0, 1, 2], [2, 3, 0]];
@@ -4277,18 +5051,42 @@ mod tests {
             frame: super::RoofFrame::default(),
             radial: None,
         });
+        let mut no_ao = super::AoEmitter::Empty;
         for i in 0..shapes.len() {
+            #[cfg(simd)]
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                super::rasterize_roof(
+                    simd,
+                    &shapes,
+                    &faces[shapes[i].faces.clone()],
+                    super::RoofWindow { x0: 0, y0: 0, x1: 3, y1: 3 },
+                    super::RoofWindow { x0: 0, y0: 0, x1: 3, y1: 3 },
+                    0.,
+                    0,
+                    1.,
+                    (0., 0., 3, 3),
+                    &mut heights,
+                    None,
+                    &mut no_ao,
+                    &mut [],
+                    &mut ids,
+                    &mut masks,
+                    i as u32,
+                );
+            });
+            #[cfg(not(simd))]
             super::rasterize_roof(
                 &shapes,
                 &faces[shapes[i].faces.clone()],
                 super::RoofWindow { x0: 0, y0: 0, x1: 3, y1: 3 },
                 super::RoofWindow { x0: 0, y0: 0, x1: 3, y1: 3 },
                 0.,
+                0,
                 1.,
                 (0., 0., 3, 3),
                 &mut heights,
                 None,
-                &mut [],
+                &mut no_ao,
                 &mut [],
                 &mut ids,
                 &mut masks,
@@ -4318,19 +5116,47 @@ mod tests {
         let shapes = [make_shape(10.), make_shape(10.)];
         let draw = |normals: &mut [[f32; 3]], ao, window: super::RoofWindow| {
             let mut heights = std::array::from_fn::<_, 76, _>(|i| [5., 10., 15.][i % 3]);
-            let mut emitters = if ao { vec![0.0; 76] } else { Vec::new() };
-            for e in emitters.iter_mut().step_by(3) {
-                *e = 0.8;
-            }
+            let mut emitters = if ao {
+                let mut v = vec![0.0; 76];
+                for e in v.iter_mut().step_by(3) {
+                    *e = 0.8;
+                }
+                super::AoEmitter::F32(v)
+            } else {
+                super::AoEmitter::Empty
+            };
             let len = window.width() * (window.y1 - window.y0);
             let mut ids = vec![0; len];
             let mut masks = vec![0; len];
+            #[cfg(simd)]
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                super::rasterize_roof(
+                    simd,
+                    &shapes,
+                    &triangles,
+                    window,
+                    super::RoofWindow { x0: 0, y0: 0, x1: 19, y1: 4 },
+                    0.4,
+                    0,
+                    1.,
+                    (0., 0., 19, 4),
+                    &mut heights,
+                    None,
+                    &mut emitters,
+                    normals,
+                    &mut ids,
+                    &mut masks,
+                    1,
+                );
+            });
+            #[cfg(not(simd))]
             super::rasterize_roof(
                 &shapes,
                 &triangles,
                 window,
                 super::RoofWindow { x0: 0, y0: 0, x1: 19, y1: 4 },
                 0.4,
+                0,
                 1.,
                 (0., 0., 19, 4),
                 &mut heights,
@@ -4341,6 +5167,11 @@ mod tests {
                 &mut masks,
                 1,
             );
+            let emitters = match emitters {
+                super::AoEmitter::F32(v) => v,
+                super::AoEmitter::Empty => Vec::new(),
+                super::AoEmitter::Indexed { .. } => unreachable!(),
+            };
             (heights, ids, masks, emitters)
         };
         let full = super::RoofWindow { x0: 0, y0: 0, x1: 19, y1: 4 };
@@ -5018,6 +5849,10 @@ mod tests {
                     explicit_ambient,
                     ground_amb_share: [0.3; 3],
                     ground_dir_share: [0.7; 3],
+                    #[cfg(simd)]
+                    ground_gray: true,
+                    #[cfg(simd)]
+                    white_light: false,
                 };
                 let paint = super::RoofPaint::new(&light, [216, 192, 168]);
                 for shadows in
@@ -5110,7 +5945,33 @@ mod tests {
             };
             let full = compute_ground_ao(emitters.clone(), w, h, radius, bounds());
             let hint = bounds();
-            let cropped = compute_ground_ao_window(emitters, w, h, radius, win, hint);
+            let cropped = compute_ground_ao_window(emitters.clone(), w, h, radius, win, hint);
+            let mut palette = Vec::new();
+            for &s in &emitters {
+                if s > 0.0 && !palette.contains(&s) {
+                    palette.push(s);
+                }
+            }
+            palette.sort_by(f32::total_cmp);
+            let peak_code = palette.len() as u8;
+            let mut codes = vec![0u8; w * h];
+            let mut weak_rows = vec![(w, 0usize); h];
+            for y in 0..h {
+                for x in 0..w {
+                    let s = emitters[y * w + x];
+                    if s > 0.0 {
+                        let code = (palette.iter().position(|&v| v == s).unwrap() + 1) as u8;
+                        codes[y * w + x] = code;
+                        if code < peak_code {
+                            let row = &mut weak_rows[y];
+                            row.0 = row.0.min(x);
+                            row.1 = row.1.max(x + 1);
+                        }
+                    }
+                }
+            }
+            let indexed = super::compute_ground_ao_indexed(codes, &palette, &weak_rows, w, h, radius, win, bounds());
+            assert_eq!(indexed, cropped, "indexed AO mismatch for radius={radius} mixed={mixed}");
             for y in win.y0..win.y1 {
                 for x in win.x0..win.x1 {
                     assert_eq!(
