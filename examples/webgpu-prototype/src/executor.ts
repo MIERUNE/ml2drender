@@ -112,7 +112,9 @@ fn color0(slot: u32) -> vec4f { return unpack4x8unorm(colors[pick0(slot)]); }`;
 const FILL = `${COLOR_VIEW}
 struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat) color: vec4f }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) slot: u32) -> Out {
-  return Out(vec4f(place(p), 0, 1), color0(slot & 0x3fffffff));
+  let color = color0(slot & 0x3fffffff);
+  if (color.a == 0.0) { return Out(vec4f(0, 0, 0, 1), vec4f()); }
+  return Out(vec4f(place(p), 0, 1), color);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -136,13 +138,21 @@ fn edgeOf(i: u32) -> Edge {
   if (max(a.x, b.x) < -1.0 || min(a.x, b.x) > view.size.x + 1.0 ||
       max(a.y, b.y) < -1.0 || min(a.y, b.y) > view.size.y + 1.0) { return nothing; }
   let d = b - a;
-  let length = max(abs(d.x), abs(d.y));
-  if (length == 0) { return nothing; }
-  let along = d / length;
-  let across = select(vec2f(1, 0), vec2f(0, 1), abs(d.x) >= abs(d.y));
+  let xMajor = abs(d.x) >= abs(d.y);
+  let majorA = select(a.y, a.x, xMajor);
+  let majorB = select(b.y, b.x, xMajor);
+  let lo = min(majorA, majorB);
+  let hi = max(majorA, majorB);
+  // Exact pixel-center test matching onLine: no pixel center k + 0.5 lies in [lo, hi)
+  // iff ceil(lo - 0.5) >= ceil(hi - 0.5). Culls sub-pixel edges before rasterization.
+  if (ceil(lo - 0.5) >= ceil(hi - 0.5)) { return nothing; }
+  let along = d / (hi - lo);
+  let across = select(vec2f(1, 0), vec2f(0, 1), xMajor);
   let side = vec2u(0x32u >> (i % 6), 0x2cu >> (i % 6)) & vec2u(1);
-  let end = select(a - along, b + along, side.x == 1);
-  let p = end + select(-1.0, 1.0, side.y == 1) * across;
+  // onLine only keeps p.x in [lo, hi) and p.y == ceil(center) - 0.5 (within 0.5 px of center),
+  // so a tight strip (±0.1 along, ±0.6 across) covers every kept pixel with ~2x fewer fragments.
+  let end = select(a - along * 0.1, b + along * 0.1, side.x == 1);
+  let p = end + select(-0.6, 0.6, side.y == 1) * across;
   return Edge(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(a, b), slot, true);
 }
 /** The coverage of a pixel, which is zero if the line does not have it, and how far along the line it is. */
@@ -166,7 +176,10 @@ struct Out {
 }
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
   let edge = edgeOf(i);
-  return Out(edge.position, color0(edge.slot & 0x3fffffff), edge.ends);
+  if (!edge.shows) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec4f()); }
+  let color = color0(edge.slot & 0x3fffffff);
+  if (color.a == 0.0) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec4f()); }
+  return Out(edge.position, color, edge.ends);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -194,11 +207,13 @@ struct Out {
 }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) bytes: vec4i, @location(2) flags: u32) -> Out {
   let slot = flags & 0x3fffffff;
-  let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
+  let color = color0(slot);
   let stroke = strokes[pickStroke(slot)];
+  if (color.a == 0.0 || stroke.x <= 0.0) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec3f(), vec2f()); }
+  let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
   let extrude = vec4f(bytes) / 63;
   let shift = stroke.w * side.y * extrude.zw + stroke.x * extrude.xy;
-  return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), color0(slot), stroke.xyz, side);
+  return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), color, stroke.xyz, side);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
