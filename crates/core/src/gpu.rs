@@ -113,7 +113,7 @@ enum Part {
     /// The pipeline, and the cover and the number of the tiles that do not own all of their pixels.
     Pictures(&'static str, Vec<(Option<[usize; 2]>, Picture)>, Vec<f32>),
     /// Follows the kernels of its tiles.
-    Heatmap(Vec<f32>),
+    Heatmap(Heat),
 }
 
 /// A texture that the executor holds.
@@ -869,10 +869,10 @@ impl Renderer {
                         let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                             gpu_heatmap(layer, &ctx, tiles, clip, &shared, held)
                         })?;
-                        let Some((mut shapes, Heat { intensity, numbers })) = heat else { return Ok(()) };
-                        shapes.iter_mut().for_each(|s| s.intensity = Some(intensity));
+                        let Some((mut shapes, heat)) = heat else { return Ok(()) };
+                        shapes.iter_mut().for_each(|s| s.intensity = Some(heat.intensity));
                         tiles.extend(shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(None, s.into()))));
-                        tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(numbers)));
+                        tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(heat)));
                     }
                     _ => return unsupported("this layer type"),
                 }
@@ -985,12 +985,12 @@ impl Renderer {
                     }
                     continue;
                 }
-                Part::Heatmap(numbers) => {
+                Part::Heatmap(Heat { numbers, spans, .. }) => {
                     let numbers: Vec<_> = numbers.into_iter().map(|v| [v.to_bits()]).collect();
                     let old = old_numbers.remove(&key.0);
                     let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
                     draws.push(
-                        json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[]}),
+                        json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[],"spans":spans}),
                     );
                     meshes.numbers.insert(key.0, (id, cap, numbers));
                     continue;

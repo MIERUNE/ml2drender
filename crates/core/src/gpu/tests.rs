@@ -1712,6 +1712,27 @@ fn a_heatmap_sends_what_changed() {
 }
 
 #[test]
+fn a_heatmap_of_points_and_paths_changes_its_geometry_mode() {
+    // The points of a tile stay kernels, whatever its polygons become.
+    let mut scene = Scene::with(vec![heatmap()]);
+    let dot = point(1710, [0.0003, 0.0004]);
+    scene.r.update_geojson("s", std::slice::from_ref(&dot), &[]).unwrap();
+    scene.features.push(dot);
+    scene.show();
+    for mode in ["line", "polygon", "point", "line"] {
+        scene.layers[0]["layout"] = json!({"heatmap-geometry-mode":mode});
+        scene.r.set_layout_property("heat", "heatmap-geometry-mode", mode).unwrap();
+        scene.show();
+        let draws = scene.gpu.header["draws"].as_array().unwrap();
+        assert_eq!(draws.last().unwrap()["spans"] == 0, mode == "point");
+        let shown = scene.gpu.scene();
+        let kernels: usize =
+            draws.iter().zip(&shown).filter(|(d, _)| d["kind"] == "kernel").map(|(_, s)| s.2.len()).sum();
+        assert_eq!(kernels == 1, mode != "point", "{mode}: {kernels} kernels");
+    }
+}
+
+#[test]
 fn a_change_of_paint_keeps_the_circles_of_a_tile() {
     let mut scene = dots(circle());
     let work = |scene: &mut Scene| {

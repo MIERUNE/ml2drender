@@ -52,7 +52,9 @@ interface Header {
     /** Of a background: a premultiplied color, or an image like those of a pattern. */
     color?: [number, number, number, number]; picture?: Picture;
     /** The factor of all weights, for the kernels before a heatmap. */
-    intensity?: number }[];
+    intensity?: number;
+    /** Segment and polygon strip instances after a heatmap's color ramp. */
+    spans?: number }[];
   /** New RGBA textures and those that nothing shows any more. */
   images: { image: number; start: number; width: number; height: number }[];
   unusedImages: number[];
@@ -513,6 +515,7 @@ export class Executor {
   readonly #device: GPUDevice;
   readonly #context: GPUCanvasContext;
   readonly #pipelines: Record<Kind, GPURenderPipeline>;
+  readonly #heatSpans: GPURenderPipeline;
   readonly #meshes = new Map<number, Mesh>();
   #stencil?: GPUTexture;
   #stencilView?: GPUTextureView;
@@ -659,22 +662,24 @@ export class Executor {
     };
     const textured = (code: string, corners = true) =>
       pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, { textured: true });
+    const heat = (code: string, layouts: GPUBindGroupLayout[], arrayStride: number, attributes: GPUVertexAttribute[]) => {
+      const module = device.createShaderModule({ code });
+      const add: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one' };
+      return device.createRenderPipeline({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [view, ...layouts] }),
+        vertex: { module, buffers: [{ arrayStride, stepMode: 'instance', attributes }] },
+        fragment: { module, targets: [{ format: 'r16float', blend: { color: add, alpha: add } }] },
+      });
+    };
+    this.#heatSpans = heat(pictures.heatSpans(PLACE), [], 32, [
+      { shaderLocation: 0, offset: 0, format: 'float32x4' }, { shaderLocation: 1, offset: 16, format: 'float32x4' }]);
     this.#pipelines = {
       raster: textured(pictures.raster(PLACE)),
       hillshade: textured(pictures.hillshade(PLACE)),
       relief: textured(pictures.relief(PLACE)),
       heatmap: textured(pictures.heatmap(PLACE), false),
-      kernel: (() => {
-        const module = device.createShaderModule({ code: pictures.kernel(VIEW) });
-        const add: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one' };
-        const storage = { type: 'read-only-storage' as const };
-        return device.createRenderPipeline({
-          layout: device.createPipelineLayout({ bindGroupLayouts: [view, layout(storage, storage)] }),
-          vertex: { module, buffers: [{ arrayStride: 12, stepMode: 'instance', attributes: [
-            { shaderLocation: 0, offset: 0, format: 'float32x2' }, { shaderLocation: 1, offset: 8, format: 'uint32' }] }] },
-          fragment: { module, targets: [{ format: 'r16float', blend: { color: add, alpha: add } }] },
-        });
-      })(),
+      kernel: heat(pictures.kernel(VIEW), [layout({ type: 'read-only-storage' }, { type: 'read-only-storage' })], 12, [
+        { shaderLocation: 0, offset: 0, format: 'float32x2' }, { shaderLocation: 1, offset: 8, format: 'uint32' }]),
       background: pipeline(BACKGROUND, 0, [], {}),
       circle: pipeline(CIRCLE, 0, [['float32x4', 0], ['unorm8x4', 16], ['unorm8x4', 20], ['float32', 24]], {}),
       point: pipeline(POINT, 6, [['float32x2', 0], ['uint32', 8]], {}),
@@ -1348,6 +1353,13 @@ export class Executor {
         pass.setBindGroup(1, mesh.binds.kernel ??= this.#bind('kernel', mesh.buffers));
         pass.setVertexBuffer(0, mesh.buffers.vertex!);
         for (const [start, count] of draws[j]!.pieces) pass.draw(6, count, 0, start);
+      }
+      const { mesh, spans } = draws[i]!;
+      if (spans) {
+        pass.setPipeline(this.#heatSpans);
+        pass.setBindGroup(0, views, [i * 256]);
+        pass.setVertexBuffer(0, this.#meshes.get(mesh)!.buffers.vertex!, (1 + 256 * 4) * 4);
+        pass.draw(6, spans);
       }
       pass.end();
       out.set(i, image);

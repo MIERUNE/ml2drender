@@ -2,26 +2,29 @@
 use super::*;
 use crate::Error;
 use crate::render::{
+    bucket::BucketFeature,
     gpu::{HeldTile, Shared, TileShapes, tile_shapes},
-    point_bucket::{PointBucket, PointLayer},
+    point_bucket::{PointBucket, PointLayer, Points},
 };
 use crate::tile::RenderTile;
+use std::rc::Rc;
 
-pub(in crate::render) struct Heatmap;
-
-impl PointLayer for Heatmap {
+impl PointLayer for geometry::Mode {
     const KIND: &'static str = "kernel";
     const LAYER: &'static str = "heatmap";
-    const SORT_KEY: Option<&'static str> = None;
-}
 
-pub(in crate::render) type HeatmapBucket = PointBucket<Heatmap>;
+    /// The others become segments or strips instead.
+    fn draws(&self, feature: &BucketFeature) -> bool {
+        !self.extended(feature.ty)
+    }
+}
 
 /// How a heatmap turns the density of its kernels into colors.
 pub(crate) struct Heat {
     pub(crate) intensity: f32,
-    /// The opacity, and the premultiplied colors of 256 densities.
+    /// Opacity, 256 premultiplied colors, then eight floats per segment or strip.
     pub(crate) numbers: Vec<f32>,
+    pub(crate) spans: usize,
 }
 
 /// The kernels of `layer` and how they differ from what is `held`. `None` if nothing shows.
@@ -38,11 +41,37 @@ pub(crate) fn gpu_heatmap<'a>(
     if opacity == 0. || clip[2] < 4 || clip[3] < 4 {
         return Ok(None);
     }
-    let shapes = tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| HeatmapBucket::with_points(layer, ctx, tf))?;
+    let intensity = number(Paint::HeatmapIntensity);
+    let mode = geometry::Mode::of(layer, ctx);
     let ramp = color_ramp(layer, ctx);
-    if shapes.is_empty() && ramp[0] == [0.; 4] {
+    let mut numbers: Vec<_> = std::iter::once(opacity).chain(ramp.into_iter().flatten()).collect();
+    let mut spans = 0;
+    let shapes = tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
+        let bucket = PointBucket::of(layer, ctx, tf, None);
+        if mode == geometry::Mode::Point {
+            return (!bucket.is_empty()).then(|| Rc::new(Points(bucket, mode)));
+        }
+        // A segment can cross the tile without a single vertex inside it.
+        let mut points = false;
+        for f in bucket.features() {
+            if !mode.extended(f.ty) {
+                points |= tf.points_in_tile(f.index).next().is_some();
+                continue;
+            }
+            let paint = |key| num(&ctx.paint(layer, key, Some(f), &tf.tile)) as f32;
+            let weight = paint(Paint::HeatmapWeight) * intensity;
+            geometry::visit(ctx, tf, f.index, mode, paint(Paint::HeatmapRadius), weight, |k| {
+                numbers.extend(k.center);
+                numbers.extend(k.axis);
+                numbers.extend(k.half);
+                numbers.extend([k.sigma, k.weight]);
+                spans += 1;
+            });
+        }
+        points.then(|| Rc::new(Points(bucket, mode)))
+    })?;
+    if spans == 0 && shapes.is_empty() && ramp[0] == [0.; 4] {
         return Ok(None);
     }
-    let numbers = std::iter::once(opacity).chain(ramp.into_iter().flatten()).collect();
-    Ok(Some((shapes, Heat { intensity: number(Paint::HeatmapIntensity), numbers })))
+    Ok(Some((shapes, Heat { intensity, numbers, spans })))
 }

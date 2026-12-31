@@ -8,6 +8,8 @@ use super::{Ctx, EXTENT, TileFeatures, num};
 use crate::expression::style::Paint;
 use crate::style::Layer;
 
+mod geometry;
+
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
 
@@ -203,6 +205,7 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
         return None;
     }
     let intensity = num(&ctx.paint(layer, Paint::HeatmapIntensity, None, &dummy)) as f32;
+    let mode = geometry::Mode::of(layer, ctx);
     // The offscreen framebuffer is a quarter of the canvas (sizes truncated like GLsizei).
     let (w4, h4) = (target.w / 4, target.h / 4);
     if w4 == 0 || h4 == 0 {
@@ -237,16 +240,28 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
             let weight = num(&ctx.paint(layer, Paint::HeatmapWeight, f, &tf.tile)) as f32;
             // Kernel extent where it falls to `ZERO`, in units of the radius.
             let s = (-2.0 * (ZERO / weight / intensity / GAUSS_COEF).ln()).sqrt() / 3.0;
-            (s, weight * intensity * GAUSS_COEF)
+            (s, weight * intensity)
         };
         let radius = |f| num(&ctx.paint(layer, Paint::HeatmapRadius, f, &tf.tile)) as f32;
         let tile_kernel = shared_weight.then(|| kernel(None));
         let tile_radius = shared_radius.then(|| radius(None));
         for f in &features {
-            let (s, val0) = tile_kernel.unwrap_or_else(|| kernel(Some(f)));
+            let (s, weight) = tile_kernel.unwrap_or_else(|| kernel(Some(f)));
+            if mode.extended(f.ty) {
+                let radius = tile_radius.unwrap_or_else(|| radius(Some(f)));
+                geometry::visit(ctx, tf, f.index, mode, radius, weight, |kernel| {
+                    if density.is_empty() {
+                        density.resize(w4 * h4, 0.);
+                    }
+                    kernel.add(&mut density, [w4, h4], [sx, sy]);
+                    any_density = true;
+                });
+                continue;
+            }
             if !s.is_finite() {
                 continue;
             }
+            let val0 = weight * GAUSS_COEF;
             let radius = tile_radius.unwrap_or_else(|| radius(Some(f)));
             for p in tf.points_in_tile(f.index) {
                 if let Some(warp) = globe_warp {

@@ -98,6 +98,15 @@ const CASES = {
     { paint: ['heatmap-intensity', 0.5] }, { paint: ['heatmap-weight', by(0, 1.5)] }, { paint: ['heatmap-radius', by(8, 40)] },
     { paint: ['heatmap-opacity', 0.7] }, { paint: ['heatmap-color', ['interpolate', ['linear'], ['heatmap-density'], 0, '#ffd', 0.4, '#f80', 1, '#400']] },
     { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, ...turns]],
+  'heatmap geometry': [{ type: 'heatmap', layout: { 'heatmap-geometry-mode': 'line' },
+    paint: { 'heatmap-radius': 25, 'heatmap-weight': 0.45 } }, { type: 'geojson', data: { type: 'FeatureCollection',
+    features: [middle(), ...wires(), ...points(5)].map((feature, id) => ({ ...feature, id })) } }, [
+    { name: 'one line', paint: ['heatmap-weight', ['case', ['==', ['id'], 1], 0.45, 0]] },
+    { name: 'one outline', paint: ['heatmap-weight', ['case', ['==', ['id'], 0], 0.45, 0]] },
+    { paint: ['heatmap-weight', 0.45] },
+    { layout: ['heatmap-geometry-mode', 'polygon'] }, ...turns,
+    { paint: ['heatmap-radius', byId(10, 20, 30)] }, { view: { pixelRatio: 2 } },
+    { name: 'vertices', layout: ['heatmap-geometry-mode', 'point'] }, { layout: ['heatmap-geometry-mode', 'line'] }]],
   fill: [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]), 'fill-opacity': 0.5 } }, source('squares', 'vector'), [
     ...turns, { paint: ['fill-opacity', 1] }, { paint: ['fill-outline-color', '#000'] }, ...turns, ...mixed,
     { paint: ['fill-rounded-corner-distance', 40] }, { view: { bearing: 30, zoom: 12.4 } }]],

@@ -279,7 +279,9 @@ Mercator views support rotation, raster imagery, hillshade, color relief, heatma
 
 ### Clipping, pictures and heatmaps
 
-In a rotated view, or where tiles of several zooms meet, a scissor rectangle cannot separate the tiles. A pass then writes the number of the tile that owns each pixel into a texture, and shapes discard the pixels of others. `raster`, `hillshade` and `color-relief` layers send each tile image once, and their paint as a few numbers. The kernels of a heatmap are points with a slot for each feature, summed in a texture of a quarter of the size, as on the CPU.
+In a rotated view, or where tiles of several zooms meet, a scissor rectangle cannot separate the tiles. A pass then writes the number of the tile that owns each pixel into a texture, and shapes discard the pixels of others. `raster`, `hillshade` and `color-relief` layers send each tile image once, and their paint as a few numbers.
+
+[Heatmaps](../../README.md#heatmaps-of-lines-and-polygons) accumulate density in an R16Float texture at a quarter of each output dimension. Points keep a slot per feature. For continuous lines and polygon areas the core clips the geometry to its owning tile and sends one 32-byte instance per segment or horizontal polygon strip. These instances use device pixels and can change on camera moves. The shader integrates the Gaussian over each instance before applying the shared color ramp. The strip approximation is most visible at sloping edges with small radii.
 
 ### Patterns, gradients and dashes by feature
 
