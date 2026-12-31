@@ -393,7 +393,7 @@ Circles are points in tile units, 12 bytes each, with a slot for each feature. T
 
 Circles are still sent in pixels if `circle-sort-key` depends on the feature and the view has several tiles, because circles of one tile may then lie between those of another, or if the view is rotated. Each visible point then supplies one 52-byte instance with everything the shader needs, from the CPU renderer's own evaluation, ordering and culling. Every frame visits the points and builds the hits, a pan can change all instances, and a change in the visible count replaces the buffer.
 
-Mercator views support rotation, raster imagery, hillshade, color relief, heatmaps, vector layers and extrusions. The executor lists omitted layers and their reasons in `skipped`. Extrusion patterns and collision boxes remain unsupported. Pitch and terrain require a Mercator viewport with the layer order described above. The demo has no automatic CPU fallback.
+Mercator views and a [globe](#globe) support rotation, raster imagery, hillshade, color relief, heatmaps, vector layers and extrusions. The executor lists omitted layers and their reasons in `skipped`. Extrusion patterns and collision boxes remain unsupported. Terrain requires a Mercator viewport with the layer order described above. The demo has no automatic CPU fallback.
 
 
 ### Clipping, pictures and heatmaps
@@ -403,6 +403,38 @@ In a rotated view, or where tiles of several zooms meet, a scissor rectangle can
 [Heatmaps](../../README.md#heatmaps-of-lines-and-polygons) accumulate density in an R16Float texture at a quarter of each output dimension. Points keep a slot per feature. For continuous lines and polygon areas the core clips the geometry to its owning tile and sends one 32-byte instance per segment or horizontal polygon strip. The shader integrates the Gaussian over each instance before applying the shared color ramp. The strip approximation is most visible at sloping edges with small radii.
 
 The executor reuses each layer's density texture when only the color ramp or opacity changes. For pans of up to 32 device pixels per axis from the last rebuild, layers with feature-independent radius and weight can also keep their interior instances. The core sends a translation and clips features near the viewport edges again. It keeps those features at the end of the buffer and draws the ranges in their original order to preserve half-float rounding. Changes to the tile set, geometry, zoom, bearing, viewport size, pixel ratio or kernel parameters trigger a rebuild.
+
+### Globe
+
+A style with `projection` `globe` or `vertical-perspective`, or a transition from it to `mercator`, draws all layer types. Circles with `circle-pitch-alignment: map` whose sort keys mix the tiles are left out and listed in `skipped`, and buildings have neither shadows nor ambient occlusion on the ground. `pitch` tilts the camera by up to 60 degrees towards what is at the top of the view.
+
+The atmosphere of `sky` is one draw on top of all layers. Its shader has the formulas of the CPU and takes six numbers and the size of the view, so neither a turn nor an edit of `atmosphere-blend` or of the light sends geometry.
+
+Geometry stays that of a flat map, and the vertex shader puts it on the sphere. Only 36 numbers for each tile depend on the camera, so a turn or a zoom sends no geometry. Fills and lines are cut along a grid of cells when their tile is made, feature by feature, so that an edit still replaces one feature. All layers of a tile and the texture with the owner of each pixel use the same grid, which leaves no gaps between them. A cell is small enough that its chords stay within a quarter of a CSS pixel of the sphere. That takes 64 cells on each side of a tile at zoom 0, 16 at zoom 4 and none from zoom 12.
+
+A tilt is part of those numbers too. All ground layers go through the same projection, so unlike a tilted flat map, a tilted globe needs no texture for its ground, and it shows whatever the view reaches up to the horizon. `renderer_gpu_pitch` has to come before the core is asked for its needs, since a tilted view shows more tiles. They all have the zoom of the middle of the view. With the GPU feature, the CPU renderer tilts its globe as well, which gives the tests something to compare with and places labels and hits. Its tilted picture has faults in a transition where the whole world shows.
+
+A vertex is its difference from the middle of the tile, with formulas that subtract no large numbers, so 32 bits are enough at any zoom. The near plane cuts what is behind the horizon. A polygon that reaches the edge of the Mercator map goes on to the pole.
+
+Dashes along the outline of a polygon start at the distance that GL JS gives them, which depends on the cells at which it cuts the last edge. The points of circles and heatmaps stay in tile units, and the shader finds their size and shape from the distance, `circle-pitch-scale` and `circle-pitch-alignment`. Those that lie on the ground are cut into 16 squares that follow the sphere. An image source is a mesh in the units of a tile, which changes only when a zoom needs finer cells.
+
+Labels are placed on the CPU for the globe, so a camera that moves sends the positions of those that show, 24 bytes for each. A label with `*-pitch-alignment: map` has its place and turn on the ground, and the shader bends its glyphs with the sphere. An edge of a glyph is as soft there as elsewhere, whatever its distance.
+
+A building has six words for each vertex: its place in the tile, its height in meters, its color without light, its normal, and how much the light at its foot is dimmed. The shader raises the vertex from the center of the globe and lights it, so a camera or a light that moves sends no geometry. Roofs and walls are cut on the grid of the tile, so they bend with the ground. The ground of a globe has no depth, so each pixel of a building checks whether the point is behind the horizon, which leaves the top of a tall building visible above it. Hits use the same formulas in 64 bits and are cut at the same horizon.
+
+The index of hits is that of the CPU for the globe and is built again when the camera moves.
+
+A transition mixes the globe with a flat map, which has two edges that the globe has not. In the north and south, a tile goes on from its edge to the pole, as on the CPU, except for fills, which do so only for the last 2% as in GL JS. In the east and west, the flat map ends half a world from the center of the view. A tile across that end is drawn twice with the same buffers, one world apart, and the shader ends each copy there. Behind a pole the two ends are visibly apart, and only a background of one color fills the gap between them.
+
+The CPU used to draw copies of the world beyond that end again on the near side of the globe, over what belongs there, and hits had them too. Both now end where the flat map does. In transition the hits of fills come from the same cells as the picture on the GPU. The picture of the CPU still has small faults in transition: fills that go behind the horizon near a pole can reach too far, and the area next to a pole has holes.
+
+`node --test --test-name-pattern='globe' tests/drag.test.ts` compares each layer and the atmosphere with the CPU from zoom 0.5 to 8.7, also in transition where both draw something, and moves one of 2,000 polygons or circles. The two renderers approximate curves differently, so the test counts pixels whose color is nowhere in the other picture within one pixel. The hits agree at 4,096 places in every view, except in transition: at two of them for a translated fill, and at up to 65 where the CPU's own picture is wrong near a pole. A test in `crates/core/src/tests/globe.rs` compares those hits with the ground instead. The CPU draws no buildings with perspective, so those of a globe are compared at zoom 16.3 with the tilted flat map, where the globe is flat to a fraction of a pixel, and at zoom 2 with their own hits. A unit test compares their places and what the horizon hides with plain vectors.
+
+| Upload among 2,000 features on a globe | `fill` | `line` | `circle` |
+| --- | ---: | ---: | ---: |
+| First frame | 1,975,240 bytes | 2,941,632 bytes | 132,448 bytes |
+| Move a feature | 840 bytes | 1,184 bytes | 12 bytes |
+| Turn or zoom the globe | 0 | 0 | 0 |
 
 ### Patterns, gradients and dashes by feature
 

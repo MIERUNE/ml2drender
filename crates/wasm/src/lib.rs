@@ -1020,7 +1020,14 @@ pub extern "C" fn renderer_gpu_frame(r: u32) -> u32 {
     })
 }
 
-/// Prepare an interactive north-up frame at a pitch in degrees.
+/// Tilt a globe before asking for its needs (see `Renderer::set_gpu_pitch`).
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_pitch(r: u32, pitch: f64) -> u32 {
+    with_renderer(r, |renderer| renderer.set_gpu_pitch(pitch).into())
+}
+
+/// Prepare an interactive frame at a pitch in degrees.
 #[cfg(feature = "gpu-prototype")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_gpu_frame_pitched(r: u32, pitch: f64) -> u32 {

@@ -68,14 +68,32 @@ impl Renderer {
 
     /// The sky and glow around a globe, including while a removed one fades out.
     pub(crate) fn draw_atmosphere(&self, target: &mut render::raster::Target, warp: &reproject::Warp, zoom: f64) {
-        let Some(ActiveProjection::Globe { view, .. }) = self.projection.active() else { return };
+        self.with_atmosphere(zoom, |atmosphere, view, env, departing| {
+            atmosphere.draw(target, view, warp, env, &self.paint_transitions, departing, self.keep_buckets);
+        });
+    }
+
+    /// The same for a GPU.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn air(&self, warp: &reproject::Warp, zoom: f64) -> Option<render::atmosphere::Air> {
+        self.with_atmosphere(zoom, |atmosphere, view, env, departing| {
+            atmosphere.air(view, warp, env, &self.paint_transitions, departing)
+        })?
+    }
+
+    fn with_atmosphere<R>(
+        &self,
+        zoom: f64,
+        f: impl FnOnce(&render::atmosphere::Atmosphere, &crate::View, &expression::Environment<'_>, bool) -> R,
+    ) -> Option<R> {
+        let Some(ActiveProjection::Globe { view, .. }) = self.projection.active() else { return None };
         let current = self.style.atmosphere.as_ref();
-        let Some(atmosphere) = current.or(self.paint_transitions.departing_atmosphere()) else { return };
+        let atmosphere = current.or(self.paint_transitions.departing_atmosphere())?;
         let mut env = expression::Environment::at_zoom(zoom);
         if let Some(state) = &self.global_state {
             env = env.with_global_state(state.clone());
         }
-        atmosphere.draw(target, view, warp, &env, &self.paint_transitions, current.is_none(), self.keep_buckets);
+        Some(f(atmosphere, view, &env, current.is_none()))
     }
 
     /// Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets, and
@@ -695,7 +713,11 @@ impl Renderer {
         let raster = *layer.layer_type() == LayerType::Raster;
         let params = if raster { Some(RasterParams::new(layer, ctx)?) } else { None };
         if let (Some(params), Data::Image { coordinates, texture: Some(Some(tex)), .. }) = (&params, &src.data) {
-            let quads = Self::image_quads(coordinates, ctx, size)?;
+            let mut quads = Self::image_quads(coordinates, ctx, size)?;
+            if let Some(globe) = ctx.globe {
+                let picture = params.picture_on(ctx, globe, &quads.next()?, tex);
+                return Some((vec![picture], params.numbers(), Vec::new()));
+            }
             let mut pictures: Vec<_> = quads.flat_map(|quad| params.pictures(ctx, &quad, tex, None, None)).collect();
             pictures.retain(|p| p.shows(size));
             return Some((pictures, params.numbers(), Vec::new()));
@@ -704,6 +726,12 @@ impl Renderer {
             Some(params) => self.resolve_raster(src, layer_index, params.fade_duration, animation),
             None => (self.resolve(src).0, HashMap::default()),
         };
+        let mut resolved = resolved;
+        if let Some(globe) = ctx.globe {
+            let mut tiles = resolved.iter().map(|(tile, _)| *tile).collect();
+            globe.once(&mut tiles);
+            resolved.retain(|(tile, _)| tiles.contains(tile));
+        }
         let mixed = resolved.iter().any(|(tile, _)| tile.canonical.z != resolved[0].0.canonical.z);
         let owner = |tile: &RenderTile| mixed.then_some(*tile);
         let mut pictures = Vec::new();

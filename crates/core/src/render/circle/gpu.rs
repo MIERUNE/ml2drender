@@ -54,17 +54,23 @@ pub(crate) enum Prepared {
     Pixels(Vec<CircleRow>),
 }
 
+/// Whether the circles lie on the ground of a globe, and whether they shrink with the distance.
+pub(crate) fn on_ground(layer: &Layer, ctx: &Ctx) -> [bool; 2] {
+    follows_map(layer, ctx)
+}
+
+/// `in_view` has the tiles as the camera shows them, for circles that are placed in pixels.
 pub(crate) fn prepare<'a>(
     layer: &Layer,
-    ctx: &Ctx,
-    tiles: &[TileFeatures],
+    (ctx, tiles): (&Ctx, &[TileFeatures]),
+    in_view: (&Ctx, &[TileFeatures]),
     clip: [usize; 4],
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
     index: Option<&mut crate::FeatureIndex>,
 ) -> Result<Prepared, Error> {
     if sort_across_tiles(layer, tiles) {
-        return Ok(Prepared::Pixels(in_pixels(layer, ctx, tiles, clip, index)));
+        return Ok(Prepared::Pixels(in_pixels(layer, in_view.0, in_view.1, clip, index)));
     }
     tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
         let bucket = PointBucket::of(layer, ctx, tf, Some(SORT_KEY));
@@ -86,6 +92,7 @@ fn in_pixels(
     }
     let dpr = ctx.transform.pixel_ratio;
     let pack = |c: [f32; 4]| u32::from_le_bytes(c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+    let globe = OnGlobe::new(layer, ctx);
     let mut rows = Vec::new();
     visit_circles(
         layer,
@@ -102,10 +109,15 @@ fn in_pixels(
             let stroke = pack(p.stroke);
             for pt in tf.points_in_tile(f.index) {
                 let w = to_world(pt);
-                let [x, y] = ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]);
+                if globe.is_some() && ctx.transform.on_map(w).is_none() {
+                    continue;
+                }
+                let shifted = [w[0] + tr[0], w[1] + tr[1]];
+                let [x, y] = ctx.transform.world_to_screen(shifted);
                 if !x.is_finite() || !y.is_finite() {
                     continue;
                 }
+                let size = globe.as_ref().map_or(size, |globe| globe.size(shifted, size));
                 if let Some(index) = &mut index {
                     index.circle(Hit::flat([x, y], size));
                 }

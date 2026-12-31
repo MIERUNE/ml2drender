@@ -83,7 +83,7 @@ struct Out {
   @builtin(position) position: vec4f,
   @location(0) @interpolate(flat) image: vec4f,
   @location(1) @interpolate(flat) tint: vec4f,
-  @location(2) @interpolate(linear) v: vec2f,
+  @location(2) v: vec2f,
 }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) flags: u32) -> Out {
   let slot = flags & 0x3fffffff;
@@ -92,7 +92,7 @@ struct Out {
   if (image.y == 0 || (image.z > 0 && image.w == 0) || (image.z < 0 && tint.a == 0)) {
     return Out(${HIDDEN}, vec4f(), vec4f(), vec2f());
   }
-  return Out(vec4f(place(p), 0, 1), image, tint, repeats(image, p));
+  return Out(project(p), image, tint, repeats(image, p));
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   let dx = dpdx(in.v);
@@ -142,8 +142,12 @@ struct Out {
 /** A square of ground with a pattern. */
 export const sheets = (view: string) => `${view}
 ${ground(1)}
-struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(linear) v: vec2f }
+struct Out { @builtin(position) position: vec4f, @location(0) v: vec2f }
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
+  if (view.globe[6].w != 0) {
+    let p = cellCorner(i);
+    return Out(project(p), repeats(view.color, vec2f(p.x, clamp(p.y, 0, 8192))));
+  }
   let p = vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 8192;
   return Out(vec4f(place(p), 0, 1), repeats(view.color, p));
 }
@@ -185,7 +189,7 @@ struct Out {
   /** The color, the image of a pattern, or the opacity of a gradient. */
   @location(0) @interpolate(flat) color: vec4f,
   @location(1) @interpolate(flat) stroke: vec4f,
-  @location(2) @interpolate(linear) side: vec4f,
+  @location(2) side: vec4f,
   /** Where the dashes are and how many rows they have. */
   @location(3) @interpolate(flat) dash: vec2f,
   @location(4) @interpolate(flat) row: u32,
@@ -222,7 +226,7 @@ struct Out {
     if (dash.y < 0 && soft <= 0.5) { dash.y = 0; }
     x = along * repeats - longer * stroke.w * view.dash.y * repeats;
   }`}
-  return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), color, vec4f(stroke.xyz, soft), vec4f(side, x, progress), dash.xy, row);
+  return Out(moved(p, shift), color, vec4f(stroke.xyz, soft), vec4f(side, x, progress), dash.xy, row);
 }
 fn distanceIn(at: u32, x: f32, y: u32) -> f32 {
   let i0 = u32(i32(floor(x))) & 255u;

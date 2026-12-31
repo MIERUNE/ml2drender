@@ -13,7 +13,9 @@ mod direct;
 pub mod extrusion;
 mod fill;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use fill::{ExtrusionLight, ExtrusionMesh, gpu_extrusions, gpu_fills};
+pub(crate) use fill::{ExtrusionLight, ExtrusionMesh, GlobeBuildings, globe_extrusions, gpu_extrusions, gpu_fills};
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod globe;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
 pub mod heatmap;
@@ -49,7 +51,7 @@ use crate::style::{Layer, PropertyValue};
 use crate::tile::{RenderTile, Transform};
 pub use background::{Pass, background_clear, draw_background};
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use background::{Sheeted, background_color, gpu_background};
+pub(crate) use background::{Sheeted, background_color, background_paint, gpu_background};
 pub(crate) use bucket::cache_bytes;
 pub use bucket::{BucketFeature, TileBuckets, TileFeatures, classify_ring_indices, classify_rings};
 pub(crate) use bucket::{BucketInputs, BucketKey, GeometryBucket, HostShape, StoredShape, bucket_inputs, keep_edited};
@@ -244,6 +246,9 @@ pub struct Ctx<'a> {
     pub cells: Option<&'a crate::scene::TextCells>,
     /// Active paint transitions at the current animation timestamp, if any.
     paint_transitions: Option<&'a crate::transition::PaintTransitions>,
+    /// For a GPU: the sphere on which the shader puts the flat map of `transform`.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) globe: Option<&'a globe::GlobeCamera>,
 }
 
 type SourceMatches = HashMap<(usize, RenderTile, String), Vec<Option<bool>>>;
@@ -279,6 +284,8 @@ impl<'a> Ctx<'a> {
             #[cfg(feature = "scene-capture")]
             cells: None,
             paint_transitions: None,
+            #[cfg(feature = "gpu-prototype")]
+            globe: None,
         }
     }
 

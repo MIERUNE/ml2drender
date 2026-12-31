@@ -68,7 +68,7 @@ impl ScreenCamera {
         }
         let v = self.view;
         let point = if let ScreenProjection::Globe(weight) = self.projection {
-            let [x, y] = Warp::globe_projection(&v, weight).0.forward(lng, lat);
+            let [x, y] = Warp::globe_projection(&v, weight, 0.).0.forward(lng, lat);
             let [dx, dy] = self.rotate([x, -y], -v.bearing);
             [v.width as f64 / 2.0 + dx, v.height as f64 / 2.0 + dy]
         } else {
@@ -93,7 +93,7 @@ impl ScreenCamera {
         let v = self.view;
         if let ScreenProjection::Globe(weight) = self.projection {
             let [dx, dy] = self.rotate([x - v.width as f64 / 2.0, y - v.height as f64 / 2.0], v.bearing);
-            return Warp::globe_projection(&v, weight).0.inverse([dx, -dy]);
+            return Warp::globe_projection(&v, weight, 0.).0.inverse([dx, -dy]);
         }
         let t = self.flat();
         let [sx, sy] = self.scale();

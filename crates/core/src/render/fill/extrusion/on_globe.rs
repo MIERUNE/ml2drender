@@ -1,0 +1,257 @@
+//! Buildings on a globe. The shader bends the ground and lights the surfaces.
+use super::*;
+use crate::render::globe::{self, GlobeCamera, Grid, Place};
+
+/// The buildings of a tile on a globe. Each vertex has its place in tile units, its height in meters, its color
+/// without light, its normal as [east, south, up], and the vertical gradient, the occlusion, and whether the surface
+/// is curved. None of that depends on the camera or the light.
+pub(crate) struct GlobeBuildings {
+    pub(crate) tile: RenderTile,
+    pub(crate) place: Place,
+    pub(crate) rows: Vec<[u32; 6]>,
+}
+
+/// Cut a surface where the grid does, and keep each new corner on it.
+fn cut(tri: [Vertex; 3], grid: Grid, buffers: &mut [Vec<[f64; 2]>; 4], mut each: impl FnMut([Vertex; 3])) {
+    let [a, b, c] = tri;
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if grid.cells <= 1 || area.abs() < 1e-9 {
+        return each(tri);
+    }
+    let lift = |p: [f64; 2]| {
+        let u = ((p[0] - a[0]) * (c[1] - a[1]) - (p[1] - a[1]) * (c[0] - a[0])) / area;
+        let v = ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) / area;
+        [p[0], p[1], a[2] + (b[2] - a[2]) * u + (c[2] - a[2]) * v]
+    };
+    globe::cut_triangle(tri.map(|[x, y, _]| [x, y]), grid, buffers, |part| {
+        for i in 2..part.len() {
+            each([part[0], part[i - 1], part[i]].map(lift));
+        }
+    });
+}
+
+/// `tiles` has each tile once.
+pub(crate) fn globe_extrusions(
+    layer: &Layer,
+    ctx: &Ctx,
+    globe: &GlobeCamera,
+    tiles: &[TileFeatures],
+    bounds: [usize; 4],
+    mut index: Option<&mut FeatureIndex>,
+) -> Result<Vec<GlobeBuildings>, Error> {
+    if layer.paint_properties().is_set(Paint::FillExtrusionPattern) {
+        return Err(Error::Unsupported(format!("GPU prototype: extrusion pattern in {}", layer.id())));
+    }
+    let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
+    let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
+    let wall_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallIntensity)).clamp(0., 1.);
+    let wall_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallRadius)).max(0.);
+    let rounding = layer
+        .layout_properties()
+        .is_set(Layout::FillExtrusionRoundedCornerDistance)
+        .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
+    let mut shaper = super::super::gpu::Shaper::default();
+    let mut buffers = Default::default();
+    let mut found = Vec::new();
+    if let Some(index) = &mut index {
+        index.begin_layer(layer, bounds);
+    }
+    for tf in tiles {
+        let flat = fill_bucket_for_tile(layer, ctx, tf, None);
+        let styles = Styles::evaluate(flat.groups.len(), None, |group| style_of(layer, ctx, tf, &flat, group));
+        let rounded =
+            rounding.filter(|_| styles.flat > 0).map(|radius| fill_bucket_for_tile(layer, ctx, tf, Some(radius)));
+        let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
+        let (turn, to_screen) = crate::render::gpu::placement(ctx, &tf.tile, translate);
+        let place = Place { numbers: globe.numbers(&tf.tile, translate), turn, to_screen };
+        // In a transition, the tile can be at both ends of the flat map.
+        let mut other = Place { ..place };
+        let other = globe.other_side(&mut other.numbers, turn, &mut other.to_screen).then_some(other);
+        let grid = Grid::of(&tf.tile);
+        let meter = tile_meter(&tf.tile);
+        let mut rows = Vec::new();
+        let mut picks = Vec::new();
+        let mut records = index.is_some().then(Vec::new);
+        for Style { group, height, base, opacity, wall, roof, shape, direction, rise } in styles.rows.iter().copied() {
+            let bucket = if shape == RoofShape::Flat { rounded.as_ref().unwrap_or(&flat) } else { &flat };
+            let polys = &bucket.groups[group].1;
+            let start = picks.len();
+            let foot = base;
+            for polygon in &bucket.polygons[polys.clone()] {
+                let [x0, y0, x1, y1] = polygon.bounds.map(f64::from);
+                if x1 < 0. || y1 < 0. || x0 > EXTENT || y0 > EXTENT {
+                    continue;
+                }
+                let points = &bucket.points[polygon.points.clone()];
+                let lens = &bucket.ring_lens[polygon.ring_lens.clone()];
+                let Some(&outer) = lens.first() else { continue };
+                let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
+                let mut face = |tri: [Vertex; 3], color: [f32; 3], normal: Option<Vertex>, wall_side: bool| {
+                    // The vertical gradient and the occlusion at a height above the ground.
+                    let shade = |height_there: f64| {
+                        let above = (height_there - foot).max(0.);
+                        let grad = if wall_side && gradient && height > foot {
+                            0.72 + 0.28 * above / (height - foot)
+                        } else {
+                            1.
+                        };
+                        let ao = if wall_side && wall_radius > 0. {
+                            wall_ao * (1. - above / wall_radius).max(0.)
+                        } else {
+                            0.
+                        };
+                        (grad, ao)
+                    };
+                    let byte = |v: f64| (v.clamp(0., 1.) * 255.).round() as u8;
+                    let [r, g, b] = color.map(|c| byte(f64::from(c) * opacity));
+                    let color = u32::from_le_bytes([r, g, b, byte(opacity)]);
+                    let mut emit = |tri: [Vertex; 3]| {
+                        cut(tri, grid, &mut buffers, |tri| {
+                            if records.is_some() {
+                                for place in std::iter::once(&place).chain(&other) {
+                                    let corners = tri.map(|[x, y, h]| globe.raise(place, [x, y], h));
+                                    if let [Some(a), Some(b), Some(c)] = corners {
+                                        pick(place, [a, b, c], &mut picks);
+                                    }
+                                }
+                            }
+                            rows.extend(tri.map(|[x, y, h]| {
+                                let n = normal.unwrap_or_else(|| profile.smooth_normal([x, y], meter));
+                                let [e, s, u] = n.map(|v| (v * 127.).round() as i8 as u8);
+                                let (grad, ao) = shade(h);
+                                [
+                                    (x as f32).to_bits(),
+                                    (y as f32).to_bits(),
+                                    (h as f32).to_bits(),
+                                    color,
+                                    u32::from_le_bytes([e, s, u, 0]),
+                                    u32::from_le_bytes([byte(grad), byte(ao), byte(normal.is_none().into()), 0]),
+                                ]
+                            }));
+                        });
+                    };
+                    if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
+                        emit(tri);
+                    } else {
+                        clip(&tri, emit);
+                    }
+                };
+                let mut storage = bucket.triangles.borrow_mut();
+                let tris = polygon.ensure_triangles(
+                    points,
+                    lens,
+                    &mut storage,
+                    &mut shaper.earcut,
+                    &mut shaper.holes,
+                    &mut shaper.scratch,
+                );
+                for tri in tris.as_chunks::<3>().0 {
+                    profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
+                        let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
+                        face(facet, roof, normal, false);
+                    });
+                }
+                if foot == height {
+                    continue;
+                }
+                let mut offset = 0;
+                let mut corners = Vec::new();
+                for &len in lens {
+                    let ring = &points[offset..offset + len];
+                    offset += len;
+                    for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                        let [dx, dy] = [q[0] - p[0], q[1] - p[1]];
+                        let len = dx.hypot(dy);
+                        if len == 0. {
+                            continue;
+                        }
+                        let normal = [dy / len, -dx / len, 0.];
+                        let mut wall_of = |c: Vertex, d: Vertex| {
+                            let a = [c[0], c[1], foot];
+                            let b = [d[0], d[1], foot];
+                            let mut quad = |a, b, c, d| {
+                                face([a, b, d], wall, Some(normal), true);
+                                face([a, d, c], wall, Some(normal), true);
+                            };
+                            // Add a horizontal break so AO fades over meters, not the entire facade.
+                            if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
+                                let at = |[x, y, h]: Vertex| [x, y, h.min(foot + wall_radius)];
+                                quad(a, b, at(c), at(d));
+                                quad(at(c), at(d), c, d);
+                            } else {
+                                quad(a, b, c, d);
+                            }
+                        };
+                        profile.edge(p, q, |c, d| {
+                            // On a globe, a wall bends with the ground.
+                            corners.clear();
+                            if grid.cells > 1 {
+                                let end = |p: Vertex| [p[0], p[1]];
+                                globe::cut_segment(end(c), end(d), grid.cell(), &mut corners);
+                            }
+                            let whole = (d[0] - c[0]).hypot(d[1] - c[1]);
+                            let mut last = c;
+                            for &[x, y] in &corners {
+                                let t = (x - c[0]).hypot(y - c[1]) / whole;
+                                let next = [x, y, c[2] + (d[2] - c[2]) * t];
+                                wall_of(last, next);
+                                last = next;
+                            }
+                            wall_of(last, d);
+                        });
+                    }
+                }
+            }
+            if let Some(records) = &mut records
+                && start != picks.len()
+            {
+                let [mut low, mut high] = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+                for corner in &picks[start..] {
+                    for (i, v) in corner[..3].iter().map(|v| f32::from_bits(*v)).enumerate() {
+                        low[i] = low[i].min(v);
+                        high[i] = high[i].max(v);
+                    }
+                }
+                records.push((&flat.features[flat.groups[group].0], start..picks.len(), [low, high]));
+            }
+        }
+        if let (Some(index), Some(records)) = (&mut index, records) {
+            let tile = BuildingTile::new(tf, layer.source_layer().is_some(), records.into_iter());
+            index.buildings(&Surface::new(picks.into()), &Arc::new(tile), None);
+        }
+        if !rows.is_empty() {
+            found.push(GlobeBuildings { tile: tf.tile, place, rows });
+        }
+    }
+    Ok(found)
+}
+
+/// Add what shows of a triangle, from `GlobeCamera::raise`, to those of a feature.
+fn pick(place: &Place, corners: [[f64; 6]; 3], out: &mut Vec<[u32; 4]>) {
+    let shown = corners.map(|p| place.shows(&p));
+    if shown == [false; 3] {
+        return;
+    }
+    let mut points: Vec<[f64; 6]> = Vec::with_capacity(6);
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        if shown[i] {
+            points.push(corners[i]);
+        }
+        if shown[i] != shown[j] {
+            let (inside, outside) = if shown[i] { (corners[i], corners[j]) } else { (corners[j], corners[i]) };
+            let at = |t: f64| std::array::from_fn(|k| inside[k] + (outside[k] - inside[k]) * t);
+            // The horizon is not straight on a building.
+            let (mut low, mut high) = (0., 1.);
+            for _ in 0..24 {
+                let middle = (low + high) / 2.;
+                *(if place.shows(&at(middle)) { &mut low } else { &mut high }) = middle;
+            }
+            points.push(at(low));
+        }
+    }
+    let points: Vec<_> = points.iter().map(|&[x, y, z, w, ..]| [x, y, z].map(|v| ((v / w) as f32).to_bits())).collect();
+    for i in 2..points.len() {
+        out.extend([points[0], points[i - 1], points[i]].map(|[x, y, z]| [x, y, z, 0]));
+    }
+}

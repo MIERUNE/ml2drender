@@ -403,7 +403,7 @@ impl Warp {
 
     // The analytic projection also serves pointer and marker queries without
     // building or retaining the render mesh.
-    pub(crate) fn globe_projection(view: &View, globeness: f64) -> (Projection, f64, f64, f64) {
+    pub(crate) fn globe_projection(view: &View, globeness: f64, pitch: f64) -> (Projection, f64, f64, f64) {
         let zoom = view.zoom.max(tile::MIN_ZOOM);
         let world_size = 512.0 * 2f64.powf(zoom);
         // `planetScaleAtLatitude`: cosine clamped at Web Mercator's latitude limit.
@@ -411,14 +411,20 @@ impl Warp {
         let radius_px = world_size / (2.0 * std::f64::consts::PI) / planet_scale;
         // GL JS default FOV `atan(3/4)` => `0.5 / tan(fov / 2) = 1.5`.
         let dist_px = 1.5 * view.height as f64;
-        let proj = Projection::globe(view.center, radius_px, dist_px, world_size, globeness);
+        let proj =
+            Projection::globe(view.center, radius_px, dist_px, world_size, globeness).tilted(pitch, view.bearing);
         (proj, radius_px, dist_px, planet_scale)
     }
 
     /// Globe / vertical-perspective warp for a MapLibre `View` at `globeness` in `(0, 1]`.
     pub fn new_globe(view: &View, globeness: f64) -> (Warp, Option<View>) {
+        Self::new_tilted_globe(view, globeness, 0.0)
+    }
+
+    /// The same with a camera that is tilted by a pitch in degrees.
+    pub(crate) fn new_tilted_globe(view: &View, globeness: f64, pitch: f64) -> (Warp, Option<View>) {
         let zoom = view.zoom.max(tile::MIN_ZOOM);
-        let (proj, radius_px, dist_px, planet_scale) = Self::globe_projection(view, globeness);
+        let (proj, radius_px, dist_px, planet_scale) = Self::globe_projection(view, globeness, pitch);
         let (hw, hh) = (view.width as f64 / 2.0, view.height as f64 / 2.0);
         let bbox = [-hw, -hh, hw, hh];
         let crs_key = {
@@ -430,6 +436,8 @@ impl Warp {
             radius_px.to_bits().hash(&mut h);
             dist_px.to_bits().hash(&mut h);
             globeness.to_bits().hash(&mut h);
+            // The projection of a tilted camera also depends on the bearing.
+            (pitch != 0.0).then_some([pitch, view.bearing].map(f64::to_bits)).hash(&mut h);
             h.finish()
         };
         let out = [
@@ -792,9 +800,19 @@ impl Warp {
     /// The part of a zoom 0 tile (x in tile units) to draw. Its buffer repeats the other side of the
     /// world, which a globe and azimuthal projections put in the same place. Up to the map's own cut
     /// the buffer is another copy's, and the tile masks clip it. `None` where nothing repeats.
+    ///
+    /// Between a flat map and a globe, a point more than half a world from the center would show again
+    /// on this side of the globe. There, a tile of any zoom ends where the world does.
     pub fn world_range(&self, tile: &crate::tile::RenderTile) -> Option<[f64; 2]> {
         use crate::render::EXTENT;
-        if tile.canonical.z != 0 {
+        if let Some(c) = self.central_x.filter(|_| self.globe && self.globeness < 0.9999) {
+            let count = (1u64 << tile.canonical.z) as f64;
+            let left = tile.wrap as f64 + tile.canonical.x as f64 / count;
+            let [lo, hi] = [-0.5, 0.5].map(|d| (c + d - left) * count * EXTENT);
+            // What the tile and its buffer can hold.
+            let [low, high] = if tile.canonical.z == 0 { [0.0, EXTENT] } else { [-EXTENT, 2.0 * EXTENT] };
+            (tile.canonical.z == 0 || lo > low || hi < high).then_some([lo.max(low), hi.min(high)])
+        } else if tile.canonical.z != 0 {
             None
         } else if self.is_globe() {
             Some([0.0, EXTENT])
@@ -1195,6 +1213,11 @@ impl Warp {
         })
     }
 
+    /// `Projection::tilt`.
+    pub(crate) fn tilt(&self) -> Option<([f64; 2], [f64; 2], f64)> {
+        self.proj.tilt()
+    }
+
     /// Cache only the occupied runs. A new camera creates a new Warp.
     pub(crate) fn globe_coverage(&self) -> &[std::ops::Range<usize>] {
         debug_assert_eq!(self.globeness, 1.0);
@@ -1214,7 +1237,7 @@ impl Warp {
             // Other cells use exact pixel centers if they touch the globe. Inside
             // both disks these are always visible. Pad one pixel for rounding.
             let guard = 1.;
-            let inner = (inside.min(radius * self.pixel_ratio) - guard).max(0.);
+            let inner = if radius.is_finite() { (inside.min(radius * self.pixel_ratio) - guard).max(0.) } else { 0. };
             let outer = radius * sx.max(sy) + guard;
             let mut runs = Vec::with_capacity(h);
             for y in 0..h {

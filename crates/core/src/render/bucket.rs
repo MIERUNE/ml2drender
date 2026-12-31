@@ -92,6 +92,9 @@ pub(super) struct BucketPaths {
     /// `points` in the CRS or `UNPROJECTED`. Empty where nothing or a cheap cubic projects them.
     pub(super) crs: Vec<[f64; 2]>,
     pub(super) offsets: Vec<u32>,
+    /// Of each line cut for a GPU's globe, how long the last piece of a CPU's globe is.
+    #[cfg(feature = "gpu-prototype")]
+    pub(super) leads: Vec<f64>,
 }
 
 impl PathSink for (&mut Vec<[f64; 2]>, &mut Vec<[f64; 2]>) {
@@ -128,6 +131,12 @@ pub(super) struct TilePathLoader<P> {
     flat_max2: f64,
     flat_ok: bool,
     ortho: Option<OrthoChords>,
+    /// The cells at which lines on a GPU's globe are cut.
+    #[cfg(feature = "gpu-prototype")]
+    cell: Option<f64>,
+    /// The cells at which a CPU's globe cuts them.
+    #[cfg(feature = "gpu-prototype")]
+    piece: f64,
 }
 
 impl BucketPaths {
@@ -172,7 +181,24 @@ impl BucketPaths {
             }
             OrthoChords::new(&tf.tile, radius, center, *tol)
         });
-        TilePathLoader { scale, projection, keep_crs, safe_disk, flat_max2: flat_max * flat_max, flat_ok, ortho }
+        TilePathLoader {
+            scale,
+            projection,
+            keep_crs,
+            safe_disk,
+            flat_max2: flat_max * flat_max,
+            flat_ok,
+            ortho,
+            #[cfg(feature = "gpu-prototype")]
+            cell: ctx
+                .globe
+                .filter(|_| granularity == Granularity::Line)
+                .map(|_| super::globe::Grid::of(&tf.tile))
+                .filter(|grid| grid.cells > 1)
+                .map(|grid| grid.cell()),
+            #[cfg(feature = "gpu-prototype")]
+            piece: granularity.cell(tf.tile.canonical.z),
+        }
     }
 
     #[cfg(test)]
@@ -192,13 +218,20 @@ impl BucketPaths {
         self.crs.clear();
         self.offsets.clear();
         self.offsets.push(0);
+        #[cfg(feature = "gpu-prototype")]
+        self.leads.clear();
         let scale = loader.scale;
         let geometry = &tf.layer.features[index].geometry;
         let near = |p: [f64; 2]| {
             (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[0])
                 && (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[1])
         };
+        #[cfg(feature = "gpu-prototype")]
+        let cut = loader.cell.is_some();
+        #[cfg(not(feature = "gpu-prototype"))]
+        let cut = false;
         if rounding.is_none()
+            && !cut
             && (loader.projection.is_none() || (loader.flat_ok && !loader.keep_crs))
             && let mvt::Geometry::Packed(packed) = geometry
             && packed.cached().is_none()
@@ -232,6 +265,23 @@ impl BucketPaths {
         let flat_max2 = loader.flat_max2;
         for line in geometry.iter() {
             let scaled = line.iter().map(|p| scale_point(p, scale));
+            #[cfg(feature = "gpu-prototype")]
+            if let Some(cell) = loader.cell {
+                let mut last = None;
+                let mut lead = 0.;
+                for p in scaled {
+                    if let Some(last) = last.replace(p).filter(|&last| last != p) {
+                        let mut start = last;
+                        super::densify::grid_crossings(last, p, loader.piece, 1., |q| start = q);
+                        lead = (p[0] - start[0]).hypot(p[1] - start[1]);
+                        super::globe::cut_segment(last, p, cell, &mut self.points);
+                    }
+                    self.points.push(p);
+                }
+                self.leads.push(lead);
+                self.offsets.push(u32::try_from(self.points.len()).expect("too many bucket vertices"));
+                continue;
+            }
             // Round the original edges before projection adds subdivision vertices.
             if let Some(r) = rounding.as_mut() {
                 r.input.clear();
@@ -448,6 +498,18 @@ pub(super) fn point_bounds<'a>(points: impl Iterator<Item = &'a [f64; 2]>) -> [f
 }
 
 impl BucketKey {
+    /// The key of the layer's geometry in one tile.
+    pub(crate) fn in_tile(layer: &Layer, ctx: &Ctx, _tile: &RenderTile) -> Self {
+        // A GPU cuts lines for a globe before they get their width, at the same places for any camera.
+        #[cfg(feature = "gpu-prototype")]
+        if ctx.globe.is_some() && super::globe::cuts_paths(layer) {
+            const CUT: u64 = 0x676c_6f62_6500_0000;
+            let cells = super::globe::Grid::of(_tile).cells;
+            return Self::Geometry { layout: layer.bucket_id, crs: Some(CUT | u64::from(cells)) };
+        }
+        Self::geometry(layer, ctx)
+    }
+
     pub(crate) fn geometry(layer: &Layer, ctx: &Ctx) -> Self {
         Self::Geometry { layout: layer.bucket_id, crs: ctx.transform.crs_key() }
     }
@@ -467,6 +529,7 @@ impl BucketKey {
 pub type TileBuckets = RefCell<HashMap<BucketKey, Rc<dyn std::any::Any>>>;
 
 /// A tile's features for one style layer, with its clip mask.
+#[cfg_attr(feature = "gpu-prototype", derive(Clone, Copy))]
 pub struct TileFeatures<'a> {
     pub tile: RenderTile,
     pub mask: &'a Mask,
@@ -608,7 +671,7 @@ impl TileFeatures<'_> {
         {
             return Some(bucket);
         }
-        self.cached_bucket(BucketKey::geometry(layer, ctx))
+        self.cached_bucket(BucketKey::in_tile(layer, ctx, &self.tile))
     }
 
     pub(super) fn store_geometry<T: GeometryBucket>(
@@ -620,8 +683,11 @@ impl TileFeatures<'_> {
         bucket: T,
     ) -> Rc<T> {
         let shared = ctx.shares_globe_buckets(&self.tile) && ctx.globe_bucket_fits(&self.tile, bucket.bounds(), step);
-        let key =
-            if shared { BucketKey::Globe { layout: layer.bucket_id, smooth } } else { BucketKey::geometry(layer, ctx) };
+        let key = if shared {
+            BucketKey::Globe { layout: layer.bucket_id, smooth }
+        } else {
+            BucketKey::in_tile(layer, ctx, &self.tile)
+        };
         self.store_bucket(key, bucket)
     }
 

@@ -23,6 +23,7 @@ pub(in crate::render) fn query(
             let sw = num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, ctx.transform.zoom)) as f32;
             (r, sw)
         });
+    let globe = OnGlobe::new(layer, ctx);
     let const_pad = const_size.and_then(|(r, sw)| pad_px(r as f64, sw as f64, dpr));
     let index_feature =
         |tf: &TileFeatures, to_world: &dyn Fn([f64; 2]) -> [f64; 2], tr: [f64; 2], f: &BucketFeature, size: f64| {
@@ -31,11 +32,15 @@ pub(in crate::render) fn query(
                 let Some(c) = ctx.transform.on_map(w) else {
                     continue;
                 };
-                let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]) };
+                let shifted = [w[0] + tr[0], w[1] + tr[1]];
+                let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen(shifted) };
                 if !c[0].is_finite() {
                     continue;
                 }
-                index.circle(Hit::flat(c, size));
+                index.circle(match &globe {
+                    Some(globe) => globe.hit(c, shifted, size / dpr, dpr),
+                    None => Hit::flat(c, size),
+                });
             }
             index.finish_feature(tf, f);
         };

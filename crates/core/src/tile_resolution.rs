@@ -294,6 +294,10 @@ impl Renderer {
             }
             out.insert(tile);
         }
+        // In a transition from or to a globe, a copy beyond half a world would show on this side of it again.
+        if let Some(warp) = self.active_warp().filter(|w| !raster && w.is_globe() && w.globeness() < 0.9999) {
+            out.retain(|tile| warp.world_range(tile).is_none_or(|[lo, hi]| lo < crate::render::EXTENT && hi > 0.0));
+        }
         out.into_iter().collect()
     }
 

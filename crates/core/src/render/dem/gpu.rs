@@ -19,6 +19,18 @@ fn picture(
     place: [f32; 2],
     owner: Option<RenderTile>,
 ) -> Picture {
+    if let Some(globe) = ctx.globe {
+        return Picture {
+            under: None,
+            pixels,
+            nearest: filter == Filter::Nearest,
+            vertices: Vec::new(),
+            place,
+            owner,
+            globe: Some(globe.numbers(tile, [0.; 2])),
+            flat: Some(crate::render::gpu::placement(ctx, tile, [0.; 2])),
+        };
+    }
     let (points, uv) = quad_geometry(ctx, tile);
     let vertex = |i: usize| [points[i][0] as f32, points[i][1] as f32, uv[i][0], uv[i][1], 1.];
     Picture {
@@ -28,6 +40,8 @@ fn picture(
         vertices: [1, 0, 2, 1, 2, 3].map(vertex).into(),
         place,
         owner,
+        globe: None,
+        flat: None,
     }
 }
 

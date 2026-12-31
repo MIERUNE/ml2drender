@@ -46,6 +46,9 @@ const squares = (z: number, x: number, y: number) => {
     const [left, top] = [i * 1024 + 101, j * 1024 + 61];
     // A buffer of 256 units.
     const box = [left, top, left + 1100, top + 900].map(v => Math.max(-256, Math.min(4352, v)));
+    // Where the world ends, the first squares begin at the edge, and none is outside.
+    if (y === 0) box[1] = j === 0 ? 0 : Math.max(box[1]!, 0);
+    if (y === 2 ** z - 1) box[3] = Math.min(box[3]!, 4096);
     const [x0, y0, x1, y1] = box as [number, number, number, number];
     if (x0 < x1 && y0 < y1) list.push(feature(1000 * (z % 2) + (x % 2) * 100 + (y % 2) * 50 + (i + 1) * 6 + j + 2, [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]));
   }

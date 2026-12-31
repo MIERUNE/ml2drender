@@ -115,6 +115,9 @@ pub(super) struct Builder {
     total_distance: f64,
     scaled_distance: f64,
     pub(super) max_line_length: f64,
+    /// The distance at which a ring starts. By default that is the length of its last piece, as in
+    /// GL JS, so that dashes would move with the cells at which a globe cuts it.
+    pub(super) lead: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -410,7 +413,13 @@ impl Builder {
                 }
             }
             if let Some(pv) = prev_vertex {
-                self.update_distance(pv, cur);
+                match self.lead.filter(|_| i == 0) {
+                    Some(lead) => {
+                        self.distance = lead;
+                        self.update_scaled_distance();
+                    }
+                    None => self.update_distance(pv, cur),
+                }
             }
             let on = Some(offset_normal);
             let first_vertex = self.vertices.len();

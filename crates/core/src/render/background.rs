@@ -34,14 +34,21 @@ pub fn background_clear(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<
 pub(crate) fn background_color(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<[f32; 4]> {
     let covered = match ctx.transform.warp() {
         Some(world) => world.all_valid,
+        #[cfg(feature = "gpu-prototype")]
+        None if ctx.globe.is_some() => ctx.globe.is_some_and(|globe| globe.covers_view),
         None => covers_view(ctx.transform, w, h),
     };
-    if layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern) || !covered {
+    covered.then(|| background_paint(layer, ctx)).flatten()
+}
+
+/// The color of a background, unless it has a pattern.
+pub(crate) fn background_paint(layer: &Layer, ctx: &Ctx) -> Option<[f32; 4]> {
+    use crate::expression::style::Paint;
+    if layer.paint_properties().is_set(Paint::BackgroundPattern) {
         return None;
     }
-    let tile = dummy_tile();
-    let opacity = num(&ctx.paint(layer, crate::expression::style::Paint::BackgroundOpacity, None, &tile));
-    Some(color(&ctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile), opacity))
+    let value = |key| ctx.paint(layer, key, None, &dummy_tile());
+    Some(color(&value(Paint::BackgroundColor), num(&value(Paint::BackgroundOpacity))))
 }
 
 /// A part of a background, as a square of tile units: its place and what fills it.
@@ -49,13 +56,19 @@ pub(crate) fn background_color(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> 
 pub(crate) struct Sheeted {
     pub(crate) turn: [f64; 2],
     pub(crate) to_screen: [f64; 4],
+    pub(crate) globe: Option<[f32; super::globe::NUMBERS]>,
     /// `Channel::Image` with the numbers of `TilePattern`, or a color.
     pub(crate) fill: Result<(super::gpu::Shade, [f32; 4], f64), [f32; 4]>,
 }
 
-/// A background that is not one color everywhere.
+/// A background that is not one color everywhere. `view` covers what shows, also of a globe.
 #[cfg(feature = "gpu-prototype")]
-pub(crate) fn gpu_background(layer: &Layer, ctx: &Ctx, shared: &super::gpu::Shared) -> Vec<Sheeted> {
+pub(crate) fn gpu_background(
+    layer: &Layer,
+    ctx: &Ctx,
+    view: &crate::tile::Transform,
+    shared: &super::gpu::Shared,
+) -> Vec<Sheeted> {
     use crate::expression::style::Paint;
     let t = ctx.transform;
     let opacity = num(&ctx.paint(layer, Paint::BackgroundOpacity, None, &dummy_tile()));
@@ -65,15 +78,23 @@ pub(crate) fn gpu_background(layer: &Layer, ctx: &Ctx, shared: &super::gpu::Shar
         if image[1] == 0. {
             return Vec::new();
         }
-        let z = t.zoom.floor().max(0.) as u8;
-        let part = |(x, y, wrap): (i32, i32, i32)| {
+        // On a globe, larger tiles would end on this side of it, where the pattern does not go on.
+        let z = t.zoom.floor().max(if ctx.globe.is_some() { 2. } else { 0. }) as u8;
+        let tile = |(x, y, wrap): (i32, i32, i32)| {
             let canonical = crate::tile::TileId { z, x: x as u32, y: y as u32 };
-            let tile = RenderTile { overscaled_z: z, wrap, canonical };
+            RenderTile { overscaled_z: z, wrap, canonical }
+        };
+        let mut tiles = view.covering_tiles(z as i32).into_iter().map(tile).collect();
+        if let Some(globe) = ctx.globe {
+            globe.once(&mut tiles);
+        }
+        let part = |tile: RenderTile| {
             let pattern = pattern::TilePattern::new(ctx, &tile);
             let (turn, to_screen) = super::gpu::placement(ctx, &tile, [0.; 2]);
-            Sheeted { turn, to_screen, fill: Ok((image, pattern.corner(), pattern.tile_ratio)) }
+            let globe = ctx.globe.map(|globe| globe.numbers(&tile, [0.; 2]));
+            Sheeted { turn, to_screen, globe, fill: Ok((image, pattern.corner(), pattern.tile_ratio)) }
         };
-        return t.covering_tiles(z as i32).into_iter().map(part).collect();
+        return tiles.into_iter().map(part).collect();
     }
     // The world has an end in the north and in the south only.
     let color = color(&ctx.paint(layer, Paint::BackgroundColor, None, &dummy_tile()), opacity);
@@ -88,7 +109,7 @@ pub(crate) fn gpu_background(layer: &Layer, ctx: &Ctx, shared: &super::gpu::Shar
     let world = |i: i64| {
         let at = i as f64 * length;
         let to_screen = [length / EXTENT, length / EXTENT, a[0] + at * turn[0], a[1] + at * turn[1]];
-        Sheeted { turn, to_screen, fill: Err(color) }
+        Sheeted { turn, to_screen, globe: None, fill: Err(color) }
     };
     (first..=last).map(world).collect()
 }

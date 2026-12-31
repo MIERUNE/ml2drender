@@ -5,7 +5,7 @@
 //! The executor must apply every frame's creates, writes and drops in order, even if it never
 //! presents that frame: later frames contain only what changed since.
 use crate::{
-    Error, FeatureIndex, HashMap, Renderer,
+    ActiveProjection, Error, FeatureIndex, HashMap, Renderer, View,
     expression::style::LayerType,
     layer_draw::LayerInput,
     query::{LayerIndex, deferred},
@@ -116,6 +116,8 @@ pub(crate) struct Meshes {
     circles: HashMap<usize, (u32, usize, Vec<CircleRow>)>,
     /// And whether they darken the ground.
     buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
+    /// Those on a globe.
+    globe_buildings: HashMap<Key, (u32, usize, Vec<[u32; 6]>)>,
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
     extrusion_frame: Option<ExtrusionFrame>,
     /// By layer, the triangles of rasters, and the numbers of their paint.
@@ -132,12 +134,15 @@ enum Part {
     Circles(Vec<CircleRow>),
     /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
     Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3], Option<SurfacePatch>),
+    GlobeBuildings(Box<render::GlobeBuildings>),
     Background([f32; 4]),
+    /// The color of a globe that does not fill the view.
+    Globe([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
     Sheets(Vec<render::Sheeted>),
     /// The tile's cover and its number there, if it does not own a rectangle of pixels.
     Shapes(Option<[usize; 2]>, Box<TileShapes>),
-    Labels(TileLabels),
+    Labels(Box<TileLabels>),
     /// The pipeline, and the cover and the number of the tiles that do not own all of their pixels.
     Pictures(&'static str, Vec<(Option<[usize; 2]>, Picture)>, Vec<f32>),
     /// Follows the kernels of its tiles.
@@ -151,10 +156,13 @@ struct Image {
     used: bool,
 }
 
+/// Where the shapes of a tile are, and on a globe also how circles lie there.
+type HitPlace = (RenderTile, [usize; 4], [f64; 4], [f64; 2], Option<[f32; render::globe::NUMBERS]>, Option<[bool; 2]>);
+
 /// A layer's hits in output pixels, and where they are valid.
 struct LayerHits {
     layer: String,
-    tiles: Vec<(RenderTile, [usize; 4], [f64; 4], [f64; 2])>,
+    tiles: Vec<HitPlace>,
     /// All tiles of the source, if some of the layer's do not own a rectangle of pixels.
     cover: Vec<RenderTile>,
     index: Indexed,
@@ -573,8 +581,20 @@ impl Renderer {
         Ok(())
     }
 
-    /// Tilt a north-up building scene towards the north by 0 to 60 degrees.
+    /// Tilt a globe by 0 to 60 degrees before asking for its needs, since it then shows more. The frames of
+    /// the CPU follow. Return whether they show the same as the GPU's, which those of a flat map only do
+    /// without a pitch.
+    pub fn set_gpu_pitch(&mut self, pitch: f64) -> bool {
+        if pitch != self.gpu_pitch && (0.0..=60.).contains(&pitch) {
+            self.gpu_pitch = pitch;
+            self.refresh_style_projection();
+        }
+        pitch == 0. || matches!(self.projection.active(), Some(ActiveProjection::Globe { .. }))
+    }
+
+    /// Tilt the view by 0 to 60 degrees towards what is at its top.
     pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<GpuFrame, Error> {
+        self.set_gpu_pitch(pitch);
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -597,6 +617,7 @@ impl Renderer {
         now_ms: Option<f64>,
         symbol_fade_duration: f64,
     ) -> Result<GpuFrame, Error> {
+        self.set_gpu_pitch(pitch);
         let now_ms = now_ms.filter(|t| t.is_finite());
         let symbol_time =
             now_ms.map(|t| t / symbol_fade_duration).filter(|t| t.is_finite() && symbol_fade_duration > 0.);
@@ -623,7 +644,8 @@ impl Renderer {
         if !(0.0..=60.).contains(&pitch) {
             return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
         }
-        if self.active_warp().is_some() || self.view.margin != 0 {
+        let margin = self.active_warp().map_or(self.view.margin != 0, |warp| warp.margin != 0);
+        if matches!(self.projection.active(), Some(ActiveProjection::Projected(..))) || margin {
             return unsupported("a projected view or a margin");
         }
         // Without a time, show the values that paint transitions lead to.
@@ -669,21 +691,38 @@ impl Renderer {
         pitch: f64,
         mut clocks: Clocks,
     ) -> Result<(GpuFrame, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
-        let [w, h] = self.transform.pixel_size();
+        let globe = match self.projection.active() {
+            Some(ActiveProjection::Globe { view, warp }) => {
+                if meshes.grid.is_some() {
+                    return unsupported("a globe with terrain");
+                }
+                let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
+                Some((render::globe::GlobeCamera::new(&View { zoom, ..*view }, warp), warp))
+            }
+            _ => None,
+        };
+        // Shapes are those of a flat map, which the shader puts on the globe. Hits are on the globe already.
+        let transform = globe.as_ref().map_or(&self.transform, |(globe, _)| &globe.flat);
+        let on_globe = globe.as_ref().map(|(_, warp)| self.transform.reprojected(Rc::clone(warp)));
+        let hit_ctx = on_globe.as_ref().map(|t| self.ctx_for(t));
+        let air = globe.as_ref().and_then(|(_, warp)| self.air(warp, transform.zoom));
+        let globe = globe.as_ref().map(|(globe, _)| globe);
+        let [w, h] = transform.pixel_size();
         let clip = [0, 0, w, h];
-        let ctx = self.ctx();
+        let mut ctx = self.ctx_for(transform);
+        ctx.globe = globe;
         let eval = self.eval_context(self.transform.zoom);
         let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
         if let Some(index) = &mut index {
             // Only a layer that would be indexed whole is left out, so unlike on the CPU an edit
             // at rest still patches the last hits.
-            index.defer = self.defer_hits && self.keep_buckets && self.paint_transitions.is_empty();
+            index.defer = self.defer_hits && self.keep_buckets && self.paint_transitions.is_empty() && globe.is_none();
         }
         let mut frame = FrameTiles::default();
         let mut clear = [0u8; 4];
         let mut tiles = Vec::new();
         let mut hits = HashMap::default();
-        let camera = camera::Camera::new(&self.transform, pitch, meshes.grid.as_deref(), self.tiled());
+        let camera = camera::Camera::new(transform, pitch, meshes.grid.as_deref(), self.tiled());
         let (grid_patch, same_layout) = match (&meshes.scene_grid, &meshes.grid) {
             (Some(old), Some(new)) if Arc::ptr_eq(old, new) => (None, true),
             (Some(old), Some(new)) if old.size == new.size => (new.changes(old), new.same_layout(old)),
@@ -691,7 +730,7 @@ impl Renderer {
             _ => (None, false),
         };
         let previous_ground = (!same_layout || grid_patch.is_some()).then(|| camera::GroundChange {
-            before: camera::Camera::new(&self.transform, pitch, meshes.scene_grid.as_deref(), self.tiled()),
+            before: camera::Camera::new(transform, pitch, meshes.scene_grid.as_deref(), self.tiled()),
             patch: grid_patch.filter(|_| same_layout),
         });
         let mut drape = None;
@@ -708,7 +747,7 @@ impl Renderer {
         let reuse_styles = extrusion_frame.is_some() && extrusion_frame == meshes.extrusion_frame;
         let light = std::cell::OnceCell::new();
         let scene_light = || light.get_or_init(|| render::ExtrusionLight::new(self.style.light.as_deref(), &ctx));
-        if pitch != 0. || meshes.grid.is_some() {
+        if globe.is_none() && (pitch != 0. || meshes.grid.is_some()) {
             if self.tiled() || self.transform.identity {
                 return unsupported("pitch and terrain require a Mercator viewport");
             }
@@ -762,6 +801,13 @@ impl Renderer {
                 }
             }
         }
+        if globe.is_some() {
+            for (i, layer) in self.style.layers.iter().enumerate() {
+                if !render::globe::GlobeCamera::draws(layer.layer_type()) {
+                    refused.insert(i, "this layer type on a globe");
+                }
+            }
+        }
         // All labels compete for room, so they are placed before any layer is prepared.
         let symbols = |(i, l): (usize, &Layer)| {
             *l.layer_type() == LayerType::Symbol && !l.is_hidden(&eval) && !refused.contains_key(&i)
@@ -774,9 +820,11 @@ impl Renderer {
         let mut composites = HashMap::default();
         let shared = Shared::new(&self.feature_state.log, &mut meshes.sheet);
         let mut covers: Vec<Vec<RenderTile>> = Vec::new();
+        // Labels are on the globe already.
+        let label_ctx = hit_ctx.as_ref().unwrap_or(&ctx);
         let mut placed = (self.style.layers.iter().enumerate().any(symbols)
             || clocks.labels.as_ref().is_some_and(|(fades, _)| fades.has_history()))
-        .then(|| self.place_symbols(&ctx, &mut frame, true));
+        .then(|| self.place_symbols(label_ctx, &mut frame, true));
         if let (Some(placed), Some((fades, time))) = (&mut placed, &mut clocks.labels) {
             fades.update(*time, &self.transform, &self.style, placed, self.preview);
         }
@@ -801,6 +849,12 @@ impl Renderer {
                 let Some(input) = self.layer_input(layer, placed.as_ref()) else { return Ok(()) };
                 match input {
                     LayerInput::Background => {
+                        if globe.is_some_and(|globe| !globe.covers_view)
+                            && let Some(color) = render::background_paint(layer, &ctx)
+                        {
+                            tiles.push(((layer.index, render::dummy_tile()), Part::Globe(color)));
+                            return Ok(());
+                        }
                         if i == 0
                             && let Some(color) = render::background_clear(layer, &ctx, w, h)
                         {
@@ -812,13 +866,23 @@ impl Renderer {
                         }
                         let part = match render::background_color(layer, &ctx, w, h) {
                             Some(color) => Part::Background(color),
-                            None => Part::Sheets(render::gpu_background(layer, &ctx, &shared)),
+                            None => Part::Sheets(render::gpu_background(layer, &ctx, &self.transform, &shared)),
                         };
                         tiles.push(((layer.index, render::dummy_tile()), part));
                     }
                     LayerInput::Features { name, src } => {
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
+                            if let Some(globe) = globe {
+                                let found = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                    let tiles = globe.shown_once(&resolved.tiles, tiles);
+                                    render::globe_extrusions(layer, &ctx, globe, &tiles, clip, index.as_deref_mut())
+                                })?;
+                                let part =
+                                    |b: render::GlobeBuildings| ((layer.index, b.tile), Part::GlobeBuildings(b.into()));
+                                tiles.extend(found.into_iter().map(part));
+                                return Ok(());
+                            }
                             let (scenes, ao, wall) =
                                 self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                                     render::gpu_extrusions(
@@ -856,11 +920,19 @@ impl Renderer {
                         shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
                         if *layer.layer_type() == LayerType::Heatmap {
                             let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                // Of a tile behind the globe, each copy has the lines and areas of its own side.
+                                let in_view = hit_ctx.as_ref().map(|ctx| (ctx, tiles));
+                                let once = globe.map(|globe| {
+                                    let mut left = resolved.tiles.clone();
+                                    globe.once(&mut left);
+                                    tiles.iter().filter(|tf| left.contains(&tf.tile)).copied().collect::<Vec<_>>()
+                                });
+                                let tiles = once.as_deref().unwrap_or(tiles);
                                 let previous = meshes
                                     .heatmaps
                                     .get(&layer.index)
                                     .zip(meshes.numbers.get(&layer.index).map(|(_, _, words)| words.as_slice()));
-                                gpu_heatmap(layer, &ctx, tiles, clip, &shared, held, previous)
+                                gpu_heatmap(layer, (&ctx, tiles), in_view, clip, &shared, held, previous)
                             })?;
                             let Some((mut shapes, heat)) = heat else { return Ok(()) };
                             shapes.iter_mut().for_each(|s| s.intensity = Some(heat.intensity));
@@ -872,12 +944,27 @@ impl Renderer {
                         }
                         let mut in_pixels = Vec::new();
                         let shapes = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                            let once = globe.map(|globe| globe.shown_once(&resolved.tiles, tiles));
+                            let all = tiles;
+                            let tiles = once.as_deref().unwrap_or(tiles);
                             let shapes = match layer.layer_type() {
                                 LayerType::Fill => render::gpu_fills(layer, &ctx, tiles, clip, &shared, held)?,
                                 LayerType::Circle => {
-                                    use render::circle::gpu::{Prepared, prepare};
-                                    match prepare(layer, &ctx, tiles, clip, &shared, held, index.as_deref_mut())? {
-                                        Prepared::Tiles(shapes) => shapes,
+                                    use render::circle::gpu::{Prepared, on_ground, prepare};
+                                    let on_ground = globe.map(|_| on_ground(layer, &ctx));
+                                    // Of a tile behind the globe, each copy has the points of its own side.
+                                    let in_view = (hit_ctx.as_ref().unwrap_or(&ctx), all);
+                                    let hits = index.as_deref_mut();
+                                    match prepare(layer, (&ctx, tiles), in_view, clip, &shared, held, hits)? {
+                                        Prepared::Tiles(mut shapes) => {
+                                            shapes.iter_mut().for_each(|s| s.on_ground = on_ground);
+                                            shapes
+                                        }
+                                        Prepared::Pixels(_) if on_ground.is_some_and(|[flat, _]| flat) => {
+                                            return unsupported(
+                                                "circles on the ground of a globe, sorted across tiles",
+                                            );
+                                        }
                                         Prepared::Pixels(rows) => {
                                             in_pixels = rows;
                                             return Ok(Vec::new());
@@ -893,10 +980,14 @@ impl Renderer {
                             if let Some(index) = &mut index {
                                 let old = meshes.hits.get(&layer.index);
                                 let cover = &resolved.tiles;
-                                hits.insert(
-                                    layer.index,
-                                    layer_hits(index, (i, layer), &ctx, tiles, clip, (&shapes, cover), old),
-                                );
+                                let hit = if let Some(ctx) = &hit_ctx {
+                                    self.with_tiles(resolved, ctx, src, layer, (w, h, clip), |tiles| {
+                                        layer_hits(index, (i, layer), ctx, tiles, clip, (&shapes, cover), old)
+                                    })
+                                } else {
+                                    layer_hits(index, (i, layer), &ctx, all, clip, (&shapes, cover), old)
+                                };
+                                hits.insert(layer.index, hit);
                             }
                             Ok::<_, Error>(shapes)
                         })?;
@@ -923,10 +1014,18 @@ impl Renderer {
                         // Those that fade out are not among the shown ones.
                         let shown = if labels_fade { None } else { placed.shown.get(group) };
                         let places = (&placed.placements[group][..], shown);
-                        let labels = gpu_labels(layer, &ctx, (w, h), buckets, places, &mut shared.sheet.borrow_mut())?;
-                        tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l))));
+                        let labels = gpu_labels(
+                            layer,
+                            label_ctx,
+                            globe.map(|globe| (globe, &ctx)),
+                            (w, h),
+                            buckets,
+                            places,
+                            &mut shared.sheet.borrow_mut(),
+                        )?;
+                        tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l.into()))));
                         if let Some(index) = &mut index {
-                            self.index_symbols(index, layer, &ctx, &mut frame, (placed, group), ((w, h), clip));
+                            self.index_symbols(index, layer, label_ctx, &mut frame, (placed, group), ((w, h), clip));
                         }
                     }
                     LayerInput::Raster | LayerInput::Dem => {
@@ -1000,6 +1099,7 @@ impl Renderer {
         let mut old = std::mem::take(&mut meshes.live);
         let mut old_grid = meshes.grid_mesh.take();
         let mut old_buildings = std::mem::take(&mut meshes.buildings);
+        let mut old_globe_buildings = std::mem::take(&mut meshes.globe_buildings);
         let mut old_circles = std::mem::take(&mut meshes.circles);
         let mut old_pictures = std::mem::take(&mut meshes.pictures);
         meshes.heatmaps.clear();
@@ -1048,22 +1148,29 @@ impl Renderer {
                 draws.append(&mut outlines);
                 firsts.push((draws.len(), key.0));
                 // After so many layers, it matters little if an old mark hides a pixel of an outline.
-                mark = if outside(&part) { mark % (NO_MARK - 1) + 1 } else { mark };
+                mark = if outside(&part) || matches!(part, Part::Globe(_)) { mark % (NO_MARK - 1) + 1 } else { mark };
             }
             let (owner, shapes) = match part {
                 Part::Shapes(owner, shapes) => (owner, *shapes),
+                Part::Globe(color) => {
+                    let globe = globe.expect("a globe");
+                    let mut draw = json!({"kind":"globe","mesh":0,"clip":clip,"mark":mark,"pieces":[],"color":color});
+                    on_whole_globe(&mut draw, globe);
+                    draws.push(draw);
+                    continue;
+                }
                 Part::Background(color) => {
                     draws.push(json!({"kind":"background","mesh":0,"clip":clip,"toScreen":color,"mark":0,"pieces":[]}));
                     continue;
                 }
                 Part::Sheets(parts) => {
-                    for render::Sheeted { turn, to_screen, fill } in parts {
+                    for render::Sheeted { turn, to_screen, globe, fill } in parts {
                         let (kind, color, repeat) = match fill {
                             Ok((image, offset, along)) => ("sheets", image, json!({"offset":offset,"along":along})),
                             Err(color) => ("world", color, J::Null),
                         };
                         draws.push(json!({"kind":kind,"mesh":0,"clip":clip,"toScreen":to_screen,"turn":turn,"mark":0,
-                            "pieces":[],"sheet":sheet,"color":color,"repeat":repeat}));
+                            "pieces":[],"sheet":sheet,"color":color,"repeat":repeat,"globe":globe.as_ref().map(<[f32; render::globe::NUMBERS]>::as_slice)}));
                     }
                     continue;
                 }
@@ -1073,9 +1180,11 @@ impl Renderer {
                     }
                     let old = old_numbers.remove(&key.0);
                     let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
-                    draws.push(
-                        json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift}),
-                    );
+                    let mut draw = json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift});
+                    if let Some(globe) = globe.filter(|globe| !globe.covers_view) {
+                        on_whole_globe(&mut draw, globe);
+                    }
+                    draws.push(draw);
                     meshes.numbers.insert(key.0, (id, cap, numbers));
                     continue;
                 }
@@ -1111,8 +1220,10 @@ impl Renderer {
                             |under| json!({"image":image(&under.pixels),"nearest":under.nearest,"place":under.place}),
                         );
                         let count = picture.vertices.len();
-                        draws.push(json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,
-                            "turn":[1,0],"owner":owner,"pieces":[[first,count]],"picture":{"image":id_of,
+                        let (turn, to_screen) = picture.flat.unwrap_or(([1., 0.], [1., 1., 0., 0.]));
+                        draws.push(json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":to_screen,"mark":0,
+                            "turn":turn,"owner":owner,"pieces":[[first,count]],"globe":picture.globe.as_ref().map(<[f32; render::globe::NUMBERS]>::as_slice),
+                            "picture":{"image":id_of,
                             "numbers":numbers,"nearest":picture.nearest,"place":picture.place,"under":under}}));
                         first += count;
                     }
@@ -1223,6 +1334,18 @@ impl Renderer {
                     meshes.buildings.insert(slot, (id, cap, rows));
                     continue;
                 }
+                Part::GlobeBuildings(buildings) => {
+                    let render::GlobeBuildings { tile, place, rows } = *buildings;
+                    let old = old_globe_buildings.remove(&key);
+                    let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
+                    let ([direction, [r, g, b], direct], default) = scene_light().numbers();
+                    let [x, y, z] = globe.expect("a globe").in_tile(&tile, direction);
+                    draws.push(json!({"kind":"extrusion","mesh":id,"clip":clip,"toScreen":place.to_screen,"turn":place.turn,
+                        "mark":0,"pieces":[[0,rows.len()]],"globe":place.numbers.as_slice(),
+                        "globeLight":{"ambient":[r,g,b,u8::from(default)],"direct":direct,"onGlobe":[x,y,z],"onMap":direction}}));
+                    meshes.globe_buildings.insert(key, (id, cap, rows));
+                    continue;
+                }
                 Part::Labels(labels) => {
                     let nth = (0..).find(|&n| !meshes.labels.contains_key(&(key, labels.is_text, n)));
                     let key = (key, labels.is_text, nth.expect("a free number"));
@@ -1245,8 +1368,9 @@ impl Renderer {
                     update_records(&mut out, id, "record", old.map_or(&[], |h| &h.records), &new.records);
                     update_records(&mut out, id, "paint", old.map_or(&[], |h| &h.paints), &new.paints);
                     for [halo, fill] in &labels.passes {
+                        let globe = labels.globe.as_ref();
                         draws.push(json!({"mesh":id,"kind":"label","pieces":[[0, new.instances.len()]],"clip":clip,
-                            "toScreen":labels.to_screen,"mark":0,"label":{"sheet":meshes.sheet_room.map(|(id, _)| id),
+                            "toScreen":labels.to_screen,"mark":0,"globe":globe.map(|g| g.0.as_slice()),"turn":globe.map(|g| g.1),"label":{"sheet":meshes.sheet_room.map(|(id, _)| id),
                             "gamma":labels.gamma,"linear":labels.linear,"halo":halo,"fill":fill}}));
                     }
                     meshes.labels.insert(key, (id, new));
@@ -1313,7 +1437,17 @@ impl Renderer {
                         }
                         out.shades(id, k, 0, &channel.shades, channel.packed);
                     }
-                    (id, HeldTile { kind: shapes.kind, revision: shapes.revision, layout, hashes, channels })
+                    (
+                        id,
+                        HeldTile {
+                            kind: shapes.kind,
+                            grid: shapes.grid,
+                            revision: shapes.revision,
+                            layout,
+                            hashes,
+                            channels,
+                        },
+                    )
                 }
             };
             // An interior leaves its mark, and an outline avoids it.
@@ -1329,7 +1463,7 @@ impl Renderer {
             };
             let draw = |kind, pieces, mark| {
                 let mut draw = json!({"mesh":id,"kind":kind,"pieces":pieces,"clip":shapes.clip,"toScreen":shapes.to_screen,
-                    "mark":mark,"turn":shapes.turn,"owner":owner});
+                    "mark":mark,"turn":shapes.turn,"owner":owner,"globe":shapes.globe.as_ref().map(<[f32; render::globe::NUMBERS]>::as_slice)});
                 if !repeat.is_null() {
                     (draw["repeat"], draw["sheet"]) = (repeat.clone(), json!(sheet));
                 }
@@ -1341,6 +1475,9 @@ impl Renderer {
                 _ => (shapes.kind, "outline"),
             };
             let mut interior = draw(kind, held.layout.pieces(usize::from(shapes.indexed)), interior);
+            if let Some(on_ground) = shapes.on_ground {
+                interior["onGround"] = json!(on_ground.map(u8::from));
+            }
             if let Some(intensity) = shapes.intensity {
                 interior["intensity"] = json!(intensity);
             }
@@ -1351,6 +1488,14 @@ impl Renderer {
             meshes.live.insert(key, (id, held));
         }
         draws.append(&mut outlines);
+        if let Some(globe) = globe.filter(|globe| globe.globeness < 1.) {
+            let mut starts = Vec::with_capacity(draws.len());
+            for draw in std::mem::take(&mut draws) {
+                starts.push(draws.len());
+                draws.extend(on_both_sides(globe, draw, ["/globe", "/turn", "/toScreen"]));
+            }
+            firsts.iter_mut().for_each(|first| first.0 = starts[first.0]);
+        }
         let ends = firsts.iter().skip(1).map(|f| f.0).chain([draws.len()]);
         let groups: Vec<_> = firsts
             .iter()
@@ -1361,9 +1506,14 @@ impl Renderer {
                 Some(json!({"first":first,"end":end,"opacity":opacity,"blend":blend.name()}))
             })
             .collect();
+        if let Some(air) = air {
+            let [x, y, z] = air.sun;
+            draws.push(json!({"kind":"air","mesh":0,"clip":clip,"toScreen":[x,y,z,air.blend],"mark":0,"pieces":[],"air":[air.camera[2],air.focal],"tilt":air.tilt.unwrap_or([0., 1.])}));
+        }
         drops.extend(old.into_values().map(|(id, _)| id));
         drops.extend(old_grid.map(|(id, _)| id));
         drops.extend(old_buildings.into_values().map(|(id, _, _)| id));
+        drops.extend(old_globe_buildings.into_values().map(|(id, _, _)| id));
         drops.extend(old_circles.into_values().map(|(id, _, _)| id));
         drops.extend(old_pictures.into_values().map(|(id, _, _)| id));
         drops.extend(old_numbers.into_values().map(|(id, _, _)| id));
@@ -1376,7 +1526,17 @@ impl Renderer {
         let quads = |cover: &Vec<RenderTile>| {
             let mut order: Vec<usize> = (0..cover.len()).collect();
             order.sort_by_key(|&i| cover[i].canonical.z);
-            let quad = |i: usize| (i + 1, ctx.tile_corners(&cover[i]));
+            if let Some(globe) = globe {
+                let numbers = |i: usize| {
+                    let (turn, to_screen) = render::gpu::placement(&ctx, &cover[i], [0.; 2]);
+                    json!([i + 1, [], globe.numbers(&cover[i], [0.; 2]).as_slice(), turn, to_screen])
+                };
+                let mut left = cover.clone();
+                globe.once(&mut left);
+                let tiles = order.into_iter().filter(|&i| left.contains(&cover[i])).map(numbers);
+                return tiles.flat_map(|tile| on_both_sides(globe, tile, ["/2", "/3", "/4"])).collect::<Vec<_>>();
+            }
+            let quad = |i: usize| json!([i + 1, ctx.tile_corners(&cover[i])]);
             order.into_iter().map(quad).collect::<Vec<_>>()
         };
         let covers: Vec<_> = covers.iter().map(quads).collect();
@@ -1391,6 +1551,42 @@ impl Renderer {
     }
 }
 
+/// A draw, and the same for the copy of its tile at the other end of the world if the end is within the tile.
+/// The names are those of the numbers for the globe, the turn and the place.
+fn on_both_sides(globe: &render::globe::GlobeCamera, mut draw: J, [numbers, turn, place]: [&str; 3]) -> Vec<J> {
+    let read = |draw: &J, name| draw.pointer(name)?.as_array()?.iter().map(J::as_f64).collect::<Option<Vec<_>>>();
+    let Some(mut of) = read(&draw, numbers).map(|v| v.into_iter().map(|v| v as f32).collect::<Vec<_>>()) else {
+        return vec![draw];
+    };
+    match draw["kind"].as_str() {
+        Some("point" | "kernel" | "label") => render::globe::GlobeCamera::is_mark(&mut of),
+        Some("fill" | "fillPattern") if globe.globeness < 0.98 => render::globe::GlobeCamera::has_no_pole(&mut of),
+        _ => {}
+    }
+    *draw.pointer_mut(numbers).expect("numbers") = json!(of);
+    let pair = |v: Vec<f64>| <[f64; 2]>::try_from(v).ok();
+    let four = |v: Vec<f64>| <[f64; 4]>::try_from(v).ok();
+    let place_of = read(&draw, turn).and_then(pair).zip(read(&draw, place).and_then(four));
+    let Some((turned, mut to_screen)) = place_of else { return vec![draw] };
+    if !globe.other_side(&mut of, turned, &mut to_screen) {
+        return vec![draw];
+    }
+    let mut other = draw.clone();
+    *other.pointer_mut(numbers).expect("numbers") = json!(of);
+    *other.pointer_mut(place).expect("a place") = json!(to_screen);
+    vec![draw, other]
+}
+
+/// Let a draw cover the globe and nothing beside it.
+fn on_whole_globe(draw: &mut J, globe: &render::globe::GlobeCamera) {
+    let (numbers, turn, to_screen) = globe.world();
+    draw["toScreen"] = json!(to_screen);
+    draw["turn"] = json!(turn);
+    draw["globe"] = json!(numbers.as_slice());
+    // The outline of a whole globe is that of a sphere, whatever the cells are.
+    draw["disk"] = json!(u8::from(globe.globeness == 1.));
+}
+
 /// Index the hits of a layer, or leave them for later if all are needed. The changes that updated its
 /// triangles also say which hits to replace.
 fn layer_hits(
@@ -1403,7 +1599,7 @@ fn layer_hits(
     old: Option<&LayerHits>,
 ) -> LayerHits {
     index.set_clip(clip);
-    let place: Vec<_> = shapes.iter().map(|f| (f.tile, f.clip, f.to_screen, f.turn)).collect();
+    let place: Vec<_> = shapes.iter().map(|f| (f.tile, f.clip, f.to_screen, f.turn, f.globe, f.on_ground)).collect();
     let cover = if shapes.iter().any(|f| f.owned) { cover } else { &[] };
     let changed: Option<Vec<(RenderTile, usize)>> = shapes
         .iter()
@@ -1422,7 +1618,9 @@ fn layer_hits(
             return finish(Indexed::Now(old.clone()));
         }
         let order: Vec<RenderTile> = tiles.iter().map(|tf| tf.tile).collect();
-        if let Some((base, replaced)) = old.delta_base(&order) {
+        if let Some((base, replaced)) = old.delta_base(&order)
+            && ctx.transform.warp().is_none()
+        {
             let mut replaced = replaced.cloned().unwrap_or_default();
             replaced.extend(changed);
             if replaced.len() <= MAX_QUERY_DELTA {

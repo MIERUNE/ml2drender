@@ -599,6 +599,9 @@ pub struct Renderer {
     defer_hits: bool,
     #[cfg(feature = "gpu-prototype")]
     gpu: gpu::Meshes,
+    /// The pitch of a globe in degrees.
+    #[cfg(feature = "gpu-prototype")]
+    gpu_pitch: f64,
     hit_inputs: Vec<query::deferred::Inputs>,
     /// Whether the camera changed since the last frame.
     camera_moved: bool,
@@ -804,6 +807,8 @@ impl Renderer {
             feature_index: None,
             #[cfg(feature = "gpu-prototype")]
             gpu: Default::default(),
+            #[cfg(feature = "gpu-prototype")]
+            gpu_pitch: 0.,
             defer_hits: false,
             hit_inputs: Vec::new(),
             camera_moved: false,
@@ -1019,12 +1024,20 @@ impl Renderer {
         }
     }
 
+    /// The pitch in degrees at which a globe shows. Only the WebGPU prototype has one.
+    fn tilt(&self) -> f64 {
+        #[cfg(feature = "gpu-prototype")]
+        return self.gpu_pitch;
+        #[cfg(not(feature = "gpu-prototype"))]
+        0.
+    }
+
     fn apply_style_projection(&mut self, view: View) {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
         let globeness = self.style.globeness_with_state(zoom, self.global_state.as_ref());
         if globeness > 0.0 && view.width > 0 && view.height > 0 {
             let clamped = View { zoom, ..view };
-            let (warp, mercator) = reproject::Warp::new_globe(&clamped, globeness);
+            let (warp, mercator) = reproject::Warp::new_tilted_globe(&clamped, globeness, self.tilt());
             self.view = mercator.unwrap_or(clamped);
             self.replace_projection(Some(ActiveProjection::Globe { view, warp: Rc::new(warp) }));
         } else {

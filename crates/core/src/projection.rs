@@ -68,6 +68,21 @@ impl Projection {
         Self(Method::Globe(Globe::new(center, radius_px, dist_px, world_size, globeness)))
     }
 
+    /// Tilt the camera of a globe by a pitch in degrees, for an output that is then turned by `bearing`.
+    pub(crate) fn tilted(self, pitch: f64, bearing: f64) -> Projection {
+        match self.0 {
+            Method::Globe(g) => Self(Method::Globe(g.tilted(pitch.to_radians(), bearing.to_radians()))),
+            _ => self,
+        }
+    }
+
+    /// For a tilted camera of a globe: the sine and cosine of the pitch, those of the angle between its
+    /// axis and the center of the globe, and its distance from there in radii.
+    pub(crate) fn tilt(&self) -> Option<([f64; 2], [f64; 2], f64)> {
+        let Method::Globe(Globe { tilt: Some(t), .. }) = &self.0 else { return None };
+        Some(([t.sin, t.cos], [t.sin / t.far, (t.near + t.cos) / t.far], t.far))
+    }
+
     /// Degrees → CRS units.
     pub fn forward(&self, lng: f64, lat: f64) -> [f64; 2] {
         match &self.0 {
@@ -237,7 +252,8 @@ impl Projection {
         let phi = lat.clamp(-90.0, 90.0).to_radians();
         let lam = g.lam(lng);
         let (_, gw, _) = g.forward_vp(lam, phi);
-        let w = g.dist * (1.0 - g.globeness) + gw * g.globeness;
+        let flat = if g.tilt.is_some() { g.flat_camera(g.flat(lam, phi)).1 } else { g.dist };
+        let w = flat * (1.0 - g.globeness) + gw * g.globeness;
         if w > 1e-12 { g.dist / w } else { 1.0 }
     }
 
@@ -262,7 +278,8 @@ impl Projection {
         }
         let (sinphi, cosphi) = cache.mercator_sin_cos(y);
         let lam = g.lam(lng);
-        let (gw, z) = if g.globeness >= 0.9999 {
+        let mut flat = g.dist;
+        let (gw, z) = if g.globeness >= 0.9999 && g.tilt.is_none() {
             let z = sinphi * g.sinph0 + cosphi * g.cosph0 * lam.cos();
             let one_minus_z = if z > 0.9999 {
                 let s_dphi = (0.5 * (sinphi.asin() - g.phi_0)).sin();
@@ -275,14 +292,17 @@ impl Projection {
         } else {
             let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
             let (_, gw, z) = g.forward_vp(lam, phi);
+            if g.tilt.is_some() {
+                flat = g.flat_camera(g.flat(lam, phi)).1;
+            }
             (gw, z)
         };
-        let w = g.dist * (1.0 - g.globeness) + gw * g.globeness;
+        let w = flat * (1.0 - g.globeness) + gw * g.globeness;
         let dist_ratio = if w > 1e-12 { g.dist / w } else { 1.0 };
         let in_front = if g.globeness >= 0.9999 {
-            z >= g.horizon_z - 1e-12
+            z >= g.horizon_z - 1e-12 && w > g.least_w()
         } else {
-            !(g.globeness > 0.2 && z < g.horizon_z - 1e-12) && w > 1e-12
+            !(g.globeness > 0.2 && z < g.horizon_z - 1e-12) && w > g.least_w()
         };
         (dist_ratio, in_front, cosphi)
     }
@@ -306,6 +326,12 @@ impl Projection {
         } else {
             1.0 - z
         };
+        if g.tilt.is_some() {
+            let ([x, y], w, z) =
+                g.camera([cosphi * sinlam, sinphi * g.cosph0 - cosphi * g.sinph0 * coslam], one_minus_z);
+            let s = g.dist / w;
+            return ([x * s, y * s], z >= g.horizon_z - 1e-12 && w > g.least_w());
+        }
         let x = g.radius * cosphi * sinlam;
         let py = g.radius * (sinphi * g.cosph0 - cosphi * g.sinph0 * coslam);
         let s = g.dist / (g.dist + g.radius * one_minus_z);
@@ -325,7 +351,11 @@ impl Projection {
     pub(crate) fn pattern_grid(&self) -> Option<PatternGrid<'_>> {
         let Method::Globe(g) = &self.0 else { return None };
         let n = Globe::limb_cells(g.world_size)?;
-        if n != 128 || g.globeness != 1. || g.phi_0.abs() + g.horizon_z.acos() >= crate::tile::MAX_LAT.to_radians() {
+        if n != 128
+            || g.tilt.is_some()
+            || g.globeness != 1.
+            || g.phi_0.abs() + g.horizon_z.acos() >= crate::tile::MAX_LAT.to_radians()
+        {
             return None;
         }
         let lon: Vec<_> = (0..=n).map(|i| g.lam(i as f64 * 360. / n as f64 - 180.).fast_sin_cos()).collect();
@@ -335,7 +365,7 @@ impl Projection {
     /// Camera and world-grid subdivision parameters for pure-globe direct raster mesh sampling (`z < 3`).
     pub(crate) fn globe_mesh_params(&self) -> Option<GlobeMeshParams> {
         let Method::Globe(g) = &self.0 else { return None };
-        if g.globeness < 0.9999 {
+        if g.globeness < 0.9999 || g.tilt.is_some() {
             return None;
         }
         const Z3: f64 = 512.0 * 8.0 * (1.0 - 1e-9);
@@ -390,9 +420,18 @@ impl Projection {
         let xp = nx;
         let yp = ny * g.cosph0 - nz * g.sinph0;
         let zp = ny * g.sinph0 + nz * g.cosph0;
-        let gw = g.dist + g.radius * (1.0 - zp);
-        let clip_d = if g.globeness >= 0.9999 { zp - g.horizon_z } else { 1.0 };
-        Some(([g.radius * xp * g.dist, g.radius * yp * g.dist, gw], clip_d))
+        let ([x, y], gw, facing) = g.camera([xp, yp], 1.0 - zp);
+        let zp = if g.tilt.is_some() { facing } else { zp };
+        let round = [x * g.dist, y * g.dist, gw];
+        if g.globeness >= 0.9999 {
+            return Some((round, zp - g.horizon_z));
+        }
+        // The transition blends in the point at the same distance on the flat map, as `forward` does.
+        let [x, y] = g.flat(lam, phi);
+        let ([x, y], w) = g.flat_camera([x + ax * g.radius, y - ay * g.radius]);
+        let flat = [x * g.dist, y * g.dist, w];
+        let clip_d = if g.globeness > 0.2 { zp - g.horizon_z } else { 1.0 };
+        Some((std::array::from_fn(|i| flat[i] + (round[i] - flat[i]) * g.globeness), clip_d))
     }
 
     /// For a `Globe` projection: rotate the surface unit vector at `(lng, lat)` along its local
@@ -411,7 +450,9 @@ impl Projection {
     /// For a `Globe` projection: exact maximum visible disk radius in CSS pixels (`f64::INFINITY` if not a pure globe disk).
     pub(crate) fn globe_disk_radius_px(&self) -> f64 {
         match &self.0 {
-            Method::Globe(g) if g.globeness >= 0.9999 => g.radius * (g.h_over_r / (2.0 + g.h_over_r)).sqrt(),
+            Method::Globe(g) if g.globeness >= 0.9999 && g.tilt.is_none() => {
+                g.radius * (g.h_over_r / (2.0 + g.h_over_r)).sqrt()
+            }
             _ => f64::INFINITY,
         }
     }
@@ -431,7 +472,7 @@ impl Projection {
     /// strictly inside the visible globe hemisphere. Returns `0.0` outside pure Globe.
     pub(crate) fn globe_safe_radius_sq(&self, max_world_dist: f64) -> f64 {
         let Method::Globe(g) = &self.0 else { return 0.0 };
-        if g.globeness < 0.9999 || !(max_world_dist >= 0.0 && max_world_dist.is_finite()) {
+        if g.globeness < 0.9999 || g.tilt.is_some() || !(max_world_dist >= 0.0 && max_world_dist.is_finite()) {
             return 0.0;
         }
         // Web Mercator's local spherical scale is `2π cos(φ) <= 2π`, so a segment of Mercator
@@ -457,7 +498,7 @@ impl Projection {
     /// says that radius already holds all that is needed.
     pub(crate) fn globe_limb_mesh(&self, skip: impl FnOnce(f64) -> bool) -> Option<(Vec<[[f64; 2]; 3]>, f64)> {
         let Method::Globe(g) = &self.0 else { return None };
-        if g.globeness < 0.9999 {
+        if g.globeness < 0.9999 || g.tilt.is_some() {
             return None;
         }
         let cells = Globe::limb_cells(g.world_size)?;
@@ -593,9 +634,88 @@ struct Globe {
     world_size: f64,
     center_my: f64,
     globeness: f64,
+    /// Only the WebGPU prototype tilts the camera. `horizon_z` is then compared with `Tilt::facing`.
+    tilt: Option<Tilt>,
+}
+
+/// The camera turned around the center of the view, away from straight down.
+#[derive(Clone, Copy, Debug)]
+struct Tilt {
+    sin: f64,
+    cos: f64,
+    /// The direction to the top of the output, as [east, north]: the output is turned after the projection.
+    up: [f64; 2],
+    /// The camera's distances from the center of the view and of the globe, in radii of the globe.
+    near: f64,
+    far: f64,
+}
+
+impl Tilt {
+    /// `(xy, w)` of a point `below` the plane that touches the globe at the center of the view.
+    fn apply(&self, [x, y]: [f64; 2], below: f64, dist: f64) -> ([f64; 2], f64) {
+        let along = x * self.up[0] + y * self.up[1];
+        let shift = along * (self.cos - 1.0) - below * self.sin;
+        ([x + self.up[0] * shift, y + self.up[1] * shift], dist + below * self.cos + along * self.sin)
+    }
+
+    /// How far a point of the unit sphere faces the camera, which takes the place of its z.
+    fn facing(&self, [x, y]: [f64; 2], one_minus_z: f64) -> f64 {
+        let along = x * self.up[0] + y * self.up[1];
+        ((1.0 - one_minus_z) * (1.0 + self.near * self.cos) - along * self.near * self.sin) / self.far
+    }
+
+    /// The direction from the camera through a point of the output, as [east, north, towards the camera].
+    fn ray(&self, [x, y]: [f64; 2], dist: f64) -> [f64; 3] {
+        let along = x * self.up[0] + y * self.up[1];
+        let shift = along * (self.cos - 1.0) + dist * self.sin;
+        [x + self.up[0] * shift, y + self.up[1] * shift, along * self.sin - dist * self.cos]
+    }
 }
 
 impl Globe {
+    /// Tilt the camera by a pitch in radians towards what a bearing in radians puts at the top.
+    fn tilted(mut self, pitch: f64, bearing: f64) -> Self {
+        if pitch != 0.0 {
+            let ((sin, cos), (east, north)) = (pitch.sin_cos(), bearing.sin_cos());
+            let near = self.h_over_r;
+            let far = (1.0 + near * (near + 2.0 * cos)).sqrt();
+            self.tilt = Some(Tilt { sin, cos, up: [east, north], near, far });
+            self.horizon_z = 1.0 / far;
+        }
+        self
+    }
+
+    /// How far a point must be in front of the camera. Nothing closer shows, since the ground in view is at least
+    /// 0.6 times as far away as the center for a pitch of up to 60 degrees.
+    fn least_w(&self) -> f64 {
+        if self.tilt.is_some() { 0.1 * self.dist } else { 1e-12 }
+    }
+
+    /// `(xy, w, z)` in front of the division by w, from a point relative to the center of the view.
+    #[inline]
+    fn camera(&self, [x, y]: [f64; 2], one_minus_z: f64) -> ([f64; 2], f64, f64) {
+        let (xy, below) = ([self.radius * x, self.radius * y], self.radius * one_minus_z);
+        match &self.tilt {
+            None => (xy, self.dist + below, 1.0 - one_minus_z),
+            Some(tilt) => {
+                let (xy, w) = tilt.apply(xy, below, self.dist);
+                (xy, w, tilt.facing([x, y], one_minus_z))
+            }
+        }
+    }
+
+    /// The same of a point of the flat map.
+    #[inline]
+    fn flat_camera(&self, xy: [f64; 2]) -> ([f64; 2], f64) {
+        self.tilt.as_ref().map_or((xy, self.dist), |tilt| tilt.apply(xy, 0.0, self.dist))
+    }
+
+    /// The point of the flat map at a longitude difference and a latitude in radians.
+    fn flat(&self, lam: f64, phi: f64) -> [f64; 2] {
+        let my = crate::tile::mercator_y(phi.to_degrees().clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT));
+        [lam / (2.0 * PI) * self.world_size, -(my - self.center_my) * self.world_size]
+    }
+
     /// Longitude difference from the central meridian, in radians.
     fn lam(&self, lng: f64) -> f64 {
         (lng - self.lon_0).to_radians()
@@ -651,6 +771,7 @@ impl Globe {
             world_size,
             center_my,
             globeness,
+            tilt: None,
         }
     }
 
@@ -660,6 +781,9 @@ impl Globe {
         // far half. Since sin(phi) = tanh(u), this is at most
         // max(0, u sin(phi_0)), with u = π(1 − 2y).
         let h = self.horizon_z - Self::HORIZON_PAD;
+        if self.tilt.is_some() {
+            return false;
+        }
         lam.abs() > self.max_visible_lam || (lam.abs() >= FRAC_PI_2 && h > 0. && (1. - 2. * y) * PI * self.sinph0 < h)
     }
 
@@ -690,11 +814,22 @@ impl Globe {
                 at(south).max(at(north))
             }
         };
-        // A point is drawn at radius * dist / (dist + radius * (1 - z)) times its x and y.
+        // How far a point faces the camera, and an edge times the w that its place is divided by, are linear in the
+        // point: their slopes along the three axes and their value at the middle of the globe.
+        let linear = |f: &dyn Fn([f64; 3]) -> f64| {
+            let middle = f([0.0; 3]);
+            ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|p| f(p) - middle), middle)
+        };
+        let camera = |[x, y, z]: [f64; 3]| self.camera([x, y], 1.0 - z);
+        let (facing, middle) = linear(&|p| camera(p).2);
         let (r, d) = (self.radius, self.dist);
-        farthest([0.0, 0.0, 1.0]) >= self.horizon_z - 1e-3
+        farthest(facing) + middle >= self.horizon_z - 1e-3
             && edges.iter().all(|&[a, b, c]| {
-                farthest([-a * d, -b * d, -c]) >= -c * (d + r) / r - 1e-9 * (c.abs() + d) * (1.0 + d / r)
+                let (slope, middle) = linear(&|p| {
+                    let ([x, y], w, _) = camera(p);
+                    c * w - (a * x + b * y) * d
+                });
+                farthest(slope) + middle >= -1e-9 * (c.abs() + d) * (d + r)
             })
     }
 
@@ -702,7 +837,7 @@ impl Globe {
     fn forward_pure_row(&self, lam: f64, sinphi: f64, cosphi: f64) -> ([f64; 2], f64) {
         let (sinlam, coslam) = lam.fast_sin_cos();
         let z = sinphi * self.sinph0 + cosphi * self.cosph0 * coslam;
-        if z < self.horizon_z - 1e-12 {
+        if self.tilt.is_none() && z < self.horizon_z - 1e-12 {
             return ([f64::NAN; 2], 0.);
         }
         let one_minus_z = if z > 0.9999 {
@@ -712,6 +847,16 @@ impl Globe {
         } else {
             1.0 - z
         };
+        if self.tilt.is_some() {
+            let ([x, y], w, z) =
+                self.camera([cosphi * sinlam, sinphi * self.cosph0 - cosphi * self.sinph0 * coslam], one_minus_z);
+            let s = self.dist / w;
+            return if z < self.horizon_z - 1e-12 || w <= self.least_w() {
+                ([f64::NAN; 2], 0.)
+            } else {
+                ([x * s, y * s], s)
+            };
+        }
         let x = self.radius * cosphi * sinlam;
         let y = self.radius * (sinphi * self.cosph0 - cosphi * self.sinph0 * coslam);
         let s = self.dist / (self.dist + self.radius * one_minus_z);
@@ -735,7 +880,7 @@ impl Globe {
             f64x2_lt(f64x2_abs(lam), sp(1.0e5)),
             v128_and(f64x2_ge(neg2u, sp(-700.0)), f64x2_le(neg2u, sp(0.0))),
         );
-        if !i64x2_all_true(ok) {
+        if self.tilt.is_some() || !i64x2_all_true(ok) {
             return None;
         }
         let e = x2::exp(neg2u);
@@ -772,17 +917,13 @@ impl Globe {
         let s_lam = half_lam.sin();
         // `1 - z'` via haversine to avoid cancellation near the center at high zoom.
         let one_minus_z = 2.0 * (s_dphi * s_dphi + cosphi * self.cosph0 * s_lam * s_lam);
-        let z = 1.0 - one_minus_z;
-        let x = cosphi * sinlam;
-        let y = sinphi * self.cosph0 - cosphi * self.sinph0 * coslam;
-        let w = self.dist + self.radius * one_minus_z;
-        ([self.radius * x, self.radius * y], w, z)
+        self.camera([cosphi * sinlam, sinphi * self.cosph0 - cosphi * self.sinph0 * coslam], one_minus_z)
     }
 
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
         let ([gx, gy], gw, z) = self.forward_vp(lam, phi);
         if self.globeness >= 0.9999 {
-            if z < self.horizon_z - 1e-12 {
+            if z < self.horizon_z - 1e-12 || gw <= self.least_w() {
                 return [f64::NAN; 2];
             }
             let s = self.dist / gw;
@@ -793,12 +934,10 @@ impl Globe {
         if self.globeness > 0.2 && z < self.horizon_z - 1e-12 {
             return [f64::NAN; 2];
         }
-        let my = crate::tile::mercator_y(phi.to_degrees().clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT));
-        let fx = lam / (2.0 * PI) * self.world_size;
-        let fy = -(my - self.center_my) * self.world_size;
+        let ([fx, fy], fw) = self.flat_camera(self.flat(lam, phi));
         let g = self.globeness;
-        let w = self.dist * (1.0 - g) + gw * g;
-        if w <= 1e-12 {
+        let w = fw * (1.0 - g) + gw * g;
+        if w <= self.least_w() {
             return [f64::NAN; 2];
         }
         let s = self.dist / w;
@@ -806,6 +945,22 @@ impl Globe {
     }
 
     fn inverse_vp(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        if let Some(tilt) = &self.tilt {
+            // Where the ray meets the sphere first. The camera is `far` from its center.
+            let [dx, dy, dz] = tilt.ray([x, y], self.dist);
+            let camera = [-tilt.up[0] * tilt.sin * tilt.near, -tilt.up[1] * tilt.sin * tilt.near];
+            let z = 1.0 + tilt.near * tilt.cos;
+            let b = -(camera[0] * dx + camera[1] * dy + z * dz);
+            let outside = tilt.near * (tilt.near + 2.0 * tilt.cos);
+            let disc = b * b - (dx * dx + dy * dy + dz * dz) * outside;
+            if disc < 0.0 || b <= 0.0 {
+                return [f64::NAN; 2];
+            }
+            let t = outside / (b + disc.sqrt());
+            let (xp, yp, zp) = (camera[0] + t * dx, camera[1] + t * dy, z + t * dz);
+            let sin_phi = (yp * self.cosph0 + zp * self.sinph0).clamp(-1.0, 1.0);
+            return [xp.atan2(zp * self.cosph0 - yp * self.sinph0), sin_phi.asin()];
+        }
         let (a, b) = (x / self.dist, y / self.dist);
         let r2 = a * a + b * b;
         let p2_m1 = self.h_over_r * (2.0 + self.h_over_r);
@@ -829,8 +984,18 @@ impl Globe {
         // Start from vertical-perspective inverse when inside the disk, else flat Mercator.
         let mut lp = self.inverse_vp(xy);
         if !lp[0].is_finite() {
-            let lam = (xy[0] / self.world_size) * 2.0 * PI;
-            let my = self.center_my - xy[1] / self.world_size;
+            let mut flat = xy;
+            if let Some(tilt) = &self.tilt {
+                // Where the ray meets the flat map.
+                let [dx, dy, dz] = tilt.ray(xy, self.dist);
+                if dz >= 0.0 {
+                    return [f64::NAN; 2];
+                }
+                let (t, back) = (self.dist * tilt.cos / -dz, self.dist * tilt.sin);
+                flat = [t * dx - tilt.up[0] * back, t * dy - tilt.up[1] * back];
+            }
+            let lam = (flat[0] / self.world_size) * 2.0 * PI;
+            let my = self.center_my - flat[1] / self.world_size;
             if !(0.0..=1.0).contains(&my) {
                 return [f64::NAN; 2];
             }

@@ -67,11 +67,12 @@ pub(crate) struct Heat {
     pub(crate) cache: Option<SpanCache>,
 }
 
-/// The kernels of `layer` and how they differ from what is `held`. `None` if nothing shows.
+/// The kernels of `layer` and how they differ from what is `held`. `None` if nothing shows. On a globe, `in_view` has
+/// the tiles as the camera shows them, for lines and areas, which are in pixels.
 pub(crate) fn gpu_heatmap<'a>(
     layer: &Layer,
-    ctx: &Ctx,
-    tiles: &[TileFeatures],
+    (ctx, tiles): (&Ctx, &[TileFeatures]),
+    in_view: Option<(&Ctx, &[TileFeatures])>,
     clip: [usize; 4],
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
@@ -89,6 +90,7 @@ pub(crate) fn gpu_heatmap<'a>(
         std::iter::once(opacity).chain(ramp.into_iter().flatten()).map(|v| [v.to_bits()]).collect();
     let t = ctx.transform;
     let cacheable = mode != geometry::Mode::Point
+        && in_view.is_none()
         && t.warp().is_none()
         && [Paint::HeatmapWeight, Paint::HeatmapRadius]
             .into_iter()
@@ -123,6 +125,12 @@ pub(crate) fn gpu_heatmap<'a>(
         points.then(|| Rc::new(Points(bucket, mode)))
     })?;
 
+    // The points of a tile that shows on both sides of a globe are there once, but not its lines and areas.
+    let (view_ctx, tiles) = in_view.unwrap_or((ctx, tiles));
+    if in_view.is_some() && mode != geometry::Mode::Point {
+        buckets = tiles.iter().map(|tf| PointBucket::of(layer, ctx, tf, None)).collect();
+    }
+
     let mut center = t.center;
     let mut shift = [0.; 2];
     let mut edges = Vec::new();
@@ -149,13 +157,13 @@ pub(crate) fn gpu_heatmap<'a>(
                 let emit = |k| append(&mut numbers, k, shift);
                 if cacheable {
                     let (_, _, radius, weight) = inputs.tiles[tile];
-                    if geometry::visit::<true>(ctx, tf, f.index, mode, radius, weight, emit) {
+                    if geometry::visit::<true>(view_ctx, tf, f.index, mode, radius, weight, emit) {
                         edges.push(Edge { tile, feature: f.index, before: (start - RAMP) / 8 });
                     }
                 } else {
                     let paint = |key| num(&ctx.paint(layer, key, Some(f), &tf.tile)) as f32;
                     geometry::visit::<false>(
-                        ctx,
+                        view_ctx,
                         tf,
                         f.index,
                         mode,
@@ -187,7 +195,7 @@ pub(crate) fn gpu_heatmap<'a>(
     for edge in &edges {
         let start = (numbers.len() - RAMP) / 8;
         let (_, _, radius, weight) = inputs.tiles[edge.tile];
-        geometry::visit::<false>(ctx, &tiles[edge.tile], edge.feature, mode, radius, weight, |k| {
+        geometry::visit::<false>(view_ctx, &tiles[edge.tile], edge.feature, mode, radius, weight, |k| {
             append(&mut numbers, k, shift)
         });
         let end = (numbers.len() - RAMP) / 8;

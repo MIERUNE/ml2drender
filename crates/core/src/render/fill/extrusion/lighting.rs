@@ -36,6 +36,12 @@ impl ExtrusionLight {
         }
     }
 
+    /// What the shaders need: the direction as [east, south, up], the ambient and the direct light, and whether
+    /// this is the light of a style without any.
+    pub(crate) fn numbers(&self) -> ([Vertex; 3], bool) {
+        ([self.direction, self.ambient, self.direct], self.default_light)
+    }
+
     pub(super) fn factor(&self, normal: Vertex, ao: f64) -> [f32; 3] {
         // Preserve the prototype's unmodified top color and wall contrast
         // when the style has no explicit light.

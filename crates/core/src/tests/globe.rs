@@ -243,12 +243,22 @@ fn globe_cameras_share_buckets_inside_the_horizon() {
 
 #[test]
 fn globe_tiles_are_those_in_view() {
+    tiles_are_those_in_view(0.);
+}
+
+#[test]
+fn tilted_globe_tiles_are_those_in_view() {
+    tiles_are_those_in_view(35.);
+    tiles_are_those_in_view(60.);
+}
+
+fn tiles_are_those_in_view(pitch: f64) {
     let (mut kept, mut seen_tiles, mut all) = (0, 0, 0);
     for center in [[13.4, 52.52], [178., -20.], [-100., 88.], [0., 0.], [40., -75.]] {
         for (zoom, bearing) in [(0.4, 0.), (1.7, 200.), (2.6, 20.), (4.3, 0.), (6.8, 45.), (9.5, 100.)] {
             let view =
                 View { center, zoom, bearing, width: 400, height: 300, tiled: false, ..View::tile(0, 0, 0, 512) };
-            let warp = crate::reproject::Warp::new_globe(&view, 1.).0;
+            let warp = crate::reproject::Warp::new_tilted_globe(&view, 1., pitch).0;
             let z = zoom as i32 + 1;
             let n = 2f64.powi(z);
             let mut seen = std::collections::BTreeSet::new();
@@ -261,7 +271,7 @@ fn globe_tiles_are_those_in_view() {
                 warp.globe_shows([x / n, y / n, (x + 1.) / n, (y + 1.) / n], 0.)
             };
             for &(x, y) in &seen {
-                assert!(shows(x, y), "{z}/{x}/{y} at {center:?}, {zoom}");
+                assert!(shows(x, y), "{z}/{x}/{y} at {center:?}, {zoom}, {pitch}");
                 // The same in every copy of the world.
                 assert!(shows(x + n as i64, y) && shows(x - n as i64, y));
             }
@@ -549,4 +559,141 @@ fn style_globe_projection_renders_disk_and_transitions_to_mercator() {
     let vp_style = globe_style.replace("\"globe\"", "\"vertical-perspective\"");
     let vp = Renderer::new(&vp_style, view(13.0)).unwrap();
     assert_eq!(vp.style.globeness(13.0), 1.0);
+}
+
+/// A renderer with one mark, east of the center of the view.
+fn one_mark(kind: &str, projection: serde_json::Value, paint: serde_json::Value) -> Renderer {
+    let style = serde_json::json!({
+        "version": 8, "projection": {"type": projection},
+        "sources": {"s": {"type": "geojson", "data": {"type": "Point", "coordinates": [40, 30]}}},
+        "layers": [{"id": "mark", "type": kind, "source": "s", "paint": paint}]
+    });
+    let view = View {
+        center: [0., 10.],
+        zoom: 1.,
+        bearing: 20.,
+        width: 256,
+        height: 256,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+    Renderer::new(&style.to_string(), view).unwrap()
+}
+
+#[test]
+fn marks_on_the_ground_stay_at_their_place_in_transition() {
+    let middle = |kind, projection: &serde_json::Value, paint: serde_json::Value| {
+        let pixels = one_mark(kind, projection.clone(), paint).render().unwrap();
+        let mut sum = [0.; 3];
+        for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let a = f64::from(p[3]);
+            sum = [sum[0] + a * (i % 256) as f64, sum[1] + a * (i / 256) as f64, sum[2] + a];
+        }
+        assert!(sum[2] > 0., "{kind} shows");
+        [sum[0] / sum[2], sum[1] / sum[2]]
+    };
+    let transition =
+        |end: f64| serde_json::json!(["interpolate", ["linear"], ["zoom"], 0, "vertical-perspective", end, "mercator"]);
+    for projection in [serde_json::json!("globe"), transition(2.), transition(10.)] {
+        let expected = middle("circle", &projection, serde_json::json!({"circle-radius": 8}));
+        for (kind, paint) in [
+            ("circle", serde_json::json!({"circle-radius": 8, "circle-pitch-alignment": "map"})),
+            ("heatmap", serde_json::json!({"heatmap-radius": 10})),
+        ] {
+            let at = middle(kind, &projection, paint);
+            let off = (at[0] - expected[0]).hypot(at[1] - expected[1]);
+            assert!(off < 1.5, "{kind} with {projection} is {off} pixels away");
+        }
+    }
+}
+
+#[cfg(feature = "gpu-prototype")]
+#[test]
+fn hits_of_circles_on_a_globe_are_those_of_the_picture() {
+    for paint in [
+        serde_json::json!({"circle-radius": 24}),
+        serde_json::json!({"circle-radius": 24, "circle-pitch-scale": "viewport"}),
+        serde_json::json!({"circle-radius": 24, "circle-pitch-alignment": "map"}),
+    ] {
+        let mut r = one_mark("circle", serde_json::json!("globe"), paint.clone());
+        r.enable_feature_queries();
+        let hits = |r: &mut Renderer, gpu| {
+            if gpu {
+                r.gpu_frame().unwrap();
+            } else {
+                r.render().unwrap();
+            }
+            let index = r.take_feature_index().unwrap();
+            (0..256 * 256)
+                .step_by(5)
+                .filter(|i| {
+                    let (x, y) = (i % 256, i / 256);
+                    let query = serde_json::json!({"bounds": [x, y, x, y]});
+                    index.query_json(&query.to_string()).unwrap() != "[]"
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = hits(&mut r, false);
+        assert!(expected.len() > 40);
+        assert_eq!(hits(&mut r, true), expected, "{paint}");
+    }
+}
+
+#[cfg(feature = "gpu-prototype")]
+#[test]
+fn hits_of_fills_in_transition_are_where_the_ground_is() {
+    // The first two reach across the end of the world behind the globe.
+    let areas = [[-81., 62., 15., 85.05], [-81., 10., 15., 55.], [100., -60., 170., 70.]];
+    let fill = |(id, [w, s, e, n]): (usize, [f64; 4])| {
+        serde_json::json!({"type": "Feature", "id": id, "properties": {},
+            "geometry": {"type": "Polygon", "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]}})
+    };
+    let style = serde_json::json!({
+        "version": 8,
+        "projection": {"type": ["interpolate", ["linear"], ["zoom"], 0, "vertical-perspective", 5, "mercator"]},
+        "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection",
+            "features": areas.into_iter().enumerate().map(fill).collect::<Vec<_>>()}}},
+        "layers": [{"id": "l", "type": "fill", "source": "s"}],
+    });
+    let (mut seen, mut wrong) = ([0; 3], Vec::new());
+    for (center, zoom, bearing) in
+        [([139., 60.], 0.5, 0.), ([139., 82.], 0.5, 0.), ([-100., 70.], 0.5, 40.), ([-60., 20.], 1.6, 0.)]
+    {
+        let view = View { center, zoom, bearing, width: 256, height: 256, pixel_ratio: 1., margin: 0, tiled: false };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.enable_feature_queries();
+        r.gpu_frame().unwrap();
+        let index = r.take_feature_index().unwrap();
+        let warp = r.active_warp().unwrap();
+        for (lng, lat) in (-180..180).step_by(4).flat_map(|x| (-76..=76).step_by(4).map(move |y| (x as f64, y as f64)))
+        {
+            // Not where a pixel more or less matters.
+            let near = |[w, s, e, n]: [f64; 4], pad: f64| {
+                (w - pad..e + pad).contains(&lng) && (s - pad..n + pad).contains(&lat)
+            };
+            let turn = (lng - center[0] + 540.).rem_euclid(360.) - 180.;
+            let at = |turn: f64, lat| warp.world_to_screen([tile::mercator_x(center[0] + turn), tile::mercator_y(lat)]);
+            let [x, y] = at(turn, lat).map(f64::floor);
+            let around = [(3., 0.), (-3., 0.), (0., 3.), (0., -3.)];
+            if areas.iter().any(|&a| near(a, 3.) != near(a, -3.))
+                || !around.iter().all(|(dx, dy)| at(turn + dx, lat + dy)[0].is_finite())
+                || !(0. ..256.).contains(&x)
+                || !(0. ..256.).contains(&y)
+            {
+                continue;
+            }
+            let expected: Vec<usize> = (0..3).filter(|&i| near(areas[i], 0.)).collect();
+            expected.iter().for_each(|&i| seen[i] += 1);
+            let out = index.query_json(&serde_json::json!({"bounds": [x, y, x, y]}).to_string()).unwrap();
+            let hits: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+            let hits: Vec<_> = hits.iter().map(|hit| hit["id"].as_f64().unwrap() as usize).collect();
+            if hits != expected {
+                wrong.push(([lng, lat], [x, y], center, hits, expected));
+            }
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 20), "{seen:?}");
+    // Masks of tiles have small gaps near a pole.
+    assert!(wrong.len() <= 5, "{wrong:?}");
 }

@@ -1,4 +1,4 @@
-//! Zero-pitch globe atmosphere. The camera, light and optical constants follow
+//! Globe atmosphere. The camera, light and optical constants follow
 //! GL JS's draw_sky.ts and atmosphere.fragment.glsl (wwwtyro/glsl-atmosphere).
 use super::light::{DEFAULT_POSITION, position as light_position};
 use super::raster::{BitSet, Target};
@@ -23,6 +23,23 @@ const AIR: f32 = EARTH + 100_000.;
 const RAYLEIGH: [f32; 3] = [5.5e-6, 13e-6, 22.4e-6];
 const MIE: f32 = 21e-6;
 type Vec3 = [f32; 3];
+
+/// The air as the camera sees it. Lengths are in meters, and `focal` is in output pixels.
+pub(crate) struct Air {
+    pub(crate) camera: Vec3,
+    pub(crate) focal: f32,
+    /// The direction towards the sun, with y up and z towards the camera.
+    pub(crate) sun: Vec3,
+    pub(crate) blend: f32,
+    /// The sine and cosine of the angle from the axis of a tilted camera to the center of the globe. `sun`
+    /// and `camera` are relative to the latter.
+    pub(crate) tilt: Option<[f32; 2]>,
+}
+
+/// Turn around the x axis by an angle with this sine and cosine.
+fn turn([x, y, z]: Vec3, [s, c]: [f32; 2]) -> Vec3 {
+    [x, y * c - z * s, y * s + z * c]
+}
 
 /// Parse a `<property>-transition` of `sky` or `light` as the style VM does for layer paint.
 pub(crate) fn parse_timing(value: &serde_json::Value) -> PaintTransition {
@@ -62,7 +79,7 @@ impl Atmosphere {
         value.cloned().unwrap_or_else(|| default.into())
     }
 
-    fn sun(&self, view: &View, env: &Environment<'_>, position: &Value) -> Vec3 {
+    fn sun(&self, view: &View, pitch: Option<[f64; 2]>, env: &Environment<'_>, position: &Value) -> Vec3 {
         // The normalized sun direction is independent of the light distance.
         let property = |k| self.light.as_ref()?.evaluate(k, env);
         let [_, azimuth, polar] = light_position(Some(position));
@@ -76,11 +93,51 @@ impl Atmosphere {
             (y, z) = (y * c - z * s, y * s + z * c);
             let (s, c) = view.bearing.to_radians().sin_cos();
             (x, y) = (x * c - y * s, x * s + y * c);
+            if let Some([s, c]) = pitch {
+                (y, z) = (y * c + z * s, z * c - y * s);
+            }
         }
         [x as f32, y as f32, z as f32]
     }
 
-    /// `departing` fades out an atmosphere the current style no longer has.
+    /// What shows of the air, or `None` if nothing does. `departing` fades out an atmosphere the
+    /// current style no longer has.
+    pub(crate) fn air(
+        &self,
+        view: &View,
+        warp: &Warp,
+        env: &Environment<'_>,
+        transitions: &PaintTransitions,
+        departing: bool,
+    ) -> Option<Air> {
+        let ctx = EvalContext::from(env);
+        let to = if departing { Value::Number(0.).into() } else { self.property(AtmosphereKey::Blend) };
+        let Value::Number(blend) = transitions.evaluate_atmosphere(AtmosphereKey::Blend, &to, &ctx) else {
+            return None;
+        };
+        let radius = warp.globe_radius_px();
+        let distance = 1.5 * view.height as f64;
+        // Altitude in atmosphere heights. GL JS fades in between 1 and 10.
+        let h = (distance / radius * EARTH as f64 / f64::from(AIR - EARTH) - 1.) / 9.;
+        let t = h.clamp(0., 1.);
+        let blend = (blend.clamp(0., 1.) * warp.globeness() * t * t * (3. - 2. * t)) as f32;
+        if !blend.is_finite() || blend <= 0. {
+            return None;
+        }
+        let position = transitions.evaluate_atmosphere(AtmosphereKey::Sun, &self.property(AtmosphereKey::Sun), &ctx);
+        let tilt = warp.tilt();
+        let mut sun = self.sun(view, tilt.map(|t| t.0), env, &position);
+        let mut camera = [0., 0., (radius + distance) as f32 * EARTH / radius as f32];
+        let focal = (distance * view.pixel_ratio) as f32;
+        let tilt = tilt.map(|(_, axis, far)| {
+            let axis = axis.map(|v| v as f32);
+            sun = turn(sun, axis);
+            camera[2] = far as f32 * EARTH;
+            axis
+        });
+        Some(Air { camera, focal, sun, blend, tilt })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -92,25 +149,24 @@ impl Atmosphere {
         departing: bool,
         retain: bool,
     ) {
-        let ctx = EvalContext::from(env);
-        let to = if departing { Value::Number(0.).into() } else { self.property(AtmosphereKey::Blend) };
-        let Value::Number(blend) = transitions.evaluate_atmosphere(AtmosphereKey::Blend, &to, &ctx) else { return };
-        let radius = warp.globe_radius_px();
-        let distance = 1.5 * view.height as f64;
-        // Altitude in atmosphere heights. GL JS fades in between 1 and 10.
-        let h = (distance / radius * EARTH as f64 / f64::from(AIR - EARTH) - 1.) / 9.;
-        let t = h.clamp(0., 1.);
-        let blend = (blend.clamp(0., 1.) * warp.globeness() * t * t * (3. - 2. * t)) as f32;
-        if !blend.is_finite() || blend <= 0. {
+        let Some(Air { camera, focal, sun, blend, tilt }) = self.air(view, warp, env, transitions, departing) else {
             if retain {
                 *self.rays.borrow_mut() = RayCache::default();
             }
             return;
+        };
+        // The cache relies on the symmetry of a camera that looks straight down.
+        if let Some(axis) = tilt {
+            let ([x0, y0, x1, y1], w) = (target.clip, target.w);
+            let middle = [w, target.h].map(|n| n as f32 * 0.5);
+            for (y, x) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))) {
+                let ray = normalize([x as f32 + 0.5 - middle[0], middle[1] - y as f32 - 0.5, -focal]);
+                if let Some((rgba, _)) = integrate(camera, turn(ray, axis), sun, &[]) {
+                    screen(&mut target.px[y * w + x], rgba.map(|v| v * blend));
+                }
+            }
+            return;
         }
-        let position = transitions.evaluate_atmosphere(AtmosphereKey::Sun, &self.property(AtmosphereKey::Sun), &ctx);
-        let sun = self.sun(view, env, &position);
-        let camera = [0., 0., (radius + distance) as f32 * EARTH / radius as f32];
-        let focal = (distance * view.pixel_ratio) as f32;
         let mut cache = retain.then(|| self.rays.borrow_mut());
         RayCache::draw(cache.as_deref_mut(), target, camera, focal, sun, blend);
     }
@@ -1380,7 +1436,7 @@ mod tests {
                 "light":{"anchor":anchor,"position":[1.5,90,90]}}))
             .atmosphere
             .unwrap();
-            let sun = sky.sun(&view, &env, &sky.property(AtmosphereKey::Sun).evaluate(&EvalContext::from(&env)));
+            let sun = sky.sun(&view, None, &env, &sky.property(AtmosphereKey::Sun).evaluate(&EvalContext::from(&env)));
             assert!(sun.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{anchor} {sun:?}");
         }
     }

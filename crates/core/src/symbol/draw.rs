@@ -1112,6 +1112,27 @@ pub(super) fn symbol_font_scale(size: f64, is_text: bool) -> f64 {
     if is_text { size / 24.0 } else { size }
 }
 
+/// How much the distance of a label's anchor on a globe changes its size.
+fn globe_size(ctx: &Ctx, bucket: &SymbolBucket, sym: &PlacedSymbol, item: &Item, pitch_with_map: bool) -> f64 {
+    let t = ctx.transform;
+    let Some(warp) = t.warp().filter(|w| w.is_globe()) else { return 1. };
+    let world =
+        ctx.tile_to_world(&bucket.tile)([sym.anchor[0] + item.translation[0], sym.anchor[1] + item.translation[1]]);
+    let dr = warp.globe_perspective_scale(world.map(|v| v / t.world_size));
+    let distance_ratio = if pitch_with_map { 1.0 / dr.max(1e-6) } else { dr };
+    (0.5 + 0.5 * distance_ratio).clamp(0.0, 4.0)
+}
+
+/// The tile coordinates and the angle of a quad that lies on the ground of a globe.
+fn on_ground(ctx: &Ctx, bucket: &SymbolBucket, item: &Item, (at, angle): (P, f64), rotate_with_map: bool) -> (P, f64) {
+    if let Positions::Tile(..) = item.positions {
+        return (at, angle + if rotate_with_map { 0.0 } else { -ctx.transform.bearing_rad });
+    }
+    // Along a line, the anchor and angle are specific to each glyph.
+    let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
+    (at.map(|x| x * to_tile), angle)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
@@ -1132,11 +1153,8 @@ fn draw_symbol(
     let (sym, mut size) = item.symbol_and_size(bucket, m.is_text, t.zoom);
     let globe_warp = t.warp().filter(|w| w.is_globe());
     let to_world = ctx.tile_to_world(&bucket.tile);
-    if !is_offset && let Some(warp) = globe_warp {
-        let wp = to_world([sym.anchor[0] + item.translation[0], sym.anchor[1] + item.translation[1]]);
-        let dr = warp.globe_perspective_scale([wp[0] / t.world_size, wp[1] / t.world_size]);
-        let distance_ratio = if pitch_with_map { 1.0 / dr.max(1e-6) } else { dr };
-        size *= (0.5 + 0.5 * distance_ratio).clamp(0.0, 4.0);
+    if !is_offset {
+        size *= globe_size(ctx, bucket, sym, item, pitch_with_map);
     }
     let font_scale = symbol_font_scale(size, m.is_text);
     // The globe shader scales this width by each pixel's depth.
@@ -1144,18 +1162,16 @@ fn draw_symbol(
     let fs = font_scale as f32;
     let globe_pitched = globe_warp.filter(|_| pitch_with_map);
     let uniform_sincos = item.uniform_sincos();
-    // All the quads of a point label share a tile anchor and rotation.
-    // Along a line, the anchor and angle are specific to each glyph.
-    let pitched = |warp: &crate::reproject::Warp, anchor: P, angle: f64, to_tile: f64| {
+    let pitched = |warp: &crate::reproject::Warp, at: (P, f64)| {
+        let (anchor, angle) = on_ground(ctx, bucket, item, at, rotate_with_map);
         let world = to_world(anchor);
+        let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
         let scale = warp.globe_pitched_correction(world.map(|x| x / t.world_size)) * to_tile;
         (anchor, scale, angle.sin_cos())
     };
+    // All the quads of a point label share a tile anchor and rotation.
     let uniform_pitched = match (globe_pitched, &item.positions) {
-        (Some(warp), Positions::Tile(anchor, angle)) => {
-            let angle = angle + if rotate_with_map { 0.0 } else { -t.bearing_rad };
-            Some(pitched(warp, *anchor, angle, EXTENT / ctx.tile_px(&bucket.tile)))
-        }
+        (Some(warp), Positions::Tile(anchor, angle)) => Some(pitched(warp, (*anchor, *angle))),
         _ => None,
     };
     let shared = if let PassPaintKind::Fixed(paint) = &pass.kind
@@ -1191,10 +1207,8 @@ fn draw_symbol(
         }
         let mut inverse_depth = [1.0f32; 4];
         let pts = if let Some(warp) = globe_pitched {
-            let (anchor_tile, proj_scale, rotation) = uniform_pitched.unwrap_or_else(|| {
-                let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
-                pitched(warp, placed.pos.map(|x| x * to_tile), placed.angle, to_tile)
-            });
+            let (anchor_tile, proj_scale, rotation) =
+                uniform_pitched.unwrap_or_else(|| pitched(warp, (placed.pos, placed.angle)));
             let offsets = placed.offsets(font_scale, rotation);
             let pts: [P; 4] = std::array::from_fn(|i| {
                 let r = offsets[i];

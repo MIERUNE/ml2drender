@@ -5,14 +5,18 @@
 use super::*;
 use crate::{
     Error, HashMap,
-    render::{dummy_tile, gpu::RampKey},
+    render::{
+        dummy_tile,
+        globe::{GlobeCamera, NUMBERS},
+        gpu::{RampKey, placement},
+    },
     sprite::StyleImage,
 };
 use std::hash::Hash;
 
 /// Corners, fixed offsets, least scale, texture rectangle, and where its pixels are.
 pub(crate) type QuadWords = [u32; 14];
-/// Output pixels from the tile's corner, the font scale, paint index and rotation (cosine and sine).
+/// Output pixels from the tile's corner or tile units on the ground of a globe, the font scale, paint index and rotation (cosine and sine).
 pub(crate) type Record = [u32; 6];
 /// Packed RGBA8 colors of the fill and the halo, opacity, halo width, halo blur and how much of the label has faded in.
 pub(crate) type PaintWords = [u32; 6];
@@ -201,6 +205,8 @@ pub(crate) struct TileLabels {
     pub(crate) paints: Vec<PaintWords>,
     /// From CSS pixels to output pixels: `p * xy + zw`.
     pub(crate) to_screen: [f64; 4],
+    /// Of labels that lie on the ground of a globe, `GlobeCamera::numbers` and the turn of the flat tile.
+    pub(crate) globe: Option<([f32; NUMBERS], [f64; 2])>,
     pub(crate) gamma: f32,
     pub(crate) linear: bool,
     /// Whether each pass draws the halo and the fill.
@@ -235,15 +241,17 @@ fn apply_modes(instances: &mut Vec<[u32; 2]>, start: usize, modes: impl Iterator
 
 /// List what [`draw_symbol_layer`] draws. Where an old label fades below a new one, both only get their opacity, so
 /// slightly more of what is below shows than on the CPU.
+///
+/// On a globe, `ctx` puts labels there, and `ground` is the camera with the flat map.
 pub(crate) fn gpu_labels(
     layer: &Layer,
     ctx: &Ctx,
+    ground: Option<(&GlobeCamera, &Ctx)>,
     (w, h): (usize, usize),
     buckets: &[Rc<SymbolBucket>],
     (placements, shown): (&[Vec<InstancePlacement>], Option<&crate::symbol::placement::Shown>),
     sheet: &mut Sheet,
 ) -> Result<Vec<TileLabels>, Error> {
-    let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what}")));
     let Some(first) = buckets.first() else { return Ok(Vec::new()) };
     let res = Resolved::for_view(layer, ctx, &first.tile);
     let mut order: Vec<usize> = (0..buckets.len()).collect();
@@ -270,10 +278,15 @@ pub(crate) fn gpu_labels(
         if items.is_empty() {
             continue;
         }
-        // Labels of one tile can lie between those of another.
-        let across = sorted && items.iter().any(|item| item.bucket != items[0].bucket);
+        let pitched = pitch == "map";
+        let ground = ground.filter(|_| pitched);
+        let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
+        let rotation = if is_text { &res.text_rotation_alignment } else { &res.icon_rotation_alignment };
+        // Labels of one tile can lie between those of another. On the ground each tile has its own units, so that
+        // these are draws of their own.
+        let across = ground.is_none() && sorted && items.iter().any(|item| item.bucket != items[0].bucket);
         let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
-        let style = PassStyle::new(layer, ctx, is_text, pitch == "map", pass.halo_const);
+        let style = PassStyle::new(layer, ctx, is_text, pitched, pass.halo_const);
         for items in items.chunk_by(|a, b| across || a.bucket == b.bucket) {
             let bucket = &buckets[items[0].bucket];
             let mut modes = style.modes(bucket).peekable();
@@ -281,11 +294,17 @@ pub(crate) fn gpu_labels(
             // The CPU draws each group of equal keys on its own, halos first. Then the instances say what they show.
             let mixed = across
                 || sorted && modes.peek().is_some() && items.iter().any(|item| item.sort_key != items[0].sort_key);
-            let (tile, corner) = if across {
-                (dummy_tile(), [0.; 2])
+            let tile = if across { dummy_tile() } else { bucket.tile };
+            // On a globe, the corner may be out of sight.
+            let corner = if across || t.is_projected() {
+                [0.; 2]
             } else {
-                (bucket.tile, t.world_to_screen(ctx.tile_to_world(&bucket.tile)([0., 0.])))
+                t.world_to_screen(ctx.tile_to_world(&bucket.tile)([0., 0.]))
             };
+            let on_globe = ground.map(|(globe, flat)| {
+                let (turn, to_screen) = placement(flat, &tile, [0.; 2]);
+                ((globe.numbers(&tile, [0.; 2]), turn), to_screen)
+            });
             let mut paints = HashMap::default();
             let mut labels = TileLabels {
                 tile,
@@ -293,7 +312,8 @@ pub(crate) fn gpu_labels(
                 instances: Vec::new(),
                 records: Vec::new(),
                 paints: Vec::new(),
-                to_screen: [scale[0], scale[1], corner[0], corner[1]],
+                to_screen: on_globe.map_or([scale[0], scale[1], corner[0], corner[1]], |(_, to_screen)| to_screen),
+                globe: on_globe.map(|(globe, _)| globe),
                 gamma: sdf_gamma_base(ctx, is_text),
                 linear: !mixed && first.filter == Filter::Linear,
                 passes: if mixed {
@@ -306,19 +326,27 @@ pub(crate) fn gpu_labels(
                 let bucket = &buckets[items[0].bucket];
                 let start = labels.instances.len();
                 for item in items {
-                    if matches!(item.positions, Positions::Tile(..)) {
-                        return unsupported("globe labels");
-                    }
                     if item.opacity == 0. {
                         continue;
                     }
-                    let (sym, size) = item.symbol_and_size(bucket, is_text, t.zoom);
+                    let (sym, mut size) = item.symbol_and_size(bucket, is_text, t.zoom);
+                    if !is_offset {
+                        size *= globe_size(ctx, bucket, sym, item, pitched);
+                    }
                     let font_scale = symbol_font_scale(size, is_text) as f32;
                     let per_quad = matches!(item.positions, Positions::PerQuad(_));
                     let mut section = None;
                     let mut paint = 0;
                     for placed in item.quads(bucket, sym) {
-                        let PositionedQuad { quad: q, pos: at, angle, .. } = placed;
+                        let q = placed.quad;
+                        let position = (placed.pos, placed.angle);
+                        let (at, angle) = match ground {
+                            Some(_) => on_ground(ctx, bucket, item, position, rotation == "map"),
+                            None => (position.0, position.1 + item.symbol_rotation),
+                        };
+                        if !(at[0].is_finite() && at[1].is_finite()) {
+                            continue;
+                        }
                         let changed = section.replace(q.section) != Some(q.section);
                         if changed {
                             let p = paint_for(&mut pass, ctx, bucket, sym, q.section as usize, is_text);
@@ -340,7 +368,7 @@ pub(crate) fn gpu_labels(
                         }
                         if changed || per_quad {
                             let [x, y] = [0, 1].map(|k| ((at[k] - corner[k] / scale[k]) as f32).to_bits());
-                            let (sin, cos) = (angle + item.symbol_rotation).sin_cos();
+                            let (sin, cos) = angle.sin_cos();
                             labels.records.push([
                                 x,
                                 y,
