@@ -54,7 +54,7 @@ interface Header {
     /** The factor of all weights, for the kernels before a heatmap. */
     intensity?: number;
     /** Segment and polygon strip instances after a heatmap's color ramp. */
-    spans?: number }[];
+    spans?: number; spanShift?: [number, number] }[];
   /** New RGBA textures and those that nothing shows any more. */
   images: { image: number; start: number; width: number; height: number }[];
   unusedImages: number[];
@@ -81,6 +81,9 @@ interface Picture { image: number; numbers: number; nearest: boolean; place: [nu
   /** What shows below a tile that is new: the scale and the corner of its part, and how much of the tile shows. */
   under?: { image: number; nearest: boolean; place: [number, number, number, number] } | null }
 interface Image { texture: GPUTexture; view: GPUTextureView; binds: Map<GPUBuffer, GPUBindGroup> }
+/** Opacity and the ramp precede the geometry in the same buffer. */
+const SPAN_OFFSET = (1 + 256 * 4) * 4;
+interface Density extends Image { inputs: string; kernels: Set<number>; spanMesh: number }
 /** The softness of an edge for a font scale of one, how to sample icons, and what this pass draws. */
 interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; fill: boolean }
 /** What repeats. That of a fill or a background has an offset, and that of a line the lengths in repeats.ts. */
@@ -556,7 +559,9 @@ export class Executor {
   readonly #linearSampler: GPUSampler;
   #images = new Map<number, Image>();
   /** The sums of the kernels of each heatmap of the frame. */
-  #densities: Image[] = [];
+  #densities: Density[] = [];
+  /** Number of density passes actually encoded, across all heatmap layers. */
+  densityPasses = 0;
   #coverPipeline?: GPURenderPipeline;
   /** By size and tiles. */
   #covers = new Map<string, { texture: GPUTexture; bind: GPUBindGroup; views: GPUBuffer }>();
@@ -734,6 +739,10 @@ export class Executor {
       const cache = this.#ground;
       if (cache && (header.writes.some(w => cache.meshes.has(w.mesh))
           || header.resizes.some(r => cache.meshes.has(r.mesh)))) cache.draws = '';
+      for (const d of this.#densities) {
+        if (header.writes.some(w => d.kernels.has(w.mesh) || (w.mesh === d.spanMesh && w.offset + w.length > SPAN_OFFSET))
+            || header.resizes.some(r => d.kernels.has(r.mesh))) d.inputs = '';
+      }
       // Drops name resources of earlier frames only. Retire them before
       // allocating replacements, including when presenting several frames at once.
       for (const id of header.drops) {
@@ -817,6 +826,8 @@ export class Executor {
     for (const map of [this.#meshes, this.#images]) map.clear();
     this.#ground?.texture.destroy();
     this.#ground = undefined;
+    for (const d of this.#densities) d.texture.destroy();
+    this.#densities = [];
   }
 
   /** Draw the presented frame again, for example after the canvas was cleared. */
@@ -832,13 +843,14 @@ export class Executor {
     }
     const data = this.#viewData.subarray(0, wordsNeeded);
     data.fill(0);
-    draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], repeat, label, picture, intensity, grid, perspective, rotation }, i) =>
+    draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], repeat, label, picture, intensity, spanShift, grid, perspective, rotation }, i) =>
       data.set(kind === 'background' ? [sx, sy, tx, ty] : kind === 'point' ? [sx, sy, tx, ty, 0, 0, width, height] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
         ...(perspective ?? rotation ?? (grid ? [...grid.camera, this.#groundLighting, 2, grid.focus, grid.scale, ...grid.origin, ...grid.x, ...grid.y]
           : kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
           : repeat?.soft ? [repeat.along, repeat.shift!, repeat.soft, repeat.dash ? 0 : 1, pixelRatio]
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
+          : spanShift ? [...spanShift, 0, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = this.#viewWords;
     draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun }, i) => {
@@ -872,7 +884,7 @@ export class Executor {
     const encoder = this.#device.createCommandEncoder();
     const transient: GPUBuffer[] = [];
     const owned = this.#cover(encoder, covers, width, height, views.buffer, transient);
-    const heats = this.#heat(encoder, draws, views.bind, width, height);
+    const heats = this.#heat(encoder, draws, views.bind, width, height, pixelRatio);
     const [r, g, b, a] = clear.map(v => v / 255) as Header['clear'];
     this.#composites.prepare(groups, width, height);
     const canvasTexture = this.#context.getCurrentTexture();
@@ -1328,7 +1340,7 @@ export class Executor {
   }
 
   /** Add up the kernels before each heatmap. The key is the heatmap's index. */
-  #heat(encoder: GPUCommandEncoder, draws: Header['draws'], views: GPUBindGroup, width: number, height: number) {
+  #heat(encoder: GPUCommandEncoder, draws: Header['draws'], views: GPUBindGroup, width: number, height: number, ratio: number) {
     const out = new Map<number, Image>();
     let first = 0;
     draws.forEach(({ kind }, i) => {
@@ -1342,28 +1354,38 @@ export class Executor {
         image?.texture.destroy();
         const texture = this.#device.createTexture({ size, format: 'r16float',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
-        image = this.#densities[out.size] = { texture, view: texture.createView(), binds: new Map() };
+        image = this.#densities[out.size] = { texture, view: texture.createView(), binds: new Map(),
+          inputs: '', kernels: new Set(), spanMesh: 0 };
       }
+      // Even with unchanged buffers, uniforms, piece ranges and the order
+      // of the additions affect the sum. Include the full viewport before truncation.
+      const kernels = draws.slice(first, i);
+      const inputs = JSON.stringify([width, height, ratio, kernels, draws[i]]);
+      out.set(i, image);
+      first = i + 1;
+      if (image.inputs === inputs) return;
+      const { mesh, spans } = draws[i]!;
+      image.inputs = inputs;
+      image.kernels = new Set(kernels.map(k => k.mesh));
+      image.spanMesh = mesh;
+      this.densityPasses++;
       const pass = encoder.beginRenderPass({ colorAttachments: [
         { view: image.view, clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
       pass.setPipeline(this.#pipelines.kernel);
-      for (let j = first; j < i; j++) {
+      for (let j = i - kernels.length; j < i; j++) {
         const mesh = this.#meshes.get(draws[j]!.mesh)!;
         pass.setBindGroup(0, views, [j * 256]);
         pass.setBindGroup(1, mesh.binds.kernel ??= this.#bind('kernel', mesh.buffers));
         pass.setVertexBuffer(0, mesh.buffers.vertex!);
         for (const [start, count] of draws[j]!.pieces) pass.draw(6, count, 0, start);
       }
-      const { mesh, spans } = draws[i]!;
       if (spans) {
         pass.setPipeline(this.#heatSpans);
         pass.setBindGroup(0, views, [i * 256]);
-        pass.setVertexBuffer(0, this.#meshes.get(mesh)!.buffers.vertex!, (1 + 256 * 4) * 4);
-        pass.draw(6, spans);
+        pass.setVertexBuffer(0, this.#meshes.get(mesh)!.buffers.vertex!, SPAN_OFFSET);
+        for (const [start, count] of draws[i]!.pieces) pass.draw(6, count, 0, start);
       }
       pass.end();
-      out.set(i, image);
-      first = i + 1;
     });
     for (const { texture } of this.#densities.splice(out.size)) texture.destroy();
     return out;

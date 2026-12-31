@@ -249,11 +249,11 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
             let (s, weight) = tile_kernel.unwrap_or_else(|| kernel(Some(f)));
             if mode.extended(f.ty) {
                 let radius = tile_radius.unwrap_or_else(|| radius(Some(f)));
-                geometry::visit(ctx, tf, f.index, mode, radius, weight, |kernel| {
+                geometry::visit::<false>(ctx, tf, f.index, mode, radius, weight, |kernel| {
                     if density.is_empty() {
                         density.resize(w4 * h4, 0.);
                     }
-                    kernel.add(&mut density, [w4, h4], [sx, sy]);
+                    kernel.add(&mut density, [w4, h4], [sx, sy], &mut gx_buf);
                     any_density = true;
                 });
                 continue;

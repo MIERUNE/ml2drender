@@ -167,6 +167,68 @@ const ANIMATIONS = {
 } satisfies Record<string, [object[], object, (Step & { at: number; late?: boolean })[]]>;
 
 const tests = {
+  /** Check reuse against a new renderer, including a write only received in a skipped frame. */
+  async heatCache() {
+    const line = (id: number, x: number) => ({ type: 'Feature', id, properties: {},
+      geometry: { type: 'LineString', coordinates: [toLngLat(x, 130), toLngLat(x, 370)] } });
+    const data = { type: 'FeatureCollection', features: [middle(), line(3, 545), line(4, 100)] };
+    const doc = { version: 8, sources: { s: { type: 'geojson', data } },
+      layers: ['polygon', 'point'].map(mode => ({
+        id: mode, type: 'heatmap', source: 's', layout: { 'heatmap-geometry-mode': mode },
+        paint: { 'heatmap-radius': 18, 'heatmap-opacity': 0.7 } as Record<string, unknown>,
+      })) };
+    let camera = view();
+    const core = new Core(wasm, doc, camera);
+    const executor = await gpu(), reference = await gpu();
+    const states: { name: string; passes: number; uploaded: number; max: number }[] = [];
+    const edit = (id: string, property: string, value: unknown) => {
+      doc.layers.find(l => l.id === id)!.paint[property] = value;
+      core.edit([{ type: 'paint', id, property, value }]);
+    };
+    const capture = async (name: string) => {
+      const before = executor.densityPasses;
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      executor.redraw();
+      const actual = await executor.pixels();
+      reference.reset();
+      const fresh = new Core(wasm, doc, camera);
+      reference.prepare(fresh.gpuFrame());
+      reference.present();
+      const expected = await reference.pixels();
+      let max = 0;
+      for (let i = 0; i < actual.length; i++) max = Math.max(max, Math.abs(actual[i]! - expected[i]!));
+      states.push({ name, passes: executor.densityPasses - before, uploaded: executor.uploaded, max });
+      fresh.free();
+    };
+    await capture('first');
+    edit('polygon', 'heatmap-opacity', 0.5);
+    edit('point', 'heatmap-color', ['interpolate', ['linear'], ['heatmap-density'], 0, 'transparent', 1, '#f00']);
+    await capture('color');
+    edit('polygon', 'heatmap-radius', 20);
+    executor.prepare(core.gpuFrame());
+    await capture('skipped span write');
+    edit('point', 'heatmap-weight', 0.4);
+    executor.prepare(core.gpuFrame());
+    await capture('skipped point write');
+    edit('point', 'heatmap-intensity', 2);
+    await capture('uniform');
+    for (const dx of [2, 30, -20, 48, 49]) {
+      core.setView(camera = view(dx));
+      await capture('pan ' + dx);
+    }
+    data.features[0] = middle(368, 345);
+    core.edit([{ type: 'update-geojson', id: 's', upsert: [data.features[0]], remove: [] }]);
+    await capture('geometry');
+    core.setView(camera = { ...camera, width: 513 });
+    await capture('resize');
+    await capture('still');
+    executor.destroy();
+    reference.destroy();
+    core.free();
+    return states;
+  },
+
   /** Change a layer between two others, and compare each state with the CPU. */
   async layer(name: keyof typeof CASES, count?: number) {
     const [layer, data, steps] = CASES[name] as unknown as [{ paint?: Record<string, unknown>; layout?: Record<string, unknown> }, object | null, Step[]];

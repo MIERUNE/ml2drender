@@ -15,7 +15,7 @@ use crate::{
             Classes, Geometry, HeldShades, HeldTile, Outline, PaintInputs, Repeat, Replaced, Rule, Shade, Shades,
             Shared, TileShapes,
         },
-        heatmap::gpu::{Heat, gpu_heatmap},
+        heatmap::gpu::{Heat, SpanCache, gpu_heatmap},
         raster::LayerBlend,
         raster_layer::gpu::{Picture, Pixels},
     },
@@ -94,6 +94,7 @@ pub(crate) struct Meshes {
     /// By layer, the triangles of rasters, and the numbers of their paint.
     pictures: HashMap<usize, (u32, usize, Vec<[u32; 5]>)>,
     numbers: HashMap<usize, (u32, usize, Vec<[u32; 1]>)>,
+    heatmaps: HashMap<usize, SpanCache>,
     images: Vec<Image>,
     /// The hits of the last frame, by `Layer::index`.
     hits: HashMap<usize, LayerHits>,
@@ -867,7 +868,11 @@ impl Renderer {
                         let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
                         shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
                         let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                            gpu_heatmap(layer, &ctx, tiles, clip, &shared, held)
+                            let previous = meshes
+                                .heatmaps
+                                .get(&layer.index)
+                                .zip(meshes.numbers.get(&layer.index).map(|(_, _, words)| words.as_slice()));
+                            gpu_heatmap(layer, &ctx, tiles, clip, &shared, held, previous)
                         })?;
                         let Some((mut shapes, heat)) = heat else { return Ok(()) };
                         shapes.iter_mut().for_each(|s| s.intensity = Some(heat.intensity));
@@ -921,6 +926,7 @@ impl Renderer {
         let mut old_buildings = std::mem::take(&mut meshes.buildings);
         let mut old_circles = std::mem::take(&mut meshes.circles);
         let mut old_pictures = std::mem::take(&mut meshes.pictures);
+        meshes.heatmaps.clear();
         let mut old_numbers = std::mem::take(&mut meshes.numbers);
         let mut images = std::mem::take(&mut meshes.images);
         images.iter_mut().for_each(|image| image.used = false);
@@ -985,12 +991,14 @@ impl Renderer {
                     }
                     continue;
                 }
-                Part::Heatmap(Heat { numbers, spans, .. }) => {
-                    let numbers: Vec<_> = numbers.into_iter().map(|v| [v.to_bits()]).collect();
+                Part::Heatmap(Heat { numbers, spans, shift, pieces, cache, .. }) => {
+                    if let Some(cache) = cache {
+                        meshes.heatmaps.insert(key.0, cache);
+                    }
                     let old = old_numbers.remove(&key.0);
                     let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
                     draws.push(
-                        json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[],"spans":spans}),
+                        json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift}),
                     );
                     meshes.numbers.insert(key.0, (id, cap, numbers));
                     continue;

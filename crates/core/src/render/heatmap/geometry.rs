@@ -55,29 +55,123 @@ fn integral(x: f32, half: f32) -> f32 {
     (cdf(half - x) - cdf(-half - x)).max(0.)
 }
 
+#[cfg(simd)]
+mod wide {
+    use crate::render::{v128::*, x4::lanes};
+
+    #[inline]
+    fn vector([a, b, c, d]: [f32; 4]) -> v128 {
+        f32x4(a, b, c, d)
+    }
+
+    // The same two half-float roundings as the scalar path. Densities and
+    // contributions are nonnegative, so the unsigned bit order is numeric.
+    #[inline]
+    fn half(x: v128) -> v128 {
+        let low = v128_and(u32x4_shr(x, 13), u32x4_splat(1));
+        let rounded = i32x4_add(i32x4_add(x, u32x4_splat(0xfff)), low);
+        let normal = v128_andnot(rounded, u32x4_splat(0x1fff));
+        let bias = f32x4_splat(0.5);
+        let sub = f32x4_sub(f32x4_add(x, bias), bias);
+        let result = v128_bitselect(sub, normal, u32x4_lt(x, u32x4_splat(0x3880_0000)));
+        let overflow = u32x4_ge(x, u32x4_splat(0x477f_f000));
+        let inf = f32x4_splat(f32::INFINITY);
+        v128_bitselect(v128_bitselect(x, inf, u32x4_gt(x, inf)), result, overflow)
+    }
+
+    #[inline]
+    fn add(dst: &mut [f32; 4], value: v128) {
+        *dst = lanes(half(f32x4_add(vector(*dst), half(value))));
+    }
+
+    #[inline]
+    pub(super) fn area(dst: &mut [f32; 4], x: [f32; 4], y: f32) {
+        add(dst, f32x4_mul(vector(x), f32x4_splat(y)));
+    }
+
+    #[inline]
+    pub(super) fn line(dst: &mut [f32; 4], k: &super::Kernel, dx: [f32; 4], dy: f32, a: f32) {
+        let (c, s) = (f32x4_splat(k.axis[0]), f32x4_splat(k.axis[1]));
+        let (x, y, sigma) = (vector(dx), f32x4_splat(dy), f32x4_splat(k.sigma));
+        let along = f32x4_div(f32x4_add(f32x4_mul(x, c), f32x4_mul(y, s)), sigma);
+        let across = f32x4_div(f32x4_sub(f32x4_mul(y, c), f32x4_mul(x, s)), sigma);
+        let integral = if u32x4_all_true(f32x4_lt(f32x4_abs(along), f32x4_splat(a - 5.))) {
+            f32x4_splat(1.)
+        } else {
+            vector(lanes(along).map(|x| super::integral(x, a)))
+        };
+        let exponent = f32x4_mul(f32x4_mul(f32x4_splat(-0.5), across), across);
+        let row = vector(lanes(exponent).map(f32::exp));
+        add(dst, f32x4_mul(f32x4_mul(f32x4_splat(k.weight), integral), row));
+    }
+}
+
 impl Kernel {
-    pub(super) fn add(&self, density: &mut [f32], [w, h]: [usize; 2], scale: Point) {
+    pub(super) fn add(&self, density: &mut [f32], [w, h]: [usize; 2], scale: Point, scratch: &mut Vec<f32>) {
         let [c, s] = self.axis;
         let [u, v] = self.half.map(|h| h + 4. * self.sigma);
-        let corners = [[-u, -v], [u, -v], [-u, v], [u, v]].map(|[x, y]| {
+        let [a, b] = self.half.map(|h| h / self.sigma);
+        if b > 0. {
+            // The strips are axis-aligned. Match the point path's inclusive
+            // left and bottom edges, then sample each axis just once.
+            let x = |d: f32| (((self.center[0] as f64 + d as f64) * scale[0] - 0.5).ceil() as usize).min(w);
+            let y = |d: f32| ((((self.center[1] as f64 + d as f64) * scale[1] - 0.5).floor() + 1.) as usize).min(h);
+            let (start, end, top, bottom) = (x(-u), x(u), y(-v), y(v));
+            if start >= end || top >= bottom {
+                return;
+            }
+            scratch.clear();
+            scratch.extend((start..end).map(|x| {
+                let dx = ((x as f64 + 0.5) / scale[0]) as f32 - self.center[0];
+                self.weight * integral(dx / self.sigma, a)
+            }));
+            for y in top..bottom {
+                let dy = ((y as f64 + 0.5) / scale[1]) as f32 - self.center[1];
+                let row = integral(dy / self.sigma, b);
+                let (pixels, xs) = (&mut density[y * w + start..y * w + end], scratch.as_slice());
+                #[cfg(simd)]
+                let (pixels, xs) = {
+                    let (blocks, tail) = pixels.as_chunks_mut::<4>();
+                    let (values, rest) = xs.as_chunks::<4>();
+                    for (block, &values) in blocks.iter_mut().zip(values) {
+                        wide::area(block, values, row);
+                    }
+                    (tail, rest)
+                };
+                for (pixel, x) in pixels.iter_mut().zip(xs) {
+                    *pixel = f16(*pixel + f16(x * row));
+                }
+            }
+            return;
+        }
+        let corners = [[-u, -v], [u, -v], [u, v], [-u, v]].map(|[x, y]| {
             [
                 (self.center[0] as f64 + (x * c - y * s) as f64) * scale[0],
                 (self.center[1] as f64 + (x * s + y * c) as f64) * scale[1],
             ]
         });
-        let [a, b] = self.half.map(|h| h / self.sigma);
-        for tri in [[0, 3, 1], [0, 2, 3]] {
-            raster::for_each_pixel(w, h, tri.map(|i| corners[i]), |x, y, _| {
-                let dx = ((x as f64 + 0.5) / scale[0]) as f32 - self.center[0];
-                let dy = ((y as f64 + 0.5) / scale[1]) as f32 - self.center[1];
+        let Some(quad) = raster::Setup::quad([0, 0, w, h], corners) else { return };
+        quad.runs(|y, start, end| {
+            let dy = ((y as f64 + 0.5) / scale[1]) as f32 - self.center[1];
+            let dx = |x: usize| ((x as f64 + 0.5) / scale[0]) as f32 - self.center[0];
+            let pixels = &mut density[y * w + start..y * w + end];
+            #[cfg(simd)]
+            let pixels = {
+                let (blocks, tail) = pixels.as_chunks_mut::<4>();
+                for (i, block) in blocks.iter_mut().enumerate() {
+                    wide::line(block, self, std::array::from_fn(|j| dx(start + i * 4 + j)), dy, a);
+                }
+                tail
+            };
+            let offset = end - pixels.len();
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                let dx = dx(offset + i);
                 let along = (dx * c + dy * s) / self.sigma;
                 let across = (dy * c - dx * s) / self.sigma;
-                let row = if b == 0. { (-0.5 * across * across).exp() } else { integral(across, b) };
-                let value = self.weight * integral(along, a) * row;
-                let pixel = &mut density[y * w + x];
-                *pixel = f16(*pixel + f16(value));
-            });
-        }
+                let v = self.weight * integral(along, a) * (-0.5 * across * across).exp();
+                *pixel = f16(*pixel + f16(v));
+            }
+        });
     }
 }
 
@@ -125,7 +219,12 @@ fn paths(ctx: &Ctx, tf: &TileFeatures, index: usize, area: bool) -> Vec<Vec<Poin
     paths
 }
 
-pub(super) fn visit(
+/// Maximum translation of retained GPU instances from their original view.
+pub(super) const PAN: f64 = 32.;
+
+/// When building the fixed part of the GPU buffer, defer features whose
+/// clipping could change during a pan. Return true only for those features.
+pub(super) fn visit<const DEFER_EDGES: bool>(
     ctx: &Ctx,
     tf: &TileFeatures,
     index: usize,
@@ -133,15 +232,32 @@ pub(super) fn visit(
     radius: f32,
     weight: f32,
     mut emit: impl FnMut(Kernel),
-) {
+) -> bool {
     let sigma = radius * ctx.transform.pixel_ratio as f32 / 3.;
     if !(sigma > 0. && sigma.is_finite() && weight > 0. && weight.is_finite()) {
-        return;
+        return false;
     }
     let area = mode == Mode::Polygon && tf.layer.features[index].ty == GeomType::Polygon;
     let mut paths = paths(ctx, tf, index, area);
     let pad = 4. * sigma as f64;
     let size = ctx.transform.pixel_size();
+    if DEFER_EDGES {
+        let mut edge = false;
+        for (axis, dim) in size.into_iter().enumerate() {
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in paths.iter().flatten() {
+                low = low.min(p[axis]);
+                high = high.max(p[axis]);
+            }
+            if high < -pad - PAN || low > dim as f64 + pad + PAN {
+                return false;
+            }
+            edge |= low <= -pad + PAN || high >= dim as f64 + pad - PAN;
+        }
+        if edge {
+            return true;
+        }
+    }
     for (axis, dim) in size.into_iter().enumerate() {
         let ty = if area { GeomType::Polygon } else { GeomType::LineString };
         crate::reproject::clip_if_needed(&mut paths, ty, -pad, dim as f64 + pad, axis);
@@ -164,6 +280,7 @@ pub(super) fn visit(
             }
         }
     }
+    false
 }
 
 /// Sweep all rings together. Each pair of intersections encloses a span,
@@ -225,8 +342,54 @@ fn strips(paths: &[Vec<Point>], sigma: f32, weight: f32, mut emit: impl FnMut(Ke
 
 #[cfg(test)]
 mod tests {
+    use super::{Kernel, f16, integral, raster};
     use crate::{Renderer, View};
     use serde_json::{Value, json};
+
+    #[test]
+    fn heatmap_runs_match_scalar_triangles_at_edges_and_ties() {
+        let (w, h) = (39, 31);
+        let mut scratch = Vec::new();
+        for scale in [[0.25, 0.25], [39. / 157., 31. / 127.]] {
+            for (axis, half) in [
+                ([1., 0.], [40., 2.]),
+                ([1., 0.], [9., 0.125]),
+                ([1., 0.], [54., 0.]),
+                ([0., -1.], [21., 0.]),
+                ([-0.8, 0.6], [48., 0.]),
+            ] {
+                for center in [[2., 2.], [78., 60.], [150., 110.], [65.75, 31.125]] {
+                    let mut actual = vec![0.; w * h];
+                    let mut expected = actual.clone();
+                    for weight in [0.00003, 0.25, 1., 75000.] {
+                        let k = Kernel { center, axis, half, sigma: 4., weight };
+                        k.add(&mut actual, [w, h], scale, &mut scratch);
+                        let [c, s] = axis;
+                        let [u, v] = half.map(|h| h + 4. * k.sigma);
+                        let corners = [[-u, -v], [u, -v], [-u, v], [u, v]].map(|[x, y]| {
+                            [
+                                (center[0] as f64 + (x * c - y * s) as f64) * scale[0],
+                                (center[1] as f64 + (x * s + y * c) as f64) * scale[1],
+                            ]
+                        });
+                        let [a, b] = half.map(|h| h / k.sigma);
+                        for tri in [[0, 3, 1], [0, 2, 3]] {
+                            raster::for_each_pixel(w, h, tri.map(|i| corners[i]), |x, y, _| {
+                                let dx = ((x as f64 + 0.5) / scale[0]) as f32 - center[0];
+                                let dy = ((y as f64 + 0.5) / scale[1]) as f32 - center[1];
+                                let along = (dx * c + dy * s) / k.sigma;
+                                let across = (dy * c - dx * s) / k.sigma;
+                                let row = if b == 0. { (-0.5 * across * across).exp() } else { integral(across, b) };
+                                let pixel = &mut expected[y * w + x];
+                                *pixel = f16(*pixel + f16(weight * integral(along, a) * row));
+                            });
+                        }
+                        assert!(actual == expected, "{axis:?} {half:?} {center:?} {weight} {scale:?}");
+                    }
+                }
+            }
+        }
+    }
 
     fn renderer(geometry: Value) -> Renderer {
         let style = json!({"version":8,"sources":{"s":{"type":"geojson","tolerance":0,"data":{
