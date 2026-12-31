@@ -37,13 +37,13 @@ A typical map runs one backend. Keep projected geometry, culling and invalidatio
 
 Visibility, compositing and the lifetime of deferred geometry queries still depend on the frame. The CPU can repaint a clipped region or release a bucket after its last use. WebGPU retains meshes across frames and reports unsupported layers to the host.
 
-The `fill`, `line` and `circle` modules each expose `draw` for CPU rendering, `query` for deferred picking, and `gpu::prepare` for WebGPU. Each layer defines its GPU paint channels, paint bounds and hit tests. The frame passes order layers, select tiles and composite the results. The feature index stores polygon edges and line paths in shared buffers. Drawing and deferred picking use the same cross-tile sort for circles.
+The `fill`, `line` and `circle` modules each expose `draw` for CPU rendering, `query` for deferred picking, and `gpu::prepare` for WebGPU. Each layer defines its GPU paint channels, paint bounds and hit tests. The frame passes order layers, select tiles and composite the results. The feature index stores polygon edges and line paths in shared buffers.
 
 ### 3. Paint thresholds, dash scaling, circle disk parameters, and scene light
 
 - [`MIN_OPACITY`](../../crates/core/src/render/mod.rs) sets the same cutoff for fills and lines in both backends.
 - [Line style](../../crates/core/src/render/line/style.rs) computes dash and pattern scale from the integer camera zoom and canonical tile zoom. For a shared dash array, only a feature-independent cap can make the dashes round. Both renderers use `dash_is_round` for shared and per-feature arrays.
-- [`CircleDisk`](../../crates/core/src/render/circle/paint.rs) computes the screen radius, blur and optional stroke edge. The scalar and SIMD paths use that edge directly. Both WebGPU paths encode a missing edge as `-1` for the shader.
+- [`CircleDisk`](../../crates/core/src/render/circle/paint.rs) computes the screen radius, blur and optional stroke edge. The scalar and SIMD paths use that edge directly. Both WebGPU paths encode a missing edge as `-1` for the shader. [`render/circle.rs`](../../crates/core/src/render/circle.rs) keeps cross-tile ordering consistent between drawing and deferred picking.
 - [`SceneLight`](../../crates/core/src/render/light.rs) evaluates building lighting and preserves the distinction between unset and zero ambient intensity. The [globe atmosphere](../../crates/core/src/render/atmosphere.rs) uses the same position parser and defaults while evaluating its own transitions. The CPU shades buildings in screen space and WebGPU shades them in north-up map space.
 
 ### 4. Symbol pass traversal

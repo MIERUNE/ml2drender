@@ -14,8 +14,7 @@ pub(in crate::render) fn query(
     use ex::style::Paint;
     let dpr = ctx.transform.pixel_ratio;
     // On the way from one size to another, each feature has its own.
-    let const_size = PAINT_SPEC
-        .size_paint_props
+    let const_size = [Paint::CircleRadius, Paint::CircleStrokeWidth]
         .iter()
         .all(|&key| layer.paint(key).is_feature_constant() && !ctx.has_paint_transition_key(layer.index, key))
         .then(|| {

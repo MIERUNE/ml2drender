@@ -1,17 +1,6 @@
 use super::CircleDisk;
 
 #[test]
-fn circle_stroke_threshold_and_antialiasing_use_css_pixels() {
-    let disk = CircleDisk::new(3., 0.009, 0., 2.);
-    assert_eq!(disk.edge, None);
-    assert_eq!(disk.size, f64::from(3.009f32) * 2.);
-    assert_eq!(disk.blur, 0.5 / 3.009);
-    let disk = CircleDisk::new(3., 0.01, 0.4, 2.);
-    assert_eq!(disk.edge, Some(3. / 3.01));
-    assert_eq!(disk.blur, 0.4);
-}
-
-#[test]
 fn circle_sort_key_orders_overlapping_points_across_tiles() {
     use crate::{Renderer, View};
     use serde_json::json;
@@ -227,4 +216,15 @@ fn circle_early_cull_matches_full_scan_and_queries() {
         let hits_f = full.take_feature_index().unwrap().query_json(&req).unwrap();
         assert_eq!(hits_c, hits_f, "case {i} query mismatch");
     }
+}
+
+#[test]
+fn circle_stroke_threshold_and_antialiasing_use_css_pixels() {
+    let disk = CircleDisk::new(3., 0.009, 0., 2.);
+    assert_eq!(disk.edge, None);
+    assert_eq!(disk.size, f64::from(3.009f32) * 2.);
+    assert_eq!(disk.blur, 0.5 / 3.009);
+    let disk = CircleDisk::new(3., 0.01, 0.4, 2.);
+    assert_eq!(disk.edge, Some(3. / 3.01));
+    assert_eq!(disk.blur, 0.4);
 }

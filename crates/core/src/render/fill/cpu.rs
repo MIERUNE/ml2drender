@@ -275,6 +275,12 @@ pub(crate) fn draw(
     let capturing = index.is_some() || scene.is_some();
     #[cfg(not(feature = "scene-capture"))]
     let capturing = index.is_some();
+    // The opaque pass already drew the interiors. Only outlines and
+    // feature/scene capture can still need a bucket in the second pass.
+    if pass == Pass::Translucent && !lp.antialias && !capturing {
+        return false;
+    }
+    let hide_self = pass == Pass::Translucent && lp.outline_hidden;
     let is_projected = ctx.transform.is_projected();
     // The layer's opaque interior hides its own outline (the depth test). In `Pass::All`,
     // `covered` records the interior (tile masks are disjoint, so one buffer serves all tiles);
@@ -306,7 +312,7 @@ pub(crate) fn draw(
     for tf in tiles {
         let rect = tf.mask.rectangle_clip(target.clip);
         let clip = if capturing { target.clip } else { rect.unwrap_or_else(|| tf.mask.bounding_clip(target.clip)) };
-        if !capturing && (clip[0] >= clip[2] || clip[1] >= clip[3]) {
+        if !capturing && (clip[0] >= clip[2] || clip[1] >= clip[3] || target.clip_hidden(clip, hide_self)) {
             continue;
         }
         let tr = ctx.translate(layer, "fill", &tf.tile);
