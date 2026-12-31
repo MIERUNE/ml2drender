@@ -7,6 +7,7 @@ import { type CacheExports, Styles } from './shared-cache.ts';
 import {
   brokenInstances, check, createWasmMemory, decoder, encoder, type MemoryExports, numericOutput, outputText, withBytes, withOutput, withText,
 } from './wasm-memory.ts';
+import { markWordStarts } from './words.ts';
 
 export interface WasmExports extends CacheExports, MemoryExports {
   init_memory_limit?(bytes: number): number;
@@ -146,7 +147,10 @@ export async function loadWasm(module: WebAssembly.Module | undefined, limit: nu
   const memory = limit ? createWasmMemory(module, limit) : undefined;
   const instance = await WebAssembly.instantiate(module, {
     env: memory ? { memory } : {},
-    ml2drender: { interrupted: () => flag ? Atomics.load(flag, 0) : 0 },
+    ml2drender: {
+      interrupted: () => flag ? Atomics.load(flag, 0) : 0,
+      word_starts: (ptr: number, len: number) => markWordStarts(new Uint16Array(wasm.memory.buffer, ptr >>> 0, len)),
+    },
   });
   const wasm = instance.exports as unknown as WasmExports;
   if (memory && (wasm.memory !== memory || !wasm.init_memory_limit?.(limit))) {

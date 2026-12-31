@@ -405,6 +405,8 @@ pub struct Glyphs {
     /// Carried over to faces created by later style updates.
     #[cfg_attr(not(feature = "font-faces"), allow(dead_code))]
     linear_sdf: bool,
+    /// Finds words in labels too long for one line.
+    pub(super) word_breaker: Option<crate::WordBreaker>,
     /// Labels shaped for earlier tiles from the glyphs of `stacks`.
     pub(super) shaped: super::shaping::Shaped,
 }
@@ -468,6 +470,11 @@ impl Glyphs {
             return true;
         }
         false
+    }
+
+    pub(crate) fn set_word_breaker(&mut self, breaker: Option<crate::WordBreaker>) {
+        self.word_breaker = breaker;
+        self.shaped.clear();
     }
 
     pub(crate) fn has_faces(&self) -> bool {

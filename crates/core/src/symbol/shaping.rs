@@ -7,9 +7,9 @@ use super::bidi;
 use super::glyphs::{BORDER, FontStack, Glyph, Glyphs, Metrics};
 use super::layout::TextContent;
 use super::{line_breaks, unicode};
-use crate::LineBreaking;
 use crate::expression::value::Formatted;
 use crate::sprite::StyleImage;
+use crate::{LineBreaking, WordBreaker};
 use std::mem::MaybeUninit;
 use std::rc::Rc;
 
@@ -505,7 +505,7 @@ impl Ctx<'_> {
         spacing: f64,
         max_width: f64,
         layout_text_size: f64,
-        words: &[usize],
+        words: impl FnOnce() -> Vec<usize>,
         mode: LineBreaking,
     ) -> Vec<usize> {
         let is_image = |i: usize| matches!(self.sections[t.section[i]].kind, SectionKind::Image { .. });
@@ -517,6 +517,7 @@ impl Ctx<'_> {
         if spacing >= 0.0 && total > 0.0 && total <= max_width && !t.chars.iter().any(|&c| is_mandatory(c)) {
             return vec![t.chars.len()];
         }
+        let words = words();
         struct Break {
             index: usize,
             x: f64,
@@ -801,10 +802,26 @@ fn single_line(text: &str, font: &FontStack, spacing: f64, max_width: f64) -> Op
     Some((PositionedLine { glyphs, line_offset: 0.0 }, (width - spacing).max(0.0)))
 }
 
-/// Scripts written without spaces. Declared faces add dictionary word breaks for them.
-#[cfg(feature = "font-faces")]
+/// Scripts written without spaces: Thai, Lao, Burmese and Khmer.
 fn unspaced(c: char) -> bool {
     matches!(c as u32, 0xe00..=0xeff | 0x1000..=0x109f | 0x1780..=0x17ff)
+}
+
+/// Indices of `chars` where `breaker` starts a word inside a script without spaces.
+fn word_starts(breaker: Option<WordBreaker>, chars: &[char]) -> Vec<usize> {
+    let Some(breaker) = breaker.filter(|_| chars.windows(2).any(|w| unspaced(w[0]) && unspaced(w[1]))) else {
+        return Vec::new();
+    };
+    let starts = breaker(&chars.iter().collect::<String>());
+    let mut offset = 0;
+    let mut out = Vec::new();
+    for (i, w) in chars.windows(2).enumerate() {
+        offset += w[0].len_utf8();
+        if unspaced(w[0]) && unspaced(w[1]) && starts.binary_search(&offset).is_ok() {
+            out.push(i + 1);
+        }
+    }
+    out
 }
 
 /// The declared faces, if they can affect this text. Other labels keep the PBF fast path.
@@ -1034,7 +1051,7 @@ pub fn shape_text<'a>(
         spacing,
         max_width,
         layout_text_size,
-        words.as_deref().unwrap_or_default(),
+        || words.unwrap_or_else(|| word_starts(glyphs.word_breaker, &input.chars)),
         line_breaking,
     );
     let text = original.unwrap_or_else(|| input.chars.iter().collect());
@@ -1158,7 +1175,7 @@ pub fn shape_cells<'a>(
     let mut lines = Vec::new();
     let mut out = crate::scene::CellText::default();
     let mut start = 0;
-    for end in ctx.line_breaks(&tagged(parts), 0.0, max_width, ONE_EM, &[], line_breaking) {
+    for end in ctx.line_breaks(&tagged(parts), 0.0, max_width, ONE_EM, Vec::new, line_breaking) {
         let line = &parts[start..end];
         start = end;
         let line = &line[trim(line)];
@@ -1771,6 +1788,52 @@ mod tests {
         // The separator breaks a line that would fit.
         assert_eq!(lines(texts[3], 240.0, GlJs).len(), 1);
         assert_eq!(lines(texts[3], 240.0, Unicode).len(), 2);
+    }
+
+    #[test]
+    fn word_breaker_wraps_scripts_without_spaces() {
+        // The words of "โรงพยาบาล รามาธิบดี" and "😀โรงเรียนABC", with one break inside the Latin run.
+        fn words(text: &str) -> Vec<usize> {
+            let found = ["พยาบาล", "ธิบดี", "เรียน", "BC"].iter().filter_map(|w| text.find(w));
+            found.collect()
+        }
+        let texts = ["โรงพยาบาลรามาธิบดี", "😀โรงเรียนABC", "ABCABC"];
+        let mut g = Glyphs::default();
+        for c in texts.iter().flat_map(|t| t.chars()) {
+            g.insert("f", c, Metrics { advance: 24.0, ..Metrics::default() });
+        }
+        let images = crate::sprite::ImageMap::default();
+        for mode in [LineBreaking::GlJs, LineBreaking::Unicode] {
+            let mut lines = |text: &str, max_width: f64, breaker| {
+                g.set_word_breaker(breaker);
+                let (center, horizontal) = ("center", WritingMode::Horizontal);
+                let shaping = shape_text(
+                    TextInput::Plain(text),
+                    &g,
+                    &images,
+                    "f",
+                    max_width,
+                    28.8,
+                    center,
+                    center,
+                    0.0,
+                    [0.0; 2],
+                    horizontal,
+                    false,
+                    24.0,
+                    24.0,
+                    mode,
+                );
+                line_glyph_counts(&shaping.unwrap())
+            };
+            assert_eq!(lines(texts[0], 192.0, None), [18]);
+            assert_eq!(lines(texts[0], 192.0, Some(words)), [3, 10, 5]);
+            // Only the breaks inside such a script count, after a character of two UTF-16 units too.
+            assert_eq!(lines(texts[1], 120.0, Some(words)), [4, 8]);
+            assert_eq!(lines(texts[2], 72.0, Some(words)), [6]);
+            // A label that fits is not split, nor does it ask.
+            assert_eq!(lines(texts[0], 480.0, Some(|_| panic!("asked"))), [18]);
+        }
     }
 
     #[test]
