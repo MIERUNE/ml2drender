@@ -1,6 +1,6 @@
 # ml2drender
 
-**ml2drender is a 2D map renderer for MapLibre styles.** It generates independent still images and supports [declarative interactive maps](#declarative-map-sessions) in JavaScript. Our current focus is a pure Rust software renderer that runs without a GPU. A GPU backend remains a future possibility.
+**ml2drender is a 2D map renderer for MapLibre styles.** It generates independent still images and supports [declarative interactive maps](#declarative-map-sessions) in JavaScript. The default renderer is pure Rust software that runs without a GPU. An experimental [WebGPU prototype](https://github.com/MIERUNE/ml2drender/blob/main/examples/webgpu-prototype/README.md) for interactive maps is outside the public API.
 
 ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Deno and Node.js. Node-API, Python and Swift (iOS, macOS) bindings are also included.
 
