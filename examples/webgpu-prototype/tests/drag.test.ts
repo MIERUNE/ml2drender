@@ -135,7 +135,8 @@ test('terrain reuses both buffers during camera motion and indices during elevat
   const states = await run('residentGrid');
   t.diagnostic(JSON.stringify(states));
   const vertices = 5 * 3 * 16, mesh = vertices + 4 * 2 * 6 * 2;
-  assert.deepEqual(states.map(s => s.uploaded), [mesh, 0, 0, 0, 0, vertices, mesh, 0, mesh]);
+  const peakEdit = 5 * 16; // The center height and four adjacent slopes.
+  assert.deepEqual(states.map(s => s.uploaded), [mesh, 0, 0, 0, 0, peakEdit, mesh, 0, mesh]);
   assert.equal(states.at(-1)!.hash, states[0]!.hash);
   assert.equal(new Set(states.map(s => s.hash)).size, states.length - 1);
 });

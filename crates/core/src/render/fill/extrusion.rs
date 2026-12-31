@@ -10,7 +10,7 @@ pub(crate) use lighting::ExtrusionLight;
 
 use crate::gpu::{
     Surface, SurfacePatch, WALL_TAG,
-    camera::{Camera, Tilt, tile_meter},
+    camera::{Camera, GroundChange, Tilt, tile_meter},
     extrusion_triangles,
 };
 use crate::query::BuildingTile;
@@ -219,7 +219,7 @@ pub(crate) fn gpu_extrusions(
     tiles: &[TileFeatures],
     bounds: [usize; 4],
     camera: &Camera,
-    previous_ground: Option<&Camera>,
+    previous_ground: Option<&GroundChange>,
     light: &ExtrusionLight,
     reuse_styles: bool,
     mut previous: impl FnMut(&RenderTile) -> Option<Rc<ExtrusionMesh>>,
@@ -399,7 +399,7 @@ fn changed_foundations(
     tile: &TileInput,
     plain: &FillBucket,
     rounded: Option<&FillBucket>,
-    before: &Camera,
+    before: &GroundChange,
     after: &Camera,
 ) -> Option<Vec<usize>> {
     let mut changed = Vec::new();
@@ -411,7 +411,7 @@ fn changed_foundations(
         visible += usize::from(polygons.peek().is_some());
         for polygon in polygons {
             let points = &bucket.points[polygon.points.clone()];
-            if before.foundation(points, &tile.tile) != after.foundation(points, &tile.tile) {
+            if before.moved(&tile.tile, polygon.bounds, points, after) {
                 changed.push(style.group);
                 if changed.len() > 32 {
                     return None;

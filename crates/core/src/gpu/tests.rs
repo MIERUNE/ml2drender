@@ -2130,7 +2130,7 @@ fn local_terrain_edits_patch_only_moved_foundations() {
     r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
     gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
     assert!(Rc::ptr_eq(&first, &building(&r)));
-    assert_eq!(gpu.written, 2 * 9 * 16); // north edge and adjacent normals
+    assert_eq!(gpu.written, 3 * 16); // corner, east and south normals
     let held = r.take_feature_index().unwrap();
     let probe = r#"{"bounds":[128,340,128,340]}"#;
     let previous = held.query_json(probe).unwrap();
@@ -2139,9 +2139,14 @@ fn local_terrain_edits_patch_only_moved_foundations() {
         r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
         gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
         let grid_id = r.gpu.grid_mesh.unwrap().0;
-        let grid = gpu.header["writes"].as_array().unwrap().iter().find(|w| w["mesh"] == grid_id).unwrap();
-        assert_eq!(grid["offset"], 5 * 9 * 16);
-        assert_eq!(grid["length"], 3 * 9 * 16);
+        let grid: Vec<_> = gpu.header["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["mesh"] == grid_id)
+            .map(|w| (w["offset"].as_u64().unwrap(), w["length"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(grid, [((5 * 9 + 2) * 16, 16), ((6 * 9 + 1) * 16, 48), ((7 * 9 + 2) * 16, 16)]);
         let index = r.take_feature_index().unwrap();
         assert!(index.test_layer("houses").unwrap().has_building_changes());
         let mut fresh = open();
@@ -2161,6 +2166,44 @@ fn local_terrain_edits_patch_only_moved_foundations() {
     r.set_gpu_terrain(bounds, [9, 9], samples).unwrap();
     gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
     assert_eq!(gpu.written, 0);
+}
+
+#[test]
+fn terrain_patches_preserve_clamped_and_relocated_foundations() {
+    let layers = [json!({"id":"homes","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":120}})];
+    let features =
+        [regular(1, [0.01, 0.01], 0.002, 4), regular(2, [0.044, 0.044], 0.002, 4), regular(3, [0.08, 0.08], 0.002, 4)];
+    let open = || renderer(&features, &layers, view());
+    let mut r = open();
+    let mut gpu = Gpu::default();
+    let mut samples = vec![0.; 13 * 9];
+    let bounds = [0.02, 0.02, 0.068, 0.068];
+    // The outer buildings sample clamped corners. Move the grid beneath
+    // them without changing any heights, then move it back and edit it.
+    for (extent, edits) in [
+        (bounds, &[][..]),
+        (bounds, &[(8 * 13, 95.)][..]),
+        (bounds, &[(12, 130.)][..]),
+        ([0., 0., 0.088, 0.088], &[][..]),
+        (bounds, &[(4 * 13 + 6, 70.), (5 * 13 + 5, -15.)][..]),
+        (bounds, &[(0, 25.), (8 * 13 + 12, 50.)][..]),
+    ] {
+        for &(i, z) in edits {
+            samples[i] = z;
+        }
+        let mut fresh = open();
+        let mut expected = Gpu::default();
+        for (renderer, target) in [(&mut r, &mut gpu), (&mut fresh, &mut expected)] {
+            renderer.set_gpu_terrain(extent, [13, 9], samples.clone()).unwrap();
+            target.apply(&renderer.gpu_frame_at_pitch(42.).unwrap());
+        }
+        assert!(gpu.scene() == expected.scene());
+        if extent != bounds {
+            let id = r.gpu.grid_mesh.unwrap().0;
+            assert!(gpu.header["writes"].as_array().unwrap().iter().all(|w| w["mesh"] != id));
+        }
+    }
 }
 
 #[test]

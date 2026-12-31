@@ -62,7 +62,7 @@ core.setView({ ...view, bearing: 30, pitch: 45 });
 
 The host provides one decoded grid at a time. Bounds in degrees locate the outer sample centers. Samples are regularly spaced in Web Mercator. Each dimension accepts 2 to 257 samples. Call `core.setTerrain()` to remove the grid. The surface ends at the grid boundary and height lookups clamp to its edges. The host owns tile selection, fetching and decoding.
 
-The executor keeps one indexed height grid on the GPU. Each sample holds two height differences, elevation and packed column and row numbers in 16 bytes. Each cell uses six indices along the NW–SE diagonal. Grids with up to 65,535 samples use 16-bit indices and larger grids use 32-bit indices. A 129 × 129 grid takes 462,864 bytes on first upload. A replacement of the same dimensions reuses the indices and writes only the span of changed rows, including one neighboring row on either side for the normals. Changing one interior sample writes 6,192 bytes of grid vertices. Changing every row writes 266,256 bytes. Camera motion updates grid uniforms and the list of visible index ranges. The executor releases both buffers when a frame removes the grid, changes dimensions or falls back to CPU projection.
+The executor keeps one indexed height grid on the GPU. Each sample holds two height differences, elevation and packed column and row numbers in 16 bytes. Each cell uses six indices along the NW–SE diagonal. Grids with up to 65,535 samples use 16-bit indices and larger grids use 32-bit indices. A 129 × 129 grid takes 462,864 bytes on first upload. A replacement of the same dimensions reuses the indices. For small edits the core writes the changed rectangle and adjacent samples along each axis for the normals. It switches to one contiguous span of rows when the update covers the full width or more than eight rows. On a 129 × 129 grid, changing one interior sample writes five vertices (80 bytes) in three calls. Changing every row writes 266,256 bytes. Camera motion updates grid uniforms and the list of visible index ranges. The executor releases both buffers when a frame removes the grid, changes dimensions or falls back to CPU projection.
 
 The core groups indices into blocks of up to 8 × 8 cells. Each block includes its shared border samples in the elevation bounds. A camera change tests the eight corners of each bounding box against the near plane and four sides of the view before perspective division. A block is discarded only when all corners are outside the same plane. Consecutive visible ranges share a draw call. The indexed terrain is opaque even under translucent roads, so one pass writes depth and color. A transparent plane under a pitched view without elevations still uses a depth prepass.
 
@@ -138,7 +138,7 @@ In a Mercator viewport, each visible building layer retains one mesh per tile. A
 
 A batch that edits only roof directions can keep an exclusive footprint bucket. Splitting a shared layout still gives the new group a separate bucket. For a tile with only flat roofs, changing roof direction or rise leaves the building mesh intact. If a later edit adds a sloped roof, it uses the current direction and rise. Uncut flat roofs in a viewport share one elevation and color across all triangles.
 
-The renderer keeps a reference to the last rendered grid while a replacement is waiting. It compares the old and new minimum and maximum elevations under each footprint, using the rounded vertices for flat roofs with rounded corners. With unchanged building inputs it patches up to 32 affected groups per tile when at most half of the groups intersecting the tile move. Larger changes rebuild the tile to batch the uploads. Changes in the number of face, shadow or contact rows can also require a rebuild.
+The renderer keeps a reference to the last rendered grid while a replacement is waiting. With unchanged grid bounds and dimensions it skips footprints outside the changed samples and their adjacent cells. It clamps lookups to the grid edges, including for footprints beyond the grid. For the remaining footprints it compares the old and new minimum and maximum elevations, using the rounded vertices for flat roofs with rounded corners. With unchanged building inputs it patches up to 32 affected groups per tile when at most half of the groups intersecting the tile move. Larger changes rebuild the tile to batch the uploads. Changes in the number of face, shadow or contact rows can also require a rebuild.
 
 Each building has a range for its faces, one for its shadows and one for its ground AO. A buffered copy can have zero rows. If every range keeps its length, the renderer replaces only those ranges and reuses the style and pick arrays. A change of topology can repack the tile. More than 768 replacements in one buffer cause the renderer to fold them into a new contiguous buffer.
 
@@ -155,6 +155,14 @@ Run `node --test --test-name-pattern='scattered wall colors|wall AO survives|hei
 ### Cost of camera and scene changes
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts calls and bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
+
+#### Local elevation edits
+
+At `cb247010`, editing one interior sample on the 129 × 129 grid sent three whole rows (6,192 bytes). Sending only the five affected vertices takes 80 bytes. Including building updates and uniforms, the 1,024-building demo went from 20,400 bytes in six writes to 14,288 bytes in eight writes.
+
+In Chrome at 1024 × 1024, the median time to submit that edit fell from 1.0 to 0.8 ms. Queue completion went from 3.3 to 2.5–3.2 ms. A full landscape update still took 5.3 ms to submit. These are two runs in opposite orders with 10 warm-ups and 31 measured updates each, using `node measure-terrain.mjs --dense --queue` with and without `--local`.
+
+Comparing with `cb247010` using `compare-terrain.mjs` in camera, `--wall`, `--hill` and `--edits` modes with and without `--dense` gave identical results across 140 frames, 146,800,640 pixels and 143,360 ordered point queries.
 
 #### Tile edits with shader lighting
 
