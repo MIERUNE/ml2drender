@@ -1526,20 +1526,22 @@ fn place_circles(
     debug: bool,
 ) -> (Vec<[f64; 3]>, bool) {
     let scale = if pitch_with_map { correction / persp } else { persp };
-    let font_size = bucket.text_size.for_feature(ctx.transform.zoom, symbol.size) * scale;
+    let text_size = bucket.text_size.for_feature(ctx.transform.zoom, symbol.size);
+    let font_size = text_size * scale;
+    let radius = diameter * 0.5 * persp + padding;
     let Some(path) = super::projection::label_path(
         ctx,
         bucket,
         symbol,
         vertical,
         font_size,
+        radius * super::shaping::ONE_EM / (text_size * persp),
         translation,
         pitch_with_map,
         keep_upright,
     ) else {
         return (vec![], false);
     };
-    let radius = diameter * 0.5 * persp + padding;
     let (min, max) = ([-index.padding; 2], [index.screen_right, index.screen_bottom]);
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for p in &path {
