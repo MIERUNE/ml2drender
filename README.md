@@ -13,7 +13,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> ml2drender draws 2D layers on flat maps and zero-pitch globes. Terrain, camera pitch, fog and fill extrusions remain out of scope. Convert fill extrusions to fills to draw their footprints. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> ml2drender draws 2D layers on flat maps and zero-pitch globes. Flat Web Mercator views and tiles show `fill-extrusion` roofs from above, without walls. Reprojected views skip that layer. Terrain, camera pitch and fog remain out of scope. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 

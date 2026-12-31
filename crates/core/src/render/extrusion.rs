@@ -16,7 +16,8 @@ const MAX_PAD_PX: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 struct LightParams {
-    /// Unit direction pointing TOWARD the light in screen space (`x` right, `y` down, `z` up).
+    /// Position of the light in screen space (`x` right, `y` down, `z` up). Its length is the
+    /// radial coordinate of `light.position`, which scales direct light as in GL JS.
     dir: [f32; 3],
     /// Unit shadow travel direction in screen XY (away from light).
     shadow_xy: [f64; 2],
@@ -41,10 +42,12 @@ impl LightParams {
         let env = ctx.eval_environment(ctx.transform.zoom);
         let eval_prop = |k: Light| light.and_then(|l| l.evaluate(k, &env));
         let anchor_map = eval_prop(Light::Anchor).as_ref().and_then(Value::as_str) == Some("map");
-        let [azimuth_deg, polar_deg] = match eval_prop(Light::Position) {
-            Some(Value::NumberArray(p)) if p.len() == 3 => [p[1], p[2]],
-            Some(Value::Array(p)) if p.len() == 3 => [p[1].as_f64().unwrap_or(210.0), p[2].as_f64().unwrap_or(30.0)],
-            _ => [210.0, 30.0],
+        let [radius, azimuth_deg, polar_deg] = match eval_prop(Light::Position) {
+            Some(Value::NumberArray(p)) if p.len() == 3 => [p[0], p[1], p[2]],
+            Some(Value::Array(p)) if p.len() == 3 => {
+                [p[0].as_f64().unwrap_or(1.15), p[1].as_f64().unwrap_or(210.0), p[2].as_f64().unwrap_or(30.0)]
+            }
+            _ => [1.15, 210.0, 30.0],
         };
         let color = eval_prop(Light::Color).and_then(|v| rgb_of(&v)).unwrap_or([1.0, 1.0, 1.0]);
         let intensity = eval_prop(Light::Intensity).map_or(0.5, |v| num(&v).clamp(0.0, 1.0) as f32);
@@ -79,7 +82,7 @@ impl LightParams {
         // sunlight (occluded by directional shadow):
         //   factor[c] = (amb[c] * ao + dir[c] * (1 - shadow * shadow_intensity)) / (amb[c] + dir[c])
         // Avoids darkening sunlit direct light with AO or double-multiplying AO over shadows.
-        let direct_scalar = intensity * cp as f32;
+        let direct_scalar = intensity * (radius * cp).clamp(0.0, 1.0) as f32;
         let implicit_amb_i = 1.0 - intensity;
         let mut ground_amb_share = [0.0f32; 3];
         let mut ground_dir_share = [0.0f32; 3];
@@ -92,7 +95,7 @@ impl LightParams {
         }
 
         Self {
-            dir: [(sa * sp) as f32, (-ca * sp) as f32, cp as f32],
+            dir: [(radius * sa * sp) as f32, (-radius * ca * sp) as f32, (radius * cp) as f32],
             shadow_xy: [-sa, ca],
             tan_polar: polar.tan(),
             color,
@@ -111,7 +114,7 @@ impl LightParams {
         let luminance = 0.2126 * base[0] + 0.7152 * base[1] + 0.0722 * base[2];
         let peak = (1.0 - luminance + self.intensity).max(1.0);
         let low = 1.0 - self.intensity;
-        let ndotl = (n[0] * self.dir[0] + n[1] * self.dir[1] + n[2] * self.dir[2]).max(0.0);
+        let ndotl = (n[0] * self.dir[0] + n[1] * self.dir[1] + n[2] * self.dir[2]).clamp(0.0, 1.0);
         let facing = ndotl * (1.0 - shadow * self.shadow_intensity);
         let direct = (peak - low) * facing;
         let mut out = [0u8; 3];
@@ -2780,6 +2783,31 @@ mod tests {
         }
         features.reverse();
         assert!(img == render(&features), "roof or shadow changed with feature order");
+    }
+
+    #[test]
+    fn flat_roofs_match_gl_js_light_at_several_radii() {
+        // GL JS: (color + 0.03) * (1 - intensity + intensity * min(radius * cos(polar), 1)).
+        for (position, factor) in [(None, 0.99796), (Some(1.0), 0.93301), (Some(0.5), 0.71651), (Some(3.0), 1.0)] {
+            let mut style = json!({
+                "version": 8,
+                "sources": {"b": {"type": "geojson", "data": {
+                    "type": "FeatureCollection",
+                    "features": [rect_feature(-0.0004, -0.0005, 0.0004, 0.0005, json!({}))]
+                }}},
+                "layers": [{
+                    "id": "buildings", "type": "fill-extrusion", "source": "b",
+                    "paint": {"fill-extrusion-color": "#808080", "fill-extrusion-height": 40}
+                }]
+            });
+            if let Some(radius) = position {
+                style["light"] = json!({"position": [radius, 210, 30]});
+            }
+            let img = render_geojson(style, ortho_view([0.0, 0.0], 16.0, 64, 64));
+            let expected = ((128.0 / 255.0 + 0.03) * factor * 255.0_f64).round() as u8;
+            let i = (32 * 64 + 32) * 4;
+            assert_eq!(img[i..i + 4], [expected, expected, expected, 255], "{position:?}");
+        }
     }
 
     #[test]

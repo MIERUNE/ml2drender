@@ -454,7 +454,7 @@ final class RenderTests: XCTestCase {
         ]))
         let image = try await renderer.renderView(View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32))
         // The blue roof remains visible when an unknown layer follows it.
-        XCTAssertEqual(at(image, 32, 16), [10, 10, 255, 255])
+        XCTAssertEqual(at(image, 32, 16), [11, 11, 255, 255])
     }
 
     func testCustomMissing() async throws {
