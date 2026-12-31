@@ -549,6 +549,7 @@ fn record_codepoints<'a>(
     last_stack: &mut Option<(*const u8, usize, usize)>,
     stack: &'a str,
     text: &str,
+    ascii_only: bool,
     vertical_forms: bool,
 ) {
     if text.is_empty() {
@@ -571,7 +572,7 @@ fn record_codepoints<'a>(
         idx
     };
     let (_, ascii, extra) = &mut found[i];
-    if !vertical_forms && text.is_ascii() {
+    if ascii_only && !vertical_forms {
         for &b in text.as_bytes() {
             ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
         }
@@ -607,8 +608,9 @@ fn collect_codepoints(labels: &[SymbolFeature], check_vertical: bool, out: &mut 
                 if text.is_empty() {
                     continue;
                 }
-                let vertical_forms = check_vertical && unicode::allows_vertical_writing_mode(text);
-                record_codepoints(&mut found, &mut last_stack, font_stack, text, vertical_forms);
+                let ascii_only = text.is_ascii();
+                let vertical_forms = !ascii_only && check_vertical && unicode::allows_vertical_writing_mode(text);
+                record_codepoints(&mut found, &mut last_stack, font_stack, text, ascii_only, vertical_forms);
             }
             TextContent::Formatted(text) => {
                 // Vertical labels may swap punctuation for its vertical form.
@@ -616,7 +618,8 @@ fn collect_codepoints(labels: &[SymbolFeature], check_vertical: bool, out: &mut 
                     check_vertical && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
                 for s in text.sections.iter().filter(|s| s.image.is_none()) {
                     let stack = s.font_stack.as_deref().unwrap_or(font_stack);
-                    record_codepoints(&mut found, &mut last_stack, stack, &s.text, vertical_forms);
+                    let ascii_only = !vertical_forms && s.text.is_ascii();
+                    record_codepoints(&mut found, &mut last_stack, stack, &s.text, ascii_only, vertical_forms);
                 }
             }
         }

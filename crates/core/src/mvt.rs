@@ -170,22 +170,23 @@ struct LayerCommands {
 pub struct PackedGeometry {
     layer: Arc<LayerCommands>,
     kind: tinymvt::codec::GeometryType,
-    range: std::ops::Range<usize>,
-    slot: usize,
+    start: u32,
+    end: u32,
+    slot: u32,
 }
 
 impl PackedGeometry {
     pub fn raw(&self) -> tinymvt::codec::GeometryRef<'_> {
-        tinymvt::codec::GeometryRef::from_packed(self.kind, &self.layer.bytes[self.range.clone()])
+        tinymvt::codec::GeometryRef::from_packed(self.kind, &self.layer.bytes[self.start as usize..self.end as usize])
     }
 
     pub fn cached(&self) -> Option<&DecodedPaths> {
-        self.layer.cache.get().and_then(|cache| cache[self.slot].get())
+        self.layer.cache.get().and_then(|cache| cache[self.slot as usize].get())
     }
 
     fn cached_bounds(&self) -> Option<([i32; 2], [i32; 2])> {
         self.cached().map(|decoded| (decoded.min, decoded.max)).or_else(|| {
-            self.layer.bounds.get().and_then(|bounds| unpack_bounds(bounds[self.slot].load(Ordering::Relaxed)))
+            self.layer.bounds.get().and_then(|bounds| unpack_bounds(bounds[self.slot as usize].load(Ordering::Relaxed)))
         })
     }
 
@@ -193,13 +194,13 @@ impl PackedGeometry {
         if let Some(packed) = pack_bounds(min, max) {
             let bounds =
                 self.layer.bounds.get_or_init(|| (0..self.layer.slots).map(|_| AtomicU64::new(BOUNDS_UNSET)).collect());
-            bounds[self.slot].store(packed, Ordering::Relaxed);
+            bounds[self.slot as usize].store(packed, Ordering::Relaxed);
         }
     }
 
     fn decoded(&self) -> &DecodedPaths {
         let cache = self.layer.cache.get_or_init(|| (0..self.layer.slots).map(|_| OnceLock::new()).collect());
-        cache[self.slot].get_or_init(|| match self.raw().decode_compact() {
+        cache[self.slot as usize].get_or_init(|| match self.raw().decode_compact() {
             Ok(decoded) => DecodedPaths {
                 paths: FlatPaths { points: decoded.points, offsets: decoded.offsets, line_length: 0.0 },
                 min: decoded.min,
@@ -399,32 +400,103 @@ impl Geometry {
         }
     }
 
+    /// Decode and scale paths using reusable scratch buffers without populating the per-layer
+    /// `OnceLock<DecodedPaths>` cache for packed geometries. If `reject` returns `true` for the
+    /// scaled vertices, returns `None` before allocating the per-path vectors.
+    pub(crate) fn scaled_paths_unless(
+        &self,
+        scale: f64,
+        scratch_pts: &mut Vec<[f64; 2]>,
+        scratch_offsets: &mut Vec<u32>,
+        reject: Option<fn(&[[f64; 2]]) -> bool>,
+    ) -> Option<Vec<Vec<[f64; 2]>>> {
+        let int_scale = scale.trunc() == scale;
+        let scale_pt = |p: [i32; 2]| {
+            let q = [p[0] as f64 * scale, p[1] as f64 * scale];
+            if int_scale { q } else { q.map(f64::round) }
+        };
+        let from_flat = |paths: &FlatPaths, scratch: &mut Vec<[f64; 2]>| -> Option<Vec<Vec<[f64; 2]>>> {
+            if let Some(reject) = reject {
+                scratch.clear();
+                scratch.extend(paths.points.iter().map(|&p| scale_pt(p)));
+                if reject(scratch) {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(paths.iter().len());
+                if paths.offsets.is_empty() {
+                    if !scratch.is_empty() {
+                        out.push(scratch.clone());
+                    }
+                } else {
+                    for w in paths.offsets.windows(2) {
+                        out.push(scratch[w[0] as usize..w[1] as usize].to_vec());
+                    }
+                }
+                Some(out)
+            } else {
+                Some(paths.iter().map(|line| line.iter().map(|&p| scale_pt(p)).collect()).collect())
+            }
+        };
+        match self {
+            Self::Point(p) => {
+                let pt = scale_pt(*p);
+                if reject.is_some_and(|r| r(std::slice::from_ref(&pt))) {
+                    return None;
+                }
+                Some(vec![vec![pt]])
+            }
+            Self::Ready(paths) => from_flat(paths, scratch_pts),
+            Self::Packed(packed) => {
+                if let Some(decoded) = packed.cached() {
+                    return from_flat(&decoded.paths, scratch_pts);
+                }
+                scratch_pts.clear();
+                scratch_offsets.clear();
+                if packed.raw().append_paths_with_transform(scratch_pts, scratch_offsets, scale_pt).is_err() {
+                    scratch_pts.clear();
+                    scratch_offsets.clear();
+                }
+                if reject.is_some_and(|r| r(scratch_pts)) {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(scratch_offsets.len().saturating_sub(1));
+                for w in scratch_offsets.windows(2) {
+                    out.push(scratch_pts[w[0] as usize..w[1] as usize].to_vec());
+                }
+                Some(out)
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn to_vec(&self) -> Vec<Vec<[i32; 2]>> {
         self.iter().map(<[_]>::to_vec).collect()
     }
 }
 
-fn decode_layer(entry: tinymvt::codec::LayerEntry<'_>, keys: &PropertyKeys) -> Result<Layer, tinymvt::codec::Error> {
+fn decode_layer<'a>(
+    entry: tinymvt::codec::LayerEntry<'a>,
+    keys: &PropertyKeys,
+) -> Result<Layer, tinymvt::codec::Error> {
     use tinymvt::codec::{GeometryType as Kind, ValueRef as V};
     let mut tags = Vec::new();
-    enum Storage {
+    enum Storage<'a> {
         Point([i32; 2]),
-        Commands { range: std::ops::Range<usize>, slot: usize },
+        Commands { geometry: tinymvt::codec::GeometryRef<'a>, slot: u32 },
     }
-    let mut commands = Vec::new();
-    let mut packed_count = 0;
-    let mut row = |id, geometry: tinymvt::codec::GeometryRef<'_>, tags| {
+    let mut total_cmd_bytes = 0usize;
+    let mut packed_count = 0u32;
+    let mut row = |id, geometry: tinymvt::codec::GeometryRef<'a>, tags| {
+        let kind = geometry.kind();
         let storage = if let Some(point) = geometry.single_point() {
             Storage::Point(point)
         } else {
-            let start = commands.len();
-            commands.extend_from_slice(geometry.packed_commands());
+            total_cmd_bytes += geometry.packed_commands().len();
             let slot = packed_count;
-            packed_count += 1;
-            Storage::Commands { range: start..commands.len(), slot }
+            packed_count = packed_count.checked_add(1).ok_or(tinymvt::codec::Error::Geometry)?;
+            Storage::Commands { geometry, slot }
         };
-        Ok((id, geometry.kind(), tags, storage))
+        Ok((id, kind, tags, storage))
     };
     let layer = if let PropertyKeys::Known(keep) = keys {
         // Parse only values referenced by kept keys (matching GL JS lazy value decoding).
@@ -435,7 +507,7 @@ fn decode_layer(entry: tinymvt::codec::LayerEntry<'_>, keys: &PropertyKeys) -> R
             row,
         )?
     } else {
-        entry.decode_into(&mut tags, |f, range| row(f.id, f.geometry(), range))?
+        entry.decode_into(&mut tags, |f, range| row(f.id, f.into_geometry(), range))?
     };
     let keys = layer.keys.into_iter().map(Arc::from).collect();
     let values = layer
@@ -452,13 +524,25 @@ fn decode_layer(entry: tinymvt::codec::LayerEntry<'_>, keys: &PropertyKeys) -> R
         })
         .collect();
     let table = Arc::new(TagTable::from_tags(keys, values, tags));
-    let data = Arc::new(LayerCommands {
-        bytes: commands.into_boxed_slice(),
-        slots: packed_count,
-        cache: OnceLock::new(),
-        bounds: OnceLock::new(),
-    });
+    let data = if packed_count > 0 {
+        let _ = u32::try_from(total_cmd_bytes).map_err(|_| tinymvt::codec::Error::Geometry)?;
+        let mut commands = Vec::with_capacity(total_cmd_bytes);
+        for (_, _, _, storage) in &layer.features {
+            if let Storage::Commands { geometry, .. } = storage {
+                commands.extend_from_slice(geometry.packed_commands());
+            }
+        }
+        Some(Arc::new(LayerCommands {
+            bytes: commands.into_boxed_slice(),
+            slots: packed_count as usize,
+            cache: OnceLock::new(),
+            bounds: OnceLock::new(),
+        }))
+    } else {
+        None
+    };
     let mut features = Vec::with_capacity(layer.features.len());
+    let mut cmd_offset = 0u32;
     for (id, kind, tags, storage) in layer.features {
         let ty = match kind {
             Kind::Unknown => GeomType::Unknown,
@@ -474,8 +558,16 @@ fn decode_layer(entry: tinymvt::codec::LayerEntry<'_>, keys: &PropertyKeys) -> R
             properties: Properties::tags(table.clone(), start..end),
             geometry: match storage {
                 Storage::Point(p) => Geometry::Point(p),
-                Storage::Commands { range, slot } => {
-                    Geometry::Packed(PackedGeometry { kind, layer: data.clone(), range, slot })
+                Storage::Commands { geometry, slot } => {
+                    let cmd_start = cmd_offset;
+                    cmd_offset += geometry.packed_commands().len() as u32;
+                    Geometry::Packed(PackedGeometry {
+                        kind,
+                        layer: Arc::clone(data.as_ref().unwrap()),
+                        start: cmd_start,
+                        end: cmd_offset,
+                        slot,
+                    })
                 }
             },
         });
@@ -1444,5 +1536,75 @@ mod tests {
             crate::render::HostShape { geometry: pt, ty: GeomType::Point, scale: 2.0, tile: canonical }.store();
         assert!(matches!(stored_line.geometry, Geometry::Packed(ref p) if p.cached().is_none()));
         assert!(matches!(stored_pt.geometry, Geometry::Point([700, 800])));
+    }
+
+    #[test]
+    fn scaled_paths_unless_streams_packed_without_caching_and_matches_iter() {
+        let layer = Layer {
+            name: "mix".into(),
+            extent: 4096,
+            features: vec![
+                Feature {
+                    id: None,
+                    ty: GeomType::LineString,
+                    properties: Properties::default(),
+                    geometry: Geometry::from_paths(vec![vec![[10, 20], [30, 40]], vec![[50, 60], [70, 80]]]),
+                },
+                Feature {
+                    id: None,
+                    ty: GeomType::Polygon,
+                    properties: Properties::default(),
+                    geometry: Geometry::from_paths(vec![vec![[1, 1], [4, 1], [4, 4], [1, 4], [1, 1]]]),
+                },
+                Feature {
+                    id: None,
+                    ty: GeomType::Point,
+                    properties: Properties::default(),
+                    geometry: Geometry::from_paths(vec![vec![[5, 6]]]),
+                },
+            ],
+        };
+        let decoded = decode(&encode(&[layer]), |_| true).unwrap();
+        let mut pts = Vec::new();
+        let mut offsets = Vec::new();
+        for f in &decoded[0].features {
+            let got = f.geometry.scaled_paths_unless(2.0, &mut pts, &mut offsets, None).unwrap();
+            let was_uncached = matches!(&f.geometry, Geometry::Packed(p) if p.cached().is_none());
+            let expected: Vec<Vec<[f64; 2]>> = f
+                .geometry
+                .iter()
+                .map(|line| line.iter().map(|p| [p[0] as f64 * 2.0, p[1] as f64 * 2.0]).collect())
+                .collect();
+            assert_eq!(got, expected);
+            if matches!(f.geometry, Geometry::Packed(_)) {
+                assert!(was_uncached, "scaled_paths_unless must not populate LayerCommands::cache");
+            }
+            // Cached path produces identical output and respects rejection.
+            assert_eq!(f.geometry.scaled_paths_unless(2.0, &mut pts, &mut offsets, None).unwrap(), expected);
+            assert!(f.geometry.scaled_paths_unless(2.0, &mut pts, &mut offsets, Some(|_| true)).is_none());
+        }
+        // Pure-point layer skips allocating LayerCommands while keeping all points intact.
+        let pts_only = Layer {
+            name: "pts".into(),
+            extent: 4096,
+            features: vec![
+                Feature {
+                    id: Some(FeatureId::Mvt(1)),
+                    ty: GeomType::Point,
+                    properties: Properties::default(),
+                    geometry: Geometry::from_paths(vec![vec![[12, 34]]]),
+                },
+                Feature {
+                    id: Some(FeatureId::Mvt(2)),
+                    ty: GeomType::Point,
+                    properties: Properties::default(),
+                    geometry: Geometry::from_paths(vec![vec![[56, 78]]]),
+                },
+            ],
+        };
+        let decoded_pts = decode(&encode(&[pts_only]), |_| true).unwrap();
+        assert_eq!(decoded_pts[0].features.len(), 2);
+        assert!(matches!(decoded_pts[0].features[0].geometry, Geometry::Point([12, 34])));
+        assert!(matches!(decoded_pts[0].features[1].geometry, Geometry::Point([56, 78])));
     }
 }

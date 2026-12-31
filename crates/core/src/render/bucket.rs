@@ -575,6 +575,7 @@ impl TileFeatures<'_> {
             .filter(|[x, y]| (0.0..EXTENT).contains(x) && (0.0..EXTENT).contains(y))
     }
 
+    #[cfg(any(test, feature = "label-reports"))]
     pub(crate) fn scaled_geometry(&self, index: usize) -> Vec<Vec<[f64; 2]>> {
         let scale = EXTENT / self.layer.extent as f64;
         self.layer.features[index]
