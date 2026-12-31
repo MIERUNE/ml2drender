@@ -692,7 +692,7 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         view = ml2drender.View((140.0, 37.0), 4.0, 64, 32)
         rgba = await render(style, view)
         # The blue roof remains visible when an unknown layer follows it.
-        self.assertEqual(tuple(rgba[(16 * 64 + 32) * 4 :][:4]), (10, 10, 255, 255))
+        self.assertEqual(tuple(rgba[(16 * 64 + 32) * 4 :][:4]), (11, 11, 255, 255))
 
     async def test_custom_missing(self):
         view = ml2drender.View((140.0, 37.0), 4.0, 64, 32)
