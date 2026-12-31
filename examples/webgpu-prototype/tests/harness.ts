@@ -898,8 +898,9 @@ const tests = {
 
   async roofStyles() {
     // One block inside one tile. At z12 near the equator, 19.1 m is about a pixel.
+    // A square has a zero-length hip ridge, identical to a pyramid.
     const polygon = { type: 'Polygon', coordinates: [[toLngLat(90, 110), toLngLat(190, 110),
-      toLngLat(190, 210), toLngLat(90, 210), toLngLat(90, 110)]] };
+      toLngLat(190, 220), toLngLat(90, 220), toLngLat(90, 110)]] };
     const core = new Core(wasm, { version: 8,
       state: { darkness: { default: 0 }, sunPosition: { default: [1, 270, 45] },
         skyTint: { default: '#ffffff' }, ambient: { default: 0.5 }, direct: { default: 0.5 } },
@@ -1074,8 +1075,9 @@ const tests = {
       const cpu = core.render();
       const offset = (512 * 250 + 140) * 4;
       const cpuRoof = [...cpu.bytes.slice(offset, offset + 3)];
+      const cpuHits = [140, 385, 352, 410].map(x => cpu.hits.at(x + 0.5, 250.5));
       cpu.hits.free();
-      out.push({ stage, cpuRoof, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
+      out.push({ stage, cpuRoof, cpuHits, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
         hole: at(410, 250), seam: at(385, 256), outer: at(470, 250) });
     }
     executor.destroy();

@@ -168,13 +168,19 @@ impl Roof {
     /// Cut a triangle of the footprint into convex parts that are flat, or nearly flat on a curve.
     pub(super) fn facets(&self, triangle: [Point; 3], creases: &[[f64; 3]], emit: &mut impl FnMut(&[Point])) {
         let Some(radial) = &self.radial else { return split(&triangle, creases, emit) };
-        let c = radial.center;
-        for wedge in &radial.wedges {
+        radial.facets(triangle, self.shape, emit);
+    }
+}
+
+impl RadialFootprint {
+    pub(in crate::render) fn facets(&self, triangle: [Point; 3], shape: RoofShape, emit: &mut impl FnMut(&[Point])) {
+        let c = self.center;
+        for wedge in &self.wedges {
             // Zero on the two sides and positive between them.
             let through = |[x, y]: Point, s: f64| [-y * s, x * s, (y * c[0] - x * c[1]) * s];
             let sides = [through(wedge.e0, 1.), through(wedge.e1, -1.)];
             let mut lines = Vec::new();
-            if self.shape == RoofShape::Dome {
+            if shape == RoofShape::Dome {
                 let [x, y] = wedge.grad_t;
                 lines.extend((1..STRIPS).map(|i| {
                     let t = (std::f64::consts::FRAC_PI_2 * i as f64 / STRIPS as f64).sin();
@@ -379,6 +385,7 @@ pub(super) fn draw(
         let s = w / focal;
         [0, 1].map(|k| (p[k] - center[k]) * s + center[k])
     });
+    let mut clipped = Vec::new();
     let (mut screen, mut base_pts, mut top_pts, mut placed) = (Vec::new(), Vec::new(), Vec::new(), None);
 
     buildings.visit(|i, building| {
@@ -406,6 +413,7 @@ pub(super) fn draw(
             }
             screen.clear();
             screen.extend(footprint.points.iter().map(|&p| to_screen(p)));
+            let triangles = footprint.roof_triangles(&mut screen, to_screen, [true; 4], &mut clipped);
             // Without triangles, it leaves the map.
             if super::off_map(ctx, &screen) || t.is_projected() && building.is_area() && footprint.triangles.is_empty()
             {
@@ -443,7 +451,7 @@ pub(super) fn draw(
                 && building.is_area()
                 && let Some(hits) = &mut index
             {
-                for tri in footprint.triangles.as_chunks::<3>().0 {
+                for tri in triangles {
                     hits.building_face(tri.map(|i| {
                         let [x, y] = top_pts[i as usize];
                         [x, y, inv_top_clamped]
@@ -488,7 +496,7 @@ pub(super) fn draw(
                         });
                     }
                 };
-                for triangle in footprint.triangles.as_chunks::<3>().0 {
+                for triangle in triangles {
                     roof.facets(triangle.map(|i| screen[i as usize]), &creases, &mut facet);
                 }
             } else if top > near
@@ -534,7 +542,7 @@ pub(super) fn draw(
                     let opaque = canvas.colors.is_empty();
                     let no_cull = !canvas.target.cull;
                     let mut cache = StripCache::default();
-                    for triangle in footprint.triangles.as_chunks::<3>().0 {
+                    for triangle in triangles {
                         let Some(setup) = raster::Setup::new(clip, triangle.map(|i| top_pts[i as usize])) else {
                             continue;
                         };
@@ -600,7 +608,7 @@ pub(super) fn draw(
                         });
                     }
                 } else {
-                    for triangle in footprint.triangles.as_chunks::<3>().0 {
+                    for triangle in triangles {
                         let Some(setup) = raster::Setup::new(clip, triangle.map(|i| top_pts[i as usize])) else {
                             continue;
                         };
@@ -631,7 +639,17 @@ pub(super) fn draw(
                 let walls = if building.is_area() { len } else { len - 1 };
                 for i in 0..walls {
                     let j = (i + 1) % len;
-                    let (a, b) = (points[i], points[j]);
+                    let clipped_wall = ![ring[i], ring[j]].as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v));
+                    let (a, b) = if clipped_wall {
+                        let vertex = |[x, y]: Point| [x, y, 0.];
+                        let Some([a, b, _, _]) = crate::render::fill::clip_wall(vertex(ring[i]), vertex(ring[j]), 0.)
+                        else {
+                            continue;
+                        };
+                        (to_screen([a[0], a[1]]), to_screen([b[0], b[1]]))
+                    } else {
+                        (points[i], points[j])
+                    };
                     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
                     if dx == 0. && dy == 0. || on_boundary([ring[i], ring[j]]) {
                         continue;
@@ -835,8 +853,16 @@ pub(super) fn draw(
                         }
                     };
                     let Some(roof) = &roof else {
-                        let [ba, bb] = [ring_base[i], ring_base[j]];
-                        let [ta, tb] = [ring_top[i], ring_top[j]];
+                        let [ba, bb] = if clipped_wall {
+                            [a, b].map(|p| at_scale(p, s_bottom))
+                        } else {
+                            [ring_base[i], ring_base[j]]
+                        };
+                        let [ta, tb] = if clipped_wall {
+                            [a, b].map(|p| at_scale(p, s_top_clamped))
+                        } else {
+                            [ring_top[i], ring_top[j]]
+                        };
                         let quad = [
                             [ba[0], ba[1], inv_bottom, 0.],
                             [bb[0], bb[1], inv_bottom, 0.],

@@ -1,6 +1,7 @@
 //! Split footprint triangles along ridges and changes of pitch. Starting from
 //! the triangulated footprint preserves cutouts and concave boundaries.
 use super::{RoofShape, Vertex};
+use crate::render::extrusion::RadialFootprint;
 
 type Point = [f64; 2];
 
@@ -17,6 +18,7 @@ enum Profile {
 
 pub(super) struct Roof {
     profile: Profile,
+    radial: Option<RadialFootprint>,
     top: f64,
     rise: f64,
     axes: [Vertex; 2],
@@ -41,7 +43,7 @@ impl Roof {
         base: f64,
         meters: f64,
     ) -> Self {
-        let flat = || Self { profile: Profile::Flat, top, rise: 0., axes: [[0.; 3]; 2], cuts: vec![] };
+        let flat = || Self { radial: None, profile: Profile::Flat, top, rise: 0., axes: [[0.; 3]; 2], cuts: vec![] };
         if shape == RoofShape::Flat || height == Some(0.) || base >= top || ring.len() < 3 {
             return flat();
         }
@@ -70,6 +72,14 @@ impl Roof {
         }
         let rise =
             height.unwrap_or_else(|| RoofShape::default_rise(half[0].min(half[1]) * meters)).clamp(0., top - base);
+        // As in the CPU profile, hips run along the longer axis even
+        // when the style direction makes u longer than v.
+        if shape == RoofShape::Hipped && half[0] > half[1] {
+            axes.swap(0, 1);
+            half.swap(0, 1);
+        }
+        let radial =
+            matches!(shape, RoofShape::Dome | RoofShape::Pyramidal).then(|| RadialFootprint::from_ring(ring)).flatten();
         let mut cuts = Vec::new();
         let mut cut = |a: f64, b: f64, c: f64| {
             let mut line: Vertex = std::array::from_fn(|i| a * axes[0][i] + b * axes[1][i]);
@@ -90,7 +100,11 @@ impl Roof {
                 Profile::Gambrel
             }
             RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Pyramidal | RoofShape::Mansard => {
-                let aspect = if shape == RoofShape::Pyramidal { 1. } else { (half[1] / half[0]).clamp(1.2, 100.) };
+                let aspect = match shape {
+                    RoofShape::Pyramidal => 1.,
+                    RoofShape::Hipped => half[1] / half[0],
+                    _ => (half[1] / half[0]).clamp(1.2, 100.),
+                };
                 let end = if shape == RoofShape::HalfHipped { 0.5 } else { 0. };
                 let mansard = shape == RoofShape::Mansard;
                 cut(1., 0., 0.);
@@ -128,7 +142,7 @@ impl Roof {
             }
             RoofShape::Flat => return flat(),
         };
-        Self { profile, top, rise, axes, cuts }
+        Self { profile, radial, top, rise, axes, cuts }
     }
 
     fn uv(&self, p: Point) -> Point {
@@ -143,6 +157,12 @@ impl Roof {
     // by the normalized height to avoid division by zero at the eaves.
     pub(super) fn smooth_normal(&self, p: Point, units_per_meter: f64) -> Vertex {
         let [u, v] = self.uv(p);
+        if let Some((t, [gx, gy])) = self.radial.as_ref().and_then(|r| r.eval(p)) {
+            let slope = self.rise * units_per_meter * t;
+            let (x, y, z) = (slope * gx, slope * gy, (1. - t * t).max(0.).sqrt());
+            let len = (x * x + y * y + z * z).sqrt();
+            return [x / len, y / len, z / len];
+        }
         let (du, dv, z) = match self.profile {
             Profile::Round => (u, 0., (1. - u * u).sqrt()),
             Profile::Dome { rectangular: false } => (u, v, (1. - u * u - v * v).max(0.).sqrt()),
@@ -166,6 +186,10 @@ impl Roof {
 
     fn vertex(&self, p: Point) -> Vertex {
         let [u, v] = self.uv(p);
+        if let Some((t, _)) = self.radial.as_ref().and_then(|r| r.eval(p)) {
+            let h = if self.curved() { (1. - t * t).max(0.).sqrt() } else { 1. - t };
+            return [p[0], p[1], self.top - self.rise * (1. - h)];
+        }
         let broken = |r: f64| if r < 0.65 { 1. - 0.3 * r / 0.65 } else { 2. * (1. - r) };
         let h = match self.profile {
             Profile::Flat => 1.,
@@ -190,6 +214,14 @@ impl Roof {
     }
 
     pub(super) fn triangles(&self, tri: [Point; 3], mut emit: impl FnMut([Vertex; 3])) {
+        if let Some(radial) = &self.radial {
+            let shape = if self.curved() { RoofShape::Dome } else { RoofShape::Pyramidal };
+            return radial.facets(tri, shape, &mut |part| {
+                for pair in part[1..].windows(2) {
+                    emit([part[0], pair[0], pair[1]].map(|p| self.vertex(p)));
+                }
+            });
+        }
         self.split(&tri, &self.cuts, &mut emit)
     }
 
@@ -260,7 +292,8 @@ mod tests {
     fn curved_normals_follow_the_surface_in_metric_space() {
         for shape in ["round", "dome"] {
             let roof = Roof::new(RoofShape::parse(Some(shape)), &RING, Some(37.), Some(2.), 15., 0., 0.25);
-            for p in [[0., 0.], [-1., 2.], [0.9, -1.3]] {
+            // Sample inside wedges, away from the non-differentiable diagonal.
+            for p in [[0., 0.], [-1., 1.8], [0.9, -1.3]] {
                 let n = roof.smooth_normal(p, 4.);
                 assert!((n.iter().map(|x| x * x).sum::<f64>() - 1.).abs() < 1e-12);
                 assert!(n[2] > 0.);
@@ -333,6 +366,19 @@ mod tests {
             }
             assert!((area - 32.).abs() < 1e-8, "{shape}: {area}");
             assert!((peak - 15.).abs() < 1e-8, "{shape}: {peak}");
+        }
+    }
+
+    #[test]
+    fn hips_and_radial_roofs_follow_the_footprint() {
+        let hip = Roof::new(RoofShape::Hipped, &RING, Some(0.), Some(4.), 10., 0., 1.);
+        assert_eq!(hip.vertex([0., 2.])[2], 10.);
+        assert_eq!(hip.vertex([0., 3.])[2], 8.);
+        let triangle = [[-3., -1.], [3., -1.], [0., 2.]];
+        for shape in [RoofShape::Dome, RoofShape::Pyramidal] {
+            let roof = Roof::new(shape, &triangle, None, Some(4.), 10., 0., 1.);
+            assert_eq!(roof.vertex([0., 0.])[2], 10.);
+            assert_eq!(roof.vertex([1.5, 0.5])[2], 6.);
         }
     }
 

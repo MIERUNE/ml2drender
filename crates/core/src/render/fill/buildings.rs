@@ -88,6 +88,104 @@ pub(in crate::render) struct Footprint<'a> {
     pub(in crate::render) triangles: &'a [u32],
 }
 
+// Clip one triangle in tile x/y and metres above ground, before projection. Only the original ring edges become walls, never the cut edges.
+pub(in crate::render) fn clip_roof(points: &[[f64; 3]; 3], sides: [bool; 4], mut emit: impl FnMut([[f64; 3]; 3])) {
+    let mut a = [[0.; 3]; 8];
+    let mut b = a;
+    a[..3].copy_from_slice(points);
+    let mut n = 3;
+    let boundaries = [(0, 0., 1.), (0, EXTENT, -1.), (1, 0., 1.), (1, EXTENT, -1.)];
+    for ((axis, edge, sign), cut) in boundaries.into_iter().zip(sides) {
+        if !cut {
+            continue;
+        }
+        if n < 3 {
+            return;
+        }
+        let mut prev = a[n - 1];
+        let mut out = 0;
+        for &p in &a[..n] {
+            let inside = (p[axis] - edge) * sign >= 0.;
+            if inside != ((prev[axis] - edge) * sign >= 0.) {
+                let t = (edge - prev[axis]) / (p[axis] - prev[axis]);
+                b[out] = std::array::from_fn(|i| prev[i] + (p[i] - prev[i]) * t);
+                b[out][axis] = edge;
+                out += 1;
+            }
+            if inside {
+                b[out] = p;
+                out += 1;
+            }
+            prev = p;
+        }
+        n = out;
+        std::mem::swap(&mut a, &mut b);
+    }
+    for i in 2..n {
+        emit([a[0], a[i - 1], a[i]]);
+    }
+}
+
+// Clip a vertical wall segment `c -> d` against the tile's `[0, EXTENT]` square.
+// Because the walls are vertical, the clip parameter depends only on `(x, y)` and
+// always yields at most one quad.
+pub(in crate::render) fn clip_wall(c: [f64; 3], d: [f64; 3], foot: f64) -> Option<[[f64; 3]; 4]> {
+    let (mut t0, mut t1) = (0_f64, 1_f64);
+    for axis in 0..2 {
+        let delta = d[axis] - c[axis];
+        if delta == 0. {
+            if c[axis] < 0. || c[axis] > EXTENT {
+                return None;
+            }
+        } else {
+            let (lo, hi) = if delta > 0. {
+                ((0. - c[axis]) / delta, (EXTENT - c[axis]) / delta)
+            } else {
+                ((EXTENT - c[axis]) / delta, (0. - c[axis]) / delta)
+            };
+            t0 = t0.max(lo);
+            t1 = t1.min(hi);
+            if t0 >= t1 {
+                return None;
+            }
+        }
+    }
+    let at = |t: f64| std::array::from_fn(|i| c[i] + (d[i] - c[i]) * t);
+    let c = if t0 == 0. { c } else { at(t0) };
+    let d = if t1 == 1. { d } else { at(t1) };
+    Some([[c[0], c[1], foot], [d[0], d[1], foot], c, d])
+}
+
+impl Footprint<'_> {
+    /// Keep the complete buffered ring for the roof profile and for real
+    /// wall edges. Only triangles owned by this tile may cover the map.
+    pub(in crate::render) fn roof_triangles<'a>(
+        &'a self,
+        screen: &mut Vec<[f64; 2]>,
+        project: &impl Fn([f64; 2]) -> [f64; 2],
+        sides: [bool; 4],
+        scratch: &'a mut Vec<[u32; 3]>,
+    ) -> &'a [[u32; 3]] {
+        let triangles = self.triangles.as_chunks::<3>().0;
+        if !sides.contains(&true) || self.points.as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v)) {
+            return triangles;
+        }
+        scratch.clear();
+        for tri in triangles {
+            let points = tri.map(|i| {
+                let [x, y] = self.points[i as usize];
+                [x, y, 0.]
+            });
+            clip_roof(&points, sides, |part| {
+                let first = screen.len() as u32;
+                screen.extend(part.map(|[x, y, _]| project([x, y])));
+                scratch.push([first, first + 1, first + 2]);
+            });
+        }
+        scratch
+    }
+}
+
 impl Building<'_> {
     /// Whether it has a roof. Lines only have walls.
     pub(in crate::render) fn is_area(&self) -> bool {

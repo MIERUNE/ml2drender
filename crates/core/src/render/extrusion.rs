@@ -207,7 +207,7 @@ struct RadialWedge {
 }
 
 #[derive(Clone)]
-struct RadialFootprint {
+pub(super) struct RadialFootprint {
     center: [f64; 2],
     wedges: Vec<RadialWedge>,
 }
@@ -215,7 +215,7 @@ struct RadialFootprint {
 impl RadialFootprint {
     /// Build a radial decomposition around the area-weighted centroid of `outer` if every edge
     /// faces strictly outward from the centroid (i.e. star-shaped with respect to the centroid).
-    fn from_ring(outer: &[[f64; 2]]) -> Option<Self> {
+    pub(super) fn from_ring(outer: &[[f64; 2]]) -> Option<Self> {
         let mut m = outer.len();
         if m >= 2 && (outer[0][0] - outer[m - 1][0]).abs() < 1e-9 && (outer[0][1] - outer[m - 1][1]).abs() < 1e-9 {
             m -= 1;
@@ -266,7 +266,7 @@ impl RadialFootprint {
 
     /// Return `(t, grad_t)` for point `p` inside the star-shaped footprint.
     #[inline]
-    fn eval(&self, p: [f64; 2]) -> Option<(f64, [f64; 2])> {
+    pub(super) fn eval(&self, p: [f64; 2]) -> Option<(f64, [f64; 2])> {
         let rx = p[0] - self.center[0];
         let ry = p[1] - self.center[1];
         for w in &self.wedges {
@@ -542,6 +542,10 @@ fn repeated(tiles: &[TileFeatures], i: usize, outer: &[[f64; 2]]) -> bool {
     if dx == 0 && dy == 0 {
         return false;
     }
+    has_neighbor(tiles, i, [dx, dy])
+}
+
+fn has_neighbor(tiles: &[TileFeatures], i: usize, [dx, dy]: [i64; 2]) -> bool {
     let place = |tile: &super::RenderTile| {
         let id = tile.canonical;
         (id.z, i64::from(id.x) + (i64::from(tile.wrap) << id.z), i64::from(id.y))
@@ -649,16 +653,20 @@ fn visit_roofs(
     mut visit: impl FnMut(FeatureShape, &[[f64; 2]], &[[u32; 3]]),
 ) {
     let mut screen = Vec::new();
+    let mut clipped = Vec::new();
     let mut placed = None;
     buildings.visit(|i, building| {
         if !building.is_area() {
             return;
         }
         let tile = &tiles[i].tile;
-        if placed.as_ref().is_none_or(|&(of, _)| of != i) {
-            placed = Some((i, tile_to_screen(layer, ctx, tile)));
+        if placed.as_ref().is_none_or(|&(of, _, _)| of != i) {
+            // Keep the outer buffer when no neighboring tile supplies the
+            // shadow casters just beyond the view.
+            let sides = [[-1, 0], [1, 0], [0, -1], [0, 1]].map(|d| has_neighbor(tiles, i, d));
+            placed = Some((i, tile_to_screen(layer, ctx, tile), sides));
         }
-        let Some((_, to_screen)) = &placed else { return };
+        let Some((_, to_screen, sides)) = &placed else { return };
         let (height, base) = (building.height as f32, building.base as f32);
         for footprint in building.footprints() {
             if footprint.triangles.is_empty() || repeated(tiles, i, &footprint.points[..footprint.ring_lens[0]]) {
@@ -683,7 +691,16 @@ fn visit_roofs(
             }
             let (frame, eaves, radial) =
                 Raised::new(building, ctx, tile, footprint.points[0]).over(outer, ctx.transform.bearing_deg, m_per_px);
-            let triangles = footprint.triangles.as_chunks::<3>().0;
+            // Flat tile roofs can extend out of view to supply shadow and AO
+            // samples. A pitched copy has its own slopes, so cut it at the seam.
+            let triangles = if height > eaves || index.is_some() {
+                footprint.roof_triangles(&mut screen, to_screen, *sides, &mut clipped)
+            } else {
+                footprint.triangles.as_chunks::<3>().0
+            };
+            if (height > eaves && triangles.is_empty()) || off_map(ctx, &screen) {
+                continue;
+            }
             if let Some(hits) = &mut index {
                 let roof = (height > eaves).then(|| {
                     std::sync::Arc::new(TileRoof(perspective::Roof {
@@ -705,6 +722,7 @@ fn visit_roofs(
                     );
                 }
             }
+            let triangles = if height > eaves { triangles } else { footprint.triangles.as_chunks::<3>().0 };
             visit(
                 FeatureShape {
                     faces: 0..0,
@@ -6245,6 +6263,30 @@ mod tests {
             let kept = r.render().unwrap();
             assert_eq!(kept, render_geojson(style(60.0), v));
             assert_ne!(kept, render_geojson(style(60.0), View { tiled: true, ..v }));
+        }
+    }
+
+    #[test]
+    fn a_query_inside_one_tile_excludes_the_other_tiles_buffer() {
+        let building = rect_feature(-0.0003, 0.0018, 0.0003, 0.0022, json!({"h":30,"c":"#f00"}));
+        for shape in ["flat", "gabled"] {
+            let mut style = blocks(vec![building.clone()], json!({}));
+            style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape":shape});
+            for tiled in [false, true] {
+                let view = View { tiled, ..camera_view([0., 0.002], 0.) };
+                let mut r = Renderer::new(&style.to_string(), view).unwrap();
+                r.enable_feature_queries();
+                assert!(r.needs().is_empty());
+                let pixels = r.render().unwrap();
+                assert_eq!(pixels, render_geojson(style.clone(), view));
+                let index = r.take_feature_index().unwrap();
+                for x in [110., 140.] {
+                    let q = json!({"bounds":[x,125.,x+5.,130.]});
+                    let hits: Vec<serde_json::Value> =
+                        serde_json::from_str(&index.query_json(&q.to_string()).unwrap()).unwrap();
+                    assert_eq!(hits.len(), 1, "{tiled} {shape} {x} {hits:?}");
+                }
+            }
         }
     }
 
