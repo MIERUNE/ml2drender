@@ -20,7 +20,7 @@ fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
     assert_eq!(out.writes[3]["start"], 40);
     assert_eq!(out.writes[4]["start"], 72);
 
-    let frame = out.finish(b"{}");
+    let frame = out.finish("{}").to_bytes();
     assert_eq!(&frame[..8], b"\x04\0\0\0{}  ");
     let expected: Vec<_> = (0_u32..=9).chain(1..=8).chain([10]).flat_map(u32::to_le_bytes).collect();
     assert_eq!(frame[8..], expected);
@@ -40,7 +40,8 @@ struct Gpu {
 type Triangle = ([Vec<u32>; 3], Vec<u8>);
 
 impl Gpu {
-    fn apply(&mut self, frame: &[u8]) {
+    fn apply(&mut self, frame: &GpuFrame) {
+        let frame = &frame.to_bytes();
         let n = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
         let header: J = serde_json::from_slice(&frame[4..4 + n]).unwrap();
         let payload = &frame[4 + n..];

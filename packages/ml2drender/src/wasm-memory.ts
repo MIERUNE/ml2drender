@@ -71,6 +71,24 @@ export function withOutput<T>(w: MemoryExports, read: (view: Uint8Array<ArrayBuf
   }
 }
 
+/** Join the pieces of a WebGPU frame, which the output lists as addresses and lengths. Joining them here
+ * instead of in Wasm keeps the copy out of a memory that never shrinks. */
+export function gpuFrameOutput(w: MemoryExports): Uint8Array<ArrayBuffer> {
+  return withOutput(w, list => {
+    const words = new DataView(list.buffer, list.byteOffset, list.byteLength);
+    let size = 0;
+    for (let at = 4; at < list.byteLength; at += 8) size += words.getUint32(at, true);
+    const frame = new Uint8Array(size);
+    let end = 0;
+    for (let at = 0; at < list.byteLength; at += 8) {
+      const piece = new Uint8Array(w.memory.buffer, words.getUint32(at, true), words.getUint32(at + 4, true));
+      frame.set(piece, end);
+      end += piece.length;
+    }
+    return frame;
+  });
+}
+
 export function outputText(w: MemoryExports): string {
   return withOutput(w, bytes => decoder.decode(bytes));
 }

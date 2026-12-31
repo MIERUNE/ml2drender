@@ -852,21 +852,14 @@ export class Executor {
    * be prepared, the old picture stays without hits, and the host must show another, such as one
    * from the CPU.
    */
-  change(core: { gpuFrame(): Frame; withGpuFrame?<T>(run: (frame: Frame) => T): T }, edit: () => void) {
+  change(core: { gpuFrame(): Frame }, edit: () => void) {
     for (const { hits } of this.#pending) hits?.free();
     this.#shown?.hits?.free();
     try {
       edit();
     } finally {
-      if (core.withGpuFrame) {
-        core.withGpuFrame(frame => {
-          this.prepare(frame);
-          this.present();
-        });
-      } else {
-        this.prepare(core.gpuFrame());
-        this.present();
-      }
+      this.prepare(core.gpuFrame());
+      this.present();
     }
   }
 
