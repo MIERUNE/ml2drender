@@ -13,7 +13,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> The CPU renderer draws 2D layers on flat maps and zero-pitch globes. Flat Web Mercator views and tiles show `fill-extrusion` roofs from above, without walls. Reprojected views skip that layer. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds camera pitch, terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> The CPU renderer draws 2D layers on flat maps and zero-pitch globes. Flat Web Mercator views show `fill-extrusion` buildings in perspective, like MapLibre GL JS. Tiles show their roofs from straight above, so that neighbors join. Reprojected views skip that layer. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds camera pitch, terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
