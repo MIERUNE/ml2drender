@@ -30,6 +30,8 @@ fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
 #[derive(Default)]
 struct Gpu {
     meshes: BTreeMap<u64, BTreeMap<String, Vec<u8>>>,
+    index16: BTreeSet<u64>,
+    modes: BTreeMap<u64, Vec<u32>>,
     header: J,
     written: usize,
 }
@@ -89,12 +91,24 @@ impl Gpu {
                 assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), mesh).is_none());
                 continue;
             }
+            let id = c["mesh"].as_u64().unwrap();
             let mut mesh = BTreeMap::from(["vertex", "index"].map(|k| (k.to_string(), bytes(&c[k]))));
+            let modes: Vec<u32> = c
+                .get("modes")
+                .and_then(J::as_array)
+                .map(|a| a.iter().map(|m| m.as_u64().unwrap() as u32).collect())
+                .unwrap_or_else(|| vec![0; c["shades"].as_array().unwrap().len()]);
             for (k, size) in c["shades"].as_array().unwrap().iter().enumerate() {
-                mesh.insert(CLASS[k].into(), bytes(&c["class"]));
+                if modes[k] == CLASS_INDEXED {
+                    mesh.insert(CLASS[k].into(), bytes(&c["class"]));
+                }
                 mesh.insert(SHADE[k].into(), bytes(size));
             }
-            assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), mesh).is_none());
+            if c.get("index16").and_then(J::as_bool).unwrap_or(false) {
+                self.index16.insert(id);
+            }
+            self.modes.insert(id, modes);
+            assert!(self.meshes.insert(id, mesh).is_none());
         }
         for g in header["grows"].as_array().unwrap() {
             let mesh = self.meshes.get_mut(&g["mesh"].as_u64().unwrap()).unwrap();
@@ -105,9 +119,21 @@ impl Gpu {
             }
         }
         for r in header["resizes"].as_array().unwrap() {
-            let mesh = self.meshes.get_mut(&r["mesh"].as_u64().unwrap()).unwrap();
-            let buffer = SHADE[r["channel"].as_u64().unwrap() as usize];
-            *mesh.get_mut(buffer).unwrap() = vec![0; r["size"].as_u64().unwrap() as usize];
+            let id = r["mesh"].as_u64().unwrap();
+            let k = r["channel"].as_u64().unwrap() as usize;
+            let mesh = self.meshes.get_mut(&id).unwrap();
+            if let Some(size) = r.get("size").and_then(J::as_u64) {
+                *mesh.get_mut(SHADE[k]).unwrap() = vec![0; size as usize];
+            }
+            if let Some(mode) = r.get("classMode").and_then(J::as_u64) {
+                let mode = mode as u32;
+                self.modes.get_mut(&id).unwrap()[k] = mode;
+                if mode == CLASS_INDEXED {
+                    mesh.insert(CLASS[k].into(), vec![0; r["classSize"].as_u64().unwrap() as usize]);
+                } else {
+                    mesh.remove(CLASS[k]);
+                }
+            }
         }
         for w in header["writes"].as_array().unwrap() {
             let [offset, start, length] = ["offset", "start", "length"].map(|k| w[k].as_u64().unwrap() as usize);
@@ -116,7 +142,10 @@ impl Gpu {
                 .copy_from_slice(&payload[start..start + length]);
         }
         for id in header["drops"].as_array().unwrap() {
-            self.meshes.remove(&id.as_u64().unwrap()).unwrap();
+            let id = id.as_u64().unwrap();
+            self.meshes.remove(&id).unwrap();
+            self.index16.remove(&id);
+            self.modes.remove(&id);
         }
         self.written = payload.len();
         self.header = header;
@@ -155,7 +184,23 @@ impl Gpu {
             if d["kind"] == "background" {
                 return (d["clip"].clone(), at(d), vec![]);
             }
-            let mesh = &self.meshes[&d["mesh"].as_u64().unwrap()];
+            let mesh_id = d["mesh"].as_u64().unwrap();
+            let mesh = &self.meshes[&mesh_id];
+            let is_index16 = self.index16.contains(&mesh_id);
+            let read_index = |buf: &[u8], i: usize| -> usize {
+                if is_index16 {
+                    u16::from_le_bytes(buf[i * 2..i * 2 + 2].try_into().unwrap()) as usize
+                } else {
+                    u32::from_le_bytes(word(buf, i)) as usize
+                }
+            };
+            let class_idx = |k: usize, slot: usize| -> usize {
+                match self.modes.get(&mesh_id).and_then(|m| m.get(k).copied()).unwrap_or(CLASS_INDEXED) {
+                    CLASS_SHARED => 0,
+                    CLASS_DIRECT => slot,
+                    _ => u32::from_le_bytes(word(&mesh[CLASS[k]], slot)) as usize,
+                }
+            };
             let (stride, channels) = match d["kind"].as_str().unwrap() {
                 "heatmap" => {
                     return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
@@ -163,17 +208,15 @@ impl Gpu {
                 "line" => (4, 2),
                 "dash" | "linePattern" => (6, 3),
                 "gradient" => (8, 3),
-                "fillPattern" => (3, if mesh.contains_key(CLASS[2]) { 3 } else { 2 }),
+                "fillPattern" => (3, if mesh.contains_key(SHADE[2]) { 3 } else { 2 }),
                 _ => (3, 1),
             };
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
             if !d["grid"].is_null() {
-                let visible = pieces.iter().flat_map(|&[first, count]| {
-                    mesh["index"][first * 4..(first + count) * 4].as_chunks::<12>().0.iter()
-                });
+                let visible = pieces.iter().flat_map(|&[first, count]| (first / 3)..(first + count) / 3);
                 let triangles = visible.map(|tri| {
                     let points = [0, 1, 2].map(|k| {
-                        let i = u32::from_le_bytes(word(tri, k)) as usize;
+                        let i = read_index(&mesh["index"], tri * 3 + k);
                         [0, 1, 2, 3].map(|j| u32::from_le_bytes(word(&mesh["vertex"], 4 * i + j))).to_vec()
                     });
                     (points, Vec::new())
@@ -197,10 +240,10 @@ impl Gpu {
                     let [x, y, flags] = [0, 1, 2].map(|i| u32::from_le_bytes(word(&mesh["vertex"], v * 3 + i)));
                     let shade = |k: usize| {
                         let slot = (flags & 0x3fff_ffff) as usize;
-                        let class = u32::from_le_bytes(word(&mesh[CLASS[k]], slot)) as usize;
+                        let class = class_idx(k, slot);
                         mesh[SHADE[k]][class * 16..][..16].iter().copied()
                     };
-                    let shades = (0..3).filter(|k| mesh.contains_key(CLASS[*k])).flat_map(shade).collect();
+                    let shades = (0..3).filter(|k| mesh.contains_key(SHADE[*k])).flat_map(shade).collect();
                     (flags >> 31 == 1).then(|| ([vec![x, y], vec![], vec![]], shades))
                 });
                 return (d["clip"].clone(), at(d), circles.collect());
@@ -230,7 +273,7 @@ impl Gpu {
             let [vertex, index] = ["vertex", "index"].map(|k| &mesh[k]);
             if d["kind"] == "outline" || d["kind"] == "outlinePattern" {
                 // The interior has shown the images.
-                let k = usize::from(mesh.contains_key(CLASS[1 + usize::from(d["kind"] == "outlinePattern")]));
+                let k = usize::from(mesh.contains_key(SHADE[1 + usize::from(d["kind"] == "outlinePattern")]));
                 let read = |v: usize| [0, 1, 2].map(|i| u32::from_le_bytes(word(vertex, v * 3 + i)));
                 let edges = pieces.iter().flat_map(|&[first, count]| first..first + count);
                 let edges = edges.map(|v| (v, read(v))).filter(|(_, [.., flags])| flags >> 31 == 1);
@@ -238,14 +281,14 @@ impl Gpu {
                     let [xx, yy, next] = read(v + 1);
                     assert_eq!(next & 0x3fff_ffff, flags & 0x3fff_ffff, "an edge stays within its slot");
                     let slot = (flags & 0x3fff_ffff) as usize;
-                    let class = u32::from_le_bytes(word(&mesh[CLASS[k]], slot)) as usize;
+                    let class = class_idx(k, slot);
                     ([vec![x, y], vec![xx, yy], vec![]], mesh[SHADE[k]][class * 16..][..16].to_vec())
                 });
                 return (d["clip"].clone(), json!([d["toScreen"], d["mark"]]), edges.collect());
             }
             let triangles = pieces.iter().flat_map(|&[first, count]| (first / 3)..(first + count) / 3);
             let corner = |i: usize| {
-                let v = u32::from_le_bytes(word(index, i)) as usize * stride;
+                let v = read_index(index, i) * stride;
                 let mut words: Vec<u32> = (v..v + stride).map(|i| u32::from_le_bytes(word(vertex, i))).collect();
                 let slot = words[stride - 1] & 0x3fff_ffff;
                 words[stride - 1] &= !0x3fff_ffff;
@@ -256,7 +299,7 @@ impl Gpu {
                 assert!(c.iter().all(|(_, slot)| *slot == c[0].1), "a triangle stays within its slot");
                 (c[0].0 != c[1].0 || c[1].0 != c[2].0).then(|| {
                     let shade = |k: usize| {
-                        let class = u32::from_le_bytes(word(&mesh[CLASS[k]], c[0].1)) as usize;
+                        let class = class_idx(k, c[0].1);
                         let shade = &mesh[SHADE[k]][class * 16..][..16];
                         let own = floats(shade);
                         let place = match d["kind"].as_str().unwrap() {
@@ -569,13 +612,13 @@ fn colors_are_evaluated_again_only_when_their_inputs_change() {
     scene.set_view(View { zoom: 12.25, ..view() });
     assert_eq!(scene.show(), 3 * 16, "the opacity depends on the zoom");
     scene.set_paint("fill-color", json!(["interpolate", ["linear"], ["get", "key"], 0, "#f00", 400, "#00f"]));
-    // Each parcel has its own color, and then a class again. Some indices stay the same.
-    assert_eq!(scene.show(), 400 * 16 + 397 * 4);
+    // Direct mode needs no class buffer upload.
+    assert_eq!(scene.show(), 400 * 16);
     scene.set_paint("fill-color", json!(["step", ["get", "key"], "#f00", 200, "#00f"]));
-    assert_eq!(scene.show(), 3 * 16 + 399 * 4);
+    assert_eq!(scene.show(), 3 * 16 + 400 * 4);
     scene.set_paint("fill-color", json!("#123"));
     scene.set_paint("fill-opacity", json!(0.5));
-    assert_eq!(scene.show(), 16 + 200 * 4, "one color and one class for all");
+    assert_eq!(scene.show(), 16, "shared mode drops the class buffer and uploads one color");
     scene.set_paint("fill-opacity", json!(0.6));
     assert_eq!(scene.show(), 16);
     assert_eq!(scene.show(), 0);
@@ -699,12 +742,11 @@ fn the_color_and_the_width_of_a_line_change_apart() {
     assert_written(&mut scene, [("shade0", 16)]);
     let by_key = |far: u32| json!(["interpolate", ["linear"], ["get", "key"], 0, 1, 400, far]);
     scene.set_paint("line-width", by_key(9));
-    assert_written(&mut scene, [("class1", 399 * 4), ("shade1", 400 * 16)]);
+    assert_written(&mut scene, [("shade1", 400 * 16)]);
     scene.set_paint("line-opacity", json!(0.7));
     assert_written(&mut scene, [("shade0", 2 * 16)]);
     scene.set_paint("line-color", by_key_color());
-    // The second line keeps its index.
-    assert_written(&mut scene, [("class0", 398 * 4), ("shade0", 400 * 16)]);
+    assert_written(&mut scene, [("shade0", 400 * 16)]);
     // The plan of the colors outlives an edit of the widths.
     let plan = |scene: &Scene, k: usize| {
         let layer = scene.r.style.layers.iter().find(|l| l.id() == "lines").unwrap();
@@ -2050,6 +2092,87 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![15.; 129 * 129]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+}
+
+#[test]
+fn compact_buffers_use_index16_elide_class_buffers_and_switch_modes() {
+    // Static vector tile: exact vertex/index sizing (no +1024 padding), uint16 indices,
+    // and elided class0 buffer for constant color.
+    let vec_style = json!({
+        "version": 8,
+        "sources": {"v": {"type": "vector", "tiles": ["https://example.test/{z}/{x}/{y}.pbf"], "minzoom": 0, "maxzoom": 14}},
+        "layers": [{
+            "id": "f", "type": "fill", "source": "v", "source-layer": "l",
+            "paint": {"fill-color": "#336699", "fill-antialias": false}
+        }]
+    })
+    .to_string();
+    let mut vr = Renderer::new(&vec_style, View::tile(0, 0, 0, 256)).unwrap();
+    let ring = vec![[100, 100], [500, 100], [500, 500], [100, 500], [100, 100]];
+    let tile = crate::mvt::encode(&[crate::mvt::Layer {
+        name: "l".into(),
+        extent: 4096,
+        features: vec![crate::mvt::Feature {
+            id: Some(crate::mvt::FeatureId::Mvt(1)),
+            ty: crate::mvt::GeomType::Polygon,
+            geometry: crate::mvt::Geometry::from_paths(vec![ring]),
+            properties: crate::expression::Properties::default(),
+        }],
+    }]);
+    for need in vr.needs() {
+        vr.provide(&need.url, Some(&tile));
+    }
+    let mut vgpu = Gpu::default();
+    vgpu.apply(&vr.gpu_frame().unwrap());
+    let create = &vgpu.header["creates"][0];
+    assert_eq!(create["index16"], true);
+    // Single quad: 5 vertices * 12 B = 60 B (no +1024 padding), 6 u16 indices = 12 B.
+    assert_eq!(create["vertex"], 60);
+    assert_eq!(create["index"], 12);
+    assert_eq!(create["modes"], json!([CLASS_SHARED]));
+    assert!(vgpu.header["writes"].as_array().unwrap().iter().all(|w| w["buffer"] != "class0"));
+
+    // Dynamic paint mode transitions on an editable GeoJSON tile without rebuilding the mesh:
+    // Classes -> Direct -> Shared -> Classes.
+    let features: Vec<J> = (0..10).map(|i| regular(i, place(i), 0.003, 4)).collect();
+    let initial = json!(["match", ["get", "kind"], 0, "#f00", 1, "#0f0", "#00f"]);
+    let layer = json!({"id":"f","type":"fill","source":"s","paint":{"fill-antialias":false,"fill-color":initial}});
+    let mut r = Renderer::new(&document(&features, &[layer]), view()).unwrap();
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let id = gpu.header["creates"][0]["mesh"].as_u64().unwrap();
+    assert_eq!(gpu.modes[&id], vec![CLASS_INDEXED]);
+    assert!(gpu.meshes[&id].contains_key("class0"));
+
+    let check_matches_fresh = |r: &mut Renderer, gpu: &mut Gpu, paint_val: J| {
+        r.set_paint_property("f", "fill-color", paint_val.clone()).unwrap();
+        gpu.apply(&r.gpu_frame().unwrap());
+        let layer =
+            json!({"id":"f","type":"fill","source":"s","paint":{"fill-antialias":false,"fill-color":paint_val}});
+        let mut fresh = Renderer::new(&document(&features, &[layer]), view()).unwrap();
+        let mut fresh_gpu = Gpu::default();
+        fresh_gpu.apply(&fresh.gpu_frame().unwrap());
+        assert_eq!(gpu.scene(), fresh_gpu.scene());
+    };
+    check_matches_fresh(&mut r, &mut gpu, json!(["rgb", ["*", ["get", "key"], 20], 100, 150]));
+    assert_eq!(gpu.modes[&id], vec![CLASS_DIRECT]);
+    assert!(!gpu.meshes[&id].contains_key("class0"));
+
+    check_matches_fresh(&mut r, &mut gpu, json!("#112233"));
+    assert_eq!(gpu.modes[&id], vec![CLASS_SHARED]);
+    assert!(!gpu.meshes[&id].contains_key("class0"));
+
+    check_matches_fresh(&mut r, &mut gpu, json!(["match", ["get", "kind"], 0, "#00f", 1, "#ff0", "#f0f"]));
+    assert_eq!(gpu.modes[&id], vec![CLASS_INDEXED]);
+    assert!(gpu.meshes[&id].contains_key("class0"));
+
+    // Small terrain grid uses uint16 indices.
+    r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![0.; 129 * 129]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let grid_create = gpu.header["creates"].as_array().unwrap().iter().find(|c| c["shades"] == json!([])).unwrap();
+    assert_eq!(grid_create["index16"], true);
+    assert_eq!(grid_create["index"], 128 * 128 * 6 * 2);
 }
 
 #[test]

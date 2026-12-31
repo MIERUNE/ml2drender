@@ -45,7 +45,6 @@ use crate::mvt::{self, GeomType};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::{RenderTile, Transform};
 pub use background::{Pass, background_clear, draw_background};
-#[cfg(test)]
 pub(crate) use bucket::cache_bytes;
 pub use bucket::{BucketFeature, TileBuckets, TileFeatures, classify_ring_indices, classify_rings};
 pub(crate) use bucket::{BucketInputs, BucketKey, GeometryBucket, HostShape, StoredShape, bucket_inputs, keep_edited};

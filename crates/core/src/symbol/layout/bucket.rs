@@ -244,9 +244,8 @@ impl QuadArena {
     const INITIAL_CHUNK_CAP: usize = 32;
     pub(super) const MAX_CHUNK_CAP: usize = 1024;
 
-    #[cfg(test)]
     pub(crate) fn cache_bytes(&self) -> usize {
-        use crate::cache_profile::bytes;
+        use crate::vec_bytes as bytes;
         // Symbols share chunks. Include the arena's directory and each allocation once.
         bytes(&self.chunks) + self.chunks.iter().map(bytes).sum::<usize>() + bytes(&self.patches)
     }

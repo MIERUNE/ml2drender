@@ -230,11 +230,20 @@ pub(crate) struct Shared<'a> {
     images: std::cell::OnceCell<u64>,
     /// Whether a place in the sheet does not fit in a channel.
     full: std::cell::Cell<bool>,
+    /// Whether the current source supports live feature edits (e.g. GeoJSON), and should reserve
+    /// spare vertex/index capacity for in-place slot relocations.
+    pub(crate) editable: std::cell::Cell<bool>,
 }
 
 impl<'a> Shared<'a> {
     pub(crate) fn new(states: &'a ChangeLog<FeatureStateKey>, sheet: &'a mut Sheet) -> Self {
-        Self { states, sheet: sheet.into(), images: Default::default(), full: Default::default() }
+        Self {
+            states,
+            sheet: sheet.into(),
+            images: Default::default(),
+            full: Default::default(),
+            editable: Default::default(),
+        }
     }
 
     /// Differs if a name got another image. The sheet keeps those that a channel uses, so none of
@@ -375,9 +384,10 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    fn new(starts: Vec<[u32; 2]>) -> Self {
+    fn new(starts: Vec<[u32; 2]>, indexed: bool, editable: bool) -> Self {
         let used = *starts.last().expect("the end of the last slot");
-        let capacity = used.map(|n| n + n / 8 + 1024);
+        let grow = |n: u32| if editable { n + n / 8 + 1024 } else { n };
+        let capacity = [grow(used[0]), if indexed { grow(used[1]) } else { 0 }];
         Self { starts: starts.into(), moved: Default::default(), used, capacity }
     }
 
@@ -521,6 +531,7 @@ pub(crate) struct TileShapes {
     pub(crate) kind: &'static str,
     pub(crate) stride: usize,
     pub(crate) indexed: bool,
+    pub(crate) editable: bool,
     pub(crate) tile: RenderTile,
     /// Output pixels: [left, top, right, bottom].
     pub(crate) clip: [usize; 4],
@@ -574,7 +585,7 @@ fn replaced<S: Shapes>(
 }
 
 /// Every slot. Those that had room to spare, or outgrew it, get some again.
-fn rebuilt<S: Shapes>(shapes: &S, scratch: &mut S::Scratch, held: Option<&HeldTile>) -> Geometry {
+fn rebuilt<S: Shapes>(shapes: &S, scratch: &mut S::Scratch, held: Option<&HeldTile>, editable: bool) -> Geometry {
     let count = shapes.slots();
     let (mut mesh, mut starts) = (Mesh::default(), Vec::with_capacity(count + 1));
     let mut hashes = Vec::with_capacity(count);
@@ -590,7 +601,7 @@ fn rebuilt<S: Shapes>(shapes: &S, scratch: &mut S::Scratch, held: Option<&HeldTi
         mesh.indices.resize(start[1] + room[1], start[0] as u32);
     }
     starts.push([(mesh.vertices.len() / S::STRIDE) as u32, mesh.indices.len() as u32]);
-    Geometry::All(mesh, hashes, Layout::new(starts))
+    Geometry::All(mesh, hashes, Layout::new(starts, S::INDEXED, editable))
 }
 
 /// How one channel of a layer is evaluated in this frame.
@@ -797,12 +808,21 @@ impl<'a, 's> Painter<'a, 's> {
     ) -> Result<Shades, Error> {
         let (layer, states) = (self.layer, self.shared.states);
         if let Some((rule, shades)) = &self.palette {
-            let class = |slot: usize| rule.class(shapes.feature(slot));
-            let classes = match known {
-                Some((HeldShades { classes: Some((old, _)), .. }, changed)) if old.same(rule) => {
-                    Classes::Slots(changed.iter().map(|&slot| (slot, class(slot))).collect())
+            let classes = if matches!(rule, Rule::Shared) {
+                match known {
+                    Some((HeldShades { classes: Some((old, _)), .. }, _)) if old.same(rule) => {
+                        Classes::Slots(Vec::new())
+                    }
+                    _ => Classes::All(Vec::new()),
                 }
-                _ => Classes::All((0..shapes.slots()).map(class).collect()),
+            } else {
+                let class = |slot: usize| rule.class(shapes.feature(slot));
+                match known {
+                    Some((HeldShades { classes: Some((old, _)), .. }, changed)) if old.same(rule) => {
+                        Classes::Slots(changed.iter().map(|&slot| (slot, class(slot))).collect())
+                    }
+                    _ => Classes::All((0..shapes.slots()).map(class).collect()),
+                }
             };
             return Ok(Shades::Palette(rule.clone(), shades.clone(), classes));
         }
@@ -943,7 +963,8 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             None => replaced(shapes, &mut scratch, held, 0..count)
                 .filter(|new| matches!(new, Geometry::Slots(slots, _) if slots.len() <= count / 4)),
         });
-        let geometry = slots.unwrap_or_else(|| rebuilt(shapes, &mut scratch, comparable));
+        let editable = shared.editable.get();
+        let geometry = slots.unwrap_or_else(|| rebuilt(shapes, &mut scratch, comparable, editable));
         let known = comparable.zip(changed.as_deref());
         let mut shades = Vec::with_capacity(painters.len());
         let mut hits = changed.clone();
@@ -964,6 +985,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             kind: S::KIND,
             stride: S::STRIDE,
             indexed: S::INDEXED,
+            editable,
             tile: tf.tile,
             clip,
             owned,
