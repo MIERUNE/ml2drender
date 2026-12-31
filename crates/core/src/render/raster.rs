@@ -600,6 +600,36 @@ mod tests {
     }
 
     #[test]
+    fn composite_respects_clip_and_occlusion() {
+        use LayerBlend::*;
+        let backdrop = [41, 72, 94, 120];
+        let mut layer = Target::new(9, 4);
+        for (i, pixel) in layer.px.iter_mut().enumerate() {
+            *pixel = [3 * i as u8, 80, 20, 128];
+        }
+        let modes = [Normal, PlusLighter, Screen, Multiply, Overlay, HardLight, Difference, Exclusion, Darken, Lighten];
+        for mode in modes {
+            let mut full = Target::cleared(layer.w, layer.h, backdrop);
+            full.composite(&layer, 0.5, mode);
+            assert!(full.px.iter().all(|p| p[3] > backdrop[3]), "{mode:?}");
+
+            // Each clipped row has four SIMD lanes and three scalar pixels, with occlusion in both.
+            let mut clipped = Target::cleared(layer.w, layer.h, backdrop);
+            clipped.clip = [1, 1, 8, 3];
+            clipped.cull = true;
+            clipped.layer = 1;
+            clipped.occ = (0..layer.px.len()).map(|i| (i % 4) as u8).collect();
+            clipped.composite(&layer, 0.5, mode);
+            for (i, &pixel) in clipped.px.iter().enumerate() {
+                let (x, y) = (i % layer.w, i / layer.w);
+                let visible = (1..8).contains(&x) && (1..3).contains(&y) && clipped.occ[i] <= clipped.layer;
+                let expected = if visible { full.px[i] } else { backdrop };
+                assert_eq!(pixel, expected, "{mode:?} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
     fn zero_effective_alpha_preserves_the_backdrop() {
         use LayerBlend::*;
         let backdrop = [41, 72, 94, 120];
