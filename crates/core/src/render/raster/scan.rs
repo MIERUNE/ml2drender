@@ -61,12 +61,15 @@ fn edge_cut_inv(lo: i64, hi: i64, x: f64, dy: f64, inv_dy: f64, y_term: f64) -> 
 #[inline(always)]
 fn cut_at(lo: i64, hi: i64, x: f64, dy: f64, inv_dy: f64, y_term: f64) -> f64 {
     let y_term = if dy < 0.0 { -y_term } else { y_term };
-    let dy = dy.abs();
+    cut_at_pos(lo, hi, x, dy.abs(), inv_dy, y_term)
+}
+
+#[inline(always)]
+fn cut_at_pos(lo: i64, hi: i64, x: f64, dy: f64, inv_dy: f64, y_term: f64) -> f64 {
     let hint = (x + y_term * inv_dy - 0.5).ceil();
     // Check both centers before converting the intersection to a pixel index.
     // This avoids converting the clamped index back to f64 for each neighbor.
-    let before = |center: f64| dy * (center - x) < y_term;
-    if before(hint - 0.5) && !before(hint + 0.5) {
+    if dy * (hint - 0.5 - x) < y_term && !(dy * (hint + 0.5 - x) < y_term) {
         return hint;
     }
     search_cut(lo, hi, x, dy, y_term) as f64
@@ -285,6 +288,273 @@ impl<const E: usize> Setup<E> {
                 f(y as usize, r as usize, row_x1 as usize);
             }
         }
+    }
+
+    /// Banded variant of `runs` for tall convex triangles/quads (such as 3x supersampled roofs):
+    /// splits `y0..=y1` at edge endpoints so interior bands evaluate only one left and one right
+    /// edge per row without per-row edge loops, span checks, or sign branches.
+    pub(in crate::render) fn runs_banded(&self, mut f: impl FnMut(usize, usize, usize)) {
+        #[cfg(simd)]
+        if self.x1 - self.x0 < 8 {
+            self.runs_dyn(&mut f);
+            return;
+        }
+        let (x0, x1) = (self.x0 as f64, (self.x1 + 1) as f64);
+        if (E == 3 || E == 4)
+            && self.y1 - self.y0 >= 4
+            && let Some(bands) = self.compute_bands()
+        {
+            let ix0 = self.x0;
+            let ix1 = self.x1 + 1;
+            for b in &bands.items[..bands.len] {
+                match *b {
+                    Band::Single(y) => self.run_row_dyn(y, x0, x1, &mut f),
+                    Band::Pair { start, end, lx, ly, ldx, ldy, linv, rx, ry, rdx, rdy, rinv } => {
+                        for y in start..end {
+                            let cy = y as f64 + 0.5;
+                            let lcut = cut_at_pos(ix0, ix1, lx, ldy, linv, ldx * (cy - ly));
+                            let rcut = cut_at_pos(ix0, ix1, rx, rdy, rinv, rdx * (cy - ry));
+                            let rx0 = if x0 < lcut { lcut } else { x0 };
+                            let rx1 = if x1 > rcut { rcut } else { x1 };
+                            if rx0 < rx1 {
+                                f(y as usize, rx0 as usize, rx1 as usize);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        self.runs_dyn(&mut f);
+    }
+
+    #[inline(never)]
+    pub(in crate::render) fn runs_dyn(&self, f: &mut dyn FnMut(usize, usize, usize)) {
+        self.runs(f);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_row_dyn(&self, y: i64, x0: f64, x1: f64, f: &mut dyn FnMut(usize, usize, usize)) {
+        let cy = y as f64 + 0.5;
+        let (mut row_x0, mut row_x1) = (x0, x1);
+        let mut exact = true;
+        for (&(a, dx, dy, inv_dy, sign, include), &[lo, hi]) in self.edges.iter().zip(&self.spans) {
+            if dy != 0.0 && (cy < lo || cy > hi) {
+                continue;
+            }
+            let y_term = dx * (cy - a[1]);
+            if !y_term.is_finite() || !dy.is_finite() {
+                exact = false;
+                continue;
+            }
+            if dy == 0.0 {
+                let e = sign * y_term;
+                if e < 0.0 || (e == 0.0 && !include) {
+                    return;
+                }
+                continue;
+            }
+            let cut = cut_at(self.x0, self.x1 + 1, a[0], dy, inv_dy, y_term);
+            if include {
+                if row_x0 < cut {
+                    row_x0 = cut;
+                }
+            } else if row_x1 > cut {
+                row_x1 = cut;
+            }
+            if row_x0 >= row_x1 {
+                return;
+            }
+        }
+        if exact {
+            f(y as usize, row_x0 as usize, row_x1 as usize);
+            return;
+        }
+        let mut run: Option<i64> = None;
+        for x in row_x0 as i64..row_x1 as i64 {
+            let cx = x as f64 + 0.5;
+            let inside = self.edges.iter().all(|(a, dx, dy, _, sign, include)| {
+                let e = sign * (dx * (cy - a[1]) - dy * (cx - a[0]));
+                !(e < 0.0 || (e == 0.0 && !include))
+            });
+            match (inside, run) {
+                (true, None) => run = Some(x),
+                (false, Some(r)) => {
+                    f(y as usize, r as usize, x as usize);
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(r) = run {
+            f(y as usize, r as usize, row_x1 as usize);
+        }
+    }
+
+    #[inline(never)]
+    fn compute_bands(&self) -> Option<Bands> {
+        if !self.edges.iter().all(|e| e.1.is_finite() && e.2.is_finite()) {
+            return None;
+        }
+        let mut y_lo = self.y0;
+        let mut y_hi = self.y1;
+        for &(a, dx, dy, _, sign, include) in &self.edges {
+            if dy == 0.0 {
+                let e_lo = sign * (dx * (y_lo as f64 + 0.5 - a[1]));
+                if !e_lo.is_finite() {
+                    return None;
+                }
+                if e_lo < 0.0 || (e_lo == 0.0 && !include) {
+                    y_lo += 1;
+                    if y_lo > y_hi {
+                        return Some(Bands::empty());
+                    }
+                    let e_next = sign * (dx * (y_lo as f64 + 0.5 - a[1]));
+                    if e_next < 0.0 || (e_next == 0.0 && !include) {
+                        return Some(Bands::empty());
+                    }
+                }
+                let e_hi = sign * (dx * (y_hi as f64 + 0.5 - a[1]));
+                if !e_hi.is_finite() {
+                    return None;
+                }
+                if e_hi < 0.0 || (e_hi == 0.0 && !include) {
+                    y_hi -= 1;
+                    if y_lo > y_hi {
+                        return Some(Bands::empty());
+                    }
+                    let e_prev = sign * (dx * (y_hi as f64 + 0.5 - a[1]));
+                    if e_prev < 0.0 || (e_prev == 0.0 && !include) {
+                        return Some(Bands::empty());
+                    }
+                }
+            }
+        }
+
+        let cy_lo = y_lo as f64 + 0.5;
+        let cy_hi = y_hi as f64 + 0.5;
+        let mut splits = [0.0f64; 4];
+        let mut n_splits = 0usize;
+        for (&(_, _, dy, _, _, _), &[lo, hi]) in self.edges.iter().zip(&self.spans) {
+            if dy == 0.0 {
+                continue;
+            }
+            for vy in [lo, hi] {
+                if vy >= cy_lo && vy <= cy_hi && !splits[..n_splits].contains(&vy) {
+                    splits[n_splits] = vy;
+                    n_splits += 1;
+                }
+            }
+        }
+        for i in 1..n_splits {
+            let v = splits[i];
+            let mut j = i;
+            while j > 0 && splits[j - 1] > v {
+                splits[j] = splits[j - 1];
+                j -= 1;
+            }
+            splits[j] = v;
+        }
+
+        let make_pair = |start: i64, end: i64| -> Option<Band> {
+            let mid_cy = start as f64 + 0.5;
+            let mut left: Option<Edge> = None;
+            let mut right: Option<Edge> = None;
+            for (&e, &[lo, hi]) in self.edges.iter().zip(&self.spans) {
+                if e.2 == 0.0 || mid_cy < lo || mid_cy > hi {
+                    continue;
+                }
+                if e.5 {
+                    if left.is_some() {
+                        return None;
+                    }
+                    left = Some(e);
+                } else {
+                    if right.is_some() {
+                        return None;
+                    }
+                    right = Some(e);
+                }
+            }
+            let (l, r) = (left?, right?);
+            let (lx, ly, ldx, ldy, linv) =
+                if l.2 < 0.0 { (l.0[0], l.0[1], -l.1, -l.2, l.3) } else { (l.0[0], l.0[1], l.1, l.2, l.3) };
+            let (rx, ry, rdx, rdy, rinv) =
+                if r.2 < 0.0 { (r.0[0], r.0[1], -r.1, -r.2, r.3) } else { (r.0[0], r.0[1], r.1, r.2, r.3) };
+            let cy0 = start as f64 + 0.5;
+            let cy1 = (end - 1) as f64 + 0.5;
+            if !(ldx * (cy0 - ly)).is_finite()
+                || !(ldx * (cy1 - ly)).is_finite()
+                || !(rdx * (cy0 - ry)).is_finite()
+                || !(rdx * (cy1 - ry)).is_finite()
+            {
+                return None;
+            }
+            Some(Band::Pair { start, end, lx, ly, ldx, ldy, linv, rx, ry, rdx, rdy, rinv })
+        };
+
+        let mut out = Bands::empty();
+        let mut cur = y_lo;
+        let end_all = y_hi + 1;
+        for &sy in &splits[..n_splits] {
+            let band_end = ((sy - 0.5).ceil() as i64).clamp(cur, end_all);
+            if cur < band_end {
+                if !out.push(make_pair(cur, band_end)?) {
+                    return None;
+                }
+                cur = band_end;
+            }
+            if cur < end_all && cur as f64 + 0.5 == sy {
+                if !out.push(Band::Single(cur)) {
+                    return None;
+                }
+                cur += 1;
+            }
+        }
+        if cur < end_all && !out.push(make_pair(cur, end_all)?) {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Band {
+    Single(i64),
+    Pair {
+        start: i64,
+        end: i64,
+        lx: f64,
+        ly: f64,
+        ldx: f64,
+        ldy: f64,
+        linv: f64,
+        rx: f64,
+        ry: f64,
+        rdx: f64,
+        rdy: f64,
+        rinv: f64,
+    },
+}
+
+struct Bands {
+    items: [Band; 9],
+    len: usize,
+}
+
+impl Bands {
+    fn empty() -> Self {
+        Self { items: [Band::Single(0); 9], len: 0 }
+    }
+
+    fn push(&mut self, b: Band) -> bool {
+        if self.len >= self.items.len() {
+            return false;
+        }
+        self.items[self.len] = b;
+        self.len += 1;
+        true
     }
 }
 
@@ -926,6 +1196,41 @@ pub fn varying_gradients<const N: usize>(p: [[f64; 2]; 3], v: [[f32; N]; 3]) -> 
 pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+#[test]
+fn banded_runs_match_general_runs_on_triangles_and_quads() {
+    let clip = [3, 2, 41, 37];
+    let tris = [
+        [[1.0, 1.0], [35.0, 5.5], [12.5, 34.0]],
+        [[5.0, 4.5], [30.0, 4.5], [17.0, 28.5]],
+        [[5.0, 28.5], [30.0, 28.5], [17.0, 4.5]],
+        [[-10.0, 0.25], [50.0, 18.5], [20.0, 45.0]],
+    ];
+    for t in tris {
+        for p in [t, [t[0], t[2], t[1]]] {
+            let Some(setup) = Setup::new(clip, p) else { continue };
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            setup.runs(|y, x0, x1| a.push((y, x0, x1)));
+            setup.runs_banded(|y, x0, x1| b.push((y, x0, x1)));
+            assert_eq!(a, b, "tri {p:?}");
+        }
+    }
+    let quads = [
+        [[6.0, 4.5], [29.0, 4.5], [34.0, 29.5], [4.0, 29.5]],
+        [[14.0, 3.0], [36.5, 14.5], [22.0, 33.5], [2.5, 19.5]],
+        [[-4.0, 1.5], [44.0, 9.5], [38.0, 40.0], [1.0, 32.0]],
+    ];
+    for q in quads {
+        for p in [q, [q[0], q[3], q[2], q[1]]] {
+            let Some(setup) = Setup::quad(clip, p) else { continue };
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            setup.runs(|y, x0, x1| a.push((y, x0, x1)));
+            setup.runs_banded(|y, x0, x1| b.push((y, x0, x1)));
+            assert_eq!(a, b, "quad {p:?}");
+        }
+    }
 }
 
 #[cfg(test)]

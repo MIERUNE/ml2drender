@@ -649,7 +649,6 @@ mod imp {
     }
 
     // Shuffles & swizzle
-    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn u8x16_swizzle(a: v128, idx: v128) -> v128 {
         #[cfg(target_feature = "ssse3")]
