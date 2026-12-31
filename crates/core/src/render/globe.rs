@@ -74,9 +74,14 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
+    /// That of a tile on a globe, or on a flat map that only the camera tilts.
+    pub(crate) fn at(tile: &RenderTile, globeness: f64) -> Self {
+        if globeness == 0. { Self { cells: 1, ..Self::default() } } else { Self::of(tile) }
+    }
+
     /// Cells for the largest scale at which the tile shows. A chord of an angle `a` is up to
     /// `radius * a² / 8` from its arc. That falls with the zoom, and with the square of the cells.
-    pub(crate) fn of(tile: &RenderTile) -> Self {
+    fn of(tile: &RenderTile) -> Self {
         let (z, y) = (i32::from(tile.canonical.z), tile.canonical.y);
         let radius = 512. * 2f64.powi(i32::from(tile.overscaled_z) + 1) / TAU;
         let angle = TAU / 2f64.powi(z);
@@ -144,6 +149,16 @@ impl GlobeCamera {
         out
     }
 
+    /// How a tile is cut.
+    pub(crate) fn grid(&self, tile: &RenderTile) -> Grid {
+        Grid::at(tile, self.globeness)
+    }
+
+    /// Whether this is a transition, in which the flat map ends in the west and in the east.
+    pub(crate) fn has_ends(&self) -> bool {
+        0. < self.globeness && self.globeness < 1.
+    }
+
     /// In a transition, the flat map ends half a world from the center of the view. If that is between
     /// two x of a tile, one copy of the tile shows what is before it, and `other_side` the rest.
     pub(crate) fn set_end(&self, numbers: &mut [f32; NUMBERS], tile: &RenderTile, [low, high]: [f64; 2]) {
@@ -151,9 +166,9 @@ impl GlobeCamera {
         let left = f64::from(tile.wrap) + f64::from(tile.canonical.x) / count;
         let center = crate::tile::mercator_x(self.center[0].clamp(-MAX_LNG, MAX_LNG));
         let ends = [(0.5, -1.), (-0.5, 1.)].map(|(half, side)| ((center + half - left) * count * EXTENT, side));
-        let end = ends.into_iter().find(|&(x, _)| self.globeness < 1. && low < x && x < high);
+        let end = ends.into_iter().find(|&(x, _)| self.has_ends() && low < x && x < high);
         let (x, side) = end.unwrap_or_default();
-        numbers[END..TILT].copy_from_slice(&[x as f32, side as f32, Grid::of(tile).cell() as f32, 0.]);
+        numbers[END..TILT].copy_from_slice(&[x as f32, side as f32, self.grid(tile).cell() as f32, 0.]);
     }
 
     /// Change a draw into that of the tile's copy on the other side of the world, if both show.
@@ -287,7 +302,7 @@ impl GlobeCamera {
         out[12..16].copy_from_slice(&mix(mix(below, cos * self.radius, y, sin * height), 1. / self.distance, one, 1.));
         out[TILT..].copy_from_slice(&[cos, sin, k, 0.]);
         let tile_px = self.flat.world_size / count;
-        let grid = Grid::of(tile);
+        let grid = self.grid(tile);
         out[16..END].copy_from_slice(&[
             TAU / count / EXTENT,
             sin_t,
@@ -306,6 +321,18 @@ impl GlobeCamera {
         out.map(|v| v as f32)
     }
 
+    /// A tile in the copies of the world that `view` may show: all of a flat map, and one of a globe. `view`
+    /// covers what shows.
+    pub(crate) fn copies(&self, tile: &RenderTile, view: &Transform) -> impl Iterator<Item = RenderTile> + use<> {
+        let [w, h] = view.pixel_size().map(|v| v as f64);
+        let x = [[0., 0.], [w, 0.], [0., h], [w, h]].map(|p| view.screen_to_world(p)[0] / view.world_size);
+        let (low, high) = x.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
+        // An image may go on beyond its tile.
+        let wraps = if self.globeness == 0. { low.floor() as i32 - 1..=high.floor() as i32 + 1 } else { 0..=0 };
+        let tile = *tile;
+        wraps.map(move |wrap| RenderTile { wrap, ..tile })
+    }
+
     /// Those of the tiles that are left of the cover after `once`.
     pub(crate) fn shown_once<'a>(
         &self,
@@ -317,8 +344,11 @@ impl GlobeCamera {
         tiles.iter().filter(|tf| left.contains(&tf.tile)).copied().collect()
     }
 
-    /// The tiles of a source, each once: a globe has no copies of the world.
+    /// The tiles of a source, each once: a globe has no copies of the world, unlike a flat map.
     pub(crate) fn once(&self, tiles: &mut Vec<RenderTile>) {
+        if self.globeness == 0. {
+            return;
+        }
         let x = |t: &RenderTile| f64::from(t.wrap) + (f64::from(t.canonical.x) + 0.5) / 2f64.powi(t.canonical.z.into());
         let center = crate::tile::mercator_x(self.center[0].clamp(-MAX_LNG, MAX_LNG));
         let mut best: HashMap<_, RenderTile> = HashMap::default();

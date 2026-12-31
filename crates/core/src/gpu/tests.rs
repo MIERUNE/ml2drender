@@ -2229,7 +2229,7 @@ fn local_terrain_edits_patch_only_moved_foundations() {
         samples[6 * 9 + 2] = elevation;
         r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
         gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
-        let grid_id = r.gpu.grid_mesh.unwrap().0;
+        let grid_id = r.gpu.grid_mesh[0].unwrap().0;
         let grid: Vec<_> = gpu.header["writes"]
             .as_array()
             .unwrap()
@@ -2291,7 +2291,7 @@ fn terrain_patches_preserve_clamped_and_relocated_foundations() {
         }
         assert!(gpu.scene() == expected.scene());
         if extent != bounds {
-            let id = r.gpu.grid_mesh.unwrap().0;
+            let id = r.gpu.grid_mesh[0].unwrap().0;
             assert!(gpu.header["writes"].as_array().unwrap().iter().all(|w| w["mesh"] != id));
         }
     }
@@ -2345,9 +2345,15 @@ fn the_presented_ground_keeps_its_projection_and_does_not_reorder_overlays() {
     r.enable_feature_queries();
     r.defer_feature_hits();
     let mut gpu = Gpu::default();
+    let level = [-0.3, -0.3, 0.4, 0.4];
+    r.set_gpu_terrain(level, [2, 2], vec![0.; 4]).unwrap();
     gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
     assert!(gpu.header["drape"].is_array());
     let mut old = r.take_feature_index().unwrap();
+    r.set_gpu_terrain([0.; 4], [0, 0], vec![]).unwrap();
+    // A plane needs no picture of the map.
+    gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+    assert!(gpu.header["drape"].is_null());
     gpu.apply(&r.gpu_frame().unwrap());
     assert!(gpu.header["drape"].is_null());
     let mut current = r.take_feature_index().unwrap();
@@ -2365,7 +2371,11 @@ fn the_presented_ground_keeps_its_projection_and_does_not_reorder_overlays() {
     let mut r = renderer(&[shape], &[houses, park], view());
     gpu = Gpu::default();
     gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    assert_eq!(gpu.header["skipped"], json!([]));
+    r.set_gpu_terrain(level, [2, 2], vec![0.; 4]).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
     assert_eq!(gpu.header["skipped"][0]["layer"], "parcels");
+    r.set_gpu_terrain([0.; 4], [0, 0], vec![]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert_eq!(gpu.header["skipped"], json!([]));
 }
@@ -2775,9 +2785,7 @@ fn buildings_send_only_new_tiles_when_the_view_moves_or_zooms() {
         let moved = |x: f64, y: f64| View { center: [x, y], ..home };
         assert_eq!(check(moved(0.003, -0.002), 0.), 0);
         assert_eq!(check(View { pixel_ratio: 1.5, zoom: 12.8, ..home }, 0.), 0);
-        // A tilted flat map is a plane of two triangles.
-        let plane = if hills { 0 } else { 6 * 16 };
-        assert_eq!(check(View { zoom: 12.4, bearing: 20., ..moved(0.003, 0.004) }, 40.), plane);
+        assert_eq!(check(View { zoom: 12.4, bearing: 20., ..moved(0.003, 0.004) }, 40.), 0);
         let entered = check(moved(0.05, 0.), 0.);
         assert!((1..whole / 3).contains(&entered), "{shape}: {entered} of {whole}");
     }
@@ -2972,4 +2980,49 @@ fn gpu_frame_evicts_old_tiles_beyond_cache_limit() {
     }
     let cached = r.sources["v"].tiled().unwrap().tiles.len();
     assert!(cached <= crate::source::MAX_CACHED_TILES, "expected <= MAX_CACHED_TILES, got {cached}");
+}
+
+#[test]
+fn images_far_away_have_coarser_tiles_without_gaps_or_overlaps() {
+    let tiled = |kind: &str, more: J| {
+        let mut source = json!({"type":kind,"tiles":["https://a/{z}/{x}/{y}"],"tileSize":256});
+        source.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        source
+    };
+    let style = json!({"version":8,"sources":{"photo":tiled("raster", json!({})),"low":tiled("raster", json!({"maxzoom":9})),
+        "high":tiled("raster", json!({"minzoom":13})),"hills":tiled("raster-dem", json!({})),
+        "roads":{"type":"vector","tiles":["https://a/{z}/{x}/{y}"]}},"layers":[]});
+    let mut most = 0;
+    for (pitch, bearing, zoom) in
+        [(0., 20., 12.), (45., 0., 12.4), (60., 0., 12.), (60., 33., 12.4), (60., -140., 11.6)]
+    {
+        let view = View { center: [179.99, 35.], zoom, bearing, width: 1024, height: 768, ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(&style.to_string(), View { tiled: false, ..view }).unwrap();
+        r.set_gpu_pitch(pitch);
+        let camera = r.screen_camera().unwrap();
+        for (name, src) in &r.sources {
+            let tiles = r.covering(src);
+            let zooms: BTreeSet<_> = tiles.iter().map(|t| t.canonical.z).collect();
+            match &**name {
+                "photo" | "hills" => {
+                    most = most.max(zooms.len());
+                    assert!(pitch > 0. || zooms.len() == 1);
+                }
+                "low" => assert_eq!(zooms, [9].into()),
+                _ => assert_eq!(zooms.len(), 1),
+            }
+            for (x, y) in (0..=16).flat_map(|x| (0..=12).map(move |y| (f64::from(x) * 64., f64::from(y) * 64.))) {
+                let [lng, lat] = camera.unproject([x.clamp(1., 1023.), y.clamp(1., 767.)]).unwrap();
+                let at = [crate::tile::mercator_x(lng), crate::tile::mercator_y(lat)];
+                let found = tiles.iter().filter(|t| {
+                    let n = 2f64.powi(t.canonical.z.into());
+                    let place = [f64::from(t.canonical.x) + f64::from(t.wrap) * n, f64::from(t.canonical.y)];
+                    (0..2).all(|i| (place[i]..place[i] + 1.).contains(&(at[i] * n)))
+                });
+                assert_eq!(found.count(), 1, "{name} at {x}, {y} with a pitch of {pitch}");
+            }
+        }
+    }
+    // The top of the view is up to 2.4 times as far away as the center.
+    assert!((2..=3).contains(&most));
 }

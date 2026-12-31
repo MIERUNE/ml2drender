@@ -224,6 +224,12 @@ test('a turn with pitch keeps ground labels, icons, circles and picks behind the
     t.diagnostic(JSON.stringify(state));
     const { stage, pin, ring, tower, text } = state;
     assert.deepEqual(state.skipped, []);
+    // Without terrain, labels face the viewer in the order of the style.
+    if (stage === 'plane') {
+      assert.deepEqual(tower.hits, [12, 12, 13]);
+      assert.deepEqual(pin.hits, [11, 11]);
+      continue;
+    }
     if (stage === 'ridge') {
       assert.deepEqual(pin.hits, []);
       assert.deepEqual(tower.hits, []);
@@ -235,7 +241,9 @@ test('a turn with pitch keeps ground labels, icons, circles and picks behind the
     assert.ok(tower.color[2]! > tower.color[0]!);
     assert.deepEqual(pin.hits, [11,11]);
     assert.equal(pin.color[0], 200);
-    assert.deepEqual(ring.color, ['turn','retina'].includes(stage) ? [255,0,0,255] : [0,255,0,255]);
+    // The edge of the ring is a little in the smaller pictures of the ground.
+    const color = ['turn','retina'].includes(stage) ? [255,0,0,255] : [0,255,0,255];
+    assert.ok(ring.color.every((v, i) => Math.abs(v - color[i]!) <= 3), `${ring.color}`);
     assert.ok(ring.hits.includes(11));
     assert.ok(text.hits.includes(11));
   }
@@ -243,7 +251,8 @@ test('a turn with pitch keeps ground labels, icons, circles and picks behind the
 
 test('draped roads and fills follow the nearest visible ground through edits and resize', async t => {
   const states = await run('drape');
-  assert.deepEqual(states.map(s => s.passes), [0, 1, 1, 1, 1, 1, 2, 3, 3]);
+  // Other heights show other parts of the ground, which is then drawn again.
+  assert.deepEqual(states.map(s => s.passes), [0, 0, 1, 1, 2, 3, 4, 5, 5]);
   for (const state of states) t.diagnostic(JSON.stringify(state));
   for (const { stage, road, north, park, seam, tower, uploaded } of states) {
     const moved = ['flat', 'slope', 'still', 'reset'].includes(stage);
@@ -261,7 +270,8 @@ test('draped roads and fills follow the nearest visible ground through edits and
     assert.deepEqual(park.color, [0, 255, 0, 255]);
     if (!moved) {
       assert.deepEqual(seam, street);
-      assert.deepEqual(tower.hits, [3]);
+      // A surface hides what is behind the tower. A map without one has it below the tower, as without a pitch.
+      assert.deepEqual(tower.hits, stage === 'tilt' ? [3, 2, 1] : [3]);
       assert.ok(tower.color[2]! > tower.color[0]!);
     }
     if (stage === 'still') assert.equal(uploaded, 0);
@@ -330,8 +340,9 @@ test('height edits restore unchanged ground AO and skipped uploads invalidate it
     assert.ok(s.equal && s.hits, s.stage);
   }
   assert.equal(states[2]!.restores, 1);
-  assert.equal(states[3]!.passes, states[2]!.passes);
-  assert.ok(states[4]!.passes > states[3]!.passes);
+  // Another tilt shows another part of the ground, so only the frame after it needs no mask.
+  assert.equal(states[4]!.passes, states[3]!.passes);
+  assert.ok(states[5]!.passes > states[4]!.passes);
 });
 
 test('two layers share one ground mask with independent AO strengths and radii', async () => {
@@ -409,6 +420,77 @@ test('4x MSAA smooths the silhouette without double blending or changing hits', 
     assert.ok(on!.partial > off!.partial + 100);
     assert.deepEqual(on!.color, off!.color);
     assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 127) <= 1 && Math.abs(on!.color[2]! - 127) <= 1);
+  }
+});
+
+for (const names of [['background', 'fill', 'line', 'circle', 'sortedCircle'], ['image', 'worldImage', 'hillshade', 'heatmap', 'raster'], ['label', 'groundLabel', 'town']] as const) {
+  test(`a flat map does not change when it starts to tilt: ${names.join(', ')}`, async t => {
+    for (const name of names) {
+      for (const { images, ...state } of await run('barelyTilted', name)) {
+        t.diagnostic(JSON.stringify({ layer: name, ...state }));
+        assert.equal(state.skipped, '[]');
+        // Images take the level of detail of their tile, and the CPU cuts wide lines in other places.
+        const some = ['raster', 'hillshade'].includes(name) ? 3000 : 200;
+        assert.ok(state.lost < some && state.missed < some, `${state.lost} and ${state.missed} pixels differ`);
+        assert.ok(state.wrong <= 40, `${state.wrong} hits differ`);
+      }
+    }
+  });
+}
+
+test('a tilted flat map agrees with the CPU up to its far edge', async t => {
+  for (const name of ['fill', 'circle', 'label', 'heatmap', 'heatmapLines', 'heatmapAreas', 'worldImage'] as const) {
+    for (const { images, ...state } of await run('globe', name, false, 'mercator', 50)) {
+      t.diagnostic(JSON.stringify({ layer: name, ...state }));
+      if (state.name === 'again') assert.equal(state.uploaded, 0);
+      assert.equal(state.skipped, '[]');
+      assert.equal(state.wrong, 0);
+      assert.ok(state.lost < 1500 && state.missed < 1500, `${state.lost} and ${state.missed} pixels differ`);
+    }
+  }
+});
+
+test('the terrain of a style agrees with a grid of the same hills', async t => {
+  const { states, others, parents, nothing, zero } = await run('styleTerrain');
+  for (const { images, ...state } of states) {
+    t.diagnostic(JSON.stringify(state));
+    // A silhouette or an edge can take another pixel: elevations come in steps of a tenth of a meter, exaggerated, and the grid of the distance is coarser.
+    assert.ok(state.far < 400 && state.wrong <= 24, `${state.far} pixels and ${state.wrong} hits differ`);
+    assert.ok(state.relief > 20000 && state.buildings > 10, 'hills and buildings show');
+    assert.equal(state.unasked, 0, 'without terrain, nobody asks for elevations');
+    assert.equal(state.skipped, '[]');
+    if (state.name === 'again') assert.equal(state.uploaded, 0);
+    // Without the grid of the distance, the edge of the other one has its own heights again.
+    if (state.name === 'from above') assert.ok(state.uploaded < 20000, `${state.uploaded} bytes for the edge`);
+  }
+  const uploads = Object.fromEntries(states.map(s => [s.name, s.uploaded]));
+  assert.ok(uploads['another']! < 100000 && uploads['a pan back']! < 20000, `${uploads['another']} and ${uploads['a pan back']} bytes for small pans`);
+  others.forEach(({ image, ...state }) => t.diagnostic(JSON.stringify(state)));
+  assert.match(others.find(o => o.name === 'a globe')!.skipped, /terrain on a globe/);
+  assert.ok(parents.far < 1000 && parents.wrong < 20, 'a parent tile fills in');
+  assert.deepEqual([nothing, zero], [{ far: 0, wrong: 0 }, { far: 0, wrong: 0 }], 'without elevations the ground is level');
+});
+
+test('terrain shows up to the far edge of a tilted view, with hits of what shows', async t => {
+  for (const { images, ...state } of await run('farTerrain')) {
+    t.diagnostic(JSON.stringify(state));
+    assert.deepEqual(state.unlike[0], 0, 'the color of a point is that of its first hit');
+    if (state.exaggeration > 1) continue;
+    // Pictures of the ground have softer edges than shapes that are drawn tilted.
+    // Without terrain, the density has a quarter of the resolution of the output, too coarse for the thin bands of distant lines.
+    const most = (row: number) => row === 0 && state.kind === 'heat of lines' ? 0.25 : 0.15;
+    assert.ok(state.rows.every((n, row) => n < 65536 * most(row)), `${state.rows} pixels of each quarter differ`);
+    // For the same reason, the soft edges of those bands are wider there.
+    if (state.kind !== 'heat of lines') assert.ok(state.bare < 20, `${state.bare} pixels have no ground`);
+    assert.ok(state.wrong <= 1, `${state.wrong} hits differ`);
+  }
+});
+
+test('distant images and elevations come from coarser tiles and look the same', async t => {
+  for (const state of await run('distantTiles')) {
+    t.diagnostic(JSON.stringify(state));
+    assert.ok(state.far < 100, `${state.far} pixels differ`);
+    if (state.camera.includes('60')) assert.ok(state.coarser > 0 && state.asked[0]! < state.asked[1]!, `${state.asked} tiles`);
   }
 });
 

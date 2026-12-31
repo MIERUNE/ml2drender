@@ -621,6 +621,7 @@ impl LineBucket {
     ) {
         index.begin_tile(tf.mask);
         let transform = ctx.transform;
+        index.line_plane(transform.warp().and_then(|warp| warp.plane()));
         let mut paths = CapturePaths::new(ctx, &tf.tile, tr);
         let transitioning = ctx.has_paint_transition(layer.index);
         let const_dim = |key| {

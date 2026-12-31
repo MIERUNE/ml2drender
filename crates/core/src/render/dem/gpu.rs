@@ -46,8 +46,8 @@ fn picture(
 }
 
 impl HillshadeParams {
-    /// In the order that the shader reads.
-    pub(crate) fn numbers(&self) -> Vec<f32> {
+    /// In the order that the shader reads. Coarser tiles than those of `zoom` look as steep as these.
+    pub(crate) fn numbers(&self, zoom: Option<u8>) -> Vec<f32> {
         let mut out = vec![
             f32::from(self.method),
             self.exaggeration,
@@ -60,6 +60,7 @@ impl HillshadeParams {
         for ((light, shadow), highlight) in self.lights.iter().zip(&self.shadows).zip(&self.highlights) {
             out.extend([light, shadow, highlight].into_iter().flatten());
         }
+        out.push(zoom.map_or(-1., f32::from));
         out
     }
 

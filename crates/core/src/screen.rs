@@ -17,6 +17,8 @@ pub enum ScreenProjection {
 pub struct ScreenCamera {
     pub view: View,
     pub projection: ScreenProjection,
+    /// The tilt in degrees. That of a map with terrain is zero here, since its ground is not a plane.
+    pub pitch: f64,
 }
 
 impl Renderer {
@@ -25,7 +27,10 @@ impl Renderer {
     pub fn screen_camera(&self) -> Option<ScreenCamera> {
         let (mut view, projection) = match self.projection.active() {
             Some(ActiveProjection::Projected(..)) => return None,
-            Some(ActiveProjection::Globe { view, warp }) => (*view, ScreenProjection::Globe(warp.globeness())),
+            Some(ActiveProjection::Globe { view, warp }) => {
+                let globeness = warp.globeness();
+                (*view, if globeness > 0. { ScreenProjection::Globe(globeness) } else { ScreenProjection::Mercator })
+            }
             None if self.transform.identity => (self.view, ScreenProjection::Identity),
             None => (self.view, ScreenProjection::Mercator),
         };
@@ -34,7 +39,8 @@ impl Renderer {
             let t = &self.transform;
             view.center = [t.center[0] / t.world_size * 360. - 180., tile::mercator_lat(t.center[1] / t.world_size)];
         }
-        Some(ScreenCamera { view, projection })
+        let pitch = if self.projection.is_active() { self.tilt() } else { 0. };
+        Some(ScreenCamera { view, projection, pitch })
     }
 }
 
@@ -52,6 +58,16 @@ impl ScreenCamera {
         make(v.center, v.zoom, v.bearing, v.width as f64, v.height as f64, v.pixel_ratio)
     }
 
+    /// The projection of a globe or of anything tilted.
+    fn curved(&self) -> Option<crate::projection::Projection> {
+        let weight = match self.projection {
+            ScreenProjection::Globe(weight) => weight,
+            _ if self.pitch != 0. => 0.,
+            _ => return None,
+        };
+        Some(Warp::globe_projection(&self.view, weight, self.pitch).0)
+    }
+
     // The globe projection is centered, with y up. Warp turns the output
     // around the center in device pixels, after scaling to the rounded size.
     fn rotate(&self, [x, y]: [f64; 2], bearing: f64) -> [f64; 2] {
@@ -67,8 +83,8 @@ impl ScreenCamera {
             return None;
         }
         let v = self.view;
-        let point = if let ScreenProjection::Globe(weight) = self.projection {
-            let [x, y] = Warp::globe_projection(&v, weight, 0.).0.forward(lng, lat);
+        let point = if let Some(projection) = self.curved() {
+            let [x, y] = projection.forward(lng, lat);
             let [dx, dy] = self.rotate([x, -y], -v.bearing);
             [v.width as f64 / 2.0 + dx, v.height as f64 / 2.0 + dy]
         } else {
@@ -91,9 +107,9 @@ impl ScreenCamera {
             return None;
         }
         let v = self.view;
-        if let ScreenProjection::Globe(weight) = self.projection {
+        if let Some(projection) = self.curved() {
             let [dx, dy] = self.rotate([x - v.width as f64 / 2.0, y - v.height as f64 / 2.0], v.bearing);
-            return Warp::globe_projection(&v, weight, 0.).0.inverse([dx, -dy]);
+            return projection.inverse([dx, -dy]);
         }
         let t = self.flat();
         let [sx, sy] = self.scale();
@@ -147,6 +163,24 @@ mod tests {
             let css = [(device[0] - m) / sx, (device[1] - m) / sy];
             close(camera.project(ll).unwrap(), css);
             close(camera.unproject(css).unwrap(), ll);
+        }
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    #[test]
+    fn a_tilted_camera_finds_the_ground_again() {
+        let view = View { center: [139.5, 35.5], zoom: 3.0, bearing: 37.0, ..View::tile(0, 0, 0, 512) };
+        for projection in ["mercator", "vertical-perspective"] {
+            let style = format!(r#"{{"version":8,"projection":{{"type":"{projection}"}},"sources":{{}},"layers":[]}}"#);
+            let mut r = Renderer::new(&style, View { tiled: false, ..view }).unwrap();
+            let flat = r.screen_camera().unwrap().project([150., 45.]).unwrap();
+            r.set_gpu_pitch(50.);
+            let camera = r.screen_camera().unwrap();
+            assert_eq!(camera.projection == ScreenProjection::Mercator, projection == "mercator");
+            close(camera.project(view.center).unwrap(), [256.; 2]);
+            let tilted = camera.project([150., 45.]).unwrap();
+            assert!((tilted[1] - flat[1]).abs() > 5., "{tilted:?} vs {flat:?}");
+            close(camera.unproject(tilted).unwrap(), [150., 45.]);
         }
     }
 

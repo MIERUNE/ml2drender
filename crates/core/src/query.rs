@@ -10,6 +10,7 @@ mod source;
 mod symbol;
 mod tile;
 
+pub(crate) use line::Plane;
 pub(crate) use source::SourceSnapshot;
 
 use crate::{
@@ -265,6 +266,7 @@ pub(crate) struct LayerIndex {
     shapes: Vec<Shape>,
     edges: Vec<[Point; 2]>,
     line_points: Vec<Point>,
+    plane: Option<line::Plane>,
     masks: Vec<crate::render::raster::Mask>,
     cells: HashMap<(u32, u32), Vec<usize>>,
     large: Vec<usize>,
@@ -295,6 +297,7 @@ impl LayerIndex {
             shapes: Vec::new(),
             edges: Vec::new(),
             line_points: Vec::new(),
+            plane: None,
             masks: Vec::new(),
             cells: HashMap::default(),
             large: Vec::new(),
@@ -359,6 +362,9 @@ pub struct FeatureIndex {
     terrain: Option<extrusion::Terrain>,
     #[cfg(feature = "gpu-prototype")]
     drape: Option<crate::gpu::camera::Drape>,
+    /// What the picture of the ground, in which the flat layers are, has more than the view on each side.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) ground_margin: [f64; 2],
     css: [f64; 2],
     identity: bool,
     clip: Bounds,
@@ -534,6 +540,8 @@ impl FeatureIndex {
         {
             return Ok("[]".into());
         }
+        #[cfg(feature = "gpu-prototype")]
+        let [r, b] = [r - 2. * self.ground_margin[0], b - 2. * self.ground_margin[1]];
         let x = |p: f64| l + p.clamp(0., w) * (r - l) / w;
         let y = |p: f64| t + p.clamp(0., h) * (b - t) / h;
         let bounds = [x(x0), y(y0), x(x1), y(y1)];

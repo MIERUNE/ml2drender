@@ -112,7 +112,9 @@ impl Projection {
             Method::Crs(p) => p.inverse(xy),
             Method::Globe(g) => {
                 let [lam, phi] = g.inverse(xy);
-                let lng = (g.lon_0 + lam.to_degrees() + 540.0).rem_euclid(360.0) - 180.0;
+                let lng = g.lon_0 + lam.to_degrees();
+                // Only a flat map has copies of the world.
+                let lng = if g.globeness == 0. { lng } else { (lng + 540.0).rem_euclid(360.0) - 180.0 };
                 let lat = phi.to_degrees();
                 (lng.is_finite() && lat.is_finite()).then_some([lng, lat])
             }
@@ -422,16 +424,20 @@ impl Projection {
         let zp = ny * g.sinph0 + nz * g.cosph0;
         let ([x, y], gw, facing) = g.camera([xp, yp], 1.0 - zp);
         let zp = if g.tilt.is_some() { facing } else { zp };
+        // Nothing next to a tilted camera or behind it shows either.
+        let ahead =
+            |w: f64, clip_d: f64| if g.tilt.is_some() { clip_d.min((w - g.least_w()) / g.dist) } else { clip_d };
         let round = [x * g.dist, y * g.dist, gw];
         if g.globeness >= 0.9999 {
-            return Some((round, zp - g.horizon_z));
+            return Some((round, ahead(gw, zp - g.horizon_z)));
         }
         // The transition blends in the point at the same distance on the flat map, as `forward` does.
         let [x, y] = g.flat(lam, phi);
         let ([x, y], w) = g.flat_camera([x + ax * g.radius, y - ay * g.radius]);
         let flat = [x * g.dist, y * g.dist, w];
         let clip_d = if g.globeness > 0.2 { zp - g.horizon_z } else { 1.0 };
-        Some((std::array::from_fn(|i| flat[i] + (round[i] - flat[i]) * g.globeness), clip_d))
+        let at: [f64; 3] = std::array::from_fn(|i| flat[i] + (round[i] - flat[i]) * g.globeness);
+        Some((at, ahead(at[2], clip_d)))
     }
 
     /// For a `Globe` projection: rotate the surface unit vector at `(lng, lat)` along its local
@@ -921,6 +927,11 @@ impl Globe {
     }
 
     fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+        if self.globeness == 0. {
+            let ([x, y], w) = self.flat_camera(self.flat(lam, phi));
+            let s = self.dist / w;
+            return if w <= self.least_w() { [f64::NAN; 2] } else { [x * s, y * s] };
+        }
         let ([gx, gy], gw, z) = self.forward_vp(lam, phi);
         if self.globeness >= 0.9999 {
             if z < self.horizon_z - 1e-12 || gw <= self.least_w() {
@@ -982,7 +993,7 @@ impl Globe {
             return self.inverse_vp(xy);
         }
         // Start from vertical-perspective inverse when inside the disk, else flat Mercator.
-        let mut lp = self.inverse_vp(xy);
+        let mut lp = if self.globeness == 0. { [f64::NAN; 2] } else { self.inverse_vp(xy) };
         if !lp[0].is_finite() {
             let mut flat = xy;
             if let Some(tilt) = &self.tilt {
@@ -1000,6 +1011,9 @@ impl Globe {
                 return [f64::NAN; 2];
             }
             lp = [lam, crate::tile::mercator_lat(my).to_radians()];
+            if self.globeness == 0. {
+                return lp;
+            }
         }
         // 2D Newton-Raphson on `forward(lam, phi) = xy`.
         let eps = 1e-7;

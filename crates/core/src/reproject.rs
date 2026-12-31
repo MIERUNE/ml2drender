@@ -232,6 +232,13 @@ pub(crate) struct ScreenFrame {
 
 impl Warp {
     /// Whether this warp renders MapLibre's globe / vertical-perspective projection.
+    /// The camera of a tilted flat map.
+    pub(crate) fn plane(&self) -> Option<crate::query::Plane> {
+        let ([sin, cos], ..) = self.proj.tilt().filter(|_| self.globe && self.globeness == 0.)?;
+        let [w, h] = self.size.map(|n| n as f64);
+        Some(crate::query::Plane { center: [w / 2., h / 2.], focal: 1.5 * h, pitch: [sin, cos] })
+    }
+
     pub fn is_globe(&self) -> bool {
         self.globe
     }
@@ -592,7 +599,9 @@ impl Warp {
         warp.reference_lng = reference_lng;
         // The central meridian itself (not a world copy of it): `world_to_screen` measures
         // longitudes from it.
-        warp.central_x = warp.proj.central_meridian().map(tile::mercator_x);
+        // A tilted flat map goes on with copies of the world.
+        let ends = !globe || globeness > 0.;
+        warp.central_x = warp.proj.central_meridian().filter(|_| ends).map(tile::mercator_x);
         warp.folds = warp.meets_itself();
         // The zoom styles are evaluated and tiles are chosen at: CRS units per pixel read as Web
         // Mercator at the equator (OGC scale denominators), so all tiles of a grid level share it
@@ -756,6 +765,9 @@ impl Warp {
         let Some([lng, lat]) = self.lnglat(x, y) else {
             return [f64::NAN; 2];
         };
+        if self.globe && self.globeness == 0. {
+            return [tile::mercator_x(lng), tile::mercator_y(lat).clamp(0.0, 1.0 - 1e-9)];
+        }
         // On a globe, MapLibre GL JS draws no further than its tile mesh's outline.
         if self.globe && self.limb.get_or_init(|| Limb::new(self)).as_ref().is_some_and(|l| !l.contains(x, y)) {
             return [f64::NAN; 2];
@@ -947,8 +959,11 @@ impl Warp {
         }
     }
 
-    /// The world copy of a tile that is on the map, whatever `tile.wrap` is.
+    /// The world copy of a tile that is on the map, whatever `tile.wrap` is. A tilted flat map has them all.
     pub(crate) fn tile_wrap(&self, tile: &crate::tile::RenderTile) -> f64 {
+        if self.globe && self.globeness == 0. {
+            return tile.wrap.into();
+        }
         let n = (1u64 << tile.canonical.z) as f64;
         self.central_x().map_or(0.0, |c| (c - (tile.canonical.x as f64 + 0.5) / n).round())
     }

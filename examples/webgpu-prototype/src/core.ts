@@ -196,7 +196,7 @@ export class Core {
   }
   /** Straight-alpha RGBA from the CPU renderer. */
   render(): Frame {
-    if (!this.#same || this.#terrain) throw new Error('The CPU view cannot represent terrain, or pitch on a flat map');
+    if (!this.#same || this.#terrain) throw new Error('The CPU view cannot represent terrain');
     return this.#frame(this.#w.renderer_render(this.#handle, 0));
   }
   #frame(ok: number, read = output): Frame {

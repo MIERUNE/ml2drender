@@ -2,7 +2,7 @@
 use super::*;
 use crate::render::dem::DemTile;
 use crate::render::{
-    globe::{GlobeCamera, Grid, NUMBERS},
+    globe::{GlobeCamera, NUMBERS},
     gpu::placement,
 };
 use std::rc::Rc;
@@ -102,13 +102,13 @@ impl RasterParams {
             ([low[0].min(p[0]), low[1].min(p[1])], [high[0].max(p[0]), high[1].max(p[1])])
         });
         let side = (high[0] - low[0]).max(high[1] - low[1]) / EXTENT;
-        // The copy of the world that is the nearest.
         let count = 2f64.powi(quad.tile.canonical.z.into());
         let middle = (f64::from(quad.tile.canonical.x) + (low[0] + high[0]) / 2. / EXTENT) / count;
-        let wrap = (ctx.transform.center[0] / ctx.transform.world_size - middle).round() as i32;
+        let nearest = (ctx.transform.center[0] / ctx.transform.world_size - middle).round() as i32;
+        let wrap = if globe.globeness == 0. { quad.tile.wrap } else { nearest };
         let overscaled_z = quad.tile.canonical.z.max(ctx.transform.zoom.max(0.) as u8);
         let tile = RenderTile { wrap, overscaled_z, ..quad.tile };
-        let n = (f64::from(Grid::of(&tile).cells) * side).ceil().clamp(if quad.subdivided { 16. } else { 1. }, 128.);
+        let n = (f64::from(globe.grid(&tile).cells) * side).ceil().clamp(if quad.subdivided { 16. } else { 1. }, 128.);
         let mut vertices = Vec::with_capacity((n * n) as usize * 6);
         for (y, x) in (0..n as usize).flat_map(|y| (0..n as usize).map(move |x| (y, x))) {
             let corner = |dx, dy| vertex(quad.at([(x + dx) as f64 / n, (y + dy) as f64 / n]));

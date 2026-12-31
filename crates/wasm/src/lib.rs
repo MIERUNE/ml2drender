@@ -574,6 +574,8 @@ fn write_urls(needs: &[ml2drender::Resource], previews: &[String]) -> usize {
 pub extern "C" fn renderer_needs(r: u32) -> usize {
     with_renderer(r, |renderer| {
         clear_out();
+        #[cfg(feature = "gpu-prototype")]
+        renderer.settle_gpu_ground();
         write_urls(&renderer.needs(), &[])
     })
 }
@@ -584,6 +586,8 @@ pub extern "C" fn renderer_needs(r: u32) -> usize {
 pub extern "C" fn renderer_progressive_needs(r: u32) -> usize {
     with_renderer(r, |renderer| {
         clear_out();
+        #[cfg(feature = "gpu-prototype")]
+        renderer.settle_gpu_ground();
         let (needs, previews) = renderer.progressive_needs();
         write_urls(&needs, &previews)
     })
@@ -1300,7 +1304,7 @@ pub extern "C" fn screen_point(
     } else {
         ScreenProjection::Globe(weight)
     };
-    let camera = ScreenCamera { view, projection };
+    let camera = ScreenCamera { view, projection, pitch: 0. };
     let point = if inverse != 0 { camera.unproject([x, y]) } else { camera.project([x, y]) };
     set_xy(point.unwrap_or([f64::NAN; 2]))
 }

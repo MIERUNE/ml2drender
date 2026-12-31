@@ -128,7 +128,8 @@ fn triangles(rows: &[[u32; 4]]) -> impl Iterator<Item = Triangle> {
 }
 
 pub(super) enum Terrain {
-    Grid(Arc<HeightField>, Box<GridView>),
+    /// The near one and that of the distance.
+    Grids(Vec<(Arc<HeightField>, GridView)>),
     Projected(Vec<Triangle>),
 }
 
@@ -140,14 +141,16 @@ impl FeatureIndex {
         self.terrain = Some(Terrain::Projected(triangles));
     }
 
-    pub(crate) fn grid_terrain(&mut self, grid: Arc<HeightField>, view: GridView, drape: Option<Drape>) {
+    pub(crate) fn grid_terrain(&mut self, grids: Vec<(Arc<HeightField>, GridView)>, drape: Option<Drape>) {
         self.drape = drape;
-        self.terrain = Some(Terrain::Grid(grid, Box::new(view)));
+        self.terrain = Some(Terrain::Grids(grids));
     }
 
     pub(crate) fn terrain_depth(&self, bounds: Bounds) -> Option<f64> {
         match self.terrain.as_ref()? {
-            Terrain::Grid(grid, view) => view.depth(grid, [bounds[0], bounds[1]]),
+            Terrain::Grids(grids) => {
+                grids.iter().filter_map(|(grid, view)| view.depth(grid, [bounds[0], bounds[1]])).min_by(f64::total_cmp)
+            }
             Terrain::Projected(tris) => {
                 tris.iter().filter_map(|&tri| depth(tri, bounds[0], bounds[1])).min_by(f64::total_cmp)
             }

@@ -67,7 +67,7 @@ pub(crate) fn globe_extrusions(
         // In a transition, the tile can be at both ends of the flat map.
         let mut other = Place { ..place };
         let other = globe.other_side(&mut other.numbers, turn, &mut other.to_screen).then_some(other);
-        let grid = Grid::of(&tf.tile);
+        let grid = globe.grid(&tf.tile);
         let meter = tile_meter(&tf.tile);
         let mut rows = Vec::new();
         let mut picks = Vec::new();
