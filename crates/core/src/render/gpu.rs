@@ -72,6 +72,11 @@ impl Channel {
     fn uses_sheet(self) -> bool {
         matches!(self, Self::Image | Self::Dash)
     }
+
+    /// Whether values are premultiplied RGBA colors in `[0, 1]`, packed as 4-byte RGBA8 on the GPU.
+    pub(crate) fn is_color(self) -> bool {
+        matches!(self, Self::Color | Self::Faint)
+    }
 }
 
 type Keys = (Channel, &'static [Paint]);
@@ -444,6 +449,8 @@ pub(crate) struct HeldShades {
     pub(crate) shades: Vec<Shade>,
     /// The rule that chose a shade for each slot.
     pub(crate) classes: Option<(Rule, Vec<u32>)>,
+    /// Whether this channel is uploaded as 4-byte RGBA8 (`unpack4x8unorm`) instead of `vec4f`.
+    pub(crate) packed: bool,
 }
 
 /// One feature's triangles, or a whole tile's.
@@ -542,7 +549,7 @@ pub(crate) struct TileShapes {
     pub(crate) to_screen: [f64; 4],
     pub(crate) revision: Revision,
     pub(crate) geometry: Geometry,
-    pub(crate) channels: Vec<(PaintInputs, Shades)>,
+    pub(crate) channels: Vec<(PaintInputs, Shades, bool)>,
     pub(crate) outline: Outline,
     pub(crate) repeat: Option<Repeat>,
     /// For the kind `kernel`.
@@ -955,8 +962,12 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         };
         // Slots mean the same place in the drawing order as long as there are as many of them.
         let count = shapes.slots();
-        let comparable =
-            held.filter(|h| h.kind == S::KIND && h.hashes.len() == count && h.channels.len() == channels.len());
+        let comparable = held.filter(|h| {
+            h.kind == S::KIND
+                && h.hashes.len() == count
+                && h.channels.len() == channels.len()
+                && h.channels.iter().zip(channels).all(|(hc, (ch, _))| hc.packed == ch.is_color())
+        });
         let slots = comparable.and_then(|held| match changed.as_deref() {
             Some(changed) => replaced(shapes, &mut scratch, held, changed.iter().copied()),
             // Many small writes cost more than one large one.
@@ -978,7 +989,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
                 let moved = known.and_then(|(held, _)| moved_hits(held, &new, reach));
                 hits = hits.zip(moved).map(|(a, b)| [a, b].concat());
             }
-            shades.push((inputs, new));
+            shades.push((inputs, new, painter.channel.is_color()));
         }
         let (turn, to_screen) = placement(ctx, &tf.tile, ctx.translate(layer, S::LAYER, &tf.tile));
         out.push(TileShapes {

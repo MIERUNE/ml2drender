@@ -178,9 +178,19 @@ export class Core {
     return this.#frame(this.#pitch === 0 ? this.#w.renderer_gpu_frame(this.#handle)
       : this.#w.renderer_gpu_frame_pitched(this.#handle, this.#pitch));
   }
+  /** Borrow the prepared GPU frame directly from Wasm linear memory without copying its payload.
+   * The view is only valid during `run` and before any further Wasm calls. */
+  withGpuFrame<T>(run: (frame: Frame) => T): T {
+    return this.#withFrame(this.#pitch === 0 ? this.#w.renderer_gpu_frame(this.#handle)
+      : this.#w.renderer_gpu_frame_pitched(this.#handle, this.#pitch), run);
+  }
   /** Like `gpuFrame`, with fades and paint transitions at a time in milliseconds. It shows what is there while resources are missing. */
   gpuFrameAt(now: number, symbolFade = 300): Frame {
     return this.#frame(this.#w.renderer_gpu_frame_ms(this.#handle, this.#pitch, 0, now, symbolFade));
+  }
+  /** Zero-copy variant of `gpuFrameAt` for callers that upload the frame synchronously. */
+  withGpuFrameAt<T>(now: number, symbolFade: number, run: (frame: Frame) => T): T {
+    return this.#withFrame(this.#w.renderer_gpu_frame_ms(this.#handle, this.#pitch, 0, now, symbolFade), run);
   }
   /** The CPU's frame at a time. */
   renderAt(now: number, symbolFade = 300): Frame {
@@ -195,6 +205,18 @@ export class Core {
     const bytes = output(this.#w);
     if (!ok) throw new Error(text(bytes));
     return { bytes, hits: new Hits(this.#w, this.#w.renderer_take_feature_index(this.#handle)) };
+  }
+  #withFrame<T>(ok: number, run: (frame: Frame) => T): T {
+    const hits = ok ? new Hits(this.#w, this.#w.renderer_take_feature_index(this.#handle)) : undefined;
+    try {
+      return withOutput(this.#w, bytes => {
+        if (!ok) throw new Error(text(bytes));
+        return run({ bytes, hits: hits! });
+      });
+    } catch (error) {
+      hits?.free();
+      throw error;
+    }
   }
   free() { this.#w.renderer_free(this.#handle); }
 }
