@@ -5,6 +5,7 @@ import { toLngLat, view } from './scene.ts';
 
 const canvas = document.querySelector('canvas')!;
 const pitch = document.querySelector<HTMLInputElement>('#pitch')!;
+const lighting = document.querySelector<HTMLInputElement>('#lighting')!;
 const hill = document.querySelector<HTMLInputElement>('#hill')!;
 const road = document.querySelector<HTMLInputElement>('#road')!;
 const height = document.querySelector<HTMLInputElement>('#height')!;
@@ -137,6 +138,12 @@ try {
     pick();
   };
   canvas.onpointerleave = () => { pointer = undefined; pick(); };
+  function setLighting() {
+    gpu.setGroundLighting(lighting.valueAsNumber / 100);
+    document.querySelector('#lightingValue')!.textContent = lighting.value + '%';
+  }
+  lighting.oninput = () => { setLighting(); gpu.redraw(); };
+  setLighting();
   pitch.oninput = hill.oninput = road.oninput = height.oninput = opacity.oninput = draw;
   draw();
 } catch (error) {

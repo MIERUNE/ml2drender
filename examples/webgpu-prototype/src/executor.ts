@@ -181,15 +181,33 @@ const BACKGROUND = `
 `;
 
 const SURFACE = `
-struct SurfaceView { transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f }
+struct SurfaceView {
+  transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
+  groundMix: f32, terrain: f32,
+}
 @group(0) @binding(0) var<uniform> view: SurfaceView;
-struct Surface { @builtin(position) pos: vec4f, @location(0) color: vec4f }
-@vertex fn vs(@location(0) p: vec3f, @location(1) color: vec4f) -> Surface {
-  return Surface(vec4f(p.xy * view.transform.xy + view.transform.zw, p.z, 1), color);
+struct Surface {
+  @builtin(position) pos: vec4f, @location(0) color: vec4f,
+  @location(1) lighting: vec2f,
+}
+@vertex fn vs(@location(0) p: vec3f, @location(1) word: u32) -> Surface {
+  let pos = vec4f(p.xy * view.transform.xy + view.transform.zw, p.z, 1);
+  if (view.terrain == 0.0) {
+    return Surface(pos, unpack4x8unorm(word), vec2f(1));
+  }
+  // CPU projection already divided by w. Recover near/w from depth to
+  // interpolate light in perspective even on coarse, tilted triangles.
+  let q = 1.0 - p.z;
+  let base = vec4f(202, 219, 184, 255) / 255.0;
+  if (word == 0u) { return Surface(pos, vec4f(0), vec2f(1)); }
+  return Surface(pos, base, vec2f(mix(1.0, bitcast<f32>(word), view.groundMix) * q, q));
+}
+fn illuminate(color: vec4f, lighting: vec2f) -> vec4f {
+  return vec4f(color.rgb * (lighting.x / max(lighting.y, 1e-9)), color.a);
 }
 `;
 const BUILDING = SURFACE + `
-@fragment fn fs(in: Surface) -> @location(0) vec4f { return in.color; }
+@fragment fn fs(in: Surface) -> @location(0) vec4f { return illuminate(in.color, in.lighting); }
 `;
 
 // Invert the perspective division at the fragment depth, just like
@@ -202,9 +220,9 @@ const DRAPE = SURFACE + `
   let w = view.camera.w / (1.0 - in.pos.z);
   let p = (in.pos.xy - center) * (w / view.camera.z);
   let xy = center + vec2f(p.x, p.y * view.camera.y + (view.camera.z - w) * view.camera.x);
-  if (any(xy < vec2f(0)) || any(xy >= view.size)) { return in.color; }
+  if (any(xy < vec2f(0)) || any(xy >= view.size)) { return illuminate(in.color, in.lighting); }
   let ink = textureSampleLevel(ground, linearSampler, xy / view.size, 0.0);
-  return ink + in.color * (1.0 - ink.a);
+  return illuminate(ink + in.color * (1.0 - ink.a), in.lighting);
 }
 `;
 
@@ -355,6 +373,13 @@ export class Executor {
   };
   /** Number of times this executor repainted its flat map texture. */
   groundPasses = 0;
+  #groundLighting = 0;
+
+  /** Apply slope lighting to the composed ground on the next draw. */
+  setGroundLighting(mix: number) {
+    if (!(mix >= 0 && mix <= 1)) throw new RangeError('Ground lighting must be between 0 and 1');
+    this.#groundLighting = mix;
+  }
   readonly #buildingPipelines: () => GPURenderPipeline[];
   #building?: GPURenderPipeline[];
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
@@ -415,7 +440,7 @@ export class Executor {
     };
     // First find the nearest surface, then blend it once even for coincident
     // triangles. Keep the depth/stencil target out of ordinary 2D frames.
-    const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['unorm8x4', 12]];
+    const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['uint32', 12]];
     this.#drapePipeline = () => pipeline(DRAPE, 0, formats, { compare: 'equal', passOp: 'increment-clamp' });
     this.#buildingPipelines = () => {
       return [pipeline(BUILDING, 0, formats, {}, true),
@@ -526,7 +551,9 @@ export class Executor {
     draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], dash, label }, i) =>
       data.set(kind === 'background' ? [sx, sy, tx, ty] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
-        ...(kind === 'terrain' && drape ? drape : dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows] : [0, 0, 0, 0]), pixelRatio], i * 64));
+        ...(kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
+          : dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows, pixelRatio]
+          : [0, 0, 0, 0, pixelRatio])], i * 64));
     this.#device.queue.writeBuffer(views.buffer, 0, data);
     if (this.#stencil?.width !== width || this.#stencil.height !== height) {
       this.#stencil?.destroy();

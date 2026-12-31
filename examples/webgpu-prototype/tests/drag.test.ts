@@ -92,6 +92,28 @@ for (const [name, layout, paint] of [
   }
 });
 
+test('ground lighting is opt-in and smooth with and without a map texture', async t => {
+  for (const draped of [false, true]) {
+    const { states, invalid } = await run('groundLighting', draped);
+    t.diagnostic(JSON.stringify(states));
+    assert.ok(invalid);
+    const [off, on, half, reset] = states;
+    assert.deepEqual(reset, off);
+    assert.deepEqual(off!.ground, [202, 202, 202, 202, 202]);
+    assert.equal(off!.center, draped ? 128 : 202);
+    assert.equal(off!.east, off!.center);
+    assert.ok(on!.east < half!.east && half!.east < off!.east);
+    for (const state of states) {
+      assert.deepEqual(state.hits, draped ? [7] : []);
+      assert.equal(state.passes, draped ? 1 : 0);
+    }
+    const lit = on!.ground;
+    assert.ok(lit[0]! > 202 && lit[4]! < 202);
+    assert.ok(lit.slice(1).every((value, i) => value < lit[i]!));
+    assert.ok(half!.ground.every((value, i) => Math.abs(value - (202 + lit[i]!) / 2) <= 1));
+  }
+});
+
 test('draped roads and fills follow the nearest visible ground through edits and resize', async t => {
   const states = await run('drape');
   assert.deepEqual(states.map(s => s.passes), [0, 1, 1, 1, 1, 1, 2, 3, 3]);
@@ -227,6 +249,9 @@ test('the building demo changes height and opacity', async () => {
   const box = (await demo.locator('canvas').boundingBox())!;
   await demo.mouse.move(box.x + box.width * 323 / 512, box.y + box.height * 96 / 512);
   if (process.env.BUILDING_SCREENSHOT) await demo.locator('main').screenshot({ path: process.env.BUILDING_SCREENSHOT });
+  assert.equal(await demo.textContent('#hit'), 'Building 9 · 105 m');
+  await demo.locator('#lighting').press('Home');
+  assert.equal(await demo.textContent('#lightingValue'), '0%');
   assert.equal(await demo.textContent('#hit'), 'Building 9 · 105 m');
   await demo.locator('#pitch').press('End');
   assert.equal(await demo.textContent('#pitchValue'), '60°');

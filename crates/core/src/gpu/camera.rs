@@ -43,6 +43,17 @@ impl HeightField {
         self.samples[y * self.size[0] + x] as f64
     }
 
+    // One normal per sample, shared across cell diagonals and grid edges.
+    // Use one-sided differences on the perimeter and meters on both axes.
+    fn light(&self, x: usize, y: usize, dx: f64, dy: f64) -> f64 {
+        let (l, r) = (x.saturating_sub(1), (x + 1).min(self.size[0] - 1));
+        let (t, b) = (y.saturating_sub(1), (y + 1).min(self.size[1] - 1));
+        let u = (self.z(r, y) - self.z(l, y)) / ((r - l) as f64 * dx);
+        let v = (self.z(x, b) - self.z(x, t)) / ((b - t) as f64 * dy);
+        // Fixed north-west light, scaled so level ground keeps its original color.
+        0.55 + 0.45 * ((1. + 0.55 * u + 0.45 * v) / (1. + u * u + v * v).sqrt()).clamp(0., 1.2)
+    }
+
     fn sample(&self, xy: [f64; 2]) -> f64 {
         let cell = |i: usize| {
             let v = ((xy[i] - self.origin[i]) / self.step[i]).clamp(0., (self.size[i] - 1) as f64);
@@ -114,14 +125,18 @@ impl<'a> Camera<'a> {
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), z| (lo.min(z), hi.max(z)))
     }
 
-    // Clip against a positive eye distance before dividing by w. Keep the
-    // original elevation alongside the clipped vertex for the wall gradient.
-    pub(crate) fn triangle(&self, points: [Point; 3], mut emit: impl FnMut([f32; 3], f64)) {
-        let camera = points.map(|[x, y, h]| {
+    pub(crate) fn triangle(&self, points: [Point; 3], emit: impl FnMut([f32; 3], f64)) {
+        self.clip_triangle(points.map(|p| (p, p[2])), emit);
+    }
+
+    // Clip before dividing by w. Interpolate the wall elevation or ground
+    // lighting at every new vertex on the near plane.
+    fn clip_triangle(&self, points: [(Point, f64); 3], mut emit: impl FnMut([f32; 3], f64)) {
+        let camera = points.map(|([x, y, h], value)| {
             let [u, v] = self.t.world_to_screen([x, y]);
             let dy = v - self.center[1];
             let z = (h - self.focus_z) * self.scale;
-            [u - self.center[0], dy * self.cos - z * self.sin, self.focal - dy * self.sin - z * self.cos, h]
+            [u - self.center[0], dy * self.cos - z * self.sin, self.focal - dy * self.sin - z * self.cos, value]
         });
         let near = self.focal * 0.01;
         let mut clipped = [[0.; 4]; 4];
@@ -177,25 +192,31 @@ impl<'a> Camera<'a> {
             }
             return rows;
         };
+        let dx = g.step[0] * self.t.world_size * self.t.pixel_ratio / self.scale;
+        let dy = g.step[1] * self.t.world_size * self.t.pixel_ratio / self.scale;
         let point = |x, y| {
-            [
+            let pos = [
                 (g.origin[0] + g.step[0] * x as f64) * self.t.world_size,
                 (g.origin[1] + g.step[1] * y as f64) * self.t.world_size,
                 g.z(x, y),
-            ]
+            ];
+            (pos, g.light(x, y, dx, dy))
         };
-        let dx = g.step[0] * self.t.world_size * self.t.pixel_ratio / self.scale;
-        let dy = g.step[1] * self.t.world_size * self.t.pixel_ratio / self.scale;
-        for y in 0..g.size[1] - 1 {
-            for x in 0..g.size[0] - 1 {
-                let (a, b, c, d) = (point(x, y), point(x + 1, y), point(x, y + 1), point(x + 1, y + 1));
-                for (tri, sx, sy) in [([a, b, d], b[2] - a[2], d[2] - b[2]), ([a, d, c], d[2] - c[2], c[2] - a[2])] {
-                    let (u, v) = (sx / dx, sy / dy);
-                    let light = 0.55 + 0.45 * ((1. + 0.55 * u + 0.45 * v) / (1. + u * u + v * v).sqrt()).clamp(0., 1.2);
-                    let rgb = [202., 219., 184.].map(|v| (v * light) as u8);
-                    let color = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 255]);
-                    self.triangle(tri, |[x, y, z], _| rows.push([x.to_bits(), y.to_bits(), z.to_bits(), color]));
+        // Keep just the previous row. The fourth word carries the light
+        // factor instead of building RGBA. Zero denotes the transparent plane.
+        let mut previous: Vec<_> = (0..g.size[0]).map(|x| point(x, 0)).collect();
+        for y in 1..g.size[1] {
+            let mut c = point(0, y);
+            let mut a = std::mem::replace(&mut previous[0], c);
+            for (x, above) in previous.iter_mut().enumerate().skip(1) {
+                let d = point(x, y);
+                let b = std::mem::replace(above, d);
+                for tri in [[a, b, d], [a, d, c]] {
+                    self.clip_triangle(tri, |[x, y, z], light| {
+                        rows.push([x.to_bits(), y.to_bits(), z.to_bits(), (light as f32).to_bits()]);
+                    });
                 }
+                (a, c) = (b, d);
             }
         }
         rows
@@ -209,4 +230,21 @@ fn sampling_follows_the_rendered_diagonal() {
     assert!(at(0.5, 0.5).abs() < 1e-8);
     assert!((at(0.75, 0.25) - 20.).abs() < 1e-8);
     assert!((at(0.25, 0.75) - 40.).abs() < 1e-8);
+}
+
+#[test]
+fn ground_lighting_uses_metric_slopes_even_at_grid_edges() {
+    let mut g = HeightField::new([-1., -1., 1., 1.], [3, 3], vec![0.; 9]).unwrap();
+    assert_eq!(g.light(1, 1, 2., 4.), 1.);
+    // Both slopes are one even though the grid spacing differs by axis.
+    g.samples = vec![0., 2., 4., 4., 6., 8., 8., 10., 12.];
+    for y in 0..3 {
+        for x in 0..3 {
+            let expected = 0.55 + 0.45 * 2. / 3_f64.sqrt();
+            assert!((g.light(x, y, 2., 4.) - expected).abs() < 1e-12);
+        }
+    }
+    g.samples = vec![0., 2., 0., 0., 2., 0., 0., 2., 0.];
+    assert_eq!(g.light(1, 1, 2., 4.), 1.);
+    assert!(g.light(2, 1, 2., 4.) < 1.);
 }

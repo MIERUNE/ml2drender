@@ -13,7 +13,7 @@ pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 
 ## Flat-roof buildings
 
-With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Tilt the camera, raise the hills and change the road width, tower height or building opacity. Point at a building, road, river or parcel to identify it. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and a synthetic elevation grid.
+With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Tilt the camera, raise the hills and adjust the ground lighting, road width, tower height or building opacity. Point at a building, road, river or parcel to identify it. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and a synthetic elevation grid.
 
 The prototype evaluates `fill-extrusion-height`, base, color, optional roof color, opacity, translation and vertical gradient. It reuses the footprint triangles for roofs and builds walls along exterior and courtyard rings. Interactive frames use perspective with a single meter scale at the view center. Tile output uses an orthographic view of roofs so each tile does not introduce its own perspective.
 
@@ -44,15 +44,28 @@ The executor reuses the texture when only pitch, elevation or buildings change. 
 
 Point queries use the same inverse projection to search the existing flat index. A foreground ridge or building hides the ground behind it. Picking follows vector geometry, so a partially covered edge or a dash gap can differ from the sampled color. Box queries in a draped scene return an unsupported error.
 
+### Ground lighting
+
+Slope lighting is off by default. The buildings demo opts in at full strength. Use its Ground lighting slider to compare the same view with and without shading. After presenting a frame, the host can adjust lighting without asking the core for another frame.
+
+```ts
+executor.setGroundLighting(0.5); // 0 to 1
+executor.redraw();
+```
+
+The core computes one brightness per elevation sample under a fixed northwestern light. It uses centered differences in meters, with one-sided differences at the boundary. Neighboring triangles share these values. The shader interpolates brightness with perspective correction and applies it once to the combined ground, including opaque roads and fills. Flat ground, buildings, alpha, depth and picking are unchanged. The fourth word of each 16-byte surface vertex holds the brightness for terrain and packed RGBA for buildings.
+
+This control belongs to the prototype executor. It does not parse an experimental style property or adjust lighting with pitch. The WebGPU path does not yet draw `hillshade` layers. For imagery with relief already baked in, leave lighting at zero to avoid shading slopes twice.
+
 ### Visibility and limits
 
 WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use projected triangles from the presented frame, including terrain occlusion, before applying layer filters. Without a draped map, box queries report intersecting geometry including hidden surfaces.
 
-Pitch and terrain currently require a north-up Mercator viewport. Symbols and circles still require the flat view. The CPU renderer skips extrusions. The prototype uses fixed lighting and has no label occlusion. Patterns, shaped roofs, rounded corners and ambient occlusion are unsupported. It projects and packs the mesh on the CPU every frame, even when no vertex bytes change. The 2D editing timings below do not measure this work.
+Pitch and terrain currently require a north-up Mercator viewport. Symbols and circles still require the flat view. The CPU renderer skips extrusions. The prototype uses fixed lighting and has no label occlusion. Patterns, shaped roofs, rounded corners and ambient occlusion are unsupported. The core projects and packs the mesh on the CPU for every new frame, even when no vertex bytes change. An executor-only redraw reuses that mesh. The 2D editing timings below do not measure this work.
 
-Run `node --test --test-name-pattern='extrusions|building demo|foreground ridge|draped roads' tests/drag.test.ts` after building Wasm. The Chrome tests probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change.
+Run `node --test --test-name-pattern='extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change.
 
-### Cost of moving the camera
+### Cost of camera and scene changes
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. It excludes GPU completion and display latency.
 
@@ -61,11 +74,12 @@ One local run with 25 buildings, 25 parcels, a river, 12 roads, a 129 × 129 syn
 | Control | Handler time | Bytes written |
 | --- | ---: | ---: |
 | Camera pitch | 1.4 ms | 155,360 |
-| One tower height | 1.4 ms | 6,368 |
+| One tower height | 1.5 ms | 6,368 |
 | Hill height | 2.0 ms | 126,608 |
 | Road width | 1.4 ms | 6,016 |
+| Ground lighting | 0.2 ms | 5,888 |
 
-The counts include per-draw uniforms even when the ground texture is reused. The screen-space mesh changes with the camera. A future world-space mesh could keep positions on the GPU and send a camera transform. Compare hit accuracy and CPU picking cost before making that change.
+Lighting changes write only the per-draw uniforms. The map texture, terrain mesh and hit index stay in place. The screen-space mesh changes with the camera. A future world-space mesh could keep positions on the GPU and send a camera transform. Compare hit accuracy and CPU picking cost before making that change.
 
 ## How it works
 

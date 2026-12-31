@@ -230,6 +230,43 @@ const tests = {
     return out;
   },
 
+  async groundLighting(draped: boolean) {
+    // One ridge. The west slope faces the light, the east slope faces away.
+    const [west, north] = toLngLat(0, 0), [east, south] = toLngLat(512, 512);
+    const core = new Core(wasm, { version: 8, sources: {
+      road: { type: 'geojson', data: { type: 'Feature', id: 7, properties: {},
+        geometry: { type: 'LineString', coordinates: [toLngLat(30, 256), toLngLat(482, 256)] } } },
+    }, layers: [
+      { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+      ...(draped ? [{ id: 'road', type: 'line', source: 'road',
+        paint: { 'line-color': '#808080', 'line-width': 40 } }] : []),
+    ] }, { ...view(), pitch: 25 });
+    const executor = await gpu();
+    core.setTerrain({ columns: 3, rows: 2, bounds: [west, south, east, north],
+      elevations: new Float32Array([0, 2500, 0, 0, 2500, 0]) });
+    executor.prepare(core.gpuFrame());
+    executor.present();
+    const sample = async () => {
+      const pixels = await executor.pixels();
+      const red = (x: number, y: number) => pixels[(y * 512 + x) * 4]!;
+      return { ground: [128, 192, 256, 320, 384].map(x => red(x, 196)),
+        east: red(320, 270), center: red(256, 256), passes: executor.groundPasses, hits: executor.hits(256, 256) };
+    };
+    const states = [await sample()];
+    for (const mix of [1, 0.5, 0]) {
+      executor.setGroundLighting(mix);
+      executor.redraw();
+      states.push(await sample());
+    }
+    const invalid = [-0.1, 1.01, NaN].every(value => {
+      try { executor.setGroundLighting(value); } catch (e) { return e instanceof RangeError; }
+      return false;
+    });
+    executor.destroy();
+    core.free();
+    return { states, invalid };
+  },
+
   async drape() {
     const area = (id: number, x: number, y: number, w: number, h: number) => ({
       type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[
