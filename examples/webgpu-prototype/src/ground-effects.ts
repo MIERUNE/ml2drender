@@ -8,7 +8,7 @@ export class GroundEffects {
 
   constructor(private readonly device: GPUDevice, viewLayout: GPUBindGroupLayout) {
     const mask = device.createShaderModule({ code: `
-      struct View { transform: vec4f, pixel: vec2f, size: vec2f, rotation: vec4f }
+      struct View { transform: vec4f, pixel: vec2f, size: vec2f, rotation: vec4f, shadow: f32, ao: f32, radius: f32 }
       @group(0) @binding(0) var<uniform> view: View;
       struct Pixel { @builtin(position) pos: vec4f, @location(0) strength: f32 }
       fn project(p: vec3f) -> Pixel {
@@ -19,9 +19,9 @@ export class GroundEffects {
         }
         return Pixel(vec4f(xy * view.transform.xy + view.transform.zw, 0, 1), p.z);
       }
-      @vertex fn vs(@location(0) p: vec3f) -> Pixel { return project(p); }
-      // A contact instance stores two endpoints, a perpendicular offset,
-      // radius and darkness. Expand the two strips and a cap at the first
+      @vertex fn vs(@location(0) p: vec3f) -> Pixel { return project(vec3f(p.xy, p.z * view.shadow)); }
+      // A contact instance stores two endpoints, a unit perpendicular
+      // and the feature opacity. Expand the two strips and a cap at the first
       // endpoint. Every vertex of the closed ring starts exactly one edge.
       const C = 0.8660254037844386;
       const cap = array<vec2f, 12>(
@@ -31,17 +31,17 @@ export class GroundEffects {
       @vertex fn contact(@builtin(vertex_index) i: u32, @location(0) edge: vec4f,
                          @location(1) band: vec4f) -> Pixel {
         var p = edge.xy;
-        var strength = band.w;
+        var strength = band.w * view.ao;
         if (i < 12u) {
           let k = i % 6u;
           if (k == 1u || k >= 4u) { p = edge.zw; }
           if (k >= 2u && k <= 4u) {
-            p += select(-band.xy, band.xy, i >= 6u);
+            p += view.radius * select(-band.xy, band.xy, i >= 6u);
             strength = 0.;
           }
         } else if (i % 3u != 0u) {
           let sector = (i - 12u) / 3u;
-          p += band.z * cap[(sector + i % 3u - 1u) % 12u];
+          p += view.radius * cap[(sector + i % 3u - 1u) % 12u];
           strength = 0.;
         }
         return project(vec3f(p, strength));
@@ -87,7 +87,7 @@ export class GroundEffects {
   }
 
   draw(encoder: GPUCommandEncoder, target: GPUTextureView, width: number, height: number,
-       views: GPUBindGroup, offset: number, vertices: GPUBuffer, rows: number, contacts: number) {
+       views: GPUBindGroup, layers: { offset: number; vertices: GPUBuffer; rows: number; contacts: number }[]) {
     if (this.#target?.texture.width !== width || this.#target.texture.height !== height) {
       this.release();
       const texture = this.device.createTexture({ size: [width, height], format: 'r8unorm',
@@ -99,17 +99,19 @@ export class GroundEffects {
     }
     const mask = encoder.beginRenderPass({ colorAttachments: [{ view: this.#target.view,
       clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
-    const shadows = rows - contacts * 2;
-    mask.setBindGroup(0, views, [offset]);
-    if (shadows) {
-      mask.setPipeline(this.#mask);
-      mask.setVertexBuffer(0, vertices);
-      mask.draw(shadows);
-    }
-    if (contacts) {
-      mask.setPipeline(this.#contact);
-      mask.setVertexBuffer(0, vertices, shadows * 16);
-      mask.draw(48, contacts);
+    for (const { offset, vertices, rows, contacts } of layers) {
+      const shadows = rows - contacts * 2;
+      mask.setBindGroup(0, views, [offset]);
+      if (shadows) {
+        mask.setPipeline(this.#mask);
+        mask.setVertexBuffer(0, vertices);
+        mask.draw(shadows);
+      }
+      if (contacts) {
+        mask.setPipeline(this.#contact);
+        mask.setVertexBuffer(0, vertices, shadows * 16);
+        mask.draw(48, contacts);
+      }
     }
     mask.end();
     const overlay = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }] });

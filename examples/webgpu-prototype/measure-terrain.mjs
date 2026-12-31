@@ -3,7 +3,7 @@ import { createServer } from 'vite';
 
 
 // Time the synchronous input handler and count bytes passed to writeBuffer.
-// Neither number measures presentation or GPU completion.
+// --queue also waits for GPU completion. Neither timing measures presentation.
 if (process.argv.includes('--wasm')) throw new Error('Run this script in each checkout with its own Wasm and executor');
 const server = await createServer({ root: import.meta.dirname, logLevel: 'error', server: { port: 0 } });
 await server.listen();
@@ -27,7 +27,9 @@ try {
       return send.apply(this, args);
     };
   });
-  await page.goto(new URL('buildings.html', server.resolvedUrls.local[0]).href);
+  const url = new URL('buildings.html', server.resolvedUrls.local[0]);
+  if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
+  await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
   if (process.argv.includes('--samples')) {
     const samples = await page.evaluate(async () => {
@@ -78,10 +80,10 @@ try {
 }
 
 async function measureSliders(page) {
-  const out = await page.evaluate(async () => {
+  const out = await page.evaluate(async queue => {
     const results = {};
     for (const [id, start] of [['pitch', 30], ['height', 90], ['hill', 42], ['road', 3], ['lighting', 70],
-      ['rise', 3], ['direction', 50], ['shadow', 20], ['wall', 30], ['ground', 30], ['bearing', 15]]) {
+      ['rise', 3], ['direction', 50], ['shadow', 20], ['wall', 30], ['ground', 30], ['groundRadius', 3], ['bearing', 15]]) {
       const slider = document.getElementById(id);
       const rows = [];
       for (let i = 0; i < 41; i++) {
@@ -91,13 +93,15 @@ async function measureSliders(page) {
         const before = performance.now();
         slider.dispatchEvent(new Event('input'));
         const ms = performance.now() - before;
-        if (i >= 10) rows.push([ms, window.written]);
+        if (queue) await window.mapQueue.onSubmittedWorkDone();
+        if (i >= 10) rows.push([ms, window.written, performance.now() - before]);
       }
       const median = j => rows.map(row => row[j]).sort((a, b) => a - b)[15];
-      results[id] = { milliseconds: +median(0).toFixed(2), bytes: median(1) };
+      results[id] = { milliseconds: +median(0).toFixed(2), bytes: median(1),
+        ...(queue ? { throughQueueMs: +median(2).toFixed(2) } : {}) };
     }
     return results;
-  });
+  }, process.argv.includes('--queue'));
   console.log('Medians of 31 updates per slider after 10 warm-ups');
   console.table(out);
 }

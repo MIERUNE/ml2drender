@@ -1,13 +1,23 @@
 //! Pick the same surface that won the layer's depth test. The index holds
-//! projected triangles or the height field and camera, independent of later camera changes and GPU buffers.
-use super::{Bounds, FeatureIndex, LayerIndex, Shape};
-use crate::gpu::camera::{Drape, GridView, HeightField};
+//! frame-local vertices and the tilt that was used to present them.
+use super::{Bounds, FeatureIndex, LayerIndex, Shape, tile::overlaps};
+use crate::gpu::{
+    Surface,
+    camera::{Drape, GridView, HeightField, Tilt},
+};
 use std::sync::Arc;
 
 type Triangle = [[f32; 3]; 3];
 pub(super) struct Building {
     pub(super) bounds: Bounds,
-    triangles: Vec<Triangle>,
+    surface: Surface,
+    tilt: Option<Tilt>,
+    range: std::ops::Range<usize>,
+}
+
+// Read the projected position, ignoring the packed color or terrain lighting.
+fn triangles(rows: &[[u32; 4]]) -> impl Iterator<Item = Triangle> {
+    rows.as_chunks::<3>().0.iter().map(|tri| tri.map(|v| [v[0], v[1], v[2]].map(f32::from_bits)))
 }
 
 pub(super) enum Terrain {
@@ -52,26 +62,22 @@ impl FeatureIndex {
         }
         Some((layer, id))
     }
-    pub(crate) fn extrusion(&mut self, words: &[[u32; 4]]) {
-        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        let triangles = words
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|tri| {
-                [0, 1, 2].map(|i| {
-                    let [x, y, z, _] = tri[i].map(f32::from_bits);
-                    bounds[0] = bounds[0].min(x.into());
-                    bounds[1] = bounds[1].min(y.into());
-                    bounds[2] = bounds[2].max(x.into());
-                    bounds[3] = bounds[3].max(y.into());
-                    [x, y, z]
-                })
-            })
-            .collect::<Vec<_>>();
-        if !triangles.is_empty() {
-            self.active().shapes.push(Shape::Building(Box::new(Building { bounds, triangles })));
+    pub(crate) fn extrusion(
+        &mut self,
+        surface: &Surface,
+        range: std::ops::Range<usize>,
+        extent: [[f32; 3]; 2],
+        tilt: Option<Tilt>,
+    ) {
+        let bounds = match tilt {
+            Some(p) => p.bounds(extent),
+            None => [extent[0][0], extent[0][1], extent[1][0], extent[1][1]].map(f64::from),
+        };
+        if !overlaps(bounds, self.clip) {
+            return;
         }
+        let building = Building { bounds, surface: surface.clone(), range, tilt };
+        self.active().shapes.push(Shape::Building(Box::new(building)));
     }
 }
 
@@ -84,12 +90,32 @@ fn depth(tri: Triangle, x: f64, y: f64) -> Option<f64> {
 }
 
 impl Building {
+    fn triangles(&self) -> impl Iterator<Item = Triangle> {
+        triangles(&self.surface[self.range.clone()]).flat_map(|tri| {
+            // At most two triangles survive clipping against the near plane.
+            let mut pair = [tri, tri];
+            let mut count = 0;
+            if let Some(tilt) = self.tilt {
+                tilt.clip(tri, |p| {
+                    pair[count / 3][count % 3] = p;
+                    count += 1;
+                });
+            } else {
+                count = 3;
+            }
+            pair.into_iter().take(count / 3)
+        })
+    }
+
     pub(super) fn intersects(&self, [x, y, r, b]: Bounds) -> bool {
+        if !overlaps(self.bounds, [x, y, r, b]) {
+            return false;
+        }
         if x == r && y == b {
-            return self.triangles.iter().any(|&tri| depth(tri, x, y).is_some());
+            return self.triangles().any(|tri| depth(tri, x, y).is_some());
         }
         // Separating axes of the box and of each triangle.
-        self.triangles.iter().any(|&tri| {
+        self.triangles().any(|tri| {
             let p = tri.map(|[x, y, _]| [f64::from(x), f64::from(y)]);
             let edge = |i: usize| {
                 let [x, y] = p[i];
@@ -111,11 +137,13 @@ impl LayerIndex {
         self.candidates(bounds)
             .filter_map(|id| {
                 let Shape::Building(building) = &self.shapes[self.records[id].shapes.start] else { return None };
-                let z = building
-                    .triangles
-                    .iter()
-                    .filter_map(|&tri| depth(tri, bounds[0], bounds[1]))
-                    .min_by(f64::total_cmp)?;
+                // A grid cell can cover many small buildings. Reject their
+                // individual boxes before projecting any roof or wall.
+                if !overlaps(building.bounds, bounds) {
+                    return None;
+                }
+                let z =
+                    building.triangles().filter_map(|tri| depth(tri, bounds[0], bounds[1])).min_by(f64::total_cmp)?;
                 Some((id, z))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))

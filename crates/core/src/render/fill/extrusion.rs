@@ -5,9 +5,11 @@ mod roof;
 use super::*;
 use crate::{Error, FeatureIndex, expression::style::Paint};
 use ex::style::Layout;
-pub(crate) use lighting::{Effects, ExtrusionLight};
+use lighting::Effects;
+pub(crate) use lighting::ExtrusionLight;
 
-use crate::gpu::camera::Camera;
+use crate::gpu::{Surface, camera::Camera};
+use crate::render::changes::Revision;
 type Vertex = [f64; 3];
 
 // Clip one triangle in tile x/y and metres above ground, before projection. Only the original ring edges become walls, never the cut edges.
@@ -45,6 +47,9 @@ fn clip(points: &[Vertex; 3], mut emit: impl FnMut([Vertex; 3])) {
 }
 
 fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
+    if a[2] == b[2] && a[2] == c[2] {
+        return [0., 0., 1.];
+    }
     let edge = |p: Vertex| [p[0] - a[0], p[1] - a[1], (p[2] - a[2]) * meter];
     let ([x, y, z], [u, v, w]) = (edge(b), edge(c));
     let n = [y * w - z * v, z * u - x * w, x * v - y * u];
@@ -55,6 +60,61 @@ fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
     n.map(|k| k * n[2].signum() / len)
 }
 
+// Keep the last visible mesh per layer. Re-evaluating the small set of
+// style values avoids guessing which expressions depend on state or zoom.
+#[derive(PartialEq)]
+struct Style {
+    group: usize,
+    height: f64,
+    base: f64,
+    opacity: f64,
+    wall: [f32; 3],
+    roof: [f32; 3],
+    // The common flat roof needs no string allocation.
+    shape: Option<String>,
+    direction: Option<f64>,
+    rise: Option<f64>,
+}
+
+#[derive(PartialEq)]
+struct TileInput {
+    tile: RenderTile,
+    revision: Revision,
+    rounded: Option<Revision>,
+    translate: [f64; 2],
+    styles: Vec<Style>,
+}
+
+#[derive(PartialEq)]
+struct Inputs {
+    // North-up coordinates are offsets in device pixels. Pitch and bearing
+    // only affect the draw transform unless they also change style inputs.
+    center: [f64; 2],
+    world_size: f64,
+    pixel_ratio: f64,
+    light: ExtrusionLight,
+    gradient: bool,
+    wall_ao: f64,
+    wall_radius: f64,
+    contacts: bool,
+    tiles: Vec<TileInput>,
+}
+
+struct Pick {
+    tile: usize,
+    feature: usize,
+    range: std::ops::Range<usize>,
+    extent: [[f32; 3]; 2],
+}
+
+pub(crate) struct ExtrusionMesh {
+    inputs: Inputs,
+    picks: Vec<Pick>,
+    pub(crate) rows: Surface,
+    pub(crate) effects: Surface,
+    pub(crate) contacts: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_extrusions(
     layer: &Layer,
@@ -63,9 +123,9 @@ pub(crate) fn gpu_extrusions(
     bounds: [usize; 4],
     camera: &Camera,
     light: &ExtrusionLight,
-    effects: &mut Effects,
-    mut index: Option<&mut FeatureIndex>,
-) -> Result<Vec<[u32; 4]>, Error> {
+    previous: Option<&Rc<ExtrusionMesh>>,
+    index: Option<&mut FeatureIndex>,
+) -> Result<(Rc<ExtrusionMesh>, [f64; 2]), Error> {
     let t = ctx.transform;
     let unsupported = |what: &str| Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id()));
     if t.identity {
@@ -74,8 +134,7 @@ pub(crate) fn gpu_extrusions(
     if layer.paint_properties().is_set(Paint::FillExtrusionPattern) {
         return Err(unsupported("extrusion pattern"));
     }
-    let mut rows = Vec::new();
-    let mut picks = Vec::new();
+
     let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
     let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
     let wall_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallIntensity)).clamp(0., 1.);
@@ -89,23 +148,26 @@ pub(crate) fn gpu_extrusions(
         .layout_properties()
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
-    let mut shaper = super::gpu::Shaper::default();
-    if let Some(idx) = &mut index {
-        idx.begin_layer(layer, bounds);
-    }
-    for tf in tiles {
+    let mut buckets = Vec::with_capacity(tiles.len());
+    let mut inputs = Inputs {
+        center: t.center,
+        world_size: t.world_size,
+        pixel_ratio: t.pixel_ratio,
+        light: light.geometry_light(),
+        gradient,
+        wall_ao,
+        wall_radius,
+        contacts: ground_ao > 0. && ground_radius > 0.,
+        tiles: Vec::with_capacity(tiles.len()),
+    };
+    for (i, tf) in tiles.iter().enumerate() {
+        let mut styles = Vec::new();
         // A layer can mix pitched and flat roofs. Both buckets have identical
         // feature ordering, but each has its own polygon and triangle ranges.
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
         let mut rounded = None;
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
-        let to_world = ctx.tile_to_world(&tf.tile);
-        let meter = camera.meter() * EXTENT / (ctx.tile_px(&tf.tile) * t.pixel_ratio);
-        let local = |p| {
-            let [x, y] = to_world(p);
-            camera.local([x + translate[0], y + translate[1]])
-        };
-        for (group, (f, polys)) in bucket.groups.iter().enumerate() {
+        for (group, (f, _)) in bucket.groups.iter().enumerate() {
             let feature = &bucket.features[*f];
             if feature.ty != GeomType::Polygon {
                 continue;
@@ -122,15 +184,81 @@ pub(crate) fn gpu_extrusions(
             let shape = shape.as_str().unwrap_or("flat");
             let direction = has_dir.then(|| num(&layout(Layout::FillExtrusionRoofDirection)));
             let rise = has_rise.then(|| num(&paint(Paint::FillExtrusionRoofHeight)).max(0.));
-            let (bucket, polys) = if shape == "flat" && rounding.is_some() {
-                let b = rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
-                (&**b, &b.groups[group].1)
-            } else {
-                (&*bucket, polys)
+            if shape == "flat" && rounding.is_some() {
+                rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
+            }
+            let alpha = opacity as f32;
+            let tint = |paint: &ex::Value| {
+                let [r, g, b, a] = super::super::color(paint, 1.);
+                [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. })
             };
-            let wall = paint(Paint::FillExtrusionColor);
-            let roof = if roof_color { paint(Paint::FillExtrusionRoofColor) } else { wall.clone() };
-            picks.clear();
+            let wall = tint(&paint(Paint::FillExtrusionColor));
+            let roof = if roof_color { tint(&paint(Paint::FillExtrusionRoofColor)) } else { wall };
+            styles.push(Style {
+                group,
+                height,
+                base,
+                opacity,
+                wall,
+                roof,
+                shape: (shape != "flat").then(|| shape.to_owned()),
+                direction,
+                rise,
+            });
+        }
+        // A turn can bring empty tiles into view. Keep the picks indexed
+        // relative to contributing tiles, even when the cover changes.
+        if styles.is_empty() {
+            continue;
+        }
+        inputs.tiles.push(TileInput {
+            tile: tf.tile,
+            revision: bucket.edits.log.now(),
+            rounded: rounded.as_ref().map(|b| b.edits.log.now()),
+            translate,
+            styles,
+        });
+        buckets.push((i, bucket, rounded));
+    }
+    let mesh = if let Some(old) = previous.filter(|old| !camera.tiled && old.inputs == inputs) {
+        Rc::clone(old)
+    } else {
+        Rc::new(build_mesh(inputs, &buckets, ctx, camera))
+    };
+    if let Some(idx) = index {
+        idx.begin_layer(layer, bounds);
+        for pick in &mesh.picks {
+            idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, camera.tilt());
+            let (i, bucket, _) = &buckets[pick.tile];
+            idx.finish_feature(&tiles[*i], &bucket.features[pick.feature]);
+        }
+    }
+    Ok((mesh, [ground_ao, ground_radius]))
+}
+
+type Buckets = (usize, Rc<FillBucket>, Option<Rc<FillBucket>>);
+
+fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -> ExtrusionMesh {
+    let t = ctx.transform;
+    let Inputs { gradient, wall_ao, wall_radius, ref light, .. } = inputs;
+    let mut effects = Effects::default();
+    let mut rows = Vec::new();
+    let mut shaper = super::gpu::Shaper::default();
+    let mut picks = Vec::new();
+    for (tile, (input, (_, bucket, rounded))) in inputs.tiles.iter().zip(buckets).enumerate() {
+        let translate = input.translate;
+        let to_world = ctx.tile_to_world(&input.tile);
+        let meter = camera.meter() * EXTENT / (ctx.tile_px(&input.tile) * t.pixel_ratio);
+        let local = |p| {
+            let [x, y] = to_world(p);
+            camera.local([x + translate[0], y + translate[1]])
+        };
+        for &Style { group, height, base, opacity, wall, roof, ref shape, direction, rise } in &input.styles {
+            let shape = shape.as_deref().unwrap_or("flat");
+            let bucket = if shape == "flat" { rounded.as_ref().unwrap_or(bucket) } else { bucket };
+            let (f, polys) = &bucket.groups[group];
+            let alpha = opacity as f32;
+            let start = rows.len();
             for polygon in &bucket.polygons[polys.clone()] {
                 // Buffered copies in adjacent tiles have no surface here. In
                 // particular, do not upload their contact bands a second time.
@@ -145,13 +273,10 @@ pub(crate) fn gpu_extrusions(
                 let (low, anchor) = camera.foundation(points, &to_world);
                 let foot = if base == 0. && height > 0. { low - anchor } else { base };
                 let mut face = |tri: [Vertex; 3],
-                                color: &ex::Value,
+                                rgb: [f32; 3],
                                 normal: Option<Vertex>,
                                 wall_side: bool,
                                 effects: &mut Effects| {
-                    let [r, g, b, a] = super::super::color(color, 1.);
-                    let alpha = opacity as f32;
-                    let rgb = [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. });
                     let mut emit = |tri: [Vertex; 3]| {
                         if light.shadow > 0. && height > 0. {
                             light.cast(
@@ -171,10 +296,6 @@ pub(crate) fn gpu_extrusions(
                             let [u, v] = to_world([x, y]);
                             [u + translate[0], v + translate[1], anchor + h]
                         });
-                        if index.is_some() {
-                            camera
-                                .triangle(world, |[x, y, z], _| picks.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]));
-                        }
                         let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
                             let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
                                 .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
@@ -234,7 +355,7 @@ pub(crate) fn gpu_extrusions(
                 for tri in tris.as_chunks::<3>().0 {
                     profile.triangles([0, 1, 2].map(|i| points[tri[i]]), |facet| {
                         let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
-                        face(facet, &roof, normal, false, effects);
+                        face(facet, roof, normal, false, &mut effects);
                     });
                 }
                 if foot == height {
@@ -250,8 +371,8 @@ pub(crate) fn gpu_extrusions(
                         if len == 0. {
                             continue;
                         }
-                        if base == 0. && ground_ao > 0. && ground_radius > 0. {
-                            effects.contact(local(p), local(q), ground_radius, ground_ao * opacity);
+                        if base == 0. && inputs.contacts {
+                            effects.contact(local(p), local(q), opacity);
                         }
                         if camera.tiled && light.shadow == 0. {
                             continue;
@@ -261,8 +382,8 @@ pub(crate) fn gpu_extrusions(
                             let a = [c[0], c[1], foot];
                             let b = [d[0], d[1], foot];
                             let mut quad = |a, b, c, d| {
-                                face([a, b, d], &wall, Some(normal), true, effects);
-                                face([a, d, c], &wall, Some(normal), true, effects);
+                                face([a, b, d], wall, Some(normal), true, &mut effects);
+                                face([a, d, c], wall, Some(normal), true, &mut effects);
                             };
                             // Add a horizontal break so AO fades over meters, not the entire facade.
                             if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
@@ -276,11 +397,26 @@ pub(crate) fn gpu_extrusions(
                     }
                 }
             }
-            if let Some(idx) = &mut index {
-                idx.extrusion(&picks);
-                idx.finish_feature(tf, feature);
+            if start != rows.len() {
+                let mut lo = [f32::INFINITY; 3];
+                let mut hi = [f32::NEG_INFINITY; 3];
+                for v in &rows[start..] {
+                    for i in 0..3 {
+                        let a = f32::from_bits(v[i]);
+                        lo[i] = lo[i].min(a);
+                        hi[i] = hi[i].max(a);
+                    }
+                }
+                picks.push(Pick { tile, feature: *f, range: start..rows.len(), extent: [lo, hi] });
             }
         }
     }
-    Ok(rows)
+    let contacts = effects.contacts.len() / 2;
+    let mut mask = effects.shadows;
+    if mask.is_empty() {
+        mask = effects.contacts;
+    } else {
+        mask.extend(effects.contacts);
+    }
+    ExtrusionMesh { inputs, picks, rows: Surface::new(rows), effects: Surface::new(mask), contacts }
 }

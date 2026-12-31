@@ -245,6 +245,12 @@ test('pitch, shared depth and a foreground ridge agree with visible building hit
   assert.notDeepEqual(states[0]!.south.color, states[1]!.south.color);
 });
 
+test('two layers share one ground mask with independent AO strengths and radii', async () => {
+  const [both, short, long] = await run('sharedGroundMask');
+  assert.ok(short![0]! < long![0]! && short![1] === 255 && long![1]! < 255);
+  assert.deepEqual(both, [short![0], long![1]]);
+});
+
 test('roof styles, rounding, wall AO and ground shadows survive edits', async t => {
   const frames = await run('roofStyles');
   for (const f of frames) t.diagnostic(JSON.stringify(f));
@@ -267,7 +273,11 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   assert.equal(at('contact').far, 255);
   // Four wall instances, with no copies from neighboring tiles.
   assert.equal(at('contact').bytes, 4 * 32);
-  const roofs = frames.slice(6, 16);
+  assert.equal(at('weaker').bytes, 0);
+  assert.ok(at('weaker').near > at('contact').near && at('weaker').near < 255);
+  assert.equal(at('wider').bytes, 0);
+  assert.ok(at('wider').far < 255);
+  const roofs = frames.slice(frames.indexOf(at('skillion')), frames.indexOf(at('gableAgain')));
   assert.equal(new Set(roofs.map(f => f.hash)).size, 10);
   for (const roof of roofs) assert.deepEqual(roof.center, [42]);
   // A barrel has twelve bands of geometry. The color ramp should be

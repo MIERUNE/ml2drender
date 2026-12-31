@@ -26,6 +26,7 @@ use crate::{
     tile_resolution::FrameTiles,
 };
 use serde_json::{Value as J, json};
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 pub(crate) mod camera;
@@ -43,6 +44,16 @@ struct Clocks<'a> {
 const TERRAIN: usize = usize::MAX;
 const GROUND_EFFECTS: usize = usize::MAX - 1;
 
+// Each building layer can also have a separate ground-mask draw.
+struct Ground {
+    layer: usize,
+    contacts: usize,
+    ao: [f64; 2],
+}
+
+// The same vertices back both the GPU upload and a frame's surface hits.
+pub(crate) type Surface = Arc<Vec<[u32; 4]>>;
+
 /// What the executor holds, so that a frame can send the difference.
 #[derive(Default)]
 pub(crate) struct Meshes {
@@ -59,7 +70,8 @@ pub(crate) struct Meshes {
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
     /// By layer, those that `needs_pixels`.
     circles: HashMap<usize, (u32, Vec<[u32; 13]>)>,
-    buildings: HashMap<usize, (u32, Vec<[u32; 4]>)>,
+    buildings: HashMap<(usize, bool), (u32, Surface)>,
+    extrusions: HashMap<usize, Rc<render::ExtrusionMesh>>,
     /// By layer, the triangles of rasters, and the numbers of their paint.
     pictures: HashMap<usize, (u32, Vec<[u32; 5]>)>,
     numbers: HashMap<usize, (u32, Vec<[u32; 1]>)>,
@@ -71,7 +83,7 @@ pub(crate) struct Meshes {
 enum Part {
     Grid(camera::GridView),
     Circles(Vec<[u32; 13]>),
-    Buildings(Vec<[u32; 4]>),
+    Buildings(Surface, Option<Ground>),
     Background([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
     Sheets(Vec<render::Sheeted>),
@@ -219,12 +231,13 @@ fn vertex_buffer<const N: usize>(
     next: &mut u32,
     creates: &mut Vec<J>,
     drops: &mut Vec<u32>,
-    old: Option<(u32, Vec<[u32; N]>)>,
+    old: Option<(u32, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
 ) -> u32 {
     if let Some((id, previous)) = old {
+        let previous = previous.as_ref();
         if previous.len() == rows.len() {
-            update_records(out, id, "vertex", &previous, rows);
+            update_records(out, id, "vertex", previous, rows);
             return id;
         }
         drops.push(id);
@@ -304,6 +317,7 @@ impl Renderer {
             Some(Arc::new(camera::HeightField::new(bounds, size, samples)?))
         };
         self.gpu.grid_changed = true;
+        self.gpu.extrusions.clear();
         Ok(())
     }
 
@@ -417,7 +431,8 @@ impl Renderer {
         let mut drape = None;
         // The layers that this frame leaves out, by their position, and why.
         let mut refused: HashMap<usize, &str> = HashMap::default();
-        let mut effects = render::Effects::default();
+        let mut effects = Vec::new();
+        let mut extrusions = HashMap::default();
         let light = std::cell::OnceCell::new();
         let scene_light = || light.get_or_init(|| render::ExtrusionLight::new(self.style.light.as_deref(), &ctx));
         if pitch != 0. || meshes.grid.is_some() {
@@ -463,7 +478,7 @@ impl Renderer {
                     idx.terrain(&ground, drape);
                 }
                 if !ground.is_empty() {
-                    tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(ground)));
+                    tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(Arc::new(ground), None)));
                 }
             }
         }
@@ -526,7 +541,7 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
-                            let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                            let (scene, ao) = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                                 render::gpu_extrusions(
                                     layer,
                                     &ctx,
@@ -534,12 +549,25 @@ impl Renderer {
                                     clip,
                                     &camera,
                                     scene_light(),
-                                    &mut effects,
+                                    meshes.extrusions.get(&layer.index),
                                     index.as_deref_mut(),
                                 )
                             })?;
-                            if !rows.is_empty() {
-                                tiles.push(((layer.index, render::dummy_tile()), Part::Buildings(rows)));
+                            if !scene.rows.is_empty() {
+                                tiles.push((
+                                    (layer.index, render::dummy_tile()),
+                                    Part::Buildings(scene.rows.clone(), None),
+                                ));
+                            }
+                            if !scene.effects.is_empty() {
+                                let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
+                                effects.push((
+                                    (GROUND_EFFECTS, render::dummy_tile()),
+                                    Part::Buildings(scene.effects.clone(), Some(ground)),
+                                ));
+                            }
+                            if !camera.tiled {
+                                extrusions.insert(layer.index, scene);
                             }
                             return Ok(());
                         }
@@ -662,20 +690,14 @@ impl Renderer {
             }
         }
         // A single max mask for all casters, including layers above the first.
-        let contact_count = effects.contacts.len() / 2;
-        let effects = if effects.shadows.is_empty() {
-            effects.contacts
-        } else {
-            effects.shadows.append(&mut effects.contacts);
-            effects.shadows
-        };
         if !effects.is_empty() {
             let first = tiles
                 .iter()
-                .position(|((id, _), p)| *id != TERRAIN && matches!(p, Part::Buildings(_)))
+                .position(|((id, _), p)| *id != TERRAIN && matches!(p, Part::Buildings(..)))
                 .unwrap_or(tiles.len());
-            tiles.insert(first, ((GROUND_EFFECTS, render::dummy_tile()), Part::Buildings(effects)));
+            tiles.splice(first..first, effects);
         }
+        meshes.extrusions = extrusions;
         let inputs = index.as_mut().and_then(|index| {
             index.finish();
             self.defer_hits(index, (&self.transform, (w, h), false), frame, false)
@@ -847,31 +869,39 @@ impl Renderer {
                         "mark":0,"pieces":view.pieces(grid),"grid":view.uniforms()}));
                     continue;
                 }
-                Part::Buildings(rows) => {
-                    let id = vertex_buffer(
-                        &mut out,
-                        &mut meshes.next,
-                        &mut creates,
-                        &mut drops,
-                        old_buildings.remove(&key.0),
-                        &rows,
-                    );
+                Part::Buildings(rows, ground) => {
+                    let slot = (ground.as_ref().map_or(key.0, |g| g.layer), ground.is_some());
+                    let old = old_buildings.remove(&slot);
+                    let id = match &old {
+                        Some((id, prev)) if Arc::ptr_eq(prev, &rows) => *id,
+                        _ => vertex_buffer(
+                            &mut out,
+                            &mut meshes.next,
+                            &mut creates,
+                            &mut drops,
+                            old.as_ref().map(|(id, v)| (*id, v.as_slice())),
+                            &rows,
+                        ),
+                    };
                     let kind = match key.0 {
                         TERRAIN => "terrain",
-                        GROUND_EFFECTS => "effects",
+                        _ if ground.is_some() => "effects",
                         _ => "extrusion",
                     };
                     let mut draw = json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]});
                     if key.0 == GROUND_EFFECTS || (key.0 != TERRAIN && !camera.tiled) {
                         draw["rotation"] = json!(camera.rotation());
-                        if key.0 == GROUND_EFFECTS {
-                            draw["contacts"] = json!(contact_count);
-                        } else {
+                        if ground.is_none() {
                             draw["perspective"] = json!(camera.drape().0);
                         }
                     }
+                    if let Some(ground) = ground {
+                        draw["contacts"] = json!(ground.contacts);
+                        draw["ao"] = json!(ground.ao);
+                        draw["shadow"] = json!(scene_light().shadow);
+                    }
                     draws.push(draw);
-                    meshes.buildings.insert(key.0, (id, rows));
+                    meshes.buildings.insert(slot, (id, rows));
                     continue;
                 }
                 Part::Labels(labels) => {

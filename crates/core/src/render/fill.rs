@@ -11,7 +11,7 @@ mod build;
 #[cfg(feature = "gpu-prototype")]
 mod extrusion;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use extrusion::{Effects, ExtrusionLight, gpu_extrusions};
+pub(crate) use extrusion::{ExtrusionLight, ExtrusionMesh, gpu_extrusions};
 #[cfg(feature = "gpu-prototype")]
 mod gpu;
 #[cfg(feature = "gpu-prototype")]

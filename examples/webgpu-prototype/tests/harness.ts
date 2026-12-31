@@ -661,6 +661,31 @@ const tests = {
     return out;
   },
 
+  async sharedGroundMask() {
+    const points = [[90,110],[190,110],[190,210],[90,210],[90,110]].map(([x,y]) => toLngLat(x!,y!));
+    const layer = (id: string, ao: number, radius: number) => ({
+      id, type: 'fill-extrusion', source: 's', paint: {
+        'fill-extrusion-height': 800, 'fill-extrusion-ambient-occlusion-ground-intensity': ao,
+        'fill-extrusion-ambient-occlusion-ground-radius': radius,
+      },
+    });
+    const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson',
+      data: { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [points] } } } },
+      layers: [{ id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        layer('short', 0.9, 300), layer('long', 0.35, 650)] }, view());
+    const e = await gpu();
+    const frames = [];
+    for (const [short, long] of [[0.9,0.35], [0.9,0], [0,0.35]]) {
+      e.change(core, () => core.edit(['short','long'].map(id => ({ type: 'paint', id,
+        property: 'fill-extrusion-ambient-occlusion-ground-intensity', value: id === 'short' ? short : long }))));
+      const pixels = await e.pixels();
+      frames.push([194, 213].map(x => pixels[(160 * 512 + x) * 4]!));
+    }
+    e.destroy();
+    core.free();
+    return frames;
+  },
+
   async roofStyles() {
     // One block inside one tile. At z12 near the equator, 19.1 m is about a pixel.
     const polygon = { type: 'Polygon', coordinates: [[toLngLat(90, 110), toLngLat(190, 110),
@@ -705,6 +730,8 @@ const tests = {
       core.setGlobalState({ darkness: 0 });
       edit('ambient-occlusion-ground-intensity', 0.8);
     });
+    await capture('weaker', () => edit('ambient-occlusion-ground-intensity', 0.4));
+    await capture('wider', () => edit('ambient-occlusion-ground-radius', 650));
     await capture('clear', () => edit('ambient-occlusion-ground-intensity', 0));
     await capture('corners', () => edit('rounded-corner-distance', 650, 'layout'));
     for (const shape of ['skillion', 'gabled', 'hipped', 'half_hipped', 'pyramidal', 'mansard', 'gambrel', 'saltbox', 'round', 'dome']) {

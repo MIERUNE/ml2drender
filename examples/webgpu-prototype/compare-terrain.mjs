@@ -25,7 +25,9 @@ try {
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
   await page.route('**/before.js', route => route.fulfill({ body: executor, contentType: 'text/javascript' }));
   await page.route('**/before.wasm', route => route.fulfill({ path: baseline, contentType: 'application/wasm' }));
-  await page.goto(new URL('buildings.html', server.resolvedUrls.local[0]).href);
+  const url = new URL('buildings.html', server.resolvedUrls.local[0]);
+  if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
+  await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
   const results = await page.evaluate(async () => {
     const { Core, loadCore } = await import('/src/core.ts');

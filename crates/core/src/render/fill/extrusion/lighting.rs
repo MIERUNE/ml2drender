@@ -2,6 +2,7 @@
 use super::{Ctx, Vertex, ex, num};
 use ex::style::{Light, RootProperties};
 
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ExtrusionLight {
     default_light: bool,
     direction: Vertex,
@@ -51,6 +52,10 @@ impl ExtrusionLight {
         }
     }
 
+    pub(super) fn geometry_light(&self) -> Self {
+        Self { shadow: if self.shadow > 0. { 1. } else { 0. }, ..*self }
+    }
+
     pub(super) fn factor(&self, normal: Vertex, ao: f64) -> [f32; 3] {
         // Preserve the prototype's unmodified top color and wall contrast
         // when the style has no explicit light.
@@ -98,7 +103,7 @@ impl Effects {
             .extend(points.map(|[x, y, a]| [(x as f32).to_bits(), (y as f32).to_bits(), (a as f32).to_bits(), 0]));
     }
 
-    pub(super) fn contact(&mut self, a: [f64; 2], b: [f64; 2], radius: f64, alpha: f64) {
+    pub(super) fn contact(&mut self, a: [f64; 2], b: [f64; 2], alpha: f64) {
         let (x, y) = (b[0] - a[0], b[1] - a[1]);
         let len = x.hypot(y);
         if len < 1e-9 {
@@ -106,9 +111,9 @@ impl Effects {
         }
         // Two 16-byte records per wall. The vertex shader expands both strips
         // and the twelve sectors at the first endpoint in the same mask pass.
-        let k = radius / len;
+        let k = 1. / len;
         let pack = |row: [f64; 4]| row.map(|v| (v as f32).to_bits());
         self.contacts.push(pack([a[0], a[1], b[0], b[1]]));
-        self.contacts.push(pack([-y * k, x * k, radius, alpha]));
+        self.contacts.push(pack([-y * k, x * k, 1., alpha]));
     }
 }

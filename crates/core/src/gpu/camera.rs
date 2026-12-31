@@ -199,7 +199,7 @@ impl<'a> Camera<'a> {
 
     // Clip before dividing by w. Interpolate the wall elevation or ground
     // lighting at every new vertex on the near plane.
-    pub(crate) fn clip_triangle(&self, points: [(Point, f64); 3], mut emit: impl FnMut([f32; 3], f64)) {
+    pub(crate) fn clip_triangle(&self, points: [(Point, f64); 3], emit: impl FnMut([f32; 3], f64)) {
         let camera = points.map(|([x, y, h], value)| {
             let [u, v] = self.t.world_to_screen([x, y]);
             let dy = v - self.center[1];
@@ -209,37 +209,11 @@ impl<'a> Camera<'a> {
             let depth = if self.tiled { h } else { self.focal - dy * self.sin - z * self.cos };
             [u - self.center[0], dy * self.cos - z * self.sin, depth, value]
         });
-        let near = self.focal * 0.01;
-        let mut clipped = [[0.; 4]; 4];
-        let mut count = 0;
-        let mut last = camera[2];
-        for p in camera {
-            if !self.tiled && (p[2] >= near) != (last[2] >= near) {
-                let t = (near - last[2]) / (p[2] - last[2]);
-                clipped[count] = std::array::from_fn(|i| last[i] + t * (p[i] - last[i]));
-                count += 1;
-            }
-            if self.tiled || p[2] >= near {
-                clipped[count] = p;
-                count += 1;
-            }
-            last = p;
-        }
-        for i in 2..count {
-            let tri = [clipped[0], clipped[i - 1], clipped[i]];
-            let screen = tri.map(|[x, y, w, _]| {
-                let (s, depth) = if self.tiled { (1., 1. - w / 100_000.) } else { (self.focal / w, 1. - near / w) };
-                [(x * s + self.center[0]) as f32, (y * s + self.center[1]) as f32, depth.clamp(0., 1.) as f32]
-            });
-            if (0..2)
-                .any(|k| screen.iter().all(|v| v[k] < 0.) || screen.iter().all(|v| v[k] > 2. * self.center[k] as f32))
-            {
-                continue;
-            }
-            for (vertex, p) in screen.into_iter().zip(tri) {
-                emit(vertex, p[3]);
-            }
-        }
+        emit_clipped(camera, self.center, self.focal, self.tiled, emit);
+    }
+
+    pub(crate) fn tilt(&self) -> Option<Tilt> {
+        (!self.tiled).then(|| Tilt { center: self.center, rotation: self.rotation(), drape: self.drape() })
     }
 
     // Store north-up device offsets. Rotation around the target and
@@ -523,4 +497,87 @@ fn grid_ray_agrees_with_projected_triangles() {
     assert!(checks > 1000);
     let zoomed = Transform::new([0., 0.], 23., 0., 512., 384., 1.);
     assert!(Camera::new(&zoomed, 45., Some(&grid), false).grid_view().is_none());
+}
+
+// A query keeps the presented camera, including the subpixel pan offset,
+// even when a later frame reuses the same north-up vertex buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct Tilt {
+    center: [f64; 2],
+    rotation: [f64; 4],
+    drape: Drape,
+}
+
+impl Tilt {
+    fn transform(&self, [x, y, z]: Point) -> Point {
+        let [c, s, dx, dy] = self.rotation;
+        let [sin, cos, focal, _] = self.drape.0;
+        let v = x * s + y * c + dy;
+        [x * c - y * s + dx, v * cos - z * sin, focal - v * sin - z * cos]
+    }
+
+    // With positive w, the extrema of the projected box are at its corners.
+    // If it intersects the near plane, leave rejection to triangle clipping.
+    pub(crate) fn bounds(&self, [lo, hi]: [[f32; 3]; 2]) -> [f64; 4] {
+        let [cx, cy] = self.center;
+        let [_, _, focal, near] = self.drape.0;
+        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for x in [lo[0], hi[0]] {
+            for y in [lo[1], hi[1]] {
+                for z in [lo[2], hi[2]] {
+                    let [u, v, w] = self.transform([x, y, z].map(f64::from));
+                    if w <= near {
+                        return [0., 0., 2. * cx, 2. * cy];
+                    }
+                    let x = cx + u * (focal / w);
+                    let y = cy + v * (focal / w);
+                    bounds[0] = bounds[0].min(x);
+                    bounds[1] = bounds[1].min(y);
+                    bounds[2] = bounds[2].max(x);
+                    bounds[3] = bounds[3].max(y);
+                }
+            }
+        }
+        bounds.map(|v| f64::from(v as f32))
+    }
+
+    pub(crate) fn clip(&self, points: [[f32; 3]; 3], mut emit: impl FnMut([f32; 3])) {
+        let camera = points.map(|p| {
+            let [x, y, w] = self.transform(p.map(f64::from));
+            [x, y, w, 0.]
+        });
+        emit_clipped(camera, self.center, self.drape.0[2], false, |p, _| emit(p));
+    }
+}
+
+fn emit_clipped(camera: [[f64; 4]; 3], center: [f64; 2], focal: f64, tiled: bool, mut emit: impl FnMut([f32; 3], f64)) {
+    let near = focal * 0.01;
+    let mut clipped = [[0.; 4]; 4];
+    let mut count = 0;
+    let mut last = camera[2];
+    for p in camera {
+        if !tiled && (p[2] >= near) != (last[2] >= near) {
+            let t = (near - last[2]) / (p[2] - last[2]);
+            clipped[count] = std::array::from_fn(|i| last[i] + t * (p[i] - last[i]));
+            count += 1;
+        }
+        if tiled || p[2] >= near {
+            clipped[count] = p;
+            count += 1;
+        }
+        last = p;
+    }
+    for i in 2..count {
+        let tri = [clipped[0], clipped[i - 1], clipped[i]];
+        let screen = tri.map(|[x, y, w, _]| {
+            let (s, depth) = if tiled { (1., 1. - w / 100_000.) } else { (focal / w, 1. - near / w) };
+            [(x * s + center[0]) as f32, (y * s + center[1]) as f32, depth.clamp(0., 1.) as f32]
+        });
+        if (0..2).any(|k| screen.iter().all(|v| v[k] < 0.) || screen.iter().all(|v| v[k] > 2. * center[k] as f32)) {
+            continue;
+        }
+        for (vertex, p) in screen.into_iter().zip(tri) {
+            emit(vertex, p[3]);
+        }
+    }
 }

@@ -1691,6 +1691,58 @@ fn extrusion_depth_tracks_height_edits_and_frame_queries() {
 }
 
 #[test]
+fn contact_edits_keep_the_mesh_but_geometry_edits_replace_it() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":20},
+        "paint":{"fill-extrusion-height":150,"fill-extrusion-ambient-occlusion-ground-radius":10,
+                 "fill-extrusion-ambient-occlusion-ground-intensity":0.6}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    let held = Rc::clone(&r.gpu.extrusions[&1]);
+    for (key, value) in [("intensity", 0.4), ("radius", 25.)] {
+        let property = format!("fill-extrusion-ambient-occlusion-ground-{key}");
+        r.apply_layer_edits_json(
+            &json!([{"type":"paint","id":"houses","property":property,"value":value}]).to_string(),
+        )
+        .unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+        assert_eq!(gpu.written, 0);
+        assert!(Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+    }
+    r.update_geojson("s", &[regular(1, [0.048, 0.044], 0.01, 4)], &[]).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    assert!(gpu.written > 0);
+    assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+}
+
+#[test]
+fn pitch_keeps_building_vertices_and_picks_with_each_frames_camera() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":["global-state","h"]}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    r.set_global_state_json(Some(r#"{"h":3000}"#)).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let original = r.take_feature_index().unwrap();
+    let held = Rc::clone(&r.gpu.extrusions[&1]);
+    gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+    let tilted = r.take_feature_index().unwrap();
+    assert_eq!(gpu.written, 0);
+    assert!(Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+    r.set_global_state_json(Some(r#"{"h":20}"#)).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+    assert!(gpu.written > 0);
+    let low = r.take_feature_index().unwrap();
+    for query in [r#"{"bounds":[256,145,256,145]}"#, r#"{"bounds":[252,141,260,149]}"#] {
+        assert_eq!(original.query_json(query).unwrap(), "[]");
+        assert_ne!(tilted.query_json(query).unwrap(), "[]");
+        assert_eq!(low.query_json(query).unwrap(), "[]");
+    }
+}
+
+#[test]
 fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_queries() {
     let buildings = json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{
         "fill-extrusion-color":["match",["get","key"],1,"#ff0000","#0000ff"],
@@ -1856,6 +1908,7 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame().unwrap());
     let first = gpu.scene();
+    let held = Rc::clone(&r.gpu.extrusions[&1]);
     assert_eq!(first.len(), 3);
     assert!(first[0].2.len() < 128 * 128 / 2);
     for (pitch, bearing) in [(42., 0.), (42., 29.), (60., 90.), (0., 0.)] {
@@ -1863,9 +1916,13 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
         gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
         assert_eq!(gpu.written, 0);
         let scene = gpu.scene();
+        assert!(Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
         assert_eq!(scene == first, pitch == 0.);
         assert!(!scene[0].2.is_empty());
         let index = r.take_feature_index().unwrap();
         assert_ne!(index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap(), "[]");
     }
+    r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![15.; 129 * 129]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
 }

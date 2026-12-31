@@ -17,8 +17,10 @@ const location = (x: number, y: number) => toLngLat(256 + (x - 256) / 32, 256 + 
 const ring = (x: number, y: number, w: number, h: number) =>
   [location(x, y), location(x + w, y), location(x + w, y + h), location(x, y + h), location(x, y)];
 
+const dense = new URLSearchParams(window.location.search).has('dense');
 const names = new Map<number, string>();
 function groundFeature(id: number, name: string, geometry: object) {
+  if (dense) id += 1024;
   names.set(id, name);
   return { type: 'Feature', id, properties: { name }, geometry };
 }
@@ -67,8 +69,13 @@ function lightInputs() {
   };
 }
 const tower = 9;
-const buildings = Array.from({ length: 25 }, (_, i) => {
+const buildings = Array.from({ length: dense ? 1024 : 25 }, (_, i) => {
   const id = i + 1;
+  if (dense) {
+    const coordinates = [ring(i % 32 * 16, Math.floor(i / 32) * 16, 11, 10)];
+    return { type: 'Feature', id, properties: { meters: 6 + i % 38, profile: 'flat' },
+      geometry: { type: 'Polygon', coordinates } };
+  }
   const x = 38 + 90 * (i % 5), y = 38 + 90 * Math.floor(i / 5);
   const w = 50 + (i * 7 % 20), h = 46 + (i * 17 % 22);
   const coordinates = [ring(x, y, w, h)];

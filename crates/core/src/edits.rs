@@ -267,10 +267,16 @@ fn sync_affected_layers(
         if !inserted && (edited || old != new) {
             let inputs = bucket_inputs.get_mut(&old).unwrap();
             let (_, force) = scratch.dirty.entry(old).or_insert((*inputs, false));
+            // Extrusion paint changes the surface, not the footprint bucket.
+            // Rounded corners on extrusions are a layout property.
             *force |= !paint_only
                 || !matches!(
                     spec.layer_type(),
-                    LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Symbol
+                    LayerType::Fill
+                        | LayerType::FillExtrusion
+                        | LayerType::Line
+                        | LayerType::Circle
+                        | LayerType::Symbol
                 )
                 || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
             inputs.remove(layer);

@@ -31,8 +31,10 @@ interface Header {
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
   draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
     /** Rotate north-up geometry, then shift it by the pixel-pan offset. */
-    contacts?: number;
     rotation?: [number, number, number, number];
+    contacts?: number;
+    shadow?: number;
+    ao?: [number, number];
     perspective?: [number, number, number, number];
     /** View-relative Mercator origin and sample offsets in device pixels. */
     grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
@@ -704,7 +706,8 @@ export class Executor {
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = new Uint32Array(data.buffer);
-    draws.forEach(({ turn, owner, repeat, color, picture, perspective, rotation }, i) => {
+    draws.forEach(({ turn, owner, repeat, color, picture, perspective, rotation, shadow, ao }, i) => {
+      if (ao) data.set([shadow!, ...ao], i * 64 + 12);
       if (perspective && rotation) data.set(rotation, i * 64 + 24); // SurfaceView.rotation
       if (!turn) return;
       data.set(repeat?.offset ?? repeat?.gradient ?? (picture && (picture.under?.place ?? [0, 0, 0, 1])) ?? [], i * 64 + 16);
@@ -738,14 +741,19 @@ export class Executor {
       this.#msaa?.color.destroy();
       this.#msaa = undefined;
     }
+    // The layers have independent contact radii and intensities, but
+    // all contribute to one max mask, composited once before the buildings.
     const effectIndex = draws.findIndex(d => d.kind === 'effects');
+    let effectEnd = effectIndex;
+    while (draws[effectEnd]?.kind === 'effects') effectEnd++;
     if (effectIndex < 0) this.#effects?.release();
     const darken = (view: GPUTextureView) => {
       if (effectIndex < 0) return;
-      const d = draws[effectIndex]!;
       this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
-      this.#effects.draw(encoder, view, width, height, views.bind, effectIndex * 256,
-        this.#meshes.get(d.mesh)!.buffers.vertex!, d.pieces[0]![1], d.contacts ?? 0);
+      this.#effects.draw(encoder, view, width, height, views.bind, draws.slice(effectIndex, effectEnd).map((d, i) => ({
+        offset: (effectIndex + i) * 256, vertices: this.#meshes.get(d.mesh)!.buffers.vertex!,
+        rows: d.pieces[0]![1], contacts: d.contacts ?? 0,
+      })));
     };
     const flat = (pass: GPURenderPassEncoder, i: number) => {
       const { mesh: id, kind, mark, pieces, label, sheet, picture, owner, clip: [x0, y0, x1, y1] } = draws[i]!;
@@ -888,6 +896,8 @@ export class Executor {
           pass.end();
           pass = undefined;
           darken(target);
+          i = effectEnd;
+          continue;
         } else {
           pass = enter(pass, i);
           flat(pass, i);
