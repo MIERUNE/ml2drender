@@ -9,14 +9,19 @@ pub(super) struct Building {
 }
 
 impl FeatureIndex {
-    pub(crate) fn terrain(&mut self, words: &[[u32; 4]]) {
+    pub(crate) fn terrain(&mut self, words: &[[u32; 4]], drape: Option<crate::gpu::camera::Drape>) {
+        self.drape = drape;
         self.terrain =
             words.as_chunks::<3>().0.iter().map(|tri| tri.map(|v| [v[0], v[1], v[2]].map(f32::from_bits))).collect();
     }
 
+    pub(super) fn terrain_depth(&self, bounds: Bounds) -> Option<f64> {
+        self.terrain.iter().filter_map(|&tri| depth(tri, bounds[0], bounds[1])).min_by(f64::total_cmp)
+    }
+
     // Decide visibility before applying query filters. A hidden building never
     // becomes clickable just because the caller excludes the nearer layer.
-    pub(super) fn visible_building(&self, bounds: Bounds) -> Option<(usize, usize)> {
+    pub(super) fn visible_building(&self, bounds: Bounds, ground: Option<f64>) -> Option<(usize, usize)> {
         let (layer, id, z) = self
             .layers
             .iter()
@@ -24,7 +29,7 @@ impl FeatureIndex {
             .filter(|(_, l)| l.info.kind == "fill-extrusion")
             .filter_map(|(i, l)| l.front_building(bounds).map(|(id, z)| (i, id, z)))
             .min_by(|a, b| a.2.total_cmp(&b.2))?;
-        if self.terrain.iter().any(|&tri| depth(tri, bounds[0], bounds[1]).is_some_and(|d| d < z)) {
+        if ground.is_some_and(|d| d < z) {
             return None;
         }
         Some((layer, id))

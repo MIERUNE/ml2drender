@@ -1,7 +1,11 @@
-//! Flat roofs and walls for the WebGPU prototype. Clip before lifting a
+//! Shaped roofs and walls for the WebGPU prototype. Clip before lifting a
 //! footprint, so a roof crossing a tile boundary does not get cut in screen space.
+mod lighting;
+mod roof;
 use super::*;
 use crate::{Error, FeatureIndex, expression::style::Paint};
+use ex::style::Layout;
+pub(crate) use lighting::{Effects, ExtrusionLight};
 
 use crate::gpu::camera::Camera;
 type Vertex = [f64; 3];
@@ -40,12 +44,26 @@ fn clip(points: &[Vertex; 3], mut emit: impl FnMut([Vertex; 3])) {
     }
 }
 
+fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
+    let edge = |p: Vertex| [p[0] - a[0], p[1] - a[1], (p[2] - a[2]) * meter];
+    let ([x, y, z], [u, v, w]) = (edge(b), edge(c));
+    let n = [y * w - z * v, z * u - x * w, x * v - y * u];
+    let len = n[0].hypot(n[1]).hypot(n[2]);
+    if len == 0. {
+        return [0., 0., 1.];
+    }
+    n.map(|k| k * n[2].signum() / len)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_extrusions(
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
     bounds: [usize; 4],
     camera: &Camera,
+    light: &ExtrusionLight,
+    effects: &mut Effects,
     mut index: Option<&mut FeatureIndex>,
 ) -> Result<Vec<[u32; 4]>, Error> {
     let t = ctx.transform;
@@ -53,74 +71,134 @@ pub(crate) fn gpu_extrusions(
     if t.identity || t.bearing_deg != 0. {
         return Err(unsupported("extrusions outside north-up Mercator"));
     }
-    if [
-        Paint::FillExtrusionPattern,
-        Paint::FillExtrusionRoofHeight,
-        Paint::FillExtrusionAmbientOcclusionWallIntensity,
-        Paint::FillExtrusionAmbientOcclusionGroundIntensity,
-    ]
-    .iter()
-    .any(|&k| layer.paint_properties().is_set(k))
-        || ["fill-extrusion-rounded-corner-distance", "fill-extrusion-roof-shape"]
-            .iter()
-            .any(|&k| layer.layout_properties().is_set(k))
-    {
-        return Err(unsupported("extrusion pattern, roof shape, rounding or ambient occlusion"));
+    if layer.paint_properties().is_set(Paint::FillExtrusionPattern) {
+        return Err(unsupported("extrusion pattern"));
     }
-    let opacity = num(&ctx.paint(layer, Paint::FillExtrusionOpacity, None, &dummy_tile())).clamp(0., 1.);
     let mut rows = Vec::new();
-    if opacity == 0. {
-        return Ok(rows);
-    }
-    let gradient = ctx.paint(layer, Paint::FillExtrusionVerticalGradient, None, &dummy_tile()).is_truthy();
+    let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
+    let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
+    let wall_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallIntensity)).clamp(0., 1.);
+    let wall_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallRadius)).max(0.);
+    let ground_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundIntensity)).clamp(0., 1.);
+    let ground_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundRadius)).max(0.) * camera.meter();
     let roof_color = layer.paint_properties().is_set(Paint::FillExtrusionRoofColor);
+    let has_rise = layer.paint_properties().is_set(Paint::FillExtrusionRoofHeight);
+    let has_dir = layer.layout_properties().is_set(Layout::FillExtrusionRoofDirection);
+    let rounding = layer
+        .layout_properties()
+        .is_set(Layout::FillExtrusionRoundedCornerDistance)
+        .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
     let mut shaper = super::gpu::Shaper::default();
     if let Some(idx) = &mut index {
         idx.begin_layer(layer, bounds);
     }
     for tf in tiles {
+        // A layer can mix pitched and flat roofs. Both buckets have identical
+        // feature ordering, but each has its own polygon and triangle ranges.
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
+        let mut rounded = None;
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
         let to_world = ctx.tile_to_world(&tf.tile);
-        for (f, polys) in &bucket.groups {
+        let meter = camera.meter() * EXTENT / (ctx.tile_px(&tf.tile) * t.pixel_ratio);
+        let screen = |p| {
+            let [x, y] = to_world(p);
+            t.world_to_screen([x + translate[0], y + translate[1]])
+        };
+        for (group, (f, polys)) in bucket.groups.iter().enumerate() {
             let feature = &bucket.features[*f];
             if feature.ty != GeomType::Polygon {
                 continue;
             }
             let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
+            let layout = |key| ctx.layout(layer, key, Some(feature), &tf.tile);
             let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
             let base = num(&paint(Paint::FillExtrusionBase)).clamp(0., height);
-            if !height.is_finite() {
+            let opacity = num(&paint(Paint::FillExtrusionOpacity)).clamp(0., 1.);
+            if !height.is_finite() || opacity == 0. {
                 continue;
             }
+            let shape = layout(Layout::FillExtrusionRoofShape);
+            let shape = shape.as_str().unwrap_or("flat");
+            let direction = has_dir.then(|| num(&layout(Layout::FillExtrusionRoofDirection)));
+            let rise = has_rise.then(|| num(&paint(Paint::FillExtrusionRoofHeight)).max(0.));
+            let (bucket, polys) = if shape == "flat" && rounding.is_some() {
+                let b = rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
+                (&**b, &b.groups[group].1)
+            } else {
+                (&*bucket, polys)
+            };
             let wall = paint(Paint::FillExtrusionColor);
             let roof = if roof_color { paint(Paint::FillExtrusionRoofColor) } else { wall.clone() };
             let start = rows.len();
             for polygon in &bucket.polygons[polys.clone()] {
+                // Buffered copies in adjacent tiles have no surface here. In
+                // particular, do not upload their contact bands a second time.
+                let [x0, y0, x1, y1] = polygon.bounds.map(f64::from);
+                if x1 < 0. || y1 < 0. || x0 > EXTENT || y0 > EXTENT {
+                    continue;
+                }
                 let points = &bucket.points[polygon.points.clone()];
                 let lens = &bucket.ring_lens[polygon.ring_lens.clone()];
-                // Fit a level roof above the highest sampled corner and run
-                // the foundation down to the lowest, unless the base floats.
+                let Some(&outer) = lens.first() else { continue };
+                let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
                 let (low, anchor) = camera.foundation(points, &to_world);
-                let base = if base == 0. && height > 0. { low - anchor } else { base };
-                let mut face = |tri: [Vertex; 3], color: &ex::Value, light: f64, shade: bool| {
+                let foot = if base == 0. && height > 0. { low - anchor } else { base };
+                let mut face = |tri: [Vertex; 3],
+                                color: &ex::Value,
+                                normal: Option<Vertex>,
+                                wall_side: bool,
+                                effects: &mut Effects| {
                     let [r, g, b, a] = super::super::color(color, 1.);
                     let alpha = opacity as f32;
-                    let factor = if a > 0. { alpha / a } else { 0. };
+                    let rgb = [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. });
                     let mut emit = |tri: [Vertex; 3]| {
+                        if light.shadow > 0. && height > 0. {
+                            light.cast(
+                                tri.map(|[x, y, h]| {
+                                    let [u, v] = screen([x, y]);
+                                    [u, v, h]
+                                }),
+                                camera.meter(),
+                                opacity,
+                                effects,
+                            );
+                        }
+                        if wall_side && camera.tiled {
+                            return;
+                        }
                         let world = tri.map(|[x, y, h]| {
                             let [u, v] = to_world([x, y]);
                             [u + translate[0], v + translate[1], anchor + h]
                         });
-                        camera.triangle(world, |[x, y, z], elevation| {
-                            let grad = if shade && gradient {
-                                0.72 + 0.28 * (elevation - anchor - base) / (height - base)
+                        let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
+                            let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
+                                .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+                            rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
+                        };
+                        let Some(normal) = normal else {
+                            // Shared roof vertices must get the same lighting regardless
+                            // of which footprint triangle or tile emitted them.
+                            let lit = std::array::from_fn(|i| {
+                                let [x, y, _] = tri[i];
+                                let n = profile.smooth_normal([x, y], meter);
+                                (world[i], light.incidence(n))
+                            });
+                            camera.clip_triangle(lit, |p, cos| write(p, light.diffuse(cos, 0.)));
+                            return;
+                        };
+                        camera.triangle(world, |p, elevation| {
+                            let above = (elevation - anchor - foot).max(0.);
+                            let grad = if wall_side && gradient && height > foot {
+                                0.72 + 0.28 * above / (height - foot)
                             } else {
                                 1.
                             };
-                            let s = (light * grad) as f32 * factor;
-                            let rgba = [r * s, g * s, b * s, alpha].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-                            rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
+                            let ao = if wall_side && wall_radius > 0. {
+                                wall_ao * (1. - above / wall_radius).max(0.)
+                            } else {
+                                0.
+                            };
+                            write(p, light.factor(normal, ao).map(|c| c * grad as f32));
                         });
                     };
                     if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
@@ -139,34 +217,47 @@ pub(crate) fn gpu_extrusions(
                     &mut shaper.scratch,
                 );
                 for tri in tris.as_chunks::<3>().0 {
-                    face(
-                        [0, 1, 2].map(|i| {
-                            let [x, y] = points[tri[i]];
-                            [x, y, height]
-                        }),
-                        &roof,
-                        1.,
-                        false,
-                    );
+                    profile.triangles([0, 1, 2].map(|i| points[tri[i]]), |facet| {
+                        let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
+                        face(facet, &roof, normal, false, effects);
+                    });
                 }
-                if camera.tiled || base == height {
+                if foot == height {
                     continue;
                 }
                 let mut offset = 0;
                 for &len in lens {
                     let ring = &points[offset..offset + len];
                     offset += len;
-                    for (&[x, y], &[u, v]) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                        let dx = u - x;
-                        let dy = v - y;
+                    for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                        let [dx, dy] = [q[0] - p[0], q[1] - p[1]];
                         let len = dx.hypot(dy);
                         if len == 0. {
                             continue;
                         }
-                        let light = 0.75 + 0.2 * (dx + dy * 0.5) / len;
-                        let [a, b, c, d] = [[x, y, base], [u, v, base], [u, v, height], [x, y, height]];
-                        face([a, b, c], &wall, light, true);
-                        face([a, c, d], &wall, light, true);
+                        if base == 0. && ground_ao > 0. && ground_radius > 0. {
+                            effects.contact(screen(p), screen(q), ground_radius, ground_ao * opacity);
+                        }
+                        if camera.tiled && light.shadow == 0. {
+                            continue;
+                        }
+                        let normal = [dy / len, -dx / len, 0.];
+                        profile.edge(p, q, |c, d| {
+                            let a = [c[0], c[1], foot];
+                            let b = [d[0], d[1], foot];
+                            let mut quad = |a, b, c, d| {
+                                face([a, b, d], &wall, Some(normal), true, effects);
+                                face([a, d, c], &wall, Some(normal), true, effects);
+                            };
+                            // Add a horizontal break so AO fades over meters, not the entire facade.
+                            if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
+                                let at = |[x, y, h]: Vertex| [x, y, h.min(foot + wall_radius)];
+                                quad(a, b, at(c), at(d));
+                                quad(at(c), at(d), c, d);
+                            } else {
+                                quad(a, b, c, d);
+                            }
+                        });
                     }
                 }
             }

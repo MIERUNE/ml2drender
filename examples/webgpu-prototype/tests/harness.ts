@@ -230,6 +230,94 @@ const tests = {
     return out;
   },
 
+  async groundLighting(draped: boolean) {
+    // One ridge. The west slope faces the light, the east slope faces away.
+    const [west, north] = toLngLat(0, 0), [east, south] = toLngLat(512, 512);
+    const core = new Core(wasm, { version: 8, sources: {
+      road: { type: 'geojson', data: { type: 'Feature', id: 7, properties: {},
+        geometry: { type: 'LineString', coordinates: [toLngLat(30, 256), toLngLat(482, 256)] } } },
+    }, layers: [
+      { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+      ...(draped ? [{ id: 'road', type: 'line', source: 'road',
+        paint: { 'line-color': '#808080', 'line-width': 40 } }] : []),
+    ] }, { ...view(), pitch: 25 });
+    const executor = await gpu();
+    core.setTerrain({ columns: 3, rows: 2, bounds: [west, south, east, north],
+      elevations: new Float32Array([0, 2500, 0, 0, 2500, 0]) });
+    executor.prepare(core.gpuFrame());
+    executor.present();
+    const sample = async () => {
+      const pixels = await executor.pixels();
+      const red = (x: number, y: number) => pixels[(y * 512 + x) * 4]!;
+      return { ground: [128, 192, 256, 320, 384].map(x => red(x, 196)),
+        east: red(320, 270), center: red(256, 256), passes: executor.groundPasses, hits: executor.hits(256, 256) };
+    };
+    const states = [await sample()];
+    for (const mix of [1, 0.5, 0]) {
+      executor.setGroundLighting(mix);
+      executor.redraw();
+      states.push(await sample());
+    }
+    const invalid = [-0.1, 1.01, NaN].every(value => {
+      try { executor.setGroundLighting(value); } catch (e) { return e instanceof RangeError; }
+      return false;
+    });
+    executor.destroy();
+    core.free();
+    return { states, invalid };
+  },
+
+  async drape() {
+    const area = (id: number, x: number, y: number, w: number, h: number) => ({
+      type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(x,y), toLngLat(x+w,y), toLngLat(x+w,y+h), toLngLat(x,y+h), toLngLat(x,y)]] },
+    });
+    const source = (feature: object) => ({ type: 'geojson', data: feature });
+    const core = new Core(wasm, { version: 8, sources: {
+      park: source(area(1, 88, 118, 320, 116)),
+      road: source({ type: 'Feature', id: 2, properties: {}, geometry: {
+        type: 'LineString', coordinates: [toLngLat(90,176), toLngLat(405,176)] } }),
+      tower: source(area(3, 292, 168, 64, 68)),
+    }, layers: [
+      { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+      { id: 'park', type: 'fill', source: 'park', paint: { 'fill-color': '#00ff00' } },
+      { id: 'road', type: 'line', source: 'road', paint: { 'line-color': '#ff0000', 'line-width': 14 } },
+      { id: 'tower', type: 'fill-extrusion', source: 'tower',
+        paint: { 'fill-extrusion-color': '#0000ff', 'fill-extrusion-height': 1000 } },
+    ] }, view());
+    const executor = await gpu();
+    const [w,n] = toLngLat(0,0), [e,s] = toLngLat(512,512);
+    const out = [];
+    for (const stage of ['flat', 'tilt', 'slope', 'still', 'ridge', 'clear', 'paint', 'retina', 'reset']) {
+      const ratio = stage === 'retina' ? 2 : 1;
+      if (stage === 'paint') {
+        // Skip the frame carrying the color change. Its successor has no writes.
+        core.edit([{ type: 'paint', id: 'road', property: 'line-color', value: '#ff00ff' }]);
+        executor.prepare(core.gpuFrame());
+      }
+      if (stage === 'tilt' || stage === 'retina') core.setView({ ...view(), pitch: 45, pixelRatio: ratio });
+      if (stage === 'slope' || stage === 'ridge') {
+        const h = stage === 'ridge' ? 5000 : 0;
+        core.setTerrain({ columns: 2, rows: 5, bounds: [w,s,e,n],
+          elevations: new Float32Array([0,0,1200,1200,0,0,h,h,0,0]) });
+      }
+      if (stage === 'clear') core.setTerrain();
+      if (stage === 'reset') core.setView(view());
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      const rgba = await executor.pixels();
+      const at = (x: number, y: number) => {
+        const pos = (512 * y * ratio + x) * ratio * 4;
+        return { color: [...rgba.slice(pos, pos + 4)], hits: executor.hits(x + 0.5 / ratio, y + 0.5 / ratio) };
+      };
+      out.push({ stage, passes: executor.groundPasses, road: at(150, 203), north: at(150, 176), park: at(150, 221),
+        seam: at(256, 203), tower: at(320, 203), uploaded: executor.uploaded });
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
   async ridge() {
     const features = [1, 2].map(id => ({ type: 'Feature', id, properties: {},
       geometry: { type: 'Polygon', coordinates: [[toLngLat(160,178), toLngLat(280,178),
@@ -266,6 +354,84 @@ const tests = {
     executor.destroy();
     core.free();
     return out;
+  },
+
+  async roofStyles() {
+    // One block inside one tile. At z12 near the equator, 19.1 m is about a pixel.
+    const polygon = { type: 'Polygon', coordinates: [[toLngLat(90, 110), toLngLat(190, 110),
+      toLngLat(190, 210), toLngLat(90, 210), toLngLat(90, 110)]] };
+    const core = new Core(wasm, { version: 8,
+      state: { darkness: { default: 0 }, sunPosition: { default: [1, 270, 45] },
+        skyTint: { default: '#ffffff' }, ambient: { default: 0.5 }, direct: { default: 0.5 } },
+      light: { position: ['global-state', 'sunPosition'], 'shadow-intensity': ['global-state', 'darkness'],
+        intensity: ['global-state', 'direct'], 'ambient-color': ['global-state', 'skyTint'],
+        'ambient-intensity': ['global-state', 'ambient'] },
+      sources: { s: { type: 'geojson', data: { type: 'Feature', id: 42, properties: {}, geometry: polygon } } },
+      layers: [
+        { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        { id: 'b', type: 'fill-extrusion', source: 's', paint: {
+          'fill-extrusion-color': '#10a080', 'fill-extrusion-height': 800,
+          'fill-extrusion-roof-color': '#d77f40', 'fill-extrusion-roof-height': 430,
+          'fill-extrusion-ambient-occlusion-wall-radius': 300,
+          'fill-extrusion-ambient-occlusion-ground-radius': 300,
+        } },
+      ] }, view());
+    const executor = await gpu();
+    const edit = (property: string, value: unknown, type = 'paint') =>
+      core.edit([{ type, id: 'b', property: 'fill-extrusion-' + property, value }]);
+    const probes: { stage: string; hash: number; near: number; far: number; west: number; corner: number[]; center: number[]; east: number[]; rise: number[]; shades: number; bytes: number }[] = [];
+    const capture = async (stage: string, change: () => void) => {
+      executor.change(core, change);
+      const pixels = await executor.pixels();
+      const at = (x: number, y: number) => pixels[(y * 512 + x) * 4]!;
+      let hash = 0;
+      for (const v of pixels) hash = Math.imul(hash ^ v, 16777619);
+      // Sample well inside the footprint across both possible ridge directions.
+      const shades = (dx: number, dy: number) => new Set(Array.from({ length: 73 }, (_, i) =>
+        at(135 + dx * (i - 36), 156 + dy * (i - 36)))).size;
+      probes.push({ stage, hash, shades: Math.max(shades(1, 0), shades(0, 1)), near: at(194, 160), far: at(213, 160), west: at(70, 160),
+        corner: executor.hits(84, 104), center: executor.hits(140, 160), east: executor.hits(213, 160),
+        rise: [at(112, 150), at(166, 150)], bytes: executor.uploaded });
+    };
+    await capture('flat', () => {});
+    await capture('shadow', () => core.setGlobalState({ darkness: 0.6 }));
+    await capture('repeat', () => {});
+    await capture('contact', () => {
+      core.setGlobalState({ darkness: 0 });
+      edit('ambient-occlusion-ground-intensity', 0.8);
+    });
+    await capture('clear', () => edit('ambient-occlusion-ground-intensity', 0));
+    await capture('corners', () => edit('rounded-corner-distance', 650, 'layout'));
+    for (const shape of ['skillion', 'gabled', 'hipped', 'half_hipped', 'pyramidal', 'mansard', 'gambrel', 'saltbox', 'round', 'dome']) {
+      await capture(shape, () => {
+        // Align curved roofs across the west light so the sampled ramp
+        // spans the lit and shaded sides even for a square footprint.
+        if (shape === 'round' || shape === 'dome') edit('roof-direction', 90, 'layout');
+        edit('roof-shape', shape, 'layout');
+      });
+    }
+    await capture('gableAgain', () => {
+      edit('rounded-corner-distance', 0, 'layout');
+      edit('roof-direction', null, 'layout');
+      edit('roof-shape', 'gabled', 'layout');
+    });
+    await capture('rotated', () => edit('roof-direction', 37, 'layout'));
+    await capture('noRise', () => edit('roof-height', 0));
+    await capture('pitch', () => core.setView({ ...view(), pitch: 45 }));
+    await capture('wall', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('draped', () => core.setGlobalState({ darkness: 0.6 }));
+    await capture('noShadow', () => core.setGlobalState({ darkness: 0 }));
+    await capture('hidden', () => edit('opacity', ['case', ['==', ['id'], 42], 0, 1]));
+    await capture('shown', () => edit('opacity', ['case', ['==', ['id'], 42], 1, 0]));
+    await capture('eastLight', () => {
+      core.setView(view());
+      core.setGlobalState({ darkness: 0.6, sunPosition: [1, 90, 45] });
+    });
+    await capture('ambient', () => core.setGlobalState({ direct: 0, ambient: 1, darkness: 0.6 }));
+    await capture('tinted', () => core.setGlobalState({ direct: 0, ambient: 1, skyTint: '#00ffff' }));
+    executor.destroy();
+    core.free();
+    return probes;
   },
 
   async buildings() {

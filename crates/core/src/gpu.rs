@@ -30,6 +30,8 @@ use std::{
 pub(crate) mod camera;
 
 type Key = (usize, RenderTile);
+const TERRAIN: usize = usize::MAX;
+const GROUND_EFFECTS: usize = usize::MAX - 1;
 
 /// What the executor holds, so that a frame can send the difference.
 #[derive(Default)]
@@ -258,7 +260,7 @@ fn runs(n: usize, changed: impl Fn(usize) -> bool) -> Vec<std::ops::Range<usize>
 
 impl Renderer {
     /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
-    /// render. Supports solid backgrounds and fills, flat-roof extrusions, solid or dashed lines,
+    /// render. Supports solid backgrounds and fills, extrusions with shaped roofs, solid or dashed lines,
     /// circles and labels in a north-up Mercator view. CPU fallback skips extrusions.
     pub fn gpu_frame(&mut self) -> Result<Vec<u8>, Error> {
         self.gpu_frame_at_pitch(0.)
@@ -334,21 +336,44 @@ impl Renderer {
         let mut tiles = Vec::new();
         let mut hits = HashMap::default();
         let camera = camera::Camera::new(&self.transform, pitch, meshes.grid.as_ref(), self.tiled());
+        let mut drape = None;
+        let mut effects = render::Effects::default();
+        let light = std::cell::OnceCell::new();
+        let scene_light = || light.get_or_init(|| render::ExtrusionLight::new(self.style.light.as_deref(), &ctx));
         if pitch != 0. || meshes.grid.is_some() {
             if self.tiled() || self.transform.identity || self.transform.bearing_deg != 0. {
                 return unsupported("pitch and terrain require a north-up Mercator viewport");
             }
-            if self.style.layers.iter().any(|l| {
-                !l.is_hidden(&eval) && !matches!(l.layer_type(), LayerType::Background | LayerType::FillExtrusion)
-            }) {
-                return unsupported("pitch and terrain currently support only backgrounds and fill-extrusion");
-            }
-            let ground = camera.ground_mesh();
-            if !ground.is_empty() {
-                if let Some(idx) = &mut index {
-                    idx.terrain(&ground);
+            let mut buildings = false;
+            for (i, layer) in self.style.layers.iter().enumerate() {
+                if layer.is_hidden(&eval) {
+                    continue;
                 }
-                tiles.push(((usize::MAX, render::dummy_tile()), Part::Buildings(ground)));
+                match layer.layer_type() {
+                    LayerType::Background if i == 0 => {}
+                    LayerType::FillExtrusion => {
+                        buildings = true;
+                        if scene_light().shadow > 0.
+                            || layer.paint_properties().is_set("fill-extrusion-ambient-occlusion-ground-intensity")
+                        {
+                            drape = Some(camera.drape());
+                        }
+                    }
+                    LayerType::Fill | LayerType::Line if !buildings => drape = Some(camera.drape()),
+                    LayerType::Fill | LayerType::Line => return unsupported("ground layers above extrusions"),
+                    _ => {
+                        return unsupported(
+                            "pitch and terrain require a base background, ground fills and lines, then buildings",
+                        );
+                    }
+                }
+            }
+            let ground = camera.ground_mesh(drape.is_some());
+            if let Some(idx) = &mut index {
+                idx.terrain(&ground, drape);
+            }
+            if !ground.is_empty() {
+                tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(ground)));
             }
         }
         // All labels compete for room, so they are placed before any layer is prepared.
@@ -369,6 +394,9 @@ impl Renderer {
                         clear = color;
                         continue;
                     }
+                    if drape.is_some() {
+                        return unsupported("draped scenes require a solid background");
+                    }
                     let Some(color) = render::background_color(layer, &ctx, w, h) else {
                         return unsupported("patterned or clipped background");
                     };
@@ -386,7 +414,16 @@ impl Renderer {
                     let resolved = frame.get(self, name, src);
                     if *layer.layer_type() == LayerType::FillExtrusion {
                         let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                            render::gpu_extrusions(layer, &ctx, tiles, clip, &camera, index.as_deref_mut())
+                            render::gpu_extrusions(
+                                layer,
+                                &ctx,
+                                tiles,
+                                clip,
+                                &camera,
+                                scene_light(),
+                                &mut effects,
+                                index.as_deref_mut(),
+                            )
                         })?;
                         if !rows.is_empty() {
                             tiles.push(((layer.index, render::dummy_tile()), Part::Buildings(rows)));
@@ -436,6 +473,14 @@ impl Renderer {
                 }
                 _ => return unsupported("unsupported layer type"),
             }
+        }
+        // A single max mask for all casters, including layers above the first.
+        if !effects.0.is_empty() {
+            let first = tiles
+                .iter()
+                .position(|((id, _), p)| *id != TERRAIN && matches!(p, Part::Buildings(_)))
+                .unwrap_or(tiles.len());
+            tiles.insert(first, ((GROUND_EFFECTS, render::dummy_tile()), Part::Buildings(effects.0)));
         }
         let inputs = index.as_mut().and_then(|index| {
             index.finish();
@@ -532,7 +577,11 @@ impl Renderer {
                         old_buildings.remove(&key.0),
                         &rows,
                     );
-                    let kind = if key.0 == usize::MAX { "terrain" } else { "extrusion" };
+                    let kind = match key.0 {
+                        TERRAIN => "terrain",
+                        GROUND_EFFECTS => "effects",
+                        _ => "extrusion",
+                    };
                     draws.push(json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]}));
                     meshes.buildings.insert(key.0, (id, rows));
                     continue;
@@ -651,7 +700,7 @@ impl Renderer {
         dashes.retain(|dash| dash.used);
         meshes.dashes = dashes;
         let mut header =
-            json!({"width":w,"height":h,"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
+            json!({"width":w,"height":h,"drape":drape.map(|d|d.0),"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
             "draws":draws,"drops":drops,"dashes":new_dashes,"unusedDashes":unused})
             .to_string()
             .into_bytes();

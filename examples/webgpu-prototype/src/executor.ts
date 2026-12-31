@@ -1,4 +1,5 @@
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
+import { GroundEffects } from './ground-effects.ts';
 import type { Frame, Hits } from './core.ts';
 
 type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1' | 'class2' | 'shade2' | LabelBuffer | SheetBuffer;
@@ -12,6 +13,8 @@ interface Header {
   width: number;
   height: number;
   pixelRatio: number;
+  /** sin(pitch), cos(pitch), focal length and near distance in device pixels. */
+  drape: [number, number, number, number] | null;
   clear: [number, number, number, number];
   /** `shades` has the size of one buffer for each channel: the color, the stroke of a line or the outline color of a fill, and the width that scales dashes. */
   creates: (MeshSizes | { mesh: number; vertices: number } | { mesh: number; label: Record<LabelBuffer, number> } | { mesh: number; sheet: Record<SheetBuffer, number> })[];
@@ -22,7 +25,7 @@ interface Header {
   writes: Write[];
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of points, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
-  draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash; label?: Label }[];
+  draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash; label?: Label }[];
   drops: number[];
   /** New dash patterns: rows of 256 bytes. */
   dashes: { dash: number; start: number; length: number }[];
@@ -179,13 +182,50 @@ const BACKGROUND = `
 @fragment fn fs() -> @location(0) vec4f { return color; }
 `;
 
-const BUILDING = `
-@group(0) @binding(0) var<uniform> transform: vec4f;
-struct Surface { @builtin(position) pos: vec4f, @location(0) color: vec4f }
-@vertex fn vs(@location(0) p: vec3f, @location(1) color: vec4f) -> Surface {
-  return Surface(vec4f(p.xy * transform.xy + transform.zw, p.z, 1), color);
+const SURFACE = `
+struct SurfaceView {
+  transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
+  groundMix: f32, terrain: f32,
 }
-@fragment fn fs(in: Surface) -> @location(0) vec4f { return in.color; }
+@group(0) @binding(0) var<uniform> view: SurfaceView;
+struct Surface {
+  @builtin(position) pos: vec4f, @location(0) color: vec4f,
+  @location(1) lighting: vec2f,
+}
+@vertex fn vs(@location(0) p: vec3f, @location(1) word: u32) -> Surface {
+  let pos = vec4f(p.xy * view.transform.xy + view.transform.zw, p.z, 1);
+  if (view.terrain == 0.0) {
+    return Surface(pos, unpack4x8unorm(word), vec2f(1));
+  }
+  // CPU projection already divided by w. Recover near/w from depth to
+  // interpolate light in perspective even on coarse, tilted triangles.
+  let q = 1.0 - p.z;
+  let base = vec4f(202, 219, 184, 255) / 255.0;
+  if (word == 0u) { return Surface(pos, vec4f(0), vec2f(1)); }
+  return Surface(pos, base, vec2f(mix(1.0, bitcast<f32>(word), view.groundMix) * q, q));
+}
+fn illuminate(color: vec4f, lighting: vec2f) -> vec4f {
+  return vec4f(color.rgb * (lighting.x / max(lighting.y, 1e-9)), color.a);
+}
+`;
+const BUILDING = SURFACE + `
+@fragment fn fs(in: Surface) -> @location(0) vec4f { return illuminate(in.color, in.lighting); }
+`;
+
+// Invert the perspective division at the fragment depth, just like
+// Drape::map_point. This also works for triangles clipped at the near plane.
+const DRAPE = SURFACE + `
+@group(1) @binding(0) var ground: texture_2d<f32>;
+@group(1) @binding(1) var linearSampler: sampler;
+@fragment fn fs(in: Surface) -> @location(0) vec4f {
+  let center = view.size * 0.5;
+  let w = view.camera.w / (1.0 - in.pos.z);
+  let p = (in.pos.xy - center) * (w / view.camera.z);
+  let xy = center + vec2f(p.x, p.y * view.camera.y + (view.camera.z - w) * view.camera.x);
+  if (any(xy < vec2f(0)) || any(xy >= view.size)) { return illuminate(in.color, in.lighting); }
+  let ink = textureSampleLevel(ground, linearSampler, xy / view.size, 0.0);
+  return illuminate(ink + in.color * (1.0 - ink.a), in.lighting);
+}
 `;
 
 // Shade at the pixel center just as on the CPU. `params` are the center, the size and the soft edge.
@@ -353,6 +393,22 @@ export class Executor {
   readonly #dashes = new Map<number, { buffer: GPUBuffer; bind: GPUBindGroup }>();
   #stencil?: GPUTexture;
   #depth?: GPUTexture;
+  readonly #drapePipeline: () => GPURenderPipeline;
+  #drape?: GPURenderPipeline;
+  #ground?: {
+    texture: GPUTexture; view: GPUTextureView; bind: GPUBindGroup;
+    draws: string; meshes: Set<number>;
+  };
+  /** Number of times this executor repainted its flat map texture. */
+  groundPasses = 0;
+  #effects?: GroundEffects;
+  #groundLighting = 0;
+
+  /** Apply slope lighting to the composed ground on the next draw. */
+  setGroundLighting(mix: number) {
+    if (!(mix >= 0 && mix <= 1)) throw new RangeError('Ground lighting must be between 0 and 1');
+    this.#groundLighting = mix;
+  }
   readonly #buildingPipelines: () => GPURenderPipeline[];
   #building?: GPURenderPipeline[];
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
@@ -376,8 +432,16 @@ export class Executor {
       const module = device.createShaderModule({ code });
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
+      const groups = [view];
+      if (storages) groups.push(layout(...storage));
+      if (code === DASH) groups.push(layout(readOnly));
+      if (code === LABEL) groups.push(layout(readOnly, readOnly));
+      if (code === DRAPE) groups.push(device.createBindGroupLayout({ entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+      ] }));
       return device.createRenderPipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: [view, ...(storages ? [layout(...storage)] : []), ...(code === DASH ? [layout(readOnly)] : code === LABEL ? [layout(readOnly, readOnly)] : [])] }),
+        layout: device.createPipelineLayout({ bindGroupLayouts: groups }),
         vertex: {
           module,
           buffers: formats.length ? [{
@@ -386,7 +450,7 @@ export class Executor {
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
           }] : [],
         },
-        depthStencil: code === BUILDING ? {
+        depthStencil: code === BUILDING || code === DRAPE ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: depthOnly,
           depthCompare: depthOnly ? 'less-equal' : 'equal', stencilFront: stencil, stencilBack: stencil,
         } : { format: 'stencil8', stencilFront: stencil, stencilBack: stencil },
@@ -405,8 +469,9 @@ export class Executor {
     };
     // First find the nearest surface, then blend it once even for coincident
     // triangles. Keep the depth/stencil target out of ordinary 2D frames.
+    const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['uint32', 12]];
+    this.#drapePipeline = () => pipeline(DRAPE, 0, formats, { compare: 'equal', passOp: 'increment-clamp' });
     this.#buildingPipelines = () => {
-      const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['unorm8x4', 12]];
       return [pipeline(BUILDING, 0, formats, {}, true),
         pipeline(BUILDING, 0, formats, { compare: 'equal', passOp: 'increment-clamp' })];
     };
@@ -445,6 +510,11 @@ export class Executor {
     this.uploaded = 0;
     for (const { bytes, hits } of this.#pending) {
       const [header, payload] = parse(bytes);
+      // A skipped frame can contain the only write to a road's paint buffer.
+      // Keep invalidation until the texture has actually been repainted.
+      const cache = this.#ground;
+      if (cache && (header.writes.some(w => cache.meshes.has(w.mesh))
+          || header.resizes.some(r => cache.meshes.has(r.mesh)))) cache.draws = '';
       for (const c of header.creates) this.#create(c);
       for (const { mesh, sheet } of header.grows) this.#grow(this.#meshes.get(mesh)!, sheet);
       for (const { mesh: id, channel, size } of header.resizes) {
@@ -503,7 +573,7 @@ export class Executor {
 
   /** Draw the presented frame again, for example after the canvas was cleared. */
   redraw() {
-    const { width, height, pixelRatio, clear, draws } = this.#shown!.header;
+    const { width, height, pixelRatio, clear, draws, drape } = this.#shown!.header;
     const canvas = this.#context.canvas;
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     const views = this.#view(draws.length);
@@ -511,7 +581,9 @@ export class Executor {
     draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], dash, label }, i) =>
       data.set(kind === 'background' ? [sx, sy, tx, ty] : kind === 'point' ? [sx, sy, tx, ty, 0, 0, width, height] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
-        ...(dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows] : [0, 0, 0, 0]), pixelRatio], i * 64));
+        ...(kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
+          : dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows, pixelRatio]
+          : [0, 0, 0, 0, pixelRatio])], i * 64));
     this.#device.queue.writeBuffer(views.buffer, 0, data);
     if (this.#stencil?.width !== width || this.#stencil.height !== height) {
       this.#stencil?.destroy();
@@ -529,42 +601,18 @@ export class Executor {
       this.#depth.destroy();
       this.#depth = undefined;
     }
-    let pass = begin('clear');
-    let hasDepth = false, haveRoofs = false;
-    draws.forEach(({ mesh: id, kind, mark, pieces, dash, label, clip: [x0, y0, x1, y1] }, i) => {
-      if (kind === 'extrusion' || kind === 'terrain') {
-        pass.end();
-        this.#depth ??= this.#device.createTexture({ size: [width, height], format: 'depth24plus-stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
-        // Keep the terrain color behind translucent buildings. Their depth
-        // prepass covers ALL extrusion layers before any building is blended.
-        const scene = encoder.beginRenderPass({
-          colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }],
-          depthStencilAttachment: { view: this.#depth.createView(), depthClearValue: 1,
-            depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: 'store',
-            stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: 'store' },
-        });
-        const draw = (j: number) => {
-          const d = draws[j]!;
-          scene.setVertexBuffer(0, this.#meshes.get(d.mesh)!.buffers.vertex!);
-          scene.setBindGroup(0, views.bind, [j * 256]);
-          scene.draw(d.pieces[0]![1]);
-        };
-        const [depth, color] = this.#building ??= this.#buildingPipelines();
-        if (!haveRoofs) {
-          scene.setPipeline(depth);
-          if (kind === 'terrain') draw(i);
-          else {
-            draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j); });
-            haveRoofs = true;
-          }
-          hasDepth = true;
-        }
-        scene.setPipeline(color);
-        draw(i);
-        scene.end();
-        pass = begin('load');
-        return;
-      }
+    const effectIndex = draws.findIndex(d => d.kind === 'effects');
+    if (effectIndex < 0) this.#effects?.release();
+    const darken = (view: GPUTextureView) => {
+      if (effectIndex < 0) return;
+      const d = draws[effectIndex]!;
+      this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
+      this.#effects.draw(encoder, view, width, height, views.bind, effectIndex * 256,
+        this.#meshes.get(d.mesh)!.buffers.vertex!, d.pieces[0]![1]);
+    };
+    const flat = (pass: GPURenderPassEncoder, i: number) => {
+      const { mesh: id, kind, mark, pieces, dash, label, clip: [x0, y0, x1, y1] } = draws[i]!;
+      if (kind === 'extrusion' || kind === 'terrain' || kind === 'effects') return;
       pass.setPipeline(this.#pipelines[kind]);
       pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
       pass.setBindGroup(0, views.bind, [i * 256]);
@@ -602,6 +650,86 @@ export class Executor {
       pass.setVertexBuffer(0, vertex!);
       pass.setIndexBuffer(index!, 'uint32');
       for (const [first, count] of pieces) pass.drawIndexed(count, 1, first);
+    };
+    // Render the ordinary fill, outline, line and dash draws in style order.
+    // The transparent texture covers the same extent as the flat hit index.
+    if (this.#ground && (!drape || this.#ground.texture.width !== width || this.#ground.texture.height !== height)) {
+      this.#ground.texture.destroy();
+      this.#ground = undefined;
+    }
+    if (drape) {
+      if (!this.#ground) {
+        const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+        const view = texture.createView();
+        const bind = this.#device.createBindGroup({
+          layout: (this.#drape ??= this.#drapePipeline()).getBindGroupLayout(1),
+          entries: [{ binding: 0, resource: view },
+            { binding: 1, resource: this.#device.createSampler({ minFilter: 'linear', magFilter: 'linear' }) }],
+        });
+        this.#ground = { texture, view, bind, draws: '', meshes: new Set() };
+      }
+      // Transforms, clips, dashes and draw order can change without a mesh
+      // write. Compare only the small draw descriptors, never vertex data.
+      const map = draws.filter(d => d.kind !== 'terrain' && d.kind !== 'extrusion');
+      const signature = JSON.stringify([pixelRatio, map]);
+      if (signature !== this.#ground.draws) {
+        const ground = encoder.beginRenderPass({
+          colorAttachments: [{ view: this.#ground.view, clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
+          depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
+        });
+        draws.forEach((_, i) => flat(ground, i));
+        ground.end();
+        darken(this.#ground.view);
+        this.#ground.draws = signature;
+        this.#ground.meshes = new Set(map.map(d => d.mesh));
+        this.groundPasses++;
+      }
+    }
+    let pass = begin('clear');
+    let hasDepth = false, haveRoofs = false;
+    draws.forEach(({ kind }, i) => {
+      if (kind === 'extrusion' || kind === 'terrain') {
+        pass.end();
+        this.#depth ??= this.#device.createTexture({ size: [width, height], format: 'depth24plus-stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        // Keep the terrain color behind translucent buildings. Their depth
+        // prepass covers ALL extrusion layers before any building is blended.
+        const scene = encoder.beginRenderPass({
+          colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }],
+          depthStencilAttachment: { view: this.#depth.createView(), depthClearValue: 1,
+            depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: 'store',
+            stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: 'store' },
+        });
+        const draw = (j: number) => {
+          const d = draws[j]!;
+          scene.setVertexBuffer(0, this.#meshes.get(d.mesh)!.buffers.vertex!);
+          scene.setBindGroup(0, views.bind, [j * 256]);
+          scene.draw(d.pieces[0]![1]);
+        };
+        const [depth, color] = this.#building ??= this.#buildingPipelines();
+        if (!haveRoofs) {
+          scene.setPipeline(depth);
+          if (kind === 'terrain') draw(i);
+          else {
+            draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j); });
+            haveRoofs = true;
+          }
+          hasDepth = true;
+        }
+        if (kind === 'terrain' && this.#ground) {
+          scene.setPipeline(this.#drape!);
+          scene.setBindGroup(1, this.#ground.bind);
+        } else scene.setPipeline(color);
+        draw(i);
+        scene.end();
+        pass = begin('load');
+        return;
+      }
+      if (!drape && kind === 'effects') {
+        pass.end();
+        darken(target);
+        pass = begin('load');
+      } else if (!drape) flat(pass, i);
     });
     pass.end();
     this.#device.queue.submit([encoder.finish()]);
