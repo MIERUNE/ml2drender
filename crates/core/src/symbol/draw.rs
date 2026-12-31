@@ -11,7 +11,7 @@ pub use debug::draw_collision_debug;
 use sdf::{SdfParams, affine_glyph_quad, draw_sdf_glyph_direct, draw_textured_quad};
 
 use super::crossfade::SymbolFades;
-use super::layout::{IconPatch, PlacedSymbol, Resolved, SymbolBucket, int16};
+use super::layout::{IconPatch, PlacedSymbol, Quad, Resolved, SymbolBucket, int16};
 use super::placement::InstancePlacement;
 use super::projection::LineProjector;
 use super::shaping::{self, ONE_EM, Tex, WritingMode};
@@ -57,6 +57,75 @@ struct Item {
     translation: P,
     /// Per-symbol screen rotation for `rotation-alignment: map` on a globe (varies by longitude/latitude).
     symbol_rotation: f64,
+}
+
+impl Item {
+    /// Symbols in the same bucket and sort group share a halo pass followed by a fill pass.
+    fn groups(items: &[Self], by_key: bool) -> impl Iterator<Item = &[Self]> {
+        items.chunk_by(move |a, b| a.bucket == b.bucket && (!by_key || a.sort_key == b.sort_key))
+    }
+
+    #[inline]
+    fn symbol_and_size<'a>(&self, bucket: &'a SymbolBucket, is_text: bool, zoom: f64) -> (&'a PlacedSymbol, f64) {
+        let (symbols, sizes) =
+            if is_text { (&bucket.text, &bucket.text_size) } else { (&bucket.icon, &bucket.icon_size) };
+        let sym = &symbols[self.symbol];
+        // Round to shader precision before applying perspective or converting to em units.
+        (sym, sizes.shader_size(zoom, sym.size) as f32 as f64)
+    }
+
+    fn uniform_sincos(&self) -> Option<(f64, f64)> {
+        match self.positions {
+            Positions::Uniform(_, angle) => Some((angle + self.symbol_rotation).sin_cos()),
+            _ => None,
+        }
+    }
+
+    /// A line label may have positions for only part of the symbol. Patch indices always
+    /// refer to the original quad, including when a stretchable icon has several parts.
+    #[inline]
+    fn quads<'a>(
+        &'a self,
+        bucket: &'a SymbolBucket,
+        sym: &PlacedSymbol,
+    ) -> impl Iterator<Item = PositionedQuad<'a>> + 'a {
+        let patches = bucket.quads.patches(sym.quads);
+        bucket.quads(sym).iter().enumerate().filter_map(move |(i, quad)| {
+            let (pos, angle) = self.positions.get(i)?;
+            let patch = patches.map_or_else(|| IconPatch::full(&quad.tex), |p| p[i]);
+            Some(PositionedQuad { quad, patch, pos, angle })
+        })
+    }
+}
+
+struct PositionedQuad<'a> {
+    quad: &'a Quad,
+    patch: IconPatch,
+    pos: P,
+    angle: f64,
+}
+
+impl PositionedQuad<'_> {
+    /// Scale the glyph or stretchable part first, then add the fixed icon offsets before rotation.
+    #[inline]
+    fn offsets(&self, font_scale: f64, (sin, cos): (f64, f64)) -> [P; 4] {
+        let scale = self.patch.min_font_scale.map(|v| (f64::from(v) / 256.).max(font_scale));
+        let (tl, br) = (self.patch.pixel_offset_tl, self.patch.pixel_offset_br);
+        let pixels = [tl, [br[0], tl[1]], [tl[0], br[1]], br];
+        std::array::from_fn(|i| {
+            let [x, y] = self.quad.corners[i];
+            let [dx, dy] = pixels[i];
+            let x = f64::from(x) / 32. * scale[0] + f64::from(dx) / 16.;
+            let y = f64::from(y) / 32. * scale[1] + f64::from(dy) / 16.;
+            [x * cos - y * sin, x * sin + y * cos]
+        })
+    }
+
+    #[inline]
+    fn screen_corners(&self, font_scale: f64, rotation: (f64, f64), screen_scale: P) -> [P; 4] {
+        self.offsets(font_scale, rotation)
+            .map(|[x, y]| [(self.pos[0] + x) * screen_scale[0], (self.pos[1] + y) * screen_scale[1]])
+    }
 }
 
 /// Fragment paint of a symbol (per feature/section).
@@ -144,35 +213,13 @@ pub(crate) fn collect_dirty_rects(
         let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, which);
         for item in &items {
             let bucket = &buckets[item.bucket];
-            let symbols = if is_text { &bucket.text } else { &bucket.icon };
-            let sym = &symbols[item.symbol];
-            let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-            let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
-            let font_scale = if is_text { size / 24.0 } else { size };
-            let uniform_sincos = match item.positions {
-                Positions::Uniform(_, ga) => Some((ga + item.symbol_rotation).sin_cos()),
-                _ => None,
-            };
-            let patches = bucket.quads.patches(sym.quads);
+            let (sym, size) = item.symbol_and_size(bucket, is_text, t.zoom);
+            let font_scale = symbol_font_scale(size, is_text);
+            let uniform = item.uniform_sincos();
             let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-            for (qi, q) in bucket.quads(sym).iter().enumerate() {
-                let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
-                let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
-                let mfs =
-                    [patch.min_font_scale[0] as f64 * (1.0 / 256.0), patch.min_font_scale[1] as f64 * (1.0 / 256.0)];
-                let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
-                let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
-                let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
-                for (ci, px) in [(0, tl), (1, [br[0], tl[1]]), (2, [tl[0], br[1]]), (3, br)] {
-                    let o = q.corners[ci];
-                    let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
-                    let v = [
-                        off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0),
-                        off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0),
-                    ];
-                    let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
-                    let sx = (pos[0] + r[0]) * ss[0];
-                    let sy = (pos[1] + r[1]) * ss[1];
+            for q in item.quads(bucket, sym) {
+                let rotation = uniform.unwrap_or_else(|| (q.angle + item.symbol_rotation).sin_cos());
+                for [sx, sy] in q.screen_corners(font_scale, rotation, ss) {
                     if !(sx.is_finite() && sy.is_finite()) {
                         return false;
                     }
@@ -760,29 +807,16 @@ fn draw_pass(
         let survey = fades.as_ref().is_some_and(|f| f.survey);
         // Each tile is drawn (halo pass, then fill pass) before the next; with sort keys the
         // segments of all tiles interleave.
-        let mut i = 0;
-        while i < items.len() {
-            let mut j = i + 1;
-            while j < items.len() && items[j].bucket == items[i].bucket && !sort_by_key {
-                j += 1;
-            }
-            if sort_by_key {
-                while j < items.len() && items[j].bucket == items[i].bucket && items[j].sort_key == items[i].sort_key {
-                    j += 1;
-                }
-            }
-            let bucket = &buckets[items[i].bucket];
-            let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
+        for group in Item::groups(&items, sort_by_key) {
+            let bucket = &buckets[group[0].bucket];
             for m in style.modes(bucket) {
                 // The pass fixes paint, gamma and mode. Scale and fade opacity
                 // can still vary between adjacent symbols.
                 let mut fixed_params = None;
-                for item in &items[i..j] {
+                for item in group {
                     if survey && (item.opacity <= 0. || item.opacity >= 1.) {
                         continue;
                     }
-                    let symbols = if is_text { &bucket.text } else { &bucket.icon };
-                    let sym = &symbols[item.symbol];
                     draw_symbol(
                         target,
                         fades.as_mut(),
@@ -790,9 +824,7 @@ fn draw_pass(
                         &mut fixed_params,
                         ctx,
                         bucket,
-                        sym,
                         item,
-                        size_data,
                         rotate_with_map,
                         pitch_with_map,
                         is_offset,
@@ -803,7 +835,6 @@ fn draw_pass(
                     );
                 }
             }
-            i = j;
         }
         match &mut fades {
             Some(f) if f.survey => f.finish_survey(),
@@ -996,9 +1027,7 @@ fn draw_symbol(
     fixed_params: &mut Option<([u32; 2], SdfParams)>,
     ctx: &Ctx,
     bucket: &SymbolBucket,
-    sym: &PlacedSymbol,
     item: &Item,
-    size_data: &super::layout::SizeData,
     rotate_with_map: bool,
     pitch_with_map: bool,
     is_offset: bool,
@@ -1007,7 +1036,7 @@ fn draw_symbol(
     #[cfg(simd)] k: &crate::render::x4::K,
 ) {
     let t = ctx.transform;
-    let mut size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
+    let (sym, mut size) = item.symbol_and_size(bucket, m.is_text, t.zoom);
     let globe_warp = t.warp().filter(|w| w.is_globe());
     let to_world = ctx.tile_to_world(&bucket.tile);
     if !is_offset && let Some(warp) = globe_warp {
@@ -1021,10 +1050,7 @@ fn draw_symbol(
     let gamma_base = sdf_gamma_base(ctx, m.is_text);
     let fs = font_scale as f32;
     let globe_pitched = globe_warp.filter(|_| pitch_with_map);
-    let uniform_sincos = match item.positions {
-        Positions::Uniform(_, ga) => Some((ga + item.symbol_rotation).sin_cos()),
-        _ => None,
-    };
+    let uniform_sincos = item.uniform_sincos();
     // All the quads of a point label share a tile anchor and rotation.
     // Along a line, the anchor and angle are specific to each glyph.
     let pitched = |warp: &crate::reproject::Warp, anchor: P, angle: f64, to_tile: f64| {
@@ -1051,9 +1077,8 @@ fn draw_symbol(
         None
     };
     let mut paint_cache: Option<(usize, Paint, SdfParams)> = None;
-    let patches = bucket.quads.patches(sym.quads);
-    for (qi, q) in bucket.quads(sym).iter().enumerate() {
-        let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
+    for placed in item.quads(bucket, sym) {
+        let q = placed.quad;
         let (paint, params) = if let Some((paint, params)) = &shared {
             (paint, *params)
         } else {
@@ -1071,43 +1096,27 @@ fn draw_symbol(
         if paint.opacity < 0.1 || item.opacity == 0. {
             continue;
         }
-        let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
-        let mfs = [patch.min_font_scale[0] as f64 * (1.0 / 256.0), patch.min_font_scale[1] as f64 * (1.0 / 256.0)];
-        let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
-        let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
         let mut inverse_depth = [1.0f32; 4];
         let pts = if let Some(warp) = globe_pitched {
-            let (anchor_tile, proj_scale, (sin, cos)) = uniform_pitched.unwrap_or_else(|| {
+            let (anchor_tile, proj_scale, rotation) = uniform_pitched.unwrap_or_else(|| {
                 let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
-                pitched(warp, pos.map(|x| x * to_tile), glyph_angle, to_tile)
+                pitched(warp, placed.pos.map(|x| x * to_tile), placed.angle, to_tile)
             });
-            let mut corner = |i: usize, px: [i16; 2]| {
-                let o = q.corners[i];
-                let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
-                let v =
-                    [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
-                let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
+            let offsets = placed.offsets(font_scale, rotation);
+            let pts: [P; 4] = std::array::from_fn(|i| {
+                let r = offsets[i];
                 let world = to_world([anchor_tile[0] + r[0] * proj_scale, anchor_tile[1] + r[1] * proj_scale]);
                 let (screen, scale) = warp.globe_symbol_vertex(world.map(|s| s / t.world_size));
                 inverse_depth[i] = scale;
                 screen
-            };
-            let pts = [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)];
+            });
             if pts.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
                 continue;
             }
             pts
         } else {
-            let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
-            let corner = |i: usize, px: [i16; 2]| {
-                let o = q.corners[i];
-                let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
-                let v =
-                    [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
-                let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
-                [(pos[0] + r[0]) * screen_scale[0], (pos[1] + r[1]) * screen_scale[1]]
-            };
-            [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)]
+            let rotation = uniform_sincos.unwrap_or_else(|| (placed.angle + item.symbol_rotation).sin_cos());
+            placed.screen_corners(font_scale, rotation, screen_scale)
         };
         let crossfade = if let Some(f) = fades.as_deref_mut() {
             let overlap = item.opacity < 1. && f.visit(pts, target.clip, item.outgoing);
@@ -1118,7 +1127,7 @@ fn draw_symbol(
         } else {
             false
         };
-        let rect = patch.rect;
+        let rect = placed.patch.rect;
         // Fast direct blit for axis-aligned non-SDF color icons (no triangle split, hoisted UV).
         if !crossfade
             && globe_pitched.is_none()
@@ -1175,6 +1184,34 @@ fn draw_symbol(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_patch_preserves_fixed_offsets_and_per_axis_minimum_scale() {
+        let glyph = super::super::glyphs::Glyph {
+            bitmap: vec![],
+            bw: 0,
+            bh: 0,
+            metrics: Default::default(),
+            double: false,
+            reserved: false,
+        };
+        let quad = Quad {
+            corners: [[-32, -64], [32, -64], [-32, 64], [32, 64]],
+            tex: Tex::Glyph(Rc::new(glyph)),
+            glyph_offset_x: 0.,
+            section: 0,
+        };
+        let patch = IconPatch {
+            pixel_offset_tl: [-8, -16],
+            pixel_offset_br: [24, 32],
+            min_font_scale: [512, 128],
+            ..IconPatch::full(&quad.tex)
+        };
+        let placed = PositionedQuad { quad: &quad, patch, pos: [10., 20.], angle: 0. };
+        // At scale 1 the horizontal minimum doubles the width. Then rotate 90 degrees
+        // and account for the two different pixel scales of a fractional-DPR buffer.
+        assert_eq!(placed.screen_corners(1., (1., 0.), [1.5, 2.]), [[19.5, 35.], [19.5, 47.], [9., 35.], [9., 47.]]);
+    }
 
     #[test]
     fn only_overlapping_text_splits_the_halo_pass() {

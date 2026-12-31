@@ -26,14 +26,14 @@ use crate::render::{BucketFeature, Ctx, EXTENT, Edits, TileFeatures, num, num2};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::RenderTile;
 
-pub(super) use bucket::IconPatch;
+#[cfg(test)]
+pub(super) use bucket::to_i16;
 pub use bucket::{
     BucketSymbol, CollisionBox, PlacedSymbol, QuadArena, QuadSlice, Resolved, SizeData, SymbolBucket, SymbolFeature,
     SymbolInstance, int16, overlap_mode,
 };
+pub(super) use bucket::{IconPatch, Quad};
 use bucket::{MAX_PACKED_SIZE, SIZE_PACK_FACTOR};
-#[cfg(test)]
-pub(super) use bucket::{Quad, to_i16};
 pub(crate) use glyphs::GlyphScan;
 pub(super) use glyphs::TextContent;
 #[cfg(feature = "label-reports")]
