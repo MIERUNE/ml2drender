@@ -1,4 +1,4 @@
-// Layers of types the renderer does not draw are left out.
+// The blue roof remains visible when an unknown layer follows it.
 // Run: node tests/unsupported-layers.ts (after pnpm build:wasm)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -16,5 +16,5 @@ const style: StyleSpecification = {
 };
 const renderer = await MapRenderer.init(style, { wasm });
 const { data } = await renderer.renderView({ center: [140, 37], zoom: 4, width: 64, height: 32 });
-assert.deepEqual([...data.subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [255, 255, 255, 255]);
+assert.deepEqual([...data.subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [10, 10, 255, 255]);
 console.log('ok: unsupported layers are left out');

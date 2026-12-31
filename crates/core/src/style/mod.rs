@@ -123,6 +123,8 @@ pub struct Style {
     pub symbols: Vec<(usize, usize)>,
     /// Compiled root `projection` section, if declared in the style.
     pub projection: Option<Rc<ex::style::RootProperties<ex::style::Projection>>>,
+    /// Compiled root `light` section, if declared in the style.
+    pub(crate) light: Option<Rc<ex::style::RootProperties<ex::style::Light>>>,
     pub(crate) atmosphere: Option<Rc<crate::render::atmosphere::Atmosphere>>,
     /// Global state keys read by `projection.type`.
     pub projection_state_keys: std::collections::BTreeSet<String>,
@@ -162,6 +164,7 @@ impl Style {
         let (parsed, editor) = ex::style::Style::parse_lenient_with_editor(json);
         let parts = parsed.into_parts();
         let source_filters = SourceFilters::compile(filters, parts.global_state)?;
+        let light = parts.light.clone().map(Rc::new);
         let atmosphere = parts
             .sky
             .map(|sky| Rc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light, atmosphere_timing)));
@@ -195,6 +198,7 @@ impl Style {
             state_readers,
             symbols,
             projection,
+            light,
             projection_state_keys,
             atmosphere,
             editor,

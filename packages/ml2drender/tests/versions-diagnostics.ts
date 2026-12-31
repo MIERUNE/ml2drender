@@ -51,7 +51,8 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
     },
     layers: [
       { id: 'bg', type: 'background', paint: { 'background-color': bgColor } },
-      { id: 'extrude', type: 'fill-extrusion', source: 'box', paint: { 'fill-extrusion-color': '#00ff00', 'fill-extrusion-height': 10 } },
+      // Keep the background visible for paint edits. Both the extrusion and its ref are supported.
+      { id: 'extrude', type: 'fill-extrusion', source: 'box', layout: { visibility: 'none' }, paint: { 'fill-extrusion-color': '#00ff00', 'fill-extrusion-height': 10 } },
       { id: 'extrude-ref', ref: 'extrude', paint: { 'fill-extrusion-color': '#0000ff' } } as never,
     ],
     ...extra,
@@ -60,8 +61,6 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
   const expectedStyleDiags = [
     { path: 'style.terrain', code: 'unsupported' as SessionDiagnosticCode },
     { path: 'style.sources.vid.type', code: 'unsupported' as SessionDiagnosticCode },
-    { path: 'style.layers[1].type', code: 'unsupported' as SessionDiagnosticCode },
-    { path: 'style.layers[2].ref', code: 'unsupported' as SessionDiagnosticCode },
   ];
   const stripMsg = (ds: readonly { path: string; code: SessionDiagnosticCode; message: string }[]) =>
     ds.map(({ path, code, message }) => {
@@ -99,7 +98,7 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
     assert.equal(clean.status, 'applied');
     assert.deepEqual(clean.diagnostics, []);
 
-    // 6. Incremental addition of a fill-extrusion layer reports the exact same diagnostic as initial load.
+    // 6. Adding an orthographic extrusion renders its roof without an unsupported-layer warning.
     const addedLayer: StyleSpecification = {
       version: 8,
       sources: { box: { type: 'geojson', data: polygon } },
@@ -110,7 +109,9 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
     };
     const inc = await fresh.submit({ view, style: addedLayer });
     assert.equal(inc.status, 'applied');
-    assert.deepEqual(stripMsg(inc.diagnostics), [{ path: 'style.layers[1].type', code: 'unsupported' }]);
+    assert.deepEqual(inc.diagnostics, []);
+    const roof = await centerPixel(fresh);
+    assert.ok(roof[1] > roof[0] && roof[1] > roof[2]);
   } finally {
     fresh.dispose();
   }
@@ -170,10 +171,10 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
       { path: 'view.pitch', code: 'unsupported' },
       ...expectedStyleDiags,
       { path: 'overlays[0].style.sources.vid.type', code: 'unsupported' },
-      { path: 'overlays[0].style.layers[0].type', code: 'unsupported' },
       { path: 'overlays[0].style.layers[1].source', code: 'missing-source' },
     ]);
-    assert.deepEqual(await centerPixel(overlaySession), red);
+    const roof = await centerPixel(overlaySession);
+    assert.ok(roof[1] > roof[0] && roof[1] > roof[2]);
   } finally {
     overlaySession.dispose();
   }

@@ -1476,10 +1476,9 @@ impl Renderer {
         for layer in &self.style.layers {
             let Some(id) = layer.source() else { continue };
             let Some(html) = self.sources.get(id).and_then(|s| s.attribution.as_deref()) else { continue };
-            if matches!(
-                layer.layer_type(),
-                LayerType::Background | LayerType::FillExtrusion | LayerType::Unsupported(_)
-            ) || seen.contains(id)
+            if matches!(layer.layer_type(), LayerType::Background | LayerType::Unsupported(_))
+                || (layer.layer_type() == &LayerType::FillExtrusion && self.active_warp().is_some())
+                || seen.contains(id)
                 || html.trim().is_empty()
                 || layer.is_hidden(&ctx)
             {
@@ -1566,6 +1565,7 @@ impl Renderer {
         ctx.text_quality = self.text_quality;
         ctx.line_breaking = self.line_breaking;
         ctx.keep_buckets = self.keep_buckets;
+        ctx.light = self.style.light.as_deref();
         ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]
         {

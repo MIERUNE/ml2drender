@@ -441,7 +441,7 @@ final class RenderTests: XCTestCase {
         XCTAssertThrowsError(try crs.toStyle { _ in "" }) { XCTAssert(invalidArgument($0)) }
     }
 
-    func testUnsupportedLayersSkipped() async throws {
+    func testExtrusionDrawnAndUnknownLayerSkipped() async throws {
         let box = [[[130, 30], [150, 30], [150, 45], [130, 45], [130, 30]]]
         let renderer = try MapRenderer(style: json([
             "version": 8,
@@ -453,8 +453,8 @@ final class RenderTests: XCTestCase {
             ],
         ]))
         let image = try await renderer.renderView(View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32))
-        // fill-extrusion and unknown types are left out: only the background shows.
-        XCTAssertEqual(at(image, 32, 16), white)
+        // The blue roof remains visible when an unknown layer follows it.
+        XCTAssertEqual(at(image, 32, 16), [10, 10, 255, 255])
     }
 
     func testCustomMissing() async throws {
