@@ -1763,11 +1763,44 @@ impl ShadowSweep {
         }
     }
 
+    #[inline]
+    fn interval_coverage(&self, spans: &[[f32; 2]], z: f32) -> f32 {
+        let mut coverage = 0.0f32;
+        for &[lo, hi] in spans {
+            let top = (hi - z - 0.05) * self.inv_k;
+            let bottom = (z - lo + self.k) * self.inv_k;
+            coverage = coverage.max(top.min(bottom));
+        }
+        coverage.min(1.)
+    }
+
+    #[inline]
+    fn interval_pair(&self, spans: &[[f32; 2]], a: f32, b: f32) -> [f32; 2] {
+        if a == b {
+            return [self.interval_coverage(spans, a); 2];
+        }
+        // Two receivers times two intervals fill one vector. The two
+        // intervals can be separated by air, so evaluate them independently.
+        #[cfg(simd)]
+        if let &[[lo, hi], [lo2, hi2]] = spans {
+            return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                use fearless_simd::{f32x4, prelude::*};
+                let pairs = |x, y| f32x4::from_slice(simd, &[x, x, y, y]);
+                let z = f32x4::from_slice(simd, &[a, b, a, b]);
+                let top = pairs(hi, hi2) - z - f32x4::splat(simd, 0.05);
+                let bottom = z - pairs(lo, lo2) + f32x4::splat(simd, self.k);
+                let c = top.min_precise(bottom) * f32x4::splat(simd, self.inv_k);
+                let [l0, r0, l1, r1] = super::simd::clamp01(simd, c).to_array();
+                [l0.max(l1), r0.max(r1)]
+            });
+        }
+        [self.interval_coverage(spans, a), self.interval_coverage(spans, b)]
+    }
+
     /// Sweep disjoint intervals for floating structures that let light through underneath.
     fn interval_rays(&self, height_buf: &[f32], columns: &ShadowColumns, shadow: &mut [f32], mask: Option<&[bool]>) {
         let k = self.k;
-        let Self { across: x_major, forward: pos_dir, rows: maj_len, width: min_len, slope, dh_step, inv_k, .. } =
-            *self;
+        let Self { across: x_major, forward: pos_dir, rows: maj_len, width: min_len, slope, dh_step, .. } = *self;
         let bias = 0.05f32;
         let bw = if x_major { maj_len } else { min_len };
         let min_i = min_len as isize;
@@ -1840,35 +1873,28 @@ impl ShadowSweep {
                 }
 
                 if !spans.is_empty() {
-                    // Discard spans whose top has fallen below ground.
-                    let mut write = 0;
-                    for read in 0..spans.len() {
-                        if spans[read][1] > d - k + bias {
-                            spans[write] = spans[read];
-                            write += 1;
-                        }
-                    }
-                    spans.truncate(write);
+                    // Preserve insertion order when removing expired intervals.
+                    spans.retain(|&[_, hi]| hi > d - k + bias);
 
                     let m_lo = min_ex.floor() as isize;
                     let frac = (min_ex - m_lo as f64) as f32;
-                    for &(m_pix, weight) in &[(m_lo, 1.0 - frac), (m_lo + 1, frac)] {
-                        if weight <= 0.0 || m_pix < 0 || m_pix >= min_i {
-                            continue;
-                        }
-                        let idx = if x_major { (m_pix as usize) * bw + maj } else { maj * bw + (m_pix as usize) };
-                        let cur_k = height_buf[idx].max(0.0) + d;
-                        let mut cov = 0.0f32;
-                        for &[lo, hi] in &spans {
-                            let from_top = (hi - cur_k - bias) * inv_k;
-                            let from_bot = (cur_k - lo + k) * inv_k;
-                            let c = from_top.min(from_bot).clamp(0.0, 1.0);
-                            if c > cov {
-                                cov = c;
+                    let index = |minor: isize| {
+                        if x_major { minor as usize * bw + maj } else { maj * bw + minor as usize }
+                    };
+                    if m_lo >= 0 && m_lo + 1 < min_i && frac > 0. && frac < 1. {
+                        let i = index(m_lo);
+                        let j = index(m_lo + 1);
+                        let a = height_buf[i].max(0.) + d;
+                        let b = height_buf[j].max(0.) + d;
+                        let [left, right] = self.interval_pair(&spans, a, b);
+                        shadow[i] += left * (1. - frac);
+                        shadow[j] += right * frac;
+                    } else {
+                        for (m, weight) in [(m_lo, 1. - frac), (m_lo + 1, frac)] {
+                            if weight > 0. && m >= 0 && m < min_i {
+                                let i = index(m);
+                                shadow[i] += self.interval_coverage(&spans, height_buf[i].max(0.) + d) * weight;
                             }
-                        }
-                        if cov > 0.0 {
-                            shadow[idx] += cov * weight;
                         }
                     }
                 }
@@ -2119,6 +2145,33 @@ fn smooth4<S: fearless_simd::Simd>(simd: S, raw: &[f32], height: &[f32], w: usiz
 mod tests {
     use crate::{Renderer, View};
     use serde_json::json;
+
+    #[test]
+    fn interval_pairs_match_individual_receivers_including_air_gaps() {
+        let spans = [[0., 3.], [6., 9.], [10., 11.]];
+        for k in [1e-5, 0.25, 1., 1.37, 4.] {
+            let sweep = super::ShadowSweep::new(23, 41, [0.7, 1.], k);
+            for n in 0..=spans.len() {
+                let active = &spans[..n];
+                let reference = |z: f32| {
+                    let mut cov = 0.0f32;
+                    for &[lo, hi] in active {
+                        let from_top = (hi - z - 0.05) * sweep.inv_k;
+                        let from_bottom = (z - lo + k) * sweep.inv_k;
+                        cov = cov.max(from_top.min(from_bottom).clamp(0., 1.));
+                    }
+                    cov
+                };
+                let samples = [0., 2.8, 2.95, 3., 4., 6. - k, 6. - 0.3 * k, 6., 8.95, 9., 10., 12.];
+                for a in samples {
+                    for b in samples {
+                        let expected = [reference(a), reference(b)];
+                        assert_eq!(sweep.interval_pair(active, a, b), expected, "n={n}, k={k}, a={a}, b={b}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn batched_shadows_match_individual_rays_in_both_axes_and_at_edges() {
