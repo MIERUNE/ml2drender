@@ -47,26 +47,59 @@ fn quantize(v: f64) -> i8 {
     ((js_round(EXTRUDE_SCALE * v) as i64 + 128).rem_euclid(256) - 128) as i8
 }
 
+const FLAG_ROUND: u32 = 1 << 31;
+const FLAG_UP: u32 = 1 << 30;
+const FLAG_SOURCE_POINT: u32 = 1 << 29;
+const LINESOFAR_MASK: u32 = (1 << 29) - 1;
+
 #[derive(Clone, Copy)]
 pub(super) struct Vertex {
     pub(super) pos: [f64; 2],
     /// Extrude vector and offset normal, quantized like the byte attributes (`quantize`).
     pub(super) extrude: [i8; 2],
     pub(super) offset: [i8; 2],
-    pub(super) round: bool,
-    pub(super) up: bool,
-    /// One vertex per original point, excluding sharp-corner inserts and join fans.
-    pub(super) source_point: bool,
-    pub(super) linesofar: f64,
-    /// Gradient texture coordinates: progress within the clip, and its row (1-based). The
-    /// shader reads the progress as f32.
-    pub(super) uv_x: f32,
-    pub(super) split: u32,
+    /// Packed flags (`round`, `up`, `source_point`) in the top 3 bits and non-negative
+    /// `linesofar / 2` in the low 29 bits (up to `LINESOFAR_MASK - 1`, or `LINESOFAR_MASK`
+    /// when `linesofar_f64` holds the exact `f64`).
+    packed: u32,
+}
+
+impl Vertex {
+    #[inline(always)]
+    pub(super) fn round(self) -> bool {
+        self.packed & FLAG_ROUND != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn up(self) -> bool {
+        self.packed & FLAG_UP != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn source_point(self) -> bool {
+        self.packed & FLAG_SOURCE_POINT != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_source_point(&mut self) {
+        self.packed |= FLAG_SOURCE_POINT;
+    }
+
+    #[inline(always)]
+    fn inline_linesofar(self) -> f64 {
+        ((self.packed & LINESOFAR_MASK) as f64) * 2.0
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Builder {
     pub(super) vertices: Vec<Vertex>,
+    /// Parallel `(uv_x, split)` gradient coordinates, populated only when at least one feature
+    /// carries `lineMetrics` clips (empty = 0 heap bytes for all non-gradient line buckets).
+    pub(super) gradients: Vec<(f32, u32)>,
+    /// Parallel exact `linesofar` values, populated only if a vertex exceeds the 29-bit inline
+    /// half-distance range (e.g. a very long `lineMetrics` line at high zoom).
+    pub(super) linesofar_f64: Vec<f64>,
     /// Index of each line's first vertex, relative to `vertex_base`.
     pub(super) line_starts: Vec<u32>,
     /// Each line's `linesofar` per unit of distance. Rounding and simplifying a `lineMetrics` part
@@ -87,6 +120,8 @@ pub(super) struct Builder {
 #[derive(Clone, Copy)]
 pub(super) struct LineSlice<'a> {
     pub(super) vertices: &'a [Vertex],
+    pub(super) gradients: &'a [(f32, u32)],
+    pub(super) linesofar_f64: &'a [f64],
     pub(super) line_starts: &'a [u32],
     pub(super) line_scales: &'a [f64],
 }
@@ -99,18 +134,32 @@ pub(super) fn path_ranges(starts: &[u32], len: usize) -> impl Iterator<Item = Ra
 }
 
 impl<'a> LineSlice<'a> {
+    #[inline(always)]
+    pub(super) fn linesofar(self, i: usize) -> f64 {
+        if self.linesofar_f64.is_empty() { self.vertices[i].inline_linesofar() } else { self.linesofar_f64[i] }
+    }
+
+    #[inline(always)]
+    pub(super) fn gradient(self, i: usize) -> (f32, u32) {
+        self.gradients.get(i).copied().unwrap_or((0.0, 0))
+    }
+
+    pub(super) fn path_ranges(self) -> impl Iterator<Item = Range<usize>> + Clone + 'a {
+        path_ranges(self.line_starts, self.vertices.len())
+    }
+
     pub(super) fn paths(self) -> impl Iterator<Item = &'a [Vertex]> + 'a {
-        path_ranges(self.line_starts, self.vertices.len()).map(move |range| &self.vertices[range])
+        self.path_ranges().map(move |range| &self.vertices[range])
     }
 
     /// A fan at a round join can advance the same side repeatedly. Replay
     /// each strip in emission order and reset both sides between paths.
     pub(super) fn triangles(self) -> impl Iterator<Item = [usize; 3]> + 'a {
-        path_ranges(self.line_starts, self.vertices.len()).flat_map(move |range| {
+        self.path_ranges().flat_map(move |range| {
             let mut sides = [None; 2];
             range.filter_map(move |i| {
                 let [left, right] = sides;
-                sides[self.vertices[i].up as usize] = Some(i);
+                sides[self.vertices[i].up() as usize] = Some(i);
                 Some([left?, i, right?])
             })
         })
@@ -136,7 +185,13 @@ pub(super) fn trim_path(vertices: &[P], is_polygon: bool) -> Option<Range<usize>
 impl Builder {
     #[cfg(test)]
     pub(super) fn as_slice(&self) -> LineSlice<'_> {
-        LineSlice { vertices: &self.vertices, line_starts: &self.line_starts, line_scales: &self.line_scales }
+        LineSlice {
+            vertices: &self.vertices,
+            gradients: &self.gradients,
+            linesofar_f64: &self.linesofar_f64,
+            line_starts: &self.line_starts,
+            line_scales: &self.line_scales,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -145,23 +200,38 @@ impl Builder {
         // so its dashes and patterns stretch with the line. Measure in tile units like other lines.
         let total = if self.clip.is_some() { self.scaled_distance * self.whole_length() } else { self.scaled_distance };
         // Stored as an integer of half the distance (LINE_DISTANCE_SCALE), decoded times two.
-        let linesofar = ((total * 0.5) as i64 as f64) * 2.0;
-        // A collapsed clip has a constant color and no distance along its ramp.
-        let uv_x = match self.clip {
-            Some((s, e)) if e != s => ((self.scaled_distance - s) / (e - s)) as f32,
-            _ => 0.0,
+        let half = (total * 0.5) as i64;
+        let inline_half = if (0..LINESOFAR_MASK as i64).contains(&half) {
+            if !self.linesofar_f64.is_empty() {
+                self.linesofar_f64.push((half as f64) * 2.0);
+            }
+            half as u32
+        } else {
+            if self.linesofar_f64.is_empty() {
+                self.linesofar_f64.reserve(self.vertices.len() + 1);
+                self.linesofar_f64.extend(self.vertices.iter().map(|v| v.inline_linesofar()));
+            }
+            self.linesofar_f64.push((half as f64) * 2.0);
+            LINESOFAR_MASK
         };
-        let split = self.clips.len() as u32;
+        if self.clip.is_some() || !self.gradients.is_empty() {
+            if self.gradients.is_empty() {
+                self.gradients.resize(self.vertices.len(), (0.0, 0));
+            }
+            // A collapsed clip has a constant color and no distance along its ramp.
+            let uv_x = match self.clip {
+                Some((s, e)) if e != s => ((self.scaled_distance - s) / (e - s)) as f32,
+                _ => 0.0,
+            };
+            let split = self.clips.len() as u32;
+            self.gradients.push((uv_x, split));
+        }
+        let packed = inline_half | if round { FLAG_ROUND } else { 0 } | if up { FLAG_UP } else { 0 };
         self.vertices.push(Vertex {
             pos: p,
             extrude: [quantize(ex), quantize(ey)],
             offset: [quantize(ox), quantize(oy)],
-            round,
-            up,
-            source_point: false,
-            linesofar,
-            uv_x,
-            split,
+            packed,
         });
     }
 
@@ -402,7 +472,7 @@ impl Builder {
             // A cached strip must yield the same solid centerline as the raw path,
             // even after a wider stroke has forced tessellation.
             if let Some(v) = self.vertices.get_mut(first_vertex) {
-                v.source_point = true;
+                v.set_source_point();
             }
             if is_sharp && i < len - 1 {
                 let nv = next_vertex.unwrap();
@@ -470,7 +540,7 @@ pub(super) fn offset_distances_into(b: LineSlice<'_>, scaled: bool, k: f64, out:
         let mut d = 0.0;
         let mut prev: Option<(P, P)> = None;
         for v in path {
-            let side = if v.up { -1.0 } else { 1.0 };
+            let side = if v.up() { -1.0 } else { 1.0 };
             let o = v.offset.map(|o| side * o as f64 / EXTRUDE_SCALE);
             if let Some((p, po)) = prev {
                 let (dx, dy) = (v.pos[0] - p[0], v.pos[1] - p[1]);
