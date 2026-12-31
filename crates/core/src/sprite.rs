@@ -94,32 +94,67 @@ impl StyleImage {
 
     fn standalone(image: Image, pixel_ratio: f64, sdf: bool) -> Rc<StyleImage> {
         let size = [image.w, image.h];
-        Self::new(Rc::new(image), [0, 0], size, &serde_json::json!({ "pixelRatio": pixel_ratio, "sdf": sdf }), true)
+        Self::new(Rc::new(image), [0, 0], size, pixel_ratio, &serde_json::json!({ "sdf": sdf }), true)
     }
 
     /// The `size` at `origin` of `sheet`, with the options of a sprite index entry.
-    fn new(sheet: Rc<Image>, origin: [usize; 2], [w, h]: [usize; 2], options: &J, runtime: bool) -> Rc<StyleImage> {
-        let ranges = |k: &str| {
-            options[k]
-                .as_array()
-                .map(|a| a.iter().map(|r| [r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0)]).collect())
+    fn new(
+        sheet: Rc<Image>,
+        origin: [usize; 2],
+        [w, h]: [usize; 2],
+        pixel_ratio: f64,
+        options: &J,
+        runtime: bool,
+    ) -> Rc<StyleImage> {
+        let ranges = |k: &str, limit: f64| -> Option<Vec<[f64; 2]>> {
+            let arr = options.get(k)?.as_array()?;
+            if arr.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            let mut prev_end = 0.0f64;
+            for item in arr {
+                let pair = item.as_array().filter(|p| p.len() == 2)?;
+                let a = pair[0].as_f64().filter(|v| v.is_finite())?;
+                let b = pair[1].as_f64().filter(|v| v.is_finite())?;
+                if a < prev_end || a >= b || b > limit {
+                    return None;
+                }
+                prev_end = b;
+                out.push([a, b]);
+            }
+            Some(out)
         };
+        let content = options.get("content").and_then(|v| {
+            let c = v.as_array().filter(|c| c.len() == 4)?;
+            let rect = [c[0].as_f64()?, c[1].as_f64()?, c[2].as_f64()?, c[3].as_f64()?];
+            (rect.iter().all(|v| v.is_finite())
+                && rect[0] >= 0.0
+                && rect[0] < rect[2]
+                && rect[2] <= w as f64
+                && rect[1] >= 0.0
+                && rect[1] < rect[3]
+                && rect[3] <= h as f64)
+                .then_some(rect)
+        });
+        let overlap = |r: &[[f64; 2]], min: f64, max: f64| -> f64 {
+            r.iter().map(|r| min.max(max.min(r[1])) - min.max(max.min(r[0]))).sum()
+        };
+        let stretch_x = ranges("stretchX", w as f64).filter(|sx| content.is_none_or(|c| overlap(sx, c[0], c[2]) > 0.0));
+        let stretch_y = ranges("stretchY", h as f64).filter(|sy| content.is_none_or(|c| overlap(sy, c[1], c[3]) > 0.0));
         Rc::new(StyleImage {
             w,
             h,
             runtime,
             sheet,
             origin,
-            pixel_ratio: options["pixelRatio"].as_f64().unwrap_or(1.0),
+            pixel_ratio,
             sdf: options["sdf"].as_bool().unwrap_or(false),
             pattern: OnceCell::new(),
             icon: OnceCell::new(),
-            stretch_x: ranges("stretchX"),
-            stretch_y: ranges("stretchY"),
-            content: options["content"]
-                .as_array()
-                .filter(|c| c.len() == 4)
-                .map(|c| std::array::from_fn(|i| c[i].as_f64().unwrap_or(0.0))),
+            stretch_x,
+            stretch_y,
+            content,
             text_fit_width: options["textFitWidth"].as_str().map(String::from),
             text_fit_height: options["textFitHeight"].as_str().map(String::from),
         })
@@ -406,6 +441,13 @@ impl SheetSet {
     }
 }
 
+fn parse_pixel_ratio(options: &J) -> Option<f64> {
+    match options.get("pixelRatio") {
+        None => Some(1.0),
+        Some(v) => v.as_f64().filter(|&n| n.is_finite() && n > 0.0),
+    }
+}
+
 /// The images that the index `json` places inside `sheet`.
 fn read_sheet(json: &J, sheet: Rc<Image>) -> Sheet {
     let mut images = Vec::new();
@@ -419,7 +461,8 @@ fn read_sheet(json: &J, sheet: Rc<Image>) -> Sheet {
         if w == 0 || h == 0 || w > sheet.w.saturating_sub(x) || h > sheet.h.saturating_sub(y) {
             continue;
         }
-        let image = StyleImage::new(Rc::clone(&sheet), [x, y], [w, h], e, false);
+        let Some(pixel_ratio) = parse_pixel_ratio(e) else { continue };
+        let image = StyleImage::new(Rc::clone(&sheet), [x, y], [w, h], pixel_ratio, e, false);
         images.push((name.clone(), image));
     }
     Sheet { image: sheet, images }
@@ -448,12 +491,17 @@ impl crate::Renderer {
         options_json: &str,
     ) -> Result<(), crate::Error> {
         let options: J = serde_json::from_str(options_json).map_err(|e| crate::Error::Style(e.to_string()))?;
-        self.check_new_image(name, options["pixelRatio"].as_f64().unwrap_or(1.0))?;
+        if !options.is_object() {
+            return Err(crate::Error::Style("expected a JSON object of image options".into()));
+        }
+        let pixel_ratio = parse_pixel_ratio(&options)
+            .ok_or_else(|| crate::Error::Style("expected an image name and a positive pixel ratio".into()))?;
+        self.check_new_image(name, pixel_ratio)?;
         if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
             return Err(crate::Error::Style(format!("image {name:?} does not have {w} x {h} RGBA pixels")));
         }
         let image = Rc::new(Image { w, h, data: rgba.to_vec() });
-        self.insert_image(name, StyleImage::new(image, [0, 0], [w, h], &options, true));
+        self.insert_image(name, StyleImage::new(image, [0, 0], [w, h], pixel_ratio, &options, true));
         Ok(())
     }
 
@@ -826,6 +874,73 @@ mod tests {
     }
 
     #[test]
+    fn invalid_pixel_ratio_stretch_and_content_are_rejected() {
+        let index = serde_json::json!({
+            "good": {
+                "width": 10,
+                "height": 10,
+                "pixelRatio": 2,
+                "stretchX": [[1, 4], [6, 9]],
+                "stretchY": [[2, 8]],
+                "content": [1, 2, 9, 8]
+            },
+            "zero_pr": { "width": 4, "height": 4, "pixelRatio": 0 },
+            "neg_pr": { "width": 4, "height": 4, "pixelRatio": -2 },
+            "str_pr": { "width": 4, "height": 4, "pixelRatio": "2" },
+            "null_pr": { "width": 4, "height": 4, "pixelRatio": null },
+            "bad_stretch_and_content": {
+                "width": 10,
+                "height": 10,
+                "stretchX": [[5, 5]],
+                "stretchY": [[8, 2]],
+                "content": [5, 5, 5, 9]
+            },
+            "disjoint_stretch": {
+                "width": 10,
+                "height": 10,
+                "stretchX": [[0, 2]],
+                "stretchY": [[0, 2]],
+                "content": [4, 4, 9, 9]
+            },
+            "oob_stretch_and_content": {
+                "width": 10,
+                "height": 10,
+                "stretchX": [[0, 12]],
+                "stretchY": [[-1, 5]],
+                "content": [0, 0, 12, 10]
+            }
+        });
+        let sheet = read_sheet(&index, Rc::new(Image { w: 10, h: 10, data: vec![0; 400] }));
+        let images: HashMap<_, _> = sheet.images.into_iter().collect();
+        assert!(!images.contains_key("zero_pr"));
+        assert!(!images.contains_key("neg_pr"));
+        assert!(!images.contains_key("str_pr"));
+        assert!(!images.contains_key("null_pr"));
+        assert_eq!(images["good"].pixel_ratio, 2.0);
+        assert_eq!(images["good"].stretch_x.as_deref(), Some(&[[1.0, 4.0], [6.0, 9.0]][..]));
+        assert_eq!(images["good"].stretch_y.as_deref(), Some(&[[2.0, 8.0]][..]));
+        assert_eq!(images["good"].content, Some([1.0, 2.0, 9.0, 8.0]));
+        assert!(images["bad_stretch_and_content"].stretch_x.is_none());
+        assert!(images["bad_stretch_and_content"].stretch_y.is_none());
+        assert!(images["bad_stretch_and_content"].content.is_none());
+        assert!(images["disjoint_stretch"].stretch_x.is_none());
+        assert!(images["disjoint_stretch"].stretch_y.is_none());
+        assert_eq!(images["disjoint_stretch"].content, Some([4.0, 4.0, 9.0, 9.0]));
+        assert!(images["oob_stretch_and_content"].stretch_x.is_none());
+        assert!(images["oob_stretch_and_content"].stretch_y.is_none());
+        assert!(images["oob_stretch_and_content"].content.is_none());
+
+        use crate::{Renderer, View};
+        let style = r#"{"version":8,"sources":{},"layers":[]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 32)).unwrap();
+        assert!(r.add_image_rgba("a", &[0; 4], [1, 1], r#"{"pixelRatio":0}"#).is_err());
+        assert!(r.add_image_rgba("b", &[0; 4], [1, 1], r#"{"pixelRatio":"2"}"#).is_err());
+        assert!(r.add_image_rgba("c", &[0; 4], [1, 1], r#"{"pixelRatio":null}"#).is_err());
+        assert!(r.add_image_rgba("d", &[0; 4], [1, 1], "null").is_err());
+        assert!(r.add_image_rgba("ok", &[0; 4], [1, 1], "{}").is_ok());
+    }
+
+    #[test]
     fn cut_padded_matches_legacy_padding() {
         // 6x5 sheet with translucent, transparent, and opaque pixels.
         let mut data = Vec::with_capacity(6 * 5 * 4);
@@ -844,7 +959,7 @@ mod tests {
         let opts = serde_json::json!({});
         // Test interior sub-rect, 1x1 sub-rect, and out-of-bounds clipped sub-rect.
         for (origin, size) in [([1, 1], [3, 3]), ([2, 2], [1, 1]), ([4, 3], [4, 4])] {
-            let img = StyleImage::new(Rc::clone(&sheet), origin, size, &opts, false);
+            let img = StyleImage::new(Rc::clone(&sheet), origin, size, 1.0, &opts, false);
             let sub = img.image();
             let expected_icon = Texture::new(&sub.with_padding(), false);
             let expected_pattern = Texture::new(&sub.with_wrapped_padding(), false);

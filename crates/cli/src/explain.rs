@@ -22,6 +22,10 @@ fn pair<T: std::str::FromStr>(value: &str, separator: char) -> Option<[T; 2]> {
     Some([a.trim().parse().ok()?, b.trim().parse().ok()?])
 }
 
+fn finite(value: &str) -> Option<f64> {
+    value.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
 fn parse(root: &Path, args: &[String]) -> Option<Options> {
     let [style, label, rest @ ..] = args else { return None };
     let mut o = Options {
@@ -36,10 +40,22 @@ fn parse(root: &Path, args: &[String]) -> Option<Options> {
     for option in rest.chunks(2) {
         let [key, value] = option else { return None };
         match key.as_str() {
-            "--center" => o.center = Some(pair(value, ',')?),
-            "--zoom" => o.zoom = Some(value.parse().ok()?),
-            "--bearing" => o.bearing = Some(value.parse().ok()?),
-            "--size" => o.size = pair(value, 'x')?,
+            "--center" => {
+                let [lng, lat] = pair::<f64>(value, ',')?;
+                if !lng.is_finite() || !lat.is_finite() {
+                    return None;
+                }
+                o.center = Some([lng, lat]);
+            }
+            "--zoom" => o.zoom = Some(finite(value)?),
+            "--bearing" => o.bearing = Some(finite(value)?),
+            "--size" => {
+                let [w, h] = pair::<u32>(value, 'x')?;
+                if w == 0 || h == 0 {
+                    return None;
+                }
+                o.size = [w, h];
+            }
             "--assets" => o.assets = value.into(),
             _ => return None,
         }
@@ -202,4 +218,28 @@ fn describe(name: &str, zoom: f64, reports: &[LabelReport]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rejects_non_finite_and_zero_size() {
+        let root = Path::new(".");
+        let call = |extra: &[&str]| {
+            let mut args = vec!["style.json".to_string(), "Tokyo".to_string()];
+            args.extend(extra.iter().map(|s| (*s).to_string()));
+            parse(root, &args)
+        };
+        assert!(call(&["--center", "NaN,0"]).is_none());
+        assert!(call(&["--center", "0,inf"]).is_none());
+        assert!(call(&["--zoom", "NaN"]).is_none());
+        assert!(call(&["--zoom", "inf"]).is_none());
+        assert!(call(&["--bearing", "-inf"]).is_none());
+        assert!(call(&["--size", "0x512"]).is_none());
+        assert!(call(&["--size", "512x0"]).is_none());
+        let ok = call(&["--center", "139.7,35.6", "--zoom", "10", "--bearing", "15", "--size", "256x128"]).unwrap();
+        assert_eq!(ok.size, [256, 128]);
+    }
 }

@@ -966,6 +966,9 @@ impl Renderer {
         self.fades = symbol_fades;
         self.paint_transitions = transitions;
         self.raster_fades = raster_fades;
+        self.shadow_strips.get_mut().retain_ids(|id| {
+            compiled.style.layers.iter().any(|l| l.layer_type() == &LayerType::FillExtrusion && l.id() == id)
+        });
         #[cfg(feature = "gpu-prototype")]
         self.gpu.invalidate_extrusion_styles();
         self.style = compiled.style.clone();
