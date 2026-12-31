@@ -119,6 +119,27 @@ pub(super) struct DashPaint<'a> {
     pub scale: f64,
 }
 
+/// Dash coordinates can restart at a vertex. Each segment has its own
+/// distance range, even when the path shares a single atlas entry.
+#[derive(Clone, Copy)]
+struct DashSegment<'a> {
+    dash: DashPaint<'a>,
+    from: f64,
+    slope: f64,
+    length: f64,
+}
+
+impl DashSegment<'_> {
+    #[inline]
+    fn blend(self, paint: &SegPaint, px: &mut [u8; 4], along: f32, perp: f32, dist: f32) {
+        let phase = (self.from + self.slope * (along as f64).clamp(0.0, self.length)) * self.dash.scale;
+        let coverage = self.dash.texture.segment_coverage(phase as f32, perp, paint.outset_f, self.dash.gamma);
+        if coverage > 0.0 {
+            *px = paint.blender.blend(*px, coverage * ((paint.outset_f - dist) * paint.inv_blur).min(1.0));
+        }
+    }
+}
+
 impl Scratch {
     #[inline]
     pub(super) fn clear_pts(&mut self) {
@@ -686,7 +707,7 @@ impl PathPainter {
                 let from = scratch.distances[k][1];
                 let to = scratch.distances[k + 1][0];
                 let length = (b[0] - a[0]) * u[0] + (b[1] - a[1]) * u[1];
-                (d, from, (to - from) / length, length)
+                DashSegment { dash: d, from, slope: (to - from) / length, length }
             });
             if shifted && let Some(corners) = twisted_quad(a, b, u, turns[k], start, end, r) {
                 draw_quad(target, mask, &self.paint, corners);
@@ -968,7 +989,7 @@ fn rasterize_segment<const CULL: bool>(
     u: [f64; 2],
     start: Endpoint,
     end: Endpoint,
-    pattern: Option<(DashPaint<'_>, f64, f64, f64)>,
+    pattern: Option<DashSegment<'_>>,
 ) {
     let r = paint.outset;
     let ux = u[0];
@@ -1068,8 +1089,24 @@ fn rasterize_segment<const CULL: bool>(
         let cx0 = rx0 as f64 + 0.5;
         let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
 
-        if !paint.stable && flat_both && pattern.is_none() {
-            shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, y, perp0, p_step, paint);
+        if !paint.stable && flat_both {
+            if let Some(segment) = pattern {
+                // The cuts already bound both ends. Only the dash phase needs
+                // the distance along the line, measured from the start.
+                let mut along = ((cx0 - a[0]) * ux + (cy - a[1]) * uy) as f32;
+                let mut perp = perp0;
+                for (k, px) in row_px.iter_mut().enumerate() {
+                    let (p, aa) = (perp, along);
+                    perp += p_step;
+                    along += u_step;
+                    let dist = p.abs();
+                    if dist < outset_f && (!CULL || row_occ[k] <= layer) && px_mask.is_none_or(|m| m.get(rx0 + k, y)) {
+                        segment.blend(paint, px, aa, p, dist);
+                    }
+                }
+            } else {
+                shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, y, perp0, p_step, paint);
+            }
             continue;
         }
 
@@ -1133,12 +1170,8 @@ fn rasterize_segment<const CULL: bool>(
                 p.abs()
             };
             if dist < outset_f && (!CULL || row_occ[k] <= layer) && px_mask.is_none_or(|m| m.get(rx0 + k, y)) {
-                if let Some((dash, from, slope, length)) = pattern {
-                    let phase = (from + slope * (aa as f64).clamp(0.0, length)) * dash.scale;
-                    let coverage = dash.texture.coverage(phase as f32, (p / outset_f).clamp(-1.0, 1.0), dash.gamma);
-                    if coverage > 0.0 {
-                        *px = blender.blend(*px, coverage * ((outset_f - dist) * inv_blur).min(1.0));
-                    }
+                if let Some(segment) = pattern {
+                    segment.blend(paint, px, aa, p, dist);
                 } else if dist <= inner_r {
                     *px = match opaque_px {
                         Some(solid) => solid,
