@@ -151,8 +151,10 @@ fn edgeOf(i: u32) -> Edge {
   let side = vec2u(0x32u >> (i % 6), 0x2cu >> (i % 6)) & vec2u(1);
   // onLine only keeps p.x in [lo, hi) and p.y == ceil(center) - 0.5 (within 0.5 px of center),
   // so a tight strip (±0.1 along, ±0.6 across) covers every kept pixel with ~2x fewer fragments.
-  let end = select(a - along * 0.1, b + along * 0.1, side.x == 1);
-  let p = end + select(-0.6, 0.6, side.y == 1) * across;
+  // The ends of an edge far outside the view are rounded more, in proportion to its length.
+  let slack = 0.1 + (hi - lo) * 2.5e-7;
+  let end = select(a - along * slack, b + along * slack, side.x == 1);
+  let p = end + select(-0.5 - slack, 0.5 + slack, side.y == 1) * across;
   return Edge(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(a, b), slot, true);
 }
 /** The coverage of a pixel, which is zero if the line does not have it, and how far along the line it is. */
