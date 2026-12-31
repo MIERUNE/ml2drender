@@ -557,7 +557,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   });
   compile().then((module) => {
     // Match the default memory in the Wasm binding. This script runs without imports.
-    const initial = WebAssembly.Module.exports(module).some(e => e.name === 'style_compile_with_local_glyphs') ? 80 : 24;
+    const initial = WebAssembly.Module.exports(module).some(e => e.name === 'style_compile_with_local_glyphs') ? 32 : 24;
     return WebAssembly.instantiate(module, {
       env: { memory: new WebAssembly.Memory({ initial, maximum: 2048 }) },
       // Without `Intl.Segmenter`: labels in Thai and similar scripts stay on one line.

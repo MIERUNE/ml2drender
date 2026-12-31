@@ -33,6 +33,9 @@ function encodePixels(w: WasmExports, ptr: number, len: number, width: number, h
   return w.encode_jpeg(ptr, len, width, height, format.jpeg);
 }
 
+// Only the demo imports this key. The prototype command stream is private.
+export const renderGpuFrame = Symbol('WebGPU prototype frame');
+
 type Finish = (handle: number, oldest: number) => number;
 
 /** What a backend is created with. None of it changes afterwards. */
@@ -114,6 +117,16 @@ export class WasmBackend implements Backend {
       url => this.snapshot.isTileDocument(url),
       error => this.noteCrash(error),
     );
+  }
+
+  /** Use the same tile, sprite and glyph pipeline for the browser demo's GPU command stream. */
+  async gpuFrame(view: CoreView, signal: AbortSignal) {
+    const draw = this.wasm.renderer_gpu_frame_ms;
+    if (!draw) throw new Error('This Wasm build has no WebGPU prototype');
+    const bytes = await this.run(view, new Uint8Array(), undefined, signal,
+      loading => { this.isLoading = loading; },
+      (handle, oldest) => draw(handle, 0, oldest, performance.now(), this.settings.fadeDuration));
+    return { bytes, loading: this.isLoading };
   }
 
   async renderEncoded(view: CoreView | CoreBox, format: ImageFormat, state: CoreState, signal?: AbortSignal) {

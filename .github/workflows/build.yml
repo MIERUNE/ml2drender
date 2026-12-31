@@ -38,6 +38,7 @@ jobs:
       - run: RUSTFLAGS="" cargo clippy --target wasm32-unknown-unknown -p ml2drender --locked -- -D warnings
       # Also lint the code behind the optional font-faces feature.
       - run: cargo clippy --all-targets --locked -p ml2drender -p ml2drender-cli --features font-faces -- -D warnings
+      - run: cargo clippy --locked -p ml2drender --features word-breaks -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features font-faces -- -D warnings
       - run: cargo clippy --locked -p ml2drender --lib --tests --features gpu-prototype -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features gpu-prototype -- -D warnings

@@ -296,7 +296,11 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
 });
 
 test('4x MSAA smooths the silhouette without double blending or changing hits', async t => {
-  for (const row of await run('sceneSamples')) {
+  const rows = await run('sceneSamples');
+  // One pass, two passes sharing depth, then one pass again, at the same size.
+  assert.deepEqual(rows[1]!.states[0], rows[0]!.states[0]);
+  assert.deepEqual(rows[2]!.states, rows[0]!.states);
+  for (const row of rows) {
     t.diagnostic(JSON.stringify(row));
     const [off, on, restored] = row.states;
     assert.deepEqual(restored, off);

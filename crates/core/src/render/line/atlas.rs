@@ -146,9 +146,89 @@ impl Dash {
         }
     }
 
+    /// Precompute `(e0, e1, cut_lo, cut_hi)` for exact byte-domain short-circuiting of
+    /// `smoothstep(0.5 - gamma, 0.5 + gamma, sdf / 255.0)`: texels strictly below `cut_lo`
+    /// guarantee coverage `0.0`, and texels strictly above `cut_hi` guarantee coverage `1.0`.
     #[inline]
-    pub(super) fn is_flat(&self) -> bool {
+    pub(in crate::render) fn exact_cutoffs(gamma: f32) -> (f32, f32, u8, u8) {
+        let e0 = 0.5 - gamma;
+        let e1 = 0.5 + gamma;
+        if !(e1 > e0) {
+            return (e0, e1, 0, 255);
+        }
+        let mut cut_lo = if e0 > 0.0 { ((e0 * 255.0).floor() + 1.0).clamp(0.0, 255.0) as u8 } else { 0 };
+        while cut_lo > 0 && ((cut_lo - 1) as f32 + 1e-3) / 255.0 > e0 {
+            cut_lo -= 1;
+        }
+        let mut cut_hi = if e1 < 1.0 { ((e1 * 255.0).ceil() - 1.0).clamp(0.0, 255.0) as u8 } else { 255 };
+        while cut_hi < 255 && ((cut_hi + 1) as f32 - 1e-3) / 255.0 < e1 {
+            cut_hi += 1;
+        }
+        (e0, e1, cut_lo, cut_hi)
+    }
+
+    /// Exact flat-cap (`n == 0`) coverage matching `Self::coverage` for finite `phase`.
+    #[inline(always)]
+    pub(in crate::render) fn coverage_flat_exact(&self, phase: f32, e0: f32, e1: f32, cut_lo: u8, cut_hi: u8) -> f32 {
+        let tx = phase * LINE_ATLAS_WIDTH as f32 - 0.5;
+        let x0 = tx.floor();
+        let a = ((x0 as i64) & (LINE_ATLAS_WIDTH as i64 - 1)) as usize;
+        let row = &self.rows[0];
+        let v0 = row[a];
+        let v1 = row[a + 1];
+        if v0.max(v1) < cut_lo {
+            return 0.0;
+        }
+        if v0.min(v1) > cut_hi {
+            return 1.0;
+        }
+        let fx = tx - x0;
+        let sdf = (v0 as f32 * (1.0 - fx) + v1 as f32 * fx) / 255.0;
+        raster::smoothstep(e0, e1, sdf)
+    }
+
+    /// Exact round-cap (`n > 0`) coverage matching `Self::coverage` for finite `phase` and `across`.
+    #[inline(always)]
+    pub(in crate::render) fn coverage_round_exact(
+        &self,
+        phase: f32,
+        across: f32,
+        e0: f32,
+        e1: f32,
+        cut_lo: u8,
+        cut_hi: u8,
+    ) -> f32 {
+        let tx = phase * LINE_ATLAS_WIDTH as f32 - 0.5;
+        let x0 = tx.floor();
+        let a = ((x0 as i64) & (LINE_ATLAS_WIDTH as i64 - 1)) as usize;
+        let r = (self.n as f32 * (1.0 - across)).clamp(0.0, (2 * self.n) as f32);
+        let y0 = r as usize;
+        let y1 = (y0 + 1).min(2 * self.n);
+        let r0 = &self.rows[y0];
+        let r1 = &self.rows[y1];
+        let (t0, t1, b0, b1) = (r0[a], r0[a + 1], r1[a], r1[a + 1]);
+        if t0.max(t1).max(b0.max(b1)) < cut_lo {
+            return 0.0;
+        }
+        if t0.min(t1).min(b0.min(b1)) > cut_hi {
+            return 1.0;
+        }
+        let fx = tx - x0;
+        let fy = r - y0 as f32;
+        let top = t0 as f32 * (1.0 - fx) + t1 as f32 * fx;
+        let bot = b0 as f32 * (1.0 - fx) + b1 as f32 * fx;
+        let sdf = (top * (1.0 - fy) + bot * fy) / 255.0;
+        raster::smoothstep(e0, e1, sdf)
+    }
+
+    #[inline]
+    pub(in crate::render) fn is_flat(&self) -> bool {
         self.n == 0
+    }
+
+    #[cfg(test)]
+    pub(in crate::render) fn from_dasharray(dasharray: &[f64], round: bool) -> Self {
+        make_dash(dasharray, round)
     }
 
     /// Flat-cap (`n == 0`) coverage with hoisted 0..255-scaled smoothstep edge

@@ -1466,8 +1466,8 @@ impl Renderer {
         }
     }
 
-    /// Find the words of scripts without spaces, so that their labels can wrap. By default they stay
-    /// on one line, except with declared font faces, which bring a dictionary (`font-faces` feature).
+    /// Find the words of scripts without spaces, so that their labels can wrap. `None` (default) uses
+    /// the dictionary of the `word-breaks` feature. Without it, they stay on one line.
     pub fn set_word_breaker(&mut self, breaker: Option<WordBreaker>) {
         self.invalidate_frame();
         self.glyphs.store.set_word_breaker(breaker);

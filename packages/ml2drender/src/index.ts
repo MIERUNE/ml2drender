@@ -8,7 +8,7 @@ import { createSession, type MapSession, type SnapshotOptions } from './session.
 import { canDrawIdeographs, defaultLang, loadIdeographs } from './ideographs.ts';
 import { HostImages } from './host-images.ts';
 import { type CacheOptions, type SharedCache, WasmCache } from './shared-cache.ts';
-import { type SessionSettings, WasmBackend } from './wasm-backend.ts';
+import { renderGpuFrame, type SessionSettings, WasmBackend } from './wasm-backend.ts';
 import {
   isLocalStyle, loadWasm, packCodepoints, packGlyphs, type PixelPan, sharedWasm,
 } from './wasm-bridge.ts';
@@ -205,6 +205,11 @@ export class MapRenderer extends BaseMapRenderer {
   /** Whether the last rendered view was missing resources.
    * @deprecated Draw a map as it loads with {@link createMapSession} and read `isLoading` of its frames. */
   get isLoading(): boolean { return this.backend.isLoading; }
+
+  /** @internal Private command stream for the WebGPU demo, requiring a prototype Wasm build. */
+  [renderGpuFrame](view: View, signal: AbortSignal) {
+    return this.backend.gpuFrame(coreView(view, false), signal);
+  }
 
   /** @internal Browser experiment. Use the logical view for unsupported cameras or older Wasm builds. */
   async renderPixelPan(view: View, pan: PixelPan, signal?: AbortSignal) {

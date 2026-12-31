@@ -1,0 +1,134 @@
+// Run after building the browser demo. The fixture and all of its data stay local.
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { chromium } from 'playwright-core';
+import { preview } from 'vite';
+
+function buildings() {
+  // Stack floors on the same footprints so the upload is large but the source is small.
+  const coordinates = Array.from({ length: 32 * 32 }, (_, i) => {
+    const x = (i % 32 - 16) * 0.001 - 0.0004;
+    const y = (Math.floor(i / 32) - 16) * 0.001 - 0.0004;
+    const r = x + 0.0008, t = y + 0.0008;
+    return [[[x, y], [r, y], [r, t], [x, t], [x, y]]];
+  });
+  return {
+    version: 8,
+    sources: { city: { type: 'geojson', data: { type: 'MultiPolygon', coordinates } } },
+    layers: Array.from({ length: 80 }, (_, i) => ({
+      id: 'floor-' + i, type: 'fill-extrusion', source: 'city',
+      paint: { 'fill-extrusion-base': i * 3, 'fill-extrusion-height': i * 3 + 3, 'fill-extrusion-color': '#ff4400' },
+    })),
+  };
+}
+
+test('compare CPU and WebGPU frames, switch views and restore the renderer', async t => {
+  const server = await preview({ root: import.meta.dirname, preview: { port: 0, host: '127.0.0.1' } });
+  t.after(() => server.close());
+  const browser = await chromium.launch({ channel: 'chrome', args: ['--enable-unsafe-webgpu'] });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  const base = server.resolvedUrls!.local[0];
+  const errors: string[] = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+  const wasm = new Set<string>();
+  await page.route('**/*', route => {
+    const url = route.request().url();
+    if (url.startsWith(base)) {
+      if (url.endsWith('.wasm')) wasm.add(url);
+      return route.continue();
+    }
+    if (url === 'https://tiles.openfreemap.org/styles/liberty') return route.fulfill({ json: {
+      version: 8,
+      sources: { dot: { type: 'geojson', data: { type: 'Point', coordinates: [0, 0] } } },
+      layers: [
+        { id: 'paper', type: 'background', paint: { 'background-color': '#112233' } },
+        { id: 'dot', type: 'circle', source: 'dot', paint: { 'circle-color': '#ff4400', 'circle-radius': 28 } },
+      ],
+    } });
+    return route.abort();
+  });
+  const select = page.locator('#top-b .engine');
+  const ready = async () => {
+    try {
+      await page.waitForFunction(() => document.querySelector('#top-b .stats')?.textContent?.includes('Loaded in'), null, { timeout: 12000 });
+    } catch (e) {
+      console.error(await page.locator('#top-b').innerText(), errors);
+      throw e;
+    }
+  };
+  const center = (side: string) => page.locator('#pane-' + side + ' .maplibregl-canvas').evaluate(canvas => {
+    const picture = canvas.previousElementSibling as HTMLCanvasElement;
+    const ctx = document.createElement('canvas').getContext('2d')!;
+    ctx.drawImage(picture, -picture.width / 2, -picture.height / 2);
+    return [...ctx.getImageData(0, 0, 1, 1).data];
+  });
+  await page.goto(base + '#map=4/0/0&layout=two-up&style=liberty&a=continuous&b=continuous');
+  await ready();
+  assert.equal(wasm.size, 1);
+  await select.selectOption('webgpu');
+  await ready();
+  assert.equal(await select.inputValue(), 'webgpu');
+  assert.equal(wasm.size, 2);
+  assert.deepEqual(await center('a'), [255, 68, 0, 255]);
+  assert.deepEqual(await center('b'), await center('a'));
+  // Pan far enough to leave only the background at the center of both panes.
+  await page.mouse.move(940, 380);
+  await page.mouse.down();
+  await page.mouse.move(1060, 380, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForFunction(() => [...document.querySelectorAll('.maplibregl-canvas')].every(canvas => {
+    const picture = canvas.previousElementSibling as HTMLCanvasElement;
+    const ctx = document.createElement('canvas').getContext('2d')!;
+    ctx.drawImage(picture, -picture.width / 2, -picture.height / 2);
+    return ctx.getImageData(0, 0, 1, 1).data[0] === 17;
+  }));
+  await page.goto(base + '?switch#map=4/0/0&layout=two-up&style=liberty&a=continuous&b=webgpu');
+  await ready();
+  assert.equal(await select.inputValue(), 'webgpu');
+  await page.locator('#projection [data-value=globe]').click();
+  await page.waitForFunction(() => document.querySelector<HTMLOptionElement>('#top-b option[value=webgpu]')?.disabled);
+  await ready();
+  assert.equal(await select.inputValue(), 'continuous');
+  await page.locator('#projection [data-value=flat]').click();
+  await page.waitForFunction(() => document.querySelector<HTMLSelectElement>('#top-b .engine')?.value === 'webgpu');
+  await ready();
+  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
+  await select.selectOption('continuous');
+  await ready();
+  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
+  await page.goto(base + '?projection#map=4/0/0&layout=single&style=liberty&view=EPSG:8857&b=webgpu');
+  await ready();
+  assert.equal(await select.inputValue(), 'continuous');
+  assert.match(await page.locator('#top-b .stats').innerText(), /CPU for this projection/);
+
+  // The initial upload alone needs more Wasm memory than the 128 MiB CPU default.
+  // A fallback can still produce the right pixels, so check the selected engine too.
+  const liberty = 'https://tiles.openfreemap.org/styles/liberty';
+  await page.route(liberty, route => route.fulfill({ json: buildings() }));
+  await page.goto(base + '?buildings#map=14/0/0&layout=single&style=liberty&b=webgpu');
+  await ready();
+  assert.equal(await select.inputValue(), 'webgpu', await page.locator('#top-b .stats').getAttribute('title') ?? '');
+  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
+  await page.unroute(liberty);
+
+  // Simulate a failed download of the separate prototype module.
+  const gpuUrl = [...wasm][1];
+  await page.route(gpuUrl, route => route.fulfill({ contentType: 'application/wasm', body: 'invalid' }));
+  await page.goto(base + '?broken#map=4/0/0&layout=single&style=liberty&b=webgpu');
+  await ready();
+  assert.equal(await select.inputValue(), 'continuous');
+  assert.match(await page.locator('#top-b .stats').innerText(), /WebGPU unavailable/);
+  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
+  await page.unroute(gpuUrl);
+
+  // A shared URL still works in a browser without WebGPU.
+  await page.addInitScript(() => Object.defineProperty(navigator, 'gpu', { value: undefined }));
+  await page.goto(base + '?cpu#map=4/0/0&layout=single&style=liberty&b=webgpu');
+  await ready();
+  assert.equal(await select.inputValue(), 'continuous');
+  assert.match(await page.locator('#top-b .stats').innerText(), /WebGPU unavailable/);
+  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
+  assert.deepEqual(errors, []);
+});

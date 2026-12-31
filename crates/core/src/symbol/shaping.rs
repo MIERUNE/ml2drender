@@ -451,19 +451,12 @@ impl Ctx<'_> {
         // Keep the first scalar for bidi. A group can cross format sections, so
         // carry the original section for paint instead of using private-use tokens.
         let groups = clusters(text);
-        let starts: Vec<usize> = if input.chars.iter().copied().any(unspaced) {
-            icu_segmenter::WordSegmenter::new_dictionary(Default::default()).segment_str(text).collect()
-        } else {
-            Vec::new()
-        };
         let (mut i, mut offset, mut len) = (0, 0, 0);
-        let mut words = Vec::new();
+        let mut offsets = Vec::with_capacity(groups.len());
         for group in groups {
             let end = i + group.chars().count();
             let c = input.chars[i];
-            if len > 0 && unspaced(c) && unspaced(input.chars[len - 1]) && starts.binary_search(&offset).is_ok() {
-                words.push(len);
-            }
+            offsets.push(offset);
             let single = end == i + 1;
             let contains_image = !single
                 && input.section[i..end].iter().any(|&n| matches!(self.sections[n].kind, SectionKind::Image { .. }));
@@ -485,13 +478,15 @@ impl Ctx<'_> {
                     };
                     len += 1;
                 }
+                // Never break inside the group.
+                offsets.resize(len, usize::MAX);
             }
             i = end;
             offset += group.len();
         }
         input.chars.truncate(len);
         input.section.truncate(len);
-        words
+        offsets
     }
 
     fn total_width(&self, t: &Tagged, spacing: f64, layout_text_size: f64) -> f64 {
@@ -807,21 +802,29 @@ fn unspaced(c: char) -> bool {
     matches!(c as u32, 0xe00..=0xeff | 0x1000..=0x109f | 0x1780..=0x17ff)
 }
 
-/// Indices of `chars` where `breaker` starts a word inside a script without spaces.
-fn word_starts(breaker: Option<WordBreaker>, chars: &[char]) -> Vec<usize> {
-    let Some(breaker) = breaker.filter(|_| chars.windows(2).any(|w| unspaced(w[0]) && unspaced(w[1]))) else {
-        return Vec::new();
-    };
-    let starts = breaker(&chars.iter().collect::<String>());
-    let mut offset = 0;
-    let mut out = Vec::new();
-    for (i, w) in chars.windows(2).enumerate() {
-        offset += w[0].len_utf8();
-        if unspaced(w[0]) && unspaced(w[1]) && starts.binary_search(&offset).is_ok() {
-            out.push(i + 1);
-        }
-    }
-    out
+fn has_unspaced_run(chars: &[char]) -> bool {
+    chars.windows(2).any(|w| unspaced(w[0]) && unspaced(w[1]))
+}
+
+/// Indices of `chars` where `breaker` starts a word of `text` inside a script without spaces.
+/// `offsets` are the places of `chars` in `text`.
+fn word_starts(breaker: WordBreaker, text: &str, chars: &[char], offsets: impl Iterator<Item = usize>) -> Vec<usize> {
+    let starts = breaker(text);
+    let pairs = chars.windows(2).zip(offsets.skip(1)).enumerate();
+    pairs
+        .filter(|(_, (w, offset))| {
+            // The dictionary can split a letter from its vowel sign in words it lacks.
+            let run = unspaced(w[0]) && unspaced(w[1]) && !unicode::joins_previous(w[1]);
+            run && starts.binary_search(offset).is_ok()
+        })
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
+/// The [`WordBreaker`] of the `word-breaks` feature.
+#[cfg(feature = "word-breaks")]
+pub(super) fn dictionary_words(text: &str) -> Vec<usize> {
+    icu_segmenter::WordSegmenter::new_dictionary(Default::default()).segment_str(text).collect()
 }
 
 /// The declared faces, if they can affect this text. Other labels keep the PBF fast path.
@@ -1026,8 +1029,8 @@ pub fn shape_text<'a>(
     #[cfg(feature = "font-faces")]
     let local = faces.map(|faces| {
         let original = input.chars.iter().collect::<String>();
-        let words = ctx.local_glyphs(&mut input, &original, faces, writing_mode == WritingMode::Vertical);
-        (original, words)
+        let offsets = ctx.local_glyphs(&mut input, &original, faces, writing_mode == WritingMode::Vertical);
+        (original, offsets)
     });
     if writing_mode == WritingMode::Vertical {
         let replacements = unicode::verticalize_punctuation(&input.chars);
@@ -1042,16 +1045,25 @@ pub fn shape_text<'a>(
         }
     }
     #[cfg(feature = "font-faces")]
-    let (original, words) = local.unzip();
+    let (original, offsets) = local.unzip();
     #[cfg(not(feature = "font-faces"))]
-    let (original, words) = (None, None::<Vec<usize>>);
+    let (original, offsets) = (None::<String>, None::<Vec<usize>>);
     // Keep the PBF string allocation out of the line breaker's temporary storage.
     let breaks = ctx.line_breaks(
         &input,
         spacing,
         max_width,
         layout_text_size,
-        || words.unwrap_or_else(|| word_starts(glyphs.word_breaker, &input.chars)),
+        || match glyphs.word_breaker() {
+            Some(breaker) if has_unspaced_run(&input.chars) => match (&original, offsets) {
+                (Some(text), Some(offsets)) => word_starts(breaker, text, &input.chars, offsets.into_iter()),
+                _ => {
+                    let text: String = input.chars.iter().collect();
+                    word_starts(breaker, &text, &input.chars, text.char_indices().map(|(i, _)| i))
+                }
+            },
+            _ => Vec::new(),
+        },
         line_breaking,
     );
     let text = original.unwrap_or_else(|| input.chars.iter().collect());
@@ -1826,8 +1838,12 @@ mod tests {
                 );
                 line_glyph_counts(&shaping.unwrap())
             };
-            assert_eq!(lines(texts[0], 192.0, None), [18]);
+            let default = if cfg!(feature = "word-breaks") { vec![3, 6, 9] } else { vec![18] };
+            assert_eq!(lines(texts[0], 192.0, None), default);
             assert_eq!(lines(texts[0], 192.0, Some(words)), [3, 10, 5]);
+            // Never before a vowel sign.
+            let everywhere: fn(&str) -> Vec<usize> = |text| (0..text.len()).collect();
+            assert_eq!(lines("โรพิรง", 96.0, Some(everywhere)), [4, 2]);
             // Only the breaks inside such a script count, after a character of two UTF-16 units too.
             assert_eq!(lines(texts[1], 120.0, Some(words)), [4, 8]);
             assert_eq!(lines(texts[2], 72.0, Some(words)), [6]);
