@@ -31,6 +31,7 @@ mod patch;
 mod pattern;
 pub mod raster;
 pub mod raster_layer;
+mod roof;
 mod rounded;
 #[cfg(simd)]
 mod simd;

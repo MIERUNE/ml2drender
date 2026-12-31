@@ -15,6 +15,7 @@ use crate::gpu::{
 };
 use crate::query::BuildingTile;
 use crate::render::changes::Revision;
+use crate::render::light::Occlusion;
 use std::sync::Arc;
 type Vertex = [f64; 3];
 
@@ -129,12 +130,9 @@ pub(crate) fn gpu_extrusions<'p>(
         return Err(unsupported("extrusion pattern"));
     }
 
-    let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
-    let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
-    let wall_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallIntensity)).clamp(0., 1.);
-    let wall_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallRadius)).max(0.);
-    let ground_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundIntensity)).clamp(0., 1.);
-    let ground_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundRadius)).max(0.);
+    let gradient = ctx.paint(layer, Paint::FillExtrusionVerticalGradient, None, &dummy_tile()).is_truthy();
+    let walls = Occlusion::walls(layer, ctx);
+    let ground = Occlusion::ground(layer, ctx);
     let roof_color = layer.paint_properties().is_set(Paint::FillExtrusionRoofColor);
     let has_rise = layer.paint_properties().is_set(Paint::FillExtrusionRoofHeight);
     let has_dir = layer.layout_properties().is_set(Layout::FillExtrusionRoofDirection);
@@ -143,9 +141,9 @@ pub(crate) fn gpu_extrusions<'p>(
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
     let shadows = light.shadow > 0.;
-    let contacts = ground_ao > 0. && ground_radius > 0.;
+    let contacts = ground.intensity > 0. && ground.radius > 0.;
     let settings = Settings { shadows, contacts };
-    let wall_style = [wall_ao, wall_radius, f64::from(gradient)];
+    let wall_style = [walls.intensity, walls.radius, f64::from(gradient)];
     // The frame tracks zoom, bearing and state. A bucket revision covers feature
     // inputs, and the tile key includes the overscaled zoom used for layout.
     let untracked = Dependencies::AVAILABLE_IMAGES
@@ -241,7 +239,7 @@ pub(crate) fn gpu_extrusions<'p>(
         };
         draw(mesh);
     }
-    Ok((scenes, [ground_ao, ground_radius], wall_style))
+    Ok((scenes, [ground.intensity, ground.radius], wall_style))
 }
 
 fn pack_rgba(rgb: [f32; 3], alpha: f32) -> u32 {

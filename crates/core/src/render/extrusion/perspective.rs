@@ -3,10 +3,12 @@
 //! the first such layer of a frame and shared by the later ones, as in GL JS.
 use super::{
     Ctx, Layer, LightParams, RadialFootprint, Raised, RoofFrame, RoofShape, Target, TileFeatures, eval_pitched_roof,
-    meters_per_pixel, num, raster,
+    meters_per_pixel, raster,
 };
 use crate::expression::style::Paint;
 use crate::render::fill::Buildings;
+use crate::render::light::Occlusion;
+use crate::render::roof::{Space, crossings, mix, side};
 use crate::render::{EXTENT, dummy_tile};
 
 use super::field::{Field, Grid, StripCache};
@@ -32,84 +34,6 @@ pub(super) struct Roof {
     pub(super) eaves: f32,
     pub(super) rise: f32,
     pub(super) m_per_px: f64,
-}
-
-/// The value of `a * x + b * y + c`.
-fn side([a, b, c]: [f64; 3], [x, y]: Point) -> f64 {
-    a * x + b * y + c
-}
-
-fn mix(a: Point, b: Point, t: f64) -> Point {
-    [0, 1].map(|k| a[k] + (b[k] - a[k]) * t)
-}
-
-/// The corners of a convex polygon.
-#[derive(Clone, Copy)]
-struct Part {
-    points: [Point; MAX_CORNERS],
-    len: usize,
-}
-
-/// The creases of a roof run in up to four directions, and a part has at most two sides along each of
-/// them besides the three of the triangle.
-const MAX_CORNERS: usize = 16;
-
-impl Part {
-    fn new(points: &[Point]) -> Self {
-        let mut part = Self { points: [[0.; 2]; MAX_CORNERS], len: 0 };
-        points.iter().for_each(|&p| part.push(p));
-        part
-    }
-
-    fn push(&mut self, p: Point) {
-        if self.len < MAX_CORNERS {
-            self.points[self.len] = p;
-            self.len += 1;
-        }
-    }
-
-    fn all(&self) -> &[Point] {
-        &self.points[..self.len]
-    }
-}
-
-/// Emit the parts of a convex polygon between the lines.
-fn split(polygon: &[Point], mut lines: &[[f64; 3]], emit: &mut impl FnMut(&[Point])) {
-    while let Some((&line, rest)) = lines.split_first() {
-        lines = rest;
-        let (mut below, mut above) = (false, false);
-        for &p in polygon {
-            let d = side(line, p);
-            below |= d <= -1e-9;
-            above |= d >= 1e-9;
-        }
-        if !(below && above) {
-            continue;
-        }
-        let (mut left, mut right) = (Part::new(&[]), Part::new(&[]));
-        for (i, &p) in polygon.iter().enumerate() {
-            let d = side(line, p);
-            if d <= 0. {
-                left.push(p);
-            }
-            if d >= 0. {
-                right.push(p);
-            }
-            let q = polygon[(i + 1) % polygon.len()];
-            let e = side(line, q);
-            if d * e < 0. {
-                let cut = mix(p, q, d / (d - e));
-                left.push(cut);
-                right.push(cut);
-            }
-        }
-        split(left.all(), lines, emit);
-        split(right.all(), lines, emit);
-        return;
-    }
-    if polygon.len() > 2 {
-        emit(polygon);
-    }
 }
 
 /// The strips of a curved profile from its ridge to the eaves.
@@ -167,7 +91,7 @@ impl Roof {
 
     /// Cut a triangle of the footprint into convex parts that are flat, or nearly flat on a curve.
     pub(super) fn facets(&self, triangle: [Point; 3], creases: &[[f64; 3]], emit: &mut impl FnMut(&[Point])) {
-        let Some(radial) = &self.radial else { return split(&triangle, creases, emit) };
+        let Some(radial) = &self.radial else { return Space::Screen.split(&triangle, creases, emit) };
         let c = radial.center;
         for wedge in &radial.wedges {
             // Zero on the two sides and positive between them.
@@ -181,10 +105,10 @@ impl Roof {
                     [x, y, -x * c[0] - y * c[1] - t]
                 }));
             }
-            split(&triangle, &sides, &mut |part| {
+            Space::Screen.split(&triangle, &sides, &mut |part| {
                 let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64);
                 if sides.iter().all(|&s| side(s, middle) > 0.) {
-                    split(part, &lines, emit);
+                    Space::Screen.split(part, &lines, emit);
                 }
             });
         }
@@ -359,10 +283,9 @@ pub(super) fn draw(
     let px_per_m = super::EARTH_CIRCUMFERENCE_M / (std::f64::consts::TAU * 6_371_008.8) / meters_per_pixel(ctx);
     let gradient = ctx.paint(layer, Paint::FillExtrusionVerticalGradient, None, &dummy_tile()).is_truthy();
     let up = light.up();
-    let wall_ao = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionWallIntensity, None, &dummy_tile()));
-    let ao_reach = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionWallRadius, None, &dummy_tile()));
-    let wall_ao = if ao_reach > 0. { wall_ao.clamp(0., 1.) as f32 } else { 0. };
-    let ao_reach = ao_reach as f32;
+    let walls = Occlusion::walls(layer, ctx);
+    let wall_ao = if walls.radius > 0. { walls.intensity as f32 } else { 0. };
+    let ao_reach = walls.radius as f32;
     let (m_per_px, ground) = (meters_per_pixel(ctx), |p: Point, w: f64| {
         let s = w / focal;
         [0, 1].map(|k| (p[k] - center[k]) * s + center[k])
@@ -821,13 +744,7 @@ pub(super) fn draw(
                         draw_panel_quad(quad, [inv_bottom, 1. / upper_a[0].min(upper_b[0])]);
                     };
                     // The wall ends at the roof, which can bend above it.
-                    let mut cuts: Vec<f64> = creases
-                        .iter()
-                        .filter_map(|&line| {
-                            let (d, e) = (side(line, a), side(line, b));
-                            (d * e < 0.).then(|| d / (d - e))
-                        })
-                        .collect();
+                    let mut cuts = crossings(a, b, &creases);
                     // Around a courtyard, a radial roof can bend anywhere.
                     if roof.radial.is_some() && k != 0 {
                         cuts.extend((1..STRIPS).map(|i| i as f64 / STRIPS as f64));

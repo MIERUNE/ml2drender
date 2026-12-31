@@ -1,6 +1,7 @@
 //! Split footprint triangles along ridges and changes of pitch. Starting from
 //! the triangulated footprint preserves cutouts and concave boundaries.
 use super::{RoofShape, Vertex};
+use crate::render::roof::{Space, crossings, mix, side};
 
 type Point = [f64; 2];
 
@@ -21,14 +22,6 @@ pub(super) struct Roof {
     rise: f64,
     axes: [Vertex; 2],
     cuts: Vec<Vertex>,
-}
-
-fn dot([a, b, c]: Vertex, [x, y]: Point) -> f64 {
-    a * x + b * y + c
-}
-
-fn lerp(a: Point, b: Point, t: f64) -> Point {
-    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
 impl Roof {
@@ -67,7 +60,7 @@ impl Roof {
         for (axis, width) in axes.iter_mut().zip(&mut half) {
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
             for &p in ring {
-                let d = dot(*axis, p);
+                let d = side(*axis, p);
                 lo = lo.min(d);
                 hi = hi.max(d);
             }
@@ -127,7 +120,7 @@ impl Roof {
                     // rectangle, taper smoothly all the way to its four edges
                     // instead of cutting a circle through a coarse mesh.
                     let rectangular = ring.iter().any(|&p| {
-                        let [u, v] = axes.map(|a| dot(a, p));
+                        let [u, v] = axes.map(|a| side(a, p));
                         u * u + v * v > 1.05
                     });
                     Profile::Dome { rectangular }
@@ -141,7 +134,7 @@ impl Roof {
     }
 
     fn uv(&self, p: Point) -> Point {
-        self.axes.map(|a| dot(a, p).clamp(-1., 1.))
+        self.axes.map(|a| side(a, p).clamp(-1., 1.))
     }
 
     pub(super) fn curved(&self) -> bool {
@@ -199,56 +192,21 @@ impl Roof {
     }
 
     pub(super) fn triangles(&self, tri: [Point; 3], mut emit: impl FnMut([Vertex; 3])) {
-        self.split(&tri, &self.cuts, &mut emit)
-    }
-
-    fn split(&self, polygon: &[Point], mut cuts: &[Vertex], emit: &mut impl FnMut([Vertex; 3])) {
-        while let Some((&plane, rest)) = cuts.split_first() {
-            cuts = rest;
-            if !polygon.iter().any(|&p| dot(plane, p) > 1e-9) || !polygon.iter().any(|&p| dot(plane, p) < -1e-9) {
-                continue;
+        Space::Tile.split(&tri, &self.cuts, &mut |polygon| {
+            for edge in polygon[1..].windows(2) {
+                emit([polygon[0], edge[0], edge[1]].map(|p| self.vertex(p)));
             }
-            let (mut left, mut right) = (Vec::new(), Vec::new());
-            let mut prev = polygon[polygon.len() - 1];
-            let mut a = dot(plane, prev);
-            for &p in polygon {
-                let b = dot(plane, p);
-                if a * b < 0. {
-                    let q = lerp(prev, p, a / (a - b));
-                    left.push(q);
-                    right.push(q);
-                }
-                if b <= 0. {
-                    left.push(p);
-                }
-                if b >= 0. {
-                    right.push(p);
-                }
-                (prev, a) = (p, b);
-            }
-            self.split(&left, cuts, emit);
-            self.split(&right, cuts, emit);
-            return;
-        }
-        for edge in polygon[1..].windows(2) {
-            emit([polygon[0], edge[0], edge[1]].map(|p| self.vertex(p)));
-        }
+        });
     }
 
     // Split walls at exactly the roof's creases. Gable ends use the wall paint.
     pub(super) fn edge(&self, a: Point, b: Point, mut emit: impl FnMut(Vertex, Vertex)) {
-        let mut ts = Vec::new();
-        for &plane in &self.cuts {
-            let (u, v) = (dot(plane, a), dot(plane, b));
-            if u * v < 0. {
-                ts.push(u / (u - v));
-            }
-        }
+        let mut ts = crossings(a, b, &self.cuts);
         ts.sort_unstable_by(f64::total_cmp);
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
         let mut start = self.vertex(a);
         for t in ts {
-            let end = self.vertex(lerp(a, b, t));
+            let end = self.vertex(mix(a, b, t));
             emit(start, end);
             start = end;
         }
