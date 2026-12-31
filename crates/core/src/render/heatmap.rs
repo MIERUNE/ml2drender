@@ -57,6 +57,7 @@ pub struct HeatmapResult {
     h4: usize,
     density: Vec<f32>,
     ramp: [[f32; 4]; 256],
+    opacity: f32,
     empty: Rgba,
     globe_mask: Option<BitSet>,
     has_alpha: bool,
@@ -78,7 +79,7 @@ impl HeatmapResult {
         let f = tx - i0;
         let c = |i: i64| self.ramp[i.clamp(0, 255) as usize];
         let (a, b) = (c(i0 as i64), c(i0 as i64 + 1));
-        std::array::from_fn(|k| a[k] * (1.0 - f) + b[k] * f)
+        std::array::from_fn(|k| (a[k] * (1.0 - f) + b[k] * f) * self.opacity)
     }
 
     fn blend_all(&mut self, target: &mut Target) {
@@ -410,14 +411,9 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
             }
         }
     }
-    // `heatmap_texture`: pre-multiply ramp by opacity once, then upsample & blend directly.
-    let mut ramp = color_ramp(layer, ctx);
-    for entry in &mut ramp {
-        for c in entry.iter_mut() {
-            *c *= opacity;
-        }
-    }
-    let empty = ramp[0];
+    // Apply opacity after interpolation, matching the shader's rounding for translucent layers.
+    let ramp = color_ramp(layer, ctx);
+    let empty = ramp[0].map(|v| v * opacity);
     if !any_density && empty == [0.0; 4] {
         return None;
     }
@@ -435,6 +431,7 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
         h4,
         density: if any_density { density } else { Vec::new() },
         ramp,
+        opacity,
         empty,
         globe_mask,
         has_alpha: false,
