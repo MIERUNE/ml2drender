@@ -937,7 +937,6 @@ mod simd {
             let row_base = y * t.w;
             let q_inv = 0.625 * inv_scale_s;
             let q_inv2 = f32x4_splat(q_inv * q_inv);
-            let f510 = f32x4_splat(hoist(510.0));
 
             // Find the largest 4-pixel-aligned strictly interior sub-range `[int_lo, int_hi)`
             // where every lane satisfies `0 <= floor(tx - 0.5) < lvl.w - 1`.
@@ -1007,9 +1006,10 @@ mod simd {
                             let inv = f32x4_div(self.one, f32x4_sqrt(f32x4_add(self.one, t2)));
                             let ks = f32x4_mul(f32x4_sqrt(t2), inv);
                             let sh_half = self.shade_half(r0, r1);
-                            let src_rgb255_bias = f32x4_add(f32x4_mul(sh_half, f32x4_mul(ks, f510)), bias);
-                            let inv_a = f32x4_mul(inv, f32x4_sub(self.one, ks));
-                            x4::blend_gray_unit4::<true>(t, row_base + x, src_rgb255_bias, inv_a, k.all_ones, bias, k);
+                            let src_rgb255 = f32x4_mul(f32x4_mul(f32x4_mul(sh_half, self.two), ks), k.f255);
+                            let a = f32x4_add(f32x4_mul(f32x4_sub(self.one, inv), f32x4_sub(self.one, ks)), ks);
+                            let inv_a = f32x4_sub(self.one, a);
+                            x4::blend_gray_unit4::<true>(t, row_base + x, src_rgb255, inv_a, k.all_ones, bias, k);
                         }
                         tx_lo = f64x2_add(tx_lo, tx_step4);
                         tx_hi = f64x2_add(tx_hi, tx_step4);
@@ -1034,9 +1034,10 @@ mod simd {
                                 let inv = f32x4_div(self.one, f32x4_sqrt(f32x4_add(self.one, t2)));
                                 let ks = f32x4_mul(f32x4_sqrt(t2), inv);
                                 let sh_half = self.shade_half(r0, r1);
-                                let src_rgb255_bias = f32x4_add(f32x4_mul(sh_half, f32x4_mul(ks, f510)), bias);
-                                let inv_a = f32x4_mul(inv, f32x4_sub(self.one, ks));
-                                x4::blend_gray_unit4::<false>(t, i, src_rgb255_bias, inv_a, keep, bias, k);
+                                let src_rgb255 = f32x4_mul(f32x4_mul(f32x4_mul(sh_half, self.two), ks), k.f255);
+                                let a = f32x4_add(f32x4_mul(f32x4_sub(self.one, inv), f32x4_sub(self.one, ks)), ks);
+                                let inv_a = f32x4_sub(self.one, a);
+                                x4::blend_gray_unit4::<false>(t, i, src_rgb255, inv_a, keep, bias, k);
                             }
                         }
                         tx_lo = f64x2_add(tx_lo, tx_step4);

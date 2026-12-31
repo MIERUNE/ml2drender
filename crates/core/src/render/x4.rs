@@ -428,7 +428,7 @@ pub(crate) fn blend_unit4(
 pub(crate) fn blend_gray_unit4<const ALL_DRAW: bool>(
     t: &mut Target,
     i: usize,
-    src_rgb255_bias: v128,
+    src_rgb255: v128,
     inv_a: v128,
     draw: v128,
     bias: v128,
@@ -436,9 +436,9 @@ pub(crate) fn blend_gray_unit4<const ALL_DRAW: bool>(
 ) {
     let dst = t.px[i..i + 4].as_mut_ptr() as *mut v128;
     let orig = unsafe { v128_load(dst as *const v128) };
-    let b0 = i32x4_trunc_sat_f32x4(f32x4_add(src_rgb255_bias, f32x4_mul(k.channel_raw(orig, 0), inv_a)));
-    let b1 = i32x4_trunc_sat_f32x4(f32x4_add(src_rgb255_bias, f32x4_mul(k.channel_raw(orig, 1), inv_a)));
-    let b2 = i32x4_trunc_sat_f32x4(f32x4_add(src_rgb255_bias, f32x4_mul(k.channel_raw(orig, 2), inv_a)));
+    let b0 = i32x4_trunc_sat_f32x4(f32x4_add(f32x4_add(src_rgb255, f32x4_mul(k.channel_raw(orig, 0), inv_a)), bias));
+    let b1 = i32x4_trunc_sat_f32x4(f32x4_add(f32x4_add(src_rgb255, f32x4_mul(k.channel_raw(orig, 1), inv_a)), bias));
+    let b2 = i32x4_trunc_sat_f32x4(f32x4_add(f32x4_add(src_rgb255, f32x4_mul(k.channel_raw(orig, 2), inv_a)), bias));
     let out_a = if u32x4_all_true(i32x4_eq(v128_and(orig, k.alpha_ff), k.alpha_ff)) {
         k.alpha_ff
     } else {
