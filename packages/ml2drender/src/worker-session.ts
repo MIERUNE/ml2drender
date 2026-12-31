@@ -1,7 +1,9 @@
 import {
-  coreView, resourceBytes, type Attribution, type CameraState, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
+  coreView, resourceBytes, type Attribution, type CameraState, type ScreenCamera, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
 } from './api.ts';
-import { projectPoint, unprojectPoint } from './camera.ts';
+import { projectedCamera, projectPoint, unprojectPoint } from './camera.ts';
+import { sharedWasm, wasmCoordinates } from './wasm-bridge.ts';
+import { wasmLimit } from './wasm-memory.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
 import { capture, sameValue } from './snapshot.ts';
 import {
@@ -100,6 +102,9 @@ export interface WorkerMapSession {
 
 /** Host options for {@link createWorkerSession}. */
 export interface WorkerSessionOptions {
+  /** Optional host module for synchronous project/unproject in a projected CRS.
+   * Browsers load the bundled module on the first projected frame by default. */
+  wasm?: WebAssembly.Module;
   /** Allow new input to interrupt a refresh of the displayed revision between layers.
    * Requires shared memory and a worker using the optional `interruptible` Wasm build.
    * Otherwise the draw runs to completion. Defaults to false.
@@ -486,14 +491,14 @@ export function createWorkerSession(
   endpoint: WorkerEndpoint,
   options: WorkerSessionOptions = {},
 ): WorkerMapSession {
-  const { loadResource, immutable = false, onError = (error: unknown) => console.error(error), onResourceError = warnFailure } = options;
+  const { wasm, loadResource, immutable = false, onError = (error: unknown) => console.error(error), onResourceError = warnFailure } = options;
   const listeners = new Set<(revision?: number) => void>();
   const observers = new Set<(map: WorkerPresentedMap | undefined) => void>();
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: unknown) => void }>();
   const loaders = new Map<number, AbortController>();
   const symbols = new Map<symbol, string>();
   const seqToToken = new Map<number, symbol>();
-  const frames = new WeakMap<DisplayFrame, { revision: number; sequence: number; camera?: CameraState }>();
+  const frames = new WeakMap<DisplayFrame, { revision: number; sequence: number; camera?: ScreenCamera }>();
 
   let nextId = 0;
   let disposed = false;
@@ -514,6 +519,9 @@ export function createWorkerSession(
   let canYield = false;
   const held: { id: number; latest: Submission; result: Promise<SubmitOutcome> }[] = [];
   let heldCount = 0; // Count callers, including those sharing a worker request.
+  // The host cannot validate a camera against the worker's current or pending
+  // CRS. Keep projected views in order until the worker has checked their centers.
+  let mayBeProjected = false;
   let latestRevision = 0;
   let displayed: WorkerPresentedMap | undefined;
 
@@ -587,7 +595,7 @@ export function createWorkerSession(
 
   function holdSubmission(message: Submission) {
     const last = held.at(-1);
-    if (last && sameDeclaration(last.latest, message)) {
+    if (last && !mayBeProjected && sameDeclaration(last.latest, message)) {
       last.latest = message;
       heldCount++;
       return last;
@@ -641,7 +649,7 @@ export function createWorkerSession(
     });
   }
 
-  function makePresented(frame: DisplayFrame, camera?: CameraState): WorkerPresentedMap {
+  function makePresented(frame: DisplayFrame, camera?: ScreenCamera): WorkerPresentedMap {
     const { revision, sequence, view, attributions, isLoading } = frame;
     const knownCamera = () => {
       if (!camera) throw new Error('The worker did not send the camera of this frame');
@@ -658,8 +666,8 @@ export function createWorkerSession(
       view,
       attributions,
       isLoading,
-      project: lngLat => projectPoint(knownCamera(), lngLat),
-      unproject: point => unprojectPoint(knownCamera(), point),
+      project: lngLat => knownCamera().project(...lngLat),
+      unproject: point => knownCamera().unproject(...point),
       async queryRenderedFeatures(geometry, queryOptions) {
         ensureActive();
         return rpc<FeatureQueryResult>(id => send({ type: 'query', id, sequence, geometry, options: queryOptions }));
@@ -683,7 +691,7 @@ export function createWorkerSession(
     });
   }
 
-  function materializeFrame(wire: WireFrame): MapFrame {
+  function materializeFrame(wire: WireFrame, camera?: ScreenCamera): MapFrame {
     if (wire.revision > latestRevision) latestRevision = wire.revision;
     if (wire.update) {
       const prevToken = wire.update.previousSequence !== undefined
@@ -718,8 +726,38 @@ export function createWorkerSession(
       image,
       readImage: () => Promise.resolve(image),
     };
-    frames.set(frame, { revision: wire.revision, sequence: wire.sequence, camera: wire.camera });
+    frames.set(frame, { revision: wire.revision, sequence: wire.sequence, camera });
     return frame;
+  }
+
+  async function finishDraw(id: number, frame?: WireFrame) {
+    const entry = pending.get(id);
+    if (!entry) return;
+    try {
+      const state = frame?.camera;
+      let camera: ScreenCamera | undefined;
+      if (state && 'projjson' in state) {
+        // Keep the RPC pending during the first host load so disposal can cancel it.
+        const w = await sharedWasm(wasm, wasmLimit(wasm));
+        if (!pending.has(id)) return;
+        camera = projectedCamera(state, wasmCoordinates(w));
+      } else if (state) {
+        camera = {
+          state,
+          project: (lng, lat) => projectPoint(state, [lng, lat]),
+          unproject: (x, y) => unprojectPoint(state, [x, y]),
+        };
+      }
+      entry.resolve(frame && materializeFrame(frame, camera));
+      // The caller normally presents the frame before this timer runs.
+      if (frame) setTimeout(() => endDraw(id), 0);
+      else endDraw(id);
+    } catch (error) {
+      entry.reject(error);
+      endDraw(id);
+    } finally {
+      pending.delete(id);
+    }
   }
 
   function onMessage(event: MessageEvent) {
@@ -753,13 +791,7 @@ export function createWorkerSession(
         const flag = interrupts.get(msg.id);
         interrupts.delete(msg.id);
         if (!msg.frame && flag && Atomics.load(flag, 0) && submissions) skipped = true;
-        const entry = pending.get(msg.id);
-        if (!entry) return;
-        pending.delete(msg.id);
-        entry.resolve(msg.frame ? materializeFrame(msg.frame) : undefined);
-        // The caller normally presents the frame before this timer runs.
-        if (msg.frame) setTimeout(() => endDraw(msg.id), 0);
-        else endDraw(msg.id);
+        void finishDraw(msg.id, msg.frame);
         return;
       }
       case 'renderWaiting':
@@ -857,6 +889,8 @@ export function createWorkerSession(
       encodeSnapshot(next, symbols, confirmed, confirmedRefs, immutable);
     // During a burst of pans, reuse only tokens and immutable references shared by the last
     // acknowledgement and every intervening submission.
+    const projected = encoded.crs !== undefined;
+    if (projected) mayBeProjected = true;
     confirmed = shared;
     confirmedRefs = sharedRefs;
     submissions++;
@@ -875,6 +909,7 @@ export function createWorkerSession(
       if (outcome.status !== 'applied' && outcome.status !== 'unchanged') return outcome;
       if (group && group.latest !== captured) return { status: 'superseded' };
       if (submissions === 1) {
+        mayBeProjected = projected;
         confirmed = sent;
         confirmedRefs = nextRefs;
       }

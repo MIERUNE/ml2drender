@@ -445,8 +445,10 @@ export interface FrameOptions {
 
 export const interruptedFrame = Symbol('interrupted frame');
 
-/** The numbers that place a drawn frame on the globe. They can cross to another thread. */
-export interface CameraState {
+/** Serializable camera for a drawn frame, including the output box for an explicit CRS. */
+export type CameraState = StyleCameraState | CoreBox;
+
+export interface StyleCameraState {
   readonly lng: number;
   readonly lat: number;
   /** After the renderer's zoom limits. */
@@ -655,7 +657,7 @@ export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
 /** A box turned around its center by `bearing` degrees (`renderView`), at `width` x `height` CSS pixels. */
 type SizedBox = ProjectedArea & { bearing?: number; width: number; height: number; tiled?: boolean };
 
-function coreBox(projjson: string, view: SizedBox): CoreBox {
+export function coreBox(projjson: string, view: SizedBox): CoreBox {
   const margin = marginArg(view.margin);
   const [width, height, pixelRatio] = sizeArgs(view);
   const bearing = view.bearing ?? 0;
@@ -669,6 +671,29 @@ function sizeArgs({ width, height, pixelRatio = 1 }: { width: number; height: nu
   }
   if (!Number.isFinite(pixelRatio) || pixelRatio <= 0) throw new RangeError('pixelRatio must be finite and positive');
   return [width, height, pixelRatio];
+}
+
+/** A grid binds a CRS and its zoom scale to one backend, across camera changes. */
+export function projectedGrid(backend: CameraMath & ProjectionMath, crs: Crs) {
+  if (!crs.projjson || typeof crs.projjson !== 'object') throw new TypeError('crs.projjson must be a PROJJSON object');
+  const projjson = JSON.stringify(crs.projjson);
+  const grid = crs.tileMatrixSet && JSON.stringify(crs.tileMatrixSet);
+  let unitAtZoomZero: number | undefined;
+  // Tile z/x/y of the grid (0/0/0 for the grid's scale only).
+  const tile = ({ z, x, y }: { z: number; x: number; y: number }) => {
+    if (!grid) throw new TypeError('crs.tileMatrixSet is required for tiles and cameras');
+    if (![z, x, y].every(isUint32)) throw new RangeError('z, x and y must be non-negative integers');
+    return backend.tileMatrix(projjson, grid, z, x, y);
+  };
+  const cameraBox = ({ center: [lng, lat], zoom, bearing = 0, width, height, pixelRatio, margin }: View): SizedBox => {
+    if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
+    const [x, y] = backend.forward(projjson, lng, lat);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');
+    unitAtZoomZero ??= tile({ z: 0, x: 0, y: 0 }).unit;
+    const bbox = backend.cameraBbox(x, y, zoom, unitAtZoomZero, width, height);
+    return { bbox, bearing, width, height, pixelRatio, margin };
+  };
+  return { projjson, tile, cameraBox };
 }
 
 function cameraView([lng, worldY, zoom, width, height]: Camera, { pixelRatio, margin }: Tile | LngLatBox): View {
@@ -1147,17 +1172,8 @@ export abstract class BaseMapRenderer {
 
   /** This renderer drawing in `crs`, on its tile grid. Resources fetched for one CRS serve the others too. */
   projected(crs: Crs): ProjectedRenderer {
-    if (!crs.projjson || typeof crs.projjson !== 'object') throw new TypeError('crs.projjson must be a PROJJSON object');
-    const projjson = JSON.stringify(crs.projjson);
-    const grid = crs.tileMatrixSet && JSON.stringify(crs.tileMatrixSet);
     const backend = this.#backend;
-    let unitAtZoomZero: number | undefined;
-    // Tile z/x/y of the grid (0/0/0 for the grid's scale only).
-    const tile = ({ z, x, y }: { z: number; x: number; y: number }) => {
-      if (!grid) throw new TypeError('crs.tileMatrixSet is required for tiles and cameras');
-      if (![z, x, y].every(isUint32)) throw new RangeError('z, x and y must be non-negative integers');
-      return backend.tileMatrix(projjson, grid, z, x, y);
-    };
+    const { projjson, tile, cameraBox } = projectedGrid(backend, crs);
     const boxView = (box: ProjectedBox): SizedBox => {
       const { bbox, pixelRatio, margin } = box;
       if ((box.size === undefined) === (box.width === undefined && box.height === undefined)) {
@@ -1170,14 +1186,6 @@ export abstract class BaseMapRenderer {
       if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
       const { bbox, aspect } = tile(zxy);
       return { bbox, width: tileSize, height: Math.max(1, Math.round(tileSize * aspect)), pixelRatio, margin, tiled: true };
-    };
-    const cameraBox = ({ center: [lng, lat], zoom, bearing = 0, width, height, pixelRatio, margin }: View): SizedBox => {
-      if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
-      const [x, y] = backend.forward(projjson, lng, lat);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');
-      unitAtZoomZero ??= tile({ z: 0, x: 0, y: 0 }).unit;
-      const bbox = backend.cameraBbox(x, y, zoom, unitAtZoomZero, width, height);
-      return { bbox, bearing, width, height, pixelRatio, margin };
     };
     const render = (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options), options?.signal);
     return {

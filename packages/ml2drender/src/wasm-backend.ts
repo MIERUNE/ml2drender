@@ -3,6 +3,7 @@ import {
   type FeatureIndex, type FrameOptions, type ImageFormat, pixelSize, type RenderResult, type ScreenCamera, interruptedFrame,
   type StyleSnapshot, throwIfAborted, type TileRetention,
 } from './api.ts';
+import { projectedCamera } from './camera.ts';
 import { Arrivals, glyphPattern } from './arrivals.ts';
 import { RenderDownloads } from './downloads.ts';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
@@ -16,7 +17,7 @@ import type { StyleEdit } from './snapshot.ts';
 import {
   assertDrawable, cachedStyle, compileHandle, discardInstance, isLocalStyle,
   type LocalStyle, OVERLAP_RENDERS, panView, type PixelPan, projections, readGlyphNeeds,
-  screenCamera, styles, takeFeatureIndex, type ViewArgs, viewArgs, type WasmExports,
+  screenCamera, styles, takeFeatureIndex, wasmCoordinates, type ViewArgs, viewArgs, type WasmExports,
 } from './wasm-bridge.ts';
 import {
   brokenInstances, check, encoder, markTrap, numericOutput, outputText, withBytes, withOutput, withText,
@@ -88,6 +89,7 @@ export class WasmBackend implements Backend {
   isLoading = false;
   private readonly settings: BackendSettings;
   private readonly wasm: WasmExports;
+  private readonly coordinates: ReturnType<typeof wasmCoordinates>;
   private readonly resources: WasmResourceLoader;
   /** JSON, its bytes, or an isolated snapshot including host glyphs. */
   private style: string | Uint8Array | LocalStyle;
@@ -105,6 +107,7 @@ export class WasmBackend implements Backend {
   ) {
     this.settings = settings;
     this.wasm = wasm;
+    this.coordinates = wasmCoordinates(wasm);
     this.style = style;
     this.snapshot = snapshot;
     this.sourceFilters = sourceFilters;
@@ -171,7 +174,8 @@ export class WasmBackend implements Backend {
         }
         fading = result === 2;
         this.isFading = fading;
-        if (result && frame && !('projjson' in view)) camera = screenCamera(this.wasm, handle, view);
+        if (result && frame) camera = 'projjson' in view
+          ? projectedCamera(view, this.coordinates) : screenCamera(this.wasm, handle, view);
         if (result && this.settings.queryable) index = takeFeatureIndex(this.wasm, handle);
         return result;
       },
@@ -251,33 +255,12 @@ export class WasmBackend implements Backend {
     });
   }
 
-  private projectionHandle(key: string): number {
-    const w = this.wasm;
-    const previous = projections.get(w);
-    if (previous?.key === key) return previous.handle;
-    const handle = withText(w, key, (ptr, len) => w.projection_new(ptr, len));
-    check(w, handle);
-    if (previous) w.projection_free(previous.handle);
-    projections.set(w, { key, handle });
-    return handle;
-  }
-
   forward(projjson: string, lng: number, lat: number): [x: number, y: number] {
-    return this.guardWasm(() => {
-      const w = this.wasm;
-      w.projection_forward(this.projectionHandle(projjson), lng, lat);
-      const [x, y] = numericOutput(w, 2);
-      return [x, y] as [x: number, y: number];
-    });
+    return this.guardWasm(() => this.coordinates.forward(projjson, lng, lat));
   }
 
   inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null {
-    return this.guardWasm(() => {
-      const w = this.wasm;
-      if (!w.projection_inverse(this.projectionHandle(projjson), x, y)) return null;
-      const [lng, lat] = numericOutput(w, 2);
-      return [lng, lat] as [lng: number, lat: number];
-    });
+    return this.guardWasm(() => this.coordinates.inverse(projjson, x, y));
   }
 
   validateOverlay(json: string): void {

@@ -251,7 +251,7 @@ await update({ style, view, globalState: { selectedId } });
 // In component cleanup, call unsubscribe() and session.dispose().
 ```
 
-- `submit({ style, view, globalState, featureState, images })` publishes one revision, independently of tile loading.
+- `submit({ style, view, crs, globalState, featureState, images })` publishes one revision, independently of tile loading.
   Omitted state overrides are cleared. A rejected update leaves the previous revision available.
   Equal inputs return `unchanged`. A newer valid input supersedes a pending submission, even when returning
   to the currently applied value. If the newer input is rejected, the last valid submission still applies.
@@ -298,6 +298,34 @@ await update({ style, view, globalState: { selectedId } });
   The session checks for expiration only when you draw. It never polls for new data.
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
+
+#### Use a projected CRS in a session
+
+Pass the same [CRS and tile grid](#rendererprojectedcrs) as for `renderer.projected(crs).renderView(view)`.
+The grid sets the zoom scale. The center stays in longitude and latitude, and bearing rotates the map
+around that center. The CRS overrides the style's projection.
+
+```ts
+const session = createMapSession({ queryable: true });
+const crs = {
+  projjson: utm54n, // PROJJSON for EPSG:32654
+  tileMatrixSet: { origin: [-2_000_000, 6_000_000] as [number, number], extentAtZoom0: 4_000_000 },
+};
+const view = { center: [139.767, 35.681] as [number, number], zoom: 6, width: 800, height: 600 };
+await session.submit({ style, view, crs });
+await session.submitView({ ...view, bearing: 30 }); // Keeps the grid.
+```
+
+Use the drawing loop above. On the presented map, `project` and `unproject` convert between
+longitude/latitude and CSS pixels, and `queryRenderedFeatures` takes those same pixels.
+A center outside the CRS is rejected. To restore the style projection, submit a complete
+snapshot without `crs`.
+
+Use `submitView` for camera changes. The built-in gestures in `createBrowserMap` and
+`attachMapCanvas` currently support Mercator and globe cameras. Projected frames ignore
+Mercator pixel snapping. With `createBrowserSession`, the first projected frame also loads
+Wasm on the host for synchronous coordinate conversion. With a custom `createWorkerSession`,
+pass `{ wasm }` to the proxy when the host cannot fetch the bundled module.
 
 #### Draw on a canvas in the browser
 
@@ -492,7 +520,8 @@ revision. During a refresh of the displayed revision, it can send new input
 immediately. By default a synchronous Wasm call already running in the worker
 runs to completion. Consecutive camera updates held for the same declaration can share a single
 worker request. Once the worker accepts the latest view, the earlier calls in that
-group resolve as `superseded`. An invalid view leaves the last valid view in effect.
+group resolve as `superseded`. For an explicit CRS the worker checks each center in order.
+An invalid view leaves the last valid view in effect.
 
 While a submission sent to the worker is pending, `presentFrame` and `present` return `false` without
 drawing. The previous display remains queryable. A new revision notifies `subscribe`
@@ -737,7 +766,7 @@ function locationAt(x: number, y: number) {
 
 Coordinates are CSS pixels from the top left of the displayed image. Size the image's CSS box
 to `view.width` × `view.height`. The camera accounts for pixel ratio, cropped margin, bearing,
-zoom limits and the style's evaluated projection. Mercator preserves explicit longitude wraps.
+zoom limits and the active projection. Mercator preserves explicit longitude wraps.
 An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
 return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
 
@@ -831,7 +860,7 @@ These members of `MapRenderer` are deprecated and will be removed in 2.0:
 |---|---|
 | `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter`, `setLayerZoomRange` | `globalState`, another renderer, or a session |
 | `setStyle` | Another renderer, or a session |
-| `onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading`, `isFading` | A session. Sessions do not draw [projected CRSs](#rendererprojectedcrs) yet. |
+| `onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading`, `isFading` | A session, including [projected views](#use-a-projected-crs-in-a-session). |
 
 ### Keep an overlay across base style changes
 

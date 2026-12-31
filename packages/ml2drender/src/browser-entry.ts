@@ -7,7 +7,7 @@ import type { MapSession, MapSnapshot, SubmitOutcome } from './session.ts';
 import { createWorkerSession, type WorkerMapSession } from './worker-session.ts';
 
 /** What the map shows: a snapshot whose view leaves the size to the canvas. */
-export type BrowserMapState = Omit<MapSnapshot, 'view'> & Pick<View, 'center' | 'zoom' | 'bearing'>;
+export type BrowserMapState = Omit<MapSnapshot, 'view' | 'crs'> & Pick<View, 'center' | 'zoom' | 'bearing'>;
 
 /** Options for {@link createBrowserMap}. */
 export type BrowserMapOptions = BrowserMapState & BrowserSessionOptions
@@ -106,7 +106,7 @@ export function createBrowserSession({ execution = 'worker', ...options }: Brows
   };
   worker.addEventListener('error', failed);
   worker.addEventListener('message', started);
-  const session = createWorkerSession(worker, { loadResource, onError, onResourceError, immutable });
+  const session = createWorkerSession(worker, { loadResource, onError, onResourceError, immutable, wasm: rest.wasm });
   let disposed = false;
   function dispose() {
     disposed = true;

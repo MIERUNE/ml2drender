@@ -7,7 +7,7 @@ title: Why ml2drender
 
 Suppose you move a road on a map in a browser. You want its casing, name and selection area to follow the new line. Later, a server needs to produce a high-resolution image of that same road network in a local coordinate system. With ml2drender, the application can use the same MapLibre style and edited data for both jobs. The server needs no GPU.
 
-Today the CPU renderer handles both interactive maps and independent images. The next goal is to edit directly in a projected view and use a GPU for interaction while preserving the map's meaning across outputs.
+The CPU renderer supports interactive maps and independent images in the same projected view. The next goal is to preserve that agreement when a GPU draws the interactive map.
 
 ## From an edit to an image
 
@@ -22,11 +22,11 @@ The two [APIs](decisions/0004-reactivity.md) have different lifetimes. A session
 | Output | Availability |
 | --- | --- |
 | CPU images and tiles, including [projected output](../README.md#projected-coordinate-reference-systems) | JavaScript, Python and Swift |
-| Interactive CPU maps | JavaScript sessions support Web Mercator and zero-pitch globe views. See [workflow support](issues/interactive-map-roadmap.md#workflow-support). |
+| Interactive CPU maps | JavaScript sessions support Web Mercator, zero-pitch globe views and explicit CRSs. See [workflow support](issues/interactive-map-roadmap.md#workflow-support). |
 | Buildings at zero pitch | CPU `fill-extrusion` on flat maps in any CRS, in perspective, and on tiles, from straight above |
 | Terminal map | [Experimental example](../examples/terminal/README.md) |
 | Interactive WebGPU maps | [Prototype](../examples/webgpu-prototype/README.md) outside the public API |
-| Interactive editing in a projected CRS | A goal for JavaScript sessions. Today [MapLibre GL JS can display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
+| Interactive editing in a projected CRS | [JavaScript sessions](../README.md#use-a-projected-crs-in-a-session) support camera updates and feature queries. The application supplies gestures. [MapLibre GL JS can also display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
 | SVG export | [Design proposal](issues/rendering-backends.md#candidate-svg-export) |
 
 ## What should agree across outputs

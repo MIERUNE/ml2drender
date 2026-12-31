@@ -1,4 +1,4 @@
-import { type CameraState, coreView, mercatorLat, mercatorY, type ReadonlyView, type View } from './api.ts';
+import { type CoreBox, type ProjectionMath, type ScreenCamera, type StyleCameraState, coreView, mercatorLat, mercatorY, type ReadonlyView, type View } from './api.ts';
 
 type Point = readonly [x: number, y: number];
 
@@ -304,8 +304,31 @@ function coreMercatorY(lat: number): number {
 
 const finite = ([x, y]: [number, number]): [number, number] | null => Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
 
+/** Match Warp::turned in output pixels. The symmetric margin cancels when cropped. */
+export function projectedCamera(box: CoreBox, math: Pick<ProjectionMath, 'forward' | 'inverse'>): ScreenCamera {
+  const { width, height, bearing, pixelRatio, projjson, bbox: [west, south, east, north] } = box;
+  const sx = screenScale(width, pixelRatio), sy = screenScale(height, pixelRatio);
+  const dx = (east - west) / width, dy = (north - south) / height;
+  const cx = width / 2, cy = height / 2;
+  return {
+    state: box,
+    project(lng, lat) {
+      if (!Number.isFinite(lng) || !(lat >= -90 && lat <= 90)) return null;
+      const [x, y] = math.forward(projjson, lng, lat);
+      const [u, v] = rotateScreen((x - west) / dx - cx, (north - y) / dy - cy, -bearing, sx, sy);
+      return finite([cx + u, cy + v]);
+    },
+    unproject(x, y) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+      const [u, v] = rotateScreen(x - cx, y - cy, bearing, sx, sy);
+      const xy = finite([west + (cx + u) * dx, north - (cy + v) * dy]);
+      return xy && math.inverse(projjson, ...xy);
+    },
+  };
+}
+
 // ScreenCamera::project in crates/core/src/screen.rs, for hosts whose renderer lives in a worker.
-export function projectPoint(camera: CameraState, [lng, lat]: Point): [number, number] | null {
+export function projectPoint(camera: StyleCameraState, [lng, lat]: Point): [number, number] | null {
   if (!Number.isFinite(lng) || !(lat >= -90 && lat <= 90)) return null;
   const { zoom, bearing, width, height, pixelRatio, weight } = camera;
   const sx = screenScale(width, pixelRatio), sy = screenScale(height, pixelRatio);
@@ -323,7 +346,7 @@ export function projectPoint(camera: CameraState, [lng, lat]: Point): [number, n
 }
 
 // ScreenCamera::unproject.
-export function unprojectPoint(camera: CameraState, [x, y]: Point): [number, number] | null {
+export function unprojectPoint(camera: StyleCameraState, [x, y]: Point): [number, number] | null {
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
   const { zoom, bearing, width, height, pixelRatio, weight } = camera;
   const sx = screenScale(width, pixelRatio), sy = screenScale(height, pixelRatio);
@@ -338,7 +361,7 @@ export function unprojectPoint(camera: CameraState, [x, y]: Point): [number, num
   return finite(weight < 0 ? [u * 180 - 90, 90 - v * 180] : [u * 360 - 180, mercatorLat(v)]);
 }
 
-function flatCenter({ lng, lat, height, weight }: CameraState, world: number): Point {
+function flatCenter({ lng, lat, height, weight }: StyleCameraState, world: number): Point {
   return weight < 0 ? [(lng + 90) / 180, (90 - lat) / 180] : [(lng + 180) / 360, constrainY(mercatorY(lat), height, world)];
 }
 
