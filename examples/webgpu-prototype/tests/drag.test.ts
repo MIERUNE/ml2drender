@@ -99,6 +99,8 @@ for (const [name, layout, paint] of [
   ['rotated text and icons', { 'text-rotate': ['*', ['get', 'kind'], -26], 'icon-rotate': 32 }, {}],
   ['icons with a distance', { 'icon-image': 'mark', 'icon-size': 1.3 }, { 'icon-color': '#070', 'icon-halo-color': '#ff0', 'icon-halo-width': 2 }],
   ['overlapping labels', { 'text-allow-overlap': true, 'icon-allow-overlap': true, 'text-letter-spacing': -0.1 }, {}],
+  ['labels sorted across tiles', { 'text-allow-overlap': true, 'icon-allow-overlap': true, 'symbol-sort-key': ['%', ['id'], 7] }, {}],
+  ['sorted labels with overlapping halos', { 'text-allow-overlap': true, 'icon-allow-overlap': true, 'text-letter-spacing': -0.1, 'icon-size': 1.3, 'symbol-sort-key': ['-', 0, ['id']] }, {}],
   ['images in text', { 'text-field': ['format', ['get', 'name'], { 'text-color': '#f0f' }, ['image', 'dot'], {}, 'x', { 'font-scale': 1.5 }] }, {}],
 ] as const) test(`labels match the CPU (${name})`, async t => {
   for (const state of await run('labels', 1500, layout, paint)) {

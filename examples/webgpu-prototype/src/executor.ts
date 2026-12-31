@@ -297,15 +297,16 @@ struct Out {
   @builtin(position) position: vec4f,
   @location(0) @interpolate(flat) ends: vec4f,
   @location(1) @interpolate(flat) edge: vec4f,
-  @location(2) @interpolate(flat) which: vec2u,
+  /** The quad, the paint, and what the instance leaves out. */
+  @location(2) @interpolate(flat) which: vec3u,
   @location(3) @interpolate(linear) uv: vec2f,
 }
 fn pair(v: u32) -> vec2f { return vec2f(vec2i(i32(v << 16) >> 16, i32(v) >> 16)); }
 @vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) which: vec2u) -> Out {
   let quad = quads[which.x];
-  let record = records[which.y];
+  let record = records[which.y & 0x1fffffff];
   let paint = paints[record.paint];
-  if (paint.opacity < 0.1) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec2u(), vec2f()); }
+  if (paint.opacity < 0.1) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec3u(), vec2f()); }
   let scale = max(pair(quad.least) / 256, vec2f(record.scale));
   let a = (record.at + pair(quad.tl) / 32 * scale + pair(quad.fixedTl) / 16) * view.scale + view.shift;
   let b = (record.at + pair(quad.br) / 32 * scale + pair(quad.fixedBr) / 16) * view.scale + view.shift;
@@ -326,7 +327,7 @@ fn pair(v: u32) -> vec2f { return vec2f(vec2i(i32(v << 16) >> 16, i32(v) >> 16))
   let gamma = view.label.x / record.scale;
   let halo = (paint.blur * 1.19 / 8 + view.label.x) / record.scale;
   let edge = (6 - paint.width / record.scale) / 8;
-  return Out(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(a, b), vec4f(gamma, halo, edge, select(0., 1., upright)), vec2u(which.x, record.paint), vec2f(corner));
+  return Out(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(a, b), vec4f(gamma, halo, edge, select(0., 1., upright)), vec3u(which.x, record.paint, which.y >> 29), vec2f(corner));
 }
 /** A glyph has two empty pixels around it, of which the outer one is never the nearest. */
 fn glyph(quad: Quad, x: i32, y: i32) -> f32 {
@@ -350,7 +351,7 @@ fn icon(quad: Quad, x: i32, y: i32) -> vec4f {
   let quad = quads[in.which.x];
   let paint = paints[in.which.y];
   let t = vec2f(quad.x, quad.y) + uv * vec2f(quad.w, quad.h);
-  if (quad.kind == 2 && view.label.y == 0) {
+  if (quad.kind == 2 && view.label.y == 0 && (in.which.z & 1) == 0) {
     let i = vec2i(floor(t));
     return icon(quad, i.x, i.y) * paint.opacity;
   }
@@ -371,8 +372,8 @@ fn icon(quad: Quad, x: i32, y: i32) -> vec4f {
   }
   var fill = vec4f();
   var halo = vec4f();
-  if (view.label.w != 0) { fill = paint.fill * paint.opacity * smoothstep(0.75 - in.edge.x, 0.75 + in.edge.x, distance); }
-  if (view.label.z != 0) {
+  if (view.label.w != 0 && (in.which.z & 2) == 0) { fill = paint.fill * paint.opacity * smoothstep(0.75 - in.edge.x, 0.75 + in.edge.x, distance); }
+  if (view.label.z != 0 && (in.which.z & 4) == 0) {
     let soft = in.edge.y;
     halo = paint.halo * paint.opacity * min(smoothstep(in.edge.z - soft, in.edge.z + soft, distance), 1 - smoothstep(0.75, 0.75 + 2 * soft, distance));
   }

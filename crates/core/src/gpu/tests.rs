@@ -136,7 +136,8 @@ impl Gpu {
                         ((quad[10] & 0xffff) * (quad[10] >> 16), std::mem::take(&mut quad[9]) as usize);
                     let words = if quad[11] == 0 { size.div_ceil(4) } else { size } as usize;
                     quad.extend((texels..texels + words).map(|i| u32::from_le_bytes(word(&sheet["texels"], i))));
-                    let mut record = read(&mesh["record"], at[1] as usize, 6);
+                    let mut record = read(&mesh["record"], (at[1] & 0x1fff_ffff) as usize, 6);
+                    quad.push(at[1] >> 29);
                     let paint = read(&mesh["paint"], std::mem::take(&mut record[3]) as usize, 12);
                     ([quad, record, paint], Vec::new())
                 });
@@ -1183,6 +1184,7 @@ fn labels_of_all_kinds_match_a_new_renderer() {
         (json!({"icon-text-fit":"both","text-variable-anchor":["top","left"]}), json!({"text-translate":[3,4]})),
         (json!({"text-field":["format","A",{"text-color":"#f00"},["image","dot"],"B",{"font-scale":2}]}), json!({})),
         (json!({"text-allow-overlap":true,"icon-allow-overlap":true}), json!({})),
+        (json!({"text-allow-overlap":true,"symbol-sort-key":["get","kind"]}), json!({"text-halo-width":2})),
         (json!({"text-size":["interpolate",["linear"],["zoom"],12,["+",8,["get","kind"]],13,20]}), json!({})),
     ] {
         let mut layers = labels();

@@ -3,7 +3,11 @@
 //! Placement stays on the CPU. A quad holds only what its glyph and its place within the label give,
 //! so equal labels share their quads and a label that moves sends its position alone.
 use super::*;
-use crate::{Error, HashMap, render::gpu::RampKey, sprite::StyleImage};
+use crate::{
+    Error, HashMap,
+    render::{dummy_tile, gpu::RampKey},
+    sprite::StyleImage,
+};
 use std::hash::Hash;
 
 /// Corners, fixed offsets, least scale, texture rectangle, and where its pixels are.
@@ -191,7 +195,7 @@ impl Sheet {
 pub(crate) struct TileLabels {
     pub(crate) tile: RenderTile,
     pub(crate) is_text: bool,
-    /// `[quad, index into records]`
+    /// `[quad, index into records]`. The highest bits of the second differ if labels are sorted by a key.
     pub(crate) instances: Vec<[u32; 2]>,
     pub(crate) records: Vec<Record>,
     pub(crate) paints: Vec<PaintWords>,
@@ -203,8 +207,13 @@ pub(crate) struct TileLabels {
     pub(crate) passes: Vec<[bool; 2]>,
 }
 
-/// List what [`draw_symbol_layer`] draws. Fails for labels that fade or are
-/// sorted across tiles.
+/// Bits of an instance's record that say what it leaves out, and how it samples an icon.
+const NO_HALO: u32 = 1 << 31;
+const NO_FILL: u32 = 1 << 30;
+const LINEAR: u32 = 1 << 29;
+pub(crate) const RECORD: u32 = LINEAR - 1;
+
+/// List what [`draw_symbol_layer`] draws. Fails for labels that fade.
 pub(crate) fn gpu_labels(
     layer: &Layer,
     ctx: &Ctx,
@@ -240,75 +249,91 @@ pub(crate) fn gpu_labels(
         if items.is_empty() {
             continue;
         }
-        if sorted && items.iter().any(|item| item.bucket != items[0].bucket) {
-            return unsupported("labels sorted across tiles");
-        }
+        // Labels of one tile can lie between those of another.
+        let across = sorted && items.iter().any(|item| item.bucket != items[0].bucket);
         let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
         let style = PassStyle::new(layer, ctx, is_text, pitch == "map", pass.halo_const);
-        for items in items.chunk_by(|a, b| a.bucket == b.bucket) {
+        for items in items.chunk_by(|a, b| across || a.bucket == b.bucket) {
             let bucket = &buckets[items[0].bucket];
-            // The CPU draws each group of equal keys on its own, halos first.
             let modes: Vec<Mode> = style.modes(bucket).collect();
-            if sorted && modes.len() > 1 && items.iter().any(|item| item.sort_key != items[0].sort_key) {
-                return unsupported("sorted text whose halos overlap");
-            }
-            let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-            let corner = t.world_to_screen(ctx.tile_to_world(&bucket.tile)([0., 0.]));
+            // The CPU draws each group of equal keys on its own, halos first. Then the instances say what they show.
+            let mixed =
+                across || sorted && modes.len() > 1 && items.iter().any(|item| item.sort_key != items[0].sort_key);
+            let (tile, corner) = if across {
+                (dummy_tile(), [0.; 2])
+            } else {
+                (bucket.tile, t.world_to_screen(ctx.tile_to_world(&bucket.tile)([0., 0.])))
+            };
             let mut paints = HashMap::default();
             let mut labels = TileLabels {
-                tile: bucket.tile,
+                tile,
                 is_text,
                 instances: Vec::new(),
                 records: Vec::new(),
                 paints: Vec::new(),
                 to_screen: [scale[0], scale[1], corner[0], corner[1]],
                 gamma: (if is_text { ctx.text_quality.edge_gamma() } else { 0.105 }) / t.pixel_ratio as f32,
-                linear: modes[0].filter == Filter::Linear,
-                passes: modes.iter().map(|m| [m.halo, m.plain]).collect(),
+                linear: !mixed && modes[0].filter == Filter::Linear,
+                passes: if mixed { vec![[true; 2]] } else { modes.iter().map(|m| [m.halo, m.plain]).collect() },
             };
-            for item in items {
-                if matches!(item.positions, Positions::Tile(..)) {
-                    return unsupported("globe labels");
-                }
-                if item.opacity != 1. || item.outgoing {
-                    return unsupported("fading labels");
-                }
-                let sym = &(if is_text { &bucket.text } else { &bucket.icon })[item.symbol];
-                let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
-                let font_scale = (if is_text { size / 24. } else { size }) as f32;
-                let per_quad = matches!(item.positions, Positions::PerQuad(_));
-                let patches = bucket.quads.patches(sym.quads);
-                let mut section = None;
-                let mut paint = 0;
-                for (qi, q) in bucket.quads(sym).iter().enumerate() {
-                    let Some((at, angle)) = item.positions.get(qi) else { continue };
-                    let changed = section.replace(q.section) != Some(q.section);
-                    if changed {
-                        let p = paint_for(&mut pass, ctx, bucket, sym, q.section as usize, is_text);
-                        let ([a, b, c, d], [e, f, g, h]) = (p.fill, p.halo);
-                        let words =
-                            [a, b, c, d, e, f, g, h, p.opacity, p.halo_width, p.halo_blur, 0.].map(f32::to_bits);
-                        let next = paints.len() as u32;
-                        paint = *paints.entry(words).or_insert(next);
-                        if paint == next {
-                            labels.paints.push(words);
+            for items in items.chunk_by(|a, b| !mixed || a.bucket == b.bucket && a.sort_key == b.sort_key) {
+                let bucket = &buckets[items[0].bucket];
+                let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
+                let start = labels.instances.len();
+                for item in items {
+                    if matches!(item.positions, Positions::Tile(..)) {
+                        return unsupported("globe labels");
+                    }
+                    if item.opacity != 1. || item.outgoing {
+                        return unsupported("fading labels");
+                    }
+                    let sym = &(if is_text { &bucket.text } else { &bucket.icon })[item.symbol];
+                    let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
+                    let font_scale = (if is_text { size / 24. } else { size }) as f32;
+                    let per_quad = matches!(item.positions, Positions::PerQuad(_));
+                    let patches = bucket.quads.patches(sym.quads);
+                    let mut section = None;
+                    let mut paint = 0;
+                    for (qi, q) in bucket.quads(sym).iter().enumerate() {
+                        let Some((at, angle)) = item.positions.get(qi) else { continue };
+                        let changed = section.replace(q.section) != Some(q.section);
+                        if changed {
+                            let p = paint_for(&mut pass, ctx, bucket, sym, q.section as usize, is_text);
+                            let ([a, b, c, d], [e, f, g, h]) = (p.fill, p.halo);
+                            let words =
+                                [a, b, c, d, e, f, g, h, p.opacity, p.halo_width, p.halo_blur, 0.].map(f32::to_bits);
+                            let next = paints.len() as u32;
+                            paint = *paints.entry(words).or_insert(next);
+                            if paint == next {
+                                labels.paints.push(words);
+                            }
                         }
+                        if changed || per_quad {
+                            let [x, y] = [0, 1].map(|k| ((at[k] - corner[k] / scale[k]) as f32).to_bits());
+                            let (sin, cos) = (angle + item.symbol_rotation).sin_cos();
+                            labels.records.push([
+                                x,
+                                y,
+                                font_scale.to_bits(),
+                                paint,
+                                (cos as f32).to_bits(),
+                                (sin as f32).to_bits(),
+                            ]);
+                        }
+                        let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
+                        let quad = sheet.quad(q.corners, &q.tex, &patch);
+                        labels.instances.push([quad, labels.records.len() as u32 - 1]);
                     }
-                    if changed || per_quad {
-                        let [x, y] = [0, 1].map(|k| ((at[k] - corner[k] / scale[k]) as f32).to_bits());
-                        let (sin, cos) = (angle + item.symbol_rotation).sin_cos();
-                        labels.records.push([
-                            x,
-                            y,
-                            font_scale.to_bits(),
-                            paint,
-                            (cos as f32).to_bits(),
-                            (sin as f32).to_bits(),
-                        ]);
+                }
+                if mixed {
+                    let group = labels.instances.split_off(start);
+                    for mode in style.modes(bucket) {
+                        let bit = |set: bool, bit: u32| if set { bit } else { 0 };
+                        let flags = bit(!mode.halo, NO_HALO)
+                            | bit(!mode.plain, NO_FILL)
+                            | bit(mode.filter == Filter::Linear, LINEAR);
+                        labels.instances.extend(group.iter().map(|&[quad, record]| [quad, record | flags]));
                     }
-                    let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
-                    let quad = sheet.quad(q.corners, &q.tex, &patch);
-                    labels.instances.push([quad, labels.records.len() as u32 - 1]);
                 }
             }
             if !labels.instances.is_empty() {
@@ -343,7 +368,8 @@ impl HeldLabels {
             })
             .collect();
         let (records, record_at) = keep_places(held.map_or(&[], |h| &h.records), &records);
-        let instances: Vec<_> = labels.instances.iter().map(|&[q, r]| [q, record_at[r as usize]]).collect();
+        let instances: Vec<_> =
+            labels.instances.iter().map(|&[q, r]| [q, record_at[(r & RECORD) as usize] | r & !RECORD]).collect();
         let sizes = [instances.len(), records.len(), paints.len()];
         let room = |n: usize| n + n / 2 + 4;
         let fits = held
