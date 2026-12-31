@@ -16,9 +16,8 @@ impl FillBucket {
         Self::build(layer, ctx, tf, meters, None)
     }
 
-    /// For uncached Mercator fills, use the same padded tile-space bounds
-    /// as FillTile::shape before copying single rings into the mesh. Keep
-    /// multi-ring features intact for hole classification.
+    /// When building for one frame, reject disjoint polygons against the same
+    /// padded Mercator bounds as FillTile::shape. Classify holes before culling.
     pub(super) fn build(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64, area: Option<[f32; 4]>) -> Self {
         let mut rounding = (meters > 0.)
             .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
@@ -40,32 +39,21 @@ impl FillBucket {
             representative.get_or_insert(i);
             rings.load_with_loader(tf, index, rounding.as_mut(), loader.as_ref().unwrap());
             let first = mesh.polygons.len();
-            // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
-            if rings.iter().len() == 1 && projection.is_none() {
-                let ring = rings.path(0);
-                let bounds = FillPolygon::bounds_of(ring);
-                if area.is_some_and(|a| !bounds_overlap(bounds, a)) {
-                    continue;
-                }
-                let start = mesh.points.len();
-                let ring_start = mesh.ring_lens.len();
-                mesh.ring_lens.push(ring.len());
-                mesh.points.extend_from_slice(ring);
-                mesh.polygons.push(mesh.polygon_with_bounds(start, ring_start, bounds));
-            } else if rings.iter().len() == 1 {
-                mesh.add(&rings, std::iter::once(0), projection.as_ref());
-            } else {
-                // A single feature can hold thousands of disjoint buildings.
-                // Grow the mesh once for the incoming rings. Degenerate rings
-                // and excess holes may leave some of this capacity unused.
-                if projection.is_none() {
-                    mesh.points.reserve(rings.points.len());
-                    mesh.ring_lens.reserve(rings.iter().len());
-                }
-                classify_paths(rings.iter(), 500, |polygon| {
-                    mesh.add(&rings, polygon.iter().map(|&(_, i)| i), projection.as_ref());
-                });
+            // A single feature can hold thousands of disjoint buildings.
+            // Reserve the full input only when keeping all its polygons.
+            if projection.is_none() && area.is_none() && rings.iter().len() > 1 {
+                mesh.points.reserve(rings.points.len());
+                mesh.ring_lens.reserve(rings.iter().len());
             }
+            classify_paths(rings.iter(), 500, |polygon| {
+                if let [(_, i)] = polygon
+                    && projection.is_none()
+                {
+                    mesh.add_ring(rings.path(*i), area);
+                } else {
+                    mesh.add(&rings, polygon.iter().map(|&(_, i)| i), projection.as_ref());
+                }
+            });
             if per_feature {
                 groups.push((i, first..mesh.polygons.len()));
             }
@@ -359,6 +347,19 @@ struct MeshBuilder {
 }
 
 impl MeshBuilder {
+    /// A Mercator polygon without holes. Check the source slice before copying it.
+    fn add_ring(&mut self, ring: &[[f64; 2]], area: Option<[f32; 4]>) {
+        let bounds = FillPolygon::bounds_of(ring);
+        if area.is_some_and(|a| !bounds_overlap(bounds, a)) {
+            return;
+        }
+        let start = self.points.len();
+        let ring_start = self.ring_lens.len();
+        self.ring_lens.push(ring.len());
+        self.points.extend_from_slice(ring);
+        self.polygons.push(self.polygon_with_bounds(start, ring_start, bounds));
+    }
+
     /// Add the polygon made up of some of `rings`, the outer one first.
     fn add<P: Fn([f64; 2]) -> [f64; 2]>(
         &mut self,

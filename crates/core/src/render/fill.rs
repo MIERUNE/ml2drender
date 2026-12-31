@@ -511,6 +511,35 @@ fn update_vary(
     }
 }
 
+impl Ctx<'_> {
+    pub(crate) fn release_clipped_fills(&self, layout: usize) {
+        self.clipped_fills.borrow_mut().remove(&layout);
+    }
+
+    fn clipped_fill(&self, layer: &Layer, tf: &TileFeatures, area: [f32; 4], shared: bool) -> Rc<FillBucket> {
+        // A different wrap or translation can expose other polygons. Reuse
+        // only a mesh built for the same tile and a containing rectangle.
+        let mut cache = self.clipped_fills.borrow_mut();
+        let tiles = cache.entry(layer.bucket_id).or_default();
+        let [l, t, r, b] = area;
+        if let Some(([x0, y0, x1, y1], bucket)) = tiles.get(&tf.tile)
+            && *x0 <= l
+            && *y0 <= t
+            && r <= *x1
+            && b <= *y1
+        {
+            return Rc::clone(bucket);
+        }
+        tiles.remove(&tf.tile);
+        // Leave room for small translations between layers sharing the layout.
+        let pad = if shared { EXTENT as f32 / 64.0 } else { 0.0 };
+        let area = [l - pad, t - pad, r + pad, b + pad];
+        let bucket = Rc::new(FillBucket::build(layer, self, tf, 0., Some(area)));
+        tiles.insert(tf.tile, (area, Rc::clone(&bucket)));
+        bucket
+    }
+}
+
 fn fill_bucket_for_tile(
     layer: &Layer,
     ctx: &Ctx,
@@ -832,16 +861,17 @@ pub fn draw_fill(
     let mut clipped = Vec::new();
     let mut screen = Vec::new();
     let mut scratch = FillScratch::default();
-    // Only discard geometry when this layer is its sole consumer. A constant
-    // opaque fill can reuse its interior bucket in the separate outline pass.
-    let one_shot = !ctx.keep_buckets
+    let partial = if !ctx.keep_buckets
         && !capturing
         && !ctx.queryable
         && !is_projected
-        && !lp.constant_opaque
         && lp.rounding.is_none()
         && lp.shared_paint
-        && ctx.bucket_inputs.and_then(|groups| groups.get(&layer.bucket_id)).is_some_and(|g| g.single_layer());
+    {
+        ctx.bucket_inputs.and_then(|groups| groups.get(&layer.bucket_id)).filter(|g| !g.per_feature())
+    } else {
+        None
+    };
     for tf in tiles {
         let rect = tf.mask.rectangle_clip(target.clip);
         let clip = if capturing { target.clip } else { rect.unwrap_or_else(|| tf.mask.bounding_clip(target.clip)) };
@@ -851,13 +881,13 @@ pub fn draw_fill(
         let tr = ctx.translate(layer, "fill", &tf.tile);
         let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
         let build = |area: Option<[f32; 4]>| {
-            // A partial mesh belongs only to this draw. Never store it in
-            // the tile cache: another world copy may need different polygons.
-            // On nearly complete tiles the normal shared path suffices.
-            if one_shot
-                && let Some(a) = area
-                && (a[2] - a[0]) * (a[3] - a[1]) < (EXTENT as f32).powi(2) / 3.
+            // Partial meshes never enter the persistent tile cache.
+            if let (Some(group), Some(a)) = (partial, area)
+                && (a[2] - a[0]) * (a[3] - a[1]) < (EXTENT as f32).powi(2) * 0.75
             {
+                if pass != Pass::All || !group.single_layer() {
+                    return ctx.clipped_fill(layer, tf, a, !group.single_layer());
+                }
                 return Rc::new(FillBucket::build(layer, ctx, tf, 0., Some(a)));
             }
             fill_bucket_for_tile(layer, ctx, tf, lp.rounding)

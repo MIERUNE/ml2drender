@@ -435,7 +435,8 @@ mod tests {
         ctx.keep_buckets = false;
         let square = |l, r| vec![[l, l], [r, l], [r, r], [l, r], [l, l]];
         let features = [
-            vec![square(512, 1024)],
+            // One feature with two disjoint polygons, only one in each clip.
+            vec![square(512, 1024), square(4080, 4160)],
             vec![square(2000, 6000)],
             vec![square(4200, 4500)],
             vec![square(3000, 5000), square(4040, 4140).into_iter().rev().collect()],
@@ -455,8 +456,9 @@ mod tests {
         let tf = TileFeatures { tile: dummy_tile(), layer: &layers[0], mask: &mask, buckets: Some(&buckets) };
         let layer = &style.layers[0];
         let partial = FillBucket::build(layer, &ctx, &tf, 0., Some([4000., 4000., 4200., 4200.]));
-        assert_eq!(partial.polygons.len(), 3);
-        assert_eq!(partial.ring_lens.len(), 4);
+        assert_eq!(partial.polygons.len(), 4);
+        assert_eq!(partial.ring_lens.len(), 5);
+        assert_eq!(partial.points[0], [4080., 4080.]);
         let draw = |ctx: &Ctx, clip| {
             let mut target = Target::new(512, 512);
             target.clip = clip;
@@ -481,6 +483,52 @@ mod tests {
             assert_eq!(draw(&ctx, clip), pixels);
         }
         assert_eq!(buckets.borrow().len(), 1);
+    }
+
+    #[test]
+    fn partial_mesh_reuse_requires_the_same_wrap_and_a_containing_clip() {
+        use crate::render::{TileBuckets, bucket_inputs};
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version": 8, "sources": {"s": {"type": "vector"}},
+            "layers": [
+                {"id": "f", "type": "fill", "source": "s", "source-layer": "p"},
+                {"id": "g", "type": "fill", "source": "s", "source-layer": "p",
+                 "paint": {"fill-translate": [1, 1]}}
+            ]
+        }));
+        let inputs = bucket_inputs(&style.layers);
+        let (f, g) = (&style.layers[0], &style.layers[1]);
+        assert_eq!(f.bucket_id, g.bucket_id);
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let mut ctx = Ctx::new(&transform, &images).with_bucket_inputs(&inputs, false);
+        ctx.keep_buckets = false;
+        let feature = mvt::Feature {
+            id: None,
+            ty: GeomType::Polygon,
+            properties: Default::default(),
+            geometry: mvt::Geometry::from_paths(vec![
+                vec![[100, 100], [200, 100], [200, 200], [100, 100]],
+                vec![[7000, 7000], [7100, 7000], [7100, 7100], [7000, 7000]],
+            ]),
+        };
+        let layer = mvt::Layer { name: "p".into(), extent: 8192, features: vec![feature] };
+        let buckets = TileBuckets::default();
+        let mut tf = TileFeatures { tile: dummy_tile(), layer: &layer, mask: &Mask::empty(), buckets: Some(&buckets) };
+        let area = [0., 0., 500., 500.];
+        let first = ctx.clipped_fill(f, &tf, area, true);
+        assert_eq!(first.polygons.len(), 1);
+        let shifted = ctx.clipped_fill(g, &tf, [-16., -16., 484., 484.], true);
+        assert!(Rc::ptr_eq(&first, &shifted));
+        let far = ctx.clipped_fill(g, &tf, [6900., 6900., 7200., 7200.], true);
+        assert_eq!(far.points[0], [7000., 7000.]);
+        tf.tile.wrap += 1;
+        let wrapped = ctx.clipped_fill(f, &tf, [6900., 6900., 7200., 7200.], true);
+        assert!(!Rc::ptr_eq(&far, &wrapped));
+        assert!(buckets.borrow().is_empty());
+        ctx.release_clipped_fills(f.bucket_id);
+        assert_eq!(Rc::strong_count(&far), 1);
+        assert_eq!(Rc::strong_count(&wrapped), 1);
     }
 
     #[test]
