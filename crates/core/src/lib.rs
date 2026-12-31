@@ -86,7 +86,7 @@ mod vector_tests;
 mod view;
 pub use projection::Projection;
 pub use query::FeatureIndex;
-pub use render::{LineBreaking, TextQuality};
+pub use render::{LineBreaking, TextQuality, WordBreaker};
 #[cfg(feature = "scene-capture")]
 pub use scene::{CellText, Scene, SceneItem, TextCells};
 pub use screen::{ScreenCamera, ScreenProjection};
@@ -1461,6 +1461,16 @@ impl Renderer {
         }
         self.invalidate_frame();
         self.line_breaking = mode;
+        for source in self.sources.values_mut() {
+            source.clear_symbol_buckets();
+        }
+    }
+
+    /// Find the words of scripts without spaces, so that their labels can wrap. By default they stay
+    /// on one line, except with declared font faces, which bring a dictionary (`font-faces` feature).
+    pub fn set_word_breaker(&mut self, breaker: Option<WordBreaker>) {
+        self.invalidate_frame();
+        self.glyphs.store.set_word_breaker(breaker);
         for source in self.sources.values_mut() {
             source.clear_symbol_buckets();
         }

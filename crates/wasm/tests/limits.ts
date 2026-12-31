@@ -8,7 +8,7 @@ const module = new WebAssembly.Module(readFileSync(path));
 const initial = WebAssembly.Module.exports(module).some(e => e.name === 'style_compile_with_local_glyphs') ? 80 : 24;
 function check(max: number) {
   const memory = new WebAssembly.Memory({ initial, maximum: max / 65536 });
-  const w = new WebAssembly.Instance(module, { env: { memory } }).exports as WebAssembly.Exports & {
+  const w = new WebAssembly.Instance(module, { env: { memory }, ml2drender: { word_starts: () => 0 } }).exports as WebAssembly.Exports & {
     init_memory_limit(n: number): number;
     memory: WebAssembly.Memory;
     alloc(len: number): number;

@@ -15,6 +15,7 @@ import {
 import { encoder, wasmLimit, withBytes } from './wasm-memory.ts';
 
 export { getFrameUpdate, type FrameUpdate } from './frame-update.ts';
+export { warmUp } from './warm-up.ts';
 export type { MapImage } from './images.ts';
 export type { CacheOptions, SharedCache } from './shared-cache.ts';
 

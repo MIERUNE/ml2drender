@@ -9,6 +9,7 @@ license: BSD-3-Clause
 
 This bundle follows the latest published [Open Knowledge Format specification](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md). The `okf_version` field identifies the version used by these records. See [Maintaining the records](README.md#maintaining-the-records) for upgrades.
 
+* [Why ml2drender](vision.md) - Use one map definition for interactive editing, server images and projected tiles.
 * [ml2drender documentation](README.md) - Find the project documentation and record conventions.
 * [ml2drender reports and tools](measurements/README.md) - Browse measurements, image comparisons, and reproduction tools.
 * [Renderer integration](measurements/integration/README.md) - Trace style evaluation from decoded tiles to rendered frames.

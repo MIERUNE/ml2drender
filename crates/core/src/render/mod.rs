@@ -193,6 +193,11 @@ pub enum LineBreaking {
     GlJs,
 }
 
+/// Returns the byte offsets in a label, in ascending order, where a word starts. It is asked only
+/// about labels too long for one line with text in Thai, Lao, Burmese or Khmer, which put no
+/// spaces between words, and must always answer the same for the same text.
+pub type WordBreaker = fn(&str) -> Vec<usize>;
+
 // Group by target dimensions (and clip) so cache hits can borrow the ordered tile slice.
 type TileCache<K, T> = RefCell<HashMap<K, HashMap<Vec<RenderTile>, Rc<Vec<T>>>>>;
 
