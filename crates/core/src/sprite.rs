@@ -410,13 +410,16 @@ impl SheetSet {
 fn read_sheet(json: &J, sheet: Rc<Image>) -> Sheet {
     let mut images = Vec::new();
     for (name, e) in json.as_object().into_iter().flatten() {
-        let n = |k: &str| e[k].as_f64().filter(|n| n.fract() == 0.0).unwrap_or(0.0) as usize;
-        let (w, h) = (n("width"), n("height"));
-        let origin = [n("x"), n("y")];
-        if w == 0 || h == 0 || w > sheet.w.saturating_sub(origin[0]) || h > sheet.h.saturating_sub(origin[1]) {
+        // Omitted coordinates default to zero. Invalid ones must not select a different icon.
+        let pixel = |key: &str| match e.get(key) {
+            None => Some(0),
+            Some(v) => v.as_f64().filter(|&n| n >= 0.0 && n.fract() == 0.0).map(|n| n as usize),
+        };
+        let [Some(x), Some(y), Some(w), Some(h)] = ["x", "y", "width", "height"].map(pixel) else { continue };
+        if w == 0 || h == 0 || w > sheet.w.saturating_sub(x) || h > sheet.h.saturating_sub(y) {
             continue;
         }
-        let image = StyleImage::new(Rc::clone(&sheet), origin, [w, h], e, false);
+        let image = StyleImage::new(Rc::clone(&sheet), [x, y], [w, h], e, false);
         images.push((name.clone(), image));
     }
     Sheet { image: sheet, images }
@@ -803,6 +806,23 @@ mod tests {
         assert_eq!(sprite_url("http://a/s", "@2x", ".json"), "http://a/s@2x.json");
         assert_eq!(sprite_url("http://a/s?k=1", "", ".png"), "http://a/s.png?k=1");
         assert_eq!(sprite_url("https://example.org?q=1", "@2x", ".png"), "https://example.org/@2x.png?q=1");
+    }
+
+    #[test]
+    fn invalid_sprite_origins_do_not_alias_the_first_row_or_column() {
+        let index = serde_json::json!({
+            "default": { "width": 1, "height": 1 },
+            "last": { "x": 1.0, "y": 1, "width": 1, "height": 1 },
+            "negative": { "x": -1, "width": 1, "height": 1 },
+            "fractional": { "y": 0.5, "width": 1, "height": 1 },
+            "string": { "x": "1", "width": 1, "height": 1 },
+            "null": { "y": null, "width": 1, "height": 1 },
+        });
+        let sheet = read_sheet(&index, Rc::new(Image { w: 2, h: 2, data: vec![0; 16] }));
+        let images: HashMap<_, _> = sheet.images.into_iter().collect();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images["default"].origin, [0, 0]);
+        assert_eq!(images["last"].origin, [1, 1]);
     }
 
     #[test]
