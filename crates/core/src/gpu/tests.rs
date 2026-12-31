@@ -1966,6 +1966,26 @@ fn shadows(gpu: &Gpu) -> Vec<[f64; 2]> {
 }
 
 #[test]
+fn null_roof_attributes_use_the_same_mesh_as_omitted_properties() {
+    let mut feature = regular(1, [0.044, 0.044], 0.01, 4);
+    feature["properties"] = json!({"rise":null,"direction":null});
+    let mesh = |layer: &J| {
+        let mut r = renderer(std::slice::from_ref(&feature), std::slice::from_ref(layer), view());
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame().unwrap());
+        gpu.meshes.first_key_value().unwrap().1["vertex"].clone()
+    };
+    let mut layer = json!({"id":"house","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":"skillion"},"paint":{"fill-extrusion-height":600}});
+    let default = mesh(&layer);
+    layer["layout"]["fill-extrusion-roof-direction"] = json!(["get", "direction"]);
+    layer["paint"]["fill-extrusion-roof-height"] = json!(["get", "rise"]);
+    assert!(mesh(&layer) == default);
+    layer["paint"]["fill-extrusion-roof-height"] = json!(0);
+    assert!(mesh(&layer) != default);
+}
+
+#[test]
 fn sparse_building_edits_match_fresh_buffers_and_picking() {
     let layer = json!({"id":"blocks","source":"s","type":"fill-extrusion",
         "layout":{"fill-extrusion-rounded-corner-distance":12,
@@ -2140,7 +2160,7 @@ fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_quer
         let (_, mesh) = gpu.meshes.first_key_value().unwrap();
         let data = mesh["vertex"].as_chunks::<16>().0;
         assert_eq!(data.len(), 12);
-        for expected in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+        for expected in [[255, 10, 10, 255], [11, 11, 255, 255]] {
             assert!(data.iter().any(|v| v[12..] == expected));
         }
         let screen = data.iter().map(|v| v[..8].to_vec()).collect::<Vec<_>>();

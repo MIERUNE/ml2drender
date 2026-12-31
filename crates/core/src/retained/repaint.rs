@@ -70,6 +70,10 @@ impl Renderer {
         let clip = [0, 0, w, h];
         index.begin_layer(layer, clip);
         self.with_tiles(resolved, ctx, src, layer, (w, h, clip), |tiles| {
+            #[cfg(feature = "cpu-extrusion")]
+            if *layer.layer_type() == crate::LayerType::FillExtrusion {
+                return render::extrusion::query(layer, ctx, tiles, clip, !ctx.tiled, index);
+            }
             render::query_vector_layer(layer, ctx, tiles, clip, None, index);
         });
     }

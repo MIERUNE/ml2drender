@@ -249,6 +249,23 @@ const station = (line, code, x = 0) => ({
 });
 const stations = { key: ['line', 'code'] };
 
+test('keyed updates share unchanged geometry and read a reactive key only once', () => {
+  const set = FeatureSet.from([station('a', 7)], { key: 'code' });
+  const old = set.get(7);
+  for (const explicit of [false, true]) {
+    let reads = 0;
+    const input = station('b', 7);
+    input.properties = { line: 'b', get code() { return ++reads === 1 ? 7 : 8; } };
+    const next = explicit ? set.update('7', input) : set.update(input);
+    assert.equal(reads, 1);
+    assert.equal(next.get(7).geometry, old.geometry);
+    assert.equal(next.get(7).properties.line, 'b');
+    assert.equal(set.get(7).properties.line, 'a');
+    assert.equal(next.update(station('b', 7)), next);
+    assert.notEqual(next.update(station('b', 7, 1)).get(7).geometry, old.geometry);
+  }
+});
+
 test('a single key property becomes the ID and replaces a top-level one', () => {
   const a = FeatureSet.from([{ ...station('x', 'b'), id: 5 }, station('x', 7)], { key: 'code' });
   assert.deepEqual(ids(list(a)), ['b', 7]);

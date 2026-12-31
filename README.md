@@ -13,7 +13,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> The CPU renderer draws 2D layers on flat maps and zero-pitch globes. Flat views show `fill-extrusion` buildings in perspective, like MapLibre GL JS. Tiles show their roofs from straight above, so that neighbors join. Views and tiles in other projections do the same. Globes skip this layer. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds camera pitch, terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> The CPU renderer draws 2D layers on flat maps and zero-pitch globes. Standard builds skip `fill-extrusion`. Enable the experimental Cargo feature `cpu-extrusion` for zero-pitch buildings in flat views and orthographic roofs on tiles. With this feature enabled, point queries pick the nearest building surface and box queries return intersecting features. Globes and layers with `fill-extrusion-pattern` are skipped. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds camera pitch, terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -29,7 +29,7 @@ const png = await image.toPng(); // or image.toWebp(), image.toWebp(80), image.t
 
 The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2drender/wasm/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2drender/wasm/renderer.wasm'` in Cloudflare Workers (Wrangler). See the [Workers example](https://github.com/MIERUNE/ml2drender/tree/main/examples/cloudflare-workers) for an offline test and a deployment configuration.
 
-JavaScript engines compile most of the WASM when it is first used, which takes about half of the first draw in Chromium and Node.js. To do that earlier, call `warmUp({ wasm })`: it draws a small built-in map without any request. It does not reduce the total work, so call it while nothing waits for the CPU, such as when a server starts or a style is downloading. On Cloudflare Workers, `await warmUp({ wasm })` at the top level of the module runs before the first request.
+JavaScript engines compile most of the WASM when it is first used, which takes about half of the first draw in Chromium and Node.js. To do that earlier, call `warmUp({ wasm })`. It draws a small built-in map with vector and raster tiles, icons and labels without making network requests. It disposes its own Wasm instance after drawing, so the engine can reclaim its memory. It does not reduce the total work, so call it while nothing waits for the CPU, such as when a server starts or a style is downloading. On Cloudflare Workers, `await warmUp({ wasm })` at the top level of the module runs before the first request.
 
 ### Installation
 
@@ -1156,6 +1156,8 @@ and call `CompiledStyle::compile_with_local_glyphs`. Both interfaces
 copy the input.
 
 ## Conformance
+
+The render-test CLI enables `cpu-extrusion` on native and Wasm targets so that the same building fixtures stay covered. Standard library and binding builds skip that layer.
 
 The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tree/main/test/integration/render) are run with GL JS's own comparison: pixelmatch, with each test's tolerances.
 

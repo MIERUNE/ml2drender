@@ -94,6 +94,28 @@ for (const mode of ['settled', 'none'] as const) {
   });
 }
 
+test('settled wraps Thai labels at word boundaries', async ({ page }) => {
+  // GL JS can supply a single glyph per code point for this name, without combined glyphs.
+  const text = 'โรงพยาบาลนครนายก';
+  await page.route('**/style.json', route => route.fulfill({ json: {
+    version: 8,
+    sources: { p: { type: 'geojson', data: { type: 'Point', coordinates: [13.425, 52.496] } } },
+    layers: [{ id: 'l', type: 'symbol', source: 'p', layout: {
+      'text-field': text, 'text-font': ['sans-serif'], 'text-max-width': 5, 'text-line-height': 3,
+    } }],
+  } }));
+  await page.goto('/app.html');
+  await page.waitForFunction(() => window.events?.includes('idle'));
+  const lines = await page.evaluate(() => {
+    const canvas = window.map.getCanvas();
+    const { data } = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
+    const rows = new Set<number>();
+    for (let i = 3; i < data.length; i += 4) if (data[i]) rows.add(Math.floor(i / (4 * canvas.width)));
+    return [...rows].filter((y, i, all) => !i || y - all[i - 1] > 16).length;
+  });
+  expect(lines).toBeGreaterThan(1);
+});
+
 for (const [name, action] of Object.entries(pictures)) {
   test(`settled: ${name} looks like WebGL`, async ({ browser }, info) => {
     const [webgl, settled] = await Promise.all((['webgl', 'settled'] as const).map(async (mode) => {

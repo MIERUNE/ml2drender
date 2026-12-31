@@ -18,39 +18,7 @@ use crate::render::changes::{Changes, Revision};
 use std::{ops::Range, sync::Arc};
 type Vertex = [f64; 3];
 
-// Clip one triangle in tile x/y and metres above ground, before projection. Only the original ring edges become walls, never the cut edges.
-fn clip(points: &[Vertex; 3], mut emit: impl FnMut([Vertex; 3])) {
-    let mut a = [[0.; 3]; 8];
-    let mut b = a;
-    a[..3].copy_from_slice(points);
-    let mut n = 3;
-    for (axis, edge, sign) in [(0, 0., 1.), (0, EXTENT, -1.), (1, 0., 1.), (1, EXTENT, -1.)] {
-        if n < 3 {
-            return;
-        }
-        let mut prev = a[n - 1];
-        let mut out = 0;
-        for &p in &a[..n] {
-            let inside = (p[axis] - edge) * sign >= 0.;
-            if inside != ((prev[axis] - edge) * sign >= 0.) {
-                let t = (edge - prev[axis]) / (p[axis] - prev[axis]);
-                b[out] = std::array::from_fn(|i| prev[i] + (p[i] - prev[i]) * t);
-                b[out][axis] = edge;
-                out += 1;
-            }
-            if inside {
-                b[out] = p;
-                out += 1;
-            }
-            prev = p;
-        }
-        n = out;
-        std::mem::swap(&mut a, &mut b);
-    }
-    for i in 2..n {
-        emit([a[0], a[i - 1], a[i]]);
-    }
-}
+use super::buildings::{clip_roof, clip_wall};
 
 fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
     if a[2] == b[2] && a[2] == c[2] {
@@ -529,36 +497,6 @@ fn pack_curved_normals([n0, n1, n2]: [Vertex; 3]) -> (u32, u32) {
     (lo, hi)
 }
 
-// Clip a vertical wall segment `c -> d` against the tile's `[0, EXTENT]` square.
-// Because the walls are vertical, the clip parameter depends only on `(x, y)` and
-// always yields at most one quad.
-fn clip_wall(c: Vertex, d: Vertex, foot: f64) -> Option<[Vertex; 4]> {
-    let (mut t0, mut t1) = (0_f64, 1_f64);
-    for axis in 0..2 {
-        let delta = d[axis] - c[axis];
-        if delta == 0. {
-            if c[axis] < 0. || c[axis] > EXTENT {
-                return None;
-            }
-        } else {
-            let (lo, hi) = if delta > 0. {
-                ((0. - c[axis]) / delta, (EXTENT - c[axis]) / delta)
-            } else {
-                ((EXTENT - c[axis]) / delta, (0. - c[axis]) / delta)
-            };
-            t0 = t0.max(lo);
-            t1 = t1.min(hi);
-            if t0 >= t1 {
-                return None;
-            }
-        }
-    }
-    let at = |t: f64| std::array::from_fn(|i| c[i] + (d[i] - c[i]) * t);
-    let c = if t0 == 0. { c } else { at(t0) };
-    let d = if t1 == 1. { d } else { at(t1) };
-    Some([[c[0], c[1], foot], [d[0], d[1], foot], c, d])
-}
-
 fn build_mesh(
     inputs: Inputs,
     light: &ExtrusionLight,
@@ -602,8 +540,9 @@ fn build_mesh(
                         }
                         let lifted = tri.map(|[x, y, h]| [x, y, anchor + h]);
                         if camera.tiled {
-                            let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
-                                let rgba = [roof[0] * alpha * lr, roof[1] * alpha * lg, roof[2] * alpha * lb, alpha]
+                            let mut write = |[x, y, z]: [f32; 3], cos: f64| {
+                                let [r, g, b] = light.roof(roof, cos);
+                                let rgba = [r * alpha, g * alpha, b * alpha, alpha]
                                     .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
                                 rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
                             };
@@ -618,12 +557,12 @@ fn build_mesh(
                                         let n = profile.smooth_normal([x, y], meter);
                                         (world(lifted[i]), light.incidence(n))
                                     });
-                                    camera.clip_triangle(lit, |p, cos| write(p, light.diffuse(cos, 0.)));
+                                    camera.clip_triangle(lit, &mut write);
                                 }
                                 Some(n) => {
-                                    let factor = light.factor(n, 0.);
+                                    let cos = light.incidence(n);
                                     let verts = lifted.map(|p| (world(p), 0.));
-                                    camera.clip_triangle(verts, |p, _| write(p, factor));
+                                    camera.clip_triangle(verts, |p, _| write(p, cos));
                                 }
                             }
                             return;
@@ -646,7 +585,7 @@ fn build_mesh(
                     if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
                         emit(tri);
                     } else {
-                        clip(&tri, emit);
+                        clip_roof(&tri, [true; 4], emit);
                     }
                 };
             let mut storage = bucket.triangles.borrow_mut();
