@@ -221,6 +221,33 @@ impl Canvas<'_> {
         }
         self.target.depth[i] = depth;
     }
+
+    /// `put` for pixels from `from` to `to` that share a depth and a color.
+    fn put_run(&mut self, y: usize, from: usize, to: usize, depth: f32, [r, g, b]: [u8; 3]) {
+        if self.target.cull {
+            return (from..to).for_each(|x| self.put(x, y, depth, || [r, g, b]));
+        }
+        let color = u32::from_ne_bytes([r, g, b, 255]);
+        let row = y * self.target.w;
+        let depths = &mut self.target.depth[row + from..row + to];
+        // Without branches, so that the loops become vector instructions.
+        if self.colors.is_empty() {
+            for (px, nearest) in self.target.px[row + from..row + to].iter_mut().zip(depths) {
+                let nearer = depth >= *nearest;
+                *px = (if nearer { color } else { u32::from_ne_bytes(*px) }).to_ne_bytes();
+                *nearest = if nearer { depth } else { *nearest };
+            }
+        } else {
+            let [x0, y0, x1, _] = self.target.clip;
+            let row = (y - y0) * (x1 - x0);
+            for (px, nearest) in self.colors[row + from - x0..row + to - x0].iter_mut().zip(depths) {
+                let old = u32::from_ne_bytes(*px);
+                let nearer = (depth > *nearest) | ((depth == *nearest) & (old == 0));
+                *px = (if nearer { color } else { old }).to_ne_bytes();
+                *nearest = if nearer { depth } else { *nearest };
+            }
+        }
+    }
 }
 
 /// A corner: the output pixel, one over the distance, and how far up the wall it is over that distance.
@@ -373,9 +400,9 @@ pub(super) fn draw(
                         continue;
                     };
                     setup.runs(|y, from, to| {
+                        let Some((f, g)) = shadows else { return canvas.put_run(y, from, to, depth, sunlit) };
                         for x in from..to {
                             canvas.put(x, y, depth, || {
-                                let Some((f, g)) = shadows else { return sunlit };
                                 let p = ground([x as f64 + 0.5, y as f64 + 0.5], top);
                                 let shadow = f.shadow(g, p, building.height as f32);
                                 if shadow == 0. { sunlit } else { round(light.surface(building.roof, up, 1., shadow)) }
@@ -517,7 +544,26 @@ pub(super) fn draw(
     let Canvas { target, colors } = canvas;
     for (row, y) in colors.chunks_exact(x1 - x0).zip(y0..) {
         let pixels = &mut target.px[y * target.w + x0..][..x1 - x0];
-        for (px, &[r, g, b, a]) in pixels.iter_mut().zip(row) {
+        // The four-pixel groups leave a tail.
+        let tail = if cfg!(simd) { row.len() / 4 * 4 } else { 0 };
+        #[cfg(simd)]
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            use fearless_simd::{f32x4, prelude::*, u32x4};
+            let splat = |v| f32x4::splat(simd, v);
+            for (dest, group) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                if *group == [[0; 4]; 4] {
+                    continue;
+                }
+                let source = u32x4::from_slice(simd, &group.map(u32::from_le_bytes));
+                let [r, g, b] = [0, 8, 16].map(|shift| {
+                    let channel = ((source >> shift) & u32x4::splat(simd, 255)).to_float::<f32x4<_>>();
+                    channel / splat(255.) * splat(opacity)
+                });
+                let keep = !source.simd_eq(u32x4::splat(simd, 0));
+                crate::render::simd::blend(simd, dest, [r, g, b, splat(opacity)], keep);
+            }
+        });
+        for (px, &[r, g, b, a]) in pixels.iter_mut().zip(row).skip(tail) {
             if a != 0 {
                 let [r, g, b] = [r, g, b].map(|c| f32::from(c) / 255. * opacity);
                 *px = raster::blend_pixel(*px, [r, g, b, opacity]);

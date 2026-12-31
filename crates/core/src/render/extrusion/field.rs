@@ -670,26 +670,71 @@ impl Field {
     }
 
     /// Darken a row of ground pixels.
-    pub(super) fn shade_row(&self, grid: &Grid, light: &LightParams, x: usize, y: usize, px: &mut [[u8; 4]]) {
+    pub(super) fn shade_row(&self, grid: &Grid, shades: &Shades, x: usize, y: usize, px: &mut [[u8; 4]]) {
         let start = grid.at([x as f64 + 0.5, y as f64 + 0.5]).map(|v| v - 0.5);
+        // Cells in steps of 1 / 65536.
         let origin = start.map(|v| v.floor() as i64);
-        // Cells in steps of 1 / 65536 from the first one.
         let fixed = |v: f64| (v * 65536.).round() as i64;
-        let (mut gx, mut gy) = (fixed(start[0] - origin[0] as f64), fixed(start[1] - origin[1] as f64));
-        let (dx, dy) = (fixed(grid.x[0]), fixed(grid.y[0]));
-        let mut last = ([0u8, 255], [1f32; 3]);
-        for p in px {
-            let (cx, cy) = (origin[0] + (gx >> 16), origin[1] + (gy >> 16));
-            let (fx, fy) = ((gx >> 8 & 255) as u32, (gy >> 8 & 255) as u32);
-            gx += dx;
-            gy += dy;
-            let Some((strip, i)) = self.cell(cx, cy) else { continue };
-            let (Some(&[a, b]), Some(&[c, d])) =
-                (strip.ground[i..].first_chunk::<2>(), strip.ground[i + strip.width..].first_chunk::<2>())
-            else {
-                continue;
+        let first = [0, 1].map(|k| (origin[k] << 16) + fixed(start[k] - origin[k] as f64));
+        let step = [grid.x[0], grid.y[0]].map(fixed);
+        let mut from = 0;
+        while from < px.len() {
+            let at = |i: usize| [0, 1].map(|k| first[k] + step[k] * i as i64);
+            let [gx, _] = at(from);
+            // The pixels up to the end of this strip.
+            let strip = gx >> 16 >> self.shift;
+            let [left, right] = [strip, strip + 1].map(|s| s << self.shift << 16);
+            let steps = match step[0] {
+                0 => i64::MAX,
+                s if s > 0 => (right - gx + s - 1) / s,
+                s => (gx - left) / -s + 1,
             };
-            let value = if a == b && a == c && a == d {
+            let to = px.len().min(from.saturating_add(usize::try_from(steps).unwrap_or(usize::MAX)));
+            let index = usize::try_from(strip - self.first).ok();
+            if let Some(strip) = index.and_then(|i| self.strips.get(i)).and_then(Option::as_deref) {
+                let [gx, gy] = at(from);
+                strip.shade([gx - left, gy - (strip.y0 << 16)], step, shades, &mut px[from..to]);
+            }
+            from = to;
+        }
+    }
+}
+
+/// The light multipliers of the ground by stored shadow and by stored ambient light, whose sum counts.
+pub(super) struct Shades {
+    shadow: [[f32; 3]; 256],
+    ambient: [[f32; 3]; 256],
+}
+
+impl Shades {
+    pub(super) fn new(light: &LightParams) -> Self {
+        let by_byte = |f: &dyn Fn(f32) -> [f32; 3]| std::array::from_fn(|i| f(i as f32 / 255.));
+        Self {
+            shadow: by_byte(&|v| light.ground_dir_share.map(|share| share * (1. - v * light.shadow_intensity))),
+            ambient: by_byte(&|v| light.ground_amb_share.map(|share| share * v)),
+        }
+    }
+}
+
+impl Strip {
+    /// Darken pixels from the cell `gx, gy` on, in 1 / 65536 of a cell from the corner of the strip.
+    fn shade(&self, [mut gx, mut gy]: [i64; 2], step: [i64; 2], shades: &Shades, px: &mut [[u8; 4]]) {
+        let rows = self.y1 - self.y0 - 1;
+        for p in px {
+            let (cx, cy) = (gx >> 16, gy >> 16);
+            let (fx, fy) = ((gx >> 8 & 255) as u32, (gy >> 8 & 255) as u32);
+            gx += step[0];
+            gy += step[1];
+            if !(0..rows).contains(&cy) {
+                continue;
+            }
+            let i = cy as usize * self.width + cx as usize;
+            let Some(&[a, b]) = self.ground[i..].first_chunk::<2>() else { continue };
+            let Some(&[c, d]) = self.ground[i + self.width..].first_chunk::<2>() else { continue };
+            let [shadow, ambient] = if a == b && a == c && a == d {
+                if a == [0, 255] {
+                    continue;
+                }
                 a
             } else {
                 [0, 1].map(|k| {
@@ -698,14 +743,12 @@ impl Field {
                     ((u * (256 - fy) + v * fy + 0x8000) >> 16) as u8
                 })
             };
-            if value == [0, 255] {
+            if [shadow, ambient] == [0, 255] {
                 continue;
             }
-            if value != last.0 {
-                last = (value, light.ground_factor(f32::from(value[0]) / 255., f32::from(value[1]) / 255.));
-            }
+            let (direct, ambient) = (shades.shadow[usize::from(shadow)], shades.ambient[usize::from(ambient)]);
             for c in 0..3 {
-                p[c] = ((f32::from(p[c]) * last.1[c] + 0.5) as u8).min(p[3]);
+                p[c] = ((f32::from(p[c]) * (ambient[c] + direct[c]).clamp(0., 1.) + 0.5) as u8).min(p[3]);
             }
         }
     }

@@ -599,6 +599,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             perspective::draw(target, layer, ctx, tiles, &buildings, &light, opacity, seen);
         }
         if let Some((field, grid)) = &field {
+            let shades = field::Shades::new(&light);
             for y in cy0..cy1 {
                 let row = y * target.w;
                 let mut x = cx0;
@@ -610,7 +611,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
                         x += 1;
                     }
                     if show {
-                        field.shade_row(grid, &light, from, y, &mut target.px[row + from..row + x]);
+                        field.shade_row(grid, &shades, from, y, &mut target.px[row + from..row + x]);
                     }
                 }
             }
