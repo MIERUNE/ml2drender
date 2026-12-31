@@ -6,7 +6,8 @@
 //! along the sun vector (including detached shadows for elevated `fill-extrusion-base > 0` spans),
 //! and composites once with `fill-extrusion-opacity`.
 
-use super::fill::{Building, Buildings, RoofShape, SceneLight};
+use super::fill::{Building, Buildings, RoofShape};
+use super::light::SceneLight;
 use super::{Ctx, Layer, Target, TileFeatures, num, raster};
 use crate::expression::style::{Light, Paint, RootProperties};
 use crate::tile::mercator_lat;

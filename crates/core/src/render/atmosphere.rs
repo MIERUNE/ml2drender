@@ -1,5 +1,6 @@
 //! Zero-pitch globe atmosphere. The camera, light and optical constants follow
 //! GL JS's draw_sky.ts and atmosphere.fragment.glsl (wwwtyro/glsl-atmosphere).
+use super::light::{DEFAULT_POSITION, position as light_position};
 use super::raster::{BitSet, Target};
 use crate::expression::style::{Light, PaintTransition, RootProperties, Sky};
 use crate::expression::{Environment, EvalContext, PropertyValue, Value};
@@ -55,7 +56,7 @@ impl Atmosphere {
             AtmosphereKey::Blend => (self.sky.get(Sky::AtmosphereBlend), Value::Number(0.)),
             AtmosphereKey::Sun => (
                 self.light.as_ref().and_then(|light| light.get(Light::Position)),
-                Value::Array([1.15, 210., 30.].map(Value::Number).into()),
+                Value::Array(DEFAULT_POSITION.map(Value::Number).into()),
             ),
         };
         value.cloned().unwrap_or_else(|| default.into())
@@ -64,11 +65,7 @@ impl Atmosphere {
     fn sun(&self, view: &View, env: &Environment<'_>, position: &Value) -> Vec3 {
         // The normalized sun direction is independent of the light distance.
         let property = |k| self.light.as_ref()?.evaluate(k, env);
-        let [azimuth, polar] = match position {
-            Value::NumberArray(p) if p.len() == 3 => [p[1], p[2]],
-            Value::Array(p) if p.len() == 3 => [p[1].as_f64().unwrap_or(210.), p[2].as_f64().unwrap_or(30.)],
-            _ => [210., 30.],
-        };
+        let [_, azimuth, polar] = light_position(Some(position));
         let (sa, ca) = (azimuth + 90.).to_radians().sin_cos();
         let (sp, cp) = polar.to_radians().sin_cos();
         let (mut x, mut y, mut z) = (-ca * sp, -sa * sp, -cp);

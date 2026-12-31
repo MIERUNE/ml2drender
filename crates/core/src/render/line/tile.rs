@@ -169,8 +169,17 @@ impl<'a> LineTile<'a> {
                 if area.is_some_and(|area| bounds_i16_culled(fl.bounds, area, smooth_only)) {
                     return true;
                 }
-                let paths = raw.paths(fl, &mut scratch.unpacked);
-                painter.draw_quad_raw_feature(target, self.mask, quad, paths, fl.is_polygon(), &mut scratch.segments)
+                let paths = raw.paths(fl, &mut scratch.unpacked).map(|path| path.iter().copied());
+                self.draw_quad_paths(
+                    painter,
+                    target,
+                    quad,
+                    paths,
+                    fl.is_polygon(),
+                    None,
+                    &mut scratch.segments,
+                    &mut scratch.vertices,
+                )
             };
             from = raw.lines.iter().take_while(fits).count();
         }
@@ -202,7 +211,6 @@ impl<'a> LineTile<'a> {
         let geom = &*bucket.geom.borrow();
         let (Some(layout), LineGeom::Raw(raw)) = (self.thin_layout, geom) else { return Some(0) };
         let style = paints.style;
-        let zoom_scale = 2f64.powf(style.ctx.transform.zoom - style.floor_zoom.max(0.0));
         // Cache constant painter for shared paint + constant dasharray.
         let shared_dash_painter = self
             .thin_warp
@@ -235,8 +243,7 @@ impl<'a> LineTile<'a> {
                         continue;
                     }
                     let width = style.dash_width(f, &self.tf.tile, values.width);
-                    let gamma = (1.0 / style.dpr / texture.length) as f32;
-                    let scale = 1.0 / (texture.length * width * style.dpr * zoom_scale);
+                    let dash = style.projected_dash(texture, width);
                     let local_painter;
                     let painter = match &shared_dash_painter {
                         Some((p, _)) => p,
@@ -248,17 +255,14 @@ impl<'a> LineTile<'a> {
                             &local_painter
                         }
                     };
-                    let paths = raw.paths(fl, &mut scratch.unpacked);
-                    if !self.draw_quad_dashed_paths(
+                    let paths = raw.paths(fl, &mut scratch.unpacked).map(|path| path.iter().copied());
+                    if !self.draw_quad_paths(
                         painter,
                         target,
                         quad,
                         paths,
                         fl.is_polygon(),
-                        texture,
-                        gamma,
-                        width as f32,
-                        scale,
+                        dash,
                         &mut scratch.segments,
                         &mut scratch.vertices,
                     ) {
@@ -270,25 +274,21 @@ impl<'a> LineTile<'a> {
         None
     }
 
-    /// Draw a thin dashed feature on a certified smooth projected tile (`TileScreenQuad`).
-    /// Returns `false` without touching `target` if any vertex leaves the smooth buffer or
-    /// projects to a non-finite screen position, so the caller can fall back to tessellation.
+    /// Draw source points from either a raw bucket or a strip tessellated by a peer layer.
+    /// Check the entire feature before blending so a fallback never draws a path twice.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_quad_dashed_paths<'p>(
+    pub(super) fn draw_quad_paths(
         &self,
         painter: &PathPainter,
         target: &mut Target,
         quad: TileScreenQuad,
-        paths: impl Iterator<Item = &'p [P]> + Clone,
+        paths: impl Iterator<Item = impl Iterator<Item = P>> + Clone,
         is_polygon: bool,
-        texture: &super::Dash,
-        gamma: f32,
-        width_f32: f32,
-        scale: f64,
+        dash: Option<DashPaint>,
         segments: &mut line_segment::Scratch,
         vertices: &mut VertexScratch,
     ) -> bool {
-        let project = |&p: &P| {
+        let project = |p: P| {
             let range = -SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER;
             if !range.contains(&p[0]) || !range.contains(&p[1]) {
                 return None;
@@ -296,145 +296,54 @@ impl<'a> LineTile<'a> {
             let sp = quad.eval(p);
             (sp[0].is_finite() && sp[1].is_finite()).then_some(sp)
         };
-        if paths.clone().flatten().any(|p| project(p).is_none()) {
+        // Fallback restarts the entire feature. Validate later paths before emitting the first,
+        // whose points we can check as we fill scratch. A single path needs just one pass.
+        if paths.clone().skip(1).flatten().any(|p| project(p).is_none()) {
             return false;
         }
-        let solid = texture.is_solid(gamma, width_f32);
         let inside = |p: P| (0.0..=EXTENT).contains(&p[0]) && (0.0..=EXTENT).contains(&p[1]);
         for path in paths {
-            if path.len() < 2 {
-                continue;
-            }
-            if solid {
-                segments.clear_pts();
+            segments.clear_pts();
+            let Some(mut dash) = dash else {
                 for p in path {
-                    segments.push_pt(quad.eval(*p));
+                    let Some(sp) = project(p) else { return false };
+                    segments.push_pt(sp);
                 }
                 painter.draw_path(target, self.mask, is_polygon, segments, None);
                 continue;
-            }
-            vertices.points.clear();
+            };
+            let points = &mut vertices.points;
+            points.clear();
             let mut any_crossing = false;
-            for &p in path {
-                if let Some(&(prev_p, prev_s, prev_d)) = vertices.points.last() {
-                    if prev_p == p {
-                        continue;
-                    }
-                    let sp = quad.eval(p);
-                    if inside(prev_p) != inside(p) {
-                        any_crossing = true;
-                    }
-                    let step = ((sp[0] - prev_s[0]).powi(2) + (sp[1] - prev_s[1]).powi(2)).sqrt();
-                    vertices.points.push((p, sp, prev_d + step));
-                } else {
-                    vertices.points.push((p, quad.eval(p), 0.0));
-                }
-            }
-            if vertices.points.len() < 2 {
-                continue;
-            }
-            segments.clear_pts();
-            if any_crossing {
-                edge_anchored_into(&vertices.points, &[0], scale, &mut vertices.along, &mut vertices.along_anchors);
-                for (&(_, sp, _), &a) in vertices.points.iter().zip(&vertices.along) {
-                    segments.push_dash(sp, a);
-                }
-                let dash = DashPaint { texture, gamma: gamma / width_f32, scale: 1.0 };
-                painter.draw_path(target, self.mask, is_polygon, segments, Some(dash));
-            } else {
-                for &(_, sp, d) in &vertices.points {
-                    segments.push_dash(sp, d);
-                }
-                let dash = DashPaint { texture, gamma: gamma / width_f32, scale };
-                painter.draw_path(target, self.mask, is_polygon, segments, Some(dash));
-            }
-        }
-        true
-    }
-
-    /// Same as [`Self::draw_quad_dashed_paths`] for a bucket already tessellated by a peer layer.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_quad_dashed_tess(
-        &self,
-        painter: &PathPainter,
-        target: &mut Target,
-        quad: TileScreenQuad,
-        tess: &TessellatedLines,
-        fl: FeatureLines,
-        texture: &super::Dash,
-        gamma: f32,
-        width_f32: f32,
-        scale: f64,
-        scratch: &mut LineScratch,
-    ) -> bool {
-        let range = -SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER;
-        let project = |p: P| {
-            if !range.contains(&p[0]) || !range.contains(&p[1]) {
-                return None;
-            }
-            let sp = quad.eval(p);
-            (sp[0].is_finite() && sp[1].is_finite()).then_some(sp)
-        };
-        let slice = tess.slice(fl);
-        if slice.vertices.iter().any(|v| v.source_point() && project(v.pos).is_none()) {
-            return false;
-        }
-        let LineScratch { segments, vertices, .. } = scratch;
-        let solid = texture.is_solid(gamma, width_f32);
-        let inside = |p: P| (0.0..=EXTENT).contains(&p[0]) && (0.0..=EXTENT).contains(&p[1]);
-        for path in slice.paths() {
-            if solid {
-                segments.clear_pts();
-                let mut prev = None;
-                for v in path {
-                    if !v.source_point() || prev == Some(v.pos) {
-                        continue;
-                    }
-                    prev = Some(v.pos);
-                    segments.push_pt(quad.eval(v.pos));
-                }
-                painter.draw_path(target, self.mask, fl.is_polygon(), segments, None);
-                continue;
-            }
-            vertices.points.clear();
-            let mut any_crossing = false;
-            for v in path {
-                if !v.source_point() {
+            for p in path {
+                let Some(sp) = project(p) else { return false };
+                let Some(&(prev_p, prev_s, prev_d)) = points.last() else {
+                    points.push((p, sp, 0.0));
+                    continue;
+                };
+                if prev_p == p {
                     continue;
                 }
-                let p = v.pos;
-                if let Some(&(prev_p, prev_s, prev_d)) = vertices.points.last() {
-                    if prev_p == p {
-                        continue;
-                    }
-                    let sp = quad.eval(p);
-                    if inside(prev_p) != inside(p) {
-                        any_crossing = true;
-                    }
-                    let step = ((sp[0] - prev_s[0]).powi(2) + (sp[1] - prev_s[1]).powi(2)).sqrt();
-                    vertices.points.push((p, sp, prev_d + step));
-                } else {
-                    vertices.points.push((p, quad.eval(p), 0.0));
-                }
+                any_crossing |= inside(prev_p) != inside(p);
+                let step = ((sp[0] - prev_s[0]).powi(2) + (sp[1] - prev_s[1]).powi(2)).sqrt();
+                points.push((p, sp, prev_d + step));
             }
-            if vertices.points.len() < 2 {
+            if points.len() < 2 {
                 continue;
             }
-            segments.clear_pts();
             if any_crossing {
-                edge_anchored_into(&vertices.points, &[0], scale, &mut vertices.along, &mut vertices.along_anchors);
-                for (&(_, sp, _), &a) in vertices.points.iter().zip(&vertices.along) {
+                edge_anchored_into(points, &[0], dash.scale, &mut vertices.along, &mut vertices.along_anchors);
+                for (&(_, sp, _), &a) in points.iter().zip(&vertices.along) {
                     segments.push_dash(sp, a);
                 }
-                let dash = DashPaint { texture, gamma: gamma / width_f32, scale: 1.0 };
-                painter.draw_path(target, self.mask, fl.is_polygon(), segments, Some(dash));
+                // Edge anchoring has already converted the distances to dash periods.
+                dash.scale = 1.0;
             } else {
-                for &(_, sp, d) in &vertices.points {
+                for &(_, sp, d) in points.iter() {
                     segments.push_dash(sp, d);
                 }
-                let dash = DashPaint { texture, gamma: gamma / width_f32, scale };
-                painter.draw_path(target, self.mask, fl.is_polygon(), segments, Some(dash));
             }
+            painter.draw_path(target, self.mask, is_polygon, segments, Some(dash));
         }
         true
     }

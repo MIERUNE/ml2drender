@@ -513,26 +513,18 @@ pub struct Circle {
 }
 
 impl Circle {
-    pub fn new(
-        fill: Rgba,
-        stroke: Rgba,
-        radius: f32,
-        stroke_width: f32,
-        aa_blur: f32,
-        interior: Option<Rgba>,
-    ) -> Circle {
+    pub fn new(fill: Rgba, stroke: Rgba, edge: Option<f32>, aa_blur: f32, interior: Option<Rgba>) -> Circle {
         let f = |x: f32| f32x4_splat(hoist(x));
-        let stroke_t = !(stroke_width < 0.01);
         Circle {
             one: f(1.0),
             aa_blur: f(aa_blur),
-            edge: f(radius / (radius + stroke_width)),
+            edge: f(edge.unwrap_or(0.)),
             min: f(0.5 / 255.0),
             fill: fill.map(f),
             diff: std::array::from_fn(|k| f(stroke[k] - fill[k])),
             opacity: Smoothstep::new(0.0, aa_blur),
-            color: stroke_t.then(|| Smoothstep::new(aa_blur, 0.0)),
-            interior: (!stroke_t && aa_blur.is_finite()).then(|| match interior {
+            color: edge.map(|_| Smoothstep::new(aa_blur, 0.0)),
+            interior: (edge.is_none() && aa_blur.is_finite()).then(|| match interior {
                 Some(c) => (c.map(f), u32x4_splat(u32::MAX), raster::opaque_pixel(c)),
                 None => ([f(0.0); 4], u32x4_splat(0), None),
             }),

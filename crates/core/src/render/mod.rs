@@ -21,6 +21,7 @@ pub mod heatmap;
 mod kernel;
 #[cfg(simd)]
 mod libm4;
+mod light;
 mod line;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use line::{dash_rows, gpu_lines};
@@ -708,6 +709,14 @@ pub fn rgba_from_color(c: &crate::expression::color::Color, opacity: f64) -> Rgb
 /// Premultiplied color times opacity.
 pub fn color(v: &Value, opacity: f64) -> Rgba {
     v.as_color().map_or([0.0; 4], |c| rgba_from_color(c, opacity))
+}
+
+/// Straight RGB for light and extrusion colors, whose alpha is ignored.
+fn opaque_rgb(v: &Value) -> Option<[f32; 3]> {
+    v.as_color()?;
+    let [r, g, b, a] = color(v, 1.);
+    let a = if a > 0. { a } else { 1. };
+    Some([r, g, b].map(|c| (c / a).clamp(0., 1.)))
 }
 
 pub(crate) fn dummy_tile() -> RenderTile {

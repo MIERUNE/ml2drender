@@ -10,26 +10,29 @@ use super::{
 };
 
 /// Stroke widths below this render no circle stroke, matching GL JS.
-pub(super) const MIN_STROKE_WIDTH: f32 = 0.01;
+const MIN_STROKE_WIDTH: f32 = 0.01;
 
 /// Screen-space disk extent, soft-edge width, and inner stroke boundary shared by CPU and GPU circles.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct CircleDisk {
-    pub(super) size: f64,
-    pub(super) blur: f32,
-    pub(super) edge: f32,
-    pub(super) has_stroke: bool,
+struct CircleDisk {
+    size: f64,
+    blur: f32,
+    edge: Option<f32>,
 }
 
 impl CircleDisk {
     #[inline]
-    pub(super) fn new(radius: f32, stroke_width: f32, blur: f32, pixel_ratio: f64) -> Self {
+    fn new(radius: f32, stroke_width: f32, blur: f32, pixel_ratio: f64) -> Self {
         let total = radius + stroke_width;
         let size = f64::from(total) * pixel_ratio;
-        let has_stroke = stroke_width >= MIN_STROKE_WIDTH;
         let blur = (1.0 / pixel_ratio as f32 / total).max(blur);
-        let edge = if has_stroke { radius / total } else { -1.0 };
-        Self { size, blur, edge, has_stroke }
+        let edge = (stroke_width >= MIN_STROKE_WIDTH).then(|| radius / total);
+        Self { size, blur, edge }
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    fn shader_edge(&self) -> f32 {
+        self.edge.unwrap_or(-1.0)
     }
 }
 
@@ -243,24 +246,21 @@ pub fn draw_circle(
                         f: &BucketFeature,
                         p: CirclePaint| {
         let CirclePaint { radius, blur, stroke_width, fill, stroke } = p;
-        let disk = CircleDisk::new(radius, stroke_width, blur, dpr);
-        let base_size = disk.size;
-        let aa_blur = -disk.blur;
+        let CircleDisk { size: base_size, blur, edge } = CircleDisk::new(radius, stroke_width, blur, dpr);
+        let aa_blur = -blur;
         // The color where `opacity_t` is 1 and `color_t` 0 (see `shade`), with its visibility.
         let interior: Rgba = std::array::from_fn(|k| 1.0 * (fill[k] + (stroke[k] - fill[k]) * 0.0));
         let interior = interior.iter().any(|&x| x >= 0.5 / 255.0).then_some(interior);
         let opaque_interior = interior.and_then(raster::opaque_pixel);
-        let has_stroke = disk.has_stroke;
-        let edge = disk.edge;
-        let core_norm = if has_stroke { edge + aa_blur } else { 1.0 + aa_blur };
-        let core_r = if aa_blur.is_finite() && aa_blur < 0.0 && core_norm > 0.0 && (!has_stroke || edge.is_finite()) {
+        let core_norm = edge.unwrap_or(1.0) + aa_blur;
+        let core_r = if aa_blur.is_finite() && aa_blur < 0.0 && core_norm > 0.0 && core_norm.is_finite() {
             (core_norm as f64 - 1e-5).max(0.0)
         } else {
             0.0
         };
         let core_r2 = core_r * core_r;
         #[cfg(simd)]
-        let circle4 = x4::Circle::new(fill, stroke, radius, stroke_width, aa_blur, interior);
+        let circle4 = x4::Circle::new(fill, stroke, edge, aa_blur, interior);
         for pt in tf.points_in_tile(f.index) {
             let w = to_world(pt);
             let Some(c) = ctx.transform.on_map(w) else {
@@ -271,22 +271,22 @@ pub fn draw_circle(
             if !c[0].is_finite() {
                 continue;
             }
-            let mut shade = |e: &[f32; 2]| {
-                let len2 = e[0] * e[0] + e[1] * e[1];
+            let shade_at = |len2: f32| {
                 // Outside the unit circle `opacity_t` is 0 (`aa_blur` < 0), so nothing is drawn.
                 if len2 >= 1.0 {
                     return None;
                 }
                 let len = len2.sqrt();
                 // `smoothstep(0, aa_blur, x)` is 1 for x <= aa_blur < 0: x / aa_blur >= 1.
-                if !has_stroke && aa_blur.is_finite() && len - 1.0 <= aa_blur {
+                if edge.is_none() && aa_blur.is_finite() && len - 1.0 <= aa_blur {
                     return interior;
                 }
                 let opacity_t = raster::smoothstep(0.0, aa_blur, len - 1.0);
-                let color_t = if !has_stroke { 0.0 } else { raster::smoothstep(aa_blur, 0.0, len - edge) };
+                let color_t = edge.map_or(0., |r| raster::smoothstep(aa_blur, 0., len - r));
                 let c: Rgba = std::array::from_fn(|k| opacity_t * (fill[k] + (stroke[k] - fill[k]) * color_t));
                 (c.iter().any(|&x| x >= 0.5 / 255.0)).then_some(c)
             };
+            let mut shade = |e: &[f32; 2]| shade_at(e[0] * e[0] + e[1] * e[1]);
             if let Some(warp) = globe_warp
                 && pitch_with_map
             {
@@ -362,21 +362,7 @@ pub fn draw_circle(
                             continue;
                         }
                         let ex = ((x as f64 + 0.5 - c[0]) * inv_size) as f32;
-                        let len2 = ex * ex + ey2;
-                        if len2 >= 1.0 {
-                            continue;
-                        }
-                        let len = len2.sqrt();
-                        let col = if !has_stroke && aa_blur.is_finite() && len - 1.0 <= aa_blur {
-                            interior
-                        } else {
-                            let opacity_t = raster::smoothstep(0.0, aa_blur, len - 1.0);
-                            let color_t = if !has_stroke { 0.0 } else { raster::smoothstep(aa_blur, 0.0, len - edge) };
-                            let col: Rgba =
-                                std::array::from_fn(|k| opacity_t * (fill[k] + (stroke[k] - fill[k]) * color_t));
-                            col.iter().any(|&v| v >= 0.5 / 255.0).then_some(col)
-                        };
-                        if let Some(col) = col {
+                        if let Some(col) = shade_at(ex * ex + ey2) {
                             target.blend(i, col);
                         }
                     }
@@ -471,7 +457,8 @@ pub(crate) fn gpu_circles(
         #[cfg(feature = "scene-capture")]
         false,
         |tf, to_world, tr, f, p| {
-            let CircleDisk { size, blur, edge, .. } = CircleDisk::new(p.radius, p.stroke_width, p.blur, dpr);
+            let disk = CircleDisk::new(p.radius, p.stroke_width, p.blur, dpr);
+            let (size, blur, edge) = (disk.size, disk.blur, disk.shader_edge());
             let fill = pack(p.fill);
             let stroke = pack(p.stroke);
             for pt in tf.points_in_tile(f.index) {
@@ -650,5 +637,21 @@ fn visit_circles(
         for (f, &p) in run.iter().zip(paints) {
             draw_feature(tf, to_world, tr, f, p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CircleDisk;
+
+    #[test]
+    fn circle_stroke_threshold_and_antialiasing_use_css_pixels() {
+        let disk = CircleDisk::new(3., 0.009, 0., 2.);
+        assert_eq!(disk.edge, None);
+        assert_eq!(disk.size, f64::from(3.009f32) * 2.);
+        assert_eq!(disk.blur, 0.5 / 3.009);
+        let disk = CircleDisk::new(3., 0.01, 0.4, 2.);
+        assert_eq!(disk.edge, Some(3. / 3.01));
+        assert_eq!(disk.blur, 0.4);
     }
 }
