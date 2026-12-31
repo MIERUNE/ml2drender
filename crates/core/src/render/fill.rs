@@ -432,9 +432,8 @@ impl GeometryBucket for FillBucket {
 }
 
 impl FillBucket {
-    #[cfg(test)]
     pub(super) fn cache_bytes(&self) -> usize {
-        use crate::cache_profile::bytes;
+        use crate::vec_bytes as bytes;
         bytes(&self.features)
             + bytes(&self.groups)
             + bytes(&self.polygons)

@@ -252,6 +252,16 @@ pub(crate) enum TileData {
     Dem(Rc<render::dem::SharedDem>),
 }
 
+impl TileData {
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Self::Vector(layers) => layers.iter().map(mvt::Layer::bytes).sum(),
+            Self::Raster(tex) => tex.bytes(),
+            Self::Dem(dem) => dem.bytes(),
+        }
+    }
+}
+
 /// All style layers that consume this source layer share the decoded tile,
 /// including when the camera crosses a zoom boundary.
 #[derive(Clone)]
@@ -1026,8 +1036,210 @@ pub(crate) fn stamp<K: Eq + std::hash::Hash>(last_used: &mut HashMap<K, u64>, id
     *t = (*t).max(clock);
 }
 
-// ponytail: a tile count, not bytes. Dense low-zoom tiles cost far more; bound by size if
-// memory becomes the constraint.
+/// Global byte budget for retained decoded tiles and derived layer buckets across all sources.
+/// Keeps peak memory comfortably under serverless Wasm limits while retaining active views.
+pub(crate) const MAX_CACHED_BYTES: usize = 48 * 1024 * 1024;
+
+/// One evictable tile or overzoom slice inside a [`Source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EvictEntry {
+    Data(TileId),
+    Slice(TileId, TileId),
+    GeoJson(TileId),
+}
+
+/// An eviction candidate sorted globally across all sources by `(clock, src_idx, entry)`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvictCandidate {
+    pub(crate) clock: u64,
+    pub(crate) src_idx: usize,
+    pub(crate) entry: EvictEntry,
+}
+
+fn buckets_bytes(buckets: &Rc<render::TileBuckets>) -> usize {
+    buckets.borrow().values().map(|b| render::cache_bytes(b.as_ref())).sum()
+}
+
+fn tile_cache_entry_bytes(tiled: &TileCache, id: TileId) -> usize {
+    let primary = tiled.tiles.get(&id).and_then(Option::as_ref).map_or(0, TileData::bytes);
+    let other = tiled.other_density.get(&id).and_then(Option::as_ref).map_or(0, TileData::bytes);
+    primary + other
+}
+
+impl Source {
+    /// Approximate heap bytes currently retained by this source's tile and bucket caches.
+    pub(crate) fn cached_bytes(&self) -> usize {
+        match &self.storage {
+            SourceStorage::Vector { tiled, vector, .. } => {
+                let tiles: usize = tiled
+                    .tiles
+                    .values()
+                    .chain(tiled.other_density.values())
+                    .filter_map(Option::as_ref)
+                    .map(TileData::bytes)
+                    .sum();
+                let buckets: usize = vector.buckets.borrow().values().map(buckets_bytes).sum();
+                tiles + buckets
+            }
+            SourceStorage::GeoJson { vector, .. } => vector.buckets.borrow().values().map(buckets_bytes).sum(),
+            SourceStorage::Raster { tiled } => tiled
+                .tiles
+                .values()
+                .chain(tiled.other_density.values())
+                .filter_map(Option::as_ref)
+                .map(TileData::bytes)
+                .sum(),
+            SourceStorage::RasterDem { tiled, dem_tiles, .. } => {
+                let tiles: usize = tiled
+                    .tiles
+                    .values()
+                    .chain(tiled.other_density.values())
+                    .filter_map(Option::as_ref)
+                    .map(TileData::bytes)
+                    .sum();
+                let slopes: usize = dem_tiles.borrow().values().map(|(_, dt)| dt.bytes()).sum();
+                tiles + slopes
+            }
+            SourceStorage::None => 0,
+        }
+    }
+
+    /// Append all entries older than `keep_since` that can be evicted to shed memory.
+    pub(crate) fn evictable_entries(&self, keep_since: u64, src_idx: usize, out: &mut Vec<EvictCandidate>) {
+        match &self.storage {
+            SourceStorage::Vector { tiled, slice_last_used, .. } => {
+                for (&id, &clock) in tiled.last_used.borrow().iter() {
+                    if clock < keep_since {
+                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::Data(id) });
+                    }
+                }
+                for (&(data, tile), &clock) in slice_last_used.borrow().iter() {
+                    if clock < keep_since {
+                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::Slice(data, tile) });
+                    }
+                }
+            }
+            SourceStorage::GeoJson { last_used, .. } => {
+                for (&id, &clock) in last_used.borrow().iter() {
+                    if clock < keep_since {
+                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::GeoJson(id) });
+                    }
+                }
+            }
+            SourceStorage::Raster { tiled } | SourceStorage::RasterDem { tiled, .. } => {
+                for (&id, &clock) in tiled.last_used.borrow().iter() {
+                    if clock < keep_since {
+                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::Data(id) });
+                    }
+                }
+            }
+            SourceStorage::None => {}
+        }
+    }
+
+    /// Evict a single entry chosen by global byte-budget LRU, returning approximate bytes freed.
+    pub(crate) fn evict_entry(&mut self, entry: EvictEntry) -> usize {
+        match (&mut self.storage, entry) {
+            (SourceStorage::Vector { tiled, vector, slice_last_used, .. }, EvictEntry::Data(id)) => {
+                if tiled.last_used.get_mut().remove(&id).is_none() {
+                    return 0;
+                }
+                let mut freed = tile_cache_entry_bytes(tiled, id);
+                tiled.tiles.remove(&id);
+                tiled.other_density.remove(&id);
+                tiled.stale_tiles.remove(&id);
+                slice_last_used.get_mut().retain(|(data, _), _| *data != id);
+                vector.vector_layers.get_mut().retain(|&(data, _, _), _| data != id);
+                vector.buckets.get_mut().retain(|&(data, _, _), buckets| {
+                    if data == id {
+                        freed += buckets_bytes(buckets);
+                        #[cfg(test)]
+                        cache_profile::record(|c| c.bucket_evictions += buckets.borrow().len());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += 1);
+                freed
+            }
+            (SourceStorage::Vector { vector, slice_last_used, .. }, EvictEntry::Slice(data, tile)) => {
+                if slice_last_used.get_mut().remove(&(data, tile)).is_none() {
+                    return 0;
+                }
+                let mut freed = 0;
+                vector.vector_layers.get_mut().retain(|&(d, t, _), _| !(d == data && t == tile));
+                vector.buckets.get_mut().retain(|&(d, t, _), buckets| {
+                    if d == data && t == tile {
+                        freed += buckets_bytes(buckets);
+                        #[cfg(test)]
+                        cache_profile::record(|c| c.bucket_evictions += buckets.borrow().len());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                freed
+            }
+            (SourceStorage::GeoJson { last_used, vector, geojson_tile_rows }, EvictEntry::GeoJson(id)) => {
+                if last_used.get_mut().remove(&id).is_none() {
+                    return 0;
+                }
+                let mut freed = 0;
+                vector.vector_layers.get_mut().retain(|&(data, _, _), _| data != id);
+                geojson_tile_rows.get_mut().retain(|tile, _| *tile != id);
+                vector.buckets.get_mut().retain(|&(data, _, _), buckets| {
+                    if data == id {
+                        freed += buckets_bytes(buckets);
+                        #[cfg(test)]
+                        cache_profile::record(|c| c.bucket_evictions += buckets.borrow().len());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += 1);
+                freed
+            }
+            (SourceStorage::Raster { tiled }, EvictEntry::Data(id)) => {
+                if tiled.last_used.get_mut().remove(&id).is_none() {
+                    return 0;
+                }
+                let freed = tile_cache_entry_bytes(tiled, id);
+                tiled.tiles.remove(&id);
+                tiled.other_density.remove(&id);
+                tiled.stale_tiles.remove(&id);
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += 1);
+                freed
+            }
+            (SourceStorage::RasterDem { tiled, dem_tiles, .. }, EvictEntry::Data(id)) => {
+                if tiled.last_used.get_mut().remove(&id).is_none() {
+                    return 0;
+                }
+                let mut freed = tile_cache_entry_bytes(tiled, id);
+                tiled.tiles.remove(&id);
+                tiled.other_density.remove(&id);
+                tiled.stale_tiles.remove(&id);
+                dem_tiles.get_mut().retain(|_, ((data, neighbors, _, _), dt)| {
+                    if *data == id || neighbors.iter().flatten().any(|&n| n == id) {
+                        freed += dt.bytes();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += 1);
+                freed
+            }
+            _ => 0,
+        }
+    }
+}
+
 pub(crate) const MAX_CACHED_TILES: usize = 8;
 
 pub(crate) fn evict_old<K: Copy + Ord + std::hash::Hash>(
@@ -1159,5 +1371,48 @@ mod tests {
             "coordinates": [[0, 1], [1, 1], [1, 0], [0, 0]]
         }));
         assert!(image.tiled().is_none() && image.vector_cache().is_none() && image.last_used().is_none());
+    }
+
+    #[test]
+    fn byte_budget_evicts_oldest_tiles_across_sources_while_protecting_active_clock() {
+        let style = json!({
+            "version": 8,
+            "sources": {
+                "r1": {"type": "raster", "tiles": ["https://example.test/r1/{z}/{x}/{y}.png"]},
+                "r2": {"type": "raster", "tiles": ["https://example.test/r2/{z}/{x}/{y}.png"]}
+            },
+            "layers": []
+        })
+        .to_string();
+        let mut r = crate::Renderer::new(&style, crate::View::tile(0, 0, 0, 256)).unwrap();
+        let big_tex =
+            || Rc::new(crate::image::Texture::from_premultiplied(64, 64, vec![[255, 0, 0, 255]; 64 * 64], false));
+        // Insert 4 tiles total (well under MAX_CACHED_TILES=8 per source), 16 KiB each = 64 KiB.
+        let ids = [
+            ("r1", TileId { z: 2, x: 0, y: 0 }, 1u64),
+            ("r2", TileId { z: 2, x: 1, y: 0 }, 2u64),
+            ("r1", TileId { z: 2, x: 2, y: 0 }, 3u64),
+            ("r2", TileId { z: 2, x: 3, y: 0 }, 5u64), // active (>= keep_since = 5)
+        ];
+        for (name, id, clock) in ids {
+            let tiled = r.sources.get_mut(name).unwrap().tiled_mut().unwrap();
+            tiled.tiles.insert(id, Some(TileData::Raster(big_tex())));
+            tiled.last_used.get_mut().insert(id, clock);
+        }
+        assert_eq!(r.sources.values().map(Source::cached_bytes).sum::<usize>(), 4 * 16 * 1024);
+
+        // Budget of 32 KiB should evict clock 1 (r1) and clock 2 (r2), keeping clock 3 (r1) and 5 (r2).
+        r.evict_over_budget(5, 32 * 1024);
+        assert_eq!(r.sources.values().map(Source::cached_bytes).sum::<usize>(), 2 * 16 * 1024);
+        assert!(!r.sources["r1"].tiled().unwrap().tiles.contains_key(&ids[0].1));
+        assert!(!r.sources["r2"].tiled().unwrap().tiles.contains_key(&ids[1].1));
+        assert!(r.sources["r1"].tiled().unwrap().tiles.contains_key(&ids[2].1));
+        assert!(r.sources["r2"].tiled().unwrap().tiles.contains_key(&ids[3].1));
+
+        // Even with a 0-byte budget, tiles at or newer than keep_since=5 are never evicted.
+        r.evict_over_budget(5, 0);
+        assert!(!r.sources["r1"].tiled().unwrap().tiles.contains_key(&ids[2].1));
+        assert!(r.sources["r2"].tiled().unwrap().tiles.contains_key(&ids[3].1));
+        assert_eq!(r.sources.values().map(Source::cached_bytes).sum::<usize>(), 16 * 1024);
     }
 }

@@ -228,9 +228,8 @@ impl super::GeometryBucket for LineBucket {
     }
 }
 
-#[cfg(test)]
 pub(super) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
-    use crate::cache_profile::bytes;
+    use crate::vec_bytes as bytes;
     let b = bucket.downcast_ref::<LineBucket>().expect("unsupported replay bucket");
     bytes(&b.features)
         + match &*b.geom.borrow() {

@@ -48,6 +48,12 @@ const HIDDEN = 'vec4f(0, 0, 0, 1)';
 export const fillPattern = (view: string) => `${view}
 @group(1) @binding(2) var<storage, read> imageClasses: array<u32>;
 @group(1) @binding(3) var<storage, read> images: array<vec4f>;
+fn pickImage(slot: u32) -> u32 {
+  let m = (view.modes >> 2u) & 3u;
+  if (m == 1u) { return 0u; }
+  if (m == 2u) { return slot; }
+  return imageClasses[slot];
+}
 ${ground(2)}
 struct Out {
   @builtin(position) position: vec4f,
@@ -57,9 +63,9 @@ struct Out {
 }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) flags: u32) -> Out {
   let slot = flags & 0x3fffffff;
-  let image = images[imageClasses[slot]];
+  let image = images[pickImage(slot)];
   if (image.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec2f()); }
-  return Out(vec4f(place(p), 0, 1), image, colors[classes[slot]], repeats(image, p));
+  return Out(vec4f(place(p), 0, 1), image, colors[pick0(slot)], repeats(image, p));
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   let dx = dpdx(in.v);
@@ -72,6 +78,12 @@ struct Out {
 export const outlinePattern = (edges: string) => `${edges}
 @group(1) @binding(3) var<storage, read> imageClasses: array<u32>;
 @group(1) @binding(4) var<storage, read> images: array<vec4f>;
+fn pickImage(slot: u32) -> u32 {
+  let m = (view.modes >> 2u) & 3u;
+  if (m == 1u) { return 0u; }
+  if (m == 2u) { return slot; }
+  return imageClasses[slot];
+}
 ${ground(2)}
 struct Out {
   @builtin(position) position: vec4f,
@@ -83,10 +95,10 @@ struct Out {
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
   let edge = edgeOf(i);
   let slot = edge.slot & 0x3fffffff;
-  let image = images[imageClasses[slot]];
+  let image = images[pickImage(slot)];
   if (!edge.shows || image.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec4f()); }
   let v = vec4f(repeats(image, corner(i / 6)), repeats(image, corner(i / 6 + 1)));
-  return Out(edge.position, colors[classes[slot]], edge.ends, image, v);
+  return Out(edge.position, colors[pick0(slot)], edge.ends, image, v);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -125,6 +137,18 @@ export const strip = (view: string, kind: 'dash' | 'linePattern' | 'gradient') =
 /** The width at the integer zoom, and the dashes. */
 @group(1) @binding(4) var<storage, read> widthClasses: array<u32>;
 @group(1) @binding(5) var<storage, read> widths: array<vec4f>;
+fn pickStroke(slot: u32) -> u32 {
+  let m = (view.modes >> 2u) & 3u;
+  if (m == 1u) { return 0u; }
+  if (m == 2u) { return slot; }
+  return strokeClasses[slot];
+}
+fn pickWidth(slot: u32) -> u32 {
+  let m = (view.modes >> 4u) & 3u;
+  if (m == 1u) { return 0u; }
+  if (m == 2u) { return slot; }
+  return widthClasses[slot];
+}
 ${ink(2)}
 struct Out {
   @builtin(position) position: vec4f,
@@ -140,13 +164,13 @@ struct Out {
     ${kind === 'gradient' ? '@location(4) progress: f32, @location(5) row: u32, @location(6) flags: u32' : '@location(4) flags: u32'}) -> Out {
   ${kind === 'gradient' ? '' : 'let progress = 0.0; let row = 0u;'}
   let slot = flags & 0x3fffffff;
-  let color = colors[classes[slot]];
+  let color = colors[pick0(slot)];
   ${kind === 'linePattern' ? `if (color.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }` : ''}
   let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
-  let stroke = strokes[strokeClasses[slot]];
+  let stroke = strokes[pickStroke(slot)];
   let extrude = vec4f(bytes) / 63;
   let shift = stroke.w * side.y * extrude.zw + stroke.x * extrude.xy;
-  let own = widths[widthClasses[slot]];
+  let own = widths[pickWidth(slot)];
   // A line that grows from nothing uses its current width.
   var width = own.x;
   if (width <= 0) { width = select(2 * stroke.x - 1 / view.ratio, stroke.x - stroke.y, stroke.y > 0); }

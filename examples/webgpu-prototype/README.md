@@ -130,7 +130,6 @@ Pitch and terrain require a Mercator viewport. The same Wasm instance can also r
 
 The core retains the last mesh of each visible building layer in a Mercator viewport. It checks footprint revisions and evaluated style values each frame. A new zoom, pixel ratio, footprint or baked surface value invalidates the mesh. When only the elevation grid changes, the core resamples the foundations and reuses parts of the mesh as described below. Changing the height of one building can still rebuild its whole layer. Each query index shares the immutable vertex buffer and keeps the camera of its own frame. It projects bounding boxes up front and clips the triangles of candidate buildings at query time. This can retain offscreen triangles until the last frame using them is released.
 
-
 A pan can reuse a flat-roof layer when the contributing tiles and other mesh inputs stay the same. The core uses the midpoint of the tile bounds as the horizontal origin and stores heights in meters. The shader and picking code apply the new origin offset and the height scale at the current latitude. A fresh frame uses the same origin as a panned frame. Rounding can differ at edges compared with the earlier camera-relative representation.
 
 The camera-relative path still handles terrain, cast shadows, ground AO, sloped roofs, rounded footprints and orthographic tiles. The core also uses that path when the tile bounds span more than 16,384 device pixels on either axis or their midpoint is farther than that from the camera center. This limits precision loss in the shader. A change in contributing tiles can rebuild the entire layer.
@@ -142,6 +141,8 @@ Run `node --test --test-name-pattern='panning flat buildings|terrain block|terra
 ### Cost of camera and scene changes
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
+
+The following pitch, terrain and shadow comparisons use the individual builds named below. They predate the integration of wall instances, pan reuse and 16-bit terrain indices. Run the same script with the current wall update build as the baseline to measure the combined effect.
 
 #### Isolating pitch changes
 
