@@ -9,6 +9,8 @@ use super::line::LineBucket;
 use super::raster::Mask;
 use super::rounded;
 use super::{Ctx, EXTENT};
+#[cfg(feature = "gpu-prototype")]
+use super::{circle::gpu::CircleBucket, heatmap::gpu::HeatmapBucket};
 use crate::expression::{self as ex, CanonicalTileId, Value};
 use crate::hash::HashMap;
 use crate::mvt::{self, GeomType};
@@ -664,7 +666,11 @@ impl TileFeatures<'_> {
 /// Keep a bucket whose tile had only `features` replaced, if its next use can read them again.
 pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> bool {
     #[cfg(feature = "gpu-prototype")]
-    if let Some(bucket) = bucket.downcast_ref::<super::circle::gpu::CircleBucket>() {
+    if let Some(bucket) = bucket.downcast_ref::<CircleBucket>() {
+        return bucket.edits.mark_stale(features);
+    }
+    #[cfg(feature = "gpu-prototype")]
+    if let Some(bucket) = bucket.downcast_ref::<HeatmapBucket>() {
         return bucket.edits.mark_stale(features);
     }
     if let Some(bucket) = bucket.downcast_ref::<FillBucket>() {
@@ -679,7 +685,11 @@ pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> boo
 pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
     use crate::vec_bytes as bytes;
     #[cfg(feature = "gpu-prototype")]
-    if let Some(b) = bucket.downcast_ref::<super::circle::gpu::CircleBucket>() {
+    if let Some(b) = bucket.downcast_ref::<CircleBucket>() {
+        return b.cache_bytes();
+    }
+    #[cfg(feature = "gpu-prototype")]
+    if let Some(b) = bucket.downcast_ref::<HeatmapBucket>() {
         return b.cache_bytes();
     }
     if let Some(b) = bucket.downcast_ref::<FillBucket>() {

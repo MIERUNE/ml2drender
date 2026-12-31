@@ -300,7 +300,7 @@ impl Renderer {
                     scene,
                 );
             }
-            LayerType::Circle => render::draw_circle(
+            LayerType::Circle => render::circle::draw(
                 target,
                 layer,
                 ctx,

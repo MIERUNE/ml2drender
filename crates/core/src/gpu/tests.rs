@@ -1673,6 +1673,26 @@ fn circles_send_what_changed() {
 }
 
 #[test]
+fn circle_stroke_channel_survives_until_the_transition_ends() {
+    let mut layer = circle();
+    layer["paint"]["circle-stroke-width"] = json!(2);
+    layer["paint"]["circle-stroke-color"] = json!("#f00");
+    let mut scene = Scene::with(vec![layer]);
+    let at = |scene: &mut Scene, now: f64| {
+        scene.gpu.apply(&scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap());
+        let draws = scene.gpu.scene();
+        let (_, shades) = &draws[0].2[0];
+        // RGBA8 fill, four disk parameters, then the optional RGBA8 stroke.
+        shades[4 + 16..].to_vec()
+    };
+    assert_eq!(at(&mut scene, 0.), [255, 0, 0, 255]);
+    scene.r.set_paint_property("dots", "circle-stroke-width", J::Null).unwrap();
+    at(&mut scene, 1000.);
+    assert_eq!(at(&mut scene, 1100.), [255, 0, 0, 255]);
+    assert!(at(&mut scene, 1400.).is_empty());
+}
+
+#[test]
 fn a_heatmap_sends_what_changed() {
     let mut scene = dots(heatmap());
     assert_eq!(scene.show(), 0);

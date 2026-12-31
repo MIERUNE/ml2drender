@@ -10,6 +10,7 @@ use crate::{
     query::{LayerIndex, deferred},
     render::{
         self,
+        circle::gpu::CircleRow,
         gpu::{
             Classes, Geometry, HeldShades, HeldTile, Outline, PaintInputs, Repeat, Replaced, Rule, Shade, Shades,
             Shared, TileShapes,
@@ -85,8 +86,8 @@ pub(crate) struct Meshes {
     /// By layer and tile, and whether they are text.
     /// Those of a tile that fade out are apart from the others, so a key also counts.
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
-    /// By layer, those that `needs_pixels`: `(mesh_id, capacity_rows, rows)`.
-    circles: HashMap<usize, (u32, usize, Vec<[u32; 7]>)>,
+    /// By layer, circles sorted across tiles: `(mesh_id, capacity_rows, rows)`.
+    circles: HashMap<usize, (u32, usize, Vec<CircleRow>)>,
     /// And whether they darken the ground.
     buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
@@ -100,7 +101,7 @@ pub(crate) struct Meshes {
 
 enum Part {
     Grid(camera::GridView),
-    Circles(Vec<[u32; 7]>),
+    Circles(Vec<CircleRow>),
     /// How the view shows them, unless they are already in pixels.
     Buildings(Surface, Option<camera::Tilt>, Option<Ground>),
     Background([f32; 4]),
@@ -775,11 +776,16 @@ impl Renderer {
                         let shapes = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                             let shapes = match layer.layer_type() {
                                 LayerType::Fill => render::gpu_fills(layer, &ctx, tiles, clip, &shared, held)?,
-                                LayerType::Circle if render::needs_pixels(layer, &ctx, tiles) => {
-                                    in_pixels = render::gpu_circles(layer, &ctx, tiles, clip, index.as_deref_mut());
-                                    return Ok(Vec::new());
+                                LayerType::Circle => {
+                                    use render::circle::gpu::{Prepared, prepare};
+                                    match prepare(layer, &ctx, tiles, clip, &shared, held, index.as_deref_mut())? {
+                                        Prepared::Tiles(shapes) => shapes,
+                                        Prepared::Pixels(rows) => {
+                                            in_pixels = rows;
+                                            return Ok(Vec::new());
+                                        }
+                                    }
                                 }
-                                LayerType::Circle => render::gpu_points(layer, &ctx, tiles, clip, &shared, held)?,
                                 _ => {
                                     let max_zooms = (max_zoom, self.max_zoom);
                                     render::gpu_lines(layer, &ctx, tiles, clip, &shared, held, max_zooms)?
