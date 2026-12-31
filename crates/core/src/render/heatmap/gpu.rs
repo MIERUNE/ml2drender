@@ -3,47 +3,68 @@ use super::*;
 use crate::Error;
 use crate::render::{
     bucket::BucketFeature,
-    changes::ChangeLog,
-    circle::gpu::CircleBucket,
-    gpu::{HeldTile, Mesh, Shapes, Shared, TileShapes, tile_shapes},
+    changes::Revision,
+    gpu::{HeldTile, Shared, TileShapes, tile_shapes},
+    point_bucket::{PointBucket, PointLayer, Points},
 };
 use crate::tile::RenderTile;
 use std::rc::Rc;
 
-/// The points of a tile, each with a kernel instead of a circle.
-struct Kernels(Rc<CircleBucket>);
-
-impl Shapes for Kernels {
+impl PointLayer for geometry::Mode {
     const KIND: &'static str = "kernel";
     const LAYER: &'static str = "heatmap";
-    const STRIDE: usize = CircleBucket::STRIDE;
-    const CLEARS: bool = true;
-    const INDEXED: bool = false;
-    const CLIPPED: bool = false;
-    type Scratch = ();
 
-    fn slots(&self) -> usize {
-        self.0.slots()
+    /// The others become segments or strips instead.
+    fn draws(&self, feature: &BucketFeature) -> bool {
+        !self.extended(feature.ty)
     }
+}
 
-    fn feature(&self, slot: usize) -> &BucketFeature {
-        self.0.feature(slot)
-    }
+/// Offsets in the fixed part of the buffer. Features near the viewport
+/// boundary need clipping again on a pan, even if they emitted nothing before.
+#[derive(Clone, Copy)]
+struct Edge {
+    tile: usize,
+    feature: usize,
+    before: usize,
+}
 
-    fn log(&self) -> &ChangeLog<usize> {
-        self.0.log()
-    }
+#[derive(PartialEq)]
+struct Inputs {
+    mode: geometry::Mode,
+    zoom: f64,
+    bearing: f64,
+    ratio: f64,
+    size: [f64; 2],
+    tiles: Vec<(RenderTile, Revision, f32, f32)>,
+}
 
-    fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, scratch: &mut ()) {
-        self.0.add(slot, base, mesh, scratch);
-    }
+pub(crate) struct SpanCache {
+    inputs: Inputs,
+    center: [f64; 2],
+    edges: Vec<Edge>,
+    fixed: usize,
+}
+
+const RAMP: usize = 1 + 256 * 4;
+
+fn append(numbers: &mut Vec<[u32; 1]>, k: geometry::Kernel, shift: [f32; 2]) {
+    let [x, y] = k.center;
+    let [c, s] = k.axis;
+    let [a, b] = k.half;
+    let row = [x - shift[0], y - shift[1], c, s, a, b, k.sigma, k.weight];
+    numbers.extend(row.map(|x| [x.to_bits()]));
 }
 
 /// How a heatmap turns the density of its kernels into colors.
 pub(crate) struct Heat {
     pub(crate) intensity: f32,
-    /// The opacity, and the premultiplied colors of 256 densities.
-    pub(crate) numbers: Vec<f32>,
+    /// Opacity, 256 premultiplied colors, then eight floats per segment or strip.
+    pub(crate) numbers: Vec<[u32; 1]>,
+    pub(crate) spans: usize,
+    pub(crate) shift: [f32; 2],
+    pub(crate) pieces: Vec<[usize; 2]>,
+    pub(crate) cache: Option<SpanCache>,
 }
 
 /// The kernels of `layer` and how they differ from what is `held`. `None` if nothing shows.
@@ -54,19 +75,133 @@ pub(crate) fn gpu_heatmap<'a>(
     clip: [usize; 4],
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
+    previous: Option<(&SpanCache, &[[u32; 1]])>,
 ) -> Result<Option<(Vec<TileShapes>, Heat)>, Error> {
     let number = |key| num(&ctx.paint(layer, key, None, &crate::render::dummy_tile())) as f32;
     let opacity = number(Paint::HeatmapOpacity);
     if opacity == 0. || clip[2] < 4 || clip[3] < 4 {
         return Ok(None);
     }
-    let shapes = tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
-        CircleBucket::with_points(layer, ctx, tf).map(|bucket| Rc::new(Kernels(bucket)))
-    })?;
+    let intensity = number(Paint::HeatmapIntensity);
+    let mode = geometry::Mode::of(layer, ctx);
     let ramp = color_ramp(layer, ctx);
-    if shapes.is_empty() && ramp[0] == [0.; 4] {
+    let mut numbers: Vec<_> =
+        std::iter::once(opacity).chain(ramp.into_iter().flatten()).map(|v| [v.to_bits()]).collect();
+    let t = ctx.transform;
+    let cacheable = mode != geometry::Mode::Point
+        && t.warp().is_none()
+        && [Paint::HeatmapWeight, Paint::HeatmapRadius]
+            .into_iter()
+            .all(|key| layer.paint(key).is_feature_constant() && !ctx.has_paint_transition_key(layer.index, key));
+    let mut inputs = Inputs {
+        mode,
+        zoom: t.zoom,
+        bearing: t.bearing_rad,
+        ratio: t.pixel_ratio,
+        size: [t.width, t.height],
+        tiles: Vec::new(),
+    };
+    let mut buckets = Vec::new();
+    let shapes = tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
+        let bucket = PointBucket::of(layer, ctx, tf, None);
+        if mode == geometry::Mode::Point {
+            return (!bucket.is_empty()).then(|| Rc::new(Points(bucket, mode)));
+        }
+        // A segment can cross the tile without a single vertex inside it.
+        if cacheable {
+            let paint = |key| num(&ctx.paint(layer, key, None, &tf.tile)) as f32;
+            inputs.tiles.push((
+                tf.tile,
+                bucket.edits.log.now(),
+                paint(Paint::HeatmapRadius),
+                paint(Paint::HeatmapWeight) * intensity,
+            ));
+        }
+        let points =
+            bucket.features().iter().any(|f| !mode.extended(f.ty) && tf.points_in_tile(f.index).next().is_some());
+        buckets.push(bucket.clone());
+        points.then(|| Rc::new(Points(bucket, mode)))
+    })?;
+
+    let mut center = t.center;
+    let mut shift = [0.; 2];
+    let mut edges = Vec::new();
+    let reuse = previous.filter(|(old, _)| cacheable && old.inputs == inputs).and_then(|(old, words)| {
+        let [x, y] = t.world_to_screen(old.center);
+        let delta = [x - t.width * 0.5 * t.pixel_ratio, y - t.height * 0.5 * t.pixel_ratio];
+        delta.iter().all(|v| v.abs() <= geometry::PAN).then_some((old, words, delta))
+    });
+    // Keep the interior at fixed offsets. An edge entering or leaving the
+    // viewport would otherwise shift and re-upload the rest of the buffer.
+    if let Some((old, words, delta)) = reuse {
+        center = old.center;
+        shift = delta.map(|v| v as f32);
+        numbers.reserve(words.len() - RAMP);
+        numbers.extend_from_slice(&words[RAMP..RAMP + old.fixed * 8]);
+        edges.clone_from(&old.edges);
+    } else {
+        for (tile, (tf, bucket)) in tiles.iter().zip(buckets).enumerate() {
+            for f in bucket.features() {
+                if !mode.extended(f.ty) {
+                    continue;
+                }
+                let start = numbers.len();
+                let emit = |k| append(&mut numbers, k, shift);
+                if cacheable {
+                    let (_, _, radius, weight) = inputs.tiles[tile];
+                    if geometry::visit::<true>(ctx, tf, f.index, mode, radius, weight, emit) {
+                        edges.push(Edge { tile, feature: f.index, before: (start - RAMP) / 8 });
+                    }
+                } else {
+                    let paint = |key| num(&ctx.paint(layer, key, Some(f), &tf.tile)) as f32;
+                    geometry::visit::<false>(
+                        ctx,
+                        tf,
+                        f.index,
+                        mode,
+                        paint(Paint::HeatmapRadius),
+                        paint(Paint::HeatmapWeight) * intensity,
+                        emit,
+                    );
+                }
+            }
+        }
+    }
+    // Interleave the two ranges in original order. R16Float addition is
+    // sensitive to order where the kernels of several features overlap.
+    let fixed = (numbers.len() - RAMP) / 8;
+    let mut pieces = Vec::<[usize; 2]>::new();
+    let mut draw = |start, end| {
+        if start == end {
+            return;
+        }
+        if let Some([base, count]) = pieces.last_mut()
+            && *base + *count == start
+        {
+            *count += end - start;
+        } else {
+            pieces.push([start, end - start]);
+        }
+    };
+    let mut cursor = 0;
+    for edge in &edges {
+        let start = (numbers.len() - RAMP) / 8;
+        let (_, _, radius, weight) = inputs.tiles[edge.tile];
+        geometry::visit::<false>(ctx, &tiles[edge.tile], edge.feature, mode, radius, weight, |k| {
+            append(&mut numbers, k, shift)
+        });
+        let end = (numbers.len() - RAMP) / 8;
+        if start != end {
+            draw(cursor, edge.before);
+            draw(start, end);
+            cursor = edge.before;
+        }
+    }
+    draw(cursor, fixed);
+    let spans = (numbers.len() - RAMP) / 8;
+    if spans == 0 && shapes.is_empty() && ramp[0] == [0.; 4] {
         return Ok(None);
     }
-    let numbers = std::iter::once(opacity).chain(ramp.into_iter().flatten()).collect();
-    Ok(Some((shapes, Heat { intensity: number(Paint::HeatmapIntensity), numbers })))
+    let cache = cacheable.then_some(SpanCache { inputs, center, edges, fixed });
+    Ok(Some((shapes, Heat { intensity, numbers, spans, shift, pieces, cache })))
 }

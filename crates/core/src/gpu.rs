@@ -11,11 +11,12 @@ use crate::{
     query::{LayerIndex, deferred},
     render::{
         self,
+        circle::gpu::CircleRow,
         gpu::{
             Classes, Geometry, HeldShades, HeldTile, Outline, PaintInputs, Repeat, Replaced, Rule, Shade, Shades,
             Shared, TileShapes,
         },
-        heatmap::gpu::{Heat, gpu_heatmap},
+        heatmap::gpu::{Heat, SpanCache, gpu_heatmap},
         raster::LayerBlend,
         raster_layer::gpu::{Picture, Pixels},
     },
@@ -95,8 +96,8 @@ pub(crate) struct Meshes {
     /// By layer and tile, and whether they are text.
     /// Those of a tile that fade out are apart from the others, so a key also counts.
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
-    /// By layer, those that `needs_pixels`: `(mesh_id, capacity_rows, rows)`.
-    circles: HashMap<usize, (u32, usize, Vec<[u32; 7]>)>,
+    /// By layer, circles sorted across tiles: `(mesh_id, capacity_rows, rows)`.
+    circles: HashMap<usize, (u32, usize, Vec<CircleRow>)>,
     /// And whether they darken the ground.
     buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
@@ -104,6 +105,7 @@ pub(crate) struct Meshes {
     /// By layer, the triangles of rasters, and the numbers of their paint.
     pictures: HashMap<usize, (u32, usize, Vec<[u32; 5]>)>,
     numbers: HashMap<usize, (u32, usize, Vec<[u32; 1]>)>,
+    heatmaps: HashMap<usize, SpanCache>,
     images: Vec<Image>,
     /// The hits of the last frame, by `Layer::index`.
     hits: HashMap<usize, LayerHits>,
@@ -111,7 +113,7 @@ pub(crate) struct Meshes {
 
 enum Part {
     Grid(camera::GridView),
-    Circles(Vec<[u32; 7]>),
+    Circles(Vec<CircleRow>),
     /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
     Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3]),
     Background([f32; 4]),
@@ -123,7 +125,7 @@ enum Part {
     /// The pipeline, and the cover and the number of the tiles that do not own all of their pixels.
     Pictures(&'static str, Vec<(Option<[usize; 2]>, Picture)>, Vec<f32>),
     /// Follows the kernels of its tiles.
-    Heatmap(Vec<f32>),
+    Heatmap(Heat),
 }
 
 /// A texture that the executor holds.
@@ -845,25 +847,34 @@ impl Renderer {
                         shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
                         if *layer.layer_type() == LayerType::Heatmap {
                             let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                                gpu_heatmap(layer, &ctx, tiles, clip, &shared, held)
+                                let previous = meshes
+                                    .heatmaps
+                                    .get(&layer.index)
+                                    .zip(meshes.numbers.get(&layer.index).map(|(_, _, words)| words.as_slice()));
+                                gpu_heatmap(layer, &ctx, tiles, clip, &shared, held, previous)
                             })?;
-                            let Some((mut shapes, Heat { intensity, numbers })) = heat else { return Ok(()) };
-                            shapes.iter_mut().for_each(|s| s.intensity = Some(intensity));
+                            let Some((mut shapes, heat)) = heat else { return Ok(()) };
+                            shapes.iter_mut().for_each(|s| s.intensity = Some(heat.intensity));
                             tiles.extend(
                                 shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(None, s.into()))),
                             );
-                            tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(numbers)));
+                            tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(heat)));
                             return Ok(());
                         }
                         let mut in_pixels = Vec::new();
                         let shapes = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                             let shapes = match layer.layer_type() {
                                 LayerType::Fill => render::gpu_fills(layer, &ctx, tiles, clip, &shared, held)?,
-                                LayerType::Circle if render::needs_pixels(layer, &ctx, tiles) => {
-                                    in_pixels = render::gpu_circles(layer, &ctx, tiles, clip, index.as_deref_mut());
-                                    return Ok(Vec::new());
+                                LayerType::Circle => {
+                                    use render::circle::gpu::{Prepared, prepare};
+                                    match prepare(layer, &ctx, tiles, clip, &shared, held, index.as_deref_mut())? {
+                                        Prepared::Tiles(shapes) => shapes,
+                                        Prepared::Pixels(rows) => {
+                                            in_pixels = rows;
+                                            return Ok(Vec::new());
+                                        }
+                                    }
                                 }
-                                LayerType::Circle => render::gpu_points(layer, &ctx, tiles, clip, &shared, held)?,
                                 LayerType::Line => {
                                     let max_zooms = (src.line_maxzoom().unwrap_or(22), self.max_zoom);
                                     render::gpu_lines(layer, &ctx, tiles, clip, &shared, held, max_zooms)?
@@ -981,6 +992,7 @@ impl Renderer {
         let mut old_buildings = std::mem::take(&mut meshes.buildings);
         let mut old_circles = std::mem::take(&mut meshes.circles);
         let mut old_pictures = std::mem::take(&mut meshes.pictures);
+        meshes.heatmaps.clear();
         let mut old_numbers = std::mem::take(&mut meshes.numbers);
         let mut images = std::mem::take(&mut meshes.images);
         images.iter_mut().for_each(|image| image.used = false);
@@ -1045,12 +1057,14 @@ impl Renderer {
                     }
                     continue;
                 }
-                Part::Heatmap(numbers) => {
-                    let numbers: Vec<_> = numbers.into_iter().map(|v| [v.to_bits()]).collect();
+                Part::Heatmap(Heat { numbers, spans, shift, pieces, cache, .. }) => {
+                    if let Some(cache) = cache {
+                        meshes.heatmaps.insert(key.0, cache);
+                    }
                     let old = old_numbers.remove(&key.0);
                     let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
                     draws.push(
-                        json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[]}),
+                        json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift}),
                     );
                     meshes.numbers.insert(key.0, (id, cap, numbers));
                     continue;
