@@ -58,3 +58,37 @@ The baseline below is `4efbb88b` with style reuse. Build both revisions as above
 Building the hierarchy during mesh creation costs work up front. In a separate trial, delaying that work until the first point query took 1.21 ms for the first query on 10,000 rectangles. The committed version builds it once with the mesh. The per-point results vary by scene, with a small increase for Berlin. With queries disabled, the pan medians were 0.054 → 0.052 ms in Berlin and 0.017 → 0.017 ms for the rectangles. No building index is allocated in that mode.
 
 The extended replay matched both command bytes and sampled IDs. The browser pan test again matched all eight frames. The native tests `building_tree_preserves_depth_ties_box_order_and_detached_frames` and `north_up_building_bounds_match_all_eight_corners` cover ordering, filters, offscreen buildings returning to view, edits, detached frames and projection bounds.
+
+## Memory retained by displayed frames
+
+With queries enabled, the renderer keeps one set of building bounds and feature records per retained mesh. Each displayed frame adds its camera and references to the same buffers. With no outstanding frame, the renderer still owns the index, so the idle cost increases. With one or more displayed frames, sharing saved memory in both scenes.
+
+The table reports live Rust heap requests in MiB (2²⁰ bytes) above a fresh Wasm instance. Each cell compares `main` at `32fec2b8` with `d0871867`, which includes style and index reuse on the same base. Two separate runs produced identical byte counts.
+
+| Scene | Queries disabled | Enabled, no frame held | Latest frame | Latest two | Latest eight |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Berlin buildings | 3.47 → 3.35 | 3.47 → 3.86 | 4.27 → 3.86 | 5.06 → 3.87 | 9.81 → 3.87 |
+| 10,000 rectangles | 13.52 → 12.95 | 13.52 → 14.99 | 18.53 → 14.99 | 23.54 → 14.99 | 53.61 → 15.00 |
+
+To isolate the index change, the same replay also compared `4efbb88b` with `525780f8`. For the dense scene, one frame went from 19.78 to 16.25 MiB and eight went from 54.86 to 16.25 MiB. The corresponding Berlin values were 5.10 to 4.70 MiB and 10.65 to 4.71 MiB. Holding old frames across edits that replace meshes can keep multiple versions alive. This replay measures pans with unchanged features.
+
+Each scene and query mode starts in a fresh Wasm instance. After warming positions 0 through 10, the script holds detached indexes for positions 0 through 7, then releases the oldest first. This keeps the last camera, resident tiles and handle table capacity fixed. The counts include the renderer, tiles, mesh buffers and live indexes. They exclude the command packet, allocator overhead, JavaScript objects, Wasm page capacity and GPU memory. They measure retained bytes, not transient peaks.
+
+Use the repository's [counting allocator](../../scripts/source-heap.rs) in disposable source copies. Run from the renderer root with the same fixtures as above. For the index-only comparison, substitute the two earlier revisions in the loop and the Node arguments.
+
+```sh
+set -eu
+out=$(mktemp -d)
+for rev in 32fec2b8 d0871867; do
+  mkdir "$out/$rev"
+  git archive "$rev" .cargo/config.toml Cargo.toml Cargo.lock rust-toolchain.toml crates | tar -x -C "$out/$rev"
+  cp scripts/source-heap.rs "$out/$rev/crates/wasm/src/counter.rs"
+  (
+    cd "$out/$rev"
+    printf '\nmod counter;\n' >> crates/wasm/src/lib.rs
+    CARGO_PROFILE_WASM_LTO=off CARGO_PROFILE_WASM_CODEGEN_UNITS=16 cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --features gpu-prototype --profile wasm
+    cp target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm "$out/$rev.wasm"
+  )
+done
+node docs/measurements/building-styles.mjs "$out/32fec2b8.wasm" "$out/d0871867.wasm"
+```

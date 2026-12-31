@@ -18,7 +18,10 @@ async function load(path) {
   assert(w.init_memory_limit(limit));
   return w;
 }
-const builds = await Promise.all([before, after].map(load));
+const paths = [before, after];
+const builds = await Promise.all(paths.map(load));
+const counted = typeof builds[0].live_bytes === 'function';
+assert.equal(counted, typeof builds[1].live_bytes === 'function', 'Use two builds with the same instrumentation');
 const lngLat = (x, y) => [360 * x / 16384 - 180, Math.atan(Math.sinh(Math.PI * (1 - 2 * y / 16384))) * 180 / Math.PI];
 const resources = new Map();
 for (const x of [8802, 8803]) for (const y of [5374, 5375]) {
@@ -41,6 +44,37 @@ const dense = {
   height: ['get', 'h'],
   view: i => ({ center: [lng + i * .0004, lat], zoom: 14, width: 1280, height: 860 }),
 };
+// With scripts/source-heap.rs, count live Rust requests after the command
+// packet is released. Hold the frame indexes independently of JS frame bytes.
+async function measureHeap(path, style, view, queries) {
+  const w = await load(path);
+  const live = () => w.live_bytes() >>> 0;
+  const initial = live();
+  const core = new Core(w, style, view(0), queries);
+  const frame = i => {
+    core.setView(view(i));
+    core.provide(url => {
+      assert(resources.has(url), url);
+      return resources.get(url);
+    });
+    const f = core.gpuFrameAt(1e6, 0);
+    w.clear_out();
+    return f.hits;
+  };
+  for (let i = 0; i <= 10; i++) frame(i).free();
+  const held = Array.from({ length: 8 }, (_, i) => frame(i));
+  const bytes = {};
+  // Release the oldest first. All snapshots share the same final camera,
+  // resident tile set and handle table capacity.
+  for (const keep of [8, 2, 1, 0]) {
+    while (held.length > keep) held.shift().free();
+    bytes[keep] = live() - initial;
+  }
+  core.free();
+  bytes.freed = live() - initial;
+  return bytes;
+}
+
 const cpu = () => {
   const { user, system } = process.threadCpuUsage();
   return user + system;
@@ -56,6 +90,12 @@ for (const [name, { source, layer, height, view }] of Object.entries({ berlin, d
     paint: { 'fill-extrusion-height': height, 'fill-extrusion-color': '#dcd9d5' },
   }] };
   for (const queries of [true, false]) {
+    if (counted) {
+      for (const path of paths) {
+        console.log(JSON.stringify({ name, queries, path, bytes: await measureHeap(path, style, view, queries) }));
+      }
+      continue;
+    }
     const cores = builds.map(w => new Core(w, style, view(0), queries));
     const times = [[], []], picks = [[], []];
     const sample = (f, k, timed) => {
