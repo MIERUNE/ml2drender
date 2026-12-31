@@ -579,12 +579,12 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         if shadows { ((f64::from(max_height_m) / m_per_px) * light.tan_polar).ceil() as usize } else { 0 };
     let sun_x = -light.shadow_xy[0];
     let sun_y = -light.shadow_xy[1];
-    let pad_l =
-        ao_pad.max(if sun_x < 0.0 { ((-sun_x) * shadow_reach as f64).ceil() as usize } else { 0 }).min(MAX_PAD_PX);
-    let pad_r = ao_pad.max(if sun_x > 0.0 { (sun_x * shadow_reach as f64).ceil() as usize } else { 0 }).min(MAX_PAD_PX);
-    let pad_t =
-        ao_pad.max(if sun_y < 0.0 { ((-sun_y) * shadow_reach as f64).ceil() as usize } else { 0 }).min(MAX_PAD_PX);
-    let pad_b = ao_pad.max(if sun_y > 0.0 { (sun_y * shadow_reach as f64).ceil() as usize } else { 0 }).min(MAX_PAD_PX);
+    // The silhouette may sample one pixel outside the clip. Its 3x3
+    // shadow filter needs one more, including on the side away from the sun.
+    let min_pad = ao_pad.max(if shadows { 2 } else { 0 });
+    let pad = |sun: f64| min_pad.max((sun.max(0.) * shadow_reach as f64).ceil() as usize).min(MAX_PAD_PX);
+    let (pad_l, pad_r) = (pad(-sun_x), pad(sun_x));
+    let (pad_t, pad_b) = (pad(-sun_y), pad(sun_y));
 
     let bw = cw + pad_l + pad_r;
     let bh = ch + pad_t + pad_b;
@@ -672,20 +672,38 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             let t_idx = row_t + x;
             let b_idx = row_b + (x - cx0) + pad_l;
             let v_idx = row_v + (x - cx0);
-            // A group entirely on the ground never needs a silhouette neighbor.
-            // Leave mixed and partially hidden groups to the per-pixel path.
+            // A completely covered flat roof of a single material only needs
+            // one color lookup when the group is entirely lit or in shadow.
+            // Silhouettes, mixed lighting and partial occlusion use individual samples.
             #[cfg(simd)]
-            if x + 4 <= cx1
-                && coverage[v_idx..v_idx + 4] == [0; 4]
-                && (!cull || target.occ[t_idx..t_idx + 4].iter().all(|&id| id <= layer_id))
-            {
-                let dst = &mut target.px[t_idx..t_idx + 4];
-                let shadows = shadow_buf.get(b_idx..b_idx + 4);
-                let ao = ao_buf.get(b_idx..b_idx + 4);
-                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-                    shade_ground4(simd, &light, dst, shadows, ao));
-                x += 4;
-                continue;
+            if x + 4 <= cx1 {
+                let masks = &coverage[v_idx..v_idx + 4];
+                let visible = || !cull || target.occ[t_idx..t_idx + 4].iter().all(|&id| id <= layer_id);
+                if masks == [0; 4] && visible() {
+                    let dst = &mut target.px[t_idx..t_idx + 4];
+                    let shadows = shadow_buf.get(b_idx..b_idx + 4);
+                    let ao = ao_buf.get(b_idx..b_idx + 4);
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                        shade_ground4(simd, &light, dst, shadows, ao));
+                    x += 4;
+                    continue;
+                }
+                if flat && opacity >= 1. && masks == [0x1ff; 4] && visible() {
+                    let id = roof_ids[v_idx];
+                    if roof_ids[v_idx..v_idx + 4] == [id; 4] {
+                        let paint = &paints[id as usize];
+                        let color = match shadow_buf.get(b_idx..b_idx + 4) {
+                            None | Some([0., 0., 0., 0.]) => Some(paint.sunlit),
+                            Some([1., 1., 1., 1.]) => Some(paint.shaded),
+                            _ => None,
+                        };
+                        if let Some([r, g, b]) = color {
+                            target.px[t_idx..t_idx + 4].fill([r, g, b, 255]);
+                            x += 4;
+                            continue;
+                        }
+                    }
+                }
             }
             x += 1;
             if cull && target.occ[t_idx] > layer_id {
@@ -1622,16 +1640,35 @@ impl ShadowSweep {
 
     fn elevated_rays(&self, columns: &ShadowColumns) -> Vec<bool> {
         let mut mask = vec![false; self.ray_count()];
-        for (i, col) in columns.heads.iter().enumerate() {
-            if col.0 == 0 {
-                continue;
+        // Project just the endpoints. Each run of nonzero column
+        // heads projects onto a continuous range of rays, since the minor
+        // coordinate moves by at most one pixel per step.
+        let stride = if self.across { self.rows } else { self.width };
+        for (y, row) in columns.heads.chunks_exact(stride).enumerate() {
+            let ray = |x: usize| {
+                let (major, minor) = if self.across { (x, y) } else { (y, x) };
+                let shift = (self.row(major) as f64 * self.slope).round() as isize;
+                ((minor + self.origin()) as isize - shift) as usize
+            };
+            let mut x = 0;
+            while x < stride {
+                if x + 4 <= stride && row[x..x + 4] == [Column::default(); 4] {
+                    x += 4;
+                    continue;
+                }
+                if row[x].0 == 0 {
+                    x += 1;
+                    continue;
+                }
+                let start = ray(x);
+                x += 1;
+                while x < stride && row[x].0 != 0 {
+                    x += 1;
+                }
+                let end = ray(x - 1);
+                // Corner crossings may also sample the adjacent rays.
+                mask[start.min(end) - 1..=start.max(end) + 1].fill(true);
             }
-            let (major, minor) =
-                if self.across { (i % self.rows, i / self.rows) } else { (i / self.width, i % self.width) };
-            let step = self.row(major);
-            let center = (minor + self.origin()) as isize - (step as f64 * self.slope).round() as isize;
-            // Corner crossings may also sample the adjacent rays.
-            mask[center as usize - 1..=center as usize + 1].fill(true);
         }
         mask
     }
@@ -1768,13 +1805,16 @@ impl ShadowSweep {
 
     #[inline]
     fn interval_coverage(&self, spans: &[[f32; 2]], z: f32) -> f32 {
-        let mut coverage = 0.0f32;
-        for &[lo, hi] in spans {
-            let top = (hi - z - 0.05) * self.inv_k;
-            let bottom = (z - lo + self.k) * self.inv_k;
-            coverage = coverage.max(top.min(bottom));
-        }
-        coverage.min(1.)
+        // The minimum and maximum commute with the nonnegative scale.
+        // Most rays meet only one building or one building and a deck.
+        let depth = |&[lo, hi]: &[f32; 2]| (hi - z - 0.05).min(z - lo + self.k);
+        let best = match spans {
+            [] => return 0.,
+            [one] => depth(one),
+            [one, two] => depth(one).max(depth(two)),
+            _ => spans.iter().map(depth).fold(0., f32::max),
+        };
+        (best * self.inv_k).clamp(0., 1.)
     }
 
     #[inline]
@@ -1921,7 +1961,7 @@ impl ShadowSweep {
 /// The top of each column is the visible roof. Store the other end in one word:
 /// a nonnegative f32 base, or an index into the gap pool tagged with the sign bit.
 /// Each air gap costs 12 bytes. Single solids need no pool entry.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Column(u32);
 
 impl Column {
@@ -2148,6 +2188,38 @@ fn smooth4<S: fearless_simd::Simd>(simd: S, raw: &[f32], height: &[f32], w: usiz
 mod tests {
     use crate::{Renderer, View};
     use serde_json::json;
+
+    #[test]
+    fn projected_elevated_runs_match_per_column_masks() {
+        use super::{ShadowColumns, ShadowSweep};
+        for (w, h) in [(1, 9), (4, 7), (19, 13), (32, 17)] {
+            let mut columns = ShadowColumns::new(w * h);
+            for i in 0..w * h {
+                if (i + 3 * (i / w)) % 17 < 9 || i % w == w - 1 {
+                    columns.insert(i, -1., 4., 9.);
+                    if i % 3 == 0 {
+                        columns.insert(i, 9., 12., 15.);
+                    }
+                }
+            }
+            for slope in [0., 0.173, -0.5, 0.87, -1.] {
+                for dir in [[1., slope], [-1., slope], [slope, 1.], [slope, -1.]] {
+                    let sweep = ShadowSweep::new(w, h, dir, 1.25);
+                    let mut expected = vec![false; sweep.ray_count()];
+                    for (i, col) in columns.heads.iter().enumerate() {
+                        if col.0 != 0 {
+                            let (x, y) = (i % w, i / w);
+                            let (a, b) = if sweep.across { (x, y) } else { (y, x) };
+                            let offset = (sweep.row(a) as f64 * sweep.slope).round() as isize;
+                            let j = ((b + sweep.origin()) as isize - offset) as usize;
+                            expected[j - 1..=j + 1].fill(true);
+                        }
+                    }
+                    assert_eq!(sweep.elevated_rays(&columns), expected, "{w}x{h} {dir:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn interval_pairs_match_individual_receivers_including_air_gaps() {
@@ -2526,6 +2598,37 @@ mod tests {
                 "coordinates": [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]
             }
         })
+    }
+
+    #[test]
+    fn flat_roof_groups_match_narrow_views_at_material_and_shadow_edges() {
+        let dx = 360. / (512. * 65536.);
+        let features = [
+            rect_feature(-19. * dx, -9. * dx, 6. * dx, 9. * dx, json!({"h": 8, "color": "#e08060"})),
+            rect_feature(6. * dx, -9. * dx, 19. * dx, 9. * dx, json!({"h": 8, "color": "#224466"})),
+            rect_feature(-13. * dx, -6. * dx, -9. * dx, 6. * dx, json!({"h": 20, "color": "#99bbcc"})),
+        ];
+        for intensity in [0., 0.8] {
+            let style = json!({
+                "version": 8,
+                "light": {"position": [1.5, 270, 45], "shadow-intensity": intensity},
+                "sources": {"b": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+                "layers": [{"id": "b", "source": "b", "type": "fill-extrusion", "paint": {
+                    "fill-extrusion-height": ["get", "h"], "fill-extrusion-color": ["get", "color"]
+                }}]
+            });
+            let full = render_geojson(style.clone(), ortho_view([0., 0.], 16., 39, 5));
+            assert!(full.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+            // Three-pixel strips cannot enter the four-pixel path.
+            for i in 0..13 {
+                let x = (3. * i as f64 - 18.) * dx;
+                let strip = render_geojson(style.clone(), ortho_view([x, 0.], 16., 3, 5));
+                for y in 0..5 {
+                    let j = (y * 39 + i * 3) * 4;
+                    assert_eq!(strip[y * 12..y * 12 + 12], full[j..j + 12], "strip {i} row {y} intensity {intensity}");
+                }
+            }
+        }
     }
 
     #[test]
