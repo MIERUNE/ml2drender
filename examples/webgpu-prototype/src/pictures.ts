@@ -144,6 +144,42 @@ struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(linea
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f { return vec4f(in.peak * exp(-4.5 * dot(in.p, in.p)), 0, 0, 0); }`;
 
+/** The Gaussian integrated over a line segment or one strip of a polygon.
+ * Inputs are device pixels. Match render/heatmap/geometry.rs. */
+export const heatSpans = (view: string) => `${view}
+struct Span {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) frame: vec4f,
+  @location(1) @interpolate(flat) data: vec4f,
+}
+@vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) frame: vec4f, @location(1) data: vec4f) -> Span {
+  let corner = vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 2 - 1;
+  let p = corner * (data.xy + 4 * data.z);
+  let shifted = vec4f(frame.xy + view.dash.xy, frame.zw);
+  let screen = shifted.xy + p.x * frame.zw + p.y * vec2f(-frame.w, frame.z);
+  return Span(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), shifted, data);
+}
+fn cdf(x: f32) -> f32 {
+  let t = 1 / (1 + 0.2316419 * abs(x));
+  let p = ((((1.3302745 * t - 1.821256) * t + 1.7814779) * t - 0.35656378) * t + 0.31938154) * t;
+  let tail = 0.3989423 * exp(-0.5 * x * x) * p;
+  return select(1 - tail, tail, x < 0);
+}
+fn integral(x: f32, h: f32) -> f32 {
+  if (abs(x) < h - 5) { return 1; }
+  return max(cdf(h - abs(x)) - cdf(-h - abs(x)), 0);
+}
+@fragment fn fragment(in: Span) -> @location(0) vec4f {
+  // Evaluate at the texel center. Interpolation from snapped corners shifts
+  // a narrow Gaussian across an entire long segment.
+  let d = in.position.xy * (view.size / floor(view.size / 4)) - in.frame.xy;
+  let along = dot(d, in.frame.zw) / in.data.z;
+  let across = dot(d, vec2f(-in.frame.w, in.frame.z)) / in.data.z;
+  var row = exp(-0.5 * across * across);
+  if (in.data.y > 0) { row = integral(across, in.data.y / in.data.z); }
+  return vec4f(quantizeToF16(in.data.w * integral(along, in.data.x / in.data.z) * row), 0, 0, 0);
+}`;
+
 export const heatmap = (view: string) => `${view}
 @group(1) @binding(0) var<storage, read> numbers: array<f32>;
 @group(1) @binding(1) var density: texture_2d<f32>;

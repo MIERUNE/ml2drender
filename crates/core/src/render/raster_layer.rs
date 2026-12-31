@@ -210,12 +210,17 @@ pub(crate) fn image_quads(
         let [tl, tr, br, bl] = corners;
         tl[0] + br[0] == tr[0] + bl[0] && tl[1] + br[1] == tr[1] + bl[1]
     };
-    let corners_world =
-        [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]].map(|p| ctx.transform.screen_to_world(p));
-    let ws = ctx.transform.world_size;
-    let (x0, x1) =
-        corners_world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
-    Some(((x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1).map(move |wrap| {
+    let wraps = if ctx.transform.identity {
+        0..=0
+    } else {
+        let corners_world = [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]]
+            .map(|p| ctx.transform.screen_to_world(p));
+        let ws = ctx.transform.world_size;
+        let (x0, x1) =
+            corners_world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+        (x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1
+    };
+    Some(wraps.map(move |wrap| {
         let tile = RenderTile { overscaled_z: id.z, wrap, canonical: id };
         Quad { tile, corners, warp, subdivided: warp[2] > 0.0 && !parallelogram }
     }))

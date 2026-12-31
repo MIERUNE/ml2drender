@@ -53,7 +53,16 @@ impl Border {
         Self { top, left, corner, dc }
     }
 
-    pub fn fill_large(&self, mode: usize, n: usize, out: &mut [[u8; 16]; 16]) {
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
+    #[inline(always)]
+    pub fn fill_large_simd<S: fearless_simd::Simd>(&self, simd: S, mode: usize, n: usize, out: &mut [[u8; 16]; 16]) {
         match mode {
             0 => {
                 let dc = self.dc as u8;
@@ -73,131 +82,136 @@ impl Border {
                 }
             }
             _ => {
-                #[cfg(all(
-                    feature = "simd",
-                    any(
-                        all(target_arch = "wasm32", target_feature = "simd128"),
-                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                        target_arch = "x86_64"
-                    )
-                ))]
-                {
-                    use fearless_simd::{i16x8, prelude::*, u8x16, u16x8};
-                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-                        let corner = i16x8::splat(simd, self.corner as i16);
-                        let zero = i16x8::splat(simd, 0);
-                        let c255 = i16x8::splat(simd, 255);
-                        let d0 = i16x8::from_slice(simd, &std::array::from_fn::<i16, 8, _>(|i| self.top[i] as i16)) - corner;
-                        if n == 16 {
-                            let d1 = i16x8::from_slice(simd, &std::array::from_fn::<i16, 8, _>(|i| self.top[8 + i] as i16)) - corner;
-                            for (row, &l) in out.iter_mut().zip(&self.left) {
-                                let lv = i16x8::splat(simd, l as i16);
-                                let a = u16x8::from_bytes((lv + d0).max(zero).min(c255).to_bytes());
-                                let b = u16x8::from_bytes((lv + d1).max(zero).min(c255).to_bytes());
-                                let packed: u8x16<_> = a.narrow(b);
-                                packed.store_slice(row);
-                            }
-                        } else {
-                            for (row, &l) in out[..8].iter_mut().zip(&self.left[..8]) {
-                                let lv = i16x8::splat(simd, l as i16);
-                                let a = u16x8::from_bytes((lv + d0).max(zero).min(c255).to_bytes());
-                                let packed = a.narrow(a).to_array();
-                                row[..8].copy_from_slice(&packed[..8]);
-                            }
-                        }
-                    });
-                }
-                #[cfg(not(all(
-                    feature = "simd",
-                    any(
-                        all(target_arch = "wasm32", target_feature = "simd128"),
-                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                        target_arch = "x86_64"
-                    )
-                )))]
-                {
-                    let delta: [i32; 16] = self.top.map(|v| v - self.corner);
-                    for (row, &l) in out[..n].iter_mut().zip(&self.left[..n]) {
-                        for i in 0..n {
-                            row[i] = clip(l + delta[i]);
-                        }
+                use fearless_simd::{i16x8, prelude::*, u8x16, u16x8};
+                let corner = i16x8::splat(simd, self.corner as i16);
+                let zero = i16x8::splat(simd, 0);
+                let c255 = i16x8::splat(simd, 255);
+                let d0 = i16x8::from_slice(simd, &std::array::from_fn::<i16, 8, _>(|i| self.top[i] as i16)) - corner;
+                if n == 16 {
+                    let d1 =
+                        i16x8::from_slice(simd, &std::array::from_fn::<i16, 8, _>(|i| self.top[8 + i] as i16)) - corner;
+                    for (row, &l) in out.iter_mut().zip(&self.left) {
+                        let lv = i16x8::splat(simd, l as i16);
+                        let a = u16x8::from_bytes((lv + d0).max(zero).min(c255).to_bytes());
+                        let b = u16x8::from_bytes((lv + d1).max(zero).min(c255).to_bytes());
+                        let packed: u8x16<_> = a.narrow(b);
+                        packed.store_slice(row);
+                    }
+                } else {
+                    for (row, &l) in out[..8].iter_mut().zip(&self.left[..8]) {
+                        let lv = i16x8::splat(simd, l as i16);
+                        let a = u16x8::from_bytes((lv + d0).max(zero).min(c255).to_bytes());
+                        let packed = a.narrow(a).to_array();
+                        row[..8].copy_from_slice(&packed[..8]);
                     }
                 }
             }
         }
     }
 
-    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-    pub fn costs(&self, plane: &Plane, x: usize, y: usize, n: usize) -> [i32; 4] {
-        use core::arch::wasm32::*;
-        // Each dot product sums two squared residuals. The whole block
+    pub fn fill_large(&self, mode: usize, n: usize, out: &mut [[u8; 16]; 16]) {
+        #[cfg(all(
+            feature = "simd",
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                target_arch = "x86_64"
+            )
+        ))]
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            self.fill_large_simd(simd, mode, n, out);
+        });
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                target_arch = "x86_64"
+            )
+        )))]
+        match mode {
+            0 => {
+                let dc = self.dc as u8;
+                for row in &mut out[..n] {
+                    row[..n].fill(dc);
+                }
+            }
+            1 => {
+                let top: [u8; 16] = self.top.map(|v| v as u8);
+                for row in &mut out[..n] {
+                    row[..n].copy_from_slice(&top[..n]);
+                }
+            }
+            2 => {
+                for (row, &l) in out[..n].iter_mut().zip(&self.left[..n]) {
+                    row[..n].fill(l as u8);
+                }
+            }
+            _ => {
+                let delta: [i32; 16] = self.top.map(|v| v - self.corner);
+                for (row, &l) in out[..n].iter_mut().zip(&self.left[..n]) {
+                    for i in 0..n {
+                        row[i] = clip(l + delta[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
+    #[inline(always)]
+    pub fn costs_simd<S: fearless_simd::Simd>(&self, simd: S, plane: &Plane, x: usize, y: usize, n: usize) -> [i32; 4] {
+        use fearless_simd::{i16x8, i32x4, prelude::*, u8x16, u64x2};
+        // Each pairwise dot product sums two squared residuals. The whole block
         // costs at most 16 * 16 * 255², so we can reduce once per mode.
-        let mut scores = [i32x4_splat(0); 4];
-        let dc = i16x8_splat(self.dc as i16);
+        let mut scores = [i32x4::splat(simd, 0); 4];
+        let dc = i16x8::splat(simd, self.dc as i16);
+        let corner = i16x8::splat(simd, self.corner as i16);
+        let zero = i16x8::splat(simd, 0);
+        let c255 = i16x8::splat(simd, 255);
         for dx in (0..n).step_by(8) {
-            let t = self.top[dx..].first_chunk::<8>().unwrap();
-            let [a, b, c, d, e, f, g, h] = t.map(|v| v as i16);
-            let top = i16x8(a, b, c, d, e, f, g, h);
-            let delta = i16x8_sub(top, i16x8_splat(self.corner as i16));
+            let t = self.top[dx..].first_chunk::<8>().unwrap().map(|v| v as i16);
+            let top = i16x8::from_slice(simd, &t);
+            let delta = top - corner;
             for j in 0..n {
                 let start = (y + j) * plane.stride + x + dx;
-                let src = plane.data[start..].first_chunk::<8>().unwrap();
-                let samples = u16x8_extend_low_u8x16(i64x2(i64::from_le_bytes(*src), 0));
-                let left = i16x8_splat(self.left[j] as i16);
-                let tm = i16x8_min(i16x8_max(i16x8_add(left, delta), i16x8_splat(0)), i16x8_splat(255));
+                let src = u64::from_le_bytes(*plane.data[start..].first_chunk::<8>().unwrap());
+                let samples = i16x8::from_bytes(
+                    u8x16::from_bytes(u64x2::from_slice(simd, &[src, 0]).to_bytes()).widen().0.to_bytes(),
+                );
+                let left = i16x8::splat(simd, self.left[j] as i16);
+                let tm = (left + delta).max(zero).min(c255);
                 for (score, p) in scores.iter_mut().zip([dc, top, left, tm]) {
-                    let d = i16x8_sub(samples, p);
-                    *score = i32x4_add(*score, i32x4_dot_i16x8(d, d));
+                    let d = samples - p;
+                    *score += d.pairwise_dot_product(d);
                 }
             }
         }
         scores.map(|v| {
-            i32x4_extract_lane::<0>(v)
-                + i32x4_extract_lane::<1>(v)
-                + i32x4_extract_lane::<2>(v)
-                + i32x4_extract_lane::<3>(v)
+            let s = v.to_array();
+            s[0] + s[1] + s[2] + s[3]
         })
     }
 
     #[cfg(all(
         feature = "simd",
-        any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
     ))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn costs(&self, plane: &Plane, x: usize, y: usize, n: usize) -> [i32; 4] {
-        use fearless_simd::{i16x8, prelude::*, u8x16, u16x8, u32x4, u64x2};
         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            let mut scores_lo = [u32x4::splat(simd, 0); 4];
-            let mut scores_hi = [u32x4::splat(simd, 0); 4];
-            let dc = i16x8::splat(simd, self.dc as i16);
-            let corner = i16x8::splat(simd, self.corner as i16);
-            let zero = i16x8::splat(simd, 0);
-            let c255 = i16x8::splat(simd, 255);
-            for dx in (0..n).step_by(8) {
-                let t = self.top[dx..].first_chunk::<8>().unwrap().map(|v| v as i16);
-                let top = i16x8::from_slice(simd, &t);
-                let delta = top - corner;
-                for j in 0..n {
-                    let start = (y + j) * plane.stride + x + dx;
-                    let src = u64::from_le_bytes(*plane.data[start..].first_chunk::<8>().unwrap());
-                    let samples = i16x8::from_bytes(
-                        u8x16::from_bytes(u64x2::from_slice(simd, &[src, 0]).to_bytes()).widen().0.to_bytes(),
-                    );
-                    let left = i16x8::splat(simd, self.left[j] as i16);
-                    let tm = (left + delta).max(zero).min(c255);
-                    for (k, p) in [dc, top, left, tm].into_iter().enumerate() {
-                        let d = samples - p;
-                        // |d| <= 255 so d*d <= 65025 fits in u16x8.
-                        let sq = u16x8::from_bytes((d * d).to_bytes());
-                        let (lo, hi) = sq.widen();
-                        scores_lo[k] += lo;
-                        scores_hi[k] += hi;
-                    }
-                }
-            }
-            std::array::from_fn(|k| {
-                let s = (scores_lo[k] + scores_hi[k]).to_array();
-                (s[0] + s[1] + s[2] + s[3]) as i32
-            })
+            self.costs_simd(simd, plane, x, y, n)
         })
     }
 

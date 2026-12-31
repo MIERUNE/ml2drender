@@ -1,3 +1,21 @@
+interface Layer {
+  mesh: number;
+  offset: number;
+  vertices: GPUBuffer;
+  rows: number;
+  contacts: number;
+  transform: number[];
+  shadow: number;
+  sun: number[];
+  ao: number[];
+}
+
+interface MaskDraw {
+  layer: Layer;
+  contact: boolean;
+  signature: string;
+}
+
 // Shadows and ground AO share a single mask. Projected roof and wall triangles
 // overlap, so regular alpha blending would multiply the same shadow many times.
 export class GroundEffects {
@@ -5,6 +23,13 @@ export class GroundEffects {
   readonly #contact: GPURenderPipeline;
   readonly #composite: GPURenderPipeline;
   #target?: { texture: GPUTexture; view: GPUTextureView; bind: GPUBindGroup };
+
+  // Both streams use the same buffer. A height edit normally writes only
+  // the first part, leaving the contact bands reusable.
+  #previous = new Map<number, { split: number; shadows?: string; contacts?: string }>();
+  #base?: { texture: GPUTexture; view: GPUTextureView; signature: string };
+  passes = 0;
+  cachedPasses = 0;
 
   constructor(private readonly device: GPUDevice, viewLayout: GPUBindGroupLayout) {
     const mask = device.createShaderModule({ code: `
@@ -85,41 +110,99 @@ export class GroundEffects {
   release() {
     this.#target?.texture.destroy();
     this.#target = undefined;
+    this.#base?.texture.destroy();
+    this.#base = undefined;
+    this.#previous.clear();
+  }
+
+  // Apply every upload, even if a later frame overtakes this one.
+  invalidate(mesh: number, offset: number, length: number) {
+    const saved = this.#previous.get(mesh);
+    if (!saved) return;
+    if (offset < saved.split) saved.shadows = undefined;
+    if (offset + length > saved.split) saved.contacts = undefined;
+  }
+
+  #paint(encoder: GPUCommandEncoder, view: GPUTextureView, views: GPUBindGroup,
+         draws: MaskDraw[], label: string, loadOp: GPULoadOp) {
+    const mask = encoder.beginRenderPass({ label, colorAttachments: [{ view,
+      clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }] });
+    for (const { layer: { offset, vertices, rows, contacts }, contact } of draws) {
+      const shadows = rows - contacts * 2;
+      mask.setBindGroup(0, views, [offset]);
+      if (contact) {
+        mask.setPipeline(this.#contact);
+        mask.setVertexBuffer(0, vertices, shadows * 16);
+        mask.draw(48, contacts);
+      } else {
+        mask.setPipeline(this.#mask);
+        mask.setVertexBuffer(0, vertices);
+        mask.draw(shadows);
+      }
+    }
+    mask.end();
+    this.passes++;
   }
 
   renderMask(encoder: GPUCommandEncoder, width: number, height: number,
-       views: GPUBindGroup, layers: { offset: number; vertices: GPUBuffer; rows: number; contacts: number }[]): GPUTextureView {
+             views: GPUBindGroup, layers: Layer[]): GPUTextureView {
+    const size = { width, height };
     if (this.#target?.texture.width !== width || this.#target.texture.height !== height) {
       this.release();
-      const texture = this.device.createTexture({ size: [width, height], format: 'r8unorm',
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+      const texture = this.device.createTexture({ size, format: 'r8unorm',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       const view = texture.createView();
       const bind = this.device.createBindGroup({ layout: this.#composite.getBindGroupLayout(0),
         entries: [{ binding: 0, resource: view }] });
       this.#target = { texture, view, bind };
     }
-    const mask = encoder.beginRenderPass({ colorAttachments: [{ view: this.#target.view,
-      clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
-    for (const { offset, vertices, rows, contacts } of layers) {
-      const shadows = rows - contacts * 2;
-      mask.setBindGroup(0, views, [offset]);
-      if (shadows) {
-        mask.setPipeline(this.#mask);
-        mask.setVertexBuffer(0, vertices);
-        mask.draw(shadows);
-      }
-      if (contacts) {
-        mask.setPipeline(this.#contact);
-        mask.setVertexBuffer(0, vertices, shadows * 16);
-        mask.draw(48, contacts);
-      }
+    const fixed: MaskDraw[] = [], changed: MaskDraw[] = [];
+    const previous = this.#previous;
+    this.#previous = new Map();
+    let removed = previous.size !== layers.length;
+    for (const layer of layers) {
+      const { mesh, transform, rows, contacts, ao, sun, shadow } = layer;
+      const split = (rows - contacts * 2) * 16;
+      const old = previous.get(mesh);
+      const shadows = split ? JSON.stringify(['shadow', mesh, transform, split, shadow, sun]) : '';
+      const bands = contacts ? JSON.stringify(['contact', mesh, transform, split, contacts, ao]) : '';
+      this.#previous.set(mesh, { split, shadows, contacts: bands });
+      if (shadows) (old?.shadows === shadows ? fixed : changed).push({ layer, contact: false, signature: shadows });
+      if (bands) (old?.contacts === bands ? fixed : changed).push({ layer, contact: true, signature: bands });
+      // Removing just one stream from a surviving mesh also changes the result.
+      if (old && ((!shadows && old.shadows !== '') || (!bands && old.contacts !== ''))) removed = true;
     }
-    mask.end();
-    return this.#target.view;
+    const target = this.#target;
+    if (!changed.length && !removed) return target.view;
+
+    // A maximum can be accumulated in any order. Restore the unchanged
+    // contributions before drawing the changed ones, so old shadows can
+    // shrink or disappear. Keep the maximum before bilinear draping.
+    if (fixed.length && changed.length) {
+      if (!this.#base) {
+        const texture = this.device.createTexture({ size, format: 'r8unorm',
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+        this.#base = { texture, view: texture.createView(), signature: '' };
+      }
+      const signature = JSON.stringify(fixed.map(d => d.signature));
+      if (this.#base.signature !== signature) {
+        this.#paint(encoder, this.#base.view, views, fixed, 'stable effects', 'clear');
+        this.#base.signature = signature;
+      } else {
+        this.cachedPasses++;
+      }
+      encoder.copyTextureToTexture({ texture: this.#base.texture }, { texture: target.texture }, size);
+      this.#paint(encoder, target.view, views, changed, 'changed effects', 'load');
+    } else {
+      this.#base?.texture.destroy();
+      this.#base = undefined;
+      this.#paint(encoder, target.view, views, changed.length ? changed : fixed, 'shadows and AO', 'clear');
+    }
+    return target.view;
   }
 
   draw(encoder: GPUCommandEncoder, target: GPUTextureView, width: number, height: number,
-       views: GPUBindGroup, layers: { offset: number; vertices: GPUBuffer; rows: number; contacts: number }[]) {
+       views: GPUBindGroup, layers: Layer[]) {
     this.renderMask(encoder, width, height, views, layers);
     const overlay = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }] });
     overlay.setPipeline(this.#composite);

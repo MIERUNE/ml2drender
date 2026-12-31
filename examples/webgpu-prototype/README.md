@@ -35,17 +35,17 @@ With the dev server running, open [the terrain and buildings demo](buildings.htm
 
 The prototype evaluates height, base, wall and roof colors, opacity, translation and vertical gradient. Interactive frames use perspective with a single meter scale at the view center. Tile output uses an orthographic view so each tile does not introduce its own perspective.
 
-In a Mercator viewport the core sends each clipped wall segment as one 48-byte instance. The vertex shader expands the six vertices in their original order to preserve multisample coverage. Picking uses the same triangles. Each roof triangle uses one instance with a degenerate second triangle on the GPU. This keeps the draw order and depth ties intact.
+The core clips vertical walls to the tile and sends one 48-byte instance per wall segment or roof triangle. The vertex shader expands each wall into two triangles in draw order. For a roof triangle the second triangle is degenerate. Picking uses the same triangles. The viewport shader evaluates lighting, the vertical gradient and wall AO from the base colors, roof normals and wall heights.
 
 ### Experimental extrusion styles
 
 Set `fill-extrusion-roof-shape` in layout to `flat`, `skillion`, `gabled`, `hipped`, `half_hipped`, `pyramidal`, `mansard`, `gambrel`, `saltbox`, `round` or `dome`. The demo uses a feature property for mixed roofs. Layout also sets `fill-extrusion-roof-direction` in degrees clockwise from north and `fill-extrusion-rounded-corner-distance` in meters for flat roofs. With no explicit direction the longest outer edge determines the ridge orientation.
 
-Paint sets `fill-extrusion-roof-color` and `fill-extrusion-roof-height`. The rise comes out of the total height and cannot extend below the base. An omitted rise defaults to a quarter of the shorter projected footprint span along the roof axes. A zero rise produces a flat top. The mesh splits footprint triangles at changes of slope and uses the same profile along walls, including courtyard edges. For `round` and `dome` the core computes vertex normals from the slope of the roof in meters. The GPU interpolates the resulting colors across the existing triangles. This smooths lighting without changing the silhouette, shadow geometry or picking. Pitched roofs with creases retain a constant normal per face. A dome uses an elliptical cap on a rounded footprint and tapers to all four edges on a rectangle. A profile spans each polygon's oriented bounds, so concave or clipped outlines can cut off the ridge or change the eaves.
+Paint sets `fill-extrusion-roof-color` and `fill-extrusion-roof-height`. The rise comes out of the total height and cannot extend below the base. An omitted rise defaults to a quarter of the shorter projected footprint span along the roof axes. A zero rise produces a flat top. The mesh splits footprint triangles at changes of slope and uses the same profile along walls, including courtyard edges. For `round` and `dome` the core computes vertex normals from the slope of the roof in meters. The GPU interpolates the packed normals and normalizes them before shading. This smooths lighting without changing the silhouette, shadow geometry or picking. Pitched roofs with creases retain a constant normal per face. A dome uses an elliptical cap on a rounded footprint and tapers to all four edges on a rectangle. A profile spans each polygon's oriented bounds, so concave or clipped outlines can cut off the ridge or change the eaves.
 
 Open **Building light and AO radii** in the demo to change the sun position, colors, intensity and contact distances. The root `light` controls direction, direct and ambient color and intensity, and `shadow-intensity`. Without a light the original flat roof and wall colors are preserved. Shadow strength is zero by default. The renderer projects roof and wall triangles onto the map at the building's base elevation, then drapes the result on the terrain. Shadows fall on the ground only. Terrain and neighboring buildings do not intercept the light.
 
-Set `fill-extrusion-ambient-occlusion-wall-intensity` and `-wall-radius` to darken the ambient contribution near the foot of a wall. The corresponding `-ground-intensity` and `-ground-radius` add a contact band around grounded footprints. Both radii are in meters. This local approximation ignores nearby occluders. A shared R8 mask takes the maximum of ground AO and cast shadows so overlapping triangles never darken the same pixel twice. It costs one extra byte per device pixel when active. Neither effect adds a query target.
+Set `fill-extrusion-ambient-occlusion-wall-intensity` and `-wall-radius` to darken the ambient contribution near the foot of a wall. The corresponding `-ground-intensity` and `-ground-radius` add a contact band around grounded footprints. Both radii are in meters. This local approximation ignores nearby occluders. A shared R8 mask takes the maximum of ground AO and cast shadows so overlapping triangles never darken the same pixel twice. It costs one byte per device pixel when active, plus one more while caching the unchanged part of a mask. Neither effect adds a query target.
 
 ### Camera and elevation input
 
@@ -62,7 +62,7 @@ core.setView({ ...view, bearing: 30, pitch: 45 });
 
 The host provides one decoded grid at a time. Bounds in degrees locate the outer sample centers. Samples are regularly spaced in Web Mercator. Each dimension accepts 2 to 257 samples. Call `core.setTerrain()` to remove the grid. The surface ends at the grid boundary and height lookups clamp to its edges. The host owns tile selection, fetching and decoding.
 
-The executor keeps one indexed height grid on the GPU. Each sample holds two height differences, elevation and packed column and row numbers in 16 bytes. Each cell uses six 32-bit indices along the NW–SE diagonal. A 129 × 129 grid takes 659,472 bytes on first upload. A replacement of the same dimensions writes 266,256 bytes of vertices and reuses the indices. Camera motion updates grid uniforms and the list of visible index ranges. The executor releases both buffers when a frame removes the grid, changes dimensions or falls back to CPU projection.
+The executor keeps one indexed height grid on the GPU. Each sample holds two height differences, elevation and packed column and row numbers in 16 bytes. Each cell uses six indices along the NW–SE diagonal. Grids with up to 65,535 samples use 16-bit indices and larger grids use 32-bit indices. A 129 × 129 grid takes 462,864 bytes on first upload. A replacement of the same dimensions reuses the indices. For small edits the core writes the changed rectangle and adjacent samples along each axis for the normals. It switches to one contiguous span of rows when the update covers the full width or more than eight rows. On a 129 × 129 grid, changing one interior sample writes five vertices (80 bytes) in three calls. Changing every row writes 266,256 bytes. Camera motion updates grid uniforms and the list of visible index ranges. The executor releases both buffers when a frame removes the grid, changes dimensions or falls back to CPU projection.
 
 The core groups indices into blocks of up to 8 × 8 cells. Each block includes its shared border samples in the elevation bounds. A camera change tests the eight corners of each bounding box against the near plane and four sides of the view before perspective division. A block is discarded only when all corners are outside the same plane. Consecutive visible ranges share a draw call. The indexed terrain is opaque even under translucent roads, so one pass writes depth and color. A transparent plane under a pitched view without elevations still uses a depth prepass.
 
@@ -89,7 +89,7 @@ Circles, text and icons in a tilted or terrain view act as surface markings, inc
 
 The executor draws fills, outlines, road casings and dashes into a transparent RGBA8 texture in style order. It costs four bytes per device pixel (4 MiB at 1024 × 1024). At the visible terrain depth the shader reverses perspective and camera rotation to find the point to sample. The texture covers only the flat viewport. Ground outside this rectangle keeps its terrain color. Extending coverage at high pitch will need more map data.
 
-The executor reuses the texture when only pitch or elevation changes. Building edits can also reuse it when they leave shadows and ground AO unchanged. It compares ground draw descriptions, including tile transforms, clips and dash parameters. Mesh writes and buffer resizes invalidate it even in frames that never reach the screen. Resizing the viewport or leaving the draped view releases the texture.
+The executor reuses the texture when only pitch or elevation changes. Building edits reuse the ground map independently of shadows and ground AO. It compares ground draw descriptions, including tile transforms, clips and dash parameters. Mesh writes and buffer resizes invalidate it even in frames that never reach the screen. Resizing the viewport or leaving the draped view releases the texture.
 
 Point queries use the same inverse projection to search the existing flat index. A foreground ridge or building hides the ground behind it. Picking follows vector geometry, so a partially covered edge or a dash gap can differ from the sampled color. Box queries in a draped scene return an unsupported error.
 
@@ -132,19 +132,132 @@ Run `node measure-terrain.mjs --samples` after building Wasm. One local Chrome r
 
 WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use the presented frame’s camera and immutable height samples. The core intersects the pick ray with the grid one row at a time, testing the triangles of crossed cells for the nearest ground depth. It compares this depth to projected building triangles before applying layer filters. A frame with CPU-projected terrain keeps projected triangles for picking. Without a draped map, box queries report intersecting geometry including hidden surfaces.
 
-Pitch and terrain require a Mercator viewport. The same Wasm instance can also render orthographic extrusions on the CPU on flat Mercator maps and tiles. Extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. The viewport stores building vertices and ground effects in units of their tile, with heights in meters. The shader moves, scales and rotates both, casts the shadows and applies perspective to buildings. No vertex depends on the camera, so a pan, a zoom, a tilt or a turn reuses the buffers. Viewport-anchored light rotates on a turn through a shader uniform. Orthographic tile output still uses CPU-projected roofs.
+Pitch and terrain require a Mercator viewport. The same Wasm instance can also render orthographic extrusions on the CPU on flat Mercator maps and tiles. Extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. The viewport stores building vertices and ground effects in units of their tile, with heights in meters. The shader moves, scales and rotates both, casts the shadows and applies perspective to buildings. No vertex depends on the camera, so a pan, a zoom, a tilt or a turn reuses the buffers. Viewport-anchored light changes the lighting uniforms on a turn. Orthographic tile output still uses CPU-projected roofs.
 
-The core retains the meshes of each visible building layer in a Mercator viewport, one for each tile. When a pan leaves footprint revisions, style inputs and lighting unchanged, the core [skips per-building style evaluation](../../docs/measurements/building-styles.md). If inputs may have changed, it evaluates the styles again and compares the results before rebuilding. A new elevation grid, footprint or baked surface value invalidates a mesh. A pan sends only the tiles that come into view, a zoom sends all when the source tiles change, and an edit rebuilds the tiles that have the building. Each frame keeps its own camera and shares the tile's immutable vertex buffers, feature records and [hierarchy of building bounds](../../docs/measurements/building-styles.md#reusing-the-building-index-across-frames). A query projects the boxes it visits and clips only candidate triangles. This can retain offscreen triangles until the last frame using them is released.
+In a Mercator viewport, each visible building layer retains one mesh per tile. A pan uploads newly visible tiles and [reuses evaluated styles](../../docs/measurements/building-styles.md) when the tile revision, camera scale, bearing and tracked state are unchanged. Zooming can change the source tiles or the evaluated paint. With the same zoom and feature-only inputs, a local GeoJSON edit uses the bucket change log to evaluate only the affected groups. Changes to feature state or global state and active paint transitions can require a full evaluation. Rounded and plain footprints track edits independently.
+
+A batch that edits only roof directions can keep an exclusive footprint bucket. Splitting a shared layout still gives the new group a separate bucket. For a tile with only flat roofs, changing roof direction or rise leaves the building mesh intact. If a later edit adds a sloped roof, it uses the current direction and rise. Uncut flat roofs in a viewport share one elevation and color across all triangles.
+
+The renderer keeps a reference to the last rendered grid while a replacement is waiting. With unchanged grid bounds and dimensions it skips footprints outside the changed samples and their adjacent cells. It clamps lookups to the grid edges, including for footprints beyond the grid. For the remaining footprints it compares the old and new minimum and maximum elevations, using the rounded vertices for flat roofs with rounded corners. With unchanged building inputs it patches up to 32 affected groups per tile when at most half of the groups intersecting the tile move. Larger changes rebuild the tile to batch the uploads. Changes in the number of face, shadow or contact rows can also require a rebuild.
+
+Each building has a range for its faces, one for its shadows and one for its ground AO. A buffered copy can have zero rows. If every range keeps its length, the renderer replaces only those ranges and reuses the style and pick arrays. A change of topology can repack the tile. More than 768 replacements in one buffer cause the renderer to fold them into a new contiguous buffer.
+
+Each frame keeps its own camera and shares the tile’s immutable vertex buffers, feature records and [hierarchy of building bounds](../../docs/measurements/building-styles.md#reusing-the-building-index-across-frames). Each tile can hold up to 256 replacements before rebuilding the index. A query projects the boxes it visits, checks replacements separately and clips only candidate triangles. Original draw order breaks depth ties and determines box query order. Offscreen triangles can remain in memory until the last frame using them is released.
 
 Sloped roofs convert meters to units of the tile at the latitude of the tile's middle, so that they do not depend on the view either. Shadows and ground AO use the scale at the center of the view, like heights. Orthographic tiles are projected on the CPU for each frame.
 
 Each layer contributes its own shadows and ground AO to a single mask. Taking the maximum across layers avoids darkening overlaps twice. While the effects remain enabled, shadow intensity, ground AO intensity and ground AO radius are uniforms. Turning them off can remove geometry. In a Mercator viewport the fragment shader evaluates wall AO from the height above the foot of each wall. Its intensity and radius are uniforms per draw. Setting either to zero disables wall AO. Changing either value, including turning the effect on or off, reuses the same mesh. Lighting and the vertical gradient are also evaluated in the shader.
 
-Run `node --test --test-name-pattern='panning flat buildings|terrain block|terrain reuses|a turn with pitch|4x MSAA|two layers share|roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
+The executor reuses the mask when all transformations, effect parameters and mesh data are unchanged. For a partial change, it caches the maximum of the unchanged tile draws. Shadows and ground AO have separate ranges, so a height edit can keep the contact bands of the same tile. Each subsequent edit of the same ranges restores the cached R8 texture and draws only the changed contributions. This clears old shadows when a tower shrinks. Taking the maximum before filtering preserves the draped result at edges. Even a frame that never reaches the screen invalidates the ranges it writes.
+
+Run `node --test --test-name-pattern='scattered wall colors|wall AO survives|height edits restore|panning flat buildings|terrain block|terrain reuses|a turn with pitch|4x MSAA|two layers share|roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
 
 ### Cost of camera and scene changes
 
-Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
+Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts calls and bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
+
+#### Passing frames to JavaScript in pieces
+
+Since #791, the Wasm GPU exports return a list of little-endian `(address, byte length)` pairs of unsigned 32-bit integers. The frame owns the pieces until `clear_out` or the next output. Terrain vertex ranges and 32-bit grid indices keep their original allocations, as do building surfaces. JavaScript copies the pieces in order into one array before releasing them. The executor sees the same header and payload. This saves a contiguous copy inside Wasm, where linear memory can only grow. The JavaScript array and GPU buffers have separate costs.
+
+Build Wasm in both checkouts. From this prototype directory, set `base` to the previous checkout's `examples/webgpu-prototype` directory. Run `node measure-building-edits.mjs --frames "$base" .` to compare with `6f922d78`. Each directory supplies its own Wasm and reader. A direct `.wasm` path uses the current reader and requires a matching Wasm output format.
+
+The script checks byte equality on the first frame and after editing one building's height. Each run uses a fresh Wasm instance. Timing starts after loading the style and ends when JavaScript has the frame. Memory is the size of Wasm linear memory immediately afterwards. The script alternates build order and takes the median of six runs after two warm-ups. Omit `--frames` to measure repeated height edits including frame preparation in 20 batches of 50 after four warm-up batches.
+
+| Buildings | Wasm MiB before | Wasm MiB after | First frame bytes | Edited frame bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 6.69 | 5.75 | 957,916 | 4,184 |
+| 4,096 | 21.81 | 18.19 | 3,746,288 | 4,188 |
+| 10,000 | 55.31 | 46.63 | 9,076,604 | 4,192 |
+
+Elapsed times fluctuated under load. Adding `--cpu` to both commands measures Node main-thread CPU time with `process.threadCpuUsage()`. These are ranges of two medians on Node 26.13, rerunning with the arguments reversed. The 10,000-building first frame changed direction between runs. Repeated height edits took more CPU in both runs at all three sizes.
+
+| Buildings | First frame ms before | First frame ms after | µs/edit before | µs/edit after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 4.74–5.30 | 4.60–4.86 | 105.1–106.6 | 137.8–138.5 |
+| 4,096 | 34.05–36.82 | 32.66–32.77 | 94.4–99.8 | 102.0–115.5 |
+| 10,000 | 47.27–67.80 | 60.38–60.72 | 100.5–116.2 | 101.6–130.1 |
+
+Run `node compare-terrain.mjs "$base"` for camera movement, then repeat separately with `--wall`, `--hill` and `--edits`. Run all four again with `--dense`. The comparison uses each version's own reader and executor. Across 140 frames at one and four samples, all 146,800,640 pixels and 143,360 ordered point queries matched. Building and effect upload sizes also matched in every frame.
+
+In Chrome the older interactive path could borrow a contiguous frame synchronously. The new path assembles a JavaScript array even for immediate submission. Run `node measure-terrain.mjs --dense --queue` with and without `--local` in each checkout. The following ranges cover two medians in milliseconds, reversing checkout order for the second run. Each used 10 warm-ups and 31 updates at 1024 × 1024 with 1,024 buildings. All 13 inputs kept the same byte and write counts. Submission was slightly slower for terrain changes. Queue times varied under load, with the largest increase for ground AO radius.
+
+| Edit | Bytes / writes | Submit before | Submit after | Through queue before | Through queue after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One elevation | 14,288 / 8 | 0.9 | 1.0 | 3.3–3.4 | 3.4–3.5 |
+| Whole landscape | 1,772,304 / 7 | 7.1 | 7.2–7.4 | 9.4–9.5 | 9.5–10.1 |
+| Height | 12,096 / 3 | 0.8 | 0.8–0.9 | 3.4–3.8 | 3.2–3.7 |
+| Wall AO | 8,448 / 1 | 0.8 | 0.8 | 2.4–3.5 | 3.2–3.7 |
+| Ground AO radius | 8,448 / 1 | 0.8 | 0.8 | 3.1–4.9 | 6.0–6.4 |
+
+#### Local elevation edits
+
+At `cb247010`, editing one interior sample on the 129 × 129 grid sent three whole rows (6,192 bytes). Sending only the five affected vertices takes 80 bytes. Including building updates and uniforms, the 1,024-building demo went from 20,400 bytes in six writes to 14,288 bytes in eight writes.
+
+In Chrome at 1024 × 1024, the median time to submit that edit fell from 1.0 to 0.8 ms. Queue completion went from 3.3 to 2.5–3.2 ms. A full landscape update still took 5.3 ms to submit. These are two runs in opposite orders with 10 warm-ups and 31 measured updates each, using `node measure-terrain.mjs --dense --queue` with and without `--local`.
+
+Comparing with `cb247010` using `compare-terrain.mjs` in camera, `--wall`, `--hill` and `--edits` modes with and without `--dense` gave identical results across 140 frames, 146,800,640 pixels and 143,360 ordered point queries.
+
+#### Tile edits with shader lighting
+
+The comparison below uses `92fc96a0` (#783) as the baseline. Both builds shade buildings in the shader. Each used its own Wasm, executor and demo. Both ran this version of `node measure-terrain.mjs --dense --queue`, also with `--local` for one elevation sample. Times are the range of two Chrome medians in milliseconds for 1,024 buildings at 1024 × 1024. Each run used 10 warm-ups and 31 updates. The second pair ran in reverse order.
+
+| Change | Submit at `92fc96a0` | Submit with tile edits | Queue done at `92fc96a0` | Queue done with tile edits |
+| --- | ---: | ---: | ---: | ---: |
+| One building’s height | 7.7 | 0.7 | 9.5–10.7 | 2.8–3.3 |
+| One terrain sample | 6.3–6.5 | 1.0 | 10.1–10.4 | 3.4–4.0 |
+| Hill height | 9.9–10.1 | 5.3 | 12.1–14.7 | 7.3–8.1 |
+| Roof direction | 8.4–8.5 | 0.7 | 10.4–12.1 | 2.7–3.5 |
+| Wall AO intensity | 2.6 | 0.7 | 4.4–7.0 | 2.7–3.5 |
+
+A single terrain edit wrote 20,400 bytes in six writes, down from 280,464 in four. Hill height includes the demo’s elevation generation. Wall AO changed only uniforms in both builds. Both submitted a pitch change in 0.6 ms.
+
+Against `92fc96a0`, the four `compare-terrain.mjs` runs described below matched all 86,016 ordered point queries. Of 88,080,384 pixels across 84 frames, one differed by one channel step at 4× MSAA in the dense scene. Repeating the dense camera sequence gave identical pixels. The earlier `193bc00c` build shaded buildings on the CPU. Its point queries also matched, but its colors differed.
+
+#### Reusing footprints and foundations
+
+Build Wasm at `193bc00c` and at `5f909ded`, keeping each checkout's executor. Copy the current `measure-terrain.mjs` into the older checkout for the local edit benchmark. Run `node measure-terrain.mjs --dense --queue` and repeat with `--local` for a single elevation sample. The local benchmark passes the entire 129 × 129 grid back to the core at pitch 42° and bearing 17°. The hill slider regenerates the whole landscape. Each cell gives the range of two Chrome medians in milliseconds at 1024 × 1024, running the builds in both orders with 10 warm-ups and 31 measured updates.
+
+| Change | Submit at `5f909ded` | Submit after | Queue done at `5f909ded` | Queue done after |
+| --- | ---: | ---: | ---: | ---: |
+| One terrain sample | 9.9–10.2 | 1.0–1.1 | 12.2–12.5 | 3.5–4.0 |
+| Hill height | 12.1–12.6 | 9.4–9.5 | 14.5–14.9 | 11.2–14.2 |
+| Roof direction | 11.8–12.5 | 0.6–0.7 | 14.0–14.2 | 3.0 |
+| Roof rise | 2.4–2.5 | 0.6 | 4.8–4.9 | 2.6–2.9 |
+
+For one terrain sample the total transfer fell from 284,048 to 24,112 bytes. Patching individual buildings increased the number of buffer writes from 21 to 51. All 1,024 roofs in this scene are flat, so neither roof control changes their geometry. Omit `--dense` to test 25 mixed roofs. In that scene, direction changes took 2.6–2.7 ms through queue completion, down from 2.9 ms. Whole-landscape changes took 3.3 ms, previously 3.3–3.5 ms.
+
+Run `node compare-terrain.mjs /path/to/previous/examples/webgpu-prototype` with and without `--edits`, then repeat both with `--dense`. The edit sequence includes roof direction, individual terrain samples and a combined edit. Both scenes at one and four samples matched across 84 frames, 88,080,384 pixels and 86,016 ordered point queries.
+
+#### Changing terrain and wall AO across a district
+
+In the 1,024-building scene, changing the hill height or building colors can change one word in each of thousands of vertex records. The renderer checks for more than 32 separate writes to a rebuilt surface buffer. When the pairs fit within the original upload size and WebGPU limits, one compute dispatch per buffer applies the changed words by index. The temporary GPU buffer costs eight bytes per changed word. Each frame submits its updates before the next frame can overwrite the vertices, including when presentation skips a frame. For denser edits the renderer can join runs across gaps of up to 1 KiB. This can increase bytes on individual updates.
+
+The core writes clipped wall instances directly. Flat roofs ignore rise and direction during style evaluation. The demo also keeps 512 KiB of unit elevations to avoid recomputing the synthetic hills. It still scales each sample before rounding to Float32 and rebuilding the terrain grid.
+
+The following measurements predate shader-side wall AO. Build each checkout's Wasm and keep its matching executor. Copy only this version of `measure-terrain.mjs` to the `086422d7` checkout to count writes. Run `node measure-terrain.mjs --dense --queue` in each directory, then repeat in reverse order. These Chrome results at 1024 × 1024 give the range of two medians, each over 31 updates after 10 warm-ups. Times include the input handler and queue completion. Hill height includes generating the demo elevations.
+
+| Change | Queue done at `086422d7` (ms) | Queue done after (ms) | Writes before → after | Bytes before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Hill height | 47.2–48.7 | 14.8–16.2 | 16,045 → 27 | 4,648,272 → 3,353,552 |
+| Wall AO intensity | 37.2–39.8 | 10.5 | 14,349 → 21 | 273,760 → 133,512 |
+| Roof rise on flat roofs | 16.6–16.7 | 4.9 | 1 → 1 | 8,448 → 8,448 |
+
+In a separate `--dense --passes` run, the compute passes averaged 77.3 µs per hill update and 47.7 µs per wall AO update across 50 measured frames. Run `node compare-terrain.mjs /path/to/previous/examples/webgpu-prototype` with and without `--edits`, then repeat both with `--dense`. At `5f909ded`, the 60 frames across camera poses, terrain and wall edits at one and four samples matched on all 62,914,560 pixels and 61,440 ordered point queries.
+
+#### Editing one building in a dense scene
+
+Run `node measure-terrain.mjs --dense --queue` at `aa77e602` and with the tile and mask changes, then repeat in reverse order. Build each checkout's Wasm and use its own executor. The scene has 1,024 flat roofs at 1024 × 1024. Each cell shows the range of two Chrome medians in milliseconds, each over 31 updates after 10 warm-ups.
+
+| Change | Submit at `aa77e602` | Submit with reuse | Queue done at `aa77e602` | Queue done with reuse |
+| --- | ---: | ---: | ---: | ---: |
+| One building's height | 15.1–15.6 | 0.7 | 18.5–19.5 | 2.8–3.1 |
+| Pitch | 2.6 | 0.7–0.8 | 4.4–6.7 | 3.1 |
+| Road width | 2.7–2.8 | 0.6 | 6.8–7.7 | 2.4–3.2 |
+
+Both versions wrote 11,328 bytes per height edit. To isolate Wasm editing and frame preparation, run `node measure-building-edits.mjs path/to/base.wasm path/to/edited.wasm` with matching frame formats.
+
+Run `node measure-terrain.mjs --dense --passes` on an adapter with `timestamp-query` to time the render passes separately. In a separate run, height edits averaged 22.3 µs for the changed mask contributions and 693.3 µs for terrain and buildings. Pitch, road width and terrain lighting changes skipped the mask pass. These are GPU means over 50 inputs after 10 warm-ups. They exclude the texture copy between passes, CPU work and queue waits.
 
 #### Wall AO intensity
 
@@ -285,7 +398,11 @@ Mercator views support rotation, raster imagery, hillshade, color relief, heatma
 
 ### Clipping, pictures and heatmaps
 
-In a rotated view, or where tiles of several zooms meet, a scissor rectangle cannot separate the tiles. A pass then writes the number of the tile that owns each pixel into a texture, and shapes discard the pixels of others. `raster`, `hillshade` and `color-relief` layers send each tile image once, and their paint as a few numbers. The kernels of a heatmap are points with a slot for each feature, summed in a texture of a quarter of the size, as on the CPU.
+In a rotated view, or where tiles of several zooms meet, a scissor rectangle cannot separate the tiles. A pass then writes the number of the tile that owns each pixel into a texture, and shapes discard the pixels of others. `raster`, `hillshade` and `color-relief` layers send each tile image once, and their paint as a few numbers.
+
+[Heatmaps](../../README.md#heatmaps-of-lines-and-polygons) accumulate density in an R16Float texture at a quarter of each output dimension. Points keep a slot per feature. For continuous lines and polygon areas the core clips the geometry to its owning tile and sends one 32-byte instance per segment or horizontal polygon strip. The shader integrates the Gaussian over each instance before applying the shared color ramp. The strip approximation is most visible at sloping edges with small radii.
+
+The executor reuses each layer's density texture when only the color ramp or opacity changes. For pans of up to 32 device pixels per axis from the last rebuild, layers with feature-independent radius and weight can also keep their interior instances. The core sends a translation and clips features near the viewport edges again. It keeps those features at the end of the buffer and draws the ranges in their original order to preserve half-float rounding. Changes to the tile set, geometry, zoom, bearing, viewport size, pixel ratio or kernel parameters trigger a rebuild.
 
 ### Patterns, gradients and dashes by feature
 

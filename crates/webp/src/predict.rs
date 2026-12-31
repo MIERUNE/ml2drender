@@ -639,31 +639,55 @@ impl RunStream {
 
     #[inline(always)]
     fn push_row(&mut self, row: &[Pixel], mut emit: impl FnMut(Pixel, usize)) {
+        #[cfg(all(
+            feature = "simd",
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                target_arch = "x86_64"
+            )
+        ))]
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            self.push_row_with(row, |block, before| crate::diff_mask_64_simd(simd, block, before), &mut emit);
+        });
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                target_arch = "x86_64"
+            )
+        )))]
+        self.push_row_with(row, crate::diff_mask_64_scalar, &mut emit);
+    }
+
+    #[inline(always)]
+    fn push_row_with(
+        &mut self,
+        row: &[Pixel],
+        mut diff_mask: impl FnMut(&[Pixel; 64], &[Pixel; 64]) -> u64,
+        emit: &mut impl FnMut(Pixel, usize),
+    ) {
         if row.is_empty() {
             return;
         }
-        let mut start = 0;
         if !self.started {
             self.prev = row[0];
             self.copies = 0;
             self.started = true;
-            start = 1;
+        } else if row[0] == self.prev {
+            self.copies += 1;
+        } else {
+            emit(self.prev, self.copies);
+            self.prev = row[0];
+            self.copies = 0;
         }
-        let mut i = start;
+        let mut i = 1;
         const BLOCK: usize = 64;
         while i + BLOCK <= row.len() {
-            let block = &row[i..i + BLOCK];
-            let mut mask = 0u64;
-            let mut lead = self.prev;
-            for group_start in (0..BLOCK).step_by(16) {
-                let mut group = 0u32;
-                for j in 0..16 {
-                    let cur = block[group_start + j];
-                    group |= u32::from(u32::from_le_bytes(cur) != u32::from_le_bytes(lead)) << j;
-                    lead = cur;
-                }
-                mask |= (group as u64) << group_start;
-            }
+            let block = row[i..].first_chunk::<BLOCK>().unwrap();
+            let before = row[i - 1..].first_chunk::<BLOCK>().unwrap();
+            let mut mask = diff_mask(block, before);
             if mask == 0 {
                 self.copies += BLOCK;
             } else if mask == u64::MAX {
@@ -767,7 +791,24 @@ fn encode_predicted_with(pixels: &[Pixel], width: u32, height: u32, allow_cache:
     let mut alpha = [0u32; 256];
     let mut short = [0u32; SHORT];
 
-    // Pass 1: choose per-block predictor modes and transform rows in SIMD.
+    // Pass 1: choose per-block predictor modes, transform rows in SIMD, and count
+    // run histograms while each transformed row is still hot in L1 cache.
+    let mut stream = RunStream::new();
+    let mut count_run = |p: Pixel, mut copies: usize| {
+        red[p[0] as usize] += 1;
+        green[p[1] as usize] += 1;
+        blue[p[2] as usize] += 1;
+        alpha[p[3] as usize] += 1;
+        if copies < SHORT {
+            short[copies] += 1;
+        } else {
+            while copies > MAX_COPY {
+                green[GREEN_NO_CACHE - 1] += 1;
+                copies -= MAX_COPY;
+            }
+            green[256 + length(copies).0] += 1;
+        }
+    };
     if let Some(buf) = &mut cached {
         for by in 0..rows_grid {
             let y0 = by * block;
@@ -787,66 +828,10 @@ fn encode_predicted_with(pixels: &[Pixel], width: u32, height: u32, allow_cache:
                 } else {
                     transform_row(row, &pixels[(y - 1) * w..y * w], modes, shift, dst)
                 };
+                stream.push_row(dst, &mut count_run);
             }
-        }
-        if has_alpha {
-            runs(
-                buf,
-                #[inline(always)]
-                |p, mut copies| {
-                    red[p[0] as usize] += 1;
-                    green[p[1] as usize] += 1;
-                    blue[p[2] as usize] += 1;
-                    alpha[p[3] as usize] += 1;
-                    if copies < SHORT {
-                        short[copies] += 1;
-                    } else {
-                        while copies > MAX_COPY {
-                            green[GREEN_NO_CACHE - 1] += 1;
-                            copies -= MAX_COPY;
-                        }
-                        green[256 + length(copies).0] += 1;
-                    }
-                },
-            );
-        } else {
-            runs(
-                buf,
-                #[inline(always)]
-                |p, mut copies| {
-                    red[p[0] as usize] += 1;
-                    green[p[1] as usize] += 1;
-                    blue[p[2] as usize] += 1;
-                    if copies < SHORT {
-                        short[copies] += 1;
-                    } else {
-                        while copies > MAX_COPY {
-                            green[GREEN_NO_CACHE - 1] += 1;
-                            copies -= MAX_COPY;
-                        }
-                        green[256 + length(copies).0] += 1;
-                    }
-                },
-            );
-            alpha[0] = red.iter().sum();
         }
     } else {
-        let mut stream = RunStream::new();
-        let mut count_run = |p: Pixel, mut copies: usize| {
-            red[p[0] as usize] += 1;
-            green[p[1] as usize] += 1;
-            blue[p[2] as usize] += 1;
-            alpha[p[3] as usize] += 1;
-            if copies < SHORT {
-                short[copies] += 1;
-            } else {
-                while copies > MAX_COPY {
-                    green[GREEN_NO_CACHE - 1] += 1;
-                    copies -= MAX_COPY;
-                }
-                green[256 + length(copies).0] += 1;
-            }
-        };
         for by in 0..rows_grid {
             let y0 = by * block;
             let y1 = (y0 + block).min(h);
@@ -867,8 +852,8 @@ fn encode_predicted_with(pixels: &[Pixel], width: u32, height: u32, allow_cache:
                 stream.push_row(&row_buf, &mut count_run);
             }
         }
-        stream.finish(&mut count_run);
     }
+    stream.finish(&mut count_run);
     for n in 1..SHORT {
         green[256 + length(n).0] += short[n];
     }

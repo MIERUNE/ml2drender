@@ -68,6 +68,22 @@ In a browser, the pixels of a `RenderedImage` go straight onto a canvas:
 canvas.getContext('2d')!.putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
 ```
 
+### Heatmaps of lines and polygons
+
+Both the CPU renderer and the WebGPU prototype support `heatmap-geometry-mode` in a heatmap layer's `layout`. The default `point` places heat at every vertex. Use `line` for continuous lines and polygon outlines, or `polygon` to include polygon interiors. Points keep their usual heat in every mode.
+
+```json
+{
+  "id": "coverage",
+  "type": "heatmap",
+  "source": "observations",
+  "layout": { "heatmap-geometry-mode": "polygon" },
+  "paint": { "heatmap-radius": 24, "heatmap-weight": 0.5 }
+}
+```
+
+On a long straight line or well inside a large polygon, the density approaches `heatmap-weight` times `heatmap-intensity`. Overlapping features add their densities. Holes contribute no heat of their own, though heat from their edges can reach inside.
+
 ### Filtering a source
 
 `sourceFilters` hides features of a vector or GeoJSON source in every layer, without changing the layers' own filters. The source and layer filters can each use either legacy syntax or expressions. A feature must pass both. For example, draw [OpenHistoricalMap](https://www.openhistoricalmap.org/) in a given year:
