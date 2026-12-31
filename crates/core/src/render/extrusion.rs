@@ -612,6 +612,8 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let mut coverage = vec![0u16; visible];
     let mut paints = Vec::with_capacity(shapes.len());
 
+    let mut strengths = AoStrengths::default();
+
     // 1. Rasterize roofs into the 2.5D height buffer (higher elevation wins; ties follow style order).
     for (id, shape) in shapes.iter().enumerate() {
         paints.push(RoofPaint::new(&light, shape.color));
@@ -623,6 +625,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         } else {
             0.0
         };
+        strengths.include(ao_strength);
         rasterize_roof(
             &shapes,
             &faces[shape.faces.clone()],
@@ -643,7 +646,12 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     // 2. Release the roof geometry before computing ground ambient occlusion.
     drop(shapes);
     drop(faces);
-    let ao_buf = if ao_radius_px > 0.0 { compute_ground_ao(ao_emitter, bw, bh, ao_radius_px) } else { Vec::new() };
+    let ao_buf = if strengths.peak > 0.0 {
+        compute_ground_ao(ao_emitter, bw, bh, ao_radius_px, strengths)
+    } else {
+        drop(ao_emitter);
+        Vec::new()
+    };
 
     // 3. Grounded geometry needs only a running horizon. Elevated geometry can leave gaps.
     let shadow_buf = if shadows {
@@ -1313,16 +1321,34 @@ fn nearest8(_: &[u16], _: usize, _: &[f32], _: &mut [f32]) -> usize {
     0
 }
 
+// Bounds on positive emitter strengths across shapes. Rasterization only
+// selects a maximum, so each nonzero pixel inherits one of these strengths.
+// The bounds may include offscreen or occluded walls.
+#[derive(Default)]
+struct AoStrengths {
+    peak: f32,
+    mixed: bool,
+}
+
+impl AoStrengths {
+    fn include(&mut self, s: f32) {
+        if s > 0. {
+            self.mixed |= self.peak > 0. && self.peak != s;
+            self.peak = self.peak.max(s);
+        }
+    }
+}
+
 /// Equal-strength emitters on a scanline form a segment. The nearest point
 /// on it determines the strongest occlusion: directly above or below the
 /// segment, or at one of its endpoints. Overlapping segments take the minimum
 /// remaining light, including where walls have different strengths.
-fn compute_ground_ao(mut emitters: Vec<f32>, w: usize, h: usize, radius: f32) -> Vec<f32> {
+fn compute_ground_ao(mut emitters: Vec<f32>, w: usize, h: usize, radius: f32, strengths: AoStrengths) -> Vec<f32> {
     let Some(&first) = emitters.iter().find(|&&s| s > 0.0) else {
         emitters.fill(1.0);
         return emitters;
     };
-    let uniform = emitters.iter().all(|&s| s <= 0.0 || (s - first).abs() <= 1e-4);
+    let uniform = !strengths.mixed || emitters.iter().all(|&s| s <= 0.0 || (s - first).abs() <= 1e-4);
     if uniform && radius > 24.0 {
         return uniform_ao(emitters, w, radius, first);
     }
@@ -1332,9 +1358,18 @@ fn compute_ground_ao(mut emitters: Vec<f32>, w: usize, h: usize, radius: f32) ->
     let mut out = vec![];
     let mut handled = 0.0;
     if radius <= 24.0 && radius > 1.0 {
-        let strong = if uniform { first } else { emitters.iter().copied().fold(0.0, f32::max) };
-        let count = emitters.iter().filter(|&&s| s == strong).count();
-        if count > emitters.len() / 16 {
+        // The first occupied pixel proves the peak is present when it
+        // reaches the shape bound. Otherwise find the peak inside the clip.
+        let strong =
+            if uniform || first == strengths.peak { first } else { emitters.iter().copied().fold(0.0, f32::max) };
+        // Count in blocks so the inner reduction can vectorize and dense
+        // maps stop as soon as more than 1/16 of the pixels qualify.
+        let mut count = 0usize;
+        let dense = emitters.chunks(2048).any(|chunk| {
+            count += chunk.iter().filter(|&&s| s == strong).count();
+            count > emitters.len() / 16
+        });
+        if dense {
             let distance = distances_above(&emitters, w, radius.ceil() as u8, strong, uniform);
             if uniform {
                 // The upward distances now contain all information from the emitters.
@@ -2360,13 +2395,35 @@ mod tests {
             let mut emitters = vec![0.; w * h];
             emitters[..w * 3].fill(0.75);
             let storage = emitters.as_ptr();
-            let light = super::compute_ground_ao(emitters, w, h, radius);
+            let mut strengths = super::AoStrengths::default();
+            strengths.include(0.75);
+            let light = super::compute_ground_ao(emitters, w, h, radius, strengths);
             assert_eq!(light.as_ptr(), storage);
             for (y, row) in light.chunks_exact(w).enumerate() {
                 let dy = y.saturating_sub(2) as f32;
                 let a = (1. - dy * (1. / radius)).clamp(0., 1.);
                 let expected = 1. - 0.75 * a * a.sqrt();
                 assert!(row.iter().all(|&v| v == expected), "radius={radius}, y={y}");
+            }
+        }
+    }
+
+    #[test]
+    fn offscreen_ao_emitters_leave_visible_strengths_unchanged() {
+        let (w, h) = (137, 31);
+        for weaker in [0.7, 0.69995, 0.25] {
+            let mut emitters = vec![0.; w * h];
+            emitters[..300].fill(0.7);
+            emitters[2_048..2_350].fill(weaker);
+            for radius in [1., 6., 15.5, 25.] {
+                let draw = |extra| {
+                    let mut bounds = super::AoStrengths::default();
+                    for s in [0., extra, weaker, 0.7, 0.] {
+                        bounds.include(s);
+                    }
+                    super::compute_ground_ao(emitters.clone(), w, h, radius, bounds)
+                };
+                assert!(draw(0.) == draw(0.95), "weaker={weaker} radius={radius}");
             }
         }
     }
@@ -2384,7 +2441,11 @@ mod tests {
                     };
                 }
                 for r in [0.5f32, 1., 1.5, 2., 5., 7.05, 8.25, 14.99, 15., 15.01, 23.99, 24., 24.01, 260.] {
-                    let actual = super::compute_ground_ao(strengths.clone(), w, h, r);
+                    let mut bounds = super::AoStrengths::default();
+                    for &s in &strengths {
+                        bounds.include(s);
+                    }
+                    let actual = super::compute_ground_ao(strengths.clone(), w, h, r, bounds);
                     let inv = 1.0 / r;
                     for (p, &value) in actual.iter().enumerate() {
                         let mut expected = 1.0f32;
