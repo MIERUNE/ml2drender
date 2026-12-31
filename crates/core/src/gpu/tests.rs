@@ -244,7 +244,7 @@ impl Gpu {
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
                 let used = pieces[0][1] * if d["kind"] == "circle" { 28 } else { 16 };
                 assert!(used <= mesh["vertex"].len(), "used={used} > vertex.len={}", mesh["vertex"].len());
-                let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"]]);
+                let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"], d["light"]]);
                 return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], mesh["vertex"][..used].to_vec())]);
             }
             if d["kind"] == "point" || d["kind"] == "kernel" {
@@ -2714,6 +2714,48 @@ fn an_edited_building_leaves_other_tiles_alone() {
     r.update_geojson("s", &[regular(2, [0.021, -0.02], 0.002, 5)], &[]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert!((1..whole / 2).contains(&gpu.written), "{} of {whole}", gpu.written);
+}
+
+#[test]
+fn extrusion_lighting_wall_ao_and_gradient_update_without_uploading_geometry() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":"gabled"},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-color":"#10a080",
+            "fill-extrusion-roof-color":"#d77f40","fill-extrusion-roof-height":120,
+            "fill-extrusion-ambient-occlusion-wall-intensity":0.5,
+            "fill-extrusion-ambient-occlusion-wall-radius":40}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer])).unwrap();
+    doc["light"] = json!({"anchor":"viewport","position":[1.,90.,45.],"intensity":0.5,
+        "ambient-intensity":0.5,"ambient-color":"#ffffff","color":"#ffffff"});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+    let held = building(&r);
+    // Wall AO no longer splits each wall horizontally into two instances.
+    let wall_instances = held.rows.packed().as_chunks::<3>().0.iter().filter(|row| row[2][0] == WALL_TAG).count();
+    assert_eq!(wall_instances, 6);
+
+    // Viewport-anchored light bearing rotation keeps the mesh and uploads 0 bytes.
+    r.set_view(View { bearing: 45., ..view() });
+    gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+    assert_eq!(gpu.written, 0);
+    assert!(Rc::ptr_eq(&held, &building(&r)));
+
+    // Wall AO intensity/radius and vertical-gradient edits update only draw uniforms.
+    for (property, value) in [
+        ("fill-extrusion-ambient-occlusion-wall-intensity", json!(0.9)),
+        ("fill-extrusion-ambient-occlusion-wall-radius", json!(120)),
+        ("fill-extrusion-vertical-gradient", json!(false)),
+        ("fill-extrusion-vertical-gradient", json!(true)),
+    ] {
+        r.apply_layer_edits_json(
+            &json!([{"type":"paint","id":"houses","property":property,"value":value}]).to_string(),
+        )
+        .unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+        assert_eq!(gpu.written, 0, "{property}");
+        assert!(Rc::ptr_eq(&held, &building(&r)), "{property}");
+    }
 }
 
 #[test]

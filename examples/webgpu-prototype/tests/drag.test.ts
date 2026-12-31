@@ -260,7 +260,11 @@ test('pitch, shared depth and a foreground ridge agree with visible building hit
 });
 
 test('scattered wall colors survive a skipped frame', async () => {
-  assert.deepEqual(await run('skippedWallColors'), { changed: true, equal: true, scattered: true });
+  assert.deepEqual(await run('skippedWallColors', false), { changed: true, equal: true, uploaded: true, scattered: true });
+});
+
+test('wall AO survives a skipped frame without a mesh upload', async () => {
+  assert.deepEqual(await run('skippedWallColors', true), { changed: true, equal: true, uploaded: false, scattered: false });
 });
 
 test('height edits restore unchanged ground AO and skipped uploads invalidate it', async () => {

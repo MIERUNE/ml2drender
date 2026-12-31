@@ -71,6 +71,7 @@ impl SurfacePatch {
 // An extrusion instance occupies three rows. A triangle holds its three
 // vertices. A wall holds opposite corners A and D, then the height and
 // color of C. B is directly below D and shares A's height and color.
+// In a viewport D carries the wall height in its last word.
 // The tag occupies a coordinate slot (0xffffffff is not a finite f32).
 // Keep instances in paint order, including ties in the depth prepass.
 pub(crate) const WALL_TAG: u32 = u32::MAX;
@@ -127,7 +128,7 @@ enum Part {
     Grid(camera::GridView),
     Circles(Vec<[u32; 7]>),
     /// How the view shows them, unless they are already in pixels.
-    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, Option<SurfacePatch>),
+    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3], Option<SurfacePatch>),
     Background([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
     Sheets(Vec<render::Sheeted>),
@@ -718,7 +719,7 @@ impl Renderer {
                 if !ground.is_empty() {
                     tiles.push((
                         (TERRAIN, render::dummy_tile()),
-                        Part::Buildings(Surface::new(ground.into()), None, None, None),
+                        Part::Buildings(Surface::new(ground.into()), None, None, [0.; 3], None),
                     ));
                 }
             }
@@ -782,29 +783,31 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
-                            let (scenes, ao) = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                                render::gpu_extrusions(
-                                    layer,
-                                    &ctx,
-                                    tiles,
-                                    clip,
-                                    &camera,
-                                    previous_ground.as_ref(),
-                                    scene_light(),
-                                    reuse_styles,
-                                    |tile| meshes.extrusions.remove(&(layer.index, *tile)),
-                                    index.as_deref_mut(),
-                                )
-                            })?;
+                            let (scenes, ao, wall) =
+                                self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                    render::gpu_extrusions(
+                                        layer,
+                                        &ctx,
+                                        tiles,
+                                        clip,
+                                        &camera,
+                                        previous_ground.as_ref(),
+                                        scene_light(),
+                                        reuse_styles,
+                                        |tile| meshes.extrusions.remove(&(layer.index, *tile)),
+                                        index.as_deref_mut(),
+                                    )
+                                })?;
                             for (tile, tilt, scene, [faces, mask]) in scenes {
                                 if !scene.rows.is_empty() {
                                     let view = (!camera.tiled).then_some(tilt);
-                                    let part = Part::Buildings(scene.rows.clone(), view, None, faces);
+                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall, faces);
                                     tiles.push(((layer.index, tile), part));
                                 }
                                 if !scene.effects.is_empty() {
                                     let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
-                                    let part = Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), mask);
+                                    let part =
+                                        Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), [0.; 3], mask);
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
                                 if !camera.tiled {
@@ -1128,7 +1131,7 @@ impl Renderer {
                         "mark":0,"pieces":view.pieces(grid),"grid":view.uniforms()}));
                     continue;
                 }
-                Part::Buildings(rows, view, ground, patch) => {
+                Part::Buildings(rows, view, ground, wall, patch) => {
                     let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), ground.is_some());
                     let old = old_buildings.remove(&slot);
                     let (id, cap) = match (&old, patch) {
@@ -1169,8 +1172,15 @@ impl Renderer {
                             draw["shadow"] = json!(scene_light().shadow);
                             draw["sun"] = json!(scene_light().sun().map(|v| v * view.meter));
                         } else {
+                            let (dir, ambient, direct) = scene_light().uniforms();
                             draw["heights"] = json!([view.focus, view.scale]);
                             draw["perspective"] = json!(camera.drape().0);
+                            draw["light"] = json!({
+                                "dir": dir,
+                                "ambient": [ambient[0], ambient[1], ambient[2], wall[0]],
+                                "direct": [direct[0], direct[1], direct[2], wall[1]],
+                                "gradient": wall[2],
+                            });
                         }
                     }
                     draws.push(draw);
