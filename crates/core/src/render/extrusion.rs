@@ -297,8 +297,31 @@ impl RoofPaint {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RoofFace {
+    Triangle([[f64; 2]; 3]),
+    Quad([[f64; 2]; 4]),
+}
+
+// A roof's height and normal depend on the sample position, not on which
+// triangle owns it. Joining convex pairs removes an internal edge and gives
+// the span kernels longer runs, even for narrow buildings.
+fn append_faces(out: &mut Vec<RoofFace>, points: &[[f64; 2]], indices: &[[usize; 3]]) {
+    let mut triangles = indices.iter().copied().peekable();
+    while let Some(a) = triangles.next() {
+        if let Some(&b) = triangles.peek()
+            && let Some(q) = raster::convex_quad(a, b, points)
+        {
+            out.push(RoofFace::Quad(q));
+            triangles.next();
+        } else {
+            out.push(RoofFace::Triangle(a.map(|i| points[i])));
+        }
+    }
+}
+
 struct FeatureShape {
-    triangles: std::ops::Range<usize>,
+    faces: std::ops::Range<usize>,
     height: f32,
     base: f32,
     eaves: f32,
@@ -420,7 +443,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let mut any_elevated = false;
     let mut paths = BucketPaths::default();
     let mut earcut = earcut::Earcut::<f64>::new();
-    let mut triangles = Vec::new();
+    let mut faces = Vec::new();
     let mut tri_idx = Vec::new();
     let mut flat_coords = Vec::new();
     let mut hole_idx = Vec::new();
@@ -519,12 +542,10 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
                     (height - rh.max(0.0)).max(base)
                 };
 
-                let first = triangles.len();
-                for &[i0, i1, i2] in tri_idx.as_chunks::<3>().0 {
-                    triangles.push([flat_coords[i0], flat_coords[i1], flat_coords[i2]]);
-                }
+                let first = faces.len();
+                append_faces(&mut faces, &flat_coords, tri_idx.as_chunks::<3>().0);
                 shapes.push(FeatureShape {
-                    triangles: first..triangles.len(),
+                    faces: first..faces.len(),
                     height,
                     base,
                     eaves,
@@ -601,7 +622,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         };
         rasterize_roof(
             &shapes,
-            &triangles[shape.triangles.clone()],
+            &faces[shape.faces.clone()],
             window,
             ao_strength,
             m_per_px,
@@ -616,9 +637,9 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         );
     }
 
-    // 2. Release the triangles before computing ground ambient occlusion.
+    // 2. Release the roof geometry before computing ground ambient occlusion.
     drop(shapes);
-    drop(triangles);
+    drop(faces);
     let ao_buf = if ao_radius_px > 0.0 { compute_ground_ao(&ao_emitter, bw, bh, ao_radius_px) } else { Vec::new() };
     drop(ao_emitter);
 
@@ -822,6 +843,46 @@ fn mark_groups<S: fearless_simd::Simd>(simd: S, groups: &mut [[u16; 8]], bits: u
     }
 }
 
+// A subrow that misses the center can still own the edge color. In the
+// common cases four adjacent samples either all have centers already or
+// all start a new silhouette. Only overlapping fringes need height lookups.
+#[inline]
+fn fringe_owners(owners: &mut [u32], heights: &[f32], masks: &[u16], shapes: &[FeatureShape], id: u32) {
+    let update = |owner: &mut u32, height: f32, mask: u16| {
+        if height < 0.0 && (mask == 0 || shapes[id as usize].height >= shapes[*owner as usize].height) {
+            *owner = id;
+        }
+    };
+    #[cfg(simd)]
+    let (owners, heights, masks) = {
+        let (groups, owners) = owners.as_chunks_mut::<4>();
+        let (z, heights) = heights.as_chunks::<4>();
+        let (coverage, masks) = masks.as_chunks::<4>();
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            use fearless_simd::{f32x4, prelude::*, u32x4};
+            let new = u32x4::splat(simd, id);
+            let zero = f32x4::splat(simd, 0.);
+            for ((dst, h), mask) in groups.iter_mut().zip(z).zip(coverage) {
+                let edge = f32x4::from_slice(simd, h).simd_lt(zero);
+                if !edge.any_true() {
+                    continue;
+                }
+                if *mask == [0; 4] {
+                    *dst = edge.select(new, u32x4::from_slice(simd, dst)).to_array();
+                } else {
+                    for i in 0..4 {
+                        update(&mut dst[i], h[i], mask[i]);
+                    }
+                }
+            }
+        });
+        (owners, heights, masks)
+    };
+    for ((owner, &height), &mask) in owners.iter_mut().zip(heights).zip(masks) {
+        update(owner, height, mask);
+    }
+}
+
 /// Flat, grounded roofs need just a height and material per center sample.
 /// Equal heights keep the last material. All walls contribute to AO.
 #[cfg(simd)]
@@ -853,7 +914,7 @@ fn flat_centers<S: fearless_simd::Simd>(
 #[allow(clippy::too_many_arguments)]
 fn rasterize_roof(
     shapes: &[FeatureShape],
-    triangles: &[[[f64; 2]; 3]],
+    faces: &[RoofFace],
     window: RoofWindow,
     ao_strength: f32,
     m_per_px: f64,
@@ -872,100 +933,125 @@ fn rasterize_roof(
     let frame = shape.frame;
     let track_ao = !ao_emitter.is_empty() && ao_strength > 0.0;
 
-    for &tri in triangles {
-        // The original roof scan includes right and bottom edges. Reflect X
-        // so the shared left/bottom scan preserves ties at pixel centers.
-        // An odd grid preserves one center sample for AO and shadows. Union
-        // subpixel bits across triangles so internal diagonals and adjoining
-        // roofs never blend twice or expose the underlying ground.
-        let width = 3 * bw;
-        let pts = tri.map(|p| [(bw as f64 - (p[0] - origin_x)) * 3.0, (p[1] - origin_y) * 3.0]);
-        let Some(setup) = raster::Setup::new([0, 0, width, 3 * bh], pts) else { continue };
-        setup.runs(|sy, left, right| {
-            let (start, end) = (width - right, width - left);
-            let y = sy / 3;
-            let row = y * bw;
-            let shift = 3 * (sy % 3);
-            // The center sample owns the material wherever it hits a roof. At
-            // the fringe, use the highest covering roof so a lower deck drawn
-            // later cannot recolor the silhouette. Equal heights keep draw order.
-            let visible_y = (window.y0..window.y1).contains(&y);
-            let a = start.max(3 * window.x0);
-            let b = end.min(3 * window.x1);
-            if visible_y && a < b {
-                let base = window.index(window.x0, y);
-                let lo = a / 3;
-                let hi = b.div_ceil(3);
-                let range = base + (lo - window.x0)..base + (hi - window.x0);
-                let owners = &mut roof_ids[range.clone()];
-                for ((owner, &height), &mask) in
-                    owners.iter_mut().zip(&height_buf[row + lo..row + hi]).zip(&coverage[range])
-                {
-                    if height < 0.0 && (mask == 0 || shape.height >= shapes[*owner as usize].height) {
-                        *owner = id;
-                    }
-                }
-                mark_run(a - 3 * window.x0, b - 3 * window.x0, shift, &mut coverage[base..base + window.width()]);
-            }
-            if shift != 3 {
-                return;
-            }
-            let centers = (start + 1) / 3..(end + 1) / 3;
-            #[cfg(simd)]
-            let centers = if centers.len() >= 4
-                && flat
-                && normal_buf.is_empty()
-                && columns.is_none()
-                && visible_y
-                && centers.start >= window.x0
-                && centers.end <= window.x1
-            {
-                let count = centers.len() / 4 * 4;
-                let i = row + centers.start;
-                let heights = &mut height_buf[i..i + count];
-                let vi = window.index(centers.start, y);
-                let owners = &mut roof_ids[vi..vi + count];
-                let emitters = if track_ao { &mut ao_emitter[i..i + count] } else { &mut [][..] };
-                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-                    flat_centers(simd, heights, owners, emitters, shape.height, id, ao_strength));
-                centers.start + count..centers.end
-            } else {
-                centers
+    // Reflect X to preserve right/bottom inclusion. The odd grid keeps
+    // center samples for AO and shadows while unioning edge coverage.
+    let width = 3 * bw;
+    let clip = [0, 0, width, 3 * bh];
+    let project = |p: [f64; 2]| [(bw as f64 - (p[0] - origin_x)) * 3.0, (p[1] - origin_y) * 3.0];
+    let mut run = |sy: usize, left: usize, right: usize| {
+        let (start, end) = (width - right, width - left);
+        let y = sy / 3;
+        let row = y * bw;
+        let shift = 3 * (sy % 3);
+        // The center sample owns the material wherever it hits a roof. At
+        // the fringe, use the highest covering roof so a lower deck drawn
+        // later cannot recolor the silhouette. Equal heights keep draw order.
+        let visible_y = (window.y0..window.y1).contains(&y);
+        let a = start.max(3 * window.x0);
+        let b = end.min(3 * window.x1);
+        if visible_y && a < b {
+            let base = window.index(window.x0, y);
+            let lo = a / 3;
+            let hi = b.div_ceil(3);
+            let mut fringe = |xs: std::ops::Range<usize>| {
+                let range = base + (xs.start - window.x0)..base + (xs.end - window.x0);
+                fringe_owners(
+                    &mut roof_ids[range.clone()],
+                    &height_buf[row + xs.start..row + xs.end],
+                    &coverage[range],
+                    shapes,
+                    id,
+                );
             };
-            for x in centers {
-                let idx = row + x;
-                if track_ao && ao_strength > ao_emitter[idx] {
-                    ao_emitter[idx] = ao_strength;
+            if shift == 3 {
+                // Center hits set their own material below. Only the two
+                // endpoints of this subrow can miss a pixel center.
+                if a % 3 == 2 {
+                    fringe(lo..lo + 1);
                 }
-                let (z, normal) = if flat {
-                    (shape.height, [0.0f32, 0.0, 1.0])
-                } else {
-                    eval_pitched_roof(
-                        shape.roof_shape,
-                        frame,
-                        shape.radial.as_ref(),
-                        [x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y],
-                        shape.eaves,
-                        rise,
-                        m_per_px,
-                    )
-                };
-                // All solid intervals cast shadows. Only the highest roof receives light here.
-                if let Some(columns) = columns.as_deref_mut() {
-                    columns.insert(idx, height_buf[idx], shape.base, z);
+                if b % 3 == 1 {
+                    fringe(hi - 1..hi);
                 }
-                if z >= height_buf[idx] {
-                    height_buf[idx] = z;
-                    if visible_y && (window.x0..window.x1).contains(&x) {
-                        let vi = window.index(x, y);
-                        if !normal_buf.is_empty() {
-                            normal_buf[vi] = normal;
-                        }
-                        roof_ids[vi] = id;
+            } else {
+                fringe(lo..hi);
+            }
+            mark_run(a - 3 * window.x0, b - 3 * window.x0, shift, &mut coverage[base..base + window.width()]);
+        }
+        if shift != 3 {
+            return;
+        }
+        let centers = (start + 1) / 3..(end + 1) / 3;
+        #[cfg(simd)]
+        let centers = if centers.len() >= 4
+            && flat
+            && normal_buf.is_empty()
+            && visible_y
+            && centers.start >= window.x0
+            && centers.end <= window.x1
+            // A bridge elsewhere in the tile does not prevent a grounded
+            // span from using SIMD. A zero head means solid down to ground.
+            && columns.as_ref().is_none_or(|c| {
+                shape.base == 0.0 && c.heads[row + centers.start..row + centers.end].iter().all(|h| h.0 == 0)
+            }) {
+            let count = centers.len() / 4 * 4;
+            let i = row + centers.start;
+            let heights = &mut height_buf[i..i + count];
+            let vi = window.index(centers.start, y);
+            let owners = &mut roof_ids[vi..vi + count];
+            let emitters = if track_ao { &mut ao_emitter[i..i + count] } else { &mut [][..] };
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                flat_centers(simd, heights, owners, emitters, shape.height, id, ao_strength));
+            centers.start + count..centers.end
+        } else {
+            centers
+        };
+        for x in centers {
+            let idx = row + x;
+            if track_ao && ao_strength > ao_emitter[idx] {
+                ao_emitter[idx] = ao_strength;
+            }
+            let (z, normal) = if flat {
+                (shape.height, [0.0f32, 0.0, 1.0])
+            } else {
+                eval_pitched_roof(
+                    shape.roof_shape,
+                    frame,
+                    shape.radial.as_ref(),
+                    [x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y],
+                    shape.eaves,
+                    rise,
+                    m_per_px,
+                )
+            };
+            // All solid intervals cast shadows. Only the highest roof receives light here.
+            if let Some(columns) = columns.as_deref_mut() {
+                columns.insert(idx, height_buf[idx], shape.base, z);
+            }
+            if z >= height_buf[idx] {
+                height_buf[idx] = z;
+                if visible_y && (window.x0..window.x1).contains(&x) {
+                    let vi = window.index(x, y);
+                    if !normal_buf.is_empty() {
+                        normal_buf[vi] = normal;
                     }
+                    roof_ids[vi] = id;
                 }
             }
-        });
+        }
+    };
+    for &face in faces {
+        match face {
+            RoofFace::Triangle(t) => {
+                if let Some(setup) = raster::Setup::new(clip, t.map(project)) {
+                    setup.runs(&mut run);
+                }
+            }
+            RoofFace::Quad(q) => {
+                if let Some(setup) = raster::Setup::quad(clip, q.map(project)) {
+                    setup.runs(&mut run);
+                }
+            }
+        }
     }
 }
 
@@ -2168,6 +2254,82 @@ mod tests {
     }
 
     #[test]
+    fn joined_roofs_match_triangles_across_clips_and_elevated_columns() {
+        use super::{FeatureShape, RoofFace, RoofFrame, RoofShape, RoofWindow, ShadowColumns};
+        let shapes = [12., 8.].map(|height| FeatureShape {
+            faces: 0..1,
+            height,
+            base: 0.,
+            eaves: height,
+            color: [0; 3],
+            roof_shape: RoofShape::Flat,
+            frame: RoofFrame::default(),
+            radial: None,
+        });
+        let draw = |faces: &[RoofFace]| {
+            let mut heights = [-1.; 19 * 7];
+            let mut ids = [0; 19 * 7];
+            let mut coverage = [0; 19 * 7];
+            let mut ao = [0.; 19 * 7];
+            // One scanline crosses a bridge. Other scanlines are grounded.
+            let bridge = 3 * 19 + 8;
+            let mut columns = ShadowColumns::new(heights.len());
+            columns.insert(bridge, -1., 15., 20.);
+            heights[bridge] = 20.;
+            super::rasterize_roof(
+                &shapes,
+                faces,
+                RoofWindow { x0: 0, y0: 0, x1: 19, y1: 7 },
+                0.6,
+                1.,
+                (0., 0., 19, 7),
+                &mut heights,
+                Some(&mut columns),
+                &mut ao,
+                &mut [],
+                &mut ids,
+                &mut coverage,
+                1,
+            );
+            let mut intervals = Vec::new();
+            columns.for_each(columns.heads[bridge], heights[bridge], |lo, hi| intervals.push((lo, hi)));
+            assert_eq!(intervals, [(15., 20.), (0., 8.)]);
+            (heights, ids, coverage, ao)
+        };
+        let indices = [[0, 1, 2], [2, 3, 0]];
+        for offset in [0., 1. / 6., 0.5, 0.75] {
+            let points = [[-2., offset], [17. + offset, -1.], [16., 5. + offset], [2., 7.]];
+            let mut faces = Vec::new();
+            super::append_faces(&mut faces, &points, &indices);
+            assert!(matches!(faces.as_slice(), [RoofFace::Quad(_)]));
+            let triangles = indices.map(|t| RoofFace::Triangle(t.map(|i| points[i])));
+            assert_eq!(draw(&faces), draw(&triangles));
+        }
+        let mut concave = Vec::new();
+        super::append_faces(&mut concave, &[[0., 0.], [4., 0.], [1., 1.], [0., 4.]], &indices);
+        assert!(matches!(concave.as_slice(), [RoofFace::Triangle(_), RoofFace::Triangle(_)]));
+    }
+
+    #[test]
+    fn overlapping_fringes_keep_the_highest_owner_and_center_hits() {
+        let shapes = [2., 11., 7.].map(|height| super::FeatureShape {
+            faces: 0..0,
+            height,
+            base: 0.,
+            eaves: height,
+            color: [0; 3],
+            roof_shape: super::RoofShape::Flat,
+            frame: super::RoofFrame::default(),
+            radial: None,
+        });
+        let mut ids = [0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0];
+        let heights = [-1., 2., -1., -1., -1., -1., 2., 11., -1., -1., 2.];
+        let coverage = [0, 0, 0, 0, 1, 1, 0x1ff, 0x1ff, 1, 0, 1];
+        super::fringe_owners(&mut ids, &heights, &coverage, &shapes, 2);
+        assert_eq!(ids, [2, 0, 2, 2, 2, 1, 0, 1, 1, 2, 0]);
+    }
+
+    #[test]
     fn fractional_roof_edges_and_no_cracks_or_double_blending() {
         // Two triangles forming a square, displaced one third of a pixel.
         let pts = [
@@ -2179,9 +2341,9 @@ mod tests {
         let mut heights = [-1.0; 9];
         let mut ids = [0; 9];
         let mut masks = [0; 9];
-        let triangles = [[0, 1, 2], [0, 2, 3]].map(|corners| corners.map(|k| pts[k]));
+        let faces = [[0, 1, 2], [0, 2, 3]].map(|corners| super::RoofFace::Triangle(corners.map(|k| pts[k])));
         let shapes = [0, 1].map(|i| super::FeatureShape {
-            triangles: i..i + 1,
+            faces: i..i + 1,
             height: 2.,
             base: 0.,
             eaves: 2.,
@@ -2193,7 +2355,7 @@ mod tests {
         for i in 0..shapes.len() {
             super::rasterize_roof(
                 &shapes,
-                &triangles[shapes[i].triangles.clone()],
+                &faces[shapes[i].faces.clone()],
                 super::RoofWindow { x0: 0, y0: 0, x1: 3, y1: 3 },
                 0.,
                 1.,
@@ -2214,9 +2376,10 @@ mod tests {
 
     #[test]
     fn flat_roof_spans_match_the_general_path_with_ties_and_partial_groups() {
-        let triangles = [[[0., 0.], [19., 0.], [19., 4.]], [[0., 0.], [19., 4.], [0., 4.]]];
+        let triangles =
+            [[[0., 0.], [19., 0.], [19., 4.]], [[0., 0.], [19., 4.], [0., 4.]]].map(super::RoofFace::Triangle);
         let make_shape = |height| super::FeatureShape {
-            triangles: 0..2,
+            faces: 0..2,
             height,
             base: 0.,
             eaves: height,
