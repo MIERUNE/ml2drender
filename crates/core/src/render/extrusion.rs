@@ -604,8 +604,11 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         );
     }
 
-    // 2. Ground Ambient Occlusion via exact 2D Euclidean Distance Transform (`nearness^1.5` falloff).
+    // The shadow sweep no longer needs triangle geometry or AO emitters.
+    drop(shapes);
     let ao_buf = if ao_radius_px > 0.0 { compute_ground_ao(&ao_emitter, bw, bh, ao_radius_px) } else { Vec::new() };
+
+    drop(ao_emitter);
 
     // 3. Grounded geometry needs only a running horizon. Elevated geometry can leave gaps.
     let shadow_buf = if shadows {
@@ -930,111 +933,104 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
     [v[0] / len, v[1] / len, v[2] / len]
 }
 
-/// Exact 2D Euclidean Distance Transform (Felzenszwalb & Huttenlocher, O(W*H)) for Ground AO,
-/// with falloff `strength * nearness * sqrt(nearness)`.
-fn compute_ground_ao(ao_emitter: &[f32], bw: usize, bh: usize, radius_px: f32) -> Vec<f32> {
-    const INF: f32 = 1e12;
-    let n = bw * bh;
-    let mut dist = vec![INF; n];
-    let mut max_strength = 0.0f32;
-    let mut uniform_strength = true;
-    for i in 0..n {
-        let s = ao_emitter[i];
-        if s > 0.0 {
-            dist[i] = 0.0;
-            if max_strength == 0.0 {
-                max_strength = s;
-            } else if (s - max_strength).abs() > 1e-4 {
-                uniform_strength = false;
-                max_strength = max_strength.max(s);
-            }
-        }
-    }
-    if max_strength <= 0.0 {
-        return vec![1.0; n];
+/// Equal-strength emitters on a scanline form a segment. The nearest point
+/// on it determines the strongest occlusion: directly above or below the
+/// segment, or at one of its endpoints. Overlapping segments take the minimum
+/// remaining light, including where walls have different strengths.
+fn compute_ground_ao(emitters: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
+    let Some(&first) = emitters.iter().find(|&&s| s > 0.0) else {
+        return vec![1.0; w * h];
+    };
+    let uniform = emitters.iter().all(|&s| s <= 0.0 || (s - first).abs() <= 1e-4);
+    // Wide, uniform kernels are cheaper as a distance transform. Keep short
+    // radii on the segment path, which skips empty parts of a tile.
+    if uniform && radius > 24.0 {
+        return uniform_ao(emitters, w, h, radius, first);
     }
 
-    let max_dim = bw.max(bh);
-    let mut v = vec![0usize; max_dim];
-    let mut z = vec![0.0f32; max_dim + 1];
-    let mut f = vec![0.0f32; max_dim];
-    let mut out = vec![0.0f32; max_dim];
+    let inv = 1.0 / radius;
+    let r2 = radius * radius;
+    let r = (radius.ceil() as usize).saturating_sub(1).min(w.max(h));
+    let falloff = |dx: usize, dy: usize| {
+        let d2 = (dx as f32) * (dx as f32) + (dy as f32) * (dy as f32);
+        let a = if d2 < r2 { (1.0 - d2.sqrt() * inv).clamp(0.0, 1.0) } else { 0.0 };
+        // Keep both factors so strength * a * sqrt(a) rounds as before.
+        (a, a.sqrt())
+    };
+    // Bound scratch space even at extreme zoom. A larger radius still uses
+    // the requested falloff beyond the table.
+    let side = (r + 1).min(MAX_PAD_PX + 1);
+    let mut kernel = Vec::with_capacity(side * side);
+    for dy in 0..side {
+        kernel.extend((0..side).map(|dx| falloff(dx, dy)));
+    }
 
-    if uniform_strength {
-        for x in 0..bw {
-            for y in 0..bh {
-                f[y] = dist[y * bw + x];
+    let mut out = vec![1.0f32; w * h];
+    for (y, row) in emitters.chunks_exact(w).enumerate() {
+        let mut x = 0;
+        while x < w {
+            let strength = row[x];
+            if strength <= 0.0 {
+                x += 1;
+                continue;
             }
-            edt_1d(&f[..bh], &mut out[..bh], &mut v[..bh], &mut z[..=bh]);
-            for y in 0..bh {
-                dist[y * bw + x] = out[y];
+            let start = x;
+            x += 1;
+            while x < w && row[x] == strength {
+                x += 1;
             }
-        }
-
-        let r2 = radius_px * radius_px;
-        let inv_r = 1.0 / radius_px;
-        let mut ao = vec![1.0f32; n];
-        for y in 0..bh {
-            let row = y * bw;
-            edt_1d(&dist[row..row + bw], &mut out[..bw], &mut v[..bw], &mut z[..=bw]);
-            for x in 0..bw {
-                let d2 = out[x];
-                if d2 < r2 {
-                    let nearness = (1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0);
-                    ao[row + x] = 1.0 - max_strength * nearness * nearness.sqrt();
+            let s = if uniform { first } else { strength };
+            for ny in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                let dy = y.abs_diff(ny);
+                let light = |dx| {
+                    let (a, root) = if dx < side && dy < side { kernel[dy * side + dx] } else { falloff(dx, dy) };
+                    1.0 - s * a * root
+                };
+                let dst = &mut out[ny * w..(ny + 1) * w];
+                let center = light(0);
+                for v in &mut dst[start..x] {
+                    *v = v.min(center);
                 }
-            }
-        }
-        return ao;
-    }
-
-    let r_i = radius_px.ceil() as isize;
-    let r2 = radius_px * radius_px;
-    let inv_r = 1.0 / radius_px;
-    let mut occ = vec![0.0f32; n];
-    for y in 0..bh {
-        let row = y * bw;
-        for x in 0..bw {
-            let s = ao_emitter[row + x];
-            if s <= 0.0 {
-                continue;
-            }
-            let interior = x > 0
-                && x + 1 < bw
-                && y > 0
-                && y + 1 < bh
-                && ao_emitter[row + x - 1] >= s
-                && ao_emitter[row + x + 1] >= s
-                && ao_emitter[row - bw + x] >= s
-                && ao_emitter[row + bw + x] >= s;
-            if interior {
-                occ[row + x] = occ[row + x].max(s);
-                continue;
-            }
-            let y0 = (y as isize - r_i).max(0) as usize;
-            let y1 = ((y as isize + r_i) as usize).min(bh - 1);
-            let x0 = (x as isize - r_i).max(0) as usize;
-            let x1 = ((x as isize + r_i) as usize).min(bw - 1);
-            for ny in y0..=y1 {
-                let dy = (ny as f32) - (y as f32);
-                let dy2 = dy * dy;
-                let nrow = ny * bw;
-                for nx in x0..=x1 {
-                    let dx = (nx as f32) - (x as f32);
-                    let d2 = dx * dx + dy2;
-                    if d2 < r2 {
-                        let nearness = (1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0);
-                        let val = s * nearness * nearness.sqrt();
-                        let dst = &mut occ[nrow + nx];
-                        if val > *dst {
-                            *dst = val;
-                        }
-                    }
+                for (i, v) in dst[start.saturating_sub(r)..start].iter_mut().rev().enumerate() {
+                    *v = v.min(light(i + 1));
+                }
+                for (i, v) in dst[x..(x + r).min(w)].iter_mut().enumerate() {
+                    *v = v.min(light(i + 1));
                 }
             }
         }
     }
-    occ.into_iter().map(|o| (1.0 - o).clamp(0.0, 1.0)).collect()
+    out
+}
+
+/// For binary input two vertical scans give exact distances. Reuse that
+/// buffer for squared distances and then for the horizontal EDT output.
+fn uniform_ao(emitters: &[f32], w: usize, h: usize, radius: f32, strength: f32) -> Vec<f32> {
+    let mut distance = vec![0.0; w * h];
+    let mut prev = vec![1e6f32; w];
+    for (row, src) in distance.chunks_exact_mut(w).zip(emitters.chunks_exact(w)) {
+        for ((v, d), &s) in row.iter_mut().zip(&mut prev).zip(src) {
+            *d = if s > 0.0 { 0.0 } else { *d + 1.0 };
+            *v = *d;
+        }
+    }
+    prev.fill(1e6);
+    let mut sites = vec![0; w];
+    let mut breaks = vec![0.0; w + 1];
+    let mut squared = vec![0.0; w];
+    let inv = 1.0 / radius;
+    for row in distance.chunks_exact_mut(w).rev() {
+        for (v, d) in row.iter_mut().zip(&mut prev) {
+            *d = v.min(*d + 1.0);
+            *v = *d * *d;
+        }
+        edt_1d(row, &mut squared, &mut sites, &mut breaks);
+        for (v, &d2) in row.iter_mut().zip(&squared) {
+            let a = (1.0 - d2.sqrt() * inv).clamp(0.0, 1.0);
+            *v = if d2 < radius * radius { 1.0 - strength * a * a.sqrt() } else { 1.0 };
+        }
+    }
+    distance
 }
 
 /// 1D squared Euclidean distance transform in O(n) via lower envelope of parabolas.
@@ -1561,6 +1557,39 @@ fn smooth_shadows_depth_aware(raw: &[f32], height_buf: &[f32], bw: usize, bh: us
 mod tests {
     use crate::{Renderer, View};
     use serde_json::json;
+
+    #[test]
+    fn ao_segments_and_wide_distance_transform_match_point_emitters() {
+        for (w, h) in [(1, 7), (13, 9), (29, 4), (264, 2)] {
+            for mixed in [false, true] {
+                let mut strengths = vec![0.0; w * h];
+                for (i, s) in strengths.iter_mut().enumerate() {
+                    *s = match (i * 17 + i / w) % 23 {
+                        0..=4 if mixed => 0.24,
+                        5..=15 => 0.77,
+                        _ => 0.0,
+                    };
+                }
+                for r in [0.5f32, 1., 1.5, 5., 23.99, 24., 24.01, 260.] {
+                    let actual = super::compute_ground_ao(&strengths, w, h, r);
+                    let inv = 1.0 / r;
+                    for (p, &value) in actual.iter().enumerate() {
+                        let mut expected = 1.0f32;
+                        for (q, &s) in strengths.iter().enumerate() {
+                            let dx = (p % w).abs_diff(q % w);
+                            let dy = (p / w).abs_diff(q / w);
+                            let d2 = (dx * dx + dy * dy) as f32;
+                            if d2 < r * r {
+                                let a = (1.0 - d2.sqrt() * inv).clamp(0.0, 1.0);
+                                expected = expected.min(1.0 - s * a * a.sqrt());
+                            }
+                        }
+                        assert_eq!(value, expected, "{w}x{h} r={r} mixed={mixed} pixel={p}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn fractional_roof_edges_and_no_cracks_or_double_blending() {
