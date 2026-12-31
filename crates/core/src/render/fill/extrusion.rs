@@ -143,54 +143,70 @@ pub(crate) fn gpu_extrusions(
                 let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
                 let (low, anchor) = camera.foundation(points, &to_world);
                 let foot = if base == 0. && height > 0. { low - anchor } else { base };
-                let mut face =
-                    |tri: [Vertex; 3], color: &ex::Value, normal: Vertex, wall_side: bool, effects: &mut Effects| {
-                        let [r, g, b, a] = super::super::color(color, 1.);
-                        let alpha = opacity as f32;
-                        let rgb = [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. });
-                        let mut emit = |tri: [Vertex; 3]| {
-                            if light.shadow > 0. && height > 0. {
-                                light.cast(
-                                    tri.map(|[x, y, h]| {
-                                        let [u, v] = screen([x, y]);
-                                        [u, v, h]
-                                    }),
-                                    camera.meter(),
-                                    opacity,
-                                    effects,
-                                );
-                            }
-                            if wall_side && camera.tiled {
-                                return;
-                            }
-                            let world = tri.map(|[x, y, h]| {
-                                let [u, v] = to_world([x, y]);
-                                [u + translate[0], v + translate[1], anchor + h]
-                            });
-                            camera.triangle(world, |[x, y, z], elevation| {
-                                let above = (elevation - anchor - foot).max(0.);
-                                let grad = if wall_side && gradient && height > foot {
-                                    0.72 + 0.28 * above / (height - foot)
-                                } else {
-                                    1.
-                                };
-                                let ao = if wall_side && wall_radius > 0. {
-                                    wall_ao * (1. - above / wall_radius).max(0.)
-                                } else {
-                                    0.
-                                };
-                                let [lr, lg, lb] = light.factor(normal, ao).map(|c| c * grad as f32);
-                                let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
-                                    .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-                                rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
-                            });
-                        };
-                        if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
-                            emit(tri);
-                        } else {
-                            clip(&tri, emit);
+                let mut face = |tri: [Vertex; 3],
+                                color: &ex::Value,
+                                normal: Option<Vertex>,
+                                wall_side: bool,
+                                effects: &mut Effects| {
+                    let [r, g, b, a] = super::super::color(color, 1.);
+                    let alpha = opacity as f32;
+                    let rgb = [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. });
+                    let mut emit = |tri: [Vertex; 3]| {
+                        if light.shadow > 0. && height > 0. {
+                            light.cast(
+                                tri.map(|[x, y, h]| {
+                                    let [u, v] = screen([x, y]);
+                                    [u, v, h]
+                                }),
+                                camera.meter(),
+                                opacity,
+                                effects,
+                            );
                         }
+                        if wall_side && camera.tiled {
+                            return;
+                        }
+                        let world = tri.map(|[x, y, h]| {
+                            let [u, v] = to_world([x, y]);
+                            [u + translate[0], v + translate[1], anchor + h]
+                        });
+                        let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
+                            let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
+                                .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+                            rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
+                        };
+                        let Some(normal) = normal else {
+                            // Shared roof vertices must get the same lighting regardless
+                            // of which footprint triangle or tile emitted them.
+                            let lit = std::array::from_fn(|i| {
+                                let [x, y, _] = tri[i];
+                                let n = profile.smooth_normal([x, y], meter);
+                                (world[i], light.incidence(n))
+                            });
+                            camera.clip_triangle(lit, |p, cos| write(p, light.diffuse(cos, 0.)));
+                            return;
+                        };
+                        camera.triangle(world, |p, elevation| {
+                            let above = (elevation - anchor - foot).max(0.);
+                            let grad = if wall_side && gradient && height > foot {
+                                0.72 + 0.28 * above / (height - foot)
+                            } else {
+                                1.
+                            };
+                            let ao = if wall_side && wall_radius > 0. {
+                                wall_ao * (1. - above / wall_radius).max(0.)
+                            } else {
+                                0.
+                            };
+                            write(p, light.factor(normal, ao).map(|c| c * grad as f32));
+                        });
                     };
+                    if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
+                        emit(tri);
+                    } else {
+                        clip(&tri, emit);
+                    }
+                };
                 let mut storage = bucket.triangles.borrow_mut();
                 let tris = polygon.ensure_triangles(
                     points,
@@ -202,7 +218,8 @@ pub(crate) fn gpu_extrusions(
                 );
                 for tri in tris.as_chunks::<3>().0 {
                     profile.triangles([0, 1, 2].map(|i| points[tri[i]]), |facet| {
-                        face(facet, &roof, roof_normal(facet, meter), false, effects);
+                        let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
+                        face(facet, &roof, normal, false, effects);
                     });
                 }
                 if foot == height {
@@ -229,8 +246,8 @@ pub(crate) fn gpu_extrusions(
                             let a = [c[0], c[1], foot];
                             let b = [d[0], d[1], foot];
                             let mut quad = |a, b, c, d| {
-                                face([a, b, d], &wall, normal, true, effects);
-                                face([a, d, c], &wall, normal, true, effects);
+                                face([a, b, d], &wall, Some(normal), true, effects);
+                                face([a, d, c], &wall, Some(normal), true, effects);
                             };
                             // Add a horizontal break so AO fades over meters, not the entire facade.
                             if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {

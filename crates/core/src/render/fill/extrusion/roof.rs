@@ -140,8 +140,41 @@ impl Roof {
         Self { profile, top, rise, axes, cuts }
     }
 
+    fn uv(&self, p: Point) -> Point {
+        self.axes.map(|a| dot(a, p).clamp(-1., 1.))
+    }
+
+    pub(super) fn curved(&self) -> bool {
+        matches!(self.profile, Profile::Round | Profile::Dome { .. })
+    }
+
+    // Analytic normal of the height field. Scale (-dh/dx, -dh/dy, 1)
+    // by the normalized height to avoid division by zero at the eaves.
+    pub(super) fn smooth_normal(&self, p: Point, units_per_meter: f64) -> Vertex {
+        let [u, v] = self.uv(p);
+        let (du, dv, z) = match self.profile {
+            Profile::Round => (u, 0., (1. - u * u).sqrt()),
+            Profile::Dome { rectangular: false } => (u, v, (1. - u * u - v * v).max(0.).sqrt()),
+            Profile::Dome { rectangular: true } => {
+                let (a, b) = (1. - u * u, 1. - v * v);
+                if a.max(b) < 1e-10 {
+                    // The derivative depends on the path at a corner. Use
+                    // the diagonal limit for every triangle meeting there.
+                    (u, v, 1.)
+                } else {
+                    (u * b, v * a, (a * b).sqrt())
+                }
+            }
+            _ => unreachable!("only curved roofs have smooth normals"),
+        };
+        let slope = |i: usize| self.rise * units_per_meter * (du * self.axes[0][i] + dv * self.axes[1][i]);
+        let (x, y) = (slope(0), slope(1));
+        let len = (x * x + y * y + z * z).sqrt();
+        [x / len, y / len, z / len]
+    }
+
     fn vertex(&self, p: Point) -> Vertex {
-        let [u, v] = self.axes.map(|a| dot(a, p).clamp(-1., 1.));
+        let [u, v] = self.uv(p);
         let broken = |r: f64| if r < 0.65 { 1. - 0.3 * r / 0.65 } else { 2. * (1. - r) };
         let h = match self.profile {
             Profile::Flat => 1.,
@@ -227,6 +260,45 @@ impl Roof {
 mod tests {
     use super::*;
     const RING: [Point; 4] = [[-2., -4.], [2., -4.], [2., 4.], [-2., 4.]];
+
+    #[test]
+    fn curved_normals_follow_the_surface_in_metric_space() {
+        for shape in ["round", "dome"] {
+            let roof = Roof::new(shape, &RING, Some(37.), Some(2.), 15., 0., 0.25);
+            for p in [[0., 0.], [-1., 2.], [0.9, -1.3]] {
+                let n = roof.smooth_normal(p, 4.);
+                assert!((n.iter().map(|x| x * x).sum::<f64>() - 1.).abs() < 1e-12);
+                assert!(n[2] > 0.);
+                for axis in 0..2 {
+                    let height = |delta| {
+                        let mut q = p;
+                        q[axis] += delta;
+                        roof.vertex(q)[2] * 4.
+                    };
+                    let slope = (height(1e-5) - height(-1e-5)) / 2e-5;
+                    assert!((n[axis] + slope * n[2]).abs() < 1e-8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn curved_normals_are_finite_at_eaves_and_corners() {
+        let circle = [[1., 0.], [0., 1.], [-1., 0.], [0., -1.]];
+        for (shape, ring) in [("round", RING), ("dome", RING), ("dome", circle)] {
+            let roof = Roof::new(shape, &ring, Some(0.), Some(2.), 15., 0., 1.);
+            assert_eq!(roof.smooth_normal([0., 0.], 1.), [0., 0., 1.]);
+            for p in ring {
+                let n = roof.smooth_normal(p, 1.);
+                assert!(n[2] >= 0.);
+                assert!(n[0] * p[0] + n[1] * p[1] > 0.);
+                assert!((n.iter().map(|x| x * x).sum::<f64>() - 1.).abs() < 1e-12);
+            }
+        }
+        let barrel = Roof::new("round", &RING, Some(0.), Some(2.), 15., 0., 1.);
+        assert_eq!(barrel.smooth_normal([0., 4.], 1.), [0., 1., 0.]);
+        assert_eq!(barrel.smooth_normal([1., 2.], 1.), barrel.smooth_normal([-1., 2.], 1.));
+    }
 
     #[test]
     fn dome_meets_the_eaves_without_a_flat_strip_inside_rectangular_corners() {

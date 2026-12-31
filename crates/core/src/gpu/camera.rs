@@ -135,12 +135,15 @@ impl<'a> Camera<'a> {
 
     // Clip before dividing by w. Interpolate the wall elevation or ground
     // lighting at every new vertex on the near plane.
-    fn clip_triangle(&self, points: [(Point, f64); 3], mut emit: impl FnMut([f32; 3], f64)) {
+    pub(crate) fn clip_triangle(&self, points: [(Point, f64); 3], mut emit: impl FnMut([f32; 3], f64)) {
         let camera = points.map(|([x, y, h], value)| {
             let [u, v] = self.t.world_to_screen([x, y]);
             let dy = v - self.center[1];
             let z = (h - self.focus_z) * self.scale;
-            [u - self.center[0], dy * self.cos - z * self.sin, self.focal - dy * self.sin - z * self.cos, value]
+            // Orthographic tiles use elevation for depth. Keep the
+            // interpolated attribute independent of the depth in both views.
+            let depth = if self.tiled { h } else { self.focal - dy * self.sin - z * self.cos };
+            [u - self.center[0], dy * self.cos - z * self.sin, depth, value]
         });
         let near = self.focal * 0.01;
         let mut clipped = [[0.; 4]; 4];
@@ -160,8 +163,8 @@ impl<'a> Camera<'a> {
         }
         for i in 2..count {
             let tri = [clipped[0], clipped[i - 1], clipped[i]];
-            let screen = tri.map(|[x, y, w, h]| {
-                let (s, depth) = if self.tiled { (1., 1. - h / 100_000.) } else { (self.focal / w, 1. - near / w) };
+            let screen = tri.map(|[x, y, w, _]| {
+                let (s, depth) = if self.tiled { (1., 1. - w / 100_000.) } else { (self.focal / w, 1. - near / w) };
                 [(x * s + self.center[0]) as f32, (y * s + self.center[1]) as f32, depth.clamp(0., 1.) as f32]
             });
             if (0..2)

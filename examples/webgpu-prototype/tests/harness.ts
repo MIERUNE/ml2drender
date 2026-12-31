@@ -379,14 +379,17 @@ const tests = {
     const executor = await gpu();
     const edit = (property: string, value: unknown, type = 'paint') =>
       core.edit([{ type, id: 'b', property: 'fill-extrusion-' + property, value }]);
-    const probes: { stage: string; hash: number; near: number; far: number; west: number; corner: number[]; center: number[]; east: number[]; rise: number[]; bytes: number }[] = [];
+    const probes: { stage: string; hash: number; near: number; far: number; west: number; corner: number[]; center: number[]; east: number[]; rise: number[]; shades: number; bytes: number }[] = [];
     const capture = async (stage: string, change: () => void) => {
       executor.change(core, change);
       const pixels = await executor.pixels();
       const at = (x: number, y: number) => pixels[(y * 512 + x) * 4]!;
       let hash = 0;
       for (const v of pixels) hash = Math.imul(hash ^ v, 16777619);
-      probes.push({ stage, hash, near: at(194, 160), far: at(213, 160), west: at(70, 160),
+      // Sample well inside the footprint across both possible ridge directions.
+      const shades = (dx: number, dy: number) => new Set(Array.from({ length: 73 }, (_, i) =>
+        at(135 + dx * (i - 36), 156 + dy * (i - 36)))).size;
+      probes.push({ stage, hash, shades: Math.max(shades(1, 0), shades(0, 1)), near: at(194, 160), far: at(213, 160), west: at(70, 160),
         corner: executor.hits(84, 104), center: executor.hits(140, 160), east: executor.hits(213, 160),
         rise: [at(112, 150), at(166, 150)], bytes: executor.uploaded });
     };
@@ -400,10 +403,16 @@ const tests = {
     await capture('clear', () => edit('ambient-occlusion-ground-intensity', 0));
     await capture('corners', () => edit('rounded-corner-distance', 650, 'layout'));
     for (const shape of ['skillion', 'gabled', 'hipped', 'half_hipped', 'pyramidal', 'mansard', 'gambrel', 'saltbox', 'round', 'dome']) {
-      await capture(shape, () => edit('roof-shape', shape, 'layout'));
+      await capture(shape, () => {
+        // Align curved roofs across the west light so the sampled ramp
+        // spans the lit and shaded sides even for a square footprint.
+        if (shape === 'round' || shape === 'dome') edit('roof-direction', 90, 'layout');
+        edit('roof-shape', shape, 'layout');
+      });
     }
     await capture('gableAgain', () => {
       edit('rounded-corner-distance', 0, 'layout');
+      edit('roof-direction', null, 'layout');
       edit('roof-shape', 'gabled', 'layout');
     });
     await capture('rotated', () => edit('roof-direction', 37, 'layout'));

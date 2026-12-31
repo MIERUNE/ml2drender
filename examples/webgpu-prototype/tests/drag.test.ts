@@ -187,6 +187,11 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   const roofs = frames.slice(6, 16);
   assert.equal(new Set(roofs.map(f => f.hash)).size, 10);
   for (const roof of roofs) assert.deepEqual(roof.center, [42]);
+  // A barrel has twelve bands of geometry. The color ramp should be
+  // smoother than that, while a gable must retain its sharp ridge.
+  assert.ok(at('round').shades > 12);
+  assert.ok(at('dome').shades > 12);
+  assert.equal(at('rotated').shades, 2);
   assert.equal(at('gableAgain').hash, at('gabled').hash);
   assert.notEqual(at('rotated').hash, at('gabled').hash);
   assert.notEqual(at('pitch').hash, at('wall').hash);

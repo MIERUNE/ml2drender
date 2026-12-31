@@ -55,7 +55,14 @@ impl ExtrusionLight {
                 return [((0.75 + 0.2 * (0.5 * normal[0] - normal[1])) * (1. - 0.5 * ao)) as f32; 3];
             }
         }
-        let cos = normal.iter().zip(self.direction).map(|(a, b)| a * b).sum::<f64>().max(0.);
+        self.diffuse(self.incidence(normal), ao)
+    }
+
+    pub(super) fn incidence(&self, normal: Vertex) -> f64 {
+        normal.iter().zip(self.direction).map(|(a, b)| a * b).sum::<f64>().max(0.)
+    }
+
+    pub(super) fn diffuse(&self, cos: f64, ao: f64) -> [f32; 3] {
         std::array::from_fn(|i| ((1. - ao) * self.ambient[i] + self.direct[i] * cos).clamp(0., 1.) as f32)
     }
 
