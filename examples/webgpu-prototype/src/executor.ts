@@ -294,14 +294,18 @@ const BUILDING = SURFACE + SHADE_SURFACE + `
 const DRAPE = TERRAIN + `
 @group(1) @binding(0) var ground: texture_2d<f32>;
 @group(1) @binding(1) var linearSampler: sampler;
+@group(1) @binding(2) var darkness: texture_2d<f32>;
 @fragment fn fs(in: Surface) -> @location(0) vec4f {
   let center = view.size * 0.5;
   let w = select(view.camera.w / (1.0 - in.pos.z), 1.0 / in.pos.w, view.terrain == 2.0);
   let p = (in.pos.xy - center) * (w / view.camera.z);
   let xy = center + vec2f(p.x, p.y * view.camera.y + (view.camera.z - w) * view.camera.x);
   if (any(xy < vec2f(0)) || any(xy >= view.size)) { return illuminate(in.color, in.lighting); }
-  let ink = textureSampleLevel(ground, linearSampler, xy / view.size, 0.0);
-  return illuminate(ink + in.color * (1.0 - ink.a), in.lighting);
+  let uv = xy / view.size;
+  let ink = textureSampleLevel(ground, linearSampler, uv, 0.0);
+  let d = textureSampleLevel(darkness, linearSampler, uv, 0.0).r;
+  let base = ink + in.color * (1.0 - ink.a);
+  return illuminate(vec4f(base.rgb * (1.0 - d), base.a + (1.0 - base.a) * d), in.lighting);
 }
 `;
 
@@ -361,7 +365,7 @@ fn pickStroke(slot: u32) -> u32 {
   let slot = flags & 0x3fffffff;
   let disk = disks[pickDisk(slot)];
   if (disk.x <= 0) { return nothing; }
-  let center = p * view.scale + view.shift;
+  let center = turned(p) * view.scale + view.shift;
   let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
   let screen = center + (vec2f(corner) * 2.0 - 1.0) * disk.x;
   return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(center, disk.xy), colors[pick0(slot)],
@@ -487,7 +491,9 @@ export class Executor {
   readonly #pipelines: Record<Kind, GPURenderPipeline>;
   readonly #meshes = new Map<number, Mesh>();
   #stencil?: GPUTexture;
+  #stencilView?: GPUTextureView;
   #depth?: GPUTexture;
+  #depthView?: GPUTextureView;
   #samples: 1 | 4 = 1;
   #msaa?: SceneMSAA;
   readonly #terrainPipeline: (samples: 1 | 4, mode: 'depth' | 'opaque' | 'shade', draped: boolean) => GPURenderPipeline;
@@ -499,12 +505,14 @@ export class Executor {
   }
 
   #ground?: {
-    texture: GPUTexture; view: GPUTextureView; bind: GPUBindGroup;
+    texture: GPUTexture; view: GPUTextureView; sampler: GPUSampler;
+    bind: GPUBindGroup; darknessView: GPUTextureView;
     draws: string; meshes: Set<number>;
   };
   /** Number of times this executor repainted its flat map texture. */
   groundPasses = 0;
   #effects?: GroundEffects;
+  readonly #noDarkness: GPUTextureView;
   readonly #composites: Composites;
   #groundLighting = 0;
 
@@ -524,6 +532,7 @@ export class Executor {
   /** By size and tiles. */
   #covers = new Map<string, { texture: GPUTexture; bind: GPUBindGroup; views: GPUBuffer }>();
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
+  #viewData = new Float32Array(16 * 64);
   /** Prepared but not presented. The buffers still hold what is on screen. */
   #pending: PreparedFrame[] = [];
   #shown?: { header: Header; hits?: Hits };
@@ -549,7 +558,8 @@ export class Executor {
     ] });
     this.#noCover = this.#coverTexture(1, 1).createView();
     this.#zeroClass = this.#buffer(4, GPUBufferUsage.STORAGE);
-    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { mode = 'shade', count = 1, textured = false, sheet = 0 } = {}) => {
+    this.#noDarkness = device.createTexture({ size: [1, 1], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
+    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { mode = 'shade', count = 1, textured = false, sheet = 0, stencilMask = 0xff } = {}) => {
       const module = device.createShaderModule({ code });
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
@@ -564,6 +574,7 @@ export class Executor {
       if (code === DRAPE) groups.push(device.createBindGroupLayout({ entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: {} },
       ] }));
       return device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: groups }),
@@ -578,7 +589,8 @@ export class Executor {
         multisample: { count },
         depthStencil: code === BUILDING || code === PLANE || code === DRAPE ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: mode !== 'shade',
-          depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal', stencilFront: stencil, stencilBack: stencil,
+          depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal',
+          stencilReadMask: stencilMask, stencilWriteMask: stencilMask, stencilFront: stencil, stencilBack: stencil,
         } : { format: 'stencil8', stencilFront: stencil, stencilBack: stencil },
         fragment: {
           module,
@@ -594,7 +606,8 @@ export class Executor {
       });
     };
     // First find the nearest surface, then blend it once even for coincident
-    // triangles. Keep the depth/stencil target out of ordinary 2D frames.
+    // triangles. Terrain uses stencil bit 0 and extrusions use bit 1 so both
+    // share one merged 3D render pass without clearing stencil between them.
     const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['uint32', 12]];
     const terrain = new Map<string, GPURenderPipeline>();
     this.#terrainPipeline = (samples, mode, draped) => {
@@ -602,16 +615,16 @@ export class Executor {
       let result = terrain.get(key);
       if (!result) {
         result = pipeline(draped ? DRAPE : PLANE, 0, formats,
-          mode === 'shade' ? { compare: 'equal', passOp: 'increment-clamp' } : {},
-          { mode, count: samples });
+          mode === 'shade' ? { compare: 'not-equal', passOp: 'replace' } : {},
+          { mode, count: samples, stencilMask: mode === 'shade' ? 0x01 : 0 });
         terrain.set(key, result);
       }
       return result;
     };
     this.#buildingPipelines = count => {
       const records: [GPUVertexFormat, number][] = [['uint32x4', 0], ['uint32x4', 16], ['uint32x4', 32]];
-      return [pipeline(BUILDING, 0, records, {}, { mode: 'depth', count }),
-        pipeline(BUILDING, 0, records, { compare: 'equal', passOp: 'increment-clamp' }, { count })];
+      return [pipeline(BUILDING, 0, records, {}, { mode: 'depth', count, stencilMask: 0 }),
+        pipeline(BUILDING, 0, records, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 })];
     };
     const textured = (code: string, corners = true) =>
       pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, { textured: true });
@@ -769,7 +782,10 @@ export class Executor {
     const canvas = this.#context.canvas;
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     const views = this.#view(draws.length);
-    const data = new Float32Array(draws.length * 64);
+    const wordsNeeded = draws.length * 64;
+    if (this.#viewData.length < wordsNeeded) this.#viewData = new Float32Array(Math.max(wordsNeeded, this.#viewData.length * 2));
+    const data = this.#viewData.subarray(0, wordsNeeded);
+    data.fill(0);
     draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], repeat, label, picture, intensity, grid, perspective, rotation }, i) =>
       data.set(kind === 'background' ? [sx, sy, tx, ty] : kind === 'point' ? [sx, sy, tx, ty, 0, 0, width, height] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
@@ -798,19 +814,21 @@ export class Executor {
     // Flat passes always clear and discard stencil. Let supporting devices
     // keep it in tile memory, even when a frame contains many such passes.
     const attachment = GPUTextureUsage.RENDER_ATTACHMENT;
-    const transient = attachment | (GPUTextureUsage.TRANSIENT_ATTACHMENT ?? 0);
+    const transientUsage = attachment | (GPUTextureUsage.TRANSIENT_ATTACHMENT ?? 0);
     if (this.#stencil?.width !== width || this.#stencil.height !== height) {
       this.#stencil?.destroy();
-      this.#stencil = this.#device.createTexture({ size: [width, height], format: 'stencil8', usage: transient });
+      this.#stencil = this.#device.createTexture({ size: [width, height], format: 'stencil8', usage: transientUsage });
+      this.#stencilView = this.#stencil.createView();
     }
     const encoder = this.#device.createCommandEncoder();
-    const owned = this.#cover(encoder, covers, width, height, views.buffer);
+    const transient: GPUBuffer[] = [];
+    const owned = this.#cover(encoder, covers, width, height, views.buffer, transient);
     const heats = this.#heat(encoder, draws, views.bind, width, height);
     const [r, g, b, a] = clear.map(v => v / 255) as Header['clear'];
     this.#composites.prepare(groups, width, height);
     const canvasTexture = this.#context.getCurrentTexture();
     const target = canvasTexture.createView();
-    const stencil = this.#stencil.createView();
+    const stencil = this.#stencilView!;
     const begin = (loadOp: GPULoadOp) => encoder.beginRenderPass({
       colorAttachments: [{ view: target, clearValue: { r, g, b, a }, loadOp, storeOp: 'store' }],
       depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
@@ -821,6 +839,7 @@ export class Executor {
         this.#depth.sampleCount !== samples || lastSurface < 0)) {
       this.#depth.destroy();
       this.#depth = undefined;
+      this.#depthView = undefined;
       this.#msaa?.color.destroy();
       this.#msaa = undefined;
     }
@@ -830,13 +849,14 @@ export class Executor {
     let effectEnd = effectIndex;
     while (draws[effectEnd]?.kind === 'effects') effectEnd++;
     if (effectIndex < 0) this.#effects?.release();
+    const effectLayers = () => draws.slice(effectIndex, effectEnd).map((d, i) => ({
+      offset: (effectIndex + i) * 256, vertices: this.#meshes.get(d.mesh)!.buffers.vertex!,
+      rows: d.pieces[0]![1], contacts: d.contacts ?? 0,
+    }));
     const darken = (view: GPUTextureView) => {
       if (effectIndex < 0) return;
       this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
-      this.#effects.draw(encoder, view, width, height, views.bind, draws.slice(effectIndex, effectEnd).map((d, i) => ({
-        offset: (effectIndex + i) * 256, vertices: this.#meshes.get(d.mesh)!.buffers.vertex!,
-        rows: d.pieces[0]![1], contacts: d.contacts ?? 0,
-      })));
+      this.#effects.draw(encoder, view, width, height, views.bind, effectLayers());
     };
     const flat = (pass: GPURenderPassEncoder, i: number) => {
       const { mesh: id, kind, mark, pieces, label, sheet, picture, owner, clip: [x0, y0, x1, y1] } = draws[i]!;
@@ -926,21 +946,34 @@ export class Executor {
       this.#ground = undefined;
     }
     if (drape) {
+      let darknessView = this.#noDarkness;
+      if (effectIndex >= 0) {
+        this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
+        darknessView = this.#effects.renderMask(encoder, width, height, views.bind, effectLayers());
+      }
       if (!this.#ground) {
         const pipeline = this.#terrainPipeline(samples, draws.some(d => !!d.grid) ? 'opaque' : 'shade', true);
         const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
         const view = texture.createView();
+        const sampler = this.#device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
         const bind = this.#device.createBindGroup({
           layout: pipeline.getBindGroupLayout(1),
-          entries: [{ binding: 0, resource: view },
-            { binding: 1, resource: this.#device.createSampler({ minFilter: 'linear', magFilter: 'linear' }) }],
+          entries: [{ binding: 0, resource: view }, { binding: 1, resource: sampler }, { binding: 2, resource: darknessView }],
         });
-        this.#ground = { texture, view, bind, draws: '', meshes: new Set() };
+        this.#ground = { texture, view, sampler, bind, darknessView, draws: '', meshes: new Set() };
+      } else if (this.#ground.darknessView !== darknessView) {
+        const pipeline = this.#terrainPipeline(samples, draws.some(d => !!d.grid) ? 'opaque' : 'shade', true);
+        this.#ground.bind = this.#device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(1),
+          entries: [{ binding: 0, resource: this.#ground.view }, { binding: 1, resource: this.#ground.sampler }, { binding: 2, resource: darknessView }],
+        });
+        this.#ground.darknessView = darknessView;
       }
       // Transforms, clips, dashes and draw order can change without a mesh
       // write. Compare only the small draw descriptors, never vertex data.
-      const map = draws.filter(d => d.kind !== 'terrain' && d.kind !== 'extrusion');
+      // Exclude `effects` so shadow/AO/building edits do not repaint the 2D ground map.
+      const map = draws.filter(d => d.kind !== 'terrain' && d.kind !== 'extrusion' && d.kind !== 'effects');
       const signature = JSON.stringify([pixelRatio, map, covers, groups]);
       if (signature !== this.#ground.draws) {
         const { view, texture } = this.#ground;
@@ -955,7 +988,6 @@ export class Executor {
           ground = leave(ground, i, texture, resume);
         });
         ground.end();
-        darken(this.#ground.view);
         this.#ground.draws = signature;
         this.#ground.meshes = new Set(map.map(d => d.mesh));
         // Glyph and icon texels can change without changing label instances.
@@ -994,47 +1026,47 @@ export class Executor {
       pass = undefined;
       const aa = samples === 4 ? this.#msaa ??= new SceneMSAA(this.#device, width, height) : undefined;
       const [depth, color] = this.#building[samples] ??= this.#buildingPipelines(samples);
-      // Keep the per-sample terrain color until every overlying building
-      // has been shaded. Resolve only at a real 2D draw or the end.
-      let first = true;
-      while (surface(i)) {
+      // Merge consecutive terrain and extrusion draws into a single render pass
+      // so 4x MSAA color and depth stay on-chip in TBDR tile memory.
+      let runEnd = i;
+      while (surface(runEnd)) runEnd = next(runEnd + 1);
+      const moreSurface = runEnd <= lastSurface;
+      if (!hasDepth) {
+        const usage = moreSurface ? attachment : transientUsage;
+        if (this.#depth?.usage !== usage) {
+          this.#depth?.destroy();
+          this.#depth = this.#device.createTexture({ size: [width, height], sampleCount: samples,
+            format: 'depth24plus-stencil8', usage });
+          this.#depthView = this.#depth.createView();
+        }
+      }
+      const resolve = Boolean(aa && !painted);
+      const scene = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: aa?.view ?? target, resolveTarget: resolve ? target : undefined,
+          loadOp: (aa || !painted) ? 'clear' : 'load',
+          clearValue: painted ? [0, 0, 0, 0] : { r, g, b, a }, storeOp: resolve ? 'discard' : 'store',
+        }],
+        depthStencilAttachment: { view: this.#depthView!, depthClearValue: 1,
+          depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: moreSurface ? 'store' : 'discard',
+          stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: moreSurface ? 'store' : 'discard' },
+      });
+      const draw = (j: number) => {
+        const d = draws[j]!;
+        const mesh = this.#meshes.get(d.mesh)!;
+        const buffers = mesh.buffers;
+        scene.setVertexBuffer(0, buffers.vertex!);
+        scene.setBindGroup(0, views.bind, [j * 256]);
+        if (d.grid) {
+          scene.setIndexBuffer(buffers.index!, mesh.indexFormat ?? 'uint32');
+          for (const [first, count] of d.pieces) scene.drawIndexed(count, 1, first);
+        } else if (d.kind === 'extrusion') scene.draw(6, d.pieces[0]![1] / 3);
+        else scene.draw(d.pieces[0]![1]);
+      };
+      while (i < runEnd) {
         const terrain = draws[i]!.kind === 'terrain';
         let end = next(i + 1);
-        if (!terrain) while (draws[end]?.kind === 'extrusion') end = next(end + 1);
-        // Terrain and separated runs of buildings share depth across passes.
-        // A single run (even with 2D overlays above it) needs no backing store.
-        const store = end <= lastSurface ? 'store' : 'discard';
-        if (!hasDepth) {
-          const usage = store === 'discard' ? transient : attachment;
-          if (this.#depth?.usage !== usage) {
-            this.#depth?.destroy();
-            this.#depth = this.#device.createTexture({ size: [width, height], sampleCount: samples,
-              format: 'depth24plus-stencil8', usage });
-          }
-        }
-        const resolve = aa && !painted && !surface(end);
-        const scene = encoder.beginRenderPass({
-          colorAttachments: [{
-            view: aa?.view ?? target, resolveTarget: resolve ? target : undefined,
-            loadOp: first && (aa || !painted) ? 'clear' : 'load',
-            clearValue: painted ? [0, 0, 0, 0] : { r, g, b, a }, storeOp: resolve ? 'discard' : 'store',
-          }],
-          depthStencilAttachment: { view: this.#depth!.createView(), depthClearValue: 1,
-            depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: store,
-            stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: store },
-        });
-        const draw = (j: number) => {
-          const d = draws[j]!;
-          const mesh = this.#meshes.get(d.mesh)!;
-          const buffers = mesh.buffers;
-          scene.setVertexBuffer(0, buffers.vertex!);
-          scene.setBindGroup(0, views.bind, [j * 256]);
-          if (d.grid) {
-            scene.setIndexBuffer(buffers.index!, mesh.indexFormat ?? 'uint32');
-            for (const [first, count] of d.pieces) scene.drawIndexed(count, 1, first);
-          } else if (d.kind === 'extrusion') scene.draw(6, d.pieces[0]![1] / 3);
-          else scene.draw(d.pieces[0]![1]);
-        };
+        if (!terrain) while (end < runEnd && draws[end]?.kind === 'extrusion') end = next(end + 1);
         // The indexed grid is opaque even under a transparent map texture.
         // Shade the closest sample in one pass. Transparent planes and
         // buildings still need the depth prepass to avoid blending twice.
@@ -1051,18 +1083,22 @@ export class Executor {
         hasDepth = true;
         if (terrain) {
           scene.setPipeline(this.#terrainPipeline(samples, grid ? 'opaque' : 'shade', !!this.#ground));
+          if (!grid) scene.setStencilReference(1);
           if (this.#ground) scene.setBindGroup(1, this.#ground.bind);
-        } else scene.setPipeline(color);
+        } else {
+          scene.setPipeline(color);
+          scene.setStencilReference(2);
+        }
         for (; i < end; i = next(i + 1)) draw(i);
-        scene.end();
-        first = false;
       }
+      scene.end();
       if (aa && painted) aa.composite(encoder, target);
       painted = true;
     }
     if (!painted) pass = begin('clear');
     pass?.end();
     this.#device.queue.submit([encoder.finish()]);
+    for (const buf of transient) buf.destroy();
   }
 
   /** Feature IDs under a point of the presented frame, topmost first. */
@@ -1210,7 +1246,7 @@ export class Executor {
   }
 
   /** Which tile owns each pixel, kept while the tiles stay in place. */
-  #cover(encoder: GPUCommandEncoder, covers: Header['covers'], width: number, height: number, views: GPUBuffer) {
+  #cover(encoder: GPUCommandEncoder, covers: Header['covers'], width: number, height: number, views: GPUBuffer, transient: GPUBuffer[]) {
     const old = this.#covers;
     this.#covers = new Map();
     const binds = covers.map(tiles => {
@@ -1225,6 +1261,7 @@ export class Executor {
           return [x / width * 2 - 1, 1 - y / height * 2, tile];
         })));
         const vertices = this.#buffer(rows.byteLength, GPUBufferUsage.VERTEX);
+        transient.push(vertices);
         this.#device.queue.writeBuffer(vertices, 0, rows);
         const pass = encoder.beginRenderPass({ colorAttachments: [
           { view: texture.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });

@@ -86,8 +86,8 @@ export class GroundEffects {
     this.#target = undefined;
   }
 
-  draw(encoder: GPUCommandEncoder, target: GPUTextureView, width: number, height: number,
-       views: GPUBindGroup, layers: { offset: number; vertices: GPUBuffer; rows: number; contacts: number }[]) {
+  renderMask(encoder: GPUCommandEncoder, width: number, height: number,
+       views: GPUBindGroup, layers: { offset: number; vertices: GPUBuffer; rows: number; contacts: number }[]): GPUTextureView {
     if (this.#target?.texture.width !== width || this.#target.texture.height !== height) {
       this.release();
       const texture = this.device.createTexture({ size: [width, height], format: 'r8unorm',
@@ -114,9 +114,15 @@ export class GroundEffects {
       }
     }
     mask.end();
+    return this.#target.view;
+  }
+
+  draw(encoder: GPUCommandEncoder, target: GPUTextureView, width: number, height: number,
+       views: GPUBindGroup, layers: { offset: number; vertices: GPUBuffer; rows: number; contacts: number }[]) {
+    this.renderMask(encoder, width, height, views, layers);
     const overlay = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }] });
     overlay.setPipeline(this.#composite);
-    overlay.setBindGroup(0, this.#target.bind);
+    overlay.setBindGroup(0, this.#target!.bind);
     overlay.draw(3);
     overlay.end();
   }
