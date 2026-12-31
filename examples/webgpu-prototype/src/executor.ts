@@ -802,10 +802,16 @@ export class Executor {
   #drain() {
     const pending = this.#pending;
     this.#pending = [];
-    for (const { bytes, hits } of pending) {
-      const header = this.#upload(bytes);
-      this.#shown?.hits?.free();
-      this.#shown = { header, hits };
+    let i = 0;
+    try {
+      for (; i < pending.length; ++i) {
+        const { bytes, hits } = pending[i]!;
+        const header = this.#upload(bytes);
+        this.#shown?.hits?.free();
+        this.#shown = { header, hits };
+      }
+    } finally {
+      for (; i < pending.length; ++i) pending[i]!.hits?.free();
     }
   }
 
@@ -939,6 +945,13 @@ export class Executor {
       whole[i * 64 + 13] = owner?.[1] ?? 0;
       data.set(turn, i * 64 + 14);
     });
+    // A second blend can amplify the device sampler's fractional-weight error.
+    for (const group of groups) {
+      if (group.blend === 'normal') continue;
+      for (let i = group.first; i < group.end; ++i) {
+        if (draws[i]!.kind === 'raster') data[i * 64 + 21] = 1; // view.color.y
+      }
+    }
     this.#device.queue.writeBuffer(views.buffer, 0, data);
     // Flat passes always clear and discard stencil. Allocate lazily so pure 3D or
     // cached-ground draped frames never create an unused stencil8 texture.

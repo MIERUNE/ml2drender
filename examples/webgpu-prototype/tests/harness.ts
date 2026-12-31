@@ -1192,6 +1192,29 @@ const tests = {
     return { edit: +(edited / repeats).toFixed(2), prepare, gpu: idle, uploaded: Math.round(uploaded / repeats), most, first };
   },
 
+  async failedUpload() {
+    const core = new Core(wasm, style(features(500)), view());
+    const executor = await gpu();
+    try {
+      executor.change(core, () => {});
+      const bad = core.gpuFrame();
+      const waiting = core.gpuFrame();
+      executor.prepare({ ...bad, bytes: new Uint8Array(0) });
+      executor.prepare(waiting);
+      let failed = false;
+      try { executor.present(); } catch { failed = true; }
+      const released = [bad, waiting].map(({ hits }) => {
+        try { hits.at(0, 0); } catch (error) { return String(error).includes('given up'); }
+        return false;
+      });
+      executor.change(core, () => {});
+      return { failed, released, hits: executor.hits(330, 300) };
+    } finally {
+      executor.destroy();
+      core.free();
+    }
+  },
+
   /** Give up the hits on screen before each change. */
   async atOnce(layers: Layers) {
     const scene = features(2000, layers);

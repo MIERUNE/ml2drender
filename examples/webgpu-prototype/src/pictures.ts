@@ -24,14 +24,27 @@ fn color4(i: u32) -> vec4f { return vec4f(numbers[i], numbers[i + 1], numbers[i 
 export const raster = (view: string) => `${picture(view)}
 /** What shows below a tile that is new: \`view.offset\` has the scale and the corner of its part, and how much of the tile shows. */
 @group(1) @binding(2) var parent: texture_2d<f32>;
+fn bilinear(tex: texture_2d<f32>, uv: vec2f) -> vec4f {
+  let size = vec2i(textureDimensions(tex));
+  let p = clamp(uv * vec2f(size) - 0.5, vec2f(0), vec2f(size - 1));
+  let a = vec2i(p);
+  let b = min(a + 1, size - 1);
+  let f = fract(p);
+  let top = mix(textureLoad(tex, a, 0), textureLoad(tex, vec2i(b.x, a.y), 0), f.x);
+  let bottom = mix(textureLoad(tex, vec2i(a.x, b.y), 0), textureLoad(tex, b, 0), f.x);
+  return mix(top, bottom, f.y);
+}
 fn belowAt(uv: vec2f) -> vec4f {
   if (view.color.x != 0) { return textureSampleLevel(parent, nearestSampler, uv, 0.0); }
+  if (view.color.y != 0) { return bilinear(parent, uv); }
   return textureSampleLevel(parent, linearSampler, uv, 0.0);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
   let uv = in.uvq.xy / in.uvq.z;
-  var t = sampled(uv);
+  var t: vec4f;
+  if (view.color.y != 0 && view.dash.x == 0) { t = bilinear(image, uv); }
+  else { t = sampled(uv); }
   if (view.offset.w < 1) {
     t = mix(belowAt(view.offset.yz + uv * view.offset.x), t, view.offset.w);
   }
