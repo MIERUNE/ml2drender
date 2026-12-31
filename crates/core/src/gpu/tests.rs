@@ -2079,3 +2079,43 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     gpu.apply(&r.gpu_frame().unwrap());
     assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
 }
+
+#[test]
+fn terrain_reuses_flat_roofs_across_changes_in_wall_count_and_keeps_clipped_shadows_correct() {
+    let layer = json!({"id":"blocks","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":12,
+        "fill-extrusion-ambient-occlusion-wall-radius":15,
+        "fill-extrusion-ambient-occlusion-wall-intensity":0.5,
+        "fill-extrusion-ambient-occlusion-ground-radius":2,
+        "fill-extrusion-ambient-occlusion-ground-intensity":0.4}});
+    for clipped in [false, true] {
+        let center = if clipped { [0., 0.044] } else { [0.032, 0.044] };
+        let features = [regular(1, center, 0.005, 5), regular(2, [0.054, 0.044], 0.005, 6)];
+        let mut doc: J = serde_json::from_str(&document(&features, std::slice::from_ref(&layer))).unwrap();
+        doc["light"] = json!({"anchor":"map","shadow-intensity":0.5});
+        let style = doc.to_string();
+        let mut r = Renderer::new(&style, view()).unwrap();
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let old = Rc::clone(&r.gpu.extrusions[&1]);
+        assert!(!old.effects.is_empty());
+        for slope in [300., -180., 0.] {
+            let update = |r: &mut Renderer| {
+                r.set_gpu_terrain([-0.02, -0.02, 0.1, 0.1], [2, 2], vec![0., slope, 0., slope]).unwrap();
+                r.gpu_frame_at_pitch(42.).unwrap()
+            };
+            gpu.apply(&update(&mut r));
+            let mut fresh = Renderer::new(&style, view()).unwrap();
+            let mut reference = Gpu::default();
+            reference.apply(&update(&mut fresh));
+            let mesh = &r.gpu.extrusions[&1];
+            let expected = &fresh.gpu.extrusions[&1];
+            assert_eq!(Arc::ptr_eq(&old.effects, &mesh.effects), !clipped);
+            assert_eq!(mesh.rows, expected.rows);
+            assert_eq!(mesh.effects, expected.effects);
+            assert_eq!(mesh.occluded, expected.occluded);
+            assert_eq!(gpu.scene(), reference.scene());
+            assert_eq!(mesh.rows.len() > old.rows.len(), slope != 0.);
+        }
+    }
+}

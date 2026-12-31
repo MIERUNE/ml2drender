@@ -114,7 +114,7 @@ WebGPU allocates depth storage for frames with terrain or buildings. The terrain
 
 Pitch and terrain require a Mercator viewport. The same Wasm instance can also render orthographic extrusions on the CPU on flat Mercator maps and tiles. Extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. The viewport stores north-up building vertices and ground effects relative to the map center. The shader rotates both and applies perspective to buildings. Changing pitch or bearing can reuse the buffers when coverage, lighting and geometry are stable. Viewport-anchored light can change baked shading and shadow direction on a turn. A change of center or zoom can also cause uploads. Orthographic tile output still uses CPU-projected roofs.
 
-The core retains the last mesh of each visible building layer in a Mercator viewport. It checks footprint revisions and evaluated style values each frame. A new elevation grid, center, zoom, pixel ratio, footprint or baked surface value invalidates the mesh. Changing the height of one building can still rebuild its whole layer. Each query index shares the immutable vertex buffer and keeps the camera of its own frame. It projects bounding boxes up front and clips the triangles of candidate buildings at query time. This can retain offscreen triangles until the last frame using them is released.
+The core retains the last mesh of each visible building layer in a Mercator viewport. It checks footprint revisions and evaluated style values each frame. A new center, zoom, pixel ratio, footprint or baked surface value invalidates the mesh. When only the elevation grid changes, the core resamples the foundations and reuses parts of the mesh as described below. Changing the height of one building can still rebuild its whole layer. Each query index shares the immutable vertex buffer and keeps the camera of its own frame. It projects bounding boxes up front and clips the triangles of candidate buildings at query time. This can retain offscreen triangles until the last frame using them is released.
 
 Each layer contributes its own shadows and ground AO to a single mask. Taking the maximum across layers avoids darkening overlaps twice. While the effects remain enabled, shadow intensity, ground AO intensity and ground AO radius are uniforms. Turning them off can remove geometry. Changing wall AO radius or switching wall AO on or off can split or merge wall triangles. [Positive intensity edits](#changing-wall-ao-intensity) can reuse the same mesh.
 
@@ -124,11 +124,33 @@ Run `node --test --test-name-pattern='terrain block|terrain reuses|a turn with p
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
 
+#### Reusing building geometry when terrain changes
+
+For each footprint the highest sample anchors the roof and the lowest can extend the walls down a slope. A flat roof retains its horizontal coordinates and packed colors. The core replaces its elevation in the new frame, rebuilds the walls and computes new picking bounds. It records the previous ranges per polygon because a change in slope can move the wall AO break past an eave, changing the number of vertices before the next roof.
+
+Unclipped cast shadows and ground contacts depend on the footprint and style. When possible, the whole layer shares its previous effects buffer. A wall clipped at a tile edge can interpolate a below-ground foot with the top before shadow projection clamps the result to ground level. In that case the core rebuilds the affected polygon and copies the remaining shadow ranges in order. Sloped and curved roofs still use the original surface calculation. Tile renders keep the full build path.
+
+Build this revision and `c80c0bbb` separately with `pnpm --filter demo-webgpu-prototype build:wasm`. Run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --stages` here, omitting `--dense` for the smaller scene. The two renderers alternate in one Chrome tab at 1024 × 1024. Each operation has 10 warm-up pairs and 40 measured pairs. The memory columns report Wasm linear memory after each operation sequence, including earlier operations. GPU buffers and JavaScript heap are outside this count.
+
+The dense scene contains 1,024 flat-roof buildings. Five runs used the new checkout as the host. Three reversed the comparison by running the same script in the baseline checkout with the new prototype as its argument. The table reports medians of run medians. The change column takes the median of each run's relative change to account for differing machine load.
+
+| Stage | Before (ms) | After (ms) | Change |
+| --- | ---: | ---: | ---: |
+| Wasm frame | 19.20 | 15.25 | −20.8% |
+| Grid ready to queue completion | 27.75 | 23.53 | −14.7% |
+| Synthetic terrain generation through queue completion | 30.00 | 25.55 | −14.0% |
+
+The time from grid ready to queue completion fell by 2.95–5.40 ms in all eight runs. With 25 mixed roofs, two runs saved 0.10 and 0.15 ms. The dense scene still issued 468 writes with 4,189,342 bytes of mesh data. Linear memory stayed at 50.4375 MiB for the dense scene and 5.9375 MiB for the mixed scene. The cache adds two ranges and a flag per polygon. Prototype Wasm grew by 2,135 bytes or 1,243 bytes with `gzip -cn9`.
+
+Pitch-only edits showed a small slowdown. To isolate this case, run `--dense --edits` with the hill action omitted, 40 warm-up pairs and 200 measured pairs instead of 10 and 40. In both checkout orders the pitch median through queue completion rose by 0.10 ms (6.35 → 6.45 ms and 5.10 → 5.20 ms). The wall AO medians stayed equal. Both same-build controls using `.` as the comparison directory had equal pitch medians. Neither operation uploaded mesh data. The cause of this difference remains open.
+
+Repeat the image checks with `--hill`, `--wall` and neither flag in place of `--stages` for both scene sizes. The 80 pairs at one and four samples matched at every pixel and at all 81,920 pick probes.
+
 #### Keeping cast shadows independent of wall shading
 
 A horizontal split lets ambient occlusion (AO) fade up a facade. On an unclipped viewport wall, the split projects onto the same two side edges of the cast shadow. Its strength is constant, so two triangles cover the shadow even when the wall needs four. This keeps a moving AO boundary out of the shadow buffer when terrain changes. Clipped geometry still uses the general path.
 
-Build this revision and `6113bdef` separately with `pnpm --filter demo-webgpu-prototype build:wasm`. From this directory run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --stages`. Omit `--dense` for 25 buildings. Chrome alternates the two builds in one tab at 1024 × 1024 with 10 warm-up pairs and 40 measured pairs per operation. Both builds use the current demo's grid generator. The table gives the ranges of run medians for elevation edits. Each stage is timed independently. Queue completion excludes presentation.
+Build `c80c0bbb` and `6113bdef` separately with `pnpm --filter demo-webgpu-prototype build:wasm`. From this directory run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --stages`. Omit `--dense` for 25 buildings. Chrome alternates the two builds in one tab at 1024 × 1024 with 10 warm-up pairs and 40 measured pairs per operation. Both builds use the current demo's grid generator. The table gives the ranges of run medians for elevation edits. Each stage is timed independently. Queue completion excludes presentation.
 
 | 1,024 buildings, three runs | Before | After |
 | --- | ---: | ---: |

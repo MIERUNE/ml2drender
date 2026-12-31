@@ -334,7 +334,6 @@ impl Renderer {
             Some(Arc::new(camera::HeightField::new(bounds, size, samples)?))
         };
         self.gpu.grid_changed = true;
-        self.gpu.extrusions.clear();
         Ok(())
     }
 
@@ -571,6 +570,7 @@ impl Renderer {
                                         &camera,
                                         scene_light(),
                                         meshes.extrusions.get(&layer.index),
+                                        meshes.grid_changed,
                                         index.as_deref_mut(),
                                     )
                                 })?;
@@ -887,7 +887,6 @@ impl Renderer {
                     };
                     if meshes.grid_changed {
                         out.words(id, "vertex", 0, grid.vertices().as_flattened());
-                        meshes.grid_changed = false;
                     }
                     meshes.grid_mesh = Some((id, grid.size));
                     draws.push(json!({"kind":"terrain","mesh":id,"clip":clip,"toScreen":[1,1,0,0],
@@ -1067,6 +1066,9 @@ impl Renderer {
             })
             .collect();
         drops.extend(old.into_values().map(|(id, _)| id));
+        // Extrusions also consume the terrain change, including when the
+        // grid was removed or replaced by a clipped terrain mesh.
+        meshes.grid_changed = false;
         drops.extend(old_grid.map(|(id, _)| id));
         drops.extend(old_buildings.into_values().map(|(id, _)| id));
         drops.extend(old_colors.into_values().map(|(id, _)| id));

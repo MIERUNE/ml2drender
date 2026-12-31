@@ -51,7 +51,7 @@ try {
       const gpu = await Renderer.create(document.createElement('canvas'));
       core.setTerrain(grid);
       gpu.setGroundLighting(0.7);
-      return { core, gpu };
+      return { core, gpu, memory: wasm.memory };
     };
     const before = await init('/before.wasm', (await import('/before.js')).Executor);
     const after = await init('/ml2drender_wasm.wasm', Executor);
@@ -122,7 +122,10 @@ try {
           beforeQueueMs: median(done[0]), afterQueueMs: median(done[1]),
           beforePayload: median(bytes[0]), afterPayload: median(bytes[1]),
           beforeWrites: median(writes[0]), afterWrites: median(writes[1]),
-          beforeFrame: median(frames[0]), afterFrame: median(frames[1]) });
+          beforeFrame: median(frames[0]), afterFrame: median(frames[1]),
+          // Linear memory at the end of this sequence, including all preceding operations.
+          ...(stages ? { beforeMiB: before.memory.buffer.byteLength / 2 ** 20,
+            afterMiB: after.memory.buffer.byteLength / 2 ** 20 } : {}) });
       }
     }
     const sample = async ({ core, gpu }, camera, intensity) => {
