@@ -52,6 +52,12 @@ impl TilePattern {
         TilePattern { tile_ratio: size_at_nearest / EXTENT, pixel_upper: [ux, uy], pixel_lower: [lx, ly], screen }
     }
 
+    /// The integer part of the position of the tile's corner, as the shader reads it.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn corner(&self) -> [f32; 4] {
+        [self.pixel_upper[0], self.pixel_upper[1], self.pixel_lower[0], self.pixel_lower[1]]
+    }
+
     /// The pattern position of a vertex at tile position `pos`, drawn at output pixel `screen`.
     pub fn pos(&self, size: [f32; 2], pos: [f64; 2], screen: [f64; 2]) -> [f32; 2] {
         let Some(((origin, turn), k)) = self.screen else {

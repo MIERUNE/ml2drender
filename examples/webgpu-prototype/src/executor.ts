@@ -1,7 +1,9 @@
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
+import { Composites, type Group } from './composite.ts';
 import { GroundEffects } from './ground-effects.ts';
 import type { Frame, Hits } from './core.ts';
 import * as pictures from './pictures.ts';
+import * as repeats from './repeats.ts';
 
 type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1' | 'class2' | 'shade2' | LabelBuffer | SheetBuffer;
 /** The labels of a tile: which quad and record to draw, the place of each label, and their paint. */
@@ -30,7 +32,9 @@ interface Header {
     /** The cosine and the sine of the angle by which the tile is turned. */
     turn?: [number, number];
     /** An item of `covers`, and the number in it of the tile that owns the pixels. */
-    owner?: [number, number] | null; dash?: Dash; label?: Label; picture?: Picture;
+    owner?: [number, number] | null; label?: Label; repeat?: Repeat | null; sheet?: number | null;
+    /** Of a background: a premultiplied color, or an image like those of a pattern. */
+    color?: [number, number, number, number]; picture?: Picture;
     /** The factor of all weights, for the kernels before a heatmap. */
     intensity?: number }[];
   /** New RGBA textures and those that nothing shows any more. */
@@ -38,15 +42,18 @@ interface Header {
   unusedImages: number[];
   /** Tiles with their number and corners. Later ones own the pixels that they share with earlier ones. */
   covers: [number, [number, number][]][][];
+  /** Layers with an opacity or a blend mode of their own. */
+  groups: Group[];
   /** Layers that this frame leaves out. */
   skipped: { layer: string; reason: string }[];
   drops: number[];
-  /** New dash patterns: rows of 256 bytes. */
-  dashes: { dash: number; start: number; length: number }[];
-  unusedDashes: number[];
 }
 /** The kind `circle` is for circles in pixels, which sort across tiles or are rotated, and `point` for those of one tile. */
-type Kind = 'background' | 'circle' | 'point' | 'fill' | 'outline' | 'line' | 'dash' | 'label' | Textured | 'kernel';
+type Kind = 'background' | 'world' | 'sheets' | 'circle' | 'point' | 'fill' | 'outline' | 'line' | 'label' | Textured | 'kernel' | Repeated;
+/** Kinds without paint that slots choose. */
+type Flat = 'background' | 'world' | 'sheets' | 'circle';
+/** Shapes that read the sheet. */
+type Repeated = 'fillPattern' | 'outlinePattern' | 'dash' | 'linePattern' | 'gradient';
 /** Layers with a texture. That of a heatmap is the sum of its kernels. */
 type Textured = 'raster' | 'hillshade' | 'relief' | 'heatmap';
 const TEXTURED: readonly string[] = ['raster', 'hillshade', 'relief', 'heatmap'] satisfies Textured[];
@@ -54,12 +61,14 @@ interface Picture { image: number; numbers: number; nearest: boolean; place: [nu
 interface Image { texture: GPUTexture; view: GPUTextureView; binds: Map<GPUBuffer, GPUBindGroup> }
 /** The softness of an edge for a font scale of one, how to sample icons, and what this pass draws. */
 interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; fill: boolean }
-/** Repeats for each tile unit and the softness of the ends, for a line of width one, and tile units for each unit of offset. */
-interface Dash { id: number; rows: number; full: boolean; along: number; offset: number; soft: number }
+/** What repeats. That of a fill or a background has an offset, and that of a line the lengths in repeats.ts. */
+interface Repeat { along: number; offset?: [number, number, number, number]; outlined?: boolean;
+  shift?: number; soft?: number; dash?: [number, number, number] | null; gradient?: [number, number, number] | null }
 interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind, GPUBindGroup>> }
 
 const PLACE = `
-struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, dash: vec4f, ratio: f32, owner: u32, turn: vec2f }
+struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, dash: vec4f, ratio: f32, owner: u32, turn: vec2f,
+  offset: vec4f, color: vec4f, along: f32 }
 @group(0) @binding(0) var<uniform> view: View;
 /** Which tile owns each pixel, for tiles that do not own a rectangle. */
 @group(0) @binding(1) var owners: texture_2d<u32>;
@@ -82,21 +91,15 @@ struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat)
 
 // A line of one pixel, like `gl.LINES`. Backends choose its pixels differently, so this covers more and
 // keeps those that the CPU draws (`line_solid` in crates/core/src/render/raster/scan.rs).
-const OUTLINE = `${VIEW}
+const EDGES = `${VIEW}
 /** Position and slot of each vertex. The highest bit of the slot starts an edge to the next vertex. */
 @group(1) @binding(2) var<storage, read> vertices: array<u32>;
-struct Out {
-  @builtin(position) position: vec4f,
-  @location(0) @interpolate(flat) color: vec4f,
-  @location(1) @interpolate(flat) ends: vec4f,
-}
-fn screen(i: u32) -> vec2f {
-  let clip = place(bitcast<vec2f>(vec2u(vertices[i * 3], vertices[i * 3 + 1])));
-  return (clip * vec2f(0.5, -0.5) + 0.5) * view.size;
-}
-@vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
-  let nothing = Out(vec4f(0, 0, 0, 1), vec4f(), vec4f());
+fn corner(i: u32) -> vec2f { return bitcast<vec2f>(vec2u(vertices[i * 3], vertices[i * 3 + 1])); }
+fn screen(i: u32) -> vec2f { return (place(corner(i)) * vec2f(0.5, -0.5) + 0.5) * view.size; }
+struct Edge { position: vec4f, ends: vec4f, slot: u32, shows: bool }
+fn edgeOf(i: u32) -> Edge {
   let slot = vertices[i / 6 * 3 + 2];
+  let nothing = Edge(vec4f(0, 0, 0, 1), vec4f(), slot, false);
   if (slot >> 31 == 0) { return nothing; }
   let a = screen(i / 6);
   let b = screen(i / 6 + 1);
@@ -105,23 +108,39 @@ fn screen(i: u32) -> vec2f {
   if (length == 0) { return nothing; }
   let along = d / length;
   let across = select(vec2f(1, 0), vec2f(0, 1), abs(d.x) >= abs(d.y));
-  let corner = vec2u(0x32u >> (i % 6), 0x2cu >> (i % 6)) & vec2u(1);
-  let end = select(a - along, b + along, corner.x == 1);
-  let p = end + select(-1.0, 1.0, corner.y == 1) * across;
-  return Out(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), colors[classes[slot & 0x3fffffff]], vec4f(a, b));
+  let side = vec2u(0x32u >> (i % 6), 0x2cu >> (i % 6)) & vec2u(1);
+  let end = select(a - along, b + along, side.x == 1);
+  let p = end + select(-1.0, 1.0, side.y == 1) * across;
+  return Edge(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(a, b), slot, true);
+}
+/** The coverage of a pixel, which is zero if the line does not have it, and how far along the line it is. */
+fn onLine(position: vec2f, ends: vec4f) -> vec2f {
+  let d = ends.zw - ends.xy;
+  let steep = abs(d.x) < abs(d.y);
+  // [along, across] the main axis
+  let a = select(ends.xy, ends.yx, steep);
+  let b = select(ends.zw, ends.wz, steep);
+  let p = select(position, position.yx, steep);
+  let t = (p.x - a.x) / (b.x - a.x);
+  let center = a.y + (b.y - a.y) * t;
+  if (p.x < min(a.x, b.x) || p.x >= max(a.x, b.x) || ceil(center) - 0.5 != p.y) { return vec2f(0); }
+  return vec2f(1 - smoothstep(0, 1, abs(p.y - center)), t);
+}`;
+const OUTLINE = `${EDGES}
+struct Out {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) color: vec4f,
+  @location(1) @interpolate(flat) ends: vec4f,
+}
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
+  let edge = edgeOf(i);
+  return Out(edge.position, colors[classes[edge.slot & 0x3fffffff]], edge.ends);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
-  let d = in.ends.zw - in.ends.xy;
-  let steep = abs(d.x) < abs(d.y);
-  // [along, across] the main axis
-  let a = select(in.ends.xy, in.ends.yx, steep);
-  let b = select(in.ends.zw, in.ends.wz, steep);
-  let p = select(in.position.xy, in.position.yx, steep);
-  if (p.x < min(a.x, b.x) || p.x >= max(a.x, b.x)) { discard; }
-  let center = a.y + (b.y - a.y) * ((p.x - a.x) / (b.x - a.x));
-  if (ceil(center) - 0.5 != p.y) { discard; }
-  return in.color * (1 - smoothstep(0, 1, abs(p.y - center)));
+  let coverage = onLine(in.position.xy, in.ends).x;
+  if (coverage == 0) { discard; }
+  return in.color * coverage;
 }`;
 
 // The same formulas as the CPU's strips (crates/core/src/render/line/strip.rs).
@@ -147,61 +166,6 @@ struct Out {
   if (foreign(in.position)) { discard; }
   let d = length(in.side) * in.stroke.x;
   return in.color * clamp(min(d - (in.stroke.y - in.stroke.z), in.stroke.x - d) / in.stroke.z, 0, 1);
-}`;
-
-// A line whose coverage also follows a pattern (`Dash::coverage` in crates/core/src/render/line/atlas.rs).
-const DASH = `${VIEW}
-@group(1) @binding(2) var<storage, read> strokeClasses: array<u32>;
-@group(1) @binding(3) var<storage, read> strokes: array<vec4f>;
-/** The width at the integer zoom. */
-@group(1) @binding(4) var<storage, read> widthClasses: array<u32>;
-@group(1) @binding(5) var<storage, read> widths: array<vec4f>;
-/** Distances to the nearest end of a dash, four in a word. */
-@group(2) @binding(0) var<storage, read> pattern: array<u32>;
-struct Out {
-  @builtin(position) position: vec4f,
-  @location(0) @interpolate(flat) color: vec4f,
-  @location(1) @interpolate(flat) stroke: vec4f,
-  @location(2) @interpolate(linear) side: vec3f,
-}
-@vertex fn vertex(@location(0) p: vec2f, @location(1) bytes: vec4i, @location(2) along: f32, @location(3) longer: f32,
-    @location(4) flags: u32) -> Out {
-  let slot = flags & 0x3fffffff;
-  let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
-  let stroke = strokes[strokeClasses[slot]];
-  let extrude = vec4f(bytes) / 63;
-  let shift = stroke.w * side.y * extrude.zw + stroke.x * extrude.xy;
-  // A line that grows from nothing uses its current width.
-  var width = widths[widthClasses[slot]].x;
-  if (width <= 0) { width = select(2 * stroke.x - 1 / view.ratio, stroke.x - stroke.y, stroke.y > 0); }
-  let repeats = view.dash.x / width;
-  var soft = view.dash.z / width;
-  // A pattern without gaps is a solid line, unless the line is very thin.
-  if (view.dash.w < 0 && soft <= 0.5) { soft = 0; }
-  let x = along * repeats - longer * stroke.w * view.dash.y * repeats;
-  return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), colors[classes[slot]], vec4f(stroke.xyz, soft), vec3f(side, x));
-}
-fn texel(x: u32, y: u32) -> f32 {
-  let i = y * 256 + (x & 255);
-  return f32((pattern[i / 4] >> (i % 4 * 8)) & 255);
-}
-fn row(x: f32, y: u32) -> f32 {
-  let i = u32(i32(floor(x)));
-  return mix(texel(i, y), texel(i + 1, y), fract(x));
-}
-@fragment fn fragment(in: Out) -> @location(0) vec4f {
-  if (foreign(in.position)) { discard; }
-  let d = length(in.side.xy) * in.stroke.x;
-  var alpha = clamp(min(d - (in.stroke.y - in.stroke.z), in.stroke.x - d) / in.stroke.z, 0, 1);
-  let soft = in.stroke.w;
-  if (view.dash.w != 0 && soft > 0) {
-    let last = abs(view.dash.w) - 1;
-    let y = clamp(last / 2 * (1 - in.side.y), 0, last);
-    let x = in.side.z * 256 - 0.5;
-    let distance = mix(row(x, u32(y)), row(x, min(u32(y) + 1, u32(last))), fract(y)) / 255;
-    alpha *= smoothstep(0.5 - soft, 0.5 + soft, distance);
-  }
-  return in.color * alpha;
 }`;
 
 // Writes the numbers of tiles.
@@ -420,6 +384,11 @@ function parse(bytes: Uint8Array<ArrayBuffer>): [Header, Uint8Array<ArrayBuffer>
   return [JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + n))) as Header, bytes.subarray(4 + n)];
 }
 
+/** The position, the extrusion, the distance along the line, how much longer an offset makes it, and the slot. */
+const STRIP: [GPUVertexFormat, number][] = [['float32x2', 0], ['sint8x4', 8], ['float32', 12], ['float32', 16], ['uint32', 20]];
+/** With the progress and the row of the gradient. */
+const GRADED: [GPUVertexFormat, number][] = [...STRIP.slice(0, 4), ['float32', 20], ['uint32', 24], ['uint32', 28]];
+
 const SHEET = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
 
 export class Executor {
@@ -427,7 +396,6 @@ export class Executor {
   readonly #context: GPUCanvasContext;
   readonly #pipelines: Record<Kind, GPURenderPipeline>;
   readonly #meshes = new Map<number, Mesh>();
-  readonly #dashes = new Map<number, { buffer: GPUBuffer; bind: GPUBindGroup }>();
   #stencil?: GPUTexture;
   #depth?: GPUTexture;
   readonly #drapePipeline: () => GPURenderPipeline;
@@ -439,6 +407,7 @@ export class Executor {
   /** Number of times this executor repainted its flat map texture. */
   groundPasses = 0;
   #effects?: GroundEffects;
+  readonly #composites: Composites;
   #groundLighting = 0;
 
   /** Apply slope lighting to the composed ground on the next draw. */
@@ -463,6 +432,7 @@ export class Executor {
 
   private constructor(device: GPUDevice, canvas: HTMLCanvasElement) {
     this.#device = device;
+    this.#composites = new Composites(device, 'rgba8unorm');
     this.#context = canvas.getContext('webgpu') as unknown as GPUCanvasContext;
     this.#context.configure({
       device, format: 'rgba8unorm', alphaMode: 'premultiplied',
@@ -477,7 +447,7 @@ export class Executor {
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
     ] });
     this.#noCover = this.#coverTexture(1, 1).createView();
-    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, depthOnly = false, textured = false) => {
+    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { depthOnly = false, textured = false, sheet = 0 } = {}) => {
       const module = device.createShaderModule({ code });
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
@@ -487,8 +457,7 @@ export class Executor {
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: {} },
       ] }));
       if (storages) groups.push(layout(...storage));
-      if (code === DASH) groups.push(layout(readOnly));
-      if (code === LABEL) groups.push(layout(readOnly, readOnly));
+      if (sheet) groups.push(layout(...Array.from({ length: sheet }, () => readOnly)));
       if (code === DRAPE) groups.push(device.createBindGroupLayout({ entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
@@ -525,11 +494,11 @@ export class Executor {
     const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['uint32', 12]];
     this.#drapePipeline = () => pipeline(DRAPE, 0, formats, { compare: 'equal', passOp: 'increment-clamp' });
     this.#buildingPipelines = () => {
-      return [pipeline(BUILDING, 0, formats, {}, true),
+      return [pipeline(BUILDING, 0, formats, {}, { depthOnly: true }),
         pipeline(BUILDING, 0, formats, { compare: 'equal', passOp: 'increment-clamp' })];
     };
     const textured = (code: string, corners = true) =>
-      pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, false, true);
+      pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, { textured: true });
     this.#pipelines = {
       raster: textured(pictures.raster(PLACE)),
       hillshade: textured(pictures.hillshade(PLACE)),
@@ -552,8 +521,14 @@ export class Executor {
       fill: pipeline(FILL, 2, [['float32x2', 0], ['uint32', 8]], { passOp: 'replace' }),
       outline: pipeline(OUTLINE, 3, [], { compare: 'not-equal' }),
       line: pipeline(LINE, 4, [['float32x2', 0], ['sint8x4', 8], ['uint32', 12]], {}),
-      dash: pipeline(DASH, 6, [['float32x2', 0], ['sint8x4', 8], ['float32', 12], ['float32', 16], ['uint32', 20]], {}),
-      label: pipeline(LABEL, 2, [['uint32x2', 0]], {}),
+      dash: pipeline(repeats.strip(VIEW, 'dash'), 6, STRIP, {}, { sheet: 1 }),
+      linePattern: pipeline(repeats.strip(VIEW, 'linePattern'), 6, STRIP, {}, { sheet: 1 }),
+      gradient: pipeline(repeats.strip(VIEW, 'gradient'), 6, GRADED, {}, { sheet: 1 }),
+      fillPattern: pipeline(repeats.fillPattern(VIEW), 4, [['float32x2', 0], ['uint32', 8]], {}, { sheet: 1 }),
+      outlinePattern: pipeline(repeats.outlinePattern(EDGES), 5, [], {}, { sheet: 1 }),
+      sheets: pipeline(repeats.sheets(PLACE), 0, [], {}, { sheet: 1 }),
+      world: pipeline(repeats.world(PLACE), 0, [], {}),
+      label: pipeline(LABEL, 2, [['uint32x2', 0]], {}, { sheet: 2 }),
     };
   }
 
@@ -579,7 +554,6 @@ export class Executor {
   /** Show the newest prepared frame. Frames it overtakes still contribute their uploads. */
   present() {
     const drops: number[] = [];
-    const unused: number[] = [];
     const unusedImages: number[] = [];
     this.uploaded = 0;
     for (const { bytes, hits } of this.#pending) {
@@ -600,14 +574,6 @@ export class Executor {
       for (const w of header.writes) {
         this.#device.queue.writeBuffer(this.#meshes.get(w.mesh)!.buffers[w.buffer]!, w.offset, payload, w.start, w.length);
       }
-      for (const { dash, start, length } of header.dashes) {
-        const buffer = this.#buffer(length, GPUBufferUsage.STORAGE);
-        this.#device.queue.writeBuffer(buffer, 0, payload, start, length);
-        const bind = this.#device.createBindGroup({
-          layout: this.#pipelines.dash.getBindGroupLayout(2), entries: [{ binding: 0, resource: { buffer } }],
-        });
-        this.#dashes.set(dash, { buffer, bind });
-      }
       for (const { image, start, width, height } of header.images) {
         const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
@@ -617,7 +583,6 @@ export class Executor {
       unusedImages.push(...header.unusedImages);
       this.uploaded += payload.byteLength;
       drops.push(...header.drops);
-      unused.push(...header.unusedDashes);
       this.#shown?.hits.free();
       this.#shown = { header, hits };
     }
@@ -630,10 +595,6 @@ export class Executor {
     for (const id of unusedImages) {
       this.#images.get(id)!.texture.destroy();
       this.#images.delete(id);
-    }
-    for (const id of unused) {
-      this.#dashes.get(id)!.buffer.destroy();
-      this.#dashes.delete(id);
     }
   }
 
@@ -662,30 +623,32 @@ export class Executor {
     this.#pending = [];
     this.#shown?.hits.free();
     for (const { buffers } of this.#meshes.values()) for (const buffer of Object.values(buffers)) buffer.destroy();
-    for (const { buffer } of this.#dashes.values()) buffer.destroy();
     for (const { texture } of this.#images.values()) texture.destroy();
-    for (const map of [this.#meshes, this.#dashes, this.#images]) map.clear();
+    for (const map of [this.#meshes, this.#images]) map.clear();
     this.#ground?.texture.destroy();
     this.#ground = undefined;
   }
 
   /** Draw the presented frame again, for example after the canvas was cleared. */
   redraw() {
-    const { width, height, pixelRatio, clear, draws, drape, covers } = this.#shown!.header;
+    const { width, height, pixelRatio, clear, draws, drape, covers, groups } = this.#shown!.header;
     const canvas = this.#context.canvas;
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     const views = this.#view(draws.length);
     const data = new Float32Array(draws.length * 64);
-    draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], dash, label, picture, intensity }, i) =>
+    draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], repeat, label, picture, intensity }, i) =>
       data.set(kind === 'background' ? [sx, sy, tx, ty] : kind === 'point' ? [sx, sy, tx, ty, 0, 0, width, height] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
         ...(kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
-          : dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows, pixelRatio]
+          : repeat?.soft ? [repeat.along, repeat.shift!, repeat.soft, repeat.dash ? 0 : 1, pixelRatio]
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio])], i * 64));
     const whole = new Uint32Array(data.buffer);
-    draws.forEach(({ turn, owner }, i) => {
+    draws.forEach(({ turn, owner, repeat, color }, i) => {
       if (!turn) return;
+      data.set(repeat?.offset ?? repeat?.gradient ?? [], i * 64 + 16);
+      data.set(color ?? repeat?.dash ?? [], i * 64 + 20);
+      data[i * 64 + 24] = repeat?.outlined ? -repeat.along : repeat?.along ?? 0;
       whole[i * 64 + 13] = owner?.[1] ?? 0;
       data.set(turn, i * 64 + 14);
     });
@@ -698,7 +661,9 @@ export class Executor {
     const owned = this.#cover(encoder, covers, width, height, views.buffer);
     const heats = this.#heat(encoder, draws, views.bind, width, height);
     const [r, g, b, a] = clear.map(v => v / 255) as Header['clear'];
-    const target = this.#context.getCurrentTexture().createView();
+    this.#composites.prepare(groups, width, height);
+    const canvasTexture = this.#context.getCurrentTexture();
+    const target = canvasTexture.createView();
     const stencil = this.#stencil.createView();
     const begin = (loadOp: GPULoadOp) => encoder.beginRenderPass({
       colorAttachments: [{ view: target, clearValue: { r, g, b, a }, loadOp, storeOp: 'store' }],
@@ -718,13 +683,18 @@ export class Executor {
         this.#meshes.get(d.mesh)!.buffers.vertex!, d.pieces[0]![1]);
     };
     const flat = (pass: GPURenderPassEncoder, i: number) => {
-      const { mesh: id, kind, mark, pieces, dash, label, picture, owner, clip: [x0, y0, x1, y1] } = draws[i]!;
+      const { mesh: id, kind, mark, pieces, label, sheet, picture, owner, clip: [x0, y0, x1, y1] } = draws[i]!;
       if (kind === 'kernel' || kind === 'extrusion' || kind === 'terrain' || kind === 'effects') return;
       pass.setPipeline(this.#pipelines[kind]);
       pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
       pass.setBindGroup(0, owner ? owned[owner[0]]! : views.bind, [i * 256]);
       if (kind === 'background') {
         pass.draw(3);
+        return;
+      }
+      if (kind === 'world' || kind === 'sheets') {
+        if (kind === 'sheets') pass.setBindGroup(1, this.#texels(sheet));
+        pass.draw(6);
         return;
       }
       const mesh = this.#meshes.get(id)!;
@@ -768,15 +738,27 @@ export class Executor {
         for (const [first, count] of pieces) pass.draw(6, count, 0, first);
         return;
       }
-      if (kind === 'outline') {
+      if (sheet !== undefined) pass.setBindGroup(2, this.#texels(sheet));
+      if (kind === 'outline' || kind === 'outlinePattern') {
         for (const [first, count] of pieces) pass.draw(count * 6, 1, first * 6);
         return;
       }
-      // Without dashes at this zoom, the shader reads no pattern, but one must be bound.
-      if (kind === 'dash') pass.setBindGroup(2, dash ? this.#dashes.get(dash.id)!.bind : this.#noDash());
       pass.setVertexBuffer(0, vertex!);
       pass.setIndexBuffer(index!, 'uint32');
       for (const [first, count] of pieces) pass.drawIndexed(count, 1, first);
+    };
+    // A layer that is composited as a whole has a pass of its own.
+    const enter = (pass: GPURenderPassEncoder, i: number) => {
+      if (!groups.some(g => g.first === i)) return pass;
+      pass.end();
+      return this.#composites.begin(encoder, stencil);
+    };
+    const leave = (pass: GPURenderPassEncoder, i: number, texture: GPUTexture, resume: (loadOp: GPULoadOp) => GPURenderPassEncoder) => {
+      const group = groups.findIndex(g => g.end === i + 1);
+      if (group < 0) return pass;
+      pass.end();
+      this.#composites.finish(encoder, texture, groups[group]!, group);
+      return resume('load');
     };
     // Render the ordinary fill, outline, line and dash draws in style order.
     // The transparent texture covers the same extent as the flat hit index.
@@ -787,7 +769,7 @@ export class Executor {
     if (drape) {
       if (!this.#ground) {
         const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
-          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
         const view = texture.createView();
         const bind = this.#device.createBindGroup({
           layout: (this.#drape ??= this.#drapePipeline()).getBindGroupLayout(1),
@@ -799,13 +781,19 @@ export class Executor {
       // Transforms, clips, dashes and draw order can change without a mesh
       // write. Compare only the small draw descriptors, never vertex data.
       const map = draws.filter(d => d.kind !== 'terrain' && d.kind !== 'extrusion');
-      const signature = JSON.stringify([pixelRatio, map, covers]);
+      const signature = JSON.stringify([pixelRatio, map, covers, groups]);
       if (signature !== this.#ground.draws) {
-        const ground = encoder.beginRenderPass({
-          colorAttachments: [{ view: this.#ground.view, clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
+        const { view, texture } = this.#ground;
+        const resume = (loadOp: GPULoadOp) => encoder.beginRenderPass({
+          colorAttachments: [{ view, clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }],
           depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
         });
-        draws.forEach((_, i) => flat(ground, i));
+        let ground = resume('clear');
+        draws.forEach((_, i) => {
+          ground = enter(ground, i);
+          flat(ground, i);
+          ground = leave(ground, i, texture, resume);
+        });
         ground.end();
         darken(this.#ground.view);
         this.#ground.draws = signature;
@@ -856,7 +844,11 @@ export class Executor {
         pass.end();
         darken(target);
         pass = begin('load');
-      } else if (!drape) flat(pass, i);
+      } else if (!drape) {
+        pass = enter(pass, i);
+        flat(pass, i);
+        pass = leave(pass, i, canvasTexture, begin);
+      }
     });
     pass.end();
     this.#device.queue.submit([encoder.finish()]);
@@ -898,21 +890,29 @@ export class Executor {
   }
 
   #empty?: GPUBindGroup;
-  #noDash() {
-    return this.#empty ??= this.#device.createBindGroup({
-      layout: this.#pipelines.dash.getBindGroupLayout(2),
-      entries: [{ binding: 0, resource: { buffer: this.#buffer(4, GPUBufferUsage.STORAGE) } }],
-    });
+  /** The pixels of the sheet. Without one, the shader reads none, but a buffer must be bound. */
+  #texels(id?: number | null) {
+    if (id == null) return this.#empty ??= this.#group('dash', 2, [this.#buffer(4, GPUBufferUsage.STORAGE)]);
+    const sheet = this.#meshes.get(id)!;
+    return sheet.binds.dash ??= this.#group('dash', 2, [sheet.buffers.texels!]);
   }
 
-  #bind(kind: Exclude<Kind, 'background' | 'circle' | Textured>, { vertex, class0, shade0, class1 = class0, shade1 = shade0, class2, shade2, record, paint }: Mesh['buffers']) {
+  #bind(kind: Exclude<Kind, Flat | Textured>, { vertex, class0, shade0, class1 = class0, shade1 = shade0, class2, shade2, record, paint }: Mesh['buffers']) {
+    const strip = [class0, shade0, class1, shade1, class2, shade2];
+    // An outline without a color of its own has that of the interior.
+    const outlined = class2 ? [class1, shade1] : [class0, shade0];
+    const image = class2 ? [class2, shade2] : [class1, shade1];
     const buffers = {
+      fillPattern: [class0, shade0, ...image],
+      outlinePattern: [...outlined, vertex, ...image],
+      linePattern: strip,
+      gradient: strip,
       fill: [class0, shade0],
       kernel: [class0, shade0],
       // The color of the interior, if the outline has none.
       outline: [class1, shade1, vertex],
       line: [class0, shade0, class1, shade1],
-      dash: [class0, shade0, class1, shade1, class2, shade2],
+      dash: strip,
       // Any color, if the circles have no stroke.
       point: [class0, shade0, class1, shade1, class2 ?? class0, shade2 ?? shade0],
       label: [record, paint],

@@ -3,7 +3,7 @@
 //! Placement stays on the CPU. A quad holds only what its glyph and its place within the label give,
 //! so equal labels share their quads and a label that moves sends its position alone.
 use super::*;
-use crate::{Error, HashMap};
+use crate::{Error, HashMap, render::gpu::RampKey, sprite::StyleImage};
 use std::hash::Hash;
 
 /// Corners, fixed offsets, least scale, texture rectangle, and where its pixels are.
@@ -23,8 +23,15 @@ pub(crate) struct Sheet {
     /// By address. Holding an image keeps its address from being used again.
     images: HashMap<usize, (u32, Tex)>,
     quads: HashMap<QuadWords, (u32, u64)>,
-    /// Four glyph pixels in a word, or one of an icon.
+    /// Where the rows of 256 distances of a pattern of dashes are, and how many. Negative if they have no gap.
+    dashes: HashMap<(Vec<u64>, bool), (u32, i32)>,
+    ramps: Vec<(RampKey, u32)>,
+    /// Four glyph pixels or distances in a word, or one pixel of an icon, a pattern or a gradient.
     texels: u32,
+    /// Those of its first frame.
+    base: u32,
+    /// Differs in a sheet that replaces another.
+    pub(crate) generation: u64,
     /// Quads used by the current frame.
     used: usize,
     frame: u64,
@@ -46,7 +53,11 @@ impl Sheet {
 
     /// Whether most of it is left over from other views.
     pub(crate) fn wasteful(&self) -> bool {
-        self.quads.len() > 4 * self.used + 16_384
+        self.quads.len() > 4 * self.used + 16_384 || self.texels > self.base.saturating_mul(4) + (1 << 20)
+    }
+
+    pub(crate) fn successor(&self) -> Self {
+        Self { generation: self.generation + 1, ..Self::default() }
     }
 
     pub(crate) fn begin(&mut self) {
@@ -56,6 +67,9 @@ impl Sheet {
 
     /// Take what the executor must add at the end of what it has.
     pub(crate) fn take_new(&mut self) -> SheetWrites {
+        if self.base == 0 {
+            self.base = self.texels;
+        }
         std::mem::take(&mut self.new)
     }
 
@@ -67,6 +81,45 @@ impl Sheet {
         self.quads.retain(|_, (at, _)| *at < quads);
         let texels = self.texels;
         self.images.retain(|_, (at, _)| *at < texels);
+        self.dashes.retain(|_, (at, _)| *at < texels);
+        self.ramps.retain(|(_, at)| *at < texels);
+        self.base = self.base.min(texels);
+    }
+
+    /// The pixels of an image with a transparent border of one pixel, which a shader replaces by the
+    /// opposite edge.
+    pub(crate) fn pattern(&mut self, image: &Rc<StyleImage>) -> u32 {
+        self.image(&Tex::Image(Rc::clone(image)))
+    }
+
+    fn add(&mut self, words: impl IntoIterator<Item = u32>) -> u32 {
+        let before = self.new.texels.len();
+        self.new.texels.extend(words);
+        let at = self.texels;
+        self.texels += (self.new.texels.len() - before) as u32;
+        at
+    }
+
+    pub(crate) fn dash(&mut self, lengths: Vec<f64>, round: bool) -> (u32, i32) {
+        let key = (lengths.iter().map(|v| v.to_bits()).collect(), round);
+        if let Some(found) = self.dashes.get(&key) {
+            return *found;
+        }
+        let (bytes, full) = crate::render::dash_rows(&lengths, round);
+        let rows = (bytes.len() / 256) as i32;
+        let at = self.add(bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)));
+        let place = (at, if full { -rows } else { rows });
+        self.dashes.insert(key, place);
+        place
+    }
+
+    pub(crate) fn ramp(&mut self, key: RampKey, rows: impl FnOnce() -> Vec<[u8; 4]>) -> u32 {
+        if let Some((_, at)) = self.ramps.iter().find(|(old, _)| old.same(&key)) {
+            return *at;
+        }
+        let at = self.add(rows().into_iter().map(u32::from_le_bytes));
+        self.ramps.push((key, at));
+        at
     }
 
     fn image(&mut self, tex: &Tex) -> u32 {

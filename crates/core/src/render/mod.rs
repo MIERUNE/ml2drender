@@ -22,7 +22,7 @@ mod kernel;
 mod libm4;
 mod line;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use line::{DashKey, gpu_lines};
+pub(crate) use line::{dash_rows, gpu_lines};
 mod line_segment;
 mod paint_extent;
 mod patch;
@@ -82,7 +82,7 @@ pub use tile_warp::{BENT_MIN, RotationGrid};
 use tile_warp::{TileClipInv, TileSmooth, bent, bounds_overlap, outside_clip, outside_clip_padded};
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use {
-    background::background_color,
+    background::{Sheeted, background_color, gpu_background},
     circle::gpu::{gpu_points, needs_pixels},
     circle::gpu_circles,
 };

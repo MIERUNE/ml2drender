@@ -1,6 +1,6 @@
 # WebGPU rendering prototype
 
-A bounded experiment that draws solid fills, buildings with shaped roofs, lines, circles and labels with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private.
+A bounded experiment that draws the layers of a style with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private.
 
 ```sh
 pnpm install
@@ -122,7 +122,21 @@ Circles are points in tile units, 12 bytes each, with a slot for each feature. T
 
 Circles are still sent in pixels if `circle-sort-key` depends on the feature and the view has several tiles, because circles of one tile may then lie between those of another, or if the view is rotated. Each visible point then supplies one 52-byte instance with everything the shader needs, from the CPU renderer's own evaluation, ordering and culling. Every frame visits the points and builds the hits, a pan can change all instances, and a change in the visible count replaces the buffer.
 
-The prototype supports north-up Mercator views with solid backgrounds at any layer position, solid fills with optional outlines, solid or dashed lines, circles, text and icons. An opaque bottom background clears the target. Other backgrounds blend in style order. Unsupported cases include patterns, gradients on lines, fading labels, labels sorted across tiles, some combinations of sort keys and halos, and layer blending. The host can render the frame on the CPU when preparation reports an unsupported case.
+The prototype draws all layer types in Mercator views of any bearing. A layer that it cannot draw is left out of the frame, and the header lists its name and the reason in `skipped`. The other layers are drawn as usual. What is still left out: a layer during a paint transition, extrusions in a rotated view or with a pattern, labels that fade or are sorted across tiles, sorted text whose halos overlap, collision boxes, and labels and circles in a pitched view. Only a projected view, a margin, or pitch and terrain with a bearing reject the whole frame.
+
+### Clipping, pictures and heatmaps
+
+In a rotated view, or where tiles of several zooms meet, a scissor rectangle cannot separate the tiles. A pass then writes the number of the tile that owns each pixel into a texture, and shapes discard the pixels of others. `raster`, `hillshade` and `color-relief` layers send each tile image once, and their paint as a few numbers. The kernels of a heatmap are points with a slot for each feature, summed in a texture of a quarter of the size, as on the CPU.
+
+### Patterns, gradients and dashes by feature
+
+The sheet of the labels also holds the images of patterns, rows of dashes and the colors of gradients, so a layer needs one more buffer whatever its features choose. Each feature has a class that says where its image or dashes are. A change of `fill-pattern` to an image that is already there sends classes and no pixels. When most of the sheet is no longer used, a new one replaces it.
+
+### Opacity and blending of whole layers
+
+A layer with `*-layer-opacity` or `*-layer-blend` is drawn into a texture of its own and then put on the layers below. The formulas of [composite.ts](src/composite.ts) are those of the CPU. `normal`, `plus-lighter` and `screen` use fixed blending, and the others read a copy of what is below. A change of either property uploads nothing. The errors of one step that rounding leaves in the layers below can become two or three, and more with `color-burn`, which divides by the color of the layer.
+
+`node --test --test-name-pattern='through changes and turns' tests/drag.test.ts` compares each of these layers, between two others, with a fresh CPU render through changes of paint, zoom, pixel ratio and bearing.
 
 ## Result
 
@@ -339,12 +353,7 @@ This is one machine. The numbers include neither the session, which looks for th
 
 Run `node coverage.mjs style.json...` to count visible layer declarations with known blockers. The 13 public styles sampled on 2026-12-31 were OpenFreeMap Liberty, Bright, Positron, Dark and Fiord, VersaTiles Colorful, Americana, the standard and pale vector styles of GSI, swisstopo, basemap.de, Carto Voyager and the MapLibre demo tiles.
 
-| Missing | Layers of 3,316 | Styles of 13 |
-| --- | ---: | ---: |
-| `fill-pattern` | 13 | 5 |
-| `raster` | 1 | 1 |
-
-The count passing this screen rose from 2,868 to 3,302 (99.6%) with rotated and line-following labels, circles, intermediate backgrounds and two flat-roof extrusion layers. The script does not render the styles. Placement, camera, source data and evaluated paint can still cause fallback. No heatmap, hillshade or color-relief layers occurred in the sample. Those types still need the CPU.
+All 3,316 layers pass this screen, up from 3,302 before patterns and rasters. The script reads declarations and does not render the styles. Placement, camera and evaluated paint can still leave a layer out.
 
 ### Checks for rotations, circles and background order
 
@@ -385,7 +394,7 @@ Part of the gain after a pan, a zoom or a new radius is that the hits now [wait 
 | --- | --- | --- |
 | **An edit discarded the tile's bucket.** Nothing said which features changed. | Solved for fills and lines in source order: buckets are patched and report changes by revision. | Do the same for sorted layers, and for features that join or leave. |
 | **A paint edit discarded geometry** when colors vary by feature. | Solved for fills and lines: the bucket stays unless the edit needs other data or changes its shape. Classes avoid evaluating discrete colors again, and the stroke of a line is apart from its color. | Classify numbers like colors, so that a `match` of widths uploads a few values. Keep the opacity apart from the colors, so that it does not evaluate an `interpolate`. |
-| **Hits belong to a camera.** They are stored in output pixels. | An edit replaces only its own hits. A pan and a new width leave the hits for later, with the mechanism of the CPU path. | Offer `change` in the session as the usual way to edit, with the CPU as its fallback. Store hits by tile if the first question after a pan is too slow. |
+| **Hits belong to a camera.** They are stored in output pixels. | An edit replaces only its own hits. A pan and a new width leave the hits for later, with the mechanism of the CPU path. | Offer `change` in the session as the usual way to edit. Store hits by tile if the first question after a pan is too slow. |
 | **A frame assumes that its predecessor was consumed.** Skipping one is harmless when pixels are complete, but not when a frame is a difference. | The executor keeps every prepared frame and applies skipped ones before the next. | Put a revision on uploads and let the consumer acknowledge it, so that a lost device or a long queue leads to a full upload. |
 | **Retained buffers and prepared frames conflict.** Uploading early would redraw the old frame with new geometry while its hits stayed old. | Uploads wait until presentation. | Keep this rule in the session contract. Measure the cost of a large first upload. |
 | **Triangles are built on demand behind `RefCell`, with `usize` indices and `f64` points relative to each polygon.** | Converts the changed features to `f32` positions and `u32` indices. | Leave the CPU format alone. |
@@ -393,7 +402,7 @@ Part of the gain after a pan, a zoom or a new radius is that the hits now [wait 
 | **A pan, a zoom or a moved label places all labels again.** | Uses the last placement again when nothing that it reads changed, and compares the labels that found room with those of the last frame, so that little is sent. A paint edit keeps the layout, and an edited point replaces only its own labels. Labels far from the view are left out. | Place again only around what moved. |
 | **Glyphs and icons have no identity beyond their address.** | Holds each one that it sent, and shares quads by their content. | Give the glyph store and the sprite a number for each image. |
 | **Thin lines have their own method on the CPU,** which differs from their triangles at some pixels of translucent open lines. | Compared with the triangles of the CPU. | Find the cause before comparing real styles. |
-| **Tile clipping is a pixel mask.** | Uses scissor rectangles, so a rotated view is unsupported. | Add a stencil or clip in the shader. |
+| **Tile clipping is a pixel mask.** | Uses scissor rectangles where they suffice, and otherwise a texture with the owner of each pixel. | Compare the cost with a stencil on weaker GPUs. |
 | **Fill antialiasing is a one-pixel outline drawn after the interior,** on by default. | Solved for solid fills: the outline shares the vertices of the interior. | Cull the edges outside the view if the GPU time matters on weaker devices. |
 | **Old tiles are evicted while rendering.** | Never evicts them, so a long session keeps growing. | Move eviction to frame preparation. |
 

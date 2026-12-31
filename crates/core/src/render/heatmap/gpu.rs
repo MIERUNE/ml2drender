@@ -1,12 +1,11 @@
 //! Prototype: heatmaps for a GPU, which adds the kernels and looks up their colors.
 use super::*;
 use crate::Error;
-use crate::feature_state::FeatureStateKey;
 use crate::render::{
     bucket::BucketFeature,
     changes::ChangeLog,
     circle::gpu::CircleBucket,
-    gpu::{HeldTile, Mesh, Shapes, TileShapes, tile_shapes},
+    gpu::{HeldTile, Mesh, Shapes, Shared, TileShapes, tile_shapes},
 };
 use crate::tile::RenderTile;
 use std::rc::Rc;
@@ -53,7 +52,7 @@ pub(crate) fn gpu_heatmap<'a>(
     ctx: &Ctx,
     tiles: &[TileFeatures],
     clip: [usize; 4],
-    states: &ChangeLog<FeatureStateKey>,
+    shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
 ) -> Result<Option<(Vec<TileShapes>, Heat)>, Error> {
     let number = |key| num(&ctx.paint(layer, key, None, &crate::render::dummy_tile())) as f32;
@@ -61,7 +60,7 @@ pub(crate) fn gpu_heatmap<'a>(
     if opacity == 0. || clip[2] < 4 || clip[3] < 4 {
         return Ok(None);
     }
-    let shapes = tile_shapes(layer, ctx, tiles, clip, states, held, |tf| {
+    let shapes = tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
         CircleBucket::with_points(layer, ctx, tf).map(|bucket| Rc::new(Kernels(bucket)))
     })?;
     let ramp = color_ramp(layer, ctx);
