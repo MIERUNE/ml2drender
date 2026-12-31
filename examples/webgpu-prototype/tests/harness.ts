@@ -719,10 +719,11 @@ const tests = {
     return states;
   },
 
-  async buildingPan() {
+  async buildingPan(ao = false) {
     const style = { version: 8, sources: { city: { type: 'geojson', data: polygon() } }, layers: [
       { id: 'tower', type: 'fill-extrusion', source: 'city',
-        paint: { 'fill-extrusion-height': 900, 'fill-extrusion-color': '#f00' } },
+        paint: { 'fill-extrusion-height': 900, 'fill-extrusion-color': '#f00',
+          ...(ao && { 'fill-extrusion-ambient-occlusion-wall-radius': 100, 'fill-extrusion-ambient-occlusion-wall-intensity': 0.75 }) } },
     ] };
     const camera = (dx: number, dy: number) => ({
       ...view(), center: toLngLat(256 + dx, 256 + dy), pitch: 38, bearing: 21, pixelRatio: 1.5,
@@ -889,6 +890,13 @@ const tests = {
     await capture('noRise', () => edit('roof-height', 0));
     await capture('pitch', () => core.setView({ ...view(), pitch: 45 }));
     await capture('wall', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('wallHalf', () => edit('ambient-occlusion-wall-intensity', 0.5));
+    await capture('wallAgain', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('wallOff', () => edit('ambient-occlusion-wall-intensity', 0));
+    await capture('wallOn', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('wallNarrow', () => edit('ambient-occlusion-wall-radius', 100));
+    await capture('wallZeroRadius', () => edit('ambient-occlusion-wall-radius', 0));
+    await capture('wallRestored', () => edit('ambient-occlusion-wall-radius', 300));
     await capture('draped', () => core.setGlobalState({ darkness: 0.6 }));
     await capture('noShadow', () => core.setGlobalState({ darkness: 0 }));
     await capture('hidden', () => edit('opacity', ['case', ['==', ['id'], 42], 0, 1]));
@@ -914,7 +922,10 @@ const tests = {
     ] };
     const layer = (id: string, height: number, color: string) => ({
       type: 'fill-extrusion', id, source: 's', filter: ['==', ['id'], 1],
-      paint: { 'fill-extrusion-height': height, 'fill-extrusion-color': color, 'fill-extrusion-opacity': 0.5 },
+      // Only the higher layer has wall AO in the shared depth prepass.
+      paint: { 'fill-extrusion-height': height, 'fill-extrusion-color': color, 'fill-extrusion-opacity': 0.5,
+        'fill-extrusion-ambient-occlusion-wall-radius': 20,
+        'fill-extrusion-ambient-occlusion-wall-intensity': id === 'high' ? 0.6 : 0 },
     });
     const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson', data } }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': '#000' } },

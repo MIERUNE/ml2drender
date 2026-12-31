@@ -146,7 +146,7 @@ Each frame keeps its own camera and shares the tile’s immutable vertex buffers
 
 Sloped roofs convert meters to units of the tile at the latitude of the tile's middle, so that they do not depend on the view either. Shadows and ground AO use the scale at the center of the view, like heights. Orthographic tiles are projected on the CPU for each frame.
 
-Each layer contributes its own shadows and ground AO to a single mask. Taking the maximum across layers avoids darkening overlaps twice. While the effects remain enabled, shadow intensity, ground AO intensity and ground AO radius are uniforms. Turning them off can remove geometry. Wall AO intensity and radius are uniforms and leave the mesh intact.
+Each layer contributes its own shadows and ground AO to a single mask. Taking the maximum across layers avoids darkening overlaps twice. While the effects remain enabled, shadow intensity, ground AO intensity and ground AO radius are uniforms. Turning them off can remove geometry. In a Mercator viewport the fragment shader evaluates wall AO from the height above the foot of each wall. Its intensity and radius are uniforms per draw. Setting either to zero disables wall AO. Changing either value, including turning the effect on or off, reuses the same mesh. Lighting and the vertical gradient are also evaluated in the shader.
 
 The executor reuses the mask when all transformations, effect parameters and mesh data are unchanged. For a partial change, it caches the maximum of the unchanged tile draws. Shadows and ground AO have separate ranges, so a height edit can keep the contact bands of the same tile. Each subsequent edit of the same ranges restores the cached R8 texture and draws only the changed contributions. This clears old shadows when a tower shrinks. Taking the maximum before filtering preserves the draped result at edges. Even a frame that never reaches the screen invalidates the ranges it writes.
 
@@ -216,6 +216,12 @@ Run `node measure-terrain.mjs --dense --queue` at `aa77e602` and with the tile a
 Both versions wrote 11,328 bytes per height edit. To isolate Wasm editing and frame preparation, run `node measure-building-edits.mjs path/to/base.wasm path/to/edited.wasm` with matching frame formats.
 
 Run `node measure-terrain.mjs --dense --passes` on an adapter with `timestamp-query` to time the render passes separately. In a separate run, height edits averaged 22.3 µs for the changed mask contributions and 693.3 µs for terrain and buildings. Pitch, road width and terrain lighting changes skipped the mask pass. These are GPU means over 50 inputs after 10 warm-ups. They exclude the texture copy between passes, CPU work and queue waits.
+
+#### Wall AO intensity
+
+Build the prototype Wasm here and at `f10ccde1`. Run `node compare-terrain.mjs /path/to/previous/examples/webgpu-prototype` for six camera poses, then repeat with `--wall` for eight intensity settings and with `--hill` for six terrain updates. Add `--dense` to each command for 1,024 buildings or `--json` for machine-readable results. Each run tests both one and four samples.
+
+In Chrome, the first frame at `92fc96a0` uploaded 73,824 bytes of building data for 25 buildings and 1,497,600 bytes for 1,024 buildings. All subsequent intensity edits, including disabling and re-enabling wall AO, uploaded zero building bytes. These counts exclude uniforms and ground effects. Compared with `f10ccde1`, the ordered IDs matched at all 81,920 probes across 80 frames. The shader evaluates lighting per fragment and walls no longer split at the AO radius. Of 83,886,080 pixels, 19,078,561 differed, 8,839 by more than eight levels in any channel, with a maximum difference of 165.
 
 #### Wall instances
 

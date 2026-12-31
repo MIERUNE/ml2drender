@@ -2759,6 +2759,49 @@ fn extrusion_lighting_wall_ao_and_gradient_update_without_uploading_geometry() {
 }
 
 #[test]
+fn wall_ao_edits_update_only_the_target_layers_uniforms_across_tiles() {
+    let features = [regular(1, [-0.02, 0.02], 0.002, 4), regular(2, [0.02, 0.02], 0.002, 5)];
+    let layer = |id: &str, color: &str, amount: f64, radius: f64| {
+        json!({
+            "id": id, "source":"s", "type":"fill-extrusion",
+            "paint":{"fill-extrusion-color":color, "fill-extrusion-height":120,
+                "fill-extrusion-ambient-occlusion-wall-radius":radius,
+                "fill-extrusion-ambient-occlusion-wall-intensity":amount}
+        })
+    };
+    let make = |amount, radius| {
+        renderer(
+            &features,
+            &[layer("a", "#f00", amount, radius), layer("b", "#00f", 0.3, 15.)],
+            View { center: [0., 0.02], ..view() },
+        )
+    };
+    let mut r = make(0.4, 10.);
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+    let held = r.gpu.extrusions.clone();
+    // Edit the radius while intensity is zero, then vary intensity at zero radius.
+    for (amount, radius) in [(0.7, 10.), (0., 10.), (0., 20.), (0.2, 20.), (0.2, 0.), (0.8, 0.), (0.8, 10.)] {
+        r.set_paint_property("a", "fill-extrusion-ambient-occlusion-wall-intensity", amount).unwrap();
+        r.set_paint_property("a", "fill-extrusion-ambient-occlusion-wall-radius", radius).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.written, 0);
+        assert!(held.iter().all(|(key, mesh)| Rc::ptr_eq(mesh, &r.gpu.extrusions[key])));
+        let uniforms: Vec<_> = gpu.header["draws"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["kind"] == "extrusion")
+            .map(|d| (d["light"]["ambient"][3].as_f64().unwrap(), d["light"]["direct"][3].as_f64().unwrap()))
+            .collect();
+        assert_eq!(uniforms, [(amount, radius), (amount, radius), (0.3, 15.), (0.3, 15.)]);
+        let mut fresh = Gpu::default();
+        fresh.apply(&make(amount, radius).gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.scene(), fresh.scene());
+    }
+}
+
+#[test]
 fn gpu_frame_evicts_old_tiles_beyond_cache_limit() {
     let vec_style = json!({
         "version": 8,

@@ -4,6 +4,8 @@ import { build, createServer } from 'vite';
 import { resolve } from 'node:path';
 
 if (!process.argv[2]) throw new Error('Pass the previous examples/webgpu-prototype directory as the first argument');
+const modes = ['--wall', '--hill', '--edits'].filter(flag => process.argv.includes(flag));
+if (modes.length > 1) throw new Error('Choose only one of --wall, --hill and --edits');
 const root = resolve(process.argv[2]);
 const baseline = resolve(root, 'public/ml2drender_wasm.wasm');
 const previous = await build({
@@ -29,7 +31,7 @@ try {
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
-  const results = await page.evaluate(async edits => {
+  const results = await page.evaluate(async mode => {
     const { Core, loadCore } = await import('/src/core.ts');
     const { Executor } = await import('/src/executor.ts');
     const { style, landscape } = await import('/src/buildings.ts');
@@ -61,7 +63,9 @@ try {
       for (let y = 8; y < 512; y += 16) for (let x = 8; x < 512; x += 16) hits.push(gpu.hits(x, y).join());
       return { pixels, hits, time: performance.now() - start, triangles, buildings: uploaded('extrusion'), effects: uploaded('effects') };
     };
-    const steps = edits ? [
+    const steps = mode === '--wall' ? [0.75, 0.01, 0.3, 0.5, 0.99, 1, 0, 0.75].map(wall => ({ wall }))
+      : mode === '--hill' ? [60, 42, 43, 60, 61, 60].map(hill => ({ hill }))
+      : mode === '--edits' ? [
       { hill: 60, wall: 0.75 }, { hill: 43 }, { hill: 79 }, { hill: 0 }, { hill: 60 },
       { wall: 0.3 }, { wall: 0.8 }, { wall: 0 }, { wall: 0.75 },
       { direction: 27 }, { direction: 119 },
@@ -71,7 +75,7 @@ try {
       for (const { gpu } of [before, after]) gpu.setSceneSamples(samples);
       for (const step of steps) {
         const { pitch = 42, bearing = 17, hill, wall, direction, local } = step;
-        if (edits) {
+        if (mode) {
           const terrain = hill != null ? landscape(hill) : local != null ? landscape(60) : null;
           if (local != null) {
             const middle = Math.floor(terrain.elevations.length / 2);
@@ -110,7 +114,9 @@ try {
             if (before.gpu.hits(u, v).join() !== after.gpu.hits(u, v).join()) adjacentHitDifferences++;
           }
         }
-        rows.push({ samples, input: JSON.stringify(step), changed, large, max,
+        const input = mode === '--edits' ? { input: JSON.stringify(step) }
+          : { pitch, bearing, ...(wall != null ? { intensity: wall } : hill != null ? { height: hill } : {}) };
+        rows.push({ samples, ...input, changed, large, max,
           triangles: b.triangles, buildings: [a.buildings,b.buildings].join(' → '),
           effects: [a.effects,b.effects].join(' → '),
           differentHits: differences.length, adjacentHitDifferences,
@@ -123,9 +129,10 @@ try {
       gpu.destroy();
     }
     return rows;
-  }, process.argv.includes('--edits'));
+  }, modes[0] ?? null);
   if (errors.length) throw new Error(errors.join('\n'));
-  console.table(results);
+  if (process.argv.includes('--json')) console.log(JSON.stringify(results));
+  else console.table(results);
 } finally {
   await browser?.close();
   await server.close();
