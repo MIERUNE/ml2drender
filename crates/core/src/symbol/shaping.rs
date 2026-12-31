@@ -353,7 +353,10 @@ impl Section<'_> {
     /// Glyph advance.
     fn advance(&self, c: char, spacing: f64, layout_text_size: f64) -> f64 {
         match self.kind {
-            SectionKind::Text { .. } => self.glyph(c, false).map_or(0.0, |g| g.metrics.advance * self.scale + spacing),
+            SectionKind::Text { .. } => {
+                let spacing = if unicode::joins_previous(c) { 0.0 } else { spacing };
+                self.glyph(c, false).map_or(0.0, |g| g.metrics.advance * self.scale + spacing)
+            }
             SectionKind::Image { image } => {
                 image.map_or(0.0, |img| display_size(img)[0] * self.scale * ONE_EM / layout_text_size + spacing)
             }
@@ -717,7 +720,11 @@ pub(super) fn single_line_direct<'a>(
         }
         for c in raw.chars() {
             if matches!(c, '\r' | '\n')
-                || (!c.is_ascii() && (bidi::is_rtl(c) || arabic::is_bare_mark(c) || arabic::unshaped(c).is_some()))
+                || (!c.is_ascii()
+                    && (bidi::is_rtl(c)
+                        || arabic::is_bare_mark(c)
+                        || arabic::unshaped(c).is_some()
+                        || (spacing != 0.0 && unicode::joins_previous(c))))
             {
                 return None;
             }
@@ -756,7 +763,11 @@ fn single_line(text: &str, font: &FontStack, spacing: f64, max_width: f64) -> Op
     let mut width = 0.0;
     for c in text.chars() {
         if matches!(c, '\r' | '\n')
-            || (!c.is_ascii() && (bidi::is_rtl(c) || arabic::is_bare_mark(c) || arabic::unshaped(c).is_some()))
+            || (!c.is_ascii()
+                && (bidi::is_rtl(c)
+                    || arabic::is_bare_mark(c)
+                    || arabic::unshaped(c).is_some()
+                    || (spacing != 0.0 && unicode::joins_previous(c))))
         {
             return None;
         }
@@ -1268,6 +1279,10 @@ fn shape_lines(
                     tex,
                 });
                 continue;
+            }
+            // Letter spacing goes between letters, not between a letter and its marks.
+            if base.is_some() && !vertical && !is_image && unicode::joins_previous(c) {
+                x -= spacing;
             }
             base = Some(positioned.glyphs.len());
             positioned.glyphs.push(PositionedGlyph {
@@ -1901,6 +1916,40 @@ mod tests {
         line.trim();
         assert_eq!(line.chars, ['A', '東']);
         assert_eq!(line.section, [1, 2]);
+    }
+
+    #[test]
+    fn letter_spacing_keeps_marks_with_their_letter() {
+        // Thai: a letter, a tone mark with no advance, sara am and the letter again.
+        let mut g = Glyphs::new(None);
+        for (c, advance) in [('น', 10.0), ('\u{e49}', 0.0), ('\u{e33}', 8.0)] {
+            g.insert("f", c, Metrics { width: 10.0, height: 10.0, left: 0.0, top: 0.0, advance });
+        }
+        let images = crate::sprite::ImageMap::default();
+        for breaking in [LineBreaking::GlJs, LineBreaking::Unicode] {
+            let shaping = shape_text(
+                &Formatted::from("น\u{e49}\u{e33}น".to_owned()),
+                &g,
+                &images,
+                "f",
+                34.0,
+                ONE_EM,
+                "top-left",
+                "left",
+                3.0,
+                [0.0, 0.0],
+                WritingMode::Horizontal,
+                false,
+                24.0,
+                24.0,
+                breaking,
+            )
+            .unwrap();
+            assert_eq!(shaping.lines.len(), 1);
+            let x: Vec<f64> = shaping.lines[0].glyphs.iter().map(|g| g.x).collect();
+            assert_eq!(x, [0.0, 10.0, 10.0, 21.0]);
+            assert_eq!(shaping.right - shaping.left, 31.0);
+        }
     }
 
     #[test]
