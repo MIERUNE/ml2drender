@@ -36,15 +36,20 @@ A typical map runs one backend. Keep projected geometry, culling and invalidatio
 
 ### 2. Frame-level layer dispatch and feature-index wiring
 
-Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fill-extrusion`, `symbol`, `raster`, `hillshade`, `color-relief`, and `heatmap`, `gpu.rs::build_gpu_frame` mirrors much of [`layer_draw.rs`](../../crates/core/src/layer_draw.rs): visibility checks, `place_symbols`, `frame.get` plus `with_tiles`, and `FeatureIndex` registration (`index_symbols` / `defer_hits`). Static per-layer capabilities now come from one table, [`layer_traits.rs`](../../crates/core/src/layer_traits.rs), which `gpu.rs` does not read yet. Extending its use and sharing source/visibility preparation reduces the chance of silent omissions when a layer type or compositing option changes.
+Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fill-extrusion`, `symbol`, `raster`, `hillshade`, `color-relief`, and `heatmap`, `gpu.rs::build_gpu_frame` mirrors much of [`layer_draw.rs`](../../crates/core/src/layer_draw.rs): visibility checks, `place_symbols`, `frame.get` plus `with_tiles`, and `FeatureIndex` registration (`index_symbols` / `defer_hits`). Static per-layer capabilities now come from one table, [`layer_traits.rs`](../../crates/core/src/layer_traits.rs), which both [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) and `gpu.rs` now read for draping and capability checks.
 
-### 3. Paint thresholds, dash scaling, and circle disk parameters
+### 3. Paint thresholds, dash scaling, circle disk parameters, and scene light
 
-`render/gpu.rs` and `render/line/gpu.rs` repeat small but sensitive style rules from [`render/fill/paint.rs`](../../crates/core/src/render/fill/paint.rs) and [`render/line/style.rs`](../../crates/core/src/render/line/style.rs): the `MIN_OPACITY = 0.01` cutoff, `line-dasharray` evaluation at `zoom.floor()` with the `line-cap == "round"` key condition, and the dash scale formula (`512. * 2f64.powf(zoom - z) / EXTENT`). Similarly, `render/circle/gpu.rs::disk` duplicates the screen radius, blur, and inner stroke-edge formula already computed in [`render/circle.rs`](../../crates/core/src/render/circle.rs) (`draw_circle` and `gpu_circles`). Extracting these as small pure helper functions carries no runtime overhead and removes an easy source of pixel diffs.
+The previously duplicated style helpers are now unified in single definitions shared by both CPU and WebGPU paths:
+
+- `MIN_OPACITY` (`0.01`) in [`render/mod.rs`](../../crates/core/src/render/mod.rs), shared by [`render/fill/paint.rs`](../../crates/core/src/render/fill/paint.rs), [`render/line/style.rs`](../../crates/core/src/render/line/style.rs), and `render/gpu.rs`.
+- `dash_along_scale`, `eval_dasharray`, and `dash_is_round` in [`render/line/style.rs`](../../crates/core/src/render/line/style.rs), shared by [`render/line/strip.rs`](../../crates/core/src/render/line/strip.rs) and `render/line/gpu.rs`.
+- `MIN_STROKE_WIDTH` and `CircleDisk` in [`render/circle.rs`](../../crates/core/src/render/circle.rs), shared by `draw_circle`, `gpu_circles`, and `render/circle/gpu.rs::disk`.
+- `SceneLight` in [`render/fill/buildings.rs`](../../crates/core/src/render/fill/buildings.rs), shared by [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) and `render/fill/extrusion/lighting.rs` (including anchor rotation parity tests).
 
 ### 4. Symbol pass traversal
 
-`symbol/draw/gpu.rs` already reuses `collect_pass_items`, `PassPaint`, `PassStyle`, and `paint_for`, which avoids duplicating placement and text shaping. It still repeats the `[false, true]` icon/text pass loop, `pass_shows`, bucket-group chunking, `size_data.shader_size`, `gamma` (`edge_gamma` / `0.105`), and the `bucket.quads(sym)` walk from [`symbol/draw.rs`](../../crates/core/src/symbol/draw.rs). A small shared iterator or pass helper can keep those rules aligned without forcing the CPU path to allocate or give up its SIMD fast path.
+`symbol/draw/gpu.rs` already reuses `collect_pass_items`, `PassPaint`, `PassStyle`, `paint_for`, and now also shares `ICON_EDGE_GAMMA`, `sdf_gamma_base`, and `symbol_font_scale` from [`symbol/draw.rs`](../../crates/core/src/symbol/draw.rs). It still keeps its own GPU-specific `[false, true]` pass grouping and `bucket.quads(sym)` instance emission loop so the CPU path retains its zero-allocation SIMD fast path.
 
 ### 5. WGSL shaders vs CPU rasterizers
 
@@ -52,7 +57,4 @@ Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fi
 
 ## Next checks
 
-1. Check light defaults, units and anchor handling with matching style fixtures in both renderers.
-2. Extract shared pure helpers for `MIN_OPACITY`, dash key/scale evaluation, and circle disk parameters so [`render/fill/paint.rs`](../../crates/core/src/render/fill/paint.rs), [`render/line/style.rs`](../../crates/core/src/render/line/style.rs), [`render/circle.rs`](../../crates/core/src/render/circle.rs), and their `gpu` counterparts call one definition.
-3. Read the layer-capability table in [`layer_traits.rs`](../../crates/core/src/layer_traits.rs) from [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) and `gpu.rs` too.
-4. Confirm CPU-vs-GPU parity tests cover the newly added WGSL paths in `pictures.ts` (all five hillshade methods, color-relief stops, raster color adjustments, and heatmap kernels) as well as rotated views and symbol gamma.
+1. Confirm CPU-vs-GPU parity tests cover the newly added WGSL paths in `pictures.ts` (all five hillshade methods, color-relief stops, raster color adjustments, and heatmap kernels) as well as rotated views and symbol gamma.

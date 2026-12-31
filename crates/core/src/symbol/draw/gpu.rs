@@ -273,7 +273,7 @@ pub(crate) fn gpu_labels(
                 records: Vec::new(),
                 paints: Vec::new(),
                 to_screen: [scale[0], scale[1], corner[0], corner[1]],
-                gamma: (if is_text { ctx.text_quality.edge_gamma() } else { 0.105 }) / t.pixel_ratio as f32,
+                gamma: sdf_gamma_base(ctx, is_text),
                 linear: !mixed && modes[0].filter == Filter::Linear,
                 passes: if mixed { vec![[true; 2]] } else { modes.iter().map(|m| [m.halo, m.plain]).collect() },
             };
@@ -290,7 +290,7 @@ pub(crate) fn gpu_labels(
                     }
                     let sym = &(if is_text { &bucket.text } else { &bucket.icon })[item.symbol];
                     let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
-                    let font_scale = (if is_text { size / 24. } else { size }) as f32;
+                    let font_scale = symbol_font_scale(size, is_text) as f32;
                     let per_quad = matches!(item.positions, Positions::PerQuad(_));
                     let patches = bucket.quads.patches(sym.quads);
                     let mut section = None;

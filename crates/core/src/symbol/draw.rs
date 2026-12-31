@@ -972,6 +972,22 @@ impl Paint {
     }
 }
 
+/// Default SDF edge gamma for icons (matching GL JS).
+pub(super) const ICON_EDGE_GAMMA: f32 = 0.105;
+
+/// Base SDF antialiasing width in device pixels for a text or icon pass.
+#[inline]
+pub(super) fn sdf_gamma_base(ctx: &Ctx, is_text: bool) -> f32 {
+    let edge = if is_text { ctx.text_quality.edge_gamma() } else { ICON_EDGE_GAMMA };
+    edge / ctx.transform.pixel_ratio as f32
+}
+
+/// Convert `SizeData::shader_size` to the quad scale factor (glyphs are laid out at 24px).
+#[inline]
+pub(super) fn symbol_font_scale(size: f64, is_text: bool) -> f64 {
+    if is_text { size / 24.0 } else { size }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
@@ -991,7 +1007,6 @@ fn draw_symbol(
     #[cfg(simd)] k: &crate::render::x4::K,
 ) {
     let t = ctx.transform;
-    let dpr = t.pixel_ratio;
     let mut size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
     let globe_warp = t.warp().filter(|w| w.is_globe());
     let to_world = ctx.tile_to_world(&bucket.tile);
@@ -1001,10 +1016,9 @@ fn draw_symbol(
         let distance_ratio = if pitch_with_map { 1.0 / dr.max(1e-6) } else { dr };
         size *= (0.5 + 0.5 * distance_ratio).clamp(0.0, 4.0);
     }
-    let font_scale = if m.is_text { size / 24.0 } else { size };
-    let edge = if m.is_text { ctx.text_quality.edge_gamma() } else { 0.105 };
+    let font_scale = symbol_font_scale(size, m.is_text);
     // The globe shader scales this width by each pixel's depth.
-    let gamma_base = edge / dpr as f32;
+    let gamma_base = sdf_gamma_base(ctx, m.is_text);
     let fs = font_scale as f32;
     let globe_pitched = globe_warp.filter(|_| pitch_with_map);
     let uniform_sincos = match item.positions {
