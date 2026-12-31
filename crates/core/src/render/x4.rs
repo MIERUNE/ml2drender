@@ -421,6 +421,46 @@ pub(crate) fn blend_unit4(
     unsafe { v128_store(dst, v128_bitselect(out, orig, draw)) };
 }
 
+/// Fast SrcOver blend for default grayscale hillshade where all three RGB source channels equal
+/// `src_rgb255_bias = src_rgb * 255.0 + bias` and `inv_a = 1.0 - src_a` with `src_rgb + inv_a <= 1.0`.
+/// When all four destination pixels are opaque (`alpha == 255`), skips alpha blending and upper clamp.
+#[inline(always)]
+pub(crate) fn blend_gray_unit4<const ALL_DRAW: bool>(
+    t: &mut Target,
+    i: usize,
+    src_rgb255_bias: v128,
+    inv_a: v128,
+    draw: v128,
+    bias: v128,
+    k: &K,
+) {
+    let dst = t.px[i..i + 4].as_mut_ptr() as *mut v128;
+    let orig = unsafe { v128_load(dst as *const v128) };
+    let b0 = i32x4_trunc_sat_f32x4(f32x4_add(src_rgb255_bias, f32x4_mul(k.channel_raw(orig, 0), inv_a)));
+    let b1 = i32x4_trunc_sat_f32x4(f32x4_add(src_rgb255_bias, f32x4_mul(k.channel_raw(orig, 1), inv_a)));
+    let b2 = i32x4_trunc_sat_f32x4(f32x4_add(src_rgb255_bias, f32x4_mul(k.channel_raw(orig, 2), inv_a)));
+    let out_a = if u32x4_all_true(i32x4_eq(v128_and(orig, k.alpha_ff), k.alpha_ff)) {
+        k.alpha_ff
+    } else {
+        let src_a255 = f32x4_mul(f32x4_sub(k.one, inv_a), k.f255);
+        let dst_a = k.channel_raw(orig, 3);
+        let b3 = i32x4_trunc_sat_f32x4(f32x4_add(f32x4_add(src_a255, f32x4_mul(dst_a, inv_a)), bias));
+        u32x4_shl(i32x4_min(b3, i32x4_splat(hoist(255))), 24)
+    };
+    let out = v128_or(v128_or(b0, u32x4_shl(b1, 8)), v128_or(u32x4_shl(b2, 16), out_a));
+    unsafe { v128_store(dst, if ALL_DRAW { out } else { v128_bitselect(out, orig, draw) }) };
+}
+
+/// Store four opaque pixels from pre-scaled `[0, 255] + bias` float channels directly to `t.px[i..i+4]`.
+#[inline(always)]
+pub(crate) fn store_opaque_255_biased4(t: &mut Target, i: usize, rgb_255_bias: [v128; 3], alpha_ff: v128) {
+    let b0 = i32x4_trunc_sat_f32x4(rgb_255_bias[0]);
+    let b1 = i32x4_trunc_sat_f32x4(rgb_255_bias[1]);
+    let b2 = i32x4_trunc_sat_f32x4(rgb_255_bias[2]);
+    let out = v128_or(v128_or(b0, u32x4_shl(b1, 8)), v128_or(u32x4_shl(b2, 16), alpha_ff));
+    unsafe { v128_store(t.px[i..i + 4].as_mut_ptr() as *mut v128, out) };
+}
+
 /// `f32::clamp(x, 0, 1)` per lane (NaN stays NaN, -0 stays -0).
 #[inline]
 pub fn clamp01(x: v128, k: &K) -> v128 {
@@ -777,6 +817,48 @@ pub(crate) unsafe fn sample_const_row_interior_raw<const C: usize>(
         let bottom = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
         f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
     })
+}
+
+/// Bilinearly sample a single `f32` channel from two pre-resolved scanline rows `row0` and `row1`
+/// where every lane of `tx` is guaranteed strictly interior (`0 <= floor(tx - 0.5) < row0.len() - 1`).
+///
+/// # Safety
+/// Every lane of `floor(tx - 0.5)` must lie in `0..row0.len() - 1`, and `row1.len() == row0.len()`.
+#[inline(always)]
+pub(crate) unsafe fn sample_const_row_f32_interior(
+    row0: &[f32],
+    row1: &[f32],
+    tx: v128,
+    fy: v128,
+    gy: v128,
+    k: &K,
+) -> v128 {
+    let x = f32x4_sub(tx, k.half);
+    let x0 = f32x4_floor(x);
+    let fx = f32x4_sub(x, x0);
+    let xi = i32x4_trunc_sat_f32x4(x0);
+    debug_assert!(u32x4_all_true(u32x4_lt(xi, i32x4_splat(row0.len() as i32 - 1))));
+    let ptr0 = row0.as_ptr() as *const u8;
+    let ptr1 = row1.as_ptr() as *const u8;
+    let pair64 = |base: *const u8, idx: u32| unsafe { (base.add(idx as usize * 4) as *const u64).read_unaligned() };
+    let (i0, i1, i2, i3) = (
+        u32x4_extract_lane::<0>(xi),
+        u32x4_extract_lane::<1>(xi),
+        u32x4_extract_lane::<2>(xi),
+        u32x4_extract_lane::<3>(xi),
+    );
+    let ab01 = u64x2(pair64(ptr0, i0), pair64(ptr0, i1));
+    let ab23 = u64x2(pair64(ptr0, i2), pair64(ptr0, i3));
+    let cd01 = u64x2(pair64(ptr1, i0), pair64(ptr1, i1));
+    let cd23 = u64x2(pair64(ptr1, i2), pair64(ptr1, i3));
+    let t00 = u32x4_shuffle::<0, 2, 4, 6>(ab01, ab23);
+    let t10 = u32x4_shuffle::<1, 3, 5, 7>(ab01, ab23);
+    let t01 = u32x4_shuffle::<0, 2, 4, 6>(cd01, cd23);
+    let t11 = u32x4_shuffle::<1, 3, 5, 7>(cd01, cd23);
+    let gx = f32x4_sub(k.one, fx);
+    let top = f32x4_add(f32x4_mul(t00, gx), f32x4_mul(t10, fx));
+    let bottom = f32x4_add(f32x4_mul(t01, gx), f32x4_mul(t11, fx));
+    f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
 }
 
 #[cold]
