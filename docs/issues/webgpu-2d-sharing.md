@@ -13,7 +13,7 @@ The CPU renderer and the WebGPU prototype share style evaluation, geometry bucke
 Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. The following pieces do not need unification:
 
 - **Core geometry and label buckets.** `FillBucket`, `LineBucket` (tessellation, offset distances, dash atlas generation, `strip::Stroke`), and `SymbolBucket` (`place_symbols`, `collect_pass_items`, `PassPaint`, `PassStyle`, `paint_for`) are reused directly by both backends.
-- **Raster, elevation, and heatmap parameter builders.** The WebGPU adapters (`render/raster_layer/gpu.rs`, `render/dem/gpu.rs`, `render/heatmap/gpu.rs`) build directly on the existing `RasterParams`, `HillshadeParams`, `ColorRamp`, and `color_ramp` types, and `heatmap/gpu.rs` shares `CircleBucket` with `circle/gpu.rs`.
+- **Raster, elevation, and heatmap parameter builders.** The WebGPU adapters (`render/raster_layer/gpu.rs`, `render/dem/gpu.rs`, `render/heatmap/gpu.rs`) build directly on the existing `RasterParams`, `HillshadeParams`, `ColorRamp`, and `color_ramp` types, and the circle and heatmap layers use [`PointBucket`](../../crates/core/src/render/point_bucket.rs) with their own shader and sort settings.
 - **GPU-specific incremental upload machinery.** `render/gpu.rs` (`trait Shapes`, revision diffing, columnar/palette `Painter`) exists to retain buffers across camera moves and avoid re-uploading unchanged vertices, which has no counterpart in the CPU rasterizer.
 
 ## Duplications to track
@@ -42,7 +42,7 @@ Visibility, compositing and the lifetime of deferred geometry queries still depe
 
 - [`MIN_OPACITY`](../../crates/core/src/render/mod.rs) sets the same cutoff for fills and lines in both backends.
 - [Line style](../../crates/core/src/render/line/style.rs) computes dash and pattern scale from the integer camera zoom and canonical tile zoom. For a shared dash array, only a feature-independent cap can make the dashes round. Both renderers use `dash_is_round` for shared and per-feature arrays.
-- [`CircleDisk`](../../crates/core/src/render/circle.rs) computes the screen radius, blur and optional stroke edge. The scalar and SIMD paths use that edge directly. Both WebGPU paths encode a missing edge as `-1` for the shader.
+- [`CircleDisk`](../../crates/core/src/render/circle/paint.rs) computes the screen radius, blur and optional stroke edge. The scalar and SIMD paths use that edge directly. Both WebGPU paths encode a missing edge as `-1` for the shader. [`render/circle.rs`](../../crates/core/src/render/circle.rs) keeps cross-tile ordering consistent between drawing and deferred picking.
 - [`SceneLight`](../../crates/core/src/render/light.rs) evaluates building lighting and preserves the distinction between unset and zero ambient intensity. The [globe atmosphere](../../crates/core/src/render/atmosphere.rs) uses the same position parser and defaults while evaluating its own transitions. The CPU shades buildings in screen space and WebGPU shades them in north-up map space.
 
 ### 4. Symbol pass traversal

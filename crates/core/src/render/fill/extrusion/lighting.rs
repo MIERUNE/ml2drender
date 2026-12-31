@@ -90,9 +90,8 @@ impl Effects {
         self.shadows.extend(points.map(|[x, y, h]| [x, y, h.max(0.), alpha].map(|v| (v as f32).to_bits())));
     }
 
-    pub(super) fn contact(&mut self, a: [f64; 2], b: [f64; 2], alpha: f64) {
+    pub(super) fn contact(&mut self, a: [f64; 2], b: [f64; 2], len: f64, alpha: f64) {
         let (x, y) = (b[0] - a[0], b[1] - a[1]);
-        let len = x.hypot(y);
         if len < 1e-9 {
             return;
         }

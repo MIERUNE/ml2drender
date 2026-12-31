@@ -32,15 +32,6 @@ pub(crate) struct LayerPaintSpec {
     pub(crate) query_extra_paint_props: &'static [Paint],
 }
 
-const CIRCLE_SPEC: LayerPaintSpec = LayerPaintSpec {
-    kind: PaintExtentKind::Circle,
-    translate_prefix: "circle",
-    sort_key: Layout::CircleSortKey,
-    size_paint_props: &[Paint::CircleRadius, Paint::CircleStrokeWidth],
-    size_layout_props: &[],
-    query_extra_paint_props: &[],
-};
-
 const FILL_SPEC: LayerPaintSpec = LayerPaintSpec {
     kind: PaintExtentKind::Fill,
     translate_prefix: "fill",
@@ -64,7 +55,7 @@ impl LayerPaintSpec {
     #[inline]
     pub(crate) const fn for_type(ty: &LayerType) -> Option<&'static Self> {
         match ty {
-            LayerType::Circle => Some(&CIRCLE_SPEC),
+            LayerType::Circle => Some(&super::circle::PAINT_SPEC),
             LayerType::Fill => Some(&FILL_SPEC),
             LayerType::Line => Some(&LINE_SPEC),
             _ => None,
@@ -112,9 +103,7 @@ impl LayerPaintSpec {
         mut layout: impl FnMut(Layout) -> ex::Value,
     ) -> Option<f64> {
         match self.kind {
-            PaintExtentKind::Circle => {
-                circle_paint_pad_px(num(&paint(Paint::CircleRadius)), num(&paint(Paint::CircleStrokeWidth)), dpr)
-            }
+            PaintExtentKind::Circle => super::circle::evaluate_pad_px(dpr, paint),
             PaintExtentKind::Fill => Some(FILL_PAINT_PAD_PX),
             PaintExtentKind::Line => {
                 let width = num(&paint(Paint::LineWidth));
@@ -128,15 +117,6 @@ impl LayerPaintSpec {
             }
         }
     }
-}
-
-/// Conservative physical-pixel padding beyond raw feature geometry for a circle layer's
-/// painted output (radius + stroke width + subpixel/AA margin).
-pub(crate) fn circle_paint_pad_px(radius: f64, stroke_width: f64, dpr: f64) -> Option<f64> {
-    if !(radius >= 0.0 && stroke_width >= 0.0 && (radius + stroke_width).is_finite() && dpr.is_finite() && dpr > 0.0) {
-        return None;
-    }
-    Some((radius + stroke_width) * dpr + 2.0)
 }
 
 /// Conservative physical-pixel padding for a fill layer's painted output (interior + 1px AA outline).

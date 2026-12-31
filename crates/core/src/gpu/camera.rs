@@ -19,6 +19,42 @@ pub(crate) struct HeightField {
     samples: Vec<f32>,
 }
 
+/// Inclusive sample bounds, before adding neighbors for normals.
+#[derive(Clone, Copy)]
+pub(crate) struct GridPatch {
+    left: usize,
+    right: usize,
+    top: usize,
+    bottom: usize,
+}
+
+impl GridPatch {
+    pub(super) fn full([cols, rows]: [usize; 2]) -> Self {
+        Self { left: 0, right: cols - 1, top: 0, bottom: rows - 1 }
+    }
+
+    // A changed sample affects the slopes one step away on each axis.
+    // Pack long runs into a single write to bound the number of GPU calls.
+    pub(super) fn vertex_ranges(self, [w, h]: [usize; 2], mut emit: impl FnMut(std::ops::Range<usize>)) {
+        let first = self.top.saturating_sub(1);
+        let end = (self.bottom + 2).min(h);
+        let left = self.left.saturating_sub(1);
+        let right = (self.right + 2).min(w);
+        if end - first > 8 || right - left >= w {
+            emit(first * w..end * w);
+            return;
+        }
+        for y in first..end {
+            let row = y * w;
+            if (self.top..=self.bottom).contains(&y) {
+                emit(row + left..row + right);
+            } else {
+                emit(row + self.left..row + self.right + 1);
+            }
+        }
+    }
+}
+
 // Each block occupies one contiguous run of indices. Include the shared
 // border samples in both blocks so a ridge cannot disappear at a seam.
 struct Block {
@@ -93,13 +129,47 @@ impl HeightField {
         [(self.z(r, y) - self.z(l, y)) / (r - l) as f64, (self.z(x, b) - self.z(x, t)) / (b - t) as f64]
     }
 
-    pub(super) fn vertices(&self) -> Vec<[u32; 4]> {
-        let [w, h] = self.size;
-        let mut rows = Vec::with_capacity(w * h);
-        for y in 0..h {
-            for x in 0..w {
-                let [u, v] = self.gradient(x, y).map(|d| (d as f32).to_bits());
-                rows.push([u, v, self.samples[y * w + x].to_bits(), (x | (y << 16)) as u32]);
+    pub(super) fn same_layout(&self, other: &Self) -> bool {
+        self.size == other.size && self.origin == other.origin && self.step == other.step
+    }
+
+    // Grid positions are uniforms. Compare the samples only once, even
+    // when several layers use them for building foundations.
+    pub(super) fn changes(&self, previous: &Self) -> Option<GridPatch> {
+        debug_assert_eq!(self.size, previous.size);
+        let w = self.size[0];
+        let mut differences = self
+            .samples
+            .iter()
+            .zip(&previous.samples)
+            .enumerate()
+            .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
+            .map(|(i, _)| i);
+        let first = differences.next()?;
+        let last = differences.next_back().unwrap_or(first);
+        let (top, bottom) = (first / w, last / w);
+        // For a large change the upload covers whole rows. Avoid scanning
+        // the interior of a new landscape just to tighten its x bounds.
+        let (left, right) = if bottom - top >= 8 {
+            (0, w - 1)
+        } else {
+            let (a, b) = (first % w, last % w);
+            differences.fold((a.min(b), a.max(b)), |(l, r), i| (l.min(i % w), r.max(i % w)))
+        };
+        Some(GridPatch { left, right, top, bottom })
+    }
+
+    pub(super) fn vertices(&self, update: std::ops::Range<usize>) -> Vec<[u32; 4]> {
+        let w = self.size[0];
+        let mut rows = Vec::with_capacity(update.len());
+        let (mut x, mut y) = (update.start % w, update.start / w);
+        for i in update {
+            let [u, v] = self.gradient(x, y).map(|d| (d as f32).to_bits());
+            rows.push([u, v, self.samples[i].to_bits(), (x | (y << 16)) as u32]);
+            x += 1;
+            if x == w {
+                x = 0;
+                y += 1;
             }
         }
         rows
@@ -126,9 +196,13 @@ impl HeightField {
         0.55 + 0.45 * ((1. + 0.55 * u + 0.45 * v) / (1. + u * u + v * v).sqrt()).clamp(0., 1.2)
     }
 
+    fn coordinate(&self, i: usize, xy: f64) -> f64 {
+        ((xy - self.origin[i]) / self.step[i]).clamp(0., (self.size[i] - 1) as f64)
+    }
+
     fn sample(&self, xy: [f64; 2]) -> f64 {
         let cell = |i: usize| {
-            let v = ((xy[i] - self.origin[i]) / self.step[i]).clamp(0., (self.size[i] - 1) as f64);
+            let v = self.coordinate(i, xy[i]);
             let k = (v as usize).min(self.size[i] - 2);
             (k, v - k as f64)
         };
@@ -145,7 +219,7 @@ impl HeightField {
 
 /// Inverse of the camera rotation and perspective division. Also sent to
 /// the fragment shader so that a point query samples the same map position.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Drape(pub(crate) [f64; 4]);
 
 impl Drape {
@@ -168,6 +242,33 @@ pub(crate) struct Camera<'a> {
     sin: f64,
     cos: f64,
     pub(crate) tiled: bool,
+}
+
+/// Only identical grid layouts can exclude buildings by sample bounds.
+pub(crate) struct GroundChange<'a> {
+    pub(super) before: Camera<'a>,
+    pub(super) patch: Option<GridPatch>,
+}
+
+impl GroundChange<'_> {
+    pub(crate) fn moved(&self, tile: &RenderTile, bounds: [f32; 4], points: &[[f64; 2]], after: &Camera) -> bool {
+        if let (Some(patch), Some(grid)) = (self.patch, self.before.grid) {
+            // Each vertex samples the cell containing it. Project the outward-
+            // rounded bounds with the same arithmetic and edge clamp as sample().
+            let count = (1u64 << tile.canonical.z) as f64;
+            let corner = [tile.canonical.x as f64 + tile.wrap as f64 * count, tile.canonical.y as f64];
+            let at = |i: usize, v: f32| grid.coordinate(i, (corner[i] + f64::from(v) / EXTENT) / count);
+            let [l, t, r, b] = bounds;
+            if at(0, l) > (patch.right + 1) as f64
+                || at(0, r) + 1. < patch.left as f64
+                || at(1, t) > (patch.bottom + 1) as f64
+                || at(1, b) + 1. < patch.top as f64
+            {
+                return false;
+            }
+        }
+        self.before.foundation(points, tile) != after.foundation(points, tile)
+    }
 }
 
 impl<'a> Camera<'a> {
@@ -445,6 +546,34 @@ impl GridView {
 }
 
 #[test]
+fn grid_vertex_ranges_cover_every_changed_height_and_slope() {
+    for size in [[2, 2], [3, 7], [11, 13], [17, 4]] {
+        let n = size[0] * size[1];
+        let grid = |samples| HeightField::new([-1., -1., 1., 1.], size, samples).unwrap();
+        let original = grid(vec![0.; n]);
+        assert!(original.changes(&original).is_none());
+        for i in 0..n {
+            // Singletons, close changes, wide spans and signed zero.
+            for j in [i, (i + size[0] + 1) % n, n - 1 - i] {
+                let mut samples = vec![0.; n];
+                samples[i] = 1.;
+                samples[j] = if i == j { 2. } else { -0. };
+                let edited = grid(samples);
+                let patch = edited.changes(&original).unwrap();
+                let mut actual = original.vertices(0..n);
+                let mut writes = 0;
+                patch.vertex_ranges(size, |range| {
+                    writes += 1;
+                    actual[range.clone()].copy_from_slice(&edited.vertices(range));
+                });
+                assert!((1..=8).contains(&writes));
+                assert_eq!(actual, edited.vertices(0..n));
+            }
+        }
+    }
+}
+
+#[test]
 fn sampling_follows_the_rendered_diagonal() {
     let g = HeightField::new([-1., -1., 1., 1.], [2, 2], vec![0., 40., 80., 0.]).unwrap();
     let at = |u: f64, v: f64| g.sample([g.origin[0] + u * g.step[0], g.origin[1] + v * g.step[1]]);
@@ -508,7 +637,7 @@ fn grid_ray_agrees_with_projected_triangles() {
 
 // A query keeps the presented camera, including the subpixel pan offset,
 // even when a later frame reuses the same north-up vertex buffer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Tilt {
     center: [f64; 2],
     /// From units of the tile to device pixels from the middle of the screen: the turn times the size of

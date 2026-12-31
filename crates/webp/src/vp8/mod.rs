@@ -57,6 +57,44 @@ impl Plane {
         }
     }
 
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
+    #[inline(always)]
+    fn add_ac_simd<S: fearless_simd::Simd>(&mut self, simd: S, x: usize, y: usize, coeff: Block) {
+        use fearless_simd::{i32x4, prelude::*, u8x16, u32x4};
+        let (o0, o1, o2, o3) = inverse_ac_simd(simd, coeff);
+        let stride = self.stride;
+        let base_idx = y * stride + x;
+        let d0 = *self.data[base_idx..].first_chunk::<4>().unwrap();
+        let d1 = *self.data[base_idx + stride..].first_chunk::<4>().unwrap();
+        let d2 = *self.data[base_idx + 2 * stride..].first_chunk::<4>().unwrap();
+        let d3 = *self.data[base_idx + 3 * stride..].first_chunk::<4>().unwrap();
+        let dw = [u32::from_le_bytes(d0), u32::from_le_bytes(d1), u32::from_le_bytes(d2), u32::from_le_bytes(d3)];
+        let d16 = u8x16::from_bytes(u32x4::from_slice(simd, &dw).to_bytes());
+        let (d_lo, d_hi) = d16.widen();
+        let (p0, p1) = d_lo.widen();
+        let (p2, p3) = d_hi.widen();
+        let zero = i32x4::splat(simd, 0);
+        let c255 = i32x4::splat(simd, 255);
+        let s0 = (i32x4::from_bytes(p0.to_bytes()) + o0).max(zero).min(c255);
+        let s1 = (i32x4::from_bytes(p1.to_bytes()) + o1).max(zero).min(c255);
+        let s2 = (i32x4::from_bytes(p2.to_bytes()) + o2).max(zero).min(c255);
+        let s3 = (i32x4::from_bytes(p3.to_bytes()) + o3).max(zero).min(c255);
+        let lo16 = u32x4::from_bytes(s0.to_bytes()).narrow(u32x4::from_bytes(s1.to_bytes()));
+        let hi16 = u32x4::from_bytes(s2.to_bytes()).narrow(u32x4::from_bytes(s3.to_bytes()));
+        let out_w = u32x4::from_bytes(lo16.narrow(hi16).to_bytes()).to_array();
+        self.data[base_idx..base_idx + 4].copy_from_slice(&out_w[0].to_le_bytes());
+        self.data[base_idx + stride..base_idx + stride + 4].copy_from_slice(&out_w[1].to_le_bytes());
+        self.data[base_idx + 2 * stride..base_idx + 2 * stride + 4].copy_from_slice(&out_w[2].to_le_bytes());
+        self.data[base_idx + 3 * stride..base_idx + 3 * stride + 4].copy_from_slice(&out_w[3].to_le_bytes());
+    }
+
     fn add_ac(&mut self, x: usize, y: usize, coeff: Block) {
         #[cfg(all(
             feature = "simd",
@@ -66,41 +104,9 @@ impl Plane {
                 target_arch = "x86_64"
             )
         ))]
-        {
-            use fearless_simd::{i32x4, prelude::*, u8x16, u32x4};
-            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-                let (o0, o1, o2, o3) = inverse_ac_simd(simd, coeff);
-                let stride = self.stride;
-                let base_idx = y * stride + x;
-                let d0 = *self.data[base_idx..].first_chunk::<4>().unwrap();
-                let d1 = *self.data[base_idx + stride..].first_chunk::<4>().unwrap();
-                let d2 = *self.data[base_idx + 2 * stride..].first_chunk::<4>().unwrap();
-                let d3 = *self.data[base_idx + 3 * stride..].first_chunk::<4>().unwrap();
-                let dw = [
-                    u32::from_le_bytes(d0),
-                    u32::from_le_bytes(d1),
-                    u32::from_le_bytes(d2),
-                    u32::from_le_bytes(d3),
-                ];
-                let d16 = u8x16::from_bytes(u32x4::from_slice(simd, &dw).to_bytes());
-                let (d_lo, d_hi) = d16.widen();
-                let (p0, p1) = d_lo.widen();
-                let (p2, p3) = d_hi.widen();
-                let zero = i32x4::splat(simd, 0);
-                let c255 = i32x4::splat(simd, 255);
-                let s0 = (i32x4::from_bytes(p0.to_bytes()) + o0).max(zero).min(c255);
-                let s1 = (i32x4::from_bytes(p1.to_bytes()) + o1).max(zero).min(c255);
-                let s2 = (i32x4::from_bytes(p2.to_bytes()) + o2).max(zero).min(c255);
-                let s3 = (i32x4::from_bytes(p3.to_bytes()) + o3).max(zero).min(c255);
-                let lo16 = u32x4::from_bytes(s0.to_bytes()).narrow(u32x4::from_bytes(s1.to_bytes()));
-                let hi16 = u32x4::from_bytes(s2.to_bytes()).narrow(u32x4::from_bytes(s3.to_bytes()));
-                let out_w = u32x4::from_bytes(lo16.narrow(hi16).to_bytes()).to_array();
-                self.data[base_idx..base_idx + 4].copy_from_slice(&out_w[0].to_le_bytes());
-                self.data[base_idx + stride..base_idx + stride + 4].copy_from_slice(&out_w[1].to_le_bytes());
-                self.data[base_idx + 2 * stride..base_idx + 2 * stride + 4].copy_from_slice(&out_w[2].to_le_bytes());
-                self.data[base_idx + 3 * stride..base_idx + 3 * stride + 4].copy_from_slice(&out_w[3].to_le_bytes());
-            });
-        }
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            self.add_ac_simd(simd, x, y, coeff);
+        });
         #[cfg(not(all(
             feature = "simd",
             any(

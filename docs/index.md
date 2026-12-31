@@ -24,6 +24,7 @@ This bundle follows the latest published [Open Knowledge Format specification](h
 * [ADR 0006](decisions/0006-text-and-glyph-providers.md) - Accepted 2026-12-25 · Separate glyph supply from label placement.
 * [ADR 0007](decisions/0007-host-bindings.md) - Accepted 2026-12-25 · Keep rendering semantics consistent across host bindings.
 * [ADR 0008](decisions/0008-source-access.md) - Draft · Separate data access from rendering.
+* [ADR 0009](decisions/0009-pitched-views.md) - Draft · Tilt views with one camera for every backend.
 
 # Open design issues
 
