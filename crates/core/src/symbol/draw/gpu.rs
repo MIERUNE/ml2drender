@@ -317,7 +317,8 @@ pub(crate) fn gpu_labels(
                     let per_quad = matches!(item.positions, Positions::PerQuad(_));
                     let mut section = None;
                     let mut paint = 0;
-                    for PositionedQuad { quad: q, patch, pos: at, angle } in item.quads(bucket, sym) {
+                    for placed in item.quads(bucket, sym) {
+                        let PositionedQuad { quad: q, pos: at, angle, .. } = placed;
                         let changed = section.replace(q.section) != Some(q.section);
                         if changed {
                             let p = paint_for(&mut pass, ctx, bucket, sym, q.section as usize, is_text);
@@ -349,7 +350,7 @@ pub(crate) fn gpu_labels(
                                 (sin as f32).to_bits(),
                             ]);
                         }
-                        let quad = sheet.quad(q.corners, &q.tex, &patch);
+                        let quad = sheet.quad(q.corners, &q.tex, &placed.texture_patch());
                         labels.instances.push([quad, labels.records.len() as u32 - 1]);
                     }
                 }

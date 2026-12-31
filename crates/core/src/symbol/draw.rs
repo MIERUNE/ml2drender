@@ -92,7 +92,7 @@ impl Item {
         let patches = bucket.quads.patches(sym.quads);
         bucket.quads(sym).iter().enumerate().filter_map(move |(i, quad)| {
             let (pos, angle) = self.positions.get(i)?;
-            let patch = patches.map_or_else(|| IconPatch::full(&quad.tex), |p| p[i]);
+            let patch = patches.map(|p| &p[i]);
             Some(PositionedQuad { quad, patch, pos, angle })
         })
     }
@@ -100,17 +100,32 @@ impl Item {
 
 struct PositionedQuad<'a> {
     quad: &'a Quad,
-    patch: IconPatch,
+    patch: Option<&'a IconPatch>,
     pos: P,
     angle: f64,
 }
 
 impl PositionedQuad<'_> {
+    #[inline]
+    fn texture_patch(&self) -> IconPatch {
+        self.patch.copied().unwrap_or_else(|| IconPatch::full(&self.quad.tex))
+    }
+
     /// Scale the glyph or stretchable part first, then add the fixed icon offsets before rotation.
     #[inline]
     fn offsets(&self, font_scale: f64, (sin, cos): (f64, f64)) -> [P; 4] {
-        let scale = self.patch.min_font_scale.map(|v| (f64::from(v) / 256.).max(font_scale));
-        let (tl, br) = (self.patch.pixel_offset_tl, self.patch.pixel_offset_br);
+        let Some(patch) = self.patch else {
+            let scale = font_scale.max(0.) / 32.;
+            // Keep all four quantized corners even for unrotated point labels.
+            // Layout may have already rotated the glyph.
+            let scaled = self.quad.corners.map(|[x, y]| [f64::from(x) * scale, f64::from(y) * scale]);
+            if (sin, cos) == (0., 1.) {
+                return scaled;
+            }
+            return scaled.map(|[x, y]| [x * cos - y * sin, x * sin + y * cos]);
+        };
+        let scale = patch.min_font_scale.map(|v| (f64::from(v) / 256.).max(font_scale));
+        let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
         let pixels = [tl, [br[0], tl[1]], [tl[0], br[1]], br];
         std::array::from_fn(|i| {
             let [x, y] = self.quad.corners[i];
@@ -1127,7 +1142,7 @@ fn draw_symbol(
         } else {
             false
         };
-        let rect = placed.patch.rect;
+        let rect = placed.texture_patch().rect;
         // Fast direct blit for axis-aligned non-SDF color icons (no triangle split, hoisted UV).
         if !crossfade
             && globe_pitched.is_none()
@@ -1185,8 +1200,7 @@ fn draw_symbol(
 mod tests {
     use super::*;
 
-    #[test]
-    fn rotated_patch_preserves_fixed_offsets_and_per_axis_minimum_scale() {
+    fn glyph_quad() -> Quad {
         let glyph = super::super::glyphs::Glyph {
             bitmap: vec![],
             bw: 0,
@@ -1195,19 +1209,36 @@ mod tests {
             double: false,
             reserved: false,
         };
-        let quad = Quad {
+        Quad {
             corners: [[-32, -64], [32, -64], [-32, 64], [32, 64]],
             tex: Tex::Glyph(Rc::new(glyph)),
             glyph_offset_x: 0.,
             section: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn ordinary_glyph_matches_a_full_patch_for_each_quantized_corner() {
+        let mut quad = glyph_quad();
+        quad.corners = [[-39, -52], [29, -67], [-30, 68], [37, 54]];
+        let full = IconPatch::full(&quad.tex);
+        let glyph = PositionedQuad { quad: &quad, patch: None, pos: [10., 20.], angle: 0. };
+        let patched = PositionedQuad { patch: Some(&full), ..glyph };
+        for rotation in [(0., 1.), 0.7_f64.sin_cos()] {
+            assert_eq!(glyph.offsets(0.625, rotation), patched.offsets(0.625, rotation));
+        }
+    }
+
+    #[test]
+    fn rotated_patch_preserves_fixed_offsets_and_per_axis_minimum_scale() {
+        let quad = glyph_quad();
         let patch = IconPatch {
             pixel_offset_tl: [-8, -16],
             pixel_offset_br: [24, 32],
             min_font_scale: [512, 128],
             ..IconPatch::full(&quad.tex)
         };
-        let placed = PositionedQuad { quad: &quad, patch, pos: [10., 20.], angle: 0. };
+        let placed = PositionedQuad { quad: &quad, patch: Some(&patch), pos: [10., 20.], angle: 0. };
         // At scale 1 the horizontal minimum doubles the width. Then rotate 90 degrees
         // and account for the two different pixel scales of a fractional-DPR buffer.
         assert_eq!(placed.screen_corners(1., (1., 0.), [1.5, 2.]), [[19.5, 35.], [19.5, 47.], [9., 35.], [9., 47.]]);
