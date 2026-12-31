@@ -142,12 +142,15 @@ export function landscape(relief: number) {
   const size = 128;
   const tiles = Array.from({ length: 4 }, (_, k) => {
     const col = k % 2, row = Math.floor(k / 2);
-    const elevations = Float32Array.from({ length: size * size }, (_, i) => {
-      const x = (col - 1 + (i % size + 0.5) / size) * 1024;
-      const y = (row - 1 + (Math.floor(i / size) + 0.5) / size) * 1024;
-      const peak = (a: number, b: number, r: number) => Math.exp(-((x - a) ** 2 + (y - b) ** 2) / (r * r));
-      return relief * (peak(-220, -210, 190) + 0.78 * peak(190, 255, 135) + 0.75 * peak(290, -510, 260));
-    });
+    const elevations = new Float32Array(size * size);
+    for (let j = 0; j < size; j++) {
+      const y = (row - 1 + (j + 0.5) / size) * 1024;
+      for (let i = 0; i < size; i++) {
+        const x = (col - 1 + (i + 0.5) / size) * 1024;
+        const peak = (a: number, b: number, r: number) => Math.exp(-((x - a) ** 2 + (y - b) ** 2) / (r * r));
+        elevations[j * size + i] = relief * (peak(-220, -210, 190) + 0.78 * peak(190, 255, 135) + 0.75 * peak(290, -510, 260));
+      }
+    }
     return { z: cover.z, x: cover.x + col, y: cover.y + row, elevations };
   });
   return terrainFromTiles(cover, tiles, 64);
