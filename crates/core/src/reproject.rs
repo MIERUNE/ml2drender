@@ -826,6 +826,37 @@ impl Warp {
         self.crs_to_screen(self.world_to_crs(p))
     }
 
+    /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
+    pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
+        let b = self.bbox;
+        let corner = self.crs_to_screen([b[0], b[3]]);
+        let toward = |p, d: f64| {
+            let q = self.crs_to_screen(p);
+            [(q[0] - corner[0]) / d, (q[1] - corner[1]) / d]
+        };
+        let (e, n) = (toward([b[2], b[3]], b[2] - b[0]), toward([b[0], b[1]], b[1] - b[3]));
+        let det = e[0] * n[1] - n[0] * e[1];
+        let (right, down) = ([n[1] / det, -e[1] / det], [-n[0] / det, e[0] / det]);
+        let start = [0, 1].map(|k| [b[0], b[3]][k] - right[k] * corner[0] - down[k] * corner[1]);
+        [start, right, down]
+    }
+
+    /// Metres of an output pixel at the center of the view, on the sphere of Web Mercator. `None` off the map.
+    pub(crate) fn meters_per_pixel(&self) -> Option<f64> {
+        const STEP: f64 = 1e-6;
+        let b = self.bbox;
+        let [lng, lat] = self.proj.inverse([(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0])?;
+        let (x, y) = (lng / 360.0 + 0.5, tile::mercator_y(lat));
+        let across = |a, b| {
+            let (a, b) = (self.world_to_screen(a), self.world_to_screen(b));
+            [(b[0] - a[0]) / (2.0 * STEP), (b[1] - a[1]) / (2.0 * STEP)]
+        };
+        let (e, s) = (across([x - STEP, y], [x + STEP, y]), across([x, y - STEP], [x, y + STEP]));
+        let scale = (e[0] * s[1] - s[0] * e[1]).abs().sqrt();
+        let meters = std::f64::consts::TAU * 6_378_137.0 * lat.to_radians().cos() / scale;
+        (meters.is_finite() && meters > 0.0).then_some(meters)
+    }
+
     /// CRS units of a CSS pixel at `zoom`, as the view's zoom reads them (OGC scale denominators).
     pub fn css_pixel(&self, zoom: f64) -> f64 {
         self.proj.units_per_turn() / (512.0 * 2f64.powf(zoom))

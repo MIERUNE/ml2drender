@@ -314,12 +314,14 @@ pub(super) fn draw(
         let s = w / focal;
         [0, 1].map(|k| (p[k] - center[k]) * s + center[k])
     });
-    let mut screen = Vec::new();
+    let (mut screen, mut placed) = (Vec::new(), None);
 
     buildings.visit(|i, building| {
         let tile = &tiles[i].tile;
-        let tr = ctx.translate(layer, "fill-extrusion", tile);
-        let to_world = ctx.tile_to_world(tile);
+        if placed.as_ref().is_none_or(|&(of, _)| of != i) {
+            placed = Some((i, super::tile_to_screen(layer, ctx, tile)));
+        }
+        let Some((_, to_screen)) = &placed else { return };
         let distance = |z: f64| focal - z * px_per_m;
         let (top, bottom) = (distance(building.height), distance(building.base));
         if bottom <= near {
@@ -335,10 +337,12 @@ pub(super) fn draw(
                 continue;
             }
             screen.clear();
-            screen.extend(footprint.points.iter().map(|&p| {
-                let w = to_world(p);
-                t.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
-            }));
+            screen.extend(footprint.points.iter().map(|&p| to_screen(p)));
+            // Without triangles, it leaves the map.
+            if super::off_map(ctx, &screen) || t.is_projected() && building.is_area() && footprint.triangles.is_empty()
+            {
+                continue;
+            }
             // It leans away from the center from its base to its top, or up to the camera.
             let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
             for &p in &screen {
@@ -351,7 +355,8 @@ pub(super) fn draw(
             }
             let roof = (building.is_area() && building.shape != RoofShape::Flat).then(|| {
                 let outer = &screen[..footprint.ring_lens[0]];
-                let (frame, eaves, radial) = Raised::new(building).over(outer, t.bearing_deg, m_per_px);
+                let (frame, eaves, radial) =
+                    Raised::new(building, ctx, tile, footprint.points[0]).over(outer, t.bearing_deg, m_per_px);
                 Roof { shape: building.shape, frame, radial, eaves, rise: building.height as f32 - eaves, m_per_px }
             });
             let roof = roof.filter(|roof| roof.rise > 1e-4);

@@ -23,9 +23,9 @@ const STEPS: f64 = 30_000.;
 /// The way from the world and from output pixels to cells.
 #[derive(Clone, Copy)]
 pub(super) struct Grid {
-    /// Cells across the world.
+    /// Cells across the world, or per unit of the CRS of a projected output.
     size: f64,
-    /// Across the sunlight and along it, from the axes of the world.
+    /// Across the sunlight and along it, from the axes of the map: right and down where nothing turns it.
     across: Point,
     down: Point,
     /// The same from output pixels.
@@ -34,7 +34,7 @@ pub(super) struct Grid {
     y: Point,
     /// Output pixels per cell.
     pub(super) scale: f64,
-    /// Clockwise from north to the top of the grid.
+    /// Clockwise from north, or from the y axis of a CRS, to the top of the grid.
     turn_deg: f64,
 }
 
@@ -45,12 +45,33 @@ fn dot(a: Point, b: Point) -> f64 {
 impl Grid {
     fn new(ctx: &Ctx, light: &LightParams) -> Self {
         let t = ctx.transform;
+        let (sin, cos) = light.azimuth_deg.to_radians().sin_cos();
+        let (down, across) = ([-sin, cos], [cos, sin]);
+        if let Some(warp) = t.warp() {
+            // The same light everywhere on the map, so its azimuth counts from the y axis of the CRS.
+            let [start, right, below] = warp.pixels_to_crs().map(|[x, y]| [x, -y]);
+            let pixels_per_unit = (right[0] * below[1] - right[1] * below[0]).abs().sqrt().recip();
+            // In the same octaves of the zoom as below.
+            let turn = 512. * warp.css_pixel(0.);
+            let size = (pixels_per_unit / t.pixel_ratio * turn).log2().round().exp2() * t.pixel_ratio / turn;
+            let row = |axis: Point| [right, below].map(|v| dot(axis, v) * size);
+            let origin = [across, down].map(|axis| dot(axis, start) * size);
+            let (x, y) = (row(across), row(down));
+            return Self {
+                size,
+                across,
+                down,
+                origin,
+                x,
+                y,
+                scale: pixels_per_unit / size,
+                turn_deg: light.azimuth_deg,
+            };
+        }
         // About a pixel per cell, in octaves so that a zoom gesture keeps the grid.
         let level = t.world_size.log2().round();
         let size = level.exp2() * t.pixel_ratio;
         let scale = t.world_size * t.pixel_ratio / size;
-        let (sin, cos) = light.azimuth_deg.to_radians().sin_cos();
-        let (down, across) = ([-sin, cos], [cos, sin]);
         let [sx, sy] = light.shadow_xy;
         let (x, y) = ([sy / scale, -sx / scale], [sx / scale, sy / scale]);
         let (middle, screen) = (t.center.map(|v| v / t.world_size * size), t.world_to_screen(t.center));
@@ -62,7 +83,7 @@ impl Grid {
         [dot(self.x, p) + self.origin[0], dot(self.y, p) + self.origin[1]]
     }
 
-    /// From a position where the world has a size of 1.
+    /// From a position where the world has a size of 1, or from the x and the negated y of a CRS.
     fn cell_of_world(&self, p: Point) -> Point {
         let p = p.map(|v| v * self.size);
         [dot(self.across, p), dot(self.down, p)]
@@ -212,6 +233,7 @@ pub(super) fn field(
     }
     key.write_u32(ao.intensity.to_bits());
     key.write_u8(u8::from(casts));
+    key.write_u64(ctx.transform.crs_key().unwrap_or(0));
     let key = key.finish();
 
     let [lo, hi] = area(f64::from(max_height));
@@ -328,13 +350,18 @@ fn collect(
         hashes: Vec::new(),
         faces: Vec::new(),
     };
+    let mut of_tile = None::<(usize, _, _)>;
     buildings.visit(|i, b| {
         if !b.is_area() {
             return;
         }
         let tile = &tiles[i].tile;
         let id = tile.canonical;
-        let shift = ctx.translate(layer, "fill-extrusion", tile).map(|v| v / ctx.transform.world_size);
+        if of_tile.as_ref().is_none_or(|&(of, ..)| of != i) {
+            let tr = ctx.translate(layer, "fill-extrusion", tile);
+            of_tile = Some((i, tr.map(|v| v / ctx.transform.world_size), super::tile_to_crs(ctx, tile, tr)));
+        }
+        let Some((_, shift, to_crs)) = &of_tile else { return };
         let tiles_across = f64::from(id.z).exp2();
         // Exact, so a tile puts its buildings at the same place in every view.
         let corner = [f64::from(id.x) + f64::from(tile.wrap) * tiles_across, f64::from(id.y)];
@@ -343,10 +370,12 @@ fn collect(
             building.write_u64(v.to_bits());
         }
         building.write_u8(b.shape as u8);
-        for v in corner.into_iter().chain(shift) {
+        for v in corner.iter().chain(shift) {
             building.write_u64(v.to_bits());
         }
         building.write_u8(id.z);
+        // The zoom of a tile decides how closely its projection is approximated.
+        building.write_u8(to_crs.as_ref().map_or(0, |_| tile.overscaled_z));
         for footprint in b.footprints() {
             let outer = footprint.ring_lens[0];
             if footprint.triangles.is_empty() || repeated(tiles, i, &footprint.points[..outer]) {
@@ -358,10 +387,20 @@ fn collect(
             out.points.extend(footprint.points.iter().map(|p| {
                 hash.write_u64(p[0].to_bits());
                 hash.write_u64(p[1].to_bits());
-                let p = grid.cell_of_world([0, 1].map(|k| (corner[k] + p[k] / EXTENT) / tiles_across + shift[k]));
+                let p = grid.cell_of_world(match to_crs {
+                    Some(to_crs) => {
+                        let [x, y] = to_crs(*p);
+                        [x, -y]
+                    }
+                    None => [0, 1].map(|k| (corner[k] + p[k] / EXTENT) / tiles_across + shift[k]),
+                });
                 bbox = [bbox[0].min(p[0]), bbox[1].min(p[1]), bbox[2].max(p[0]), bbox[3].max(p[1])];
                 p
             }));
+            if super::off_map(ctx, &out.points[start..]) {
+                out.points.truncate(start);
+                continue;
+            }
             for &len in footprint.ring_lens {
                 hash.write_usize(len);
             }
@@ -378,7 +417,7 @@ fn collect(
                 radial: None,
             });
             out.ranges.push([start..start + outer, start..out.points.len(), first..out.triangles.len()]);
-            out.raised.push(Raised::new(b));
+            out.raised.push(Raised::new(b, ctx, tile, footprint.points[0]));
             out.hashes.push(mixed(hash.finish()));
         }
     });
