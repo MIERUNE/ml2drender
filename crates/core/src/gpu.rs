@@ -92,14 +92,14 @@ pub(crate) struct Meshes {
     /// By layer and tile, and whether they are text.
     /// Those of a tile that fade out are apart from the others, so a key also counts.
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
-    /// By layer, those that `needs_pixels`.
-    circles: HashMap<usize, (u32, Vec<[u32; 13]>)>,
-    buildings: HashMap<(usize, bool), (u32, Surface)>,
-    wall_colors: HashMap<usize, (u32, WallColors)>,
+    /// By layer, those that `needs_pixels`: `(mesh_id, capacity_rows, rows)`.
+    circles: HashMap<usize, (u32, usize, Vec<[u32; 13]>)>,
+    buildings: HashMap<(usize, bool), (u32, usize, Surface)>,
+    wall_colors: HashMap<usize, (u32, usize, WallColors)>,
     extrusions: HashMap<usize, Rc<render::ExtrusionMesh>>,
     /// By layer, the triangles of rasters, and the numbers of their paint.
-    pictures: HashMap<usize, (u32, Vec<[u32; 5]>)>,
-    numbers: HashMap<usize, (u32, Vec<[u32; 1]>)>,
+    pictures: HashMap<usize, (u32, usize, Vec<[u32; 5]>)>,
+    numbers: HashMap<usize, (u32, usize, Vec<[u32; 1]>)>,
     images: Vec<Image>,
     /// The hits of the last frame, by `Layer::index`.
     hits: HashMap<usize, LayerHits>,
@@ -266,20 +266,46 @@ fn update(
     slots: usize,
 ) {
     match new {
-        Shades::Slots(changed) => {
+        Shades::Slots(mut changed) => {
+            changed.sort_unstable_by_key(|&(slot, _)| slot);
+            let mut dirty = Vec::new();
             for (slot, shade) in changed {
                 if std::mem::replace(&mut held.shades[slot], shade) != shade {
-                    out.shades(id, k, slot, &[shade]);
+                    dirty.push(slot);
                 }
             }
+            let mut i = 0;
+            while i < dirty.len() {
+                let start = dirty[i];
+                let mut end = start + 1;
+                i += 1;
+                while i < dirty.len() && dirty[i] <= end + GAP {
+                    end = dirty[i] + 1;
+                    i += 1;
+                }
+                out.shades(id, k, start, &held.shades[start..end]);
+            }
         }
-        Shades::Palette(rule, shades, Classes::Slots(changed)) => {
+        Shades::Palette(rule, shades, Classes::Slots(mut changed)) => {
             if !matches!(rule, Rule::Shared) {
                 let (old, of) = held.classes.as_mut().expect("some classes are held");
+                changed.sort_unstable_by_key(|&(slot, _)| slot);
+                let mut dirty = Vec::new();
                 for (slot, class) in changed {
                     if std::mem::replace(&mut of[slot], class) != class {
-                        out.words(id, CLASS[k], slot, &[class]);
+                        dirty.push(slot);
                     }
+                }
+                let mut i = 0;
+                while i < dirty.len() {
+                    let start = dirty[i];
+                    let mut end = start + 1;
+                    i += 1;
+                    while i < dirty.len() && dirty[i] <= end + GAP {
+                        end = dirty[i] + 1;
+                        i += 1;
+                    }
+                    out.words(id, CLASS[k], start, &of[start..end]);
                 }
                 *old = rule;
             }
@@ -323,14 +349,15 @@ fn update(
 }
 
 /// Screen-space primitives share a single non-indexed vertex buffer per layer.
+/// Reuses existing capacity across small count fluctuations to avoid buffer churn.
 fn vertex_buffer<const N: usize>(
     out: &mut Writer,
     next: &mut u32,
     creates: &mut Vec<J>,
     drops: &mut Vec<u32>,
-    old: Option<(u32, impl AsRef<[[u32; N]]>)>,
+    old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
-) -> u32 {
+) -> (u32, usize) {
     write_vertices(next, creates, drops, old, rows, |id, run| {
         out.words(id, "vertex", run.start * N, rows[run].as_flattened());
     })
@@ -340,24 +367,27 @@ fn write_vertices<const N: usize>(
     next: &mut u32,
     creates: &mut Vec<J>,
     drops: &mut Vec<u32>,
-    old: Option<(u32, impl AsRef<[[u32; N]]>)>,
+    old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
     mut write: impl FnMut(u32, Range<usize>),
-) -> u32 {
-    if let Some((id, previous)) = old {
+) -> (u32, usize) {
+    let mut prev_cap = 0;
+    if let Some((id, cap, previous)) = old {
         let previous = previous.as_ref();
-        if previous.len() == rows.len() {
+        if rows.len() <= cap && rows.len() * 4 >= cap {
             for run in changed_records(previous, rows) {
                 write(id, run);
             }
-            return id;
+            return (id, cap);
         }
+        prev_cap = cap;
         drops.push(id);
     }
+    let cap = if prev_cap > 0 && rows.len() > prev_cap { rows.len().max(prev_cap + prev_cap / 2) } else { rows.len() };
     *next += 1;
-    creates.push(json!({"mesh":*next,"vertices":std::mem::size_of_val(rows)}));
+    creates.push(json!({"mesh":*next,"vertices":cap * std::mem::size_of::<[u32; N]>()}));
     write(*next, 0..rows.len());
-    *next
+    (*next, cap)
 }
 
 /// Write the records of a buffer that differ. Those beyond the end of `old` are new.
@@ -921,23 +951,24 @@ impl Renderer {
                 Part::Heatmap(numbers) => {
                     let numbers: Vec<_> = numbers.into_iter().map(|v| [v.to_bits()]).collect();
                     let old = old_numbers.remove(&key.0);
-                    let id = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
+                    let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
                     draws.push(
                         json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[]}),
                     );
-                    meshes.numbers.insert(key.0, (id, numbers));
+                    meshes.numbers.insert(key.0, (id, cap, numbers));
                     continue;
                 }
                 Part::Pictures(kind, pictures, numbers) => {
                     let rows: Vec<[u32; 5]> =
                         pictures.iter().flat_map(|(_, p)| &p.vertices).map(|v| v.map(f32::to_bits)).collect();
                     let old = old_pictures.remove(&key.0);
-                    let id = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
-                    meshes.pictures.insert(key.0, (id, rows));
+                    let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
+                    meshes.pictures.insert(key.0, (id, cap, rows));
                     let rows: Vec<_> = numbers.into_iter().map(|v| [v.to_bits()]).collect();
                     let old = old_numbers.remove(&key.0);
-                    let numbers = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
-                    meshes.numbers.insert(key.0, (numbers, rows));
+                    let (numbers, ncap) =
+                        vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
+                    meshes.numbers.insert(key.0, (numbers, ncap, rows));
                     let mut first = 0;
                     for (owner, picture) in pictures {
                         let mut image = |pixels: &Pixels| {
@@ -967,7 +998,7 @@ impl Renderer {
                     continue;
                 }
                 Part::Circles(rows) => {
-                    let id = vertex_buffer(
+                    let (id, cap) = vertex_buffer(
                         &mut out,
                         &mut meshes.next,
                         &mut creates,
@@ -976,7 +1007,7 @@ impl Renderer {
                         &rows,
                     );
                     draws.push(json!({"kind":"circle","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]}));
-                    meshes.circles.insert(key.0, (id, rows));
+                    meshes.circles.insert(key.0, (id, cap, rows));
                     continue;
                 }
                 Part::Grid(view) => {
@@ -1022,13 +1053,13 @@ impl Renderer {
                         SurfacePaint::Ground(g) => ((g.layer, true), "effects"),
                     };
                     let old = old_buildings.remove(&slot);
-                    let id = match &old {
-                        Some((id, prev)) if Arc::ptr_eq(prev, &rows) => *id,
+                    let (id, cap) = match &old {
+                        Some((id, cap, prev)) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
                         _ => write_vertices(
                             &mut meshes.next,
                             &mut creates,
                             &mut drops,
-                            old.as_ref().map(|(id, v)| (*id, v.as_slice())),
+                            old.as_ref().map(|(id, cap, v)| (*id, *cap, v.as_slice())),
                             &rows,
                             |id, run| out.surface(id, &rows, run),
                         ),
@@ -1048,25 +1079,25 @@ impl Renderer {
                             draw["perspective"] = json!(camera.drape().0);
                             if let Some((colors, intensity)) = wall {
                                 let previous = old_colors.remove(&key.0);
-                                let buffer = match &previous {
-                                    Some((id, prev)) if Rc::ptr_eq(prev, &colors) => *id,
+                                let (buffer, capacity) = match &previous {
+                                    Some((id, capacity, prev)) if Rc::ptr_eq(prev, &colors) => (*id, *capacity),
                                     _ => vertex_buffer(
                                         &mut out,
                                         &mut meshes.next,
                                         &mut creates,
                                         &mut drops,
-                                        previous.as_ref().map(|(id, v)| (*id, v.as_slice())),
+                                        previous.as_ref().map(|(id, capacity, v)| (*id, *capacity, v.as_slice())),
                                         &colors,
                                     ),
                                 };
                                 draw["wall"] = json!({"mesh":buffer, "intensity":intensity});
-                                meshes.wall_colors.insert(key.0, (buffer, colors));
+                                meshes.wall_colors.insert(key.0, (buffer, capacity, colors));
                             }
                         }
                         _ => {}
                     }
                     draws.push(draw);
-                    meshes.buildings.insert(slot, (id, rows));
+                    meshes.buildings.insert(slot, (id, cap, rows));
                     continue;
                 }
                 Part::Labels(labels) => {
@@ -1205,11 +1236,11 @@ impl Renderer {
             .collect();
         drops.extend(old.into_values().map(|(id, _)| id));
         drops.extend(old_grid.map(|(id, _)| id));
-        drops.extend(old_buildings.into_values().map(|(id, _)| id));
-        drops.extend(old_colors.into_values().map(|(id, _)| id));
-        drops.extend(old_circles.into_values().map(|(id, _)| id));
-        drops.extend(old_pictures.into_values().map(|(id, _)| id));
-        drops.extend(old_numbers.into_values().map(|(id, _)| id));
+        drops.extend(old_buildings.into_values().map(|(id, _, _)| id));
+        drops.extend(old_circles.into_values().map(|(id, _, _)| id));
+        drops.extend(old_pictures.into_values().map(|(id, _, _)| id));
+        drops.extend(old_numbers.into_values().map(|(id, _, _)| id));
+        drops.extend(old_colors.into_values().map(|(id, _, _)| id));
         let unused_images: Vec<u32> = images.iter().filter(|image| !image.used).map(|image| image.id).collect();
         images.retain(|image| image.used);
         meshes.images = images;
