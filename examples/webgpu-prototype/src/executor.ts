@@ -129,6 +129,8 @@ fn edgeOf(i: u32) -> Edge {
   if (slot >> 31 == 0) { return nothing; }
   let a = screen(i / 6);
   let b = screen(i / 6 + 1);
+  if (max(a.x, b.x) < -1.0 || min(a.x, b.x) > view.size.x + 1.0 ||
+      max(a.y, b.y) < -1.0 || min(a.y, b.y) > view.size.y + 1.0) { return nothing; }
   let d = b - a;
   let length = max(abs(d.x), abs(d.y));
   if (length == 0) { return nothing; }
@@ -382,7 +384,7 @@ const LABEL = `
 struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, label: vec4f, ratio: f32 }
 struct Quad { tl: u32, br: u32, fixedTl: u32, fixedBr: u32, least: u32, x: f32, y: f32, w: f32, h: f32, texels: u32, size: u32, kind: u32, tr: u32, bl: u32 }
 struct Record { at: vec2f, scale: f32, paint: u32, rotation: vec2f }
-struct Paint { fill: vec4f, halo: vec4f, opacity: f32, width: f32, blur: f32, shown: f32 }
+struct Paint { fill: u32, halo: u32, opacity: f32, width: f32, blur: f32, shown: f32 }
 @group(0) @binding(0) var<uniform> view: View;
 @group(1) @binding(0) var<storage, read> records: array<Record>;
 @group(1) @binding(1) var<storage, read> paints: array<Paint>;
@@ -468,10 +470,10 @@ fn icon(quad: Quad, x: i32, y: i32) -> vec4f {
   }
   var fill = vec4f();
   var halo = vec4f();
-  if (view.label.w != 0 && (in.which.z & 2) == 0) { fill = paint.fill * opacity * smoothstep(0.75 - in.edge.x, 0.75 + in.edge.x, distance); }
+  if (view.label.w != 0 && (in.which.z & 2) == 0) { fill = unpack4x8unorm(paint.fill) * opacity * smoothstep(0.75 - in.edge.x, 0.75 + in.edge.x, distance); }
   if (view.label.z != 0 && (in.which.z & 4) == 0) {
     let soft = in.edge.y;
-    halo = paint.halo * opacity * min(smoothstep(in.edge.z - soft, in.edge.z + soft, distance), 1 - smoothstep(0.75, 0.75 + 2 * soft, distance));
+    halo = unpack4x8unorm(paint.halo) * opacity * min(smoothstep(in.edge.z - soft, in.edge.z + soft, distance), 1 - smoothstep(0.75, 0.75 + 2 * soft, distance));
   }
   return fill + (1 - fill.a) * halo;
 }`;
@@ -536,6 +538,7 @@ export class Executor {
   #covers = new Map<string, { texture: GPUTexture; bind: GPUBindGroup; views: GPUBuffer }>();
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
   #viewData = new Float32Array(16 * 64);
+  #viewWords = new Uint32Array(this.#viewData.buffer);
   /** Prepared but not presented. The buffers still hold what is on screen. */
   #pending: PreparedFrame[] = [];
   #shown?: { header: Header; hits?: Hits };
@@ -648,7 +651,7 @@ export class Executor {
         });
       })(),
       background: pipeline(BACKGROUND, 0, [], {}),
-      circle: pipeline(CIRCLE, 0, [['float32x4', 0], ['float32x4', 16], ['float32x4', 32], ['float32', 48]], {}),
+      circle: pipeline(CIRCLE, 0, [['float32x4', 0], ['unorm8x4', 16], ['unorm8x4', 20], ['float32', 24]], {}),
       point: pipeline(POINT, 6, [['float32x2', 0], ['uint32', 8]], {}),
       fill: pipeline(FILL, 2, [['float32x2', 0], ['uint32', 8]], { passOp: 'replace' }),
       outline: pipeline(OUTLINE, 3, [], { compare: 'not-equal' }),
@@ -786,7 +789,10 @@ export class Executor {
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     const views = this.#view(draws.length);
     const wordsNeeded = draws.length * 64;
-    if (this.#viewData.length < wordsNeeded) this.#viewData = new Float32Array(Math.max(wordsNeeded, this.#viewData.length * 2));
+    if (this.#viewData.length < wordsNeeded) {
+      this.#viewData = new Float32Array(Math.max(wordsNeeded, this.#viewData.length * 2));
+      this.#viewWords = new Uint32Array(this.#viewData.buffer);
+    }
     const data = this.#viewData.subarray(0, wordsNeeded);
     data.fill(0);
     draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], repeat, label, picture, intensity, grid, perspective, rotation }, i) =>
@@ -797,7 +803,7 @@ export class Executor {
           : repeat?.soft ? [repeat.along, repeat.shift!, repeat.soft, repeat.dash ? 0 : 1, pixelRatio]
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
-    const whole = new Uint32Array(data.buffer);
+    const whole = this.#viewWords;
     draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun }, i) => {
       if (ao) data.set([shadow!, ...ao, 0, ...sun!], i * 64 + 12);
       if (perspective && rotation) {

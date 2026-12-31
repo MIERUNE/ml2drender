@@ -86,7 +86,7 @@ pub(crate) struct Meshes {
     /// Those of a tile that fade out are apart from the others, so a key also counts.
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
     /// By layer, those that `needs_pixels`: `(mesh_id, capacity_rows, rows)`.
-    circles: HashMap<usize, (u32, usize, Vec<[u32; 13]>)>,
+    circles: HashMap<usize, (u32, usize, Vec<[u32; 7]>)>,
     /// And whether they darken the ground.
     buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
@@ -100,7 +100,7 @@ pub(crate) struct Meshes {
 
 enum Part {
     Grid(camera::GridView),
-    Circles(Vec<[u32; 13]>),
+    Circles(Vec<[u32; 7]>),
     /// How the view shows them, unless they are already in pixels.
     Buildings(Surface, Option<camera::Tilt>, Option<Ground>),
     Background([f32; 4]),
@@ -1106,7 +1106,7 @@ impl Renderer {
                             meshes.next += 1;
                             let [instance, record, paint] = new.capacity;
                             creates.push(json!({"mesh":meshes.next,
-                                "label":{"instance":instance * 8,"record":record * 24,"paint":paint * 48}}));
+                                "label":{"instance":instance * 8,"record":record * 24,"paint":paint * 24}}));
                             (meshes.next, None)
                         }
                     };

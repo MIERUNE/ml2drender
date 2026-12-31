@@ -361,7 +361,7 @@ for (const sorted of [true, false]) test(`${sorted ? 'sorted ' : ''}circles with
     assert.ok(result.max <= 3);
     const { action, uploaded } = result;
     if (action === 'still') assert.equal(uploaded, 0);
-    if (action === 'move') assert.equal(uploaded, sorted ? 52 : 12);
+    if (action === 'move') assert.equal(uploaded, sorted ? 28 : 12);
     if (!sorted && ['pan', 'zoom'].includes(action)) assert.equal(uploaded, 0);
   }
 });
