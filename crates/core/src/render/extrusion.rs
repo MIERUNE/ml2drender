@@ -643,8 +643,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     // 2. Release the roof geometry before computing ground ambient occlusion.
     drop(shapes);
     drop(faces);
-    let ao_buf = if ao_radius_px > 0.0 { compute_ground_ao(&ao_emitter, bw, bh, ao_radius_px) } else { Vec::new() };
-    drop(ao_emitter);
+    let ao_buf = if ao_radius_px > 0.0 { compute_ground_ao(ao_emitter, bw, bh, ao_radius_px) } else { Vec::new() };
 
     // 3. Grounded geometry needs only a running horizon. Elevated geometry can leave gaps.
     let shadow_buf = if shadows {
@@ -1209,11 +1208,22 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
     [v[0] / len, v[1] / len, v[2] / len]
 }
 
-/// For a short radius, square the vertical distance to the nearest wall
-/// and minimize dy² + dx² across eight adjacent pixels. The two components
-/// are bounded by 24², including padding for the horizontal scan.
-fn short_ao(emitters: &[f32], w: usize, radius: f32, strength: f32, uniform: bool) -> Vec<f32> {
-    debug_assert!(radius > 0.0 && radius <= 24.0);
+// A vertical distance above the radius cannot contribute. One byte per
+// pixel suffices for the entire short-radius path, including the reverse scan.
+fn distances_above(emitters: &[f32], w: usize, limit: u8, strength: f32, uniform: bool) -> Vec<u8> {
+    let mut distance = vec![0; emitters.len()];
+    let mut prev = vec![limit; w];
+    for (row, src) in distance.chunks_exact_mut(w).zip(emitters.chunks_exact(w)) {
+        for ((dst, d), &s) in row.iter_mut().zip(&mut prev).zip(src) {
+            *d = if (uniform && s > 0.0) || s == strength { 0 } else { (*d + 1).min(limit) };
+            *dst = *d;
+        }
+    }
+    distance
+}
+
+fn short_ao(distance: &[u8], w: usize, radius: f32, strength: f32, out: &mut [f32]) {
+    debug_assert!(radius > 1.0 && radius <= 24.0);
     let limit = radius.ceil() as u16;
     let r = limit as usize - 1;
     let inv = 1.0 / radius;
@@ -1228,65 +1238,93 @@ fn short_ao(emitters: &[f32], w: usize, radius: f32, strength: f32, uniform: boo
             1.0 - strength * a * a.sqrt()
         })
         .collect();
-    let mut distance = vec![limit; emitters.len()];
-    let mut prev = vec![limit; w];
-    for (row, src) in distance.chunks_exact_mut(w).zip(emitters.chunks_exact(w)) {
-        for ((dst, d), &s) in row.iter_mut().zip(&mut prev).zip(src) {
-            *d = if (uniform && s > 0.0) || s == strength { 0 } else { (*d + 1).min(limit) };
-            *dst = *d;
-        }
+    // The center candidate is at most limit². For limit <= 15 this
+    // fits in a byte, so saturating any larger sum cannot change the minimum.
+    #[cfg(simd)]
+    if limit <= 15 {
+        return ao_rows(distance, w, r, &light, out, nearest16);
     }
-    prev.fill(limit);
-    let mut squared = vec![far; w + 2 * r];
-    let mut out = vec![1.; emitters.len()];
+    ao_rows(distance, w, r, &light, out, nearest8);
+}
+
+fn ao_rows<D>(
+    distance: &[u8],
+    w: usize,
+    r: usize,
+    light: &[f32],
+    out: &mut [f32],
+    scan: impl Fn(&[D], usize, &[f32], &mut [f32]) -> usize,
+) where
+    D: Copy + From<u8> + Into<u16> + std::ops::Mul<Output = D>,
+{
+    let square = |d| D::from(d) * D::from(d);
+    let limit = (r + 1) as u8;
+    let mut prev = vec![limit; w];
+    let mut squared = vec![square(limit); w + 2 * r];
     for (row, dst) in distance.chunks_exact(w).zip(out.chunks_exact_mut(w)).rev() {
         for ((d, &above), v) in prev.iter_mut().zip(row).zip(&mut squared[r..r + w]) {
             *d = above.min(*d + 1);
-            *v = *d * *d;
+            *v = square(*d);
         }
-        #[cfg(simd)]
-        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-            nearest8(simd, &squared, r, &light, dst));
-        let x = if cfg!(simd) { w / 8 * 8 } else { 0 };
-        for (i, v) in dst.iter_mut().enumerate().skip(x) {
-            let mut best = squared[i + r];
+        let done = scan(&squared, r, light, dst);
+        for (i, v) in dst.iter_mut().enumerate().skip(done) {
+            let mut best: u16 = squared[i + r].into();
             for dx in 1..=r {
-                let dy2 = squared[i + r - dx].min(squared[i + r + dx]);
+                let dy2 = squared[i + r - dx].into().min(squared[i + r + dx].into());
                 best = best.min(dy2 + (dx * dx) as u16);
             }
             *v = light[best as usize];
         }
     }
-    out
+}
+
+// Return the number of pixels written. Each lane starts with the
+// nearest wall in its own column, then checks columns on either side.
+#[cfg(simd)]
+macro_rules! nearest_columns {
+    ($name:ident, $word:ty, $vector:ident, $lanes:literal) => {
+        #[inline]
+        fn $name(squared: &[$word], r: usize, light: &[f32], dst: &mut [f32]) -> usize {
+            let groups = dst.as_chunks_mut::<$lanes>().0;
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                use fearless_simd::{prelude::*, $vector};
+                for (i, group) in groups.iter_mut().enumerate() {
+                    let x = i * $lanes + r;
+                    let load = |j: usize| $vector::from_slice(simd, &squared[j..j + $lanes]);
+                    let mut best = load(x);
+                    for dx in 1..=r {
+                        let dy2 = load(x - dx).min(load(x + dx));
+                        best = best.min(dy2.saturating_add($vector::splat(simd, (dx * dx) as $word)));
+                    }
+                    *group = best.to_array().map(|d2| light[d2 as usize]);
+                }
+            });
+            groups.len() * $lanes
+        }
+    };
 }
 
 #[cfg(simd)]
-#[inline(always)]
-fn nearest8<S: fearless_simd::Simd>(simd: S, squared: &[u16], r: usize, light: &[f32], dst: &mut [f32]) {
-    use fearless_simd::{prelude::*, u16x8};
-    for (i, group) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        let x = i * 8 + r;
-        let load = |j: usize| u16x8::from_slice(simd, &squared[j..j + 8]);
-        let mut best = load(x);
-        for dx in 1..=r {
-            let dy2 = load(x - dx).min(load(x + dx));
-            best = best.min(dy2 + u16x8::splat(simd, (dx * dx) as u16));
-        }
-        *group = best.to_array().map(|d2| light[d2 as usize]);
-    }
+nearest_columns!(nearest16, u8, u8x16, 16);
+#[cfg(simd)]
+nearest_columns!(nearest8, u16, u16x8, 8);
+#[cfg(not(simd))]
+fn nearest8(_: &[u16], _: usize, _: &[f32], _: &mut [f32]) -> usize {
+    0
 }
 
 /// Equal-strength emitters on a scanline form a segment. The nearest point
 /// on it determines the strongest occlusion: directly above or below the
 /// segment, or at one of its endpoints. Overlapping segments take the minimum
 /// remaining light, including where walls have different strengths.
-fn compute_ground_ao(emitters: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
+fn compute_ground_ao(mut emitters: Vec<f32>, w: usize, h: usize, radius: f32) -> Vec<f32> {
     let Some(&first) = emitters.iter().find(|&&s| s > 0.0) else {
-        return vec![1.0; w * h];
+        emitters.fill(1.0);
+        return emitters;
     };
     let uniform = emitters.iter().all(|&s| s <= 0.0 || (s - first).abs() <= 1e-4);
     if uniform && radius > 24.0 {
-        return uniform_ao(emitters, w, h, radius, first);
+        return uniform_ao(emitters, w, radius, first);
     }
     // At building scales most walls reach full strength. Solve that group
     // once, then add shorter walls and raised decks as runs. Sparse emitters
@@ -1297,10 +1335,14 @@ fn compute_ground_ao(emitters: &[f32], w: usize, h: usize, radius: f32) -> Vec<f
         let strong = if uniform { first } else { emitters.iter().copied().fold(0.0, f32::max) };
         let count = emitters.iter().filter(|&&s| s == strong).count();
         if count > emitters.len() / 16 {
-            out = short_ao(emitters, w, radius, strong, uniform);
+            let distance = distances_above(&emitters, w, radius.ceil() as u8, strong, uniform);
             if uniform {
-                return out;
+                // The upward distances now contain all information from the emitters.
+                short_ao(&distance, w, radius, strong, &mut emitters);
+                return emitters;
             }
+            out = vec![0.; emitters.len()];
+            short_ao(&distance, w, radius, strong, &mut out);
             handled = strong;
         }
     }
@@ -1363,12 +1405,11 @@ fn compute_ground_ao(emitters: &[f32], w: usize, h: usize, radius: f32) -> Vec<f
 
 /// For binary input two vertical scans give exact distances. Reuse that
 /// buffer for squared distances and then for the horizontal EDT output.
-fn uniform_ao(emitters: &[f32], w: usize, h: usize, radius: f32, strength: f32) -> Vec<f32> {
-    let mut distance = vec![0.0; w * h];
+fn uniform_ao(mut distance: Vec<f32>, w: usize, radius: f32, strength: f32) -> Vec<f32> {
     let mut prev = vec![1e6f32; w];
-    for (row, src) in distance.chunks_exact_mut(w).zip(emitters.chunks_exact(w)) {
-        for ((v, d), &s) in row.iter_mut().zip(&mut prev).zip(src) {
-            *d = if s > 0.0 { 0.0 } else { *d + 1.0 };
+    for row in distance.chunks_exact_mut(w) {
+        for (v, d) in row.iter_mut().zip(&mut prev) {
+            *d = if *v > 0.0 { 0.0 } else { *d + 1.0 };
             *v = *d;
         }
     }
@@ -2311,6 +2352,26 @@ mod tests {
     }
 
     #[test]
+    fn ao_reuses_uniform_storage_and_saturates_far_candidates() {
+        // A 16-pixel group plus a scalar tail. Beyond the wall, a candidate
+        // with dy² + dx² > 255 must never wrap to a nearby wall.
+        let (w, h) = (31, 32);
+        for radius in [15., 15.01, 25.] {
+            let mut emitters = vec![0.; w * h];
+            emitters[..w * 3].fill(0.75);
+            let storage = emitters.as_ptr();
+            let light = super::compute_ground_ao(emitters, w, h, radius);
+            assert_eq!(light.as_ptr(), storage);
+            for (y, row) in light.chunks_exact(w).enumerate() {
+                let dy = y.saturating_sub(2) as f32;
+                let a = (1. - dy * (1. / radius)).clamp(0., 1.);
+                let expected = 1. - 0.75 * a * a.sqrt();
+                assert!(row.iter().all(|&v| v == expected), "radius={radius}, y={y}");
+            }
+        }
+    }
+
+    #[test]
     fn ao_segments_and_wide_distance_transform_match_point_emitters() {
         for (w, h) in [(1, 7), (13, 9), (29, 4), (264, 2)] {
             for mixed in [false, true] {
@@ -2322,8 +2383,8 @@ mod tests {
                         _ => 0.0,
                     };
                 }
-                for r in [0.5f32, 1., 1.5, 2., 5., 7.05, 8.25, 23.99, 24., 24.01, 260.] {
-                    let actual = super::compute_ground_ao(&strengths, w, h, r);
+                for r in [0.5f32, 1., 1.5, 2., 5., 7.05, 8.25, 14.99, 15., 15.01, 23.99, 24., 24.01, 260.] {
+                    let actual = super::compute_ground_ao(strengths.clone(), w, h, r);
                     let inv = 1.0 / r;
                     for (p, &value) in actual.iter().enumerate() {
                         let mut expected = 1.0f32;
