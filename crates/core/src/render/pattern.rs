@@ -58,6 +58,24 @@ impl TilePattern {
         [self.pixel_upper[0], self.pixel_upper[1], self.pixel_lower[0], self.pixel_lower[1]]
     }
 
+    /// Whether this pattern is an affine function of screen pixels (non-globe projected output).
+    #[inline]
+    pub(super) fn is_screen_affine(&self) -> bool {
+        self.screen.is_some()
+    }
+
+    /// Screen-space affine pattern plane `(v0, gx, gy)` where `v(x, y) = v0 + gx * x + gy * y`
+    /// at output device pixel `(x, y)` (matching [`Self::pos`]).
+    pub(super) fn screen_plane(&self, size: [f32; 2]) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
+        let ((origin, turn), k) = self.screen?;
+        let (s, c) = turn.unwrap_or((0.0, 1.0));
+        let [sx, sy] = [size[0] as f64, size[1] as f64];
+        let v0 = [(origin[0] / k).rem_euclid(sx) / sx, (origin[1] / k).rem_euclid(sy) / sy];
+        let gx = [c / (k * sx), -s / (k * sy)];
+        let gy = [s / (k * sx), c / (k * sy)];
+        Some((v0, gx, gy))
+    }
+
     /// The pattern position of a vertex at tile position `pos`, drawn at output pixel `screen`.
     pub fn pos(&self, size: [f32; 2], pos: [f64; 2], screen: [f64; 2]) -> [f32; 2] {
         let Some(((origin, turn), k)) = self.screen else {

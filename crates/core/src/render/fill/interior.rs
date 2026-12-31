@@ -135,22 +135,27 @@ impl FillPainter<'_, '_> {
     ) -> bool {
         let Some(tp) = tile.pattern.as_ref() else { return false };
         let size = pattern::display_size(img);
-        let p0 = tile.to_screen([0.0, 0.0]);
-        let p1 = tile.to_screen([EXTENT, 0.0]);
-        let p2 = tile.to_screen([0.0, EXTENT]);
-        let e1 = [p1[0] - p0[0], p1[1] - p0[1]];
-        let e2 = [p2[0] - p0[0], p2[1] - p0[1]];
-        let det = e1[0] * e2[1] - e1[1] * e2[0];
-        if det == 0.0 || !det.is_finite() {
-            return false;
-        }
-        let v0 = tp.pattern_pos(size, [0.0, 0.0]);
-        let v1 = tp.pattern_pos(size, [EXTENT, 0.0]);
-        let v2 = tp.pattern_pos(size, [0.0, EXTENT]);
-        let gx: [f64; 2] =
-            std::array::from_fn(|k| ((v1[k] - v0[k]) as f64 * e2[1] - (v2[k] - v0[k]) as f64 * e1[1]) / det);
-        let gy: [f64; 2] =
-            std::array::from_fn(|k| ((v2[k] - v0[k]) as f64 * e1[0] - (v1[k] - v0[k]) as f64 * e2[0]) / det);
+        let (p0, v0, gx, gy) = if let Some((v0, gx, gy)) = tp.screen_plane(size) {
+            ([0.0, 0.0], v0, gx, gy)
+        } else {
+            let p0 = tile.to_screen([0.0, 0.0]);
+            let p1 = tile.to_screen([EXTENT, 0.0]);
+            let p2 = tile.to_screen([0.0, EXTENT]);
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1]];
+            let det = e1[0] * e2[1] - e1[1] * e2[0];
+            if det == 0.0 || !det.is_finite() {
+                return false;
+            }
+            let v0 = tp.pattern_pos(size, [0.0, 0.0]);
+            let v1 = tp.pattern_pos(size, [EXTENT, 0.0]);
+            let v2 = tp.pattern_pos(size, [0.0, EXTENT]);
+            let gx: [f64; 2] =
+                std::array::from_fn(|k| ((v1[k] - v0[k]) as f64 * e2[1] - (v2[k] - v0[k]) as f64 * e1[1]) / det);
+            let gy: [f64; 2] =
+                std::array::from_fn(|k| ((v2[k] - v0[k]) as f64 * e1[0] - (v1[k] - v0[k]) as f64 * e2[0]) / det);
+            (p0, [v0[0] as f64, v0[1] as f64], gx, gy)
+        };
         if !gx.into_iter().chain(gy).all(f64::is_finite) {
             return false;
         }
@@ -158,9 +163,9 @@ impl FillPainter<'_, '_> {
         #[cfg(simd)]
         let (simd, k) = (pattern::SimdFillSampler::new(&sampler), x4::K::new());
         let mask = self.rect.is_none().then_some(self.mask);
-        scan.runs(self.clip, screen, boundary, |y, x0, x1, count| {
+        let scanned = scan.runs(self.clip, screen, boundary, |y, x0, x1, count| {
             let dy = y as f64 + 0.5 - p0[1];
-            let row_v = [v0[0] as f64 + gy[0] * dy, v0[1] as f64 + gy[1] * dy];
+            let row_v = [v0[0] + gy[0] * dy, v0[1] + gy[1] * dy];
             sampler.draw_run(
                 self.target,
                 mask,
@@ -175,7 +180,14 @@ impl FillPainter<'_, '_> {
                 #[cfg(simd)]
                 &k,
             );
-        })
+        });
+        if let Some(index) = self.index.as_deref_mut()
+            && scanned
+            && self.is_projected
+        {
+            index.fill_boundary(screen, boundary);
+        }
+        scanned
     }
 
     /// Fill a boundary row by row over the whole polygon instead of triangle by triangle. Returns
@@ -247,11 +259,11 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
                 (points, Some(triangles))
             }
             None => match projected.filter(|_| painter.fill.visible) {
-                // Mercator has no subdivision vertices. Draw directly from the
-                // ring positions that the outline pass will read later.
-                Some(positions) if !painter.is_projected => {
+                // When a polygon has no subdivision vertices (all Mercator fills and flat
+                // projected fills), project directly into the outline cache with no copy.
+                Some(positions) if !painter.is_projected || (globe_outline.is_none() && points.len() == ring_count) => {
                     let start = positions.len();
-                    positions.extend(points.iter().map(|&p| tile.to_screen(p)));
+                    tile.project_append(&shape, points.len(), positions);
                     (&positions[start..], None)
                 }
                 cache => {
@@ -294,7 +306,11 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
                 };
                 boundary.is_some_and(|boundary| painter.scan(&mut scratch.scan, active_screen, boundary, c))
             }
-            FillPaint::Pattern { img, opacity, .. } if !img.sdf && !painter.is_projected => {
+            FillPaint::Pattern { img, opacity, .. }
+                if !img.sdf
+                    && (!painter.is_projected
+                        || (smooth && tile.pattern.as_ref().is_some_and(pattern::TilePattern::is_screen_affine))) =>
+            {
                 let boundary = polygon.boundary_lazy(
                     points,
                     ring_lens,

@@ -28,6 +28,12 @@ pub(crate) struct TileScreenQuad {
     pub(super) cuu: [f64; 2],
     pub(super) cvv: [f64; 2],
     pub(super) cuv: [f64; 2],
+    /// When the linear fit alone stays within 0.005 px across the smoothness grid:
+    /// `(origin_at_tile_0_0, dx_per_tile_unit, dy_per_tile_unit)`.
+    pub(super) linear: Option<([f64; 2], [f64; 2], [f64; 2])>,
+    /// Constant tile-to-screen rotation `(sin, cos)` when `linear` is locally conformal
+    /// within `1e-3` radians (`<= 0.005 px` on a 10 px stroke).
+    pub(super) conformal: Option<(f64, f64)>,
 }
 
 impl TileScreenQuad {
@@ -35,16 +41,23 @@ impl TileScreenQuad {
     pub(super) fn shifted(&self, d: [f64; 2]) -> Self {
         let [a, b] = d.map(|d| d / (EXTENT * 0.5 + SMOOTH_BUFFER));
         let each = |f: &dyn Fn(usize) -> f64| [f(0), f(1)];
+        let linear = self
+            .linear
+            .map(|(s0, ex, ey)| ([s0[0] + d[0] * ex[0] + d[1] * ey[0], s0[1] + d[0] * ex[1] + d[1] * ey[1]], ex, ey));
         Self {
             c0: self.eval([EXTENT * 0.5 + d[0], EXTENT * 0.5 + d[1]]),
             cu: each(&|i| self.cu[i] + 2.0 * a * self.cuu[i] + b * self.cuv[i]),
             cv: each(&|i| self.cv[i] + 2.0 * b * self.cvv[i] + a * self.cuv[i]),
+            linear,
             ..*self
         }
     }
 
     #[inline(always)]
     pub(crate) fn eval(&self, p: [f64; 2]) -> [f64; 2] {
+        if let Some((s0, ex, ey)) = self.linear {
+            return [s0[0] + p[0] * ex[0] + p[1] * ey[0], s0[1] + p[0] * ex[1] + p[1] * ey[1]];
+        }
         const HALF: f64 = EXTENT * 0.5;
         const INV_SPAN: f64 = 1.0 / (EXTENT * 0.5 + SMOOTH_BUFFER);
         let u = (p[0] - HALF) * INV_SPAN;
@@ -53,6 +66,12 @@ impl TileScreenQuad {
             self.c0[0] + u * (self.cu[0] + u * self.cuu[0] + v * self.cuv[0]) + v * (self.cv[0] + v * self.cvv[0]),
             self.c0[1] + u * (self.cu[1] + u * self.cuu[1] + v * self.cuv[1]) + v * (self.cv[1] + v * self.cvv[1]),
         ]
+    }
+
+    /// Constant `(sin, cos)` tile-to-screen rotation when the certified affine is conformal.
+    #[inline(always)]
+    pub(crate) fn conformal_rotation(&self) -> Option<(f64, f64)> {
+        self.conformal
     }
 }
 
@@ -231,8 +250,8 @@ fn projected_masks(
     if let &[z] = zooms.as_slice() {
         let n = (1u64 << z) as f64;
         let mut last: Option<((i64, i64), u32)> = None;
-        return Mask::from_owner_runs(w, h, tiles.len(), |emit| {
-            world.for_each_owner_run(
+        return Mask::from_owner_blocks(w, h, tiles.len(), |emit| {
+            world.for_each_owner_block(
                 z,
                 |m| {
                     if m[0].is_nan() {
@@ -256,8 +275,8 @@ fn projected_masks(
     // Neighboring pixels mostly fall in the same tiles: the last lookup per zoom.
     type Lookup = ((i64, i64), Option<usize>);
     let mut last: Vec<Option<Lookup>> = vec![None; zooms.len()];
-    Mask::from_owner_runs(w, h, tiles.len(), |emit| {
-        world.for_each_owner_run(
+    Mask::from_owner_blocks(w, h, tiles.len(), |emit| {
+        world.for_each_owner_block(
             zooms.first().copied().unwrap_or(0),
             |m| {
                 if m[0].is_nan() {
@@ -431,29 +450,57 @@ impl<'a> Ctx<'a> {
             let (smm, s0m, spm) = (s(0, 0), s(half, 0), s(n, 0));
             let (sm0, s00, sp0) = (s(0, half), s(half, half), s(n, half));
             let (smp, s0p, spp) = (s(0, n), s(half, n), s(n, n));
-            let q = TileScreenQuad {
+            let mut q = TileScreenQuad {
                 c0: s00,
                 cu: [0.5 * (sp0[0] - sm0[0]), 0.5 * (sp0[1] - sm0[1])],
                 cv: [0.5 * (s0p[0] - s0m[0]), 0.5 * (s0p[1] - s0m[1])],
                 cuu: [0.5 * (sp0[0] + sm0[0]) - s00[0], 0.5 * (sp0[1] + sm0[1]) - s00[1]],
                 cvv: [0.5 * (s0p[0] + s0m[0]) - s00[0], 0.5 * (s0p[1] + s0m[1]) - s00[1]],
                 cuv: [0.25 * (spp[0] - smp[0] - spm[0] + smm[0]), 0.25 * (spp[1] - smp[1] - spm[1] + smm[1])],
+                linear: None,
+                conformal: None,
             };
             const ERR2_MAX: f64 = 0.005 * 0.005;
+            let mut lin_ok = q.cuu[0].abs() + q.cvv[0].abs() + q.cuv[0].abs() <= 0.005
+                && q.cuu[1].abs() + q.cvv[1].abs() + q.cuv[1].abs() <= 0.005;
             let ok = (0..=n).all(|j| {
                 let v = j as f64 / half as f64 - 1.0;
                 (0..=n).all(|i| {
                     let u = i as f64 / half as f64 - 1.0;
+                    let exact = warp.crs_to_screen(grid[j * (n + 1) + i]);
+                    if lin_ok {
+                        let lx = q.c0[0] + u * q.cu[0] + v * q.cv[0];
+                        let ly = q.c0[1] + u * q.cu[1] + v * q.cv[1];
+                        let ldx = exact[0] - lx;
+                        let ldy = exact[1] - ly;
+                        if ldx * ldx + ldy * ldy > ERR2_MAX {
+                            lin_ok = false;
+                        }
+                    }
                     let approx = [
                         q.c0[0] + u * (q.cu[0] + u * q.cuu[0] + v * q.cuv[0]) + v * (q.cv[0] + v * q.cvv[0]),
                         q.c0[1] + u * (q.cu[1] + u * q.cuu[1] + v * q.cuv[1]) + v * (q.cv[1] + v * q.cvv[1]),
                     ];
-                    let exact = warp.crs_to_screen(grid[j * (n + 1) + i]);
                     let dx = exact[0] - approx[0];
                     let dy = exact[1] - approx[1];
                     dx * dx + dy * dy <= ERR2_MAX
                 })
             });
+            if ok && lin_ok {
+                const HALF: f64 = EXTENT * 0.5;
+                const INV_SPAN: f64 = 1.0 / (EXTENT * 0.5 + SMOOTH_BUFFER);
+                let ex = [q.cu[0] * INV_SPAN, q.cu[1] * INV_SPAN];
+                let ey = [q.cv[0] * INV_SPAN, q.cv[1] * INV_SPAN];
+                let s0 = [q.c0[0] - HALF * (ex[0] + ey[0]), q.c0[1] - HALF * (ex[1] + ey[1])];
+                q.linear = Some((s0, ex, ey));
+                let len2 = ex[0] * ex[0] + ex[1] * ex[1];
+                let err_x = ey[0] + ex[1];
+                let err_y = ey[1] - ex[0];
+                if len2 > 0.0 && err_x * err_x + err_y * err_y <= (1e-3 * 1e-3) * len2 {
+                    let inv_len = 1.0 / len2.sqrt();
+                    q.conformal = Some((ex[1] * inv_len, ex[0] * inv_len));
+                }
+            }
             ok.then_some(q)
         } else {
             None
@@ -683,6 +730,8 @@ mod tests {
             cuu: [4.5, -2.0],
             cvv: [-1.5, 3.2],
             cuv: [2.8, -3.5],
+            linear: None,
+            conformal: None,
         };
         let clip = [100, 80, 420, 360];
         let inv = TileClipInv::from_quad(q, clip, 0.5).expect("invertible quad");
