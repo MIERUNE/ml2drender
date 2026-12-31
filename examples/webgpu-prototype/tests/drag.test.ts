@@ -62,19 +62,37 @@ for (const layers of ['line', 'both'] as const) test(`styles of lines match the 
   }
 });
 
-for (const name of ['raster', 'image', 'image in perspective', 'hillshade', 'color relief', 'heatmap', 'fill', 'line', 'fill pattern', 'line pattern', 'dashes by feature', 'gradient', 'background pattern', 'end of the world',
+for (const name of ['raster', 'image', 'image in perspective', 'hillshade', 'color relief', 'heatmap', 'heatmap geometry', 'fill', 'line', 'fill pattern', 'line pattern', 'dashes by feature', 'gradient', 'background pattern', 'end of the world',
   'fill as a whole', 'line as a whole', 'raster as a whole', 'see through'] as const) test(`a layer matches the CPU through changes and turns (${name})`, async t => {
   const states = await run('layer', name);
   states.forEach(state => t.diagnostic(JSON.stringify(state)));
   for (const state of states) {
     // Rounding shifts soft ends of dashes and edges of patterns by a few steps.
-    const { name, far, max } = state;
+    const { far, max } = state;
+    // Overlapping segments and strips accumulate in R16Float. The default
+    // color ramp amplifies rounding differences where several lines cross.
+    const overlap = name === 'heatmap geometry' && !['one line', 'one outline', 'vertices'].includes(state.name);
     // A blend can double an error of one step in what is below, and burning divides it by the color of the layer.
-    if (/layer-blend/.test(name) && (/burn/.test(name) ? far < 700 : max <= 3)) assert.ok(state.hits, 'ordered hits differ');
+    if (overlap) {
+      assert.equal(far, 0, `geometry heatmap differs by up to ${max}`);
+      assert.ok(state.hits, 'ordered hits differ');
+    } else if (/layer-blend/.test(state.name) && (/burn/.test(state.name) ? far < 700 : max <= 3)) assert.ok(state.hits, 'ordered hits differ');
     else same(state, far <= 2 ? 300 : 40);
     assert.equal(state.skipped, '[]');
     assert.ok(state.shown > 500, 'the layer shows');
     if (state.name === 'again') assert.equal(state.uploaded, 0);
+  }
+});
+
+test('heatmaps reuse density only while the inputs match', async t => {
+  const states = await run('heatCache');
+  for (const state of states) {
+    t.diagnostic(JSON.stringify(state));
+    assert.ok(state.max <= 1, state.name);
+    const unchanged = ['color', 'still'].includes(state.name);
+    const oneLayer = ['skipped span write', 'skipped point write', 'uniform'].includes(state.name);
+    assert.equal(state.passes, unchanged ? 0 : oneLayer ? 1 : 2, state.name);
+    if (state.name === 'pan 2') assert.equal(state.uploaded, 0);
   }
 });
 

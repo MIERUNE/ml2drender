@@ -166,7 +166,7 @@ fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
             "-h" | "--help" => return Err(usage().to_string()),
             "--center" => {
                 let v = next(&mut i, "--center")?;
-                let mut parts = v.split(',');
+                let mut parts = v.splitn(2, ',');
                 let lng: f64 =
                     parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| format!("invalid --center: {v}"))?;
                 let lat: f64 =
@@ -183,7 +183,7 @@ fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
             }
             "--size" => {
                 let v = next(&mut i, "--size")?;
-                let mut parts = v.split(['x', 'X', ',']);
+                let mut parts = v.splitn(2, ['x', 'X', ',']);
                 let cols: u16 =
                     parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| format!("invalid --size: {v}"))?;
                 let rows: u16 =
@@ -1145,6 +1145,26 @@ fn format_status(
         s.push_str(msg);
     }
     s
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
+fn center_and_size_require_exactly_two_values() {
+    let parse = |flag: &str, value: &str| parse_args(Path::new("."), &["style.json".into(), flag.into(), value.into()]);
+    assert_eq!(parse("--center", "-73.5,40").unwrap().center, Some([-73.5, 40.0]));
+    for size in ["80x24", "80X24", "80,24"] {
+        assert_eq!(parse("--size", size).unwrap().size, Some((80, 24)));
+    }
+    for (flag, value) in [
+        ("--center", "139"),
+        ("--center", "139,35,12"),
+        ("--center", "139,35,"),
+        ("--size", "80"),
+        ("--size", "80x24x2"),
+        ("--size", "80X24,"),
+    ] {
+        assert_eq!(parse(flag, value).err(), Some(format!("invalid {flag}: {value}")));
+    }
 }
 
 #[cfg(all(test, not(target_os = "wasi")))]

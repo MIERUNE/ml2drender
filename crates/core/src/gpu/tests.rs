@@ -1300,6 +1300,31 @@ fn labels() -> Vec<J> {
 }
 
 #[test]
+fn shared_label_layout_preserves_each_layers_hits_on_cpu_and_gpu() {
+    let mut layers = labels();
+    let mut copy = layers[1].clone();
+    copy["id"] = json!("copy");
+    copy["paint"]["text-color"] = json!("#090");
+    let mut hidden = line();
+    hidden["paint"]["line-layer-opacity"] = json!(0);
+    layers.extend([hidden, copy]);
+    let mut r = renderer(&[regular(0, view().center, 0.003, 4)], &layers, view());
+    r.enable_feature_queries();
+    let query = |r: &mut Renderer| {
+        let mut index = r.take_feature_index().unwrap();
+        r.settle_hits();
+        index.complete();
+        let hits: Vec<J> = serde_json::from_str(&index.query_json(r#"{"bounds":[220,220,292,292]}"#).unwrap()).unwrap();
+        hits.into_iter().map(|hit| hit["layer"].clone()).collect::<Vec<_>>()
+    };
+    r.render().unwrap();
+    let cpu = query(&mut r);
+    assert_eq!(cpu, ["copy", "labels", "parcels"]);
+    r.gpu_frame().unwrap();
+    assert_eq!(query(&mut r), cpu);
+}
+
+#[test]
 fn labels_send_what_changed() {
     let mut scene = Scene::with(labels());
     let kinds: Vec<_> = scene.gpu.scene().iter().map(|(.., quads)| quads.len()).collect();
@@ -1743,6 +1768,26 @@ fn circles_send_what_changed() {
 }
 
 #[test]
+fn circle_stroke_channel_survives_until_the_transition_ends() {
+    let mut layer = circle();
+    layer["paint"]["circle-stroke-width"] = json!(2);
+    layer["paint"]["circle-stroke-color"] = json!("#f00");
+    let mut scene = Scene::with(vec![layer]);
+    let at = |scene: &mut Scene, now: f64| {
+        scene.gpu.apply(&scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap());
+        let draws = scene.gpu.scene();
+        let (_, shades) = &draws[0].2[0];
+        // RGBA8 fill, four disk parameters, then the optional RGBA8 stroke.
+        shades[4 + 16..].to_vec()
+    };
+    assert_eq!(at(&mut scene, 0.), [255, 0, 0, 255]);
+    scene.r.set_paint_property("dots", "circle-stroke-width", J::Null).unwrap();
+    at(&mut scene, 1000.);
+    assert_eq!(at(&mut scene, 1100.), [255, 0, 0, 255]);
+    assert!(at(&mut scene, 1400.).is_empty());
+}
+
+#[test]
 fn a_heatmap_sends_what_changed() {
     let mut scene = dots(heatmap());
     assert_eq!(scene.show(), 0);
@@ -1758,6 +1803,27 @@ fn a_heatmap_sends_what_changed() {
         scene.set_paint(name, value);
         let sent = scene.show();
         assert!(sent <= limit, "{name}: {sent} bytes");
+    }
+}
+
+#[test]
+fn a_heatmap_of_points_and_paths_changes_its_geometry_mode() {
+    // The points of a tile stay kernels, whatever its polygons become.
+    let mut scene = Scene::with(vec![heatmap()]);
+    let dot = point(1710, [0.0003, 0.0004]);
+    scene.r.update_geojson("s", std::slice::from_ref(&dot), &[]).unwrap();
+    scene.features.push(dot);
+    scene.show();
+    for mode in ["line", "polygon", "point", "line"] {
+        scene.layers[0]["layout"] = json!({"heatmap-geometry-mode":mode});
+        scene.r.set_layout_property("heat", "heatmap-geometry-mode", mode).unwrap();
+        scene.show();
+        let draws = scene.gpu.header["draws"].as_array().unwrap();
+        assert_eq!(draws.last().unwrap()["spans"] == 0, mode == "point");
+        let shown = scene.gpu.scene();
+        let kernels: usize =
+            draws.iter().zip(&shown).filter(|(d, _)| d["kind"] == "kernel").map(|(_, s)| s.2.len()).sum();
+        assert_eq!(kernels == 1, mode != "point", "{mode}: {kernels} kernels");
     }
 }
 

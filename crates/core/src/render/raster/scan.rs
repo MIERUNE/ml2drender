@@ -563,7 +563,8 @@ impl Bands {
 pub struct Scan {
     /// (first row, last row, base, dx, dy, inv_dy, winding)
     edges: Vec<(i64, i64, [f64; 2], f64, f64, f64, i32)>,
-    cuts: Vec<(i64, i32)>,
+    /// Pixel column in the high bits, positive winding in the low bit.
+    cuts: Vec<u32>,
 }
 
 const SCAN_LIMIT: f64 = (1 << 20) as f64;
@@ -695,6 +696,11 @@ impl Scan {
         if outline.len() == 4 && Self::quad(clip, p, outline, &mut f) {
             return true;
         }
+        // All vertices are inside SCAN_LIMIT, so even the rightmost
+        // clipped cut fits alongside its winding in one u32.
+        if clip[0] >= SCAN_LIMIT as usize {
+            return true;
+        }
         self.edges.clear();
         let (lo, hi) = (clip[0] as i64, clip[2] as i64);
         let (top, bottom) = (clip[1] as i64, clip[3] as i64 - 1);
@@ -768,24 +774,25 @@ impl Scan {
                 let cy = y as f64 + 0.5;
                 self.cuts.clear();
                 self.cuts.extend(active.iter().map(|&(_, _, a, dx, dy, inv_dy, winding)| {
-                    (edge_cut_inv(lo, hi, a[0], dy, inv_dy, dx * (cy - a[1])), winding)
+                    let x = edge_cut_inv(lo, hi, a[0], dy, inv_dy, dx * (cy - a[1]));
+                    (x as u32) << 1 | u32::from(winding > 0)
                 }));
-                self.cuts.sort_unstable_by_key(|c| c.0);
+                self.cuts.sort_unstable();
                 // Inside while more left edges than right ones lie to the left. Cuts that rounding
                 // put in the wrong order leave a negative count, which covers nothing, as the
                 // empty run of the triangle between them.
-                let (mut inside, mut previous) = (0, lo);
+                let (mut inside, mut previous) = (0, lo as usize);
                 // All triangles were oriented alike before cancelling shared edges.
                 // The positive winding is the number of draws for a translucent fill.
-                for cuts in self.cuts.chunk_by(|a, b| a.0 == b.0) {
+                for cuts in self.cuts.chunk_by(|a, b| a >> 1 == b >> 1) {
                     // Coincident opposite edges do not interrupt the run.
-                    let w: i32 = cuts.iter().map(|c| c.1).sum();
+                    let w: i32 = cuts.iter().map(|c| if c & 1 == 0 { -1 } else { 1 }).sum();
                     if w == 0 {
                         continue;
                     }
-                    let x = cuts[0].0;
+                    let x = (cuts[0] >> 1) as usize;
                     if inside > 0 && x > previous {
-                        f(y as usize, previous as usize, x as usize, inside as usize);
+                        f(y as usize, previous, x, inside as usize);
                     }
                     inside += w;
                     previous = x;
