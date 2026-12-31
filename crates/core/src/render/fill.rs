@@ -190,6 +190,8 @@ pub(super) struct FillPolygon {
     /// antipode, which spreads over its outline): triangles cannot follow the edge there, so the
     /// polygon is triangulated on screen instead, along the edge (`Warp::project_screen`).
     pub(super) edge: bool,
+    /// Whether the projected rings bound the polygon on a pure globe. Without `triangles`, it was
+    /// not divided, and what cannot draw from the rings uses `edge_triangles`.
     /// Only an outline certified intact during subdivision can use just the ring vertices.
     /// A later `boundary_lazy` scan can cache edges that reference new midpoints.
     pub(super) ring_outline: bool,
