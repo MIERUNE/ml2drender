@@ -813,9 +813,6 @@ const tests = {
     await capture('hidden', () => edit('opacity', ['case', ['==', ['id'], 42], 0, 1]));
     await capture('shown', () => edit('opacity', ['case', ['==', ['id'], 42], 1, 0]));
     await capture('eastLight', () => {
-      // The CPU evaluates layer opacity without a feature. Finish the ID-dependent
-      // opacity checks before comparing the two lighting implementations.
-      edit('opacity', 1);
       core.setView(view());
       core.setGlobalState({ darkness: 0.6, sunPosition: [1, 90, 45] });
     });
@@ -897,12 +894,15 @@ const tests = {
     const core = new Core(wasm, doc, view());
     const executor = await gpu();
     const out = [];
-    for (const stage of ['start', 'still', 'raised', 'shorter', 'hid', 'restore']) {
+    for (const stage of ['start', 'still', 'raised', 'shorter', 'hid', 'restore', 'mixed']) {
       executor.change(core, () => {
         if (stage === 'raised' || stage === 'shorter') {
           const feature = stage === 'raised' ? block(2400) : building(1, 120, 0, '#f00', rect(100, 200, 200, 300));
           core.edit([{ type: 'update-geojson', id: 'parcels', upsert: [feature], remove: [] }]);
         }
+        // Hiding the taller blue roof exposes the red roof below it.
+        if (stage === 'mixed') core.edit([{ type: 'paint', id: 'buildings', property: 'fill-extrusion-opacity',
+          value: ['match', ['id'], 1, 0.2, 3, 0.8, 0] }]);
         if (stage === 'hid' || stage === 'restore') core.edit([{ type: 'paint', id: 'buildings', property: 'fill-extrusion-opacity', value: stage === 'hid' ? 0 : 0.5 }]);
       });
       const rgba = await executor.pixels();
@@ -913,10 +913,13 @@ const tests = {
       // The same Wasm instance can switch back to orthographic rendering
       // between GPU frames. Compare lighting and roof order after each edit.
       const cpu = core.render();
-      const offset = (512 * 250 + 140) * 4;
-      const cpuRoof = [...cpu.bytes.slice(offset, offset + 3)];
+      const cpuAt = (x: number) => {
+        const offset = (512 * 250 + x) * 4;
+        return [...cpu.bytes.slice(offset, offset + 3)];
+      };
+      const cpuRoof = cpuAt(140), cpuGreen = cpuAt(385);
       cpu.hits.free();
-      out.push({ stage, cpuRoof, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
+      out.push({ stage, cpuRoof, cpuGreen, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
         hole: at(410, 250), seam: at(385, 256), outer: at(470, 250) });
     }
     executor.destroy();

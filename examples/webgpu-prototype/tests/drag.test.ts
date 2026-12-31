@@ -356,7 +356,11 @@ test('extrusions use depth for drawing and picking and blend a translucent layer
     assert.ok(front === 1 ? f.cpuRoof[0]! > f.cpuRoof[2]! : f.cpuRoof[2]! > f.cpuRoof[0]!);
     tint(f.overlap.color, [...f.cpuRoof, 255]);
     assert.deepEqual(f.roof.hits, [3]);
-    tint(f.roof.color, [131,255,131,255]);
+    tint(f.roof.color, [...f.cpuGreen, 255]);
+    if (f.stage === 'mixed') {
+      tint(f.overlap.color, [255,205,205,255]);
+      tint(f.roof.color, [57,255,57,255]);
+    } else tint(f.roof.color, [131,255,131,255]);
     assert.deepEqual(f.seam, f.roof);
     assert.deepEqual(f.outer, f.roof);
     assert.deepEqual(f.hole, white);

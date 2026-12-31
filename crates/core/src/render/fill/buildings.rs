@@ -104,16 +104,36 @@ impl RoofShape {
     }
 }
 
+#[derive(PartialEq)]
+pub(super) struct BuildingStyle {
+    pub(super) group: usize,
+    pub(super) height: f64,
+    pub(super) base: f64,
+    pub(super) opacity: f64,
+    pub(super) wall: [u8; 3],
+    pub(super) roof: [u8; 3],
+    pub(super) shape: RoofShape,
+    pub(super) direction: Option<f64>,
+    pub(super) rise: Option<f64>,
+}
+
 /// Keep omitted values distinct from an explicit zero (flat roof or due north).
-pub(super) struct RoofProperties {
+pub(super) struct BuildingProperties {
+    opacity: Option<f64>,
+    roof_color: bool,
     shape: bool,
     direction: bool,
     height: bool,
 }
 
-impl RoofProperties {
-    pub(super) fn new(layer: &Layer) -> Self {
+impl BuildingProperties {
+    pub(super) fn new(layer: &Layer, ctx: &Ctx) -> Self {
+        let key = Paint::FillExtrusionOpacity;
+        let opacity = (!ctx.has_paint_transition(layer.index) && layer.paint(key).is_feature_constant())
+            .then(|| num(&ctx.paint(layer, key, None, &dummy_tile())).clamp(0., 1.));
         Self {
+            opacity,
+            roof_color: layer.paint_properties().is_set(Paint::FillExtrusionRoofColor),
             shape: layer.layout_properties().is_set(Layout::FillExtrusionRoofShape),
             direction: layer.layout_properties().is_set(Layout::FillExtrusionRoofDirection),
             height: layer.paint_properties().is_set(Paint::FillExtrusionRoofHeight),
@@ -126,7 +146,22 @@ impl RoofProperties {
         ctx: &Ctx,
         feature: &BucketFeature,
         tile: &RenderTile,
-    ) -> (RoofShape, Option<f64>, Option<f64>) {
+        group: usize,
+    ) -> Option<BuildingStyle> {
+        let paint = |key| ctx.paint(layer, key, Some(feature), tile);
+        // Hidden buildings neither write depth nor cast shadows.
+        let opacity = self.opacity.unwrap_or_else(|| num(&paint(Paint::FillExtrusionOpacity)).clamp(0., 1.));
+        if opacity <= 0. {
+            return None;
+        }
+        let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
+        if !height.is_finite() {
+            return None;
+        }
+        let base = num(&paint(Paint::FillExtrusionBase)).clamp(0., height);
+        let tint = |key| building_rgb(&paint(key));
+        let wall = tint(Paint::FillExtrusionColor).unwrap_or_default();
+        let roof = self.roof_color.then(|| tint(Paint::FillExtrusionRoofColor)).flatten().unwrap_or(wall);
         let layout = |key| ctx.layout(layer, key, Some(feature), tile);
         let shape = if self.shape {
             RoofShape::parse(layout(Layout::FillExtrusionRoofShape).as_str())
@@ -134,12 +169,12 @@ impl RoofProperties {
             RoofShape::Flat
         };
         let direction = self.direction.then(|| layout(Layout::FillExtrusionRoofDirection).as_f64()).flatten();
-        let height = self
+        let rise = self
             .height
-            .then(|| ctx.paint(layer, Paint::FillExtrusionRoofHeight, Some(feature), tile))
+            .then(|| paint(Paint::FillExtrusionRoofHeight))
             .filter(|v| !matches!(v, Value::Null))
             .map(|v| num(&v).max(0.));
-        (shape, direction, height)
+        Some(BuildingStyle { group, height, base, opacity, wall, roof, shape, direction, rise })
     }
 }
 
@@ -148,6 +183,7 @@ pub(in crate::render) struct Building<'a> {
     /// Metres above the ground.
     pub(in crate::render) height: f64,
     pub(in crate::render) base: f64,
+    pub(in crate::render) opacity: f32,
     pub(in crate::render) wall: [u8; 3],
     pub(in crate::render) roof: [u8; 3],
     pub(in crate::render) shape: RoofShape,
@@ -182,7 +218,7 @@ impl Building<'_> {
     }
 }
 
-/// The color without its alpha, as only the opacity of the layer applies.
+/// The color without its alpha, as only fill-extrusion-opacity applies.
 pub(in crate::render) fn opaque_rgb(v: &Value) -> Option<[f32; 3]> {
     v.as_color()?;
     let [r, g, b, a] = crate::render::color(v, 1.);
@@ -190,7 +226,7 @@ pub(in crate::render) fn opaque_rgb(v: &Value) -> Option<[f32; 3]> {
     Some([r, g, b].map(|c| (c / a).clamp(0., 1.)))
 }
 
-pub(super) fn building_rgb(v: &Value) -> Option<[u8; 3]> {
+fn building_rgb(v: &Value) -> Option<[u8; 3]> {
     opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8))
 }
 
@@ -203,21 +239,15 @@ pub(in crate::render) struct Buildings {
 
 struct Evaluated {
     tile: usize,
-    feature: usize,
-    polygons: std::ops::Range<usize>,
-    height: f64,
-    base: f64,
-    wall: [u8; 3],
-    roof: [u8; 3],
-    shape: RoofShape,
-    roof_height: Option<f64>,
-    roof_direction: Option<f64>,
+    style: BuildingStyle,
 }
 
 impl Buildings {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> Self {
-        let roof_color = layer.paint_properties().is_set(Paint::FillExtrusionRoofColor);
-        let roofs = RoofProperties::new(layer);
+        let properties = BuildingProperties::new(layer, ctx);
+        if properties.opacity == Some(0.) {
+            return Self { buckets: vec![], all: vec![] };
+        }
         let rounding = layer
             .layout_properties()
             .is_set(Layout::FillExtrusionRoundedCornerDistance)
@@ -227,17 +257,9 @@ impl Buildings {
         for (tile, tf) in tiles.iter().enumerate() {
             let bucket = fill_bucket_for_tile(layer, ctx, tf, rounding);
             let mut triangles = bucket.triangles.borrow_mut();
-            for &(index, ref polygons) in &bucket.groups {
+            for (group, &(index, ref polygons)) in bucket.groups.iter().enumerate() {
                 let feature = &bucket.features[index];
-                let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
-                let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
-                if !height.is_finite() {
-                    continue;
-                }
-                let base = num(&paint(Paint::FillExtrusionBase)).max(0.).min(height);
-                let wall = building_rgb(&paint(Paint::FillExtrusionColor)).unwrap_or_default();
-                let roof =
-                    roof_color.then(|| building_rgb(&paint(Paint::FillExtrusionRoofColor))).flatten().unwrap_or(wall);
+                let Some(style) = properties.evaluate(layer, ctx, feature, &tf.tile, group) else { continue };
                 if feature.ty == GeomType::Polygon {
                     for p in &bucket.polygons[polygons.clone()] {
                         let points = &bucket.points[p.points.clone()];
@@ -245,24 +267,18 @@ impl Buildings {
                         p.ensure_triangles(points, rings, &mut triangles, &mut earcut, &mut holes, &mut scratch);
                     }
                 }
-                let (shape, roof_direction, roof_height) = roofs.evaluate(layer, ctx, feature, &tf.tile);
-                out.all.push(Evaluated {
-                    tile,
-                    feature: index,
-                    polygons: polygons.clone(),
-                    height,
-                    base,
-                    wall,
-                    roof,
-                    shape,
-                    roof_height,
-                    roof_direction,
-                });
+                out.all.push(Evaluated { tile, style });
             }
             drop(triangles);
             out.buckets.push(bucket);
         }
         out
+    }
+
+    /// Keep the full precision and fast paths of layers with one opacity.
+    pub(in crate::render) fn uniform_opacity(&self) -> Option<f32> {
+        let Some(first) = self.all.first() else { return Some(0.) };
+        self.all.iter().all(|b| b.style.opacity == first.style.opacity).then_some(first.style.opacity as f32)
     }
 
     /// Visit each building with the index of its tile, in drawing order.
@@ -271,17 +287,19 @@ impl Buildings {
             let bucket = &*self.buckets[group[0].tile];
             let triangles = bucket.triangles.borrow();
             for b in group {
+                let (feature, polygons) = &bucket.groups[b.style.group];
                 let building = Building {
-                    feature: &bucket.features[b.feature],
-                    height: b.height,
-                    base: b.base,
-                    wall: b.wall,
-                    roof: b.roof,
-                    shape: b.shape,
-                    roof_height: b.roof_height,
-                    roof_direction: b.roof_direction,
+                    feature: &bucket.features[*feature],
+                    height: b.style.height,
+                    base: b.style.base,
+                    opacity: b.style.opacity as f32,
+                    wall: b.style.wall,
+                    roof: b.style.roof,
+                    shape: b.style.shape,
+                    roof_height: b.style.rise,
+                    roof_direction: b.style.direction,
                     bucket,
-                    polygons: &bucket.polygons[b.polygons.clone()],
+                    polygons: &bucket.polygons[polygons.clone()],
                     triangles: &triangles,
                 };
                 f(b.tile, &building);

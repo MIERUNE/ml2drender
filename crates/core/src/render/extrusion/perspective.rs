@@ -26,6 +26,7 @@ struct Canvas<'a> {
     target: &'a mut Target,
     /// Of the nearest surface in the clip, with alpha 0 where there is none. Unused by opaque layers.
     colors: Vec<[u8; 4]>,
+    alpha: u8,
 }
 
 impl Canvas<'_> {
@@ -48,7 +49,7 @@ impl Canvas<'_> {
                 return;
             }
             let [r, g, b] = rgb();
-            *color = [r, g, b, 255];
+            *color = [r, g, b, self.alpha];
         }
         self.target.depth[i] = depth;
     }
@@ -58,7 +59,7 @@ impl Canvas<'_> {
         if self.target.cull {
             return (from..to).for_each(|x| self.put(x, y, depth, || [r, g, b]));
         }
-        let color = u32::from_ne_bytes([r, g, b, 255]);
+        let color = u32::from_ne_bytes([r, g, b, self.alpha]);
         let row = y * self.target.w;
         let depths = &mut self.target.depth[row + from..row + to];
         // Without branches, so that the loops become vector instructions.
@@ -162,7 +163,7 @@ pub(super) fn draw(
     tiles: &[TileFeatures],
     buildings: &Buildings,
     light: &LightParams,
-    opacity: f32,
+    opacity: Option<f32>,
     shadows: Option<(&Field, &Grid)>,
 ) {
     let [x0, y0, x1, y1] = target.clip;
@@ -173,8 +174,8 @@ pub(super) fn draw(
         target.depth = vec![0.; target.w * target.h];
     }
     let clip = target.clip;
-    let colors = if opacity < 1. { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
-    let mut canvas = Canvas { target, colors };
+    let colors = if opacity != Some(1.) { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
+    let mut canvas = Canvas { target, colors, alpha: 255 };
 
     let t = ctx.transform;
     let pitch = t.pitch.as_deref();
@@ -197,6 +198,11 @@ pub(super) fn draw(
 
     let mut cuts = Vec::new();
     buildings.visit(|i, building| {
+        // For mixed opacities keep the depth winner's alpha in the existing
+        // color buffer. A zero word is reserved for uncovered pixels.
+        if opacity.is_none() {
+            canvas.alpha = (building.opacity * 255.).round().max(1.) as u8;
+        }
         let tile = &tiles[i].tile;
         if placed.as_ref().is_none_or(|&(of, _)| of != i) {
             placed = Some((i, super::tile_to_screen(layer, ctx, tile)));
@@ -425,30 +431,25 @@ pub(super) fn draw(
         }
     });
 
-    let Canvas { target, colors } = canvas;
+    let Canvas { target, colors, .. } = canvas;
     for (row, y) in colors.chunks_exact(x1 - x0).zip(y0..) {
         let pixels = &mut target.px[y * target.w + x0..][..x1 - x0];
         // The four-pixel groups leave a tail.
         let tail = if cfg!(simd) { row.len() / 4 * 4 } else { 0 };
         #[cfg(simd)]
         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            use fearless_simd::{f32x4, prelude::*, u32x4};
-            let splat = |v| f32x4::splat(simd, v);
+            use fearless_simd::{prelude::*, u32x4};
             for (dest, group) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
                 if *group == [[0; 4]; 4] {
                     continue;
                 }
                 let source = u32x4::from_slice(simd, &group.map(u32::from_le_bytes));
-                let [r, g, b] = [0, 8, 16].map(|shift| {
-                    let channel = ((source >> shift) & u32x4::splat(simd, 255)).to_float::<f32x4<_>>();
-                    channel / splat(255.) * splat(opacity)
-                });
-                let keep = !source.simd_eq(u32x4::splat(simd, 0));
-                crate::render::simd::blend(simd, dest, [r, g, b, splat(opacity)], keep);
+                super::blend_surfaces4(simd, dest, source, opacity);
             }
         });
         for (px, &[r, g, b, a]) in pixels.iter_mut().zip(row).skip(tail) {
             if a != 0 {
+                let opacity = opacity.unwrap_or(f32::from(a) / 255.);
                 let [r, g, b] = [r, g, b].map(|c| f32::from(c) / 255. * opacity);
                 *px = raster::blend_pixel(*px, [r, g, b, opacity]);
             }

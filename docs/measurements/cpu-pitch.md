@@ -8,6 +8,7 @@ title: Pitched CPU snapshots
 The [offline example](../../crates/core/examples/cpu_pitch.rs) draws 132 GeoJSON buildings at 640 × 420, zoom 16.7 and bearing 23°. Run it from the workspace root.
 
 ```sh
+cargo run --release -p ml2drender --example cpu_pitch -- 0 --bench
 cargo run --release -p ml2drender --example cpu_pitch -- 50 --bench
 cargo run --release -p ml2drender --example cpu_pitch -- 60 --bench
 ```
@@ -45,3 +46,9 @@ A second comparison uses `e41b054b` as the baseline and the same example with [s
 | Switch to gambrel, half-hipped and mansard roofs | 17.53 | 17.06 | 19.92 | 19.47 |
 
 The ground checksums match. The example leaves roof height unset, so the new default of 25% of the shorter span (previously 35% on CPU) changes all three scenes with buildings. Even the unchanged ground varied by 4–6% between builds. These results show no obvious slowdown on this grid. They do not isolate the cost of the geometry change or measure curved roofs.
+
+## Per-feature opacity and flat roofs
+
+At pitch zero the example also runs `tile-opacity` in orthographic tile mode. It uses flat roofs with shadows and ground AO. Buildings below 24 metres have opacity 0.2 and the others have opacity 0.8. With per-feature evaluation in both builds, extending the four-pixel blend to fully covered translucent roofs reduced median render time from 2.674 ms to 2.296 ms (14.1%) across 16 alternating runs per build. The RGBA checksum stayed `5b3d8d4903279896`. To reproduce the scalar comparison, restrict the four-pixel flat-roof branch in `composite_rows` to paints with opacity 1.
+
+The existing opaque scenes at pitches 50 and 60 degrees use `cb4c3d66` as the baseline for the whole change. All eight RGBA checksums matched. With 12 runs per build and angle, the shadow scene went from 14.135 to 14.328 ms at 50 degrees and from 15.559 to 15.779 ms at 60 degrees. Results varied between batches. At 50 degrees the first four runs showed a 14.2% increase and the next eight a 5.5% decrease. These timings use the same 21-frame method on macOS arm64 and do not establish a speedup for pitched views.

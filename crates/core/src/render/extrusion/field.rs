@@ -391,6 +391,7 @@ fn collect(
             building.write_u64(v.to_bits());
         }
         building.write_u8(b.shape as u8);
+        building.write_u32(b.opacity.to_bits());
         for v in corner.iter().chain(shift) {
             building.write_u64(v.to_bits());
         }
@@ -431,6 +432,7 @@ fn collect(
                 bbox,
                 height: b.height as f32,
                 base: b.base as f32,
+                opacity: b.opacity,
                 color: b.roof,
                 roof: Roof::horizontal(b.height),
             });
@@ -498,9 +500,7 @@ fn build(
     for &id in indices {
         let shape = &shapes[id];
         let strength = if ao_cells > 0. {
-            let r = ao.radius_m as f32;
-            let lifted = 1. - (shape.base / r).clamp(0., 1.);
-            let strength = ao.intensity * lifted * lifted.sqrt() * ((shape.height - shape.base) / r).clamp(0., 1.);
+            let strength = shape.ground_ao(ao.intensity, ao.radius_m);
             // Nearly equal strengths would count as one, depending on what else is in the strip.
             (strength * 1024.).round() / 1024.
         } else {
@@ -841,6 +841,7 @@ mod tests {
                         bbox: [x0, y0, x1, y1],
                         height: high,
                         base: low,
+                        opacity: 1.,
                         color: [0; 3],
                         roof: Roof::horizontal(f64::from(high)),
                     }],

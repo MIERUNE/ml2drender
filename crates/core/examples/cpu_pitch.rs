@@ -61,8 +61,9 @@ fn town() -> (serde_json::Value, View) {
 
 // Time only the renderer. Keep the pixels observable and compare them between builds.
 fn benchmark(pitch: f64) {
-    for case in ["ground", "buildings", "shadows", "profiles"] {
-        let (mut style, view) = town();
+    let cases = ["ground", "buildings", "shadows", "profiles"];
+    for case in cases.into_iter().chain((pitch == 0.).then_some("tile-opacity")) {
+        let (mut style, mut view) = town();
         match case {
             "ground" => {
                 style["layers"].as_array_mut().unwrap().pop();
@@ -70,6 +71,12 @@ fn benchmark(pitch: f64) {
             "buildings" => {
                 style["light"]["shadow-intensity"] = json!(0);
                 style["layers"][2]["paint"]["fill-extrusion-ambient-occlusion-ground-intensity"] = json!(0);
+            }
+            "tile-opacity" => {
+                view.tiled = true;
+                let layer = &mut style["layers"][2];
+                layer["layout"]["fill-extrusion-roof-shape"] = json!("flat");
+                layer["paint"]["fill-extrusion-opacity"] = json!(["step", ["get", "height"], 0.2, 24, 0.8]);
             }
             "profiles" => {
                 for (i, f) in

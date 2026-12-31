@@ -24,6 +24,7 @@ const MAX_PAD_PX: usize = 256;
 // Flat roofs have a single normal. Precompute both endpoints and per-material
 // lighting constants so fractional shadows avoid per-pixel luminance/ndotl math.
 struct RoofPaint {
+    opacity: f32,
     color: [u8; 3],
     sunlit: [u8; 3],
     shaded: [u8; 3],
@@ -32,7 +33,7 @@ struct RoofPaint {
 }
 
 impl RoofPaint {
-    fn new(light: &LightParams, color: [u8; 3]) -> Self {
+    fn new(light: &LightParams, color: [u8; 3], opacity: f32) -> Self {
         let up = [0.0, 0.0, 1.0];
         let base = color.map(|v| f32::from(v) / 255.0);
         let luminance = 0.2126 * base[0] + 0.7152 * base[1] + 0.0722 * base[2];
@@ -41,6 +42,7 @@ impl RoofPaint {
         let ndotl = light.dir[2].clamp(0.0, 1.0);
         Self {
             color,
+            opacity,
             sunlit: light.shade_roof(color, up, 0.0),
             shaded: light.shade_roof(color, up, 1.0),
             base_plus: [base[0] + 0.03, base[1] + 0.03, base[2] + 0.03],
@@ -160,8 +162,18 @@ struct FeatureShape {
     bbox: [f64; 4],
     height: f32,
     base: f32,
+    opacity: f32,
     color: [u8; 3],
     roof: Roof,
+}
+
+impl FeatureShape {
+    fn ground_ao(&self, intensity: f32, radius_m: f64) -> f32 {
+        let radius = radius_m as f32;
+        let lifted = 1. - (self.base / radius).clamp(0., 1.);
+        let wall_ratio = ((self.height - self.base) / radius).clamp(0., 1.);
+        intensity * self.opacity * lifted * lifted.sqrt() * wall_ratio
+    }
 }
 
 /// Meters per physical pixel at the viewport center.
@@ -298,10 +310,6 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         return;
     }
     let dummy = super::dummy_tile();
-    let opacity = num(&ctx.paint(layer, Paint::FillExtrusionOpacity, None, &dummy)).clamp(0.0, 1.0) as f32;
-    if opacity <= 0.0 {
-        return;
-    }
     let ao_intensity = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionGroundIntensity, None, &dummy))
         .clamp(0.0, 1.0) as f32;
     let ao_radius_m = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionGroundRadius, None, &dummy)).max(0.0);
@@ -319,11 +327,13 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     }
     if perspective {
         let buildings = Buildings::new(layer, ctx, tiles);
+        let opacity = buildings.uniform_opacity();
+        if opacity == Some(0.) {
+            return;
+        }
         let field = (ao_radius_px > 0.0 || light.shadow_intensity > 0.0).then(|| {
-            let ao = field::Ao {
-                intensity: if ao_radius_px > 0.0 { ao_intensity * opacity } else { 0.0 },
-                radius_m: ao_radius_m,
-            };
+            let ao =
+                field::Ao { intensity: if ao_radius_px > 0.0 { ao_intensity } else { 0.0 }, radius_m: ao_radius_m };
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
             let partial = target.clip != [0, 0, target.w, target.h];
             field::field(layer, ctx, tiles, &buildings, &light, &ao, m_per_px, partial, |height| {
@@ -334,7 +344,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         let field = field.flatten();
         let seen = field.as_ref().map(|(f, g)| (f, g));
         // Opaque buildings leave less ground to darken.
-        let opaque = opacity >= 1.0;
+        let opaque = opacity == Some(1.);
         if opaque {
             perspective::draw(target, layer, ctx, tiles, &buildings, &light, opacity, seen);
         }
@@ -421,6 +431,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
                 bbox: [min_x, min_y, max_x, max_y],
                 height,
                 base,
+                opacity: building.opacity,
                 color: building.roof,
                 roof,
             });
@@ -472,7 +483,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let n = bw * bh;
     let flat = shapes.iter().all(|s| s.roof.flat());
     let unlit = flat && !shadows && ao_radius_px <= 0.0;
-    if unlit && shapes.iter().all(|s| s.color == shapes[0].color) {
+    if unlit && shapes.iter().all(|s| s.color == shapes[0].color && s.opacity == shapes[0].opacity) {
         // It does not matter which roof a pixel shows, only how much of it they cover.
         // Without shadows and occlusion there is no padding either.
         let mut coverage = vec![0u16; n];
@@ -482,9 +493,9 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
                 mark_run(start, end, 3 * (sy % 3), &mut coverage[row..row + bw]);
             });
         }
-        let paint = [RoofPaint::new(&light, shapes[0].color)];
+        let paint = [RoofPaint::new(&light, shapes[0].color, shapes[0].opacity)];
         for (y, masks) in (cy0..cy1).zip(coverage.chunks_exact(bw)) {
-            blend_roofs(target, y, masks, None, &paint, opacity);
+            blend_roofs(target, y, masks, None, &paint);
         }
         return;
     }
@@ -502,7 +513,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
 
     // 1. Rasterize roofs into the 2.5D height buffer (higher elevation wins; ties follow style order).
     for (id, shape) in shapes.iter().enumerate() {
-        paints.push(RoofPaint::new(&light, shape.color));
+        paints.push(RoofPaint::new(&light, shape.color, shape.opacity));
         if shape.bbox[2] <= origin_x
             || shape.bbox[0] >= origin_x + bw as f64
             || shape.bbox[3] <= origin_y
@@ -510,14 +521,8 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         {
             continue;
         }
-        let ao_strength = if ao_radius_px > 0.0 && ao_radius_m > 0.0 {
-            let r = ao_radius_m as f32;
-            let lifted = 1.0 - (shape.base / r).clamp(0.0, 1.0);
-            let wall_ratio = ((shape.height - shape.base) / r).clamp(0.0, 1.0);
-            ao_intensity * opacity * lifted * lifted.sqrt() * wall_ratio
-        } else {
-            0.0
-        };
+        let ao_strength =
+            if ao_radius_px > 0.0 && ao_radius_m > 0.0 { shape.ground_ao(ao_intensity, ao_radius_m) } else { 0.0 };
         strengths.include(ao_strength);
         rasterize_roof(
             &shapes,
@@ -571,7 +576,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     // 4. Composite ground shadows/AO and shaded roofs once onto target.px inside `target.clip`.
     if unlit {
         for (y, (masks, ids)) in (cy0..cy1).zip(coverage.chunks_exact(bw).zip(roof_ids.chunks_exact(bw))) {
-            blend_roofs(target, y, masks, Some(ids), &paints, opacity);
+            blend_roofs(target, y, masks, Some(ids), &paints);
         }
         return;
     }
@@ -590,7 +595,6 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         pad_l,
         pad_t,
         window,
-        opacity,
         flat,
     ));
     #[cfg(not(simd))]
@@ -607,7 +611,6 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         pad_l,
         pad_t,
         window,
-        opacity,
         flat,
     );
 }
@@ -628,7 +631,6 @@ fn composite_rows<S: fearless_simd::Simd>(
     pad_l: usize,
     pad_t: usize,
     window: RoofWindow,
-    opacity: f32,
     flat: bool,
 ) {
     let [cx0, cy0, cx1, cy1] = target.clip;
@@ -658,7 +660,7 @@ fn composite_rows<S: fearless_simd::Simd>(
                     x += 4;
                     continue;
                 }
-                if flat && opacity >= 1. && masks == [0x1ff; 4] && visible() {
+                if flat && masks == [0x1ff; 4] && visible() {
                     let id = roof_ids[v_idx];
                     if roof_ids[v_idx..v_idx + 4] == [id; 4] {
                         let paint = &paints[id as usize];
@@ -676,7 +678,7 @@ fn composite_rows<S: fearless_simd::Simd>(
             }
             composite_one(
                 target, t_idx, b_idx, v_idx, bw, window, light, paints, coverage, roof_ids, normal_buf, shadow_buf,
-                ao_buf, opacity, flat,
+                ao_buf, flat,
             );
         }
     }
@@ -697,7 +699,6 @@ fn composite_rows_scalar(
     pad_l: usize,
     pad_t: usize,
     window: RoofWindow,
-    opacity: f32,
     flat: bool,
 ) {
     let [cx0, cy0, cx1, cy1] = target.clip;
@@ -718,7 +719,7 @@ fn composite_rows_scalar(
             let v_idx = row_v + (x - cx0);
             composite_one(
                 target, t_idx, b_idx, v_idx, bw, window, light, paints, coverage, roof_ids, normal_buf, shadow_buf,
-                ao_buf, opacity, flat,
+                ao_buf, flat,
             );
         }
     }
@@ -739,7 +740,6 @@ fn composite_one(
     normal_buf: &[[f32; 3]],
     shadow_buf: &[f32],
     ao_buf: &[f32],
-    opacity: f32,
     flat: bool,
 ) {
     let mask = coverage[v_idx];
@@ -769,13 +769,11 @@ fn composite_one(
         }
     }
     if mask != 0 {
+        let paint = &paints[roof_ids[v_idx] as usize];
+        let opacity = paint.opacity;
         let opacity = if mask == 0x1ff { opacity } else { opacity * (mask.count_ones() as f32 / 9.0) };
         let shadow = shadow_buf.get(lighting.0).copied().unwrap_or(0.0);
-        let lit = if flat {
-            paints[roof_ids[v_idx] as usize].lit_flat(light, shadow)
-        } else {
-            paints[roof_ids[v_idx] as usize].lit(light, normal_buf[lighting.1], shadow)
-        };
+        let lit = if flat { paint.lit_flat(light, shadow) } else { paint.lit(light, normal_buf[lighting.1], shadow) };
         if opacity >= 1.0 {
             target.px[t_idx] = [lit[0], lit[1], lit[2], 255];
         } else {
@@ -790,6 +788,27 @@ fn composite_one(
     }
 }
 
+/// Blend packed, unpremultiplied surface colors. An uncovered lane has a zero word.
+/// A uniform opacity overrides the stored alpha without losing precision.
+#[cfg(simd)]
+#[inline(always)]
+fn blend_surfaces4<S: fearless_simd::Simd>(
+    simd: S,
+    dest: &mut [[u8; 4]; 4],
+    source: fearless_simd::u32x4<S>,
+    opacity: Option<f32>,
+) {
+    use fearless_simd::{f32x4, prelude::*, u32x4};
+    let splat = |v| f32x4::splat(simd, v);
+    let alpha = opacity.map_or_else(|| (source >> 24).to_float::<f32x4<_>>() / splat(255.), splat);
+    let [r, g, b] = [0, 8, 16].map(|shift| {
+        let channel = ((source >> shift) & u32x4::splat(simd, 255)).to_float::<f32x4<_>>();
+        channel / splat(255.) * alpha
+    });
+    let keep = !source.simd_eq(u32x4::splat(simd, 0));
+    super::simd::blend(simd, dest, [r, g, b, alpha], keep);
+}
+
 #[cfg(simd)]
 #[inline(always)]
 fn shade_flat_roof4<S: fearless_simd::Simd>(
@@ -801,22 +820,24 @@ fn shade_flat_roof4<S: fearless_simd::Simd>(
 ) {
     use fearless_simd::{f32x4, prelude::*, u32x4};
     let pixels = &mut dst.as_chunks_mut::<4>().0[0];
-    let Some(sh_slice) = shadows else {
-        let [r, g, b] = paint.sunlit;
-        *pixels = [[r, g, b, 255]; 4];
-        return;
+    let mut store = |out: u32x4<S>| {
+        if paint.opacity >= 1. {
+            *pixels = out.to_array().map(u32::to_le_bytes);
+        } else {
+            blend_surfaces4(simd, pixels, out, Some(paint.opacity));
+        }
     };
+    let solid = |[r, g, b]: [u8; 3]| u32x4::splat(simd, u32::from_le_bytes([r, g, b, 255]));
     let splat = |x| f32x4::splat(simd, x);
+    let Some(sh_slice) = shadows else {
+        return store(solid(paint.sunlit));
+    };
     let sh = f32x4::from_slice(simd, sh_slice);
     if sh.simd_eq(splat(0.)).all_true() {
-        let [r, g, b] = paint.sunlit;
-        *pixels = [[r, g, b, 255]; 4];
-        return;
+        return store(solid(paint.sunlit));
     }
     if sh.simd_eq(splat(1.)).all_true() {
-        let [r, g, b] = paint.shaded;
-        *pixels = [[r, g, b, 255]; 4];
-        return;
+        return store(solid(paint.shaded));
     }
     let direct = splat(paint.direct0) * (splat(1.) - sh * splat(light.shadow_intensity));
     let mut out = u32x4::splat(simd, 255) << 24;
@@ -838,14 +859,13 @@ fn shade_flat_roof4<S: fearless_simd::Simd>(
             out |= super::simd::round_bytes(simd, v * splat(255.0)) << (8 * c) as u32;
         }
     }
-    *pixels = out.to_array().map(u32::to_le_bytes);
+    store(out);
 }
 
 /// Blend a row of sunlit flat roofs from the left of the clip of `target`. `ids` are the indices in
 /// `paints` of the roofs that own the pixels, or `None` if they all have the first paint.
-fn blend_roofs(target: &mut Target, y: usize, masks: &[u16], ids: Option<&[u32]>, paints: &[RoofPaint], opacity: f32) {
-    let alphas: [f32; 10] =
-        std::array::from_fn(|samples| if samples == 9 { opacity } else { opacity * (samples as f32 / 9.0) });
+fn blend_roofs(target: &mut Target, y: usize, masks: &[u16], ids: Option<&[u32]>, paints: &[RoofPaint]) {
+    let coverage: [f32; 10] = std::array::from_fn(|samples| samples as f32 / 9.);
     let start = y * target.w + target.clip[0];
     // The four-pixel groups leave a tail.
     let tail = if cfg!(simd) { masks.len() / 4 * 4 } else { 0 };
@@ -854,9 +874,10 @@ fn blend_roofs(target: &mut Target, y: usize, masks: &[u16], ids: Option<&[u32]>
         use fearless_simd::{f32x4, prelude::*, u32x4};
         let channels = |ids: [u32; 4]| {
             let colors = ids.map(|id| paints[id as usize].sunlit);
-            std::array::from_fn::<_, 3, _>(|c| {
+            let rgb = std::array::from_fn::<_, 3, _>(|c| {
                 f32x4::from_slice(simd, &colors.map(|rgb| f32::from(rgb[c]))) / f32x4::splat(simd, 255.0)
-            })
+            });
+            (rgb, f32x4::from_slice(simd, &ids.map(|id| paints[id as usize].opacity)))
         };
         let mut owners = [0; 4];
         let mut color = channels(owners);
@@ -875,8 +896,9 @@ fn blend_roofs(target: &mut Target, y: usize, masks: &[u16], ids: Option<&[u32]>
             let i = start + x;
             let depth = if target.cull { target.occ[i..i + 4].as_chunks::<4>().0[0] } else { [0; 4] };
             let keep = u32x4::from_slice(simd, &depth.map(u32::from)).simd_le(layer);
-            let alpha = f32x4::from_slice(simd, &mask.map(|m| alphas[m.count_ones() as usize]));
-            let [r, g, b] = color.map(|c| c * alpha);
+            let (rgb, opacity) = color;
+            let alpha = opacity * f32x4::from_slice(simd, &mask.map(|m| coverage[m.count_ones() as usize]));
+            let [r, g, b] = rgb.map(|c| c * alpha);
             super::simd::blend(simd, &mut target.px[i..i + 4].as_chunks_mut::<4>().0[0], [r, g, b, alpha], keep);
         }
     });
@@ -885,8 +907,9 @@ fn blend_roofs(target: &mut Target, y: usize, masks: &[u16], ids: Option<&[u32]>
         if masks[x] == 0 || target.cull && target.occ[i] > target.layer {
             continue;
         }
-        let alpha = alphas[masks[x].count_ones() as usize];
-        let [r, g, b] = paints[ids.map_or(0, |ids| ids[x]) as usize].sunlit.map(|c| f32::from(c) / 255.0 * alpha);
+        let paint = &paints[ids.map_or(0, |ids| ids[x]) as usize];
+        let alpha = paint.opacity * coverage[masks[x].count_ones() as usize];
+        let [r, g, b] = paint.sunlit.map(|c| f32::from(c) / 255.0 * alpha);
         target.px[i] = raster::blend_pixel(target.px[i], [r, g, b, alpha]);
     }
 }
@@ -3743,6 +3766,7 @@ mod tests {
             bbox: [-2., -1., 18., 7.],
             height,
             base: 0.,
+            opacity: 1.,
             color: [0; 3],
             roof: Roof::horizontal(f64::from(height)),
         });
@@ -3798,6 +3822,7 @@ mod tests {
             bbox: [0., 0., 11., 1.],
             height,
             base: 0.,
+            opacity: 1.,
             color: [0; 3],
             roof: Roof::horizontal(f64::from(height)),
         });
@@ -3826,6 +3851,7 @@ mod tests {
             bbox: [0., 0., 3., 3.],
             height: 2.,
             base: 0.,
+            opacity: 1.,
             color: [0; 3],
             roof: Roof::horizontal(2.),
         });
@@ -3861,6 +3887,7 @@ mod tests {
             bbox: [0., 0., 19., 4.],
             height,
             base: 0.,
+            opacity: 1.,
             color: [0; 3],
             roof: Roof::horizontal(f64::from(height)),
         };
@@ -4568,17 +4595,21 @@ mod tests {
                     ground_amb_share: [0.3; 3],
                     ground_dir_share: [0.7; 3],
                 };
-                let paint = super::RoofPaint::new(&light, [216, 192, 168]);
-                for shadows in
-                    [None, Some([0.0, 0.0, 0.0, 0.0]), Some([1.0, 1.0, 1.0, 1.0]), Some([0.0, 0.25, 0.75, 1.0])]
-                {
-                    let mut pixels = [[0u8; 4]; 4];
-                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-                        super::shade_flat_roof4(simd, &light, &paint, &mut pixels, shadows.as_ref().map(|s| &s[..])));
-                    for i in 0..4 {
-                        let s = shadows.map_or(0.0, |v| v[i]);
-                        let expected = light.shade_roof(paint.color, [0.0, 0.0, 1.0], s);
-                        assert_eq!(pixels[i], [expected[0], expected[1], expected[2], 255]);
+                for opacity in [1., 0.5, 0.17] {
+                    let paint = super::RoofPaint::new(&light, [216, 192, 168], opacity);
+                    for shadows in
+                        [None, Some([0.0, 0.0, 0.0, 0.0]), Some([1.0, 1.0, 1.0, 1.0]), Some([0.0, 0.25, 0.75, 1.0])]
+                    {
+                        let background = [[0; 4], [42, 20, 50, 120], [255; 4], [40, 60, 70, 255]];
+                        let mut pixels = background;
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                            super::shade_flat_roof4(simd, &light, &paint, &mut pixels, shadows.as_ref().map(|s| &s[..])));
+                        for i in 0..4 {
+                            let s = shadows.map_or(0.0, |v| v[i]);
+                            let expected = light.shade_roof(paint.color, [0.0, 0.0, 1.0], s);
+                            let [r, g, b] = expected.map(|c| f32::from(c) / 255. * opacity);
+                            assert_eq!(pixels[i], super::raster::blend_pixel(background[i], [r, g, b, opacity]));
+                        }
                     }
                 }
             }
@@ -4684,6 +4715,77 @@ mod tests {
 
     fn camera_view(center: [f64; 2], bearing: f64) -> View {
         View { bearing, tiled: false, ..ortho_view(center, 16.5, 256, 256) }
+    }
+
+    #[test]
+    fn opacity_follows_the_visible_building_in_tiles_and_camera_views() {
+        let left = rect_feature(-0.0013, -0.00033, -0.00022, 0.00033, json!({"c":"#063","h":24,"a":0.2}));
+        let right = rect_feature(0.00022, -0.00033, 0.0013, 0.00033, json!({"c":"#063","h":24,"a":0.8}));
+        for (tiled, pitch) in [(true, 0.), (false, 0.), (false, 45.)] {
+            let view = View { tiled, ..ortho_view([0., 0.], 16., 259, 161) };
+            for shape in ["flat", "gabled"] {
+                let render = |features, opacity| {
+                    let mut style = blocks(features, json!({"fill-extrusion-opacity":opacity}));
+                    style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape":shape});
+                    let mut r = crate::PitchedRenderer::new(&style.to_string(), view, pitch).unwrap();
+                    assert!(r.needs().is_empty());
+                    r.render().unwrap()
+                };
+                let a = render(vec![left.clone()], json!(0.2));
+                let b = render(vec![right.clone()], json!(0.8));
+                let mixed = render(vec![left.clone(), right.clone()], json!(["get", "a"]));
+                assert!(a.iter().any(|&v| v < 255) && b.iter().any(|&v| v < 255));
+                for (i, (&value, (&l, &r))) in mixed.iter().zip(a.iter().zip(&b)).enumerate() {
+                    assert!(value.abs_diff(l.min(r)) <= 1, "{tiled} {pitch} {shape} byte {i}: {value} vs {l} {r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn feature_state_hides_depth_ao_and_shadows_and_invalidates_cached_strips() {
+        let mut upper = rect_feature(-0.00045, -0.00028, -0.00008, 0.00028, json!({"c":"#f00","h":65}));
+        upper["id"] = json!(42);
+        let lower = rect_feature(-0.00038, -0.0002, 0.00024, 0.0002, json!({"c":"#00f","h":12}));
+        let style = |features, opacity| {
+            let mut style = blocks(
+                features,
+                json!({"fill-extrusion-opacity":opacity,
+                "fill-extrusion-ambient-occlusion-ground-radius":12,
+                "fill-extrusion-ambient-occlusion-ground-intensity":1}),
+            );
+            style["light"] = json!({"position":[1.3,270,48],"shadow-intensity":0.8});
+            style.to_string()
+        };
+        for tiled in [true, false] {
+            let view = View { tiled, ..ortho_view([0., 0.], 16., 257, 163) };
+            let mut r = Renderer::new(
+                &style(vec![lower.clone(), upper.clone()], json!(["coalesce", ["feature-state", "alpha"], 1])),
+                view,
+            )
+            .unwrap();
+            let full = r.render().unwrap();
+            let hidden = Renderer::new(&style(vec![lower.clone()], json!(1)), view).unwrap().render().unwrap();
+            assert!(full != hidden);
+            for a in [0., 0.4, 1., 0.] {
+                let state = json!([{"source":"b","id":42,"state":{"alpha":a}}]).to_string();
+                r.set_feature_states_json(Some(&state)).unwrap();
+                let actual = r.render().unwrap();
+                let expected = match a {
+                    0. => &hidden,
+                    1. => &full,
+                    _ => {
+                        let fresh =
+                            style(vec![upper.clone(), lower.clone()], json!(["case", ["==", ["id"], 42], a, 1]));
+                        let mixed = Renderer::new(&fresh, view).unwrap().render().unwrap();
+                        assert!(mixed != hidden && mixed != full);
+                        assert!(actual == mixed, "mixed opacity, tiled={tiled}");
+                        continue;
+                    }
+                };
+                assert!(actual == *expected, "alpha={a}, tiled={tiled}");
+            }
+        }
     }
 
     #[test]

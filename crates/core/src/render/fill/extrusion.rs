@@ -2,6 +2,7 @@
 //! footprint, so a roof crossing a tile boundary does not get cut in screen space.
 mod lighting;
 mod roof;
+use super::buildings::{BuildingProperties, BuildingStyle};
 use super::*;
 use crate::render::roof::Roof;
 use crate::{Error, FeatureIndex, expression::style::Paint};
@@ -74,24 +75,11 @@ struct WallPaint {
 // Keep the last visible mesh per layer and tile. Re-evaluating the small set of
 // style values avoids guessing which expressions depend on state or zoom.
 #[derive(PartialEq)]
-struct Style {
-    group: usize,
-    height: f64,
-    base: f64,
-    opacity: f64,
-    wall: [u8; 3],
-    roof: [u8; 3],
-    shape: RoofShape,
-    direction: Option<f64>,
-    rise: Option<f64>,
-}
-
-#[derive(PartialEq)]
 struct TileInput {
     tile: RenderTile,
     revision: Revision,
     rounded: Option<Revision>,
-    styles: Vec<Style>,
+    styles: Vec<BuildingStyle>,
 }
 
 #[derive(PartialEq)]
@@ -144,8 +132,7 @@ pub(crate) fn gpu_extrusions<'p>(
     let wall_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallRadius)).max(0.);
     let ground_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundIntensity)).clamp(0., 1.);
     let ground_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundRadius)).max(0.);
-    let roof_color = layer.paint_properties().is_set(Paint::FillExtrusionRoofColor);
-    let roofs = super::buildings::RoofProperties::new(layer);
+    let properties = BuildingProperties::new(layer, ctx);
     let rounding = layer
         .layout_properties()
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
@@ -168,21 +155,11 @@ pub(crate) fn gpu_extrusions<'p>(
             if feature.ty != GeomType::Polygon {
                 continue;
             }
-            let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
-            let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
-            let base = num(&paint(Paint::FillExtrusionBase)).clamp(0., height);
-            let opacity = num(&paint(Paint::FillExtrusionOpacity)).clamp(0., 1.);
-            if !height.is_finite() || opacity == 0. {
-                continue;
-            }
-            let (shape, direction, rise) = roofs.evaluate(layer, ctx, feature, &tf.tile);
-            if shape == RoofShape::Flat && rounding.is_some() {
+            let Some(style) = properties.evaluate(layer, ctx, feature, &tf.tile, group) else { continue };
+            if style.shape == RoofShape::Flat && rounding.is_some() {
                 rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
             }
-            let tint = |key| super::buildings::building_rgb(&paint(key));
-            let wall = tint(Paint::FillExtrusionColor).unwrap_or_default();
-            let roof = roof_color.then(|| tint(Paint::FillExtrusionRoofColor)).flatten().unwrap_or(wall);
-            styles.push(Style { group, height, base, opacity, wall, roof, shape, direction, rise });
+            styles.push(style);
         }
         if styles.is_empty() {
             continue;
@@ -244,7 +221,7 @@ fn build_mesh(
     let mut effects = Effects::default();
     let mut rows = Vec::new();
     let mut picks = Vec::new();
-    for &Style { group, height, base, opacity, wall, roof, shape, direction, rise } in &inputs.tile.styles {
+    for &BuildingStyle { group, height, base, opacity, wall, roof, shape, direction, rise } in &inputs.tile.styles {
         let bucket = if shape == RoofShape::Flat { rounded.unwrap_or(bucket) } else { bucket };
         let (f, polys) = &bucket.groups[group];
         let alpha = opacity as f32;
