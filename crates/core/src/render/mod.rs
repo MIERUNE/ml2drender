@@ -212,6 +212,8 @@ pub struct Ctx<'a> {
     pub script_check: &'a (dyn Fn(&str) -> bool + Sync),
     pub images: &'a crate::sprite::ImageMap,
     #[cfg(feature = "cpu-extrusion")]
+    pub(crate) tiled: bool,
+    #[cfg(feature = "cpu-extrusion")]
     pub(crate) light: Option<&'a ex::style::RootProperties<ex::style::Light>>,
     global_state: Option<&'a ex::GlobalState>,
     pub(crate) source_state: Option<ex::GlobalState>,
@@ -261,6 +263,8 @@ impl<'a> Ctx<'a> {
             #[cfg(feature = "label-reports")]
             keep_label_text: false,
             images,
+            #[cfg(feature = "cpu-extrusion")]
+            tiled: false,
             #[cfg(feature = "cpu-extrusion")]
             light: None,
             #[cfg(feature = "font-faces")]

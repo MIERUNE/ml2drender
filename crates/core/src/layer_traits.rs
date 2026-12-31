@@ -37,8 +37,7 @@ const MESH: LayerTraits =
     LayerTraits { queryable: true, hit_properties: true, clipped_to_tiles: true, keeps_mesh: true, ..PICTURE };
 /// Its shadows leave the tile, so it is not clipped to tiles.
 #[cfg(feature = "cpu-extrusion")]
-const EXTRUSION: LayerTraits =
-    LayerTraits { hit_properties: cfg!(feature = "gpu-prototype"), keeps_mesh: true, ..PICTURE };
+const EXTRUSION: LayerTraits = LayerTraits { queryable: true, hit_properties: true, keeps_mesh: true, ..PICTURE };
 
 pub(crate) const fn traits(ty: &LayerType) -> LayerTraits {
     match ty {

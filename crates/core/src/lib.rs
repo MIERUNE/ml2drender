@@ -1651,6 +1651,7 @@ impl Renderer {
         {
             ctx.shadow_strips = Some(&self.shadow_strips);
             ctx.light = self.style.light.as_deref();
+            ctx.tiled = self.tiled();
         }
         ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]

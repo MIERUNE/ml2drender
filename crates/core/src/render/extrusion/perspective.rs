@@ -328,9 +328,16 @@ fn entirely_outside(ring: &[[f64; 2]]) -> bool {
     (0..2).any(|k| ring.iter().all(|p| p[k] < 0.) || ring.iter().all(|p| p[k] > EXTENT))
 }
 
+// Deferred picking visits exactly the same clipped wall panels and roof
+// facets as a draw, without allocating a color or depth buffer.
+pub(super) enum Output<'a> {
+    Frame(&'a mut Target, Option<&'a mut crate::FeatureIndex>),
+    Hits([usize; 4], &'a mut crate::FeatureIndex),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
-    target: &mut Target,
+    output: Output<'_>,
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
@@ -339,16 +346,21 @@ pub(super) fn draw(
     opacity: f32,
     shadows: Option<(&Field, &Grid)>,
 ) {
-    let [x0, y0, x1, y1] = target.clip;
+    let (clip, target, mut index) = match output {
+        Output::Frame(t, i) => (t.clip, Some(t), i),
+        Output::Hits(clip, i) => (clip, None, Some(i)),
+    };
+    let [x0, y0, x1, y1] = clip;
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    if target.depth.is_empty() {
-        target.depth = vec![0.; target.w * target.h];
-    }
-    let clip = target.clip;
-    let colors = if opacity < 1. { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
-    let mut canvas = Canvas { target, colors };
+    let mut canvas = target.map(|target| {
+        if target.depth.is_empty() {
+            target.depth = vec![0.; target.w * target.h];
+        }
+        let colors = if opacity < 1. { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
+        Canvas { target, colors }
+    });
 
     let t = ctx.transform;
     let center = t.pixel_size().map(|v| v as f64 * 0.5);
@@ -426,6 +438,18 @@ pub(super) fn draw(
             });
             let roof = roof.filter(|roof| roof.rise > 1e-4);
             let creases = roof.as_ref().map(Roof::creases).unwrap_or_default();
+            if roof.is_none()
+                && top > near
+                && building.is_area()
+                && let Some(hits) = &mut index
+            {
+                for tri in footprint.triangles.as_chunks::<3>().0 {
+                    hits.building_face(tri.map(|i| {
+                        let [x, y] = top_pts[i as usize];
+                        [x, y, inv_top_clamped]
+                    }));
+                }
+            }
             if let Some(roof) = roof.as_ref().filter(|_| top > near) {
                 let mut facet = |part: &[Point]| {
                     let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64);
@@ -441,6 +465,10 @@ pub(super) fn draw(
                     let first = corner(part[0]);
                     for edge in part[1..].windows(2) {
                         let tri = [first, corner(edge[0]), corner(edge[1])];
+                        if let Some(hits) = &mut index {
+                            hits.building_face(tri.map(|[x, y, z, _]| [x, y, z]));
+                        }
+                        let Some(canvas) = &mut canvas else { continue };
                         let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { continue };
                         let depth = plane(&tri, 2);
                         let range = [inv_bottom, 1. / top];
@@ -463,7 +491,10 @@ pub(super) fn draw(
                 for triangle in footprint.triangles.as_chunks::<3>().0 {
                     roof.facets(triangle.map(|i| screen[i as usize]), &creases, &mut facet);
                 }
-            } else if top > near && building.is_area() {
+            } else if top > near
+                && building.is_area()
+                && let Some(canvas) = &mut canvas
+            {
                 let depth = inv_top_clamped as f32;
                 let flat_shadow = shadows.and_then(|(f, g)| {
                     let params = f.flat_roof_shadow(building.height as f32);
@@ -587,8 +618,6 @@ pub(super) fn draw(
             let least = 0.98 - 0.28 * light.intensity;
             let [low, high] = [0., 1.].map(|v| ((v + building.base as f32) * steep).clamp(least, 1.));
             let h_span = building.height - building.base;
-            let opaque = canvas.colors.is_empty();
-            let no_cull = !canvas.target.cull;
             let mut start = 0;
             for (k, &len) in footprint.ring_lens.iter().enumerate() {
                 let (ring, points) = (&footprint.points[start..start + len], &screen[start..start + len]);
@@ -653,6 +682,12 @@ pub(super) fn draw(
                     };
                     let mut draw_panel_quad = |quad: [Corner; 4], range: [f64; 2]| {
                         for tri in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
+                            if let Some(hits) = &mut index {
+                                hits.building_face(tri.map(|[x, y, z, _]| [x, y, z]));
+                            }
+                            let Some(canvas) = &mut canvas else { continue };
+                            let opaque = canvas.colors.is_empty();
+                            let no_cull = !canvas.target.cull;
                             let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { continue };
                             let (depth, rise) = (plane(&tri, 2), plane(&tri, 3));
                             if plain && let Some(flat_rgb) = flat {
@@ -850,9 +885,12 @@ pub(super) fn draw(
                 }
             }
         }
+        if let Some(hits) = &mut index {
+            hits.finish_feature(&tiles[i], building.feature);
+        }
     });
 
-    let Canvas { target, colors } = canvas;
+    let Some(Canvas { target, colors }) = canvas else { return };
     for (row, y) in colors.chunks_exact(x1 - x0).zip(y0..) {
         let pixels = &mut target.px[y * target.w + x0..][..x1 - x0];
         // The four-pixel groups leave a tail.
