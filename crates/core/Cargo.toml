@@ -19,7 +19,7 @@ font-faces = [
     "dep:harfrust", "dep:skrifa", "dep:swash", "dep:woff2-patched", "dep:brotli-decompressor",
     "dep:unicode-properties", "dep:icu_segmenter",
 ]
-# Dictionary that wraps labels in Thai, Lao, Khmer and Burmese (about 2 MB compressed).
+# Dictionary that wraps labels in Thai, Lao, Khmer and Burmese (about 0.7 MB compressed).
 word-breaks = ["dep:icu_segmenter"]
 
 [dependencies]

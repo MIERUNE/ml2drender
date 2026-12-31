@@ -208,6 +208,20 @@ pub fn joins_previous(c: char) -> bool {
     !c.is_ascii() && (unicode_normalization::char::is_combining_mark(c) || matches!(c, '\u{e33}' | '\u{eb3}'))
 }
 
+/// Whether a line break between `before` and `after` splits a syllable of Thai, Lao, Khmer or Burmese,
+/// as dictionaries do in words they lack.
+pub fn splits_syllable(before: &str, after: &str) -> bool {
+    let mut next = after.chars();
+    let Some(first) = next.next() else { return false };
+    joins_previous(first)
+        // Thai and Lao vowels written after their consonant, and the repetition sign.
+        || matches!(first, '\u{e30}' | '\u{e32}' | '\u{e45}' | '\u{e46}' | '\u{eb0}' | '\u{eb2}' | '\u{ebd}' | '\u{ec6}')
+        // Vowels written before it.
+        || before.ends_with(|c| matches!(c, '\u{e40}'..='\u{e44}' | '\u{ec0}'..='\u{ec4}'))
+        // A silent or final consonant, marked by a killer or stacked on the next one.
+        || next.next().is_some_and(|c| matches!(c, '\u{e4c}' | '\u{ecc}' | '\u{1039}' | '\u{103a}'))
+}
+
 /// `\p{Nd}` (approximated by numeric characters with a decimal value or in digit blocks).
 pub fn is_decimal_digit(c: char) -> bool {
     c.is_ascii_digit()
@@ -342,7 +356,19 @@ pub fn verticalize_punctuation(chars: &[char]) -> Vec<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_supported_script;
+    use super::{is_supported_script, splits_syllable};
+
+    #[test]
+    fn breaks_that_split_syllables() {
+        // The first bar of each is wrong, and the second right.
+        for text in ["เฎ|าะ|ฮา", "จัตุรัสทา|ห์|รีร์", "เ|ยวัด|พระ", "ນເ|ຂົ້າ|ລາດ", "ยวน้|ำตก|นี้", "ဂျမာ|း|ရပ်", "ယ|န်|ထျ", "ម|៉ល|ធី"]
+        {
+            let parts: Vec<&str> = text.split('|').collect();
+            assert!(splits_syllable(parts[0], &parts[1..].concat()), "{text}");
+            assert!(!splits_syllable(&parts[..2].concat(), parts[2]), "{text}");
+        }
+        assert!(!splits_syllable("ก", ""));
+    }
 
     #[test]
     fn supported_script_rejects_complex_shaping_blocks_and_keeps_rtl_and_cjk() {

@@ -16,8 +16,8 @@ Measured on 2026-12-31 with `icu_segmenter` 2.4 in a minimal release module for 
 
 | Method | Added after gzip | Boundaries |
 | --- | ---: | --- |
-| `WordSegmenter::new_dictionary`, used by `word-breaks` | 2.23 MB | Same as `Intl.Segmenter` in the seven names |
-| `LineSegmenter::new_dictionary` | 0.67 MB | Same as `Intl.Segmenter` in the seven names |
+| `WordSegmenter::new_dictionary` | 2.23 MB | Same as `Intl.Segmenter` in the seven names |
+| `LineSegmenter::new_dictionary`, used by `word-breaks` | 0.67 MB | Same as `Intl.Segmenter` in the seven names |
 | `WordSegmenter::new_lstm` | 0.32 MB | Some fall inside words, as in "รามาธิบ\|ดี" |
 | `Intl.Segmenter` from the host | None for data | Reference |
 
@@ -32,7 +32,11 @@ A wider comparison used 13,890 names from vector tiles of public maps, and count
 | Burmese | 1,502 | 301 | 302 |
 | Lao | 940 | 208 | 208 |
 
-The two are about equally close, so the smaller line dictionary loses nothing. In the differences we looked at, ICU4X more often splits inside a syllable when the dictionary lacks a word, as in "ဂျမာ\|း" and "เฎ\|า\|ะ". The core therefore ignores a break before a combining mark or the vowel sign am. Other vowel letters that cannot start a line, such as "า", still can.
+The two are about equally close, so `word-breaks` uses the smaller line dictionary.
+
+Dictionaries also split inside a syllable when they lack a word, as in "ဂျမာ\|း" and "เฎ\|า\|ะ". The core drops such breaks from any source (`splits_syllable`): before a combining mark, before a Thai or Lao vowel written after its consonant, after one written before it, and before a consonant that a mark silences or closes the syllable with. In the same names this drops 2,435 of the 29,576 boundaries of `LineSegmenter` and 699 of the 28,448 of `Intl.Segmenter`, such as "อิน\|างิ". Names that differ between the two fall from 3,315 to 2,961. The rest divide words differently, and we have not judged which is better.
+
+On macOS arm64, `word-breaks` grows the release library of the Node.js addon from 3.07 MB to 3.74 MB after gzip, that of the Python package from 2.76 MB to 3.43 MB, and the static library of the Swift package from 4.43 MB to 5.10 MB. Uncompressed, each grows by 1.1 MB.
 
 ## Direction
 
@@ -60,6 +64,6 @@ A host that instantiates the module directly has to supply `ml2drender.word_star
 
 ## Next checks
 
-1. Switch `word-breaks` to the line dictionary and measure the linked packages. The figures above come from a minimal module.
-2. Reject more breaks that no dictionary should make: before Thai and Lao vowels that follow a consonant, and after those written before one.
+1. Decide whether the published Python, Swift and Node.js packages should enable `word-breaks`.
+2. Extend `splits_syllable` to a silent consonant with a vowel, as in "ธิ์".
 3. Check the dictionaries of `Intl.Segmenter` in Deno and Firefox.
