@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FeatureSet, isIndexedCollection } from '../src/index.ts';
 import { diffFeatures, receiveFeatures, transferFeatures } from '../src/feature-set.ts';
-import { indexedCollections, stringifyCapturedStyle } from '../src/snapshot.ts';
+import { attachSources, detachSources, encodeSources } from '../src/source-transfer.ts';
+import { capture, indexedCollections, stringifyCapturedStyle } from '../src/snapshot.ts';
 
 function receive(next, previous, receiver) {
   const wire = structuredClone(transferFeatures(next, previous));
@@ -397,4 +398,45 @@ test('the data keeps its identity in frameworks that proxy plain objects', () =>
   assert.ok(isIndexedCollection(data));
   // A copy is ordinary GeoJSON, which its owner can edit.
   assert.ok(!isIndexedCollection({ ...data }) && !isIndexedCollection(structuredClone(data)));
+});
+
+test('automatic IDs survive a maximum ID, occupied negatives and undo', () => {
+  const base = FeatureSet.from([point(Number.MAX_SAFE_INTEGER), point(String(Number.MIN_SAFE_INTEGER))]);
+  const a = base.insert(point(undefined));
+  base.insert(point(-1));
+  const b = base.insert(point(undefined));
+  assert.equal(list(a).at(-1).id, Number.MIN_SAFE_INTEGER + 1);
+  assert.equal(list(b).at(-1).id, Number.MIN_SAFE_INTEGER + 2);
+});
+
+test('immutable sources share a captured row array', () => {
+  const features = points(128);
+  const memo = new WeakMap();
+  const a = capture({ features }, undefined, memo);
+  const b = capture({ features }, undefined, memo);
+  assert.equal(a.features, b.features);
+  assert.equal(memo.get(features), a.features);
+});
+
+test('large indexed and ordinary collections use bounded transfers', () => {
+  const sent = new Map(), received = new Map();
+  const submit = (data, batched) => {
+    const input = { style: { sources: { s: { type: 'geojson', data } } } };
+    const { snapshot, detached } = detachSources(input);
+    const wire = encodeSources(sent, snapshot, detached);
+    assert.equal(!!wire.batches, batched);
+    const parts = [...(wire.batches?.get(0) ?? [])];
+    if (batched) assert.ok(parts.length > 1 && parts.every(p => p.length <= 1024));
+    const clone = structuredClone(snapshot);
+    attachSources(received, clone, structuredClone(wire.sources), [], batched ? new Map([[0, structuredClone(parts.flat())]]) : undefined);
+    wire.sent();
+    const result = clone.style.sources.s.data;
+    assert.equal(isIndexedCollection(result), isIndexedCollection(data));
+    assert.equal(result.features.length, data.features.length);
+    assert.deepEqual(plain(result.features[5]), plain(data.features[5]));
+  };
+  const set = FeatureSet.from(points(16384));
+  submit(set.data, true);
+  submit(set.update(point(5, 5)).data, false);
+  submit({ type: 'FeatureCollection', features: points(16384) }, true);
 });

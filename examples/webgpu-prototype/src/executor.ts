@@ -15,7 +15,7 @@ type LabelBuffer = 'instance' | 'record' | 'paint';
 /** What all labels share: the quads of glyphs and icons, and their pixels. */
 type SheetBuffer = 'quads' | 'texels';
 interface Write { mesh: number; buffer: Buffer; offset: number; start: number; length: number }
-interface MeshSizes { mesh: number; vertex: number; index: number; index16?: boolean; class: number; modes?: number[]; shades: number[] }
+interface MeshSizes { mesh: number; vertex: number; index: number; index16?: boolean; class: number; modes?: number[]; packed?: boolean[]; shades: number[] }
 interface Header {
   width: number;
   height: number;
@@ -28,7 +28,7 @@ interface Header {
   /** Larger buffers for the sheet, which keep what the old ones hold. */
   grows: { mesh: number; sheet: Record<SheetBuffer, number> }[];
   /** New shade buffers or class mode changes, whose contents follow in the writes. */
-  resizes: { mesh: number; channel: 0 | 1 | 2; size?: number; classMode?: number; classSize?: number }[];
+  resizes: { mesh: number; channel: 0 | 1 | 2; size?: number; classMode?: number; classSize?: number; packed?: boolean }[];
   writes: Write[];
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of points, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
@@ -85,7 +85,7 @@ interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; 
 /** What repeats. That of a fill or a background has an offset, and that of a line the lengths in repeats.ts. */
 interface Repeat { along: number; offset?: [number, number, number, number]; outlined?: boolean;
   shift?: number; soft?: number; dash?: [number, number, number] | null; gradient?: [number, number, number] | null }
-interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind, GPUBindGroup>>; indexFormat?: GPUIndexFormat; modes?: number[] }
+interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind, GPUBindGroup>>; indexFormat?: GPUIndexFormat; modes?: number[]; packed?: boolean[] }
 
 const PLACE = `
 struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, dash: vec4f, ratio: f32, owner: u32, turn: vec2f,
@@ -108,7 +108,12 @@ const VIEW = `${VIEW_CLASSES}
 @group(1) @binding(1) var<storage, read> colors: array<vec4f>;`;
 const COLOR_VIEW = `${VIEW_CLASSES}
 @group(1) @binding(1) var<storage, read> colors: array<u32>;
-fn color0(slot: u32) -> vec4f { return unpack4x8unorm(colors[pick0(slot)]); }`;
+fn color0(slot: u32) -> vec4f {
+  let i = pick0(slot);
+  if ((view.modes & 64u) != 0u) { return unpack4x8unorm(colors[i]); }
+  let at = 4u * i;
+  return bitcast<vec4f>(vec4u(colors[at], colors[at + 1u], colors[at + 2u], colors[at + 3u]));
+}`;
 
 const FILL = `${COLOR_VIEW}
 struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat) color: vec4f }
@@ -432,12 +437,12 @@ struct View { transform: vec4f, pixel: vec2f, size: vec2f }
 
 // The circles of one tile, in tile units. The view maps them to pixels, so that a pan moves none.
 const POINT = `${DISK}
-${COLOR_VIEW}
+${VIEW}
 /** How far a circle reaches, its soft edge, and where its stroke starts. */
 @group(1) @binding(2) var<storage, read> diskClasses: array<u32>;
 @group(1) @binding(3) var<storage, read> disks: array<vec4f>;
 @group(1) @binding(4) var<storage, read> strokeClasses: array<u32>;
-@group(1) @binding(5) var<storage, read> strokeColors: array<u32>;
+@group(1) @binding(5) var<storage, read> strokeColors: array<vec4f>;
 fn pickDisk(slot: u32) -> u32 {
   let m = (view.modes >> 2u) & 3u;
   if (m == 1u) { return 0u; }
@@ -460,8 +465,8 @@ fn pickStroke(slot: u32) -> u32 {
   let center = turned(p) * view.scale + view.shift;
   let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
   let screen = center + (vec2f(corner) * 2.0 - 1.0) * disk.x;
-  return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(center, disk.xy), color0(slot),
-    unpack4x8unorm(strokeColors[pickStroke(slot)]), disk.z);
+  return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(center, disk.xy), colors[pick0(slot)],
+    strokeColors[pickStroke(slot)], disk.z);
 }
 `;
 
@@ -790,58 +795,69 @@ export class Executor {
   /** Show the newest prepared frame. Frames it overtakes still contribute their uploads. */
   present() {
     this.uploaded = 0;
-    for (const { bytes, hits } of this.#pending) {
-      const [header, payload] = parse(bytes);
-      // A skipped frame can contain the only write to a road's paint buffer.
-      // Keep invalidation until the texture has actually been repainted.
-      const cache = this.#ground;
-      if (cache && (header.writes.some(w => cache.meshes.has(w.mesh))
-          || header.resizes.some(r => cache.meshes.has(r.mesh)))) cache.draws = '';
-      // Drops name resources of earlier frames only. Retire them before
-      // allocating replacements, including when presenting several frames at once.
-      for (const id of header.drops) {
-        for (const buffer of Object.values(this.#meshes.get(id)!.buffers)) buffer.destroy();
-        this.#meshes.delete(id);
-      }
-      for (const id of header.unusedImages) {
-        this.#images.get(id)!.texture.destroy();
-        this.#images.delete(id);
-      }
-      for (const c of header.creates) this.#create(c);
-      for (const { mesh, sheet } of header.grows) this.#grow(this.#meshes.get(mesh)!, sheet);
-      for (const { mesh: id, channel, size, classMode, classSize } of header.resizes) {
-        const mesh = this.#meshes.get(id)!;
-        if (size !== undefined) {
-          mesh.buffers[`shade${channel}`]!.destroy();
-          mesh.buffers[`shade${channel}`] = this.#buffer(size, GPUBufferUsage.STORAGE);
-          mesh.binds = {};
-        }
-        if (classMode !== undefined) {
-          mesh.modes![channel] = classMode;
-          mesh.buffers[`class${channel}`]?.destroy();
-          if (classMode === 0) {
-            mesh.buffers[`class${channel}`] = this.#buffer(classSize!, GPUBufferUsage.STORAGE);
-          } else {
-            delete mesh.buffers[`class${channel}`];
-          }
-          mesh.binds = {};
-        }
-      }
-      for (const w of header.writes) {
-        this.#device.queue.writeBuffer(this.#meshes.get(w.mesh)!.buffers[w.buffer]!, w.offset, payload, w.start, w.length);
-      }
-      for (const { image, start, width, height } of header.images) {
-        const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-        this.#device.queue.writeTexture({ texture }, payload, { offset: start, bytesPerRow: width * 4 }, [width, height]);
-        this.#images.set(image, { texture, view: texture.createView(), binds: new Map() });
-      }
-      this.uploaded += payload.byteLength;
+    this.#drain();
+    this.redraw();
+  }
+
+  #drain() {
+    const pending = this.#pending;
+    this.#pending = [];
+    for (const { bytes, hits } of pending) {
+      const header = this.#upload(bytes);
       this.#shown?.hits?.free();
       this.#shown = { header, hits };
     }
-    this.#pending = [];
-    this.redraw();
+  }
+
+  #upload(bytes: Frame['bytes']): Header {
+    const [header, payload] = parse(bytes);
+    // A skipped frame can contain the only write to a road's paint buffer.
+    // Keep invalidation until the texture has actually been repainted.
+    const cache = this.#ground;
+    if (cache && (header.writes.some(w => cache.meshes.has(w.mesh))
+        || header.resizes.some(r => cache.meshes.has(r.mesh)))) cache.draws = '';
+    // Drops name resources of earlier frames only. Retire them before
+    // allocating replacements, including when presenting several frames at once.
+    for (const id of header.drops) {
+      for (const buffer of Object.values(this.#meshes.get(id)!.buffers)) buffer.destroy();
+      this.#meshes.delete(id);
+    }
+    for (const id of header.unusedImages) {
+      this.#images.get(id)!.texture.destroy();
+      this.#images.delete(id);
+    }
+    for (const c of header.creates) this.#create(c);
+    for (const { mesh, sheet } of header.grows) this.#grow(this.#meshes.get(mesh)!, sheet);
+    for (const { mesh: id, channel, size, classMode, classSize, packed } of header.resizes) {
+      const mesh = this.#meshes.get(id)!;
+      if (size !== undefined) {
+        if (packed !== undefined) mesh.packed![channel] = packed;
+        mesh.buffers[`shade${channel}`]!.destroy();
+        mesh.buffers[`shade${channel}`] = this.#buffer(size, GPUBufferUsage.STORAGE);
+        mesh.binds = {};
+      }
+      if (classMode !== undefined) {
+        mesh.modes![channel] = classMode;
+        mesh.buffers[`class${channel}`]?.destroy();
+        if (classMode === 0) {
+          mesh.buffers[`class${channel}`] = this.#buffer(classSize!, GPUBufferUsage.STORAGE);
+        } else {
+          delete mesh.buffers[`class${channel}`];
+        }
+        mesh.binds = {};
+      }
+    }
+    for (const w of header.writes) {
+      this.#device.queue.writeBuffer(this.#meshes.get(w.mesh)!.buffers[w.buffer]!, w.offset, payload, w.start, w.length);
+    }
+    for (const { image, start, width, height } of header.images) {
+      const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+      this.#device.queue.writeTexture({ texture }, payload, { offset: start, bytesPerRow: width * 4 }, [width, height]);
+      this.#images.set(image, { texture, view: texture.createView(), binds: new Map() });
+    }
+    this.uploaded += payload.byteLength;
+    return header;
   }
 
   /**
@@ -853,13 +869,18 @@ export class Executor {
    * from the CPU.
    */
   change(core: { gpuFrame(): Frame }, edit: () => void) {
-    for (const { hits } of this.#pending) hits?.free();
+    this.uploaded = 0;
+    // Skipped frames can contain writes needed by the next frame.
+    this.#drain();
+    // Keep the released handle until a new frame succeeds. Its at() reports
+    // a failed presentation, while a frame without queries simply returns [].
     this.#shown?.hits?.free();
     try {
       edit();
     } finally {
       this.prepare(core.gpuFrame());
-      this.present();
+      this.#drain();
+      this.redraw();
     }
   }
 
@@ -1255,16 +1276,19 @@ export class Executor {
     return sheet.binds.dash ??= this.#group('dash', 2, [sheet.buffers.texels!]);
   }
 
-  #modes(kind: Kind, { buffers, modes }: Mesh): number {
+  #modes(kind: Kind, { buffers, modes, packed }: Mesh): number {
     if (!modes) return 0;
     const m0 = modes[0] ?? 0;
     const m1 = buffers.shade1 ? (modes[1] ?? 0) : m0;
     const m2 = buffers.shade2 ? (modes[2] ?? 0) : m0;
+    // Bits 0..5 select the classes. Bit 6 describes the first bound shade.
+    const outline = (kind === 'outline' && buffers.shade1) || (kind === 'outlinePattern' && buffers.shade2);
+    const format = packed?.[outline ? 1 : 0] ? 64 : 0;
     switch (kind) {
-      case 'outline': return m1;
-      case 'fillPattern': return m0 | ((buffers.shade2 ? m2 : m1) << 2);
-      case 'outlinePattern': return (buffers.shade2 ? m1 : m0) | ((buffers.shade2 ? m2 : m1) << 2);
-      default: return m0 | (m1 << 2) | (m2 << 4);
+      case 'outline': return format | m1;
+      case 'fillPattern': return format | m0 | ((buffers.shade2 ? m2 : m1) << 2);
+      case 'outlinePattern': return format | (buffers.shade2 ? m1 : m0) | ((buffers.shade2 ? m2 : m1) << 2);
+      default: return format | m0 | (m1 << 2) | (m2 << 4);
     }
   }
 
@@ -1348,7 +1372,7 @@ export class Executor {
       if (modes[i] === 0) buffers[`class${channel}`] = this.#buffer(Math.max(c.class, 4), GPUBufferUsage.STORAGE);
       buffers[`shade${channel}`] = this.#buffer(size, GPUBufferUsage.STORAGE);
     });
-    this.#meshes.set(c.mesh, { buffers, binds: {}, indexFormat: c.index16 ? 'uint16' : 'uint32', modes });
+    this.#meshes.set(c.mesh, { buffers, binds: {}, indexFormat: c.index16 ? 'uint16' : 'uint32', modes, packed: c.packed });
   }
 
   #coverTexture(width: number, height: number) {

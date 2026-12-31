@@ -131,7 +131,7 @@ new Map({ container: 'map', style: glStyle });
 
 ## JavaScript API
 
-`@ml2drender/wasm` (WebAssembly) and `@ml2drender/node` (Node-API) share this API: one TypeScript implementation on two backends, checked to give the same pixels, bytes and errors. This section is an overview. Every type and option is documented in the [API reference](https://kanahiro.github.io/ml2drender/api/).
+`@ml2drender/wasm` (WebAssembly) and `@ml2drender/node` (Node-API) share this API: one TypeScript implementation on two backends, with parity tests for pixels, bytes and errors. For Thai, Lao, Khmer and Burmese, Node’s ICU4X dictionary and the host’s `Intl.Segmenter` may choose different word boundaries and label placements. This section is an overview. Every type and option is documented in the [API reference](https://kanahiro.github.io/ml2drender/api/).
 
 ### MapRenderer.init(style, options?)
 

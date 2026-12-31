@@ -215,11 +215,12 @@ pub fn splits_syllable(before: &str, after: &str) -> bool {
     let Some(first) = next.next() else { return false };
     joins_previous(first)
         // Thai and Lao vowels written after their consonant, and the repetition sign.
-        || matches!(first, '\u{e30}' | '\u{e32}' | '\u{e45}' | '\u{e46}' | '\u{eb0}' | '\u{eb2}' | '\u{ebd}' | '\u{ec6}')
+        || matches!(first, '\u{17d7}' | '\u{e2f}' | '\u{e30}' | '\u{e32}' | '\u{e45}' | '\u{e46}' | '\u{eb0}' | '\u{eb2}' | '\u{ebd}' | '\u{ec6}')
         // Vowels written before it.
-        || before.ends_with(|c| matches!(c, '\u{e40}'..='\u{e44}' | '\u{ec0}'..='\u{ec4}'))
+        || before.ends_with(|c| matches!(c, '\u{17d2}' | '\u{1039}' | '\u{e40}'..='\u{e44}' | '\u{ec0}'..='\u{ec4}'))
         // A silent or final consonant, marked by a killer or stacked on the next one.
-        || next.next().is_some_and(|c| matches!(c, '\u{e4c}' | '\u{ecc}' | '\u{1039}' | '\u{103a}'))
+        || next.take_while(|&c| joins_previous(c)).any(|c|
+            matches!(c, '\u{e4c}' | '\u{ecc}' | '\u{1039}' | '\u{103a}' | '\u{17cd}' | '\u{17d1}'))
 }
 
 /// `\p{Nd}` (approximated by numeric characters with a decimal value or in digit blocks).
@@ -366,6 +367,11 @@ mod tests {
             let parts: Vec<&str> = text.split('|').collect();
             assert!(splits_syllable(parts[0], &parts[1..].concat()), "{text}");
             assert!(!splits_syllable(&parts[..2].concat(), parts[2]), "{text}");
+        }
+        for (a, b) in
+            [("ก", "ดิ์"), ("ກ", "ລິ໌"), ("ក", "ខ៍"), ("ក", "ខ\u{17d1}"), ("ក", "ៗ"), ("ก", "ฯ"), ("ក្", "ខ"), ("က္", "က")]
+        {
+            assert!(splits_syllable(a, b), "{a}|{b}");
         }
         assert!(!splits_syllable("ก", ""));
     }

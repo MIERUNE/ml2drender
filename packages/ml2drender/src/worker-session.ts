@@ -5,7 +5,7 @@ import { projectPoint, unprojectPoint } from './camera.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
 import { capture, sameValue } from './snapshot.ts';
 import {
-  attachSources, detachSources, encodeSources, sameSources, type DetachedSource, type KnownSources, type SentSource,
+  attachSources, detachSources, encodeSources, sameSources, type DetachedSource, type KnownSources, type SentSource, type SourceBatches,
 } from './source-transfer.ts';
 import type { MapOverlay } from './overlays.ts';
 import type {
@@ -529,7 +529,7 @@ export function createWorkerSession(
   // Only the final submit changes the source history on either end. Yield between
   // posts so cloning one large collection doesn't block input for a whole frame.
   function postRows(
-    message: Extract<HostMessage, { type: 'submit' }>, batches: Map<number, unknown[]>, sent: () => void,
+    message: Extract<HostMessage, { type: 'submit' }>, batches: SourceBatches, sent: () => void,
   ) {
     // Schedule ordinary tasks so input and timers can run between chunks.
     const { port1, port2 } = new MessageChannel();
@@ -543,11 +543,10 @@ export function createWorkerSession(
 
     async function transfer() {
       try {
-        const size = 1024;
-        for (const [index, rows] of batches) {
-          for (let i = 0; i < rows.length; i += size) {
+        for (const [index, parts] of batches) {
+          for (const rows of parts) {
             if (disposed) return;
-            post({ type: 'rows', index, rows: rows.slice(i, i + size) });
+            post({ type: 'rows', index, rows });
             await nextTask();
           }
         }

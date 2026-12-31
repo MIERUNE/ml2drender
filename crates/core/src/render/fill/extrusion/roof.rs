@@ -56,7 +56,7 @@ impl Roof {
                 let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
                 let len = dx.hypot(dy);
                 if len > best {
-                    normal = [dy / len, -dx / len];
+                    normal = [-dy / len, dx / len];
                     best = len;
                 }
             }
@@ -78,7 +78,7 @@ impl Roof {
             axis[2] = -(hi + lo) * 0.5;
             *axis = axis.map(|v| v / *width);
         }
-        let rise = height.unwrap_or(half[0].min(half[1]) * meters * 0.5).clamp(0., top - base);
+        let rise = height.unwrap_or(half[0].min(half[1]) * meters * 0.7).clamp(0., top - base);
         let mut cuts = Vec::new();
         let mut cut = |a: f64, b: f64, c: f64| {
             let mut line: Vertex = std::array::from_fn(|i| a * axes[0][i] + b * axes[1][i]);
@@ -347,6 +347,6 @@ mod tests {
         assert!((roof(Some(6.)).vertex([2., 0.])[2] - 4.).abs() < 1e-10);
         assert_eq!(roof(Some(0.)).vertex([2., 0.])[2], 10.);
         assert_eq!(roof(None).vertex([-2., 0.])[2], 10.);
-        assert_eq!(roof(None).vertex([2., 0.])[2], 8.);
+        assert!((roof(None).vertex([2., 0.])[2] - 7.2).abs() < 1e-10);
     }
 }

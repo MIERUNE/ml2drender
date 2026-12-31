@@ -19,7 +19,9 @@ It runs on iOS 15+ and macOS 12+, arm64 only (iOS devices, iOS simulators on App
 
 ## Usage
 
-The API is that of the JavaScript packages ([`@ml2drender/wasm` and `@ml2drender/node`](https://github.com/Kanahiro/ml2drender#javascript-api)) and the [Python package](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), with Swift names: the same calls draw the same pixels.
+The API is that of the JavaScript packages ([`@ml2drender/wasm` and `@ml2drender/node`](https://github.com/Kanahiro/ml2drender#javascript-api)) and the [Python package](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), with Swift names.
+
+Swift, Python and Node use the ICU4X dictionary to wrap Thai, Lao, Khmer and Burmese labels. WebAssembly uses the host’s `Intl.Segmenter` when available. Different dictionaries can change line breaks, label collisions and the resulting pixels.
 
 A `MapRenderer` draws images of a style. It is an actor, and fetches the resources the images need (TileJSON, GeoJSON, sprites, tiles, glyph ranges) concurrently with `URLSession.shared`. You can override fetching with an async `loadResource` closure. Styles, PROJJSON and OGC tile grids are JSON `Data`.
 

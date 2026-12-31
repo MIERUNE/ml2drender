@@ -209,8 +209,8 @@ pub(crate) fn gpu_extrusions<'p>(
             }
             let shape = layout(Layout::FillExtrusionRoofShape);
             let shape = RoofShape::parse(shape.as_str());
-            let direction = has_dir.then(|| num(&layout(Layout::FillExtrusionRoofDirection)));
-            let rise = has_rise.then(|| num(&paint(Paint::FillExtrusionRoofHeight)).max(0.));
+            let direction = has_dir.then(|| layout(Layout::FillExtrusionRoofDirection).as_f64()).flatten();
+            let rise = has_rise.then(|| paint(Paint::FillExtrusionRoofHeight).as_f64()).flatten().map(|v| v.max(0.));
             if shape == RoofShape::Flat && rounding.is_some() {
                 rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
             }

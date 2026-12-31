@@ -1916,7 +1916,9 @@ impl Renderer {
         if defer_eviction {
             self.preview = false;
             self.glyph_preview = false;
-            self.evict(oldest.min(self.clock));
+            if result.is_some() {
+                self.evict(oldest.min(self.clock));
+            }
         }
         if result.is_none() {
             (self.fades, self.raster_fades) = history.expect("only cancellable draws stop early");

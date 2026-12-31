@@ -22,7 +22,7 @@ pub(crate) struct SourceSnapshot {
     pub(crate) promote_id: Option<PromoteId>,
     /// Loaded canonical tiles covering the frame, deduplicated by data tile:
     /// `(data_id, overscaled_z, layers)`.
-    pub(crate) tiles: Vec<(TileId, u8, Arc<Vec<mvt::Layer>>)>,
+    pub(crate) tiles: Vec<(TileId, u8, Arc<mvt::CachedLayers>)>,
     pub(crate) cluster: Option<Arc<ClusterIndex>>,
 }
 

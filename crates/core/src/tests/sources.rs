@@ -200,7 +200,7 @@ fn overzoom_keeps_shared_layers_and_exports() {
         src.tiled_mut()
             .unwrap()
             .tiles
-            .insert(TileId { z: 1, x: 0, y: 0 }, Some(TileData::Vector(std::sync::Arc::new(data.into()))));
+            .insert(TileId { z: 1, x: 0, y: 0 }, Some(TileData::Vector(std::sync::Arc::new(Vec::from(data).into()))));
         let slice = r
             .tile_layers(&r.sources["s"])
             .into_iter()
@@ -213,7 +213,10 @@ fn overzoom_keeps_shared_layers_and_exports() {
         assert_eq!(initialized(), 0);
         assert!(slice.named("missing").is_none());
         assert_eq!(initialized(), 0);
+        let before = slice.bytes();
+        assert_eq!(initialized(), 0, "weighing a slice must not decode it");
         let roads = slice.named("roads").unwrap();
+        assert!(slice.bytes() > before);
         assert!(std::ptr::eq(roads, slice.named("roads").unwrap()));
         assert_eq!(initialized(), 1);
         let names = slice.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
@@ -252,7 +255,7 @@ fn overzoom_slices_are_shared_but_sources_and_children_are_distinct() {
             .tiled_mut()
             .unwrap()
             .tiles
-            .insert(parent, Some(TileData::Vector(std::sync::Arc::new(vec![layer]))));
+            .insert(parent, Some(TileData::Vector(std::sync::Arc::new(vec![layer].into()))));
     }
     let layers = |id: &str, tile: TileId| {
         renderer
@@ -485,6 +488,22 @@ fn tile_ratio_routes_late_responses_to_the_requested_density() {
     fixed.provide("/t", Some(&[]));
     fixed.set_view(View { pixel_ratio: 2., ..view });
     assert!(fixed.needs().is_empty());
+}
+
+#[test]
+fn geojson_points_without_meshes_count_toward_eviction() {
+    let style = serde_json::json!({
+        "version": 8, "sources": {"g": {"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+        "layers": [{"id":"dots","source":"g","type":"circle"}]
+    });
+    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+    r.render().unwrap();
+    let src = r.sources.get_mut("g").unwrap();
+    let bytes = src.cached_bytes();
+    assert!(bytes >= size_of::<mvt::Feature>());
+    let id = TileId { z: 0, x: 0, y: 0 };
+    assert_eq!(src.evict_entry(source::EvictEntry::GeoJson(id)), bytes);
+    assert_eq!(src.cached_bytes(), 0);
 }
 
 #[test]

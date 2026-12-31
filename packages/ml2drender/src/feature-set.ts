@@ -34,7 +34,7 @@ type Index = (Shard | undefined)[];
 type Fields = Readonly<Record<string, unknown>>;
 type Key = string | readonly string[];
 // Shared by every value derived from one collection.
-type Lineage = { next: number; readonly key?: Key };
+type Lineage = { next: number; negativeNext?: number; readonly key?: Key };
 const MAX_ROWS = 256;
 const SHARD_BITS = 13;
 const SHARDS = 1 << SHARD_BITS;
@@ -111,12 +111,16 @@ function own(input: Input, name?: Key, base?: IndexedFeature, verifyId = false):
 }
 
 function reserve(counter: Lineage, id: Id) {
-  if (typeof id === 'number' && id >= counter.next) counter.next = id + 1;
+  // An explicit negative ID must not rewind the shared automatic sequence.
+  if (typeof id !== 'number' || id < counter.next || counter.negativeNext !== undefined) return;
+  if (id === Number.MAX_SAFE_INTEGER) counter.negativeNext = Number.MIN_SAFE_INTEGER;
+  else counter.next = id + 1;
 }
 
 // Keep the wire format and renderer edits out of the public class.
 export let diffFeatures: (next: FeatureSet, before: FeatureSet) => Change;
-export let transferFeatures: (next: FeatureSet, before?: FeatureSet) => FeatureTransfer;
+type BatchSink = (batches: Iterable<unknown[]>) => void;
+export let transferFeatures: (next: FeatureSet, before?: FeatureSet, send?: BatchSink) => FeatureTransfer;
 export let receiveFeatures: (wire: FeatureTransfer, before?: FeatureSet) => Collection;
 export let receivedJson: (set: FeatureSet) => string | undefined;
 
@@ -129,7 +133,7 @@ export let receivedJson: (set: FeatureSet) => string | undefined;
 export class FeatureSet {
   static {
     diffFeatures = (next, before) => next.#diff(before);
-    transferFeatures = (next, before) => next.#transfer(before);
+    transferFeatures = (next, before, send) => next.#transfer(before, send);
     receiveFeatures = FeatureSet.#receive;
     receivedJson = set => set.#receivedJson();
   }
@@ -289,15 +293,25 @@ export class FeatureSet {
     const [i, j] = before === undefined
       ? [Math.max(0, this.#chunks.length - 1), this.#chunks.at(-1)?.rows.length ?? 0]
       : this.#locate(key(before));
-    const { key: name, next } = this.#counter;
+    const { key: name, next, negativeNext } = this.#counter;
+    let automatic = false;
     if (name === undefined) {
       input = { ...input };
-      if (input.id === undefined) input.id = next;
+      if (input.id === undefined) {
+        automatic = true;
+        let candidate = negativeNext ?? next;
+        if (negativeNext !== undefined) {
+          while (candidate < 0 && this.#index[shard(candidate)]?.has(candidate)) ++candidate;
+          if (candidate >= 0) throw new RangeError('Automatic feature IDs exhausted');
+        }
+        input.id = candidate;
+      }
     }
     const row = own(input, name);
     const id = key(row.id);
     if (this.#index[shard(id)]?.has(id)) throw new Error('Duplicate ID ' + id);
-    reserve(this.#counter, id);
+    if (automatic && negativeNext !== undefined && typeof id === 'number') this.#counter.negativeNext = id + 1;
+    else reserve(this.#counter, id);
     const chunks = this.#chunks.slice();
     const tag = chunks[i]?.key ?? Symbol();
     const rows = chunks[i]?.rows.slice() ?? [];
@@ -337,11 +351,19 @@ export class FeatureSet {
   // Both ends track the last successfully posted value, independently of
   // style validation. Send positions within chunks, so only the editor needs
   // an ID index. A split or deletion can also change the chunk directory.
-  #transfer(before?: FeatureSet): FeatureTransfer {
+  // Serialize at most four blocks (1024 features) per message task.
+  *#blocks(): Generator<string[]> {
+    for (let i = 0; i < this.#chunks.length; i += 4) {
+      yield this.#chunks.slice(i, i + 4).map(chunk => chunk.json ?? JSON.stringify(chunk.rows));
+    }
+  }
+
+  #transfer(before?: FeatureSet, send?: BatchSink): FeatureTransfer {
     const layout = !before || this.#positions === before.#positions ? undefined
       : this.#chunks.map(chunk => before.#positions.get(chunk.key) ?? -1);
     if (!before || layout?.every(i => i < 0)) {
-      const chunks = this.#chunks.map(chunk => chunk.json ?? JSON.stringify(chunk.rows));
+      if (send) send(this.#blocks());
+      const chunks = send ? [] : this.#chunks.map(chunk => chunk.json ?? JSON.stringify(chunk.rows));
       return { kind: 'replace', chunks, size: this.size };
     }
     const edits: ChunkEdit[] = [];
@@ -349,6 +371,12 @@ export class FeatureSet {
       const old = before.#chunks[layout?.[i] ?? i];
       const chunk = this.#chunks[i];
       if (old !== chunk) edits.push({ at: i, rows: diffRows(old?.rows ?? [], chunk.rows) });
+    }
+    if (send && edits.reduce((sum, e) => sum + e.rows.added.length, 0) >= 16384) {
+      send((function* () {
+        for (let i = 0; i < edits.length; i += 4) yield edits.slice(i, i + 4);
+      })());
+      return { kind: 'patch', edits: [], layout, size: this.size };
     }
     return { kind: 'patch', edits, layout, size: this.size };
   }

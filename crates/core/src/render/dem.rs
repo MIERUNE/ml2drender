@@ -941,22 +941,9 @@ mod simd {
             // Find the largest 4-pixel-aligned strictly interior sub-range `[int_lo, int_hi)`
             // where every lane satisfies `0 <= floor(tx - 0.5) < lvl.w - 1`.
             let vec_end = x1.min(t.px.len().saturating_sub(row_base));
-            let full_end = x0 + ((vec_end.saturating_sub(x0)) & !3);
-            let (int_lo, int_hi) = if gx_tx_s > 0.0 && full_end > x0 {
-                let min_x = ((0.501 - row_tx_s) / gx_tx_s + plane.p0x - 0.5).ceil().max(x0 as f64);
-                let max_x = (((lvl.w as f64 - 0.501) - row_tx_s) / gx_tx_s + plane.p0x - 3.5).floor();
-                let lo = x0 + ((min_x as usize).saturating_sub(x0).div_ceil(4)) * 4;
-                let hi = if max_x >= lo as f64 {
-                    let raw = (max_x as usize + 1).min(full_end);
-                    lo + ((raw.saturating_sub(lo)) & !3)
-                } else {
-                    lo
-                };
-                (lo.min(full_end), hi.min(full_end))
-            } else {
-                (x0, x0)
-            };
-
+            let (first, end) =
+                x4::interior_block_range(row_tx_s, gx_tx_s, plane.p0x, x0, vec_end.saturating_sub(x0) / 4, 1.0, lvl.w);
+            let (int_lo, int_hi) = (x0 + first * 4, x0 + end * 4);
             let mut x = x0;
             let step_general = |t: &mut Target, x: &mut usize, tx_lo: &mut v128, tx_hi: &mut v128, limit: usize| {
                 while *x < limit && row_base + *x + 4 <= t.px.len() {
@@ -996,8 +983,7 @@ mod simd {
                     while x < int_hi {
                         let tx =
                             u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(tx_lo), f32x4_demote_f64x2_zero(tx_hi));
-                        // SAFETY: `int_lo..int_hi` guarantees `0 <= floor(tx - 0.5) < lvl.w - 1`.
-                        let px = unsafe { x4::sample_const_row_interior_raw::<2>(row0, row1, tx, fy, gy, k) };
+                        let px = x4::sample_const_row_raw::<2>(row0, row1, wmax, tx, fy, gy, k);
                         let r0 = f32x4_sub(px[0], self.mid255);
                         let r1 = f32x4_sub(px[1], self.mid255);
                         let r2 = f32x4_add(f32x4_mul(r0, r0), f32x4_mul(r1, r1));
@@ -1024,8 +1010,7 @@ mod simd {
                                 f32x4_demote_f64x2_zero(tx_lo),
                                 f32x4_demote_f64x2_zero(tx_hi),
                             );
-                            // SAFETY: `int_lo..int_hi` guarantees `0 <= floor(tx - 0.5) < lvl.w - 1`.
-                            let px = unsafe { x4::sample_const_row_interior_raw::<2>(row0, row1, tx, fy, gy, k) };
+                            let px = x4::sample_const_row_raw::<2>(row0, row1, wmax, tx, fy, gy, k);
                             let r0 = f32x4_sub(px[0], self.mid255);
                             let r1 = f32x4_sub(px[1], self.mid255);
                             let r2 = f32x4_add(f32x4_mul(r0, r0), f32x4_mul(r1, r1));
@@ -1053,8 +1038,7 @@ mod simd {
                                 f32x4_demote_f64x2_zero(tx_lo),
                                 f32x4_demote_f64x2_zero(tx_hi),
                             );
-                            // SAFETY: `int_lo..int_hi` guarantees `0 <= floor(tx - 0.5) < lvl.w - 1`.
-                            let px = unsafe { x4::sample_const_row_interior_raw::<2>(row0, row1, tx, fy, gy, k) };
+                            let px = x4::sample_const_row_raw::<2>(row0, row1, wmax, tx, fy, gy, k);
                             if !self.skip_flat
                                 || !u32x4_all_true(v128_and(f32x4_eq(px[0], self.mid255), f32x4_eq(px[1], self.mid255)))
                             {
@@ -1099,9 +1083,14 @@ mod simd {
             k: &x4::K,
         ) -> [v128; 4] {
             let (lvl, filter) = tex.level(self.filter, self.filter, 0.0);
-            let px = x4::sample_pixels_raw::<2>((&lvl.px, lvl.w, lvl.h, filter), tp0, tp1, k);
-            let scale = f32x4_mul(inv_scale, self.inv255);
-            let mut d = [px[0], px[1]].map(|p| f32x4_mul(f32x4_sub(p, self.mid255), scale));
+            let mut d = if self.method == 4 {
+                x4::sample_slopes(lvl, filter, tp0, tp1, k)
+                    .map(|p| f32x4_mul(f32x4_sub(p, f32x4_splat(128.0 / 255.0)), inv_scale))
+            } else {
+                let px = x4::sample_pixels_raw::<2>((&lvl.px, lvl.w, lvl.h, filter), tp0, tp1, k);
+                let scale = f32x4_mul(inv_scale, self.inv255);
+                px.map(|p| f32x4_mul(f32x4_sub(p, self.mid255), scale))
+            };
             if let Some((cos_t, sin_t)) = rot {
                 let (gx, gy) = (d[0], d[1]);
                 d = [
@@ -1541,22 +1530,9 @@ impl ColorRamp {
         let row_base = y * t.w;
         let mut row_last = 0usize;
         let vec_end = x1.min(t.px.len().saturating_sub(row_base));
-        let full_end = x0 + ((vec_end.saturating_sub(x0)) & !3);
-        let (int_lo, int_hi) = if gx_tx_s > 0.0 && full_end > x0 {
-            let min_x = ((0.501 - row_tx_s) / gx_tx_s + plane.p0x - 0.5).ceil().max(x0 as f64);
-            let max_x = (((dem.stride as f64 - 0.501) - row_tx_s) / gx_tx_s + plane.p0x - 3.5).floor();
-            let lo = x0 + ((min_x as usize).saturating_sub(x0).div_ceil(4)) * 4;
-            let hi = if max_x >= lo as f64 {
-                let raw = (max_x as usize + 1).min(full_end);
-                lo + ((raw.saturating_sub(lo)) & !3)
-            } else {
-                lo
-            };
-            (lo.min(full_end), hi.min(full_end))
-        } else {
-            (x0, x0)
-        };
-
+        let (first, end) =
+            x4::interior_block_range(row_tx_s, gx_tx_s, plane.p0x, x0, vec_end.saturating_sub(x0) / 4, 1.0, dem.stride);
+        let (int_lo, int_hi) = (x0 + first * 4, x0 + end * 4);
         let mut x = x0;
         let step_general =
             |t: &mut Target, x: &mut usize, tx_lo: &mut v128, tx_hi: &mut v128, row_last: &mut usize, limit: usize| {
@@ -1600,8 +1576,7 @@ impl ColorRamp {
                 while x < int_hi {
                     let tx =
                         u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(tx_lo), f32x4_demote_f64x2_zero(tx_hi));
-                    // SAFETY: `int_lo..int_hi` guarantees `0 <= floor(tx - 0.5) < dem.stride - 1`.
-                    let el = unsafe { x4::sample_const_row_f32_interior(row0_el, row1_el, tx, fy, gy, k) };
+                    let Some(el) = x4::sample_const_row_f32_interior(row0_el, row1_el, tx, fy, gy, k) else { break };
                     self.store_opaque_el4(t, row_base + x, el, &mut row_last, bias, k);
                     tx_lo = f64x2_add(tx_lo, tx_step4);
                     tx_hi = f64x2_add(tx_hi, tx_step4);
@@ -1614,8 +1589,9 @@ impl ColorRamp {
                     if v128_any_true(keep) {
                         let tx =
                             u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(tx_lo), f32x4_demote_f64x2_zero(tx_hi));
-                        // SAFETY: `int_lo..int_hi` guarantees `0 <= floor(tx - 0.5) < dem.stride - 1`.
-                        let el = unsafe { x4::sample_const_row_f32_interior(row0_el, row1_el, tx, fy, gy, k) };
+                        let Some(el) = x4::sample_const_row_f32_interior(row0_el, row1_el, tx, fy, gy, k) else {
+                            break;
+                        };
                         if all_opaque && u32x4_all_true(keep) {
                             self.store_opaque_el4(t, i, el, &mut row_last, bias, k);
                         } else {
@@ -2369,6 +2345,22 @@ mod tests {
             let r = crate::Renderer::new(&style.to_string(), crate::View::tile(0, 0, 0, 256)).unwrap();
             let params = HillshadeParams::new(&r.style.layers[0], &r.ctx()).unwrap();
             let s4 = simd::Standard::new(&params, None, 1.0, 1.0);
+            if method == "basic" {
+                let tex = Texture::from_premultiplied(
+                    2,
+                    2,
+                    vec![[128, 128, 0, 255], [129, 128, 0, 255], [127, 129, 0, 255], [128, 127, 0, 255]],
+                    false,
+                );
+                let k = crate::render::x4::K::new();
+                for u in [0.251, 0.36, 0.475, 0.632] {
+                    let v = 0.433;
+                    let p = tex.sample(u, v, params.filter, params.filter, 0.);
+                    let expected = params.shade([p[0], p[1]].map(|c| (c - 128. / 255.) * 9.5));
+                    let got = s4.shade_direct(&tex, f32x4_splat(u), f32x4_splat(v), f32x4_splat(9.5), None, &k);
+                    assert_eq!(got.map(f32x4_extract_lane::<0>), expected);
+                }
+            }
             for chunk in slopes.as_chunks::<4>().0 {
                 let d = [
                     f32x4(chunk[0][0], chunk[1][0], chunk[2][0], chunk[3][0]),

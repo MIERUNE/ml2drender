@@ -697,7 +697,7 @@ pub fn sample_pixels_raw<const C: usize>(
 fn gather_clamped_row(row0: &[[u8; 4]], row1: &[[u8; 4]], xi: v128, wmax: v128, k: &K) -> [v128; 4] {
     let cl = |i: v128| i32x4_max(i32x4_min(i, wmax), k.zero);
     let cxi = cl(xi);
-    let cxj = cl(i32x4_add(xi, k.one_i));
+    let cxj = cl(i32x4_add(i32x4_min(xi, wmax), k.one_i));
     let gather = |row: &[[u8; 4]], idx: v128| {
         let at = |i: u32| u32::from_ne_bytes(row[i as usize]);
         u32x4(
@@ -762,6 +762,58 @@ pub fn sample_const_row_raw<const C: usize>(
     })
 }
 
+/// Compute the subrange `start..end` of 4-pixel blocks within `0..n_blocks` where every pixel
+/// evaluates strictly inside `[1.0, dim - 2]` in texel space (guaranteeing `0 <= floor(t - 0.5) < dim - 1`
+/// even after `f64` incremental stepping across up to 16,384 blocks).
+#[inline]
+pub(super) fn interior_block_range(
+    row: f64,
+    gx: f64,
+    p0x: f64,
+    x0: usize,
+    n_blocks: usize,
+    scale: f64,
+    dim: usize,
+) -> (usize, usize) {
+    if dim < 4 || n_blocks == 0 || n_blocks > 16_384 || !row.is_finite() || !gx.is_finite() {
+        return (0, 0);
+    }
+    let lo_b = 1.0_f64;
+    let hi_b = (dim - 2) as f64;
+    let eval = |x: usize| (row + gx * (x as f64 + 0.5 - p0x)) * scale;
+    let v_first = eval(x0);
+    let v_last = eval(x0 + n_blocks * 4 - 1);
+    if !v_first.is_finite() || !v_last.is_finite() {
+        return (0, 0);
+    }
+    if v_first >= lo_b && v_first <= hi_b && v_last >= lo_b && v_last <= hi_b {
+        return (0, n_blocks);
+    }
+    let slope = gx * scale;
+    if slope == 0.0 {
+        return (0, 0);
+    }
+    let t_a = (lo_b - v_first) / slope;
+    let t_b = (hi_b - v_first) / slope;
+    let (t_min, t_max) = if t_a <= t_b { (t_a, t_b) } else { (t_b, t_a) };
+    if !t_min.is_finite() || !t_max.is_finite() || t_max < 3.0 {
+        return (0, 0);
+    }
+    let mut b0 = (t_min.clamp(0.0, (4 * n_blocks) as f64).ceil() as usize).div_ceil(4);
+    let mut b1 = (((t_max - 3.0).min((4 * n_blocks) as f64).floor() as usize) / 4 + 1).min(n_blocks);
+    let ok = |x: usize| {
+        let v = eval(x);
+        v.is_finite() && v >= lo_b && v <= hi_b
+    };
+    while b0 < b1 && (!ok(x0 + b0 * 4) || !ok(x0 + b0 * 4 + 3)) {
+        b0 += 1;
+    }
+    while b0 < b1 && (!ok(x0 + (b1 - 1) * 4) || !ok(x0 + (b1 - 1) * 4 + 3)) {
+        b1 -= 1;
+    }
+    if b0 < b1 { (b0, b1) } else { (0, 0) }
+}
+
 /// Bilinearly sample the first `C` channels (`0..=255.0` float scale) from two pre-resolved
 /// scanline rows `row0` and `row1` where every lane of `tx` is guaranteed strictly interior
 /// (`0 <= floor(tx - 0.5) < row0.len() - 1`).
@@ -811,25 +863,25 @@ pub(crate) unsafe fn sample_const_row_interior_raw<const C: usize>(
     })
 }
 
-/// Bilinearly sample a single `f32` channel from two pre-resolved scanline rows `row0` and `row1`
-/// where every lane of `tx` is guaranteed strictly interior (`0 <= floor(tx - 0.5) < row0.len() - 1`).
-///
-/// # Safety
-/// Every lane of `floor(tx - 0.5)` must lie in `0..row0.len() - 1`, and `row1.len() == row0.len()`.
+/// Guard the actual indices too. Rounding while stepping a row may shift a lane.
 #[inline(always)]
-pub(crate) unsafe fn sample_const_row_f32_interior(
+pub(crate) fn sample_const_row_f32_interior(
     row0: &[f32],
     row1: &[f32],
     tx: v128,
     fy: v128,
     gy: v128,
     k: &K,
-) -> v128 {
+) -> Option<v128> {
     let x = f32x4_sub(tx, k.half);
     let x0 = f32x4_floor(x);
     let fx = f32x4_sub(x, x0);
     let xi = i32x4_trunc_sat_f32x4(x0);
-    debug_assert!(u32x4_all_true(u32x4_lt(xi, i32x4_splat(row0.len() as i32 - 1))));
+    let last = row0.len().min(row1.len()).saturating_sub(1);
+    if !u32x4_all_true(u32x4_lt(xi, u32x4_splat(last as u32))) {
+        return None;
+    }
+    // SAFETY: every index and its successor fit in both rows.
     let ptr0 = row0.as_ptr() as *const u8;
     let ptr1 = row1.as_ptr() as *const u8;
     let pair64 = |base: *const u8, idx: u32| unsafe { (base.add(idx as usize * 4) as *const u64).read_unaligned() };
@@ -850,7 +902,7 @@ pub(crate) unsafe fn sample_const_row_f32_interior(
     let gx = f32x4_sub(k.one, fx);
     let top = f32x4_add(f32x4_mul(t00, gx), f32x4_mul(t10, fx));
     let bottom = f32x4_add(f32x4_mul(t01, gx), f32x4_mul(t11, fx));
-    f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
+    Some(f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy)))
 }
 
 #[cold]
