@@ -140,6 +140,7 @@ impl Builder {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(super) fn add_half_vertex(&mut self, p: P, ex: f64, ey: f64, ox: f64, oy: f64, round: bool, up: bool) {
         // GL JS stores the progress of a `lineMetrics` line as a fraction of the largest distance,
         // so its dashes and patterns stretch with the line. Measure in tile units like other lines.
