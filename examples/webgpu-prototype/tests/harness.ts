@@ -434,6 +434,52 @@ const tests = {
     return probes;
   },
 
+  async sceneSamples() {
+    const polygon = (id: number, xy: number[][]) => ({ type: 'Feature', id, properties: {}, geometry: {
+      type: 'Polygon', coordinates: [[...xy, xy[0]!].map(([x, y]) => toLngLat(x!, y!))],
+    } });
+    const data = { type: 'FeatureCollection', features: [
+      polygon(1, [[78, 108], [412, 177], [153, 412]]),
+      polygon(2, [[15, 15], [497, 15], [497, 497], [15, 497]]),
+    ] };
+    const layer = (id: string, height: number, color: string) => ({
+      type: 'fill-extrusion', id, source: 's', filter: ['==', ['id'], 1],
+      paint: { 'fill-extrusion-height': height, 'fill-extrusion-color': color, 'fill-extrusion-opacity': 0.5 },
+    });
+    const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson', data } }, layers: [
+      { id: 'sky', type: 'background', paint: { 'background-color': '#000' } },
+      { id: 'land', type: 'fill', source: 's', filter: ['==', ['id'], 2], paint: { 'fill-color': '#fff' } },
+      layer('high', 100, '#f00'), layer('low', 40, '#00f'),
+    ] }, view());
+    const e = await gpu();
+    const out = [];
+    for (const [pitch, ratio] of [[0, 1], [36, 1], [36, 2], [0, 1]] as const) {
+      e.change(core, () => core.setView({ ...view(), pitch, pixelRatio: ratio }));
+      const states = [];
+      for (const samples of [1, 4, 1] as const) {
+        e.setSceneSamples(samples);
+        e.redraw();
+        const pixels = await e.pixels();
+        const w = 512 * ratio;
+        const center = 4 * (w * 216 + 203) * ratio;
+        let partial = 0, hash = 0;
+        for (let y = 100 * ratio; y < 360 * ratio; y++) {
+          for (let x = 80 * ratio; x < 395 * ratio; x++) {
+            const i = 4 * (w * y + x);
+            const g = pixels[i + 1]!;
+            if (g > 135 && g < 250 && pixels[i]! > 245) partial++;
+            hash = Math.imul(hash ^ g, 16777619);
+          }
+        }
+        states.push({ partial, hash, ground: e.groundPasses, hits: e.hits(203, 216), color: [...pixels.slice(center, center + 4)] });
+      }
+      out.push({ pitch, ratio, states });
+    }
+    e.destroy();
+    core.free();
+    return out;
+  },
+
   async buildings() {
     const rect = (l: number, t: number, r: number, b: number) =>
       [toLngLat(l,t), toLngLat(r,t), toLngLat(r,b), toLngLat(l,b), toLngLat(l,t)];

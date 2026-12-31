@@ -131,7 +131,9 @@ function landscape(relief: number) {
   return { bounds: [west, south, east, north] as [number, number, number, number], columns: size, rows: size, elevations };
 }
 try {
-  const camera = () => ({ ...view(), zoom: 16.6, pitch: pitch.valueAsNumber, pixelRatio: 2 });
+  const samples = document.querySelector<HTMLSelectElement>('#samples')!;
+  const ratio = document.querySelector<HTMLSelectElement>('#ratio')!;
+  const camera = () => ({ ...view(), zoom: 16.6, pitch: pitch.valueAsNumber, pixelRatio: Number(ratio.value) });
   const core = new Core(await loadCore('ml2drender_wasm.wasm'), style, camera());
   const gpu = await Executor.create(canvas);
   let lastHill = -1, lastPitch = pitch.valueAsNumber;
@@ -173,6 +175,14 @@ try {
     document.querySelector('#opacityValue')!.textContent = opacity.value + '%';
     pick();
   }
+  samples.onchange = () => {
+    gpu.setSceneSamples(samples.value === '4' ? 4 : 1);
+    gpu.redraw();
+  };
+  ratio.onchange = () => {
+    gpu.change(core, () => core.setView(camera()));
+    pick();
+  };
   canvas.onpointermove = e => {
     pointer = [e.offsetX * 512 / canvas.clientWidth, e.offsetY * 512 / canvas.clientHeight];
     pick();

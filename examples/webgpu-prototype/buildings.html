@@ -41,6 +41,12 @@
       </select>
     </label>
     <div class="controls">
+    <label>3D antialiasing
+      <select id="samples"><option value="1">Off (1×)</option><option value="4">4× MSAA</option></select>
+    </label>
+    <label>Pixel ratio
+      <select id="ratio"><option value="1">1× (512 px)</option><option value="2" selected>2× (1024 px)</option></select>
+    </label>
     <label>Roof rise <output id="riseValue" for="rise"></output>
       <input id="rise" type="range" min="0" max="24" value="9">
     </label>

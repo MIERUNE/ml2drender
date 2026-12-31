@@ -1,4 +1,5 @@
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
+import { SceneMSAA } from './msaa.ts';
 import { GroundEffects } from './ground-effects.ts';
 import type { Frame, Hits } from './core.ts';
 
@@ -366,8 +367,17 @@ export class Executor {
   readonly #dashes = new Map<number, { buffer: GPUBuffer; bind: GPUBindGroup }>();
   #stencil?: GPUTexture;
   #depth?: GPUTexture;
-  readonly #drapePipeline: () => GPURenderPipeline;
-  #drape?: GPURenderPipeline;
+  #samples: 1 | 4 = 1;
+  #msaa?: SceneMSAA;
+  readonly #drapePipeline: (samples: 1 | 4) => GPURenderPipeline;
+  readonly #drape: Partial<Record<1 | 4, GPURenderPipeline>> = {};
+
+  /** Change coverage sampling for terrain and buildings on the next draw. */
+  setSceneSamples(samples: 1 | 4) {
+    if (samples !== 1 && samples !== 4) throw new RangeError('Scene samples must be 1 or 4');
+    this.#samples = samples;
+  }
+
   #ground?: {
     texture: GPUTexture; view: GPUTextureView; bind: GPUBindGroup;
     draws: string; meshes: Set<number>;
@@ -382,8 +392,8 @@ export class Executor {
     if (!(mix >= 0 && mix <= 1)) throw new RangeError('Ground lighting must be between 0 and 1');
     this.#groundLighting = mix;
   }
-  readonly #buildingPipelines: () => GPURenderPipeline[];
-  #building?: GPURenderPipeline[];
+  readonly #buildingPipelines: (samples: 1 | 4) => GPURenderPipeline[];
+  readonly #building: Partial<Record<1 | 4, GPURenderPipeline[]>> = {};
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
   /** Prepared but not presented. The buffers still hold what is on screen. */
   #pending: Frame[] = [];
@@ -401,7 +411,7 @@ export class Executor {
       entries: buffers.map((buffer, binding) => ({ binding, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer })),
     });
     const view = layout({ type: 'uniform', hasDynamicOffset: true });
-    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, depthOnly = false) => {
+    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, depthOnly = false, count = 1) => {
       const module = device.createShaderModule({ code });
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
@@ -423,6 +433,7 @@ export class Executor {
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
           }] : [],
         },
+        multisample: { count },
         depthStencil: code === BUILDING || code === DRAPE ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: depthOnly,
           depthCompare: depthOnly ? 'less-equal' : 'equal', stencilFront: stencil, stencilBack: stencil,
@@ -443,10 +454,10 @@ export class Executor {
     // First find the nearest surface, then blend it once even for coincident
     // triangles. Keep the depth/stencil target out of ordinary 2D frames.
     const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['uint32', 12]];
-    this.#drapePipeline = () => pipeline(DRAPE, 0, formats, { compare: 'equal', passOp: 'increment-clamp' });
-    this.#buildingPipelines = () => {
-      return [pipeline(BUILDING, 0, formats, {}, true),
-        pipeline(BUILDING, 0, formats, { compare: 'equal', passOp: 'increment-clamp' })];
+    this.#drapePipeline = count => pipeline(DRAPE, 0, formats, { compare: 'equal', passOp: 'increment-clamp' }, false, count);
+    this.#buildingPipelines = count => {
+      return [pipeline(BUILDING, 0, formats, {}, true, count),
+        pipeline(BUILDING, 0, formats, { compare: 'equal', passOp: 'increment-clamp' }, false, count)];
     };
     this.#pipelines = {
       background: pipeline(BACKGROUND, 0, [], {}),
@@ -569,9 +580,13 @@ export class Executor {
       colorAttachments: [{ view: target, clearValue: { r, g, b, a }, loadOp, storeOp: 'store' }],
       depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
-    if (this.#depth && (this.#depth.width !== width || this.#depth.height !== height || !draws.some(d => d.kind === 'extrusion' || d.kind === 'terrain'))) {
+    const samples = this.#samples;
+    if (this.#depth && (this.#depth.width !== width || this.#depth.height !== height ||
+        this.#depth.sampleCount !== samples || !draws.some(d => d.kind === 'extrusion' || d.kind === 'terrain'))) {
       this.#depth.destroy();
       this.#depth = undefined;
+      this.#msaa?.color.destroy();
+      this.#msaa = undefined;
     }
     const effectIndex = draws.findIndex(d => d.kind === 'effects');
     if (effectIndex < 0) this.#effects?.release();
@@ -625,12 +640,13 @@ export class Executor {
       this.#ground = undefined;
     }
     if (drape) {
+      const pipeline = this.#drape[samples] ??= this.#drapePipeline(samples);
       if (!this.#ground) {
         const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
         const view = texture.createView();
         const bind = this.#device.createBindGroup({
-          layout: (this.#drape ??= this.#drapePipeline()).getBindGroupLayout(1),
+          layout: pipeline.getBindGroupLayout(1),
           entries: [{ binding: 0, resource: view },
             { binding: 1, resource: this.#device.createSampler({ minFilter: 'linear', magFilter: 'linear' }) }],
         });
@@ -653,16 +669,47 @@ export class Executor {
         this.groundPasses++;
       }
     }
-    let pass = begin('clear');
-    let hasDepth = false, haveRoofs = false;
-    draws.forEach(({ kind }, i) => {
-      if (kind === 'extrusion' || kind === 'terrain') {
-        pass.end();
-        this.#depth ??= this.#device.createTexture({ size: [width, height], format: 'depth24plus-stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
-        // Keep the terrain color behind translucent buildings. Their depth
-        // prepass covers ALL extrusion layers before any building is blended.
+    // The ground draws in a draped view have already gone into the map
+    // texture. Only terrain and extrusions remain in the main pass.
+    const surface = (i: number) => draws[i]?.kind === 'extrusion' || draws[i]?.kind === 'terrain';
+    const next = (i: number) => {
+      if (drape) while (i < draws.length && !surface(i)) i++;
+      return i;
+    };
+    let pass: GPURenderPassEncoder | undefined;
+    let hasDepth = false, haveRoofs = false, painted = false;
+    for (let i = next(0); i < draws.length;) {
+      if (!surface(i)) {
+        pass ??= begin(painted ? 'load' : 'clear');
+        painted = true;
+        if (draws[i]!.kind === 'effects') {
+          pass.end();
+          pass = undefined;
+          darken(target);
+        } else flat(pass, i);
+        i++;
+        continue;
+      }
+      pass?.end();
+      pass = undefined;
+      this.#depth ??= this.#device.createTexture({ size: [width, height], sampleCount: samples,
+        format: 'depth24plus-stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      const aa = samples === 4 ? this.#msaa ??= new SceneMSAA(this.#device, width, height) : undefined;
+      const [depth, color] = this.#building[samples] ??= this.#buildingPipelines(samples);
+      // Keep the per-sample terrain color until every overlying building
+      // has been shaded. Resolve only at a real 2D draw or the end.
+      let first = true;
+      while (surface(i)) {
+        const terrain = draws[i]!.kind === 'terrain';
+        let end = next(i + 1);
+        if (!terrain) while (draws[end]?.kind === 'extrusion') end = next(end + 1);
+        const resolve = aa && !painted && !surface(end);
         const scene = encoder.beginRenderPass({
-          colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }],
+          colorAttachments: [{
+            view: aa?.view ?? target, resolveTarget: resolve ? target : undefined,
+            loadOp: first && (aa || !painted) ? 'clear' : 'load',
+            clearValue: painted ? [0, 0, 0, 0] : { r, g, b, a }, storeOp: resolve ? 'discard' : 'store',
+          }],
           depthStencilAttachment: { view: this.#depth.createView(), depthClearValue: 1,
             depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: 'store',
             stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: 'store' },
@@ -673,32 +720,29 @@ export class Executor {
           scene.setBindGroup(0, views.bind, [j * 256]);
           scene.draw(d.pieces[0]![1]);
         };
-        const [depth, color] = this.#building ??= this.#buildingPipelines();
         if (!haveRoofs) {
           scene.setPipeline(depth);
-          if (kind === 'terrain') draw(i);
+          if (terrain) draw(i);
           else {
+            // All layers share depth, including those above a 2D overlay.
             draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j); });
             haveRoofs = true;
           }
           hasDepth = true;
         }
-        if (kind === 'terrain' && this.#ground) {
-          scene.setPipeline(this.#drape!);
+        if (terrain && this.#ground) {
+          scene.setPipeline(this.#drape[samples]!);
           scene.setBindGroup(1, this.#ground.bind);
         } else scene.setPipeline(color);
-        draw(i);
+        for (; i < end; i = next(i + 1)) draw(i);
         scene.end();
-        pass = begin('load');
-        return;
+        first = false;
       }
-      if (!drape && kind === 'effects') {
-        pass.end();
-        darken(target);
-        pass = begin('load');
-      } else if (!drape) flat(pass, i);
-    });
-    pass.end();
+      if (aa && painted) aa.composite(encoder, target);
+      painted = true;
+    }
+    if (!painted) pass = begin('clear');
+    pass?.end();
     this.#device.queue.submit([encoder.finish()]);
   }
 
