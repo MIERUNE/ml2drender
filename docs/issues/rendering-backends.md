@@ -134,6 +134,29 @@ To check a first version, open an area with buildings across a tile edge in Blen
 - **Lazy CPU depth buffer for extrusions, terrain and future 3D meshes**: `fill-extrusion` practically requires a depth buffer for concave/courtyard self-occlusion, overlapping `fill-extrusion-base` geometry and single-pass translucent `fill-extrusion-opacity`. Allocate depth storage lazily only when a scene includes extrusions, terrain or 3D meshes (512² is 1 MiB at `f32` or 512 KiB at `u16`), and measure the Wasm high-water mark after switching back to 2D. Once perspective projection and lazy depth storage exist, the same pure-Rust CPU triangle rasterizer can also draw draped terrain and low-to-medium poly 3D meshes (e.g. future MapLibre `model` / glTF landmark layers) for GPU-less static snapshots and headless tests, while dense 3D Tiles and 60 fps interactive PBR belong on a GPU backend.
 - **Ambient occlusion**: analytic height/ground attenuation (such as `fill-extrusion-vertical-gradient` and ground-contact darkening) is nearly free for interactive frames. For concave corners, narrow streets and general 3D meshes, an optional screen-space ambient occlusion (SSAO) pass over the same depth buffer—computed at half resolution with a depth-aware separable bilateral blur using `fearless_simd`—is feasible on CPU for static exports or high-quality modes when the extra frame cost is acceptable.
 
+### Lighting for independently rendered tiles
+
+Adjacent tiles must agree at their edges even when rendered in separate requests. For flat Mercator tiles, keep an orthographic view at `pitch = 0`. Vertical walls then have zero projected area. Pitched interactive views can handle walls and depth separately.
+
+Use the existing scanline fills to record the visible roof height per pixel and layer. For sloped roofs, derive `z(x, y)` from `fill-extrusion-roof-*` over the whole building footprint before clipping to a tile. Use that surface for both shading and casting shadows. Apply `fill-extrusion-opacity` once after resolving roof visibility within the layer.
+
+- **Direct light and shadows.** For buildings that extend down to the ground, sweep the height buffer away from the light. At each step, lower the incoming shadow by the drop along the light ray (`shadow_h -= Δh`). A surface below that height is in shadow. Carry `max(shadow_h, height)` forward. Independent scanlines can run in SIMD, with $O(W \times H)$ work over the padded grid. Scale the loss of direct light by `light.shadow-intensity`. Raised structures need height intervals to let light pass underneath.
+- **Ambient light and ground AO.** Use `light.ambient-color` and `light.ambient-intensity` for the light that remains in shadow. Estimate ground contact from the distance to nearby walls using `fill-extrusion-ambient-occlusion-ground-{intensity,radius}`. Fade the effect as the base rises and avoid counting the same corner twice.
+
+Apply ground AO only to ambient light and directional shadows only to direct light. For each color channel, let `A` and `D` be the ambient and direct contributions on unobstructed ground, `ao` the fraction of ambient light that reaches the ground, and `s` the shadow coverage. Multiply the ground color by `(A * ao + D * (1 - s * shadow_intensity)) / max(A + D, ε)`. This keeps direct sunlight intact near a wall and avoids attenuating ambient light twice in shadow.
+
+Cap shadow reach at low sun angles. Include enough neighboring geometry toward the light for that reach and on all sides for the AO radius. Check seams by comparing separately rendered tiles with a single render of the same area, including a roof crossing an edge and a shadow cast from outside the tile.
+
+Global illumination is out of scope. The Style Spec defines `fill-extrusion-color` as a map color and supplies no physical material parameters for light bouncing between surfaces. Inferring those properties could introduce color shifts the style author did not choose. Reflected light would also make it harder to bound the neighboring data each tile needs.
+
+#### Roof coverage and cost
+
+A local CPU prototype reused the triangle scanlines to fill the height buffer. For layers with only flat roofs, it stored a roof ID per pixel, omitted the normal buffer and precomputed each roof's colors in full sun and full shade. The sweep skipped shadow coverage calculations once the incoming shadow fell below ground level.
+
+For smoother silhouettes, the prototype combined 3×3 coverage masks across triangles and adjacent roofs with a bitwise OR before applying opacity. This avoids cracks along shared edges and double blending on internal diagonals. Each mask costs two bytes per padded pixel. The sweep still uses one height per pixel, sampled at the center. The mask smooths the outer silhouette but leaves steps between adjacent roofs of different heights unchanged. Check a translucent roof split into triangles and a narrow roof that covers only off-center samples.
+
+On Apple Silicon, the scanline and lighting changes reduced render time by 8.7–16.0% across seven cases and preserved the PNG bytes in all five scenes. With silhouette antialiasing enabled, times ranged from 0.5% faster to 4.2% slower than the original prototype. These are median paired changes over 24 runs per case. Execution order alternated and timings excluded PNG encoding. On a 768×768 tile with 1,514 buildings, median redraw time went from 17.70 ms to 14.97 ms, or 18.53 ms with antialiasing. Wasm performance and peak memory remain unmeasured.
+
 ## Spatial indexes for drawing
 
 A hierarchy can help drawing as well as retrieval. The two uses share bounds but not purpose or lifetime. [Hierarchical sources](source-abstraction.md#hierarchical-sources) covers what to fetch. Drawing would use an index to skip batches outside the view, find what a dirty region touches, choose groups of triangles or points for the GPU, and test rays for picking and label occlusion.
