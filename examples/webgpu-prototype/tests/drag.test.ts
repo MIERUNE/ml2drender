@@ -225,8 +225,8 @@ test('layer opacity survives a move between flat, draped and multisampled ground
   }
 });
 
-test('panning flat buildings changes the picture and hits without uploading the mesh', async () => {
-  const frames = await run('buildingPan');
+for (const ao of [false, true]) test(`panning flat buildings ${ao ? 'with wall AO ' : ''}changes the picture and hits without uploading the mesh`, async () => {
+  const frames = await run('buildingPan', ao);
   for (const [i, frame] of frames.entries()) {
     if (i === 0) assert.ok(frame.uploaded > 0);
     else assert.equal(frame.uploaded, 0);
@@ -302,6 +302,10 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   assert.equal(at('gableAgain').hash, at('gabled').hash);
   assert.notEqual(at('rotated').hash, at('gabled').hash);
   assert.notEqual(at('pitch').hash, at('wall').hash);
+  for (const name of ['wallHalf', 'wallAgain'] as const) assert.equal(at(name).bytes, 0);
+  for (const name of ['wall', 'pitch'] as const) assert.notEqual(at('wallHalf').hash, at(name).hash);
+  for (const name of ['wallAgain', 'wallOn'] as const) assert.equal(at(name).hash, at('wall').hash);
+  assert.equal(at('wallOff').hash, at('pitch').hash);
   assert.notEqual(at('wall').hash, at('draped').hash);
   assert.equal(at('wall').hash, at('noShadow').hash);
   assert.deepEqual(at('hidden').center, []);

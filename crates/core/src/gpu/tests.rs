@@ -119,7 +119,10 @@ impl Gpu {
     /// What each draw shows, whatever the room between features.
     fn scene(&self) -> Vec<(J, J, Vec<Triangle>)> {
         let draws = self.header["draws"].as_array().unwrap();
-        let used = draws.iter().flat_map(|d| [&d["mesh"], &d["label"]["sheet"], &d["sheet"]]).filter_map(J::as_u64);
+        let used = draws
+            .iter()
+            .flat_map(|d| [&d["mesh"], &d["label"]["sheet"], &d["sheet"], &d["wall"]["mesh"]])
+            .filter_map(J::as_u64);
         let held: BTreeSet<u64> = self.meshes.iter().filter(|(_, m)| !m.contains_key("quads")).map(|m| *m.0).collect();
         let used: BTreeSet<u64> = used.collect();
         assert!(used.is_superset(&held) && self.meshes.len() <= held.len() + 1, "no mesh leaks");
@@ -199,8 +202,12 @@ impl Gpu {
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
                 let used = pieces[0][1] * if d["kind"] == "circle" { 28 } else { 16 };
                 assert!(used <= mesh["vertex"].len(), "used={used} > vertex.len={}", mesh["vertex"].len());
-                let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"]]);
-                return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], mesh["vertex"][..used].to_vec())]);
+                let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"], d["wall"]["intensity"]]);
+                let mut bytes = mesh["vertex"][..used].to_vec();
+                if let Some(id) = d["wall"]["mesh"].as_u64() {
+                    bytes.extend_from_slice(&self.meshes[&id]["vertex"][..pieces[0][1] * 4]);
+                }
+                return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], bytes)]);
             }
             if d["kind"] == "point" || d["kind"] == "kernel" {
                 let circles = pieces.iter().flat_map(|&[first, count]| first..first + count);
@@ -2407,4 +2414,53 @@ fn gpu_frame_evicts_old_tiles_beyond_cache_limit() {
     }
     let cached = r.sources["v"].tiled().unwrap().tiles.len();
     assert!(cached <= crate::source::MAX_CACHED_TILES, "expected <= MAX_CACHED_TILES, got {cached}");
+}
+
+#[test]
+fn the_strength_of_wall_ao_changes_without_an_upload() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion","paint":{
+        "fill-extrusion-color":"#f5cd73","fill-extrusion-height":150,
+        "fill-extrusion-ambient-occlusion-wall-radius":10,"fill-extrusion-ambient-occlusion-wall-intensity":0.6}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    let mut gpu = Gpu::default();
+    let mut edit = |r: &mut Renderer, key: &str, value: f64| {
+        r.set_paint_property("houses", &format!("fill-extrusion-ambient-occlusion-wall-{key}"), value).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+        (gpu.written, gpu.scene())
+    };
+    let mesh = |r: &Renderer| Rc::clone(r.gpu.extrusions.values().next().unwrap());
+    let first = edit(&mut r, "intensity", 0.6).1;
+    let held = mesh(&r);
+    // Only the feet of the four walls differ. A packed row has no color of its own.
+    let colors = held.occluded.as_ref().unwrap().iter().zip(held.rows.iter());
+    assert_eq!(colors.filter(|(full, row)| row[0] != WALL_TAG && full[0] != row[3]).count(), 4);
+    for value in [0.1, 1., 0.6] {
+        let (written, scene) = edit(&mut r, "intensity", value);
+        assert!(Rc::ptr_eq(&held, &mesh(&r)));
+        assert_eq!(written, 0);
+        assert_eq!(first == scene, value == 0.6);
+    }
+    // The radius moves the break in the walls, and without occlusion there is none.
+    assert!(edit(&mut r, "radius", 25.).0 > 0);
+    edit(&mut r, "intensity", 0.);
+    assert!(mesh(&r).occluded.is_none() && r.gpu.wall_colors.is_empty());
+    edit(&mut r, "radius", 10.);
+    assert!(edit(&mut r, "intensity", 0.6).1 == first);
+}
+
+#[test]
+fn light_that_clips_a_channel_bakes_the_occlusion_of_walls() {
+    let occluded = |ambient: f64| {
+        let layer = json!({"id":"houses","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":150,
+            "fill-extrusion-ambient-occlusion-wall-radius":10,"fill-extrusion-ambient-occlusion-wall-intensity":0.5}});
+        let mut doc: J = serde_json::from_str(&document(&[regular(1, view().center, 0.002, 5)], &[layer])).unwrap();
+        doc["light"] = json!({"anchor":"map","position":[1.15,210,80],"intensity":0.5,"ambient-color":"#fff","ambient-intensity":ambient});
+        let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+        r.gpu_frame_at_pitch(30.).unwrap();
+        let mesh = r.gpu.extrusions.values().next().unwrap();
+        assert!(mesh.occluded.as_ref().is_none_or(|colors| colors.len() == mesh.rows.len()));
+        mesh.occluded.is_some()
+    };
+    assert!(occluded(0.3));
+    assert!(!occluded(1.));
 }

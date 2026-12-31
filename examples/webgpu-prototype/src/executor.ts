@@ -41,6 +41,8 @@ interface Header {
     sun?: [number, number];
     contacts?: number;
     shadow?: number;
+    /** The colors at full occlusion, and how strong it is. The vertices have those without any. */
+    wall?: { mesh: number; intensity: number };
     ao?: [number, number];
     perspective?: [number, number, number, number];
     /** View-relative Mercator origin and sample offsets in device pixels. */
@@ -241,11 +243,11 @@ const SURFACE = `
 struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
   groundMix: f32, terrain: f32, focus: f32, scale: f32,
-  origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f,
+  origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f, wallAo: f32,
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
 struct Surface {
-  @builtin(position) pos: vec4f, @location(0) @interpolate(linear) color: vec4f,
+  @builtin(position) @invariant pos: vec4f, @location(0) @interpolate(linear) color: vec4f,
   @location(1) lighting: vec2f,
 }
 fn perspective(xy: vec2f, h: f32) -> vec4f {
@@ -296,11 +298,10 @@ const SHADE_SURFACE = `
 @fragment fn fs(in: Surface) -> @location(0) vec4f { return illuminate(in.color, in.lighting); }
 `;
 const PLANE = TERRAIN + SHADE_SURFACE;
-const BUILDING = SURFACE + SHADE_SURFACE + `
+const INSTANCE = SURFACE + SHADE_SURFACE + `
 // One instance per wall or triangle (see pack_wall). Preserve the exact
 // vertex order even for MSAA. A lone triangle has a degenerate second half.
-@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u,
-              @location(1) b: vec4u, @location(2) c: vec4u) -> Surface {
+fn instanceVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
   var v: vec4u;
   if (c.x == 0xffffffffu) {
     let bottom = vec4u(b.xy, a.zw);
@@ -310,7 +311,27 @@ const BUILDING = SURFACE + SHADE_SURFACE + `
   } else {
     v = select(select(a, b, i == 1u), c, i >= 2u);
   }
+  return v;
+}
+`;
+const BUILDING = INSTANCE + `
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u,
+              @location(1) b: vec4u, @location(2) c: vec4u) -> Surface {
+  let v = instanceVertex(i, a, b, c);
   return projectSurface(bitcast<vec3f>(v.xyz), v.w);
+}
+`;
+// Only the color pass reads the colors at full occlusion, and only for layers that have them.
+const WALL = INSTANCE + `
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u, @location(1) b: vec4u,
+              @location(2) c: vec4u, @location(3) full: vec3u) -> Surface {
+  let v = instanceVertex(i, a, b, c);
+  // Those of a wall are at its foot, the top right and the top left.
+  let wall = select(select(full.x, full.y, i == 2u || i == 4u), full.z, i == 5u);
+  let end = select(full[min(i, 2u)], wall, c.x == 0xffffffffu);
+  var surface = projectSurface(bitcast<vec3f>(v.xyz), v.w);
+  surface.color = mix(surface.color, unpack4x8unorm(end), view.wallAo);
+  return surface;
 }
 `;
 
@@ -548,6 +569,8 @@ export class Executor {
   }
   readonly #buildingPipelines: (samples: 1 | 4) => GPURenderPipeline[];
   readonly #building: Partial<Record<1 | 4, GPURenderPipeline[]>> = {};
+  readonly #wallPipeline: (samples: 1 | 4) => GPURenderPipeline;
+  readonly #walls: Partial<Record<1 | 4, GPURenderPipeline>> = {};
   readonly #noCover: GPUTextureView;
   readonly #zeroClass: GPUBuffer;
   readonly #nearestSampler: GPUSampler;
@@ -608,18 +631,18 @@ export class Executor {
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: {} },
       ] }));
+      const building = code === BUILDING || code === WALL;
+      const buffers: GPUVertexBufferLayout[] = formats.length ? [{
+        arrayStride: building ? 48 : code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
+        stepMode: building || code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
+        attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
+      }] : [];
+      if (code === WALL) buffers.push({ arrayStride: 12, stepMode: 'instance', attributes: [{ shaderLocation: 3, offset: 0, format: 'uint32x3' }] });
       return device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: groups }),
-        vertex: {
-          module,
-          buffers: formats.length ? [{
-            arrayStride: code === BUILDING ? 48 : code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
-            stepMode: code === BUILDING || code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
-            attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
-          }] : [],
-        },
+        vertex: { module, buffers },
         multisample: { count },
-        depthStencil: code === BUILDING || code === PLANE || code === DRAPE ? {
+        depthStencil: building || code === PLANE || code === DRAPE ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: mode !== 'shade',
           depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal',
           stencilReadMask: stencilMask, stencilWriteMask: stencilMask, stencilFront: stencil, stencilBack: stencil,
@@ -653,8 +676,9 @@ export class Executor {
       }
       return result;
     };
+    const records: [GPUVertexFormat, number][] = [['uint32x4', 0], ['uint32x4', 16], ['uint32x4', 32]];
+    this.#wallPipeline = count => pipeline(WALL, 0, records, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 });
     this.#buildingPipelines = count => {
-      const records: [GPUVertexFormat, number][] = [['uint32x4', 0], ['uint32x4', 16], ['uint32x4', 32]];
       return [pipeline(BUILDING, 0, records, {}, { mode: 'depth', count, stencilMask: 0 }),
         pipeline(BUILDING, 0, records, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 })];
     };
@@ -837,7 +861,8 @@ export class Executor {
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = this.#viewWords;
-    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun }, i) => {
+    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun, wall }, i) => {
+      if (wall) data[i * 64 + 28] = wall.intensity; // SurfaceView.wallAo
       if (ao) data.set([shadow!, ...ao, 0, ...sun!], i * 64 + 12);
       if (perspective && rotation) {
         data.set(heights!, i * 64 + 14); // SurfaceView.focus and scale
@@ -1130,11 +1155,15 @@ export class Executor {
           scene.setPipeline(this.#terrainPipeline(samples, grid ? 'opaque' : 'shade', !!this.#ground));
           if (!grid) scene.setStencilReference(1);
           if (this.#ground) scene.setBindGroup(1, this.#ground.bind);
-        } else {
-          scene.setPipeline(color);
-          scene.setStencilReference(2);
+        } else scene.setStencilReference(2);
+        for (; i < end; i = next(i + 1)) {
+          const { wall } = draws[i]!;
+          if (wall) {
+            scene.setPipeline(this.#walls[samples] ??= this.#wallPipeline(samples));
+            scene.setVertexBuffer(1, this.#meshes.get(wall.mesh)!.buffers.vertex!);
+          } else if (!terrain) scene.setPipeline(color);
+          draw(i);
         }
-        for (; i < end; i = next(i + 1)) draw(i);
       }
       scene.end();
       if (aa && painted) aa.composite(encoder, target);

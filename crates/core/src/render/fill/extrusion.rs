@@ -9,7 +9,7 @@ use lighting::Effects;
 pub(crate) use lighting::ExtrusionLight;
 
 use crate::gpu::{
-    Surface, WALL_TAG,
+    Surface, WALL_TAG, WallColors,
     camera::{Camera, Tilt, tile_meter},
     extrusion_triangles,
 };
@@ -88,11 +88,20 @@ struct TileInput {
     styles: Vec<Style>,
 }
 
+/// How much the foot of a wall darkens.
+#[derive(Clone, Copy, PartialEq)]
+enum WallAo {
+    /// In the colors of the mesh.
+    Baked(f64),
+    /// The shader mixes the colors without occlusion and those at its full strength.
+    Mixed,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Settings {
     light: ExtrusionLight,
     gradient: bool,
-    wall_ao: f64,
+    wall_ao: WallAo,
     wall_radius: f64,
     contacts: bool,
 }
@@ -107,9 +116,14 @@ pub(crate) struct ExtrusionMesh {
     inputs: Inputs,
     picks: Option<Arc<BuildingTile>>,
     pub(crate) rows: Surface,
+    /// The color of each row at full occlusion, if the shader mixes them. Picking only needs `rows`.
+    pub(crate) occluded: Option<WallColors>,
     pub(crate) effects: Surface,
     pub(crate) contacts: usize,
 }
+
+/// The meshes of the tiles, the intensity and radius of the ground's occlusion, and the intensity of the walls'.
+type Extrusions = (Vec<(RenderTile, Tilt, Rc<ExtrusionMesh>)>, [f64; 2], f64);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_extrusions<'p>(
@@ -122,7 +136,7 @@ pub(crate) fn gpu_extrusions<'p>(
     reuse_styles: bool,
     previous: impl Fn(&RenderTile) -> Option<&'p Rc<ExtrusionMesh>>,
     mut index: Option<&mut FeatureIndex>,
-) -> Result<(Vec<(RenderTile, Tilt, Rc<ExtrusionMesh>)>, [f64; 2]), Error> {
+) -> Result<Extrusions, Error> {
     let t = ctx.transform;
     let unsupported = |what: &str| Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id()));
     if t.identity {
@@ -146,8 +160,11 @@ pub(crate) fn gpu_extrusions<'p>(
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
     let light = light.geometry_light();
+    // Without occlusion no wall has a break, and a tiled view clips its triangles.
+    let mixed = !camera.tiled && wall_ao > 0. && wall_radius > 0. && light.mixes_wall_ao();
+    let baked_ao = if mixed { WallAo::Mixed } else { WallAo::Baked(wall_ao) };
     let contacts = ground_ao > 0. && ground_radius > 0.;
-    let settings = Settings { light, gradient, wall_ao, wall_radius, contacts };
+    let settings = Settings { light, gradient, wall_ao: baked_ao, wall_radius, contacts };
     // The frame tracks zoom, bearing and state. A bucket revision covers feature
     // inputs, and the tile key includes the overscaled zoom used for layout.
     let untracked = Dependencies::AVAILABLE_IMAGES
@@ -244,18 +261,36 @@ pub(crate) fn gpu_extrusions<'p>(
         };
         draw(mesh);
     }
-    Ok((scenes, [ground_ao, ground_radius]))
+    Ok((scenes, [ground_ao, ground_radius], wall_ao))
 }
 
-// Fold only losslessly representable quads. The tile clipper can turn a
-// band into an arbitrary fan, and a sloped AO break can have unequal feet.
-fn pack_wall(rows: &mut Vec<[u32; 4]>, start: usize) {
-    let [a, b, d, left, right, c] = &rows[start..] else { return };
-    if a == left && d == right && a[..2] == c[..2] && b[..2] == d[..2] && b[2..] == a[2..] {
-        let packed = [WALL_TAG, c[2], c[3], 0];
-        rows[start + 1] = *d;
-        rows[start + 2] = packed;
-        rows.truncate(start + 3);
+/// The vertices of a mesh, and their colors at full occlusion if the shader mixes them.
+struct Rows {
+    vertices: Vec<[u32; 4]>,
+    occluded: Option<Vec<[u32; 1]>>,
+}
+
+impl Rows {
+    // Fold only losslessly representable quads. The tile clipper can turn a
+    // band into an arbitrary fan, and a sloped AO break can have unequal feet.
+    fn pack_wall(&mut self, start: usize) {
+        let [a, b, d, left, right, c] = &self.vertices[start..] else { return };
+        if a == left && d == right && a[..2] == c[..2] && b[..2] == d[..2] && b[2..] == a[2..] {
+            if let Some(colors) = &mut self.occluded {
+                // The shader takes both colors at the bottom from the first row.
+                let [a, b, d, left, right, c] = colors[start..] else { return };
+                if a != b || a != left || d != right {
+                    return;
+                }
+                colors[start + 1] = d;
+                colors[start + 2] = c;
+                colors.truncate(start + 3);
+            }
+            let packed = [WALL_TAG, c[2], c[3], 0];
+            self.vertices[start + 1] = *d;
+            self.vertices[start + 2] = packed;
+            self.vertices.truncate(start + 3);
+        }
     }
 }
 
@@ -271,14 +306,19 @@ fn build_mesh(
     let meter = tile_meter(tile);
     let Settings { gradient, wall_ao, wall_radius, ref light, contacts } = inputs.settings;
     let mut effects = Effects::default();
-    let mut rows = Vec::new();
+    // At full strength where the shader mixes.
+    let (strength, occluded) = match wall_ao {
+        WallAo::Mixed => (1., Some(Vec::new())),
+        WallAo::Baked(ao) => (ao, None),
+    };
+    let mut rows = Rows { vertices: Vec::new(), occluded };
     let mut picks = query.map(|(tf, wire_id)| (tf, wire_id, BuildingTile::new(inputs.tile.styles.len())));
     let features = &bucket.features;
     for &Style { group, height, base, opacity, wall, roof, shape, direction, rise } in &inputs.tile.styles {
         let bucket = if shape == RoofShape::Flat { rounded.unwrap_or(bucket) } else { bucket };
         let (f, polys) = &bucket.groups[group];
         let alpha = opacity as f32;
-        let start = rows.len();
+        let start = rows.vertices.len();
         for polygon in &bucket.polygons[polys.clone()] {
             // Buffered copies in adjacent tiles have no surface here. In
             // particular, do not upload their contact bands a second time.
@@ -296,7 +336,7 @@ fn build_mesh(
                         rgb: [f32; 3],
                         normal: Option<Vertex>,
                         wall_side: bool,
-                        rows: &mut Vec<[u32; 4]>,
+                        rows: &mut Rows,
                         effects: &mut Effects| {
                 let mut emit = |tri: [Vertex; 3]| {
                     if light.shadow > 0. && height > 0. {
@@ -306,12 +346,18 @@ fn build_mesh(
                         return;
                     }
                     let lifted = tri.map(|[x, y, h]| [x, y, anchor + h]);
-                    let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
+                    let color = |[lr, lg, lb]: [f32; 3]| {
                         let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
                             .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-                        rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
+                        u32::from_le_bytes(rgba)
                     };
-                    let mut surface = |vertices: [(Vertex, f64); 3], shade: &dyn Fn(f64) -> [f32; 3]| {
+                    let mut write = |[x, y, z]: [f32; 3], [color, full]: [u32; 2]| {
+                        rows.vertices.push([x.to_bits(), y.to_bits(), z.to_bits(), color]);
+                        if let Some(occluded) = &mut rows.occluded {
+                            occluded.push([full]);
+                        }
+                    };
+                    let mut surface = |vertices: [(Vertex, f64); 3], shade: &dyn Fn(f64) -> [u32; 2]| {
                         if camera.tiled {
                             let world = vertices.map(|([x, y, h], value)| {
                                 let [x, y] = to_world([x, y]);
@@ -332,7 +378,7 @@ fn build_mesh(
                             let n = profile.smooth_normal([x, y], meter);
                             (lifted[i], light.incidence(n))
                         });
-                        surface(lit, &|cos| light.diffuse(cos, 0.));
+                        surface(lit, &|cos| [color(light.diffuse(cos, 0.)); 2]);
                         return;
                     };
                     surface(lifted.map(|p| (p, p[2])), &|elevation| {
@@ -343,11 +389,13 @@ fn build_mesh(
                             1.
                         };
                         let ao = if wall_side && wall_radius > 0. {
-                            wall_ao * (1. - above / wall_radius).max(0.)
+                            strength * (1. - above / wall_radius).max(0.)
                         } else {
                             0.
                         };
-                        light.factor(normal, ao).map(|c| c * grad as f32)
+                        let shade = |ao| color(light.factor(normal, ao).map(|c| c * grad as f32));
+                        let full = shade(ao);
+                        [if ao > 0. && wall_ao == WallAo::Mixed { shade(0.) } else { full }, full]
                     });
                 };
                 if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
@@ -395,13 +443,13 @@ fn build_mesh(
                         let a = [c[0], c[1], foot];
                         let b = [d[0], d[1], foot];
                         let mut quad = |a, b, c, d| {
-                            let start = rows.len();
+                            let start = rows.vertices.len();
                             face([a, b, d], wall, Some(normal), true, &mut rows, &mut effects);
                             face([a, d, c], wall, Some(normal), true, &mut rows, &mut effects);
-                            pack_wall(&mut rows, start);
+                            rows.pack_wall(start);
                         };
                         // Add a horizontal break so AO fades over meters, not the entire facade.
-                        if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
+                        if strength > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
                             let at = |[x, y, h]: Vertex| [x, y, h.min(foot + wall_radius)];
                             quad(a, b, at(c), at(d));
                             quad(at(c), at(d), c, d);
@@ -413,18 +461,18 @@ fn build_mesh(
             }
         }
         if let Some((tf, wire_id, index)) = &mut picks
-            && start != rows.len()
+            && start != rows.vertices.len()
         {
             let mut lo = [f32::INFINITY; 3];
             let mut hi = [f32::NEG_INFINITY; 3];
-            for v in extrusion_triangles(&rows[start..]).flatten() {
+            for v in extrusion_triangles(&rows.vertices[start..]).flatten() {
                 for i in 0..3 {
                     let a = f32::from_bits(v[i]);
                     lo[i] = lo[i].min(a);
                     hi[i] = hi[i].max(a);
                 }
             }
-            index.push(tf, &features[*f], *wire_id, start..rows.len(), [lo, hi]);
+            index.push(tf, &features[*f], *wire_id, start..rows.vertices.len(), [lo, hi]);
         }
     }
     let picks = picks.map(|(_, _, index)| index.finish());
@@ -436,7 +484,16 @@ fn build_mesh(
         mask.extend(effects.contacts);
     }
     // They stay for as long as the tile shows, so keep no room to grow.
-    rows.shrink_to_fit();
+    let Rows { mut vertices, mut occluded } = rows;
+    vertices.shrink_to_fit();
+    occluded.iter_mut().for_each(Vec::shrink_to_fit);
     mask.shrink_to_fit();
-    ExtrusionMesh { inputs, picks, rows: Surface::new(rows), effects: Surface::new(mask), contacts }
+    ExtrusionMesh {
+        inputs,
+        picks,
+        rows: Surface::new(vertices),
+        occluded: occluded.map(Rc::new),
+        effects: Surface::new(mask),
+        contacts,
+    }
 }

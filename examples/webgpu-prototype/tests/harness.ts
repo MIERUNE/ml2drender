@@ -626,10 +626,11 @@ const tests = {
     return out;
   },
 
-  async buildingPan() {
+  async buildingPan(ao = false) {
     const style = { version: 8, sources: { city: { type: 'geojson', data: polygon() } }, layers: [
       { id: 'tower', type: 'fill-extrusion', source: 'city',
-        paint: { 'fill-extrusion-height': 900, 'fill-extrusion-color': '#f00' } },
+        paint: { 'fill-extrusion-height': 900, 'fill-extrusion-color': '#f00',
+          ...(ao && { 'fill-extrusion-ambient-occlusion-wall-radius': 100, 'fill-extrusion-ambient-occlusion-wall-intensity': 0.75 }) } },
     ] };
     const camera = (dx: number, dy: number) => ({
       ...view(), center: toLngLat(256 + dx, 256 + dy), pitch: 38, bearing: 21, pixelRatio: 1.5,
@@ -796,6 +797,10 @@ const tests = {
     await capture('noRise', () => edit('roof-height', 0));
     await capture('pitch', () => core.setView({ ...view(), pitch: 45 }));
     await capture('wall', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('wallHalf', () => edit('ambient-occlusion-wall-intensity', 0.5));
+    await capture('wallAgain', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('wallOff', () => edit('ambient-occlusion-wall-intensity', 0));
+    await capture('wallOn', () => edit('ambient-occlusion-wall-intensity', 1));
     await capture('draped', () => core.setGlobalState({ darkness: 0.6 }));
     await capture('noShadow', () => core.setGlobalState({ darkness: 0 }));
     await capture('hidden', () => edit('opacity', ['case', ['==', ['id'], 42], 0, 1]));
