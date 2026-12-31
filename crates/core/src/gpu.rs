@@ -152,27 +152,52 @@ impl Meshes {
     }
 }
 
+enum Run {
+    Surface(Surface, Range<usize>),
+    Words(Vec<u32>),
+}
+
+impl Run {
+    fn words(&self) -> &[u32] {
+        match self {
+            Self::Surface(rows, run) => rows[run.clone()].as_flattened(),
+            Self::Words(words) => words,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Writer {
-    // Small writes and images are copied as they arrive. Surface vertices already
-    // live in Meshes, so splice their runs in only when the header size is known.
+    // Small writes and images are copied as they arrive. Surfaces and new meshes
+    // are whole vectors already, so splice them in only when the header size is known.
     payload: Vec<u8>,
-    surfaces: Vec<(usize, Surface, Range<usize>)>,
-    surface_bytes: usize,
+    runs: Vec<(usize, Run)>,
+    run_bytes: usize,
     writes: Vec<J>,
 }
 
 impl Writer {
     fn len(&self) -> usize {
-        self.payload.len() + self.surface_bytes
+        self.payload.len() + self.run_bytes
     }
 
     fn surface(&mut self, mesh: u32, rows: &Surface, run: Range<usize>) {
         let start = self.len();
         let offset = run.start * size_of::<[u32; 4]>();
-        self.surface_bytes += std::mem::size_of_val(&rows[run.clone()]);
-        self.surfaces.push((self.payload.len(), Arc::clone(rows), run));
+        self.run(Run::Surface(Arc::clone(rows), run));
         self.record(mesh, "vertex", offset, start);
+    }
+
+    /// Fill a new buffer.
+    fn whole(&mut self, mesh: u32, buffer: &str, words: Vec<u32>) {
+        let start = self.len();
+        self.run(Run::Words(words));
+        self.record(mesh, buffer, 0, start);
+    }
+
+    fn run(&mut self, run: Run) {
+        self.run_bytes += std::mem::size_of_val(run.words());
+        self.runs.push((self.payload.len(), run));
     }
 
     fn finish(self, header: &[u8]) -> Vec<u8> {
@@ -182,9 +207,9 @@ impl Writer {
         bytes.extend_from_slice(header);
         bytes.resize(4 + size, b' ');
         let mut cursor = 0;
-        for (at, rows, run) in self.surfaces {
+        for (at, run) in self.runs {
             bytes.extend_from_slice(&self.payload[cursor..at]);
-            bytes.extend(rows[run].as_flattened().iter().flat_map(|w| w.to_le_bytes()));
+            bytes.extend(run.words().iter().flat_map(|w| w.to_le_bytes()));
             cursor = at;
         }
         bytes.extend_from_slice(&self.payload[cursor..]);
@@ -1137,11 +1162,11 @@ impl Renderer {
                         "modes": modes,
                         "shades": sizes,
                     }));
-                    out.words(id, "vertex", 0, &mesh.vertices);
+                    out.whole(id, "vertex", mesh.vertices);
                     if index16 {
                         out.words_u16(id, "index", 0, &mesh.indices);
                     } else {
-                        out.words(id, "index", 0, &mesh.indices);
+                        out.whole(id, "index", mesh.indices);
                     }
                     for (k, channel) in channels.iter().enumerate() {
                         if modes[k] == CLASS_INDEXED {

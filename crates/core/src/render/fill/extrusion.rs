@@ -404,5 +404,8 @@ fn build_mesh(
     } else {
         mask.extend(effects.contacts);
     }
+    // They stay for as long as the tile shows, so keep no room to grow.
+    rows.shrink_to_fit();
+    mask.shrink_to_fit();
     ExtrusionMesh { inputs, picks, rows: Surface::new(rows), effects: Surface::new(mask), contacts }
 }
