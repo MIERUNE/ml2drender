@@ -3,6 +3,7 @@
 mod lighting;
 mod roof;
 use super::*;
+use crate::render::roof::Roof;
 use crate::{Error, FeatureIndex, expression::style::Paint};
 use ex::style::Layout;
 use lighting::Effects;
@@ -138,8 +139,7 @@ pub(crate) fn gpu_extrusions<'p>(
     let ground_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundIntensity)).clamp(0., 1.);
     let ground_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundRadius)).max(0.);
     let roof_color = layer.paint_properties().is_set(Paint::FillExtrusionRoofColor);
-    let has_rise = layer.paint_properties().is_set(Paint::FillExtrusionRoofHeight);
-    let has_dir = layer.layout_properties().is_set(Layout::FillExtrusionRoofDirection);
+    let roofs = super::buildings::RoofProperties::new(layer);
     let rounding = layer
         .layout_properties()
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
@@ -163,17 +163,13 @@ pub(crate) fn gpu_extrusions<'p>(
                 continue;
             }
             let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
-            let layout = |key| ctx.layout(layer, key, Some(feature), &tf.tile);
             let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
             let base = num(&paint(Paint::FillExtrusionBase)).clamp(0., height);
             let opacity = num(&paint(Paint::FillExtrusionOpacity)).clamp(0., 1.);
             if !height.is_finite() || opacity == 0. {
                 continue;
             }
-            let shape = layout(Layout::FillExtrusionRoofShape);
-            let shape = RoofShape::parse(shape.as_str());
-            let direction = has_dir.then(|| num(&layout(Layout::FillExtrusionRoofDirection)));
-            let rise = has_rise.then(|| num(&paint(Paint::FillExtrusionRoofHeight)).max(0.));
+            let (shape, direction, rise) = roofs.evaluate(layer, ctx, feature, &tf.tile);
             if shape == RoofShape::Flat && rounding.is_some() {
                 rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
             }
@@ -261,7 +257,8 @@ fn build_mesh(
             let points = &bucket.points[polygon.points.clone()];
             let lens = &bucket.ring_lens[polygon.ring_lens.clone()];
             let Some(&outer) = lens.first() else { continue };
-            let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
+            let profile = Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
+            let cuts = profile.creases();
             let (low, anchor) = camera.foundation(points, tile);
             let foot = if base == 0. && height > 0. { low - anchor } else { base };
             let face = |tri: [Vertex; 3],
@@ -338,7 +335,7 @@ fn build_mesh(
                 &mut shaper.scratch,
             );
             for tri in tris.as_chunks::<3>().0 {
-                profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
+                profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), &cuts, |facet| {
                     let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
                     face(facet, roof, normal, false, &mut rows, &mut effects);
                 });
@@ -347,7 +344,7 @@ fn build_mesh(
                 continue;
             }
             let mut offset = 0;
-            for &len in lens {
+            for (k, &len) in lens.iter().enumerate() {
                 let ring = &points[offset..offset + len];
                 offset += len;
                 for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
@@ -363,7 +360,7 @@ fn build_mesh(
                         continue;
                     }
                     let normal = [dy / len, -dx / len, 0.];
-                    profile.edge(p, q, |c, d| {
+                    profile.edge(p, q, &cuts, k == 0, |c, d| {
                         let a = [c[0], c[1], foot];
                         let b = [d[0], d[1], foot];
                         let mut quad = |a, b, c, d| {

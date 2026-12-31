@@ -108,6 +108,45 @@ impl RoofShape {
     }
 }
 
+/// Keep omitted values distinct from an explicit zero (flat roof or due north).
+pub(super) struct RoofProperties {
+    shape: bool,
+    direction: bool,
+    height: bool,
+}
+
+impl RoofProperties {
+    pub(super) fn new(layer: &Layer) -> Self {
+        Self {
+            shape: layer.layout_properties().is_set(Layout::FillExtrusionRoofShape),
+            direction: layer.layout_properties().is_set(Layout::FillExtrusionRoofDirection),
+            height: layer.paint_properties().is_set(Paint::FillExtrusionRoofHeight),
+        }
+    }
+
+    pub(super) fn evaluate(
+        &self,
+        layer: &Layer,
+        ctx: &Ctx,
+        feature: &BucketFeature,
+        tile: &RenderTile,
+    ) -> (RoofShape, Option<f64>, Option<f64>) {
+        let layout = |key| ctx.layout(layer, key, Some(feature), tile);
+        let shape = if self.shape {
+            RoofShape::parse(layout(Layout::FillExtrusionRoofShape).as_str())
+        } else {
+            RoofShape::Flat
+        };
+        let direction = self.direction.then(|| layout(Layout::FillExtrusionRoofDirection).as_f64()).flatten();
+        let height = self
+            .height
+            .then(|| ctx.paint(layer, Paint::FillExtrusionRoofHeight, Some(feature), tile))
+            .filter(|v| !matches!(v, Value::Null))
+            .map(|v| num(&v).max(0.));
+        (shape, direction, height)
+    }
+}
+
 pub(in crate::render) struct Building<'a> {
     pub(in crate::render) feature: &'a BucketFeature,
     /// Metres above the ground.
@@ -177,13 +216,11 @@ struct Evaluated {
 
 impl Buildings {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> Self {
-        let paint_set = |key| layer.paint_properties().is_set(key);
-        let layout_set = |key| layer.layout_properties().is_set(key);
-        let roof_color = paint_set(Paint::FillExtrusionRoofColor);
-        let roof_height = paint_set(Paint::FillExtrusionRoofHeight);
-        let roof_shape = layout_set(Layout::FillExtrusionRoofShape);
-        let roof_direction = layout_set(Layout::FillExtrusionRoofDirection);
-        let rounding = layout_set(Layout::FillExtrusionRoundedCornerDistance)
+        let roof_color = layer.paint_properties().is_set(Paint::FillExtrusionRoofColor);
+        let roofs = RoofProperties::new(layer);
+        let rounding = layer
+            .layout_properties()
+            .is_set(Layout::FillExtrusionRoundedCornerDistance)
             .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
         let (mut earcut, mut holes, mut scratch) = (None, Vec::new(), Vec::new());
         let mut out = Self { buckets: Vec::with_capacity(tiles.len()), all: Vec::new() };
@@ -193,7 +230,6 @@ impl Buildings {
             for &(index, ref polygons) in &bucket.groups {
                 let feature = &bucket.features[index];
                 let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
-                let layout = |key| ctx.eval(layer.layout(key), Some(feature), &tf.tile, ctx.transform.zoom);
                 let rgb = |v: &Value| opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8));
                 let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
                 if !height.is_finite() {
@@ -209,6 +245,7 @@ impl Buildings {
                         p.ensure_triangles(points, rings, &mut triangles, &mut earcut, &mut holes, &mut scratch);
                     }
                 }
+                let (shape, roof_direction, roof_height) = roofs.evaluate(layer, ctx, feature, &tf.tile);
                 out.all.push(Evaluated {
                     tile,
                     feature: index,
@@ -217,18 +254,9 @@ impl Buildings {
                     base,
                     wall,
                     roof,
-                    shape: if roof_shape {
-                        RoofShape::parse(layout(Layout::FillExtrusionRoofShape).as_str())
-                    } else {
-                        RoofShape::Flat
-                    },
-                    roof_height: roof_height
-                        .then(|| paint(Paint::FillExtrusionRoofHeight))
-                        .filter(|v| !matches!(v, Value::Null))
-                        .map(|v| num(&v).max(0.)),
-                    roof_direction: roof_direction
-                        .then(|| layout(Layout::FillExtrusionRoofDirection).as_f64())
-                        .flatten(),
+                    shape,
+                    roof_height,
+                    roof_direction,
                 });
             }
             drop(triangles);

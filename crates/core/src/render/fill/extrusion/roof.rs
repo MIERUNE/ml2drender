@@ -1,159 +1,21 @@
 //! Split footprint triangles along ridges and changes of pitch. Starting from
 //! the triangulated footprint preserves cutouts and concave boundaries.
-use super::{RoofShape, Vertex};
-use crate::render::roof::{Profile as Planar, edge_cuts, mix, side as dot, split};
+use super::Vertex;
+use crate::render::roof::{Roof, mix};
 
 type Point = [f64; 2];
 
-#[derive(Clone, Copy)]
-enum Profile {
-    Flat,
-    Planar(Planar),
-    Round,
-    Dome { rectangular: bool },
-}
-
-pub(super) struct Roof {
-    profile: Profile,
-    top: f64,
-    rise: f64,
-    axes: [Vertex; 2],
-    cuts: Vec<Vertex>,
-}
-
 impl Roof {
-    pub(super) fn new(
-        shape: RoofShape,
-        ring: &[Point],
-        direction: Option<f64>,
-        height: Option<f64>,
-        top: f64,
-        base: f64,
-        meters: f64,
-    ) -> Self {
-        let flat = || Self { profile: Profile::Flat, top, rise: 0., axes: [[0.; 3]; 2], cuts: vec![] };
-        if shape == RoofShape::Flat || height == Some(0.) || base >= top || ring.len() < 3 {
-            return flat();
-        }
-        // u points downhill (clockwise from north), v runs along the ridge.
-        let [x, y] = if let Some(angle) = direction {
-            let (s, c) = angle.to_radians().sin_cos();
-            [s, -c]
-        } else {
-            let mut best = 0.;
-            let mut normal = [1., 0.];
-            for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-                let len = dx.hypot(dy);
-                if len > best {
-                    normal = [dy / len, -dx / len];
-                    best = len;
-                }
-            }
-            normal
-        };
-        let mut axes = [[x, y, 0.], [-y, x, 0.]];
-        let mut half = [0.; 2];
-        for (axis, width) in axes.iter_mut().zip(&mut half) {
-            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-            for &p in ring {
-                let d = dot(*axis, p);
-                lo = lo.min(d);
-                hi = hi.max(d);
-            }
-            *width = (hi - lo) * 0.5;
-            if *width < 1e-8 {
-                return flat();
-            }
-            axis[2] = -(hi + lo) * 0.5;
-            *axis = axis.map(|v| v / *width);
-        }
-        let rise = height.unwrap_or(half[0].min(half[1]) * meters * 0.5).clamp(0., top - base);
-        let mut cuts = Vec::new();
-        let mut cut = |a: f64, b: f64, c: f64| {
-            let mut line: Vertex = std::array::from_fn(|i| a * axes[0][i] + b * axes[1][i]);
-            line[2] += c;
-            cuts.push(line);
-        };
-        let profile = match shape {
-            RoofShape::Round | RoofShape::Dome => {
-                for i in 1..12 {
-                    let x = (std::f64::consts::PI * i as f64 / 12.).cos();
-                    cut(1., 0., x);
-                    if shape == RoofShape::Dome {
-                        cut(0., 1., x);
-                    }
-                }
-                if shape == RoofShape::Dome {
-                    // Retain a hemisphere over an elliptical footprint. For a
-                    // rectangle, taper smoothly all the way to its four edges
-                    // instead of cutting a circle through a coarse mesh.
-                    let rectangular = ring.iter().any(|&p| {
-                        let [u, v] = axes.map(|a| dot(a, p));
-                        u * u + v * v > 1.05
-                    });
-                    Profile::Dome { rectangular }
-                } else {
-                    Profile::Round
-                }
-            }
-            RoofShape::Flat => return flat(),
-            _ => {
-                let profile = Planar::new(shape, half[0], half[1]);
-                profile.creases(cut);
-                Profile::Planar(profile)
-            }
-        };
-        Self { profile, top, rise, axes, cuts }
-    }
-
-    fn uv(&self, p: Point) -> Point {
-        self.axes.map(|a| dot(a, p).clamp(-1., 1.))
-    }
-
-    pub(super) fn curved(&self) -> bool {
-        matches!(self.profile, Profile::Round | Profile::Dome { .. })
-    }
-
-    // Analytic normal of the height field. Scale (-dh/dx, -dh/dy, 1)
-    // by the normalized height to avoid division by zero at the eaves.
     pub(super) fn smooth_normal(&self, p: Point, units_per_meter: f64) -> Vertex {
-        let [u, v] = self.uv(p);
-        let (du, dv, z) = match self.profile {
-            Profile::Round => (u, 0., (1. - u * u).sqrt()),
-            Profile::Dome { rectangular: false } => (u, v, (1. - u * u - v * v).max(0.).sqrt()),
-            Profile::Dome { rectangular: true } => {
-                let (a, b) = (1. - u * u, 1. - v * v);
-                if a.max(b) < 1e-10 {
-                    // The derivative depends on the path at a corner. Use
-                    // the diagonal limit for every triangle meeting there.
-                    (u, v, 1.)
-                } else {
-                    (u * b, v * a, (a * b).sqrt())
-                }
-            }
-            _ => unreachable!("only curved roofs have smooth normals"),
-        };
-        let slope = |i: usize| self.rise * units_per_meter * (du * self.axes[0][i] + dv * self.axes[1][i]);
-        let (x, y) = (slope(0), slope(1));
-        let len = (x * x + y * y + z * z).sqrt();
-        [x / len, y / len, z / len]
+        self.sample(p, units_per_meter).1
     }
 
     fn vertex(&self, p: Point) -> Vertex {
-        let [u, v] = self.uv(p);
-        let h = match self.profile {
-            Profile::Flat => 1.,
-            Profile::Planar(profile) => profile.surface(u, v).0,
-            Profile::Round => (1. - u * u).max(0.).sqrt(),
-            Profile::Dome { rectangular: true } => ((1. - u * u) * (1. - v * v)).sqrt(),
-            Profile::Dome { rectangular: false } => (1. - u * u - v * v).max(0.).sqrt(),
-        };
-        [p[0], p[1], self.top - self.rise * (1. - h)]
+        [p[0], p[1], self.height(p)]
     }
 
-    pub(super) fn triangles(&self, tri: [Point; 3], mut emit: impl FnMut([Vertex; 3])) {
-        split(&tri, &self.cuts, &mut |part| {
+    pub(super) fn triangles(&self, tri: [Point; 3], cuts: &[Vertex], mut emit: impl FnMut([Vertex; 3])) {
+        self.facets(tri, cuts, &mut |part| {
             let first = self.vertex(part[0]);
             let mut prev = self.vertex(part[1]);
             for &p in &part[2..] {
@@ -165,23 +27,88 @@ impl Roof {
     }
 
     // Split walls at exactly the roof's creases. Gable ends use the wall paint.
-    pub(super) fn edge(&self, a: Point, b: Point, mut emit: impl FnMut(Vertex, Vertex)) {
+    pub(super) fn edge(&self, a: Point, b: Point, cuts: &[Vertex], outer: bool, mut emit: impl FnMut(Vertex, Vertex)) {
         let mut ts = Vec::new();
-        edge_cuts(&mut ts, &self.cuts, a, b, 1);
-        let mut start = self.vertex(a);
+        self.edge_cuts(&mut ts, cuts, a, b, outer);
+        let rim = |p: Point| [p[0], p[1], self.rim(p, outer)];
+        let mut start = rim(a);
         for t in ts {
-            let end = self.vertex(mix(a, b, t));
+            let end = rim(mix(a, b, t));
             emit(start, end);
             start = end;
         }
-        emit(start, self.vertex(b));
+        emit(start, rim(b));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::fill::RoofShape;
     const RING: [Point; 4] = [[-2., -4.], [2., -4.], [2., 4.], [-2., 4.]];
+
+    #[test]
+    fn tile_mesh_matches_cpu_heights_and_normals_after_camera_rotation() {
+        use super::super::roof_normal;
+        use crate::render::extrusion::cpu_roof_sample;
+
+        let bearing = 37_f64;
+        let (s, c) = bearing.to_radians().sin_cos();
+        let rotate = |[x, y]: Point| [c * x + s * y, c * y - s * x];
+        // Tile units are 2 m, screen pixels 0.5 m.
+        let screen = |p| {
+            let [x, y] = rotate(p);
+            [4. * x + 128., 4. * y + 93.]
+        };
+        let irregular = [[-3., -2.], [3., -3.], [4., 1.], [1., 4.], [-2., 3.]];
+        let circle = [[0., -4.], [2., 0.], [0., 4.], [-2., 0.]];
+        for ring in [&RING[..], &irregular, &circle] {
+            let pixels: Vec<_> = ring.iter().copied().map(screen).collect();
+            for name in [
+                "flat",
+                "skillion",
+                "gabled",
+                "gambrel",
+                "saltbox",
+                "hipped",
+                "half_hipped",
+                "mansard",
+                "pyramidal",
+                "round",
+                "dome",
+            ] {
+                let shape = RoofShape::parse(Some(name));
+                for (direction, rise) in [(None, None), (Some(0.), Some(5.)), (Some(23.), Some(25.)), (None, Some(0.))]
+                {
+                    let sample = cpu_roof_sample(shape, &pixels, direction, rise, bearing, 0.5);
+                    let tile = Roof::new(shape, ring, direction, rise, 15., 3., 2.);
+                    let cuts = tile.creases();
+                    let mut checked = 0;
+                    for i in 2..ring.len() {
+                        tile.triangles([ring[0], ring[i - 1], ring[i]], &cuts, |tri| {
+                            let [a, b, d] = tri;
+                            let area = (b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]);
+                            if area.abs() < 1e-8 {
+                                return;
+                            }
+                            let p = [0, 1].map(|k| (a[k] + b[k] + d[k]) / 3.);
+                            let (height, normal) = sample(screen(p));
+                            let expected =
+                                if tile.curved() { tile.smooth_normal(p, 0.5) } else { roof_normal(tri, 0.5) };
+                            let [x, y] = rotate([expected[0], expected[1]]);
+                            let diff = (f64::from(height) - tile.vertex(p)[2]).abs();
+                            assert!(diff < 1e-5, "{name} at {p:?}: height error {diff}");
+                            for (actual, want) in normal.into_iter().zip([x, y, expected[2]]) {
+                                assert!((f64::from(actual) - want).abs() < 1e-5, "{name} at {p:?}: {actual} vs {want}");
+                            }
+                            checked += 1;
+                        });
+                    }
+                    assert!(checked > 0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn curved_normals_follow_the_surface_in_metric_space() {
@@ -250,7 +177,7 @@ mod tests {
             let roof = Roof::new(RoofShape::parse(Some(shape)), &RING, None, Some(20.), 15., 3., 1.);
             let (mut area, mut peak) = (0., 0_f64);
             for tri in [[0, 1, 2], [2, 3, 0]] {
-                roof.triangles(tri.map(|i| RING[i]), |[a, b, c]| {
+                roof.triangles(tri.map(|i| RING[i]), &roof.creases(), |[a, b, c]| {
                     area += ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() * 0.5;
                     for p in [a, b, c] {
                         assert!((3. - 1e-8..=15. + 1e-8).contains(&p[2]));

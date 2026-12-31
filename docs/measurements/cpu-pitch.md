@@ -32,3 +32,16 @@ The ground compositor keeps the sample coordinates in double precision. With SIM
 For each visible pixel, the ground position below a wall or roof lies between the camera's vertical projection and the viewing ray's ground intercept. These positions fit inside a polygon with at most five vertices. The shadow field uses that polygon to select receiving rows. Casters outside it still contribute. A single snapshot also skips rows beyond the reach of shadows and ground AO. These savings grow as the far edge moves away, though the ground image still covers a rectangle.
 
 This measures the combined changes on one small street grid. Browser, WebGPU and Wasm timings are outside this comparison.
+
+## Shared roof geometry
+
+A second comparison uses `e41b054b` as the baseline and the same example with [shared roof geometry](../issues/webgpu-2d-sharing.md). The times below are medians of eight alternating runs per build after compilation, in thread CPU milliseconds on macOS arm64. Each run still takes the median of 21 frames.
+
+| Scene | 50° before | 50° shared | 60° before | 60° shared |
+|---|---:|---:|---:|---:|
+| Background and lot outlines | 1.79 | 1.72 | 2.19 | 2.05 |
+| Add buildings | 3.83 | 3.64 | 4.44 | 4.07 |
+| Add shadows and ground AO | 14.52 | 14.37 | 17.56 | 16.88 |
+| Switch to gambrel, half-hipped and mansard roofs | 17.53 | 17.06 | 19.92 | 19.47 |
+
+The ground checksums match. The example leaves roof height unset, so the new default of 25% of the shorter span (previously 35% on CPU) changes all three scenes with buildings. Even the unchanged ground varied by 4–6% between builds. These results show no obvious slowdown on this grid. They do not isolate the cost of the geometry change or measure curved roofs.

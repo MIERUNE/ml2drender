@@ -7,6 +7,7 @@
 //! and composites once with `fill-extrusion-opacity`.
 
 use super::fill::{Building, Buildings, RoofShape, SceneLight};
+use super::roof::Roof;
 use super::{Ctx, Layer, Target, TileFeatures, num, raster};
 use crate::expression::style::{Light, Paint, RootProperties};
 use crate::tile::mercator_lat;
@@ -168,103 +169,6 @@ impl LightParams {
     }
 }
 
-fn uses_radial_wedges(shape: RoofShape) -> bool {
-    matches!(shape, RoofShape::Pyramidal | RoofShape::Dome)
-}
-
-/// One star-shaped radial wedge `(center, v0, v1)` from a footprint's centroid to one outer edge.
-/// For any point `p` inside the wedge, writing `p - center = a*(v0 - c) + b*(v1 - c)` yields the
-/// exact radial fraction `t = a + b` in `[0, 1]` and constant gradient `grad_t = (dt/dx, dt/dy)`.
-#[derive(Clone, Copy)]
-struct RadialWedge {
-    /// Edge vector `e0 = v0 - center`.
-    e0: [f64; 2],
-    /// Edge vector `e1 = v1 - center`.
-    e1: [f64; 2],
-    /// `1 / cross(e0, e1)` (positive when oriented CCW in y-down screen coordinates).
-    inv_det: f64,
-    /// Constant gradient `(dt/dx, dt/dy)` in pixel units inside this wedge.
-    grad_t: [f64; 2],
-}
-
-struct RadialFootprint {
-    center: [f64; 2],
-    wedges: Vec<RadialWedge>,
-}
-
-impl RadialFootprint {
-    /// Build a radial decomposition around the area-weighted centroid of `outer` if every edge
-    /// faces strictly outward from the centroid (i.e. star-shaped with respect to the centroid).
-    fn from_ring(outer: &[[f64; 2]]) -> Option<Self> {
-        let mut m = outer.len();
-        if m >= 2 && (outer[0][0] - outer[m - 1][0]).abs() < 1e-9 && (outer[0][1] - outer[m - 1][1]).abs() < 1e-9 {
-            m -= 1;
-        }
-        if m < 3 {
-            return None;
-        }
-        let ring = &outer[..m];
-
-        // Area-weighted polygon centroid (exact for regular/irregular convex rings).
-        let mut area2 = 0.0;
-        let mut cx = 0.0;
-        let mut cy = 0.0;
-        for i in 0..m {
-            let p = ring[i];
-            let q = ring[(i + 1) % m];
-            let cross = p[0] * q[1] - q[0] * p[1];
-            area2 += cross;
-            cx += (p[0] + q[0]) * cross;
-            cy += (p[1] + q[1]) * cross;
-        }
-        if area2.abs() < 1e-6 {
-            return None;
-        }
-        let center = [cx / (3.0 * area2), cy / (3.0 * area2)];
-        let ccw = area2 > 0.0;
-
-        let mut wedges = Vec::with_capacity(m);
-        for i in 0..m {
-            let (v0, v1) = if ccw { (ring[i], ring[(i + 1) % m]) } else { (ring[(i + 1) % m], ring[i]) };
-            let e0 = [v0[0] - center[0], v0[1] - center[1]];
-            let e1 = [v1[0] - center[0], v1[1] - center[1]];
-            let det = e0[0] * e1[1] - e0[1] * e1[0];
-            if det <= 1e-6 {
-                // Non-star-shaped edge relative to centroid; fall back to OBB frame.
-                return None;
-            }
-            let inv_det = 1.0 / det;
-            // For p - c = [rx, ry]:
-            //   a = (rx * e1.y - ry * e1.x) / det
-            //   b = (e0.x * ry - e0.y * rx) / det
-            //   t = a + b = (rx * (e1.y - e0.y) + ry * (e0.x - e1.x)) / det
-            let grad_t = [(e1[1] - e0[1]) * inv_det, (e0[0] - e1[0]) * inv_det];
-            wedges.push(RadialWedge { e0, e1, inv_det, grad_t });
-        }
-        Some(Self { center, wedges })
-    }
-
-    /// Return `(t, grad_t)` for point `p` inside the star-shaped footprint.
-    #[inline]
-    fn eval(&self, p: [f64; 2]) -> Option<(f64, [f64; 2])> {
-        let rx = p[0] - self.center[0];
-        let ry = p[1] - self.center[1];
-        for w in &self.wedges {
-            let a = (rx * w.e1[1] - ry * w.e1[0]) * w.inv_det;
-            if a < -1e-6 {
-                continue;
-            }
-            let b = (w.e0[0] * ry - w.e0[1] * rx) * w.inv_det;
-            if b < -1e-6 {
-                continue;
-            }
-            let t = (a + b).clamp(0.0, 1.0);
-            return Some((t, w.grad_t));
-        }
-        None
-    }
-}
-
 // Flat roofs have a single normal. Precompute both endpoints and per-material
 // lighting constants so fractional shadows avoid per-pixel luminance/ndotl math.
 struct RoofPaint {
@@ -404,73 +308,8 @@ struct FeatureShape {
     bbox: [f64; 4],
     height: f32,
     base: f32,
-    eaves: f32,
     color: [u8; 3],
-    roof_shape: RoofShape,
-    /// Oriented bounding box frame `(center, axis_u, axis_v, half_u, half_v)` for pitched roofs.
-    frame: RoofFrame,
-    /// Exact radial wedge decomposition of the outer footprint for `pyramidal` and `dome`.
-    radial: Option<RadialFootprint>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct RoofFrame {
-    center: [f64; 2],
-    /// Unit descent axis (perpendicular to ridge for gabled/round/saltbox).
-    u: [f64; 2],
-    /// Unit ridge axis.
-    v: [f64; 2],
-    half_u: f64,
-    half_v: f64,
-}
-
-impl RoofFrame {
-    fn compute(pts: &[[f64; 2]], explicit_dir: Option<f64>) -> Self {
-        let m = pts.len();
-        if m == 0 {
-            return Self { center: [0.0; 2], u: [1.0, 0.0], v: [0.0, 1.0], half_u: 1.0, half_v: 1.0 };
-        }
-        let u = if let Some(rad) = explicit_dir {
-            // Azimuth clockwise from north -> screen (sin, -cos)
-            [rad.sin(), -rad.cos()]
-        } else {
-            // Infer ridge from the longest polygon edge (including closing edge), so slope axis `u`
-            // is perpendicular to it.
-            let mut best_len2 = 0.0;
-            let mut best_v = [1.0, 0.0];
-            for i in 0..m {
-                let p0 = pts[i];
-                let p1 = pts[(i + 1) % m];
-                let dx = p1[0] - p0[0];
-                let dy = p1[1] - p0[1];
-                let len2 = dx * dx + dy * dy;
-                // Opposite walls are as long. The first one wins in every view, whatever their rounding.
-                if len2 > best_len2 * (1.0 + 1e-6) {
-                    best_len2 = len2;
-                    let len = len2.sqrt();
-                    best_v = [dx / len, dy / len];
-                }
-            }
-            [-best_v[1], best_v[0]]
-        };
-        let v = [-u[1], u[0]];
-        let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &p in pts {
-            let pu = p[0] * u[0] + p[1] * u[1];
-            let pv = p[0] * v[0] + p[1] * v[1];
-            min_u = min_u.min(pu);
-            max_u = max_u.max(pu);
-            min_v = min_v.min(pv);
-            max_v = max_v.max(pv);
-        }
-        let cu = 0.5 * (min_u + max_u);
-        let cv = 0.5 * (min_v + max_v);
-        let center = [u[0] * cu + v[0] * cv, u[1] * cu + v[1] * cv];
-        let half_u = (0.5 * (max_u - min_u)).max(1e-3);
-        let half_v = (0.5 * (max_v - min_v)).max(1e-3);
-        Self { center, u, v, half_u, half_v }
-    }
+    roof: Roof,
 }
 
 /// Meters per physical pixel at the viewport center.
@@ -564,23 +403,40 @@ impl Raised {
         Self { shape: b.shape, height, base, roof_height: b.roof_height, direction: b.roof_direction.map(north) }
     }
 
-    /// The frame over `outer` in output pixels, the height of the eaves, and the radial faces.
-    fn over(&self, outer: &[[f64; 2]], bearing_deg: f64, m_per_px: f64) -> (RoofFrame, f32, Option<RadialFootprint>) {
-        let Self { shape, height, base, roof_height, direction } = *self;
-        if shape == RoofShape::Flat {
-            return (RoofFrame::default(), height, None);
-        }
-        let frame = RoofFrame::compute(outer, direction.map(|deg| (deg - bearing_deg).to_radians()));
-        let rise = roof_height.map_or_else(
-            || {
-                let span_m = (2.0 * frame.half_u.min(frame.half_v) * m_per_px) as f32;
-                (0.35 * span_m).min(height - base)
-            },
-            |rise| rise as f32,
-        );
-        let eaves = (height - rise.max(0.0)).max(base);
-        (frame, eaves, uses_radial_wedges(shape).then(|| RadialFootprint::from_ring(outer)).flatten())
+    fn over(&self, outer: &[[f64; 2]], bearing_deg: f64, m_per_px: f64) -> Roof {
+        Roof::new(
+            self.shape,
+            outer,
+            self.direction.map(|deg| deg - bearing_deg),
+            self.roof_height,
+            f64::from(self.height),
+            f64::from(self.base),
+            m_per_px,
+        )
     }
+}
+
+impl Roof {
+    // In the shadow pass inlining eliminates all normal calculations.
+    #[inline]
+    fn at(&self, p: [f64; 2], m_per_px: f64) -> (f32, [f32; 3]) {
+        let (z, normal) = self.sample(p, 1. / m_per_px);
+        (z as f32, normal.map(|v| v as f32))
+    }
+}
+
+#[cfg(all(test, feature = "gpu-prototype"))]
+pub(super) fn cpu_roof_sample(
+    shape: RoofShape,
+    ring: &[[f64; 2]],
+    direction: Option<f64>,
+    roof_height: Option<f64>,
+    bearing: f64,
+    meters_per_pixel: f64,
+) -> impl Fn([f64; 2]) -> (f32, [f32; 3]) {
+    let raised = Raised { shape, direction, roof_height, height: 15., base: 3. };
+    let roof = raised.over(ring, bearing, meters_per_pixel);
+    move |p| roof.at(p, meters_per_pixel)
 }
 
 /// Draw a `fill-extrusion` layer with ground AO and directional shadows. Map tiles look at
@@ -704,7 +560,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             }
             any_elevated |= base > 0.01 && height > base;
             max_height_m = max_height_m.max(height);
-            let (frame, eaves, radial) =
+            let roof =
                 Raised::new(building, ctx, tile, footprint.points[0]).over(outer, ctx.transform.bearing_deg, m_per_px);
             let start = faces.len();
             append_faces(&mut faces, &screen, footprint.triangles.as_chunks::<3>().0);
@@ -713,11 +569,8 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
                 bbox: [min_x, min_y, max_x, max_y],
                 height,
                 base,
-                eaves,
                 color: building.roof,
-                roof_shape: building.shape,
-                frame,
-                radial,
+                roof,
             });
         }
     });
@@ -765,7 +618,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let visible = window.width() * (window.y1 - window.y0);
     let ao_n = ao_win.width() * (ao_win.y1 - ao_win.y0);
     let n = bw * bh;
-    let flat = shapes.iter().all(|s| s.height <= s.eaves + 1e-4);
+    let flat = shapes.iter().all(|s| s.roof.flat());
     let unlit = flat && !shadows && ao_radius_px <= 0.0;
     if unlit && shapes.iter().all(|s| s.color == shapes[0].color) {
         // It does not matter which roof a pixel shows, only how much of it they cover.
@@ -1421,9 +1274,7 @@ fn rasterize_roof(
     id: u32,
 ) {
     let shape = &shapes[id as usize];
-    let flat = shape.roof_shape == RoofShape::Flat || shape.height <= shape.eaves + 1e-4;
-    let rise = shape.height - shape.eaves;
-    let frame = shape.frame;
+    let flat = shape.roof.flat();
     let track_ao = !ao_emitter.is_empty() && ao_strength > 0.0;
     let in_window = window.x0 < window.x1
         && window.y0 < window.y1
@@ -1466,16 +1317,7 @@ fn rasterize_roof(
                 let z = if flat {
                     shape.height
                 } else {
-                    eval_pitched_roof(
-                        shape.roof_shape,
-                        frame,
-                        shape.radial.as_ref(),
-                        [x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y],
-                        shape.eaves,
-                        rise,
-                        m_per_px,
-                    )
-                    .0
+                    shape.roof.at([x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y], m_per_px).0
                 };
                 if let Some(cols) = columns.as_deref_mut() {
                     cols.insert(idx, height_buf[idx], shape.base, z);
@@ -1567,9 +1409,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
     id: u32,
 ) {
     let shape = &shapes[id as usize];
-    let flat = shape.roof_shape == RoofShape::Flat || shape.height <= shape.eaves + 1e-4;
-    let rise = shape.height - shape.eaves;
-    let frame = shape.frame;
+    let flat = shape.roof.flat();
     let track_ao = !ao_emitter.is_empty() && ao_strength > 0.0;
     let win_w = window.width();
     let wx0_3 = 3 * window.x0;
@@ -1751,15 +1591,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
                 let (z, normal) = if flat {
                     (shape.height, [0.0f32, 0.0, 1.0])
                 } else {
-                    eval_pitched_roof(
-                        shape.roof_shape,
-                        frame,
-                        shape.radial.as_ref(),
-                        [x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y],
-                        shape.eaves,
-                        rise,
-                        m_per_px,
-                    )
+                    shape.roof.at([x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y], m_per_px)
                 };
                 if let Some(cols) = columns.as_deref_mut() {
                     cols.insert(idx, height_buf[idx], shape.base, z);
@@ -1802,9 +1634,7 @@ fn rasterize_roof_scalar(
     id: u32,
 ) {
     let shape = &shapes[id as usize];
-    let flat = shape.roof_shape == RoofShape::Flat || shape.height <= shape.eaves + 1e-4;
-    let rise = shape.height - shape.eaves;
-    let frame = shape.frame;
+    let flat = shape.roof.flat();
     let track_ao = !ao_emitter.is_empty() && ao_strength > 0.0;
     let win_w = window.width();
     let wx0_3 = 3 * window.x0;
@@ -1902,15 +1732,7 @@ fn rasterize_roof_scalar(
             let (z, normal) = if flat {
                 (shape.height, [0.0f32, 0.0, 1.0])
             } else {
-                eval_pitched_roof(
-                    shape.roof_shape,
-                    frame,
-                    shape.radial.as_ref(),
-                    [x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y],
-                    shape.eaves,
-                    rise,
-                    m_per_px,
-                )
+                shape.roof.at([x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y], m_per_px)
             };
             if let Some(cols) = columns.as_deref_mut() {
                 cols.insert(idx, height_buf[idx], shape.base, z);
@@ -1931,108 +1753,6 @@ fn rasterize_roof_scalar(
     for face in faces {
         face.pixel_rows((origin_x, origin_y, bw, bh), &mut flush_row);
     }
-}
-
-// The shadow field needs only heights. Inlining removes the gradient and
-// normal normalization there, while the color pass consumes both results.
-#[inline]
-fn eval_pitched_roof(
-    shape: RoofShape,
-    frame: RoofFrame,
-    radial: Option<&RadialFootprint>,
-    p: [f64; 2],
-    eaves: f32,
-    rise: f32,
-    m_per_px: f64,
-) -> (f32, [f32; 3]) {
-    let rx = p[0] - frame.center[0];
-    let ry = p[1] - frame.center[1];
-    let du = rx * frame.u[0] + ry * frame.u[1];
-    let dv = rx * frame.v[0] + ry * frame.v[1];
-
-    match shape {
-        RoofShape::Skillion
-        | RoofShape::Gabled
-        | RoofShape::Gambrel
-        | RoofShape::Saltbox
-        | RoofShape::Hipped
-        | RoofShape::HalfHipped
-        | RoofShape::Mansard => {
-            let profile = super::roof::Profile::new(shape, frame.half_u, frame.half_v);
-            let u = (du / frame.half_u).clamp(-1., 1.);
-            let v = (dv / frame.half_v).clamp(-1., 1.);
-            let (height, [su, sv]) = profile.surface(u, v);
-            let slope = f64::from(rise) / m_per_px;
-            let x = su * slope / frame.half_u;
-            let y = sv * slope / frame.half_v;
-            let [nx, ny] = [0, 1].map(|k| (x * frame.u[k] + y * frame.v[k]) as f32);
-            (eaves + rise * height as f32, normalize3([nx, ny, 1.]))
-        }
-        RoofShape::Round => {
-            // Barrel vault arched across `u`, running along ridge `v`.
-            let nu = (du / frame.half_u).clamp(-1.0, 1.0);
-            let h_frac = (1.0 - nu * nu).max(0.0).sqrt() as f32;
-            let z = eaves + rise * h_frac;
-            let dz_du_m = -(nu as f32 * rise) / ((frame.half_u * m_per_px) as f32 * h_frac.max(0.18));
-            let n = normalize3([-frame.u[0] as f32 * dz_du_m, -frame.u[1] as f32 * dz_du_m, 1.0]);
-            (z, n)
-        }
-        RoofShape::Pyramidal => {
-            if let Some((t, grad_t)) = radial.and_then(|r| r.eval(p)) {
-                // z(t) = eaves + rise * (1 - t) -> -grad(z) = (rise / m_per_px) * grad_t
-                let z = eaves + rise * (1.0 - t as f32);
-                let scale = (f64::from(rise) / m_per_px) as f32;
-                let n = normalize3([grad_t[0] as f32 * scale, grad_t[1] as f32 * scale, 1.0]);
-                return (z, n);
-            }
-            let nu = (du.abs() / frame.half_u).clamp(0.0, 1.0);
-            let nv = (dv.abs() / frame.half_v).clamp(0.0, 1.0);
-            let t = nu.max(nv) as f32;
-            let z = eaves + rise * (1.0 - t);
-            let (axis, sign, half) = if nu >= nv {
-                (frame.u, if du >= 0.0 { 1.0f32 } else { -1.0 }, frame.half_u)
-            } else {
-                (frame.v, if dv >= 0.0 { 1.0f32 } else { -1.0 }, frame.half_v)
-            };
-            let slope = rise / (half * m_per_px) as f32;
-            (z, normalize3([axis[0] as f32 * sign * slope, axis[1] as f32 * sign * slope, 1.0]))
-        }
-        RoofShape::Dome => {
-            // MapLibre Style Spec: "A dome profile extruded radially over the footprint."
-            // Using exact radial fraction `t` in [0, 1] from centroid to the polygon boundary:
-            //   z(t) = eaves + rise * sqrt(1 - t^2)
-            //   -grad(z) = (rise * t / (sqrt(1 - t^2) * m_per_px)) * grad_t
-            // On circular/octagonal footprints this yields a smooth hemispherical dome; on
-            // rectangular footprints every outer edge smoothly meets `eaves` (radial cloister dome)
-            // with exact outward surface normals and zero dead flat corners.
-            let (t, grad_t) = if let Some(pair) = radial.and_then(|r| r.eval(p)) {
-                pair
-            } else {
-                let nu = du.abs() / frame.half_u;
-                let nv = dv.abs() / frame.half_v;
-                if nu >= nv {
-                    let s = if du >= 0.0 { 1.0 } else { -1.0 };
-                    (nu.clamp(0.0, 1.0), [frame.u[0] * s / frame.half_u, frame.u[1] * s / frame.half_u])
-                } else {
-                    let s = if dv >= 0.0 { 1.0 } else { -1.0 };
-                    (nv.clamp(0.0, 1.0), [frame.v[0] * s / frame.half_v, frame.v[1] * s / frame.half_v])
-                }
-            };
-            let tf = t as f32;
-            let h_frac = (1.0 - tf * tf).max(0.0).sqrt();
-            let z = eaves + rise * h_frac;
-            let slope_factor = (rise * tf) / (h_frac.max(0.22) * m_per_px as f32);
-            let n = normalize3([grad_t[0] as f32 * slope_factor, grad_t[1] as f32 * slope_factor, 1.0]);
-            (z, n)
-        }
-        RoofShape::Flat => (eaves + rise, [0.0, 0.0, 1.0]),
-    }
-}
-
-#[inline]
-fn normalize3(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-    [v[0] / len, v[1] / len, v[2] / len]
 }
 
 // A vertical distance above the radius cannot contribute. One byte per
@@ -3897,7 +3617,7 @@ fn smooth4<S: fearless_simd::Simd>(simd: S, raw: &[f32], height: &[f32], w: usiz
 
 #[cfg(test)]
 mod tests {
-    use super::{RadialFootprint, RoofFrame, RoofShape, perspective, uses_radial_wedges};
+    use super::{Roof, RoofShape};
     use crate::{Renderer, View};
     use crate::{projection::test_crs, reproject::ProjectedView};
     use serde_json::json;
@@ -4165,17 +3885,14 @@ mod tests {
 
     #[test]
     fn joined_roofs_match_triangles_across_clips_and_elevated_columns() {
-        use super::{FeatureShape, RoofFace, RoofFrame, RoofShape, RoofWindow, ShadowColumns};
+        use super::{FeatureShape, RoofFace, RoofWindow, ShadowColumns};
         let shapes = [12., 8.].map(|height| FeatureShape {
             faces: 0..1,
             bbox: [-2., -1., 18., 7.],
             height,
             base: 0.,
-            eaves: height,
             color: [0; 3],
-            roof_shape: RoofShape::Flat,
-            frame: RoofFrame::default(),
-            radial: None,
+            roof: Roof::horizontal(f64::from(height)),
         });
         let draw = |faces: &[RoofFace]| {
             let mut heights = [-1.; 19 * 7];
@@ -4229,11 +3946,8 @@ mod tests {
             bbox: [0., 0., 11., 1.],
             height,
             base: 0.,
-            eaves: height,
             color: [0; 3],
-            roof_shape: super::RoofShape::Flat,
-            frame: super::RoofFrame::default(),
-            radial: None,
+            roof: Roof::horizontal(f64::from(height)),
         });
         let mut ids = [0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0];
         let heights = [-1., 2., -1., -1., -1., -1., 2., 11., -1., -1., 2.];
@@ -4260,11 +3974,8 @@ mod tests {
             bbox: [0., 0., 3., 3.],
             height: 2.,
             base: 0.,
-            eaves: 2.,
             color: [0; 3],
-            roof_shape: super::RoofShape::Flat,
-            frame: super::RoofFrame::default(),
-            radial: None,
+            roof: Roof::horizontal(2.),
         });
         for i in 0..shapes.len() {
             super::rasterize_roof(
@@ -4298,11 +4009,8 @@ mod tests {
             bbox: [0., 0., 19., 4.],
             height,
             base: 0.,
-            eaves: height,
             color: [0; 3],
-            roof_shape: super::RoofShape::Flat,
-            frame: super::RoofFrame::default(),
-            radial: None,
+            roof: Roof::horizontal(f64::from(height)),
         };
         let shapes = [make_shape(10.), make_shape(10.)];
         let draw = |normals: &mut [[f32; 3]], ao, window: super::RoofWindow| {
@@ -5241,9 +4949,7 @@ mod tests {
             let (mut indices, mut cut) = (Vec::new(), earcut::Earcut::new());
             cut.earcut(ring.iter().copied(), &[], &mut indices);
             for shape in shapes {
-                let radial = uses_radial_wedges(shape).then(|| RadialFootprint::from_ring(&ring)).flatten();
-                let frame = RoofFrame::compute(&ring, None);
-                let roof = perspective::Roof { shape, frame, radial, eaves: 5., rise: 20., m_per_px: 1. };
+                let roof = Roof::new(shape, &ring, None, Some(20.), 25., 0., 1.);
                 let creases = roof.creases();
                 let mut covered = 0.;
                 for t in indices.as_chunks::<3>().0 {
@@ -5251,8 +4957,8 @@ mod tests {
                         covered += area(part).abs();
                         let n = part.len() as f64;
                         let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / n);
-                        let mean = part.iter().map(|&p| f64::from(roof.at(p).0)).sum::<f64>() / n;
-                        let miss = (f64::from(roof.at(middle).0) - mean).abs();
+                        let mean = part.iter().map(|&p| f64::from(roof.at(p, 1.).0)).sum::<f64>() / n;
+                        let miss = (f64::from(roof.at(middle, 1.).0) - mean).abs();
                         assert!(miss < if roof.curved() { 1. } else { 1e-3 }, "{shape:?}: {miss} at {middle:?}");
                     });
                 }
@@ -5398,17 +5104,6 @@ mod tests {
         r.set_keep_buckets(false);
         r.render().unwrap();
         assert_eq!(r.shadow_strips.borrow().shared(&before), (0, 0));
-    }
-
-    #[test]
-    fn a_square_roof_keeps_its_direction_in_every_view() {
-        let ring = [[0., 0.], [20., 0.], [20., 20.], [0., 20.]];
-        for deg in 0..360 {
-            let (s, c) = (f64::from(deg) + 0.3).to_radians().sin_cos();
-            let turned = ring.map(|[x, y]| [x * c - y * s + 1234.5, x * s + y * c + 987.6]);
-            let v = RoofFrame::compute(&turned, None).v;
-            assert!(v[0] * c + v[1] * s < -0.999, "{deg}: {v:?}");
-        }
     }
 
     fn projected(method: &str, params: &[(&str, f64)], [x, y]: [f64; 2], units: f64, bearing: f64) -> ProjectedView {

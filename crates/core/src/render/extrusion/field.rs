@@ -5,7 +5,7 @@
 //! roofs compare their own height with it. Nothing here depends on the position of the camera, so a moved
 //! view reads the same cells.
 use super::{
-    AoStrengths, Ctx, FeatureShape, Layer, LightParams, Raised, RoofFace, RoofFrame, RoofWindow, ShadowColumns,
+    AoStrengths, Ctx, FeatureShape, Layer, LightParams, Raised, Roof, RoofFace, RoofWindow, ShadowColumns,
     TileFeatures, append_faces, compute_ground_ao_window, rasterize_roof, repeated,
 };
 use crate::hash::FxHasher;
@@ -431,11 +431,8 @@ fn collect(
                 bbox,
                 height: b.height as f32,
                 base: b.base as f32,
-                eaves: b.height as f32,
                 color: b.roof,
-                roof_shape: b.shape,
-                frame: RoofFrame::default(),
-                radial: None,
+                roof: Roof::horizontal(b.height),
             });
             out.ranges.push([start..start + outer, start..out.points.len(), first..out.triangles.len()]);
             out.raised.push(Raised::new(b, ctx, tile, footprint.points[0]));
@@ -460,8 +457,7 @@ impl Shapes {
             append_faces(&mut self.faces, &self.points[points], self.triangles[triangles].as_chunks::<3>().0);
             let shape = &mut self.shapes[i];
             shape.faces = first..self.faces.len();
-            (shape.frame, shape.eaves, shape.radial) =
-                self.raised[i].over(&self.points[outer], self.turn_deg, self.m_per_cell);
+            shape.roof = self.raised[i].over(&self.points[outer], self.turn_deg, self.m_per_cell);
         }
     }
 }
@@ -845,11 +841,8 @@ mod tests {
                         bbox: [x0, y0, x1, y1],
                         height: high,
                         base: low,
-                        eaves: high,
                         color: [0; 3],
-                        roof_shape: RoofShape::Flat,
-                        frame: RoofFrame::default(),
-                        radial: None,
+                        roof: Roof::horizontal(f64::from(high)),
                     }],
                     points: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
                     triangles: vec![0, 1, 2, 0, 2, 3],

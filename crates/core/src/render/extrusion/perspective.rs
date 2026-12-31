@@ -1,16 +1,13 @@
 //! Roofs and walls in camera space, with a straight-down fast path at zero pitch.
 //! Which surface hides which depends on the camera, so this needs a depth buffer. It is allocated on
 //! the first such layer of a frame and shared by the later ones, as in GL JS.
-use super::{
-    Ctx, Layer, LightParams, RadialFootprint, Raised, RoofFrame, RoofShape, Target, TileFeatures, eval_pitched_roof,
-    meters_per_pixel, num, raster,
-};
+use super::{Ctx, Layer, LightParams, Raised, Roof, RoofShape, Target, TileFeatures, meters_per_pixel, num, raster};
 use crate::expression::style::Paint;
 use crate::render::fill::Buildings;
 use crate::render::{EXTENT, dummy_tile};
 
 use super::field::{Field, Grid};
-use crate::render::roof::{edge_cuts, mix, side, split};
+use crate::render::roof::mix;
 
 type Point = [f64; 2];
 
@@ -23,86 +20,6 @@ pub(super) fn hidden_margin(ctx: &Ctx, clip: [usize; 4], height_px: f64) -> [usi
     let gap = |edge: usize, k: usize| (center[k] - edge as f64) * (1. - nearest);
     [gap(clip[0], 0).min(0.), gap(clip[1], 1).min(0.), gap(clip[2], 0).max(0.), gap(clip[3], 1).max(0.)]
         .map(|v| v.abs().ceil() as usize)
-}
-
-/// A raised roof above output pixels.
-pub(super) struct Roof {
-    pub(super) shape: RoofShape,
-    pub(super) frame: RoofFrame,
-    pub(super) radial: Option<RadialFootprint>,
-    pub(super) eaves: f32,
-    pub(super) rise: f32,
-    pub(super) m_per_px: f64,
-}
-
-/// The strips of a curved profile from its ridge to the eaves.
-const STRIPS: usize = 8;
-
-impl Roof {
-    pub(super) fn curved(&self) -> bool {
-        matches!(self.shape, RoofShape::Round | RoofShape::Dome)
-    }
-
-    pub(super) fn at(&self, p: Point) -> (f32, [f32; 3]) {
-        eval_pitched_roof(self.shape, self.frame, self.radial.as_ref(), p, self.eaves, self.rise, self.m_per_px)
-    }
-
-    /// Where the roof bends, apart from radial faces. Curves are cut into strips.
-    pub(super) fn creases(&self) -> Vec<[f64; 3]> {
-        let RoofFrame { center, u, v, half_u, half_v } = self.frame;
-        // Zero where `a * du + b * dv + c` is, in pixels from the center along the two axes.
-        let line = |a: f64, b: f64, c: f64| {
-            let [x, y] = [0, 1].map(|k| a * u[k] + b * v[k]);
-            [x, y, c - x * center[0] - y * center[1]]
-        };
-        let bend = |i: usize| (std::f64::consts::FRAC_PI_2 * i as f64 / STRIPS as f64).sin();
-        let mut out = Vec::new();
-        match self.shape {
-            RoofShape::Flat => {}
-            RoofShape::Round => {
-                out.push(line(1., 0., 0.));
-                out.extend((1..STRIPS).flat_map(|i| [-1., 1.].map(|s| line(1., 0., s * bend(i) * half_u))));
-            }
-            RoofShape::Pyramidal | RoofShape::Dome if self.radial.is_none() => {
-                out.extend([-1., 1.].map(|s| line(1. / half_u, s / half_v, 0.)));
-                if self.shape == RoofShape::Dome {
-                    for i in 1..STRIPS {
-                        out.extend([-1., 1.].map(|s| line(1., 0., s * bend(i) * half_u)));
-                        out.extend([-1., 1.].map(|s| line(0., 1., s * bend(i) * half_v)));
-                    }
-                }
-            }
-            RoofShape::Pyramidal | RoofShape::Dome => {}
-            shape => crate::render::roof::Profile::new(shape, half_u, half_v)
-                .creases(|a, b, c| out.push(line(a / half_u, b / half_v, c))),
-        }
-        out
-    }
-
-    /// Cut a triangle of the footprint into convex parts that are flat, or nearly flat on a curve.
-    pub(super) fn facets(&self, triangle: [Point; 3], creases: &[[f64; 3]], emit: &mut impl FnMut(&[Point])) {
-        let Some(radial) = &self.radial else { return split(&triangle, creases, emit) };
-        let c = radial.center;
-        for wedge in &radial.wedges {
-            // Zero on the two sides and positive between them.
-            let through = |[x, y]: Point, s: f64| [-y * s, x * s, (y * c[0] - x * c[1]) * s];
-            let sides = [through(wedge.e0, 1.), through(wedge.e1, -1.)];
-            let mut lines = Vec::new();
-            if self.shape == RoofShape::Dome {
-                let [x, y] = wedge.grad_t;
-                lines.extend((1..STRIPS).map(|i| {
-                    let t = (std::f64::consts::FRAC_PI_2 * i as f64 / STRIPS as f64).sin();
-                    [x, y, -x * c[0] - y * c[1] - t]
-                }));
-            }
-            split(&triangle, &sides, &mut |part| {
-                let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64);
-                if sides.iter().all(|&s| side(s, middle) > 0.) {
-                    split(part, &lines, emit);
-                }
-            });
-        }
-    }
 }
 
 struct Canvas<'a> {
@@ -320,11 +237,9 @@ pub(super) fn draw(
             }
             let roof = (building.is_area() && building.shape != RoofShape::Flat).then(|| {
                 let outer = &screen[..footprint.ring_lens[0]];
-                let (frame, eaves, radial) =
-                    Raised::new(building, ctx, tile, footprint.points[0]).over(outer, t.bearing_deg, m_per_px);
-                Roof { shape: building.shape, frame, radial, eaves, rise: building.height as f32 - eaves, m_per_px }
+                Raised::new(building, ctx, tile, footprint.points[0]).over(outer, t.bearing_deg, m_per_px)
             });
-            let roof = roof.filter(|roof| roof.rise > 1e-4);
+            let roof = roof.filter(|roof| !roof.flat());
             let creases = roof.as_ref().map(Roof::creases).unwrap_or_default();
             if (roof.is_some() && top > near || pitch.is_some()) && building.is_area() {
                 let mut facet = |part: &[Point]| {
@@ -334,11 +249,11 @@ pub(super) fn draw(
                     let slope = |n: [f32; 3]| (light.facing(n), 0.5 * cell_m * n[0].hypot(n[1]) / n[2].max(0.1));
                     let plain = match &roof {
                         None => Some((up, 0.)),
-                        Some(r) if !r.curved() => Some(slope(r.at(middle).1)),
+                        Some(r) if !r.curved() => Some(slope(r.at(middle, m_per_px).1)),
                         Some(_) => None,
                     };
                     let corner = |p: Point| {
-                        let h = roof.as_ref().map_or(building.height, |r| f64::from(r.at(p).0));
+                        let h = roof.as_ref().map_or(building.height, |r| r.height(p));
                         [p[0], p[1], h * px_per_m, 0.]
                     };
                     let first = corner(part[0]);
@@ -363,7 +278,7 @@ pub(super) fn draw(
                                         }
                                         let (p, height) = lens.position([cx, cy], 1. / q);
                                         let (facing, lift) =
-                                            plain.unwrap_or_else(|| slope(roof.as_ref().unwrap().at(p).1));
+                                            plain.unwrap_or_else(|| slope(roof.as_ref().unwrap().at(p, m_per_px).1));
                                         let z = height / px_per_m;
                                         let shadow = shadows.map_or(0., |(f, g)| f.shadow(g, p, z as f32 + lift));
                                         round(light.surface(building.roof, facing, 1., shadow))
@@ -501,13 +416,9 @@ pub(super) fn draw(
                         continue;
                     };
                     // The wall ends at the roof, which can bend above it.
-                    // Around a courtyard a radial roof can bend anywhere.
-                    let strips = if roof.radial.is_some() && k != 0 { STRIPS } else { 1 };
-                    edge_cuts(&mut cuts, &creases, a, b, strips);
+                    roof.edge_cuts(&mut cuts, &creases, a, b, k == 0);
                     let rim = |p: Point| {
-                        // The distance to a radial roof can miss 1 at the edge by its rounding.
-                        let z = if roof.radial.is_some() && k == 0 { roof.eaves } else { roof.at(p).0 };
-                        let z = (f64::from(z) * px_per_m).clamp(base_px, upper);
+                        let z = (roof.rim(p, k == 0) * px_per_m).clamp(base_px, upper);
                         [z, (z - base_px) / (height_px - base_px)]
                     };
                     let (mut p, mut start) = (a, rim(a));
