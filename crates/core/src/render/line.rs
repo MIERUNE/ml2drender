@@ -1559,6 +1559,35 @@ mod tests {
     }
 
     #[test]
+    fn flat_dash_spans_match_stable_sampling_at_joins_and_restarts() {
+        use crate::render::line_segment::{Cap, DashPaint, Join, PathPainter, Scratch, Shift, ThinLayout};
+
+        // Axis-aligned steps are exact in f32. The stable pan path computes
+        // both endpoint distances at every pixel and serves as a reference.
+        let layout = ThinLayout { cap: Cap::Butt, join: Join::Miter, miter_limit: 2., round_limit: 1.05 };
+        for round in [false, true] {
+            let texture = make_dash(&[2., 1.], round);
+            let dash = DashPaint { texture: &texture, gamma: 0.15, scale: 1. / 6. };
+            let draw = |stable| {
+                let mut target = Target::new(64, 32);
+                let color = [0.5, 0., 0., 0.5];
+                let painter = PathPainter::new([5, 0, 60, 32], layout, color, 1.5, 1., Shift::default(), stable);
+                let mut scratch = Scratch::default();
+                scratch.push_dash([1.5, 4.5], 0.);
+                scratch.push_dash([49.5, 4.5], 48.);
+                scratch.push_dash([49.5, 24.5], 68.);
+                scratch.push_dash([49.5, 24.5], 0.);
+                scratch.push_dash([1.5, 24.5], 48.);
+                painter.draw_path(&mut target, None, false, &mut scratch, Some(dash));
+                target.px
+            };
+            let expected = draw(true);
+            assert!(expected.iter().any(|p| p[3] != 0));
+            assert_eq!(draw(false), expected);
+        }
+    }
+
+    #[test]
     fn dash_first_row_interpolates_across_the_repeat_boundary() {
         for round in [false, true] {
             let dash = make_dash(&[2., 1.], round);
