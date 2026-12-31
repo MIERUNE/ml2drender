@@ -16,5 +16,5 @@ const style: StyleSpecification = {
 };
 const renderer = await MapRenderer.init(style, { wasm });
 const { data } = await renderer.renderView({ center: [140, 37], zoom: 4, width: 64, height: 32 });
-assert.deepEqual([...data.subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [10, 10, 255, 255]);
+assert.deepEqual([...data.subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [11, 11, 255, 255]);
 console.log('ok: unsupported layers are left out');

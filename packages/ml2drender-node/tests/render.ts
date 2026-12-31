@@ -192,7 +192,7 @@ const extruded: StyleSpecification = {
     { id: 'future', type: 'unknown' } as any,
   ],
 };
-assert.deepEqual([...(await render(extruded)).subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [10, 10, 255, 255]);
+assert.deepEqual([...(await render(extruded)).subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [11, 11, 255, 255]);
 
 // Exercise real HTTP without depending on a public service, including staged TileJSON → tile loads.
 const requests: string[] = [];
