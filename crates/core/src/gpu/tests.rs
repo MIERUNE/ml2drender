@@ -1732,6 +1732,35 @@ fn circles_release_empty_layers() {
 }
 
 #[test]
+fn uniform_extrusion_height_keeps_feature_heights_until_the_transition_ends() {
+    let features = [regular(1, [0.040, 0.044], 0.002, 4), regular(2, [0.048, 0.044], 0.002, 4)];
+    let layer = |height: J| {
+        json!({"id":"homes","source":"s","type":"fill-extrusion","paint":{
+        "fill-extrusion-height":height, "fill-extrusion-height-transition":{"duration":1000},
+        "fill-extrusion-color":"#acd"}})
+    };
+    let mut r = renderer(&features, &[layer(json!(["*", 100, ["get", "key"]]))], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_ms(40., 0, Some(0.), 0.).unwrap());
+    let original = gpu.scene();
+    r.apply_layer_edits_json(r#"[{"type":"paint","id":"homes","property":"fill-extrusion-height","value":300}]"#)
+        .unwrap();
+    gpu.apply(&r.gpu_frame_ms(40., 0, Some(100.), 0.).unwrap());
+    assert_eq!(gpu.scene(), original);
+    gpu.apply(&r.gpu_frame_ms(40., 0, Some(600.), 0.).unwrap());
+    // At halfway the two buildings must still have distinct heights of 200 and 250.
+    let fresh = |height| {
+        let mut settled = renderer(&features, &[layer(height)], view());
+        let mut expected = Gpu::default();
+        expected.apply(&settled.gpu_frame_at_pitch(40.).unwrap());
+        expected.scene()
+    };
+    assert_eq!(gpu.scene(), fresh(json!(["match", ["get", "key"], 1, 200, 250])));
+    gpu.apply(&r.gpu_frame_ms(40., 0, Some(1100.), 0.).unwrap());
+    assert_eq!(gpu.scene(), fresh(json!(300)));
+}
+
+#[test]
 fn extrusion_depth_tracks_height_edits_and_frame_queries() {
     let buildings = json!({"id":"houses","source":"s","type":"fill-extrusion",
         "paint":{"fill-extrusion-height":["get","height"],"fill-extrusion-opacity":0.5,"fill-extrusion-base":["get","base"],

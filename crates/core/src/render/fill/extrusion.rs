@@ -166,6 +166,29 @@ pub(crate) fn gpu_extrusions(
         .layout_properties()
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
+    // Camera paint is common to this frame. A transition can still start
+    // from a data-driven value even if its destination is constant.
+    let shared = |key| {
+        (layer.paint(key).is_feature_constant() && !ctx.transitions_from_features(layer.index, key)).then(|| fixed(key))
+    };
+    let number = |key| {
+        let value = shared(key).map(|v| num(&v));
+        move |feature: &BucketFeature, tile: &RenderTile| {
+            value.unwrap_or_else(|| num(&ctx.paint(layer, key, Some(feature), tile)))
+        }
+    };
+    let color = |key| {
+        let value = shared(key).map(|v| super::super::color(&v, 1.));
+        move |feature: &BucketFeature, tile: &RenderTile| {
+            value.unwrap_or_else(|| super::super::color(&ctx.paint(layer, key, Some(feature), tile), 1.))
+        }
+    };
+    let height = number(Paint::FillExtrusionHeight);
+    let base = number(Paint::FillExtrusionBase);
+    let opacity = number(Paint::FillExtrusionOpacity);
+    let rise = has_rise.then(|| number(Paint::FillExtrusionRoofHeight));
+    let wall = color(Paint::FillExtrusionColor);
+    let roof = roof_color.then(|| color(Paint::FillExtrusionRoofColor));
     let mut buckets = Vec::with_capacity(tiles.len());
     let mut inputs = Inputs {
         center: t.center,
@@ -187,10 +210,15 @@ pub(crate) fn gpu_extrusions(
         tiles: Vec::with_capacity(tiles.len()),
     };
     for (i, tf) in tiles.iter().enumerate() {
-        let mut styles = Vec::new();
         // A layer can mix pitched and flat roofs. Both buckets have identical
         // feature ordering, but each has its own polygon and triangle ranges.
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
+        // Layout uses the tile's overscaled zoom.
+        let layout_value =
+            |key| layer.layout(key).is_feature_constant().then(|| ctx.layout(layer, key, None, &tf.tile));
+        let shape = layout_value(Layout::FillExtrusionRoofShape);
+        let direction = has_dir.then(|| layout_value(Layout::FillExtrusionRoofDirection).map(|v| num(&v)));
+        let mut styles = Vec::with_capacity(bucket.groups.len());
         let mut rounded = None;
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
         for (group, (f, _)) in bucket.groups.iter().enumerate() {
@@ -198,28 +226,24 @@ pub(crate) fn gpu_extrusions(
             if feature.ty != GeomType::Polygon {
                 continue;
             }
-            let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
-            let layout = |key| ctx.layout(layer, key, Some(feature), &tf.tile);
-            let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
-            let base = num(&paint(Paint::FillExtrusionBase)).clamp(0., height);
-            let opacity = num(&paint(Paint::FillExtrusionOpacity)).clamp(0., 1.);
+            let height = height(feature, &tf.tile).max(0.);
+            let base = base(feature, &tf.tile).clamp(0., height);
+            let opacity = opacity(feature, &tf.tile).clamp(0., 1.);
             if !height.is_finite() || opacity == 0. {
                 continue;
             }
-            let shape = layout(Layout::FillExtrusionRoofShape);
+            let layout = |key| ctx.layout(layer, key, Some(feature), &tf.tile);
+            let shape = shape.clone().unwrap_or_else(|| layout(Layout::FillExtrusionRoofShape));
             let shape = shape.as_str().unwrap_or("flat");
-            let direction = has_dir.then(|| num(&layout(Layout::FillExtrusionRoofDirection)));
-            let rise = has_rise.then(|| num(&paint(Paint::FillExtrusionRoofHeight)).max(0.));
+            let direction = direction.map(|v| v.unwrap_or_else(|| num(&layout(Layout::FillExtrusionRoofDirection))));
+            let rise = rise.as_ref().map(|get| get(feature, &tf.tile).max(0.));
             if shape == "flat" && rounding.is_some() {
                 rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
             }
             let alpha = opacity as f32;
-            let tint = |paint: &ex::Value| {
-                let [r, g, b, a] = super::super::color(paint, 1.);
-                [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. })
-            };
-            let wall = tint(&paint(Paint::FillExtrusionColor));
-            let roof = if roof_color { tint(&paint(Paint::FillExtrusionRoofColor)) } else { wall };
+            let tint = |[r, g, b, a]: [f32; 4]| [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. });
+            let wall = tint(wall(feature, &tf.tile));
+            let roof = roof.as_ref().map_or(wall, |get| tint(get(feature, &tf.tile)));
             styles.push(Style {
                 group,
                 height,
@@ -253,8 +277,9 @@ pub(crate) fn gpu_extrusions(
     };
     if let Some(idx) = index {
         idx.begin_layer(layer, bounds);
+        let tilt = camera.tilt();
         for pick in &mesh.picks {
-            idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, camera.tilt());
+            idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, tilt);
             let (i, bucket, _) = &buckets[pick.tile];
             idx.finish_feature(&tiles[*i], &bucket.features[pick.feature]);
         }

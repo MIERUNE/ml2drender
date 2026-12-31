@@ -124,13 +124,34 @@ Run `node --test --test-name-pattern='terrain block|terrain reuses|a turn with p
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
 
+#### Isolating pitch changes
+
+Changing pitch still checks the evaluated style of each building. Height, base, opacity, wall and roof colors, and roof height can each be evaluated once per layer per frame when independent of the feature. During a transition, the starting value must also be independent of the feature. Roof shape and direction use each tile's overscaled zoom. The picking pass computes the tilt transform once per layer.
+
+To measure this, build the prototype here and at `59af269e` with `pnpm --filter demo-webgpu-prototype build:wasm`. Run `node compare-terrain.mjs /path/to/59af269e/examples/webgpu-prototype --dense --pitch`. Omit `--dense` for 25 mixed roofs. For the reverse order, copy the comparison script into the earlier checkout and supply the newer checkout as its argument. Using `.` compares a build with itself. Chrome runs the page in a cross-origin isolated context for finer timer resolution. The two renderers alternate first position over 40 warm-up pairs and 200 measured pairs at 1024 × 1024. Pitch cycles from 30° to 49° with the same terrain and 17° bearing. Times include releasing the previous hits and end when the GPU queue completes, before presentation.
+
+The table gives medians in milliseconds. Each cell compares `59af269e` with shared style evaluation, including the run hosted by the earlier build. The submission and completion columns are cumulative from the start of the edit.
+
+| Buildings | Host | Wasm frame | Through submission | Through queue completion |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | New | 2.305 → 1.635 | 2.610 → 1.935 | 5.110 → 3.668 |
+| 1,024 | Earlier | 2.315 → 1.620 | 2.620 → 1.915 | 4.918 → 4.400 |
+| 1,024 | New | 2.315 → 1.625 | 2.610 → 1.915 | 4.327 → 3.610 |
+| 25 | New | 0.325 → 0.310 | 0.560 → 0.545 | 1.750 → 1.725 |
+
+The dense scene saved 0.670–0.695 ms inside Wasm (29–30%). GPU wait varied under load, so the change in queue completion time is less predictable. Pitch edits uploaded no mesh data. Wasm linear memory after the dense sequence went from 50.4375 to 50 MiB. The prototype binary grew by 2,683 bytes or 1,227 bytes with `gzip -cn9`.
+
+As a control, comparing `c80c0bbb` with `59af269e` using the same pitch script gave 2.285 → 2.300 ms in Wasm and 4.283 → 4.295 ms through queue completion. Comparing `59af269e` with itself gave 4.820 → 4.802 ms through completion. These measurements did not reproduce the earlier 0.10 ms difference or establish its cause. Comparing `c80c0bbb` directly with shared evaluation gave 2.310 → 1.640 ms in Wasm.
+
+For correctness, run the comparison without `--pitch` for camera changes, then with `--hill` and `--wall` separately. Repeat with and without `--dense`. All 80 frame pairs at one and four samples per pixel matched `59af269e` exactly in RGBA and at all 81,920 hit probes. Two dense `--stages` runs also reduced the time from a new terrain grid to queue completion from 15.20 to 14.60 ms and from 14.70 to 13.95 ms. Both builds sent 4,189,342 mesh bytes in 468 writes per terrain edit.
+
 #### Reusing building geometry when terrain changes
 
 For each footprint the highest sample anchors the roof and the lowest can extend the walls down a slope. A flat roof retains its horizontal coordinates and packed colors. The core replaces its elevation in the new frame, rebuilds the walls and computes new picking bounds. It records the previous ranges per polygon because a change in slope can move the wall AO break past an eave, changing the number of vertices before the next roof.
 
 Unclipped cast shadows and ground contacts depend on the footprint and style. When possible, the whole layer shares its previous effects buffer. A wall clipped at a tile edge can interpolate a below-ground foot with the top before shadow projection clamps the result to ground level. In that case the core rebuilds the affected polygon and copies the remaining shadow ranges in order. Sloped and curved roofs still use the original surface calculation. Tile renders keep the full build path.
 
-Build this revision and `c80c0bbb` separately with `pnpm --filter demo-webgpu-prototype build:wasm`. Run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --stages` here, omitting `--dense` for the smaller scene. The two renderers alternate in one Chrome tab at 1024 × 1024. Each operation has 10 warm-up pairs and 40 measured pairs. The memory columns report Wasm linear memory after each operation sequence, including earlier operations. GPU buffers and JavaScript heap are outside this count.
+Build `59af269e` and `c80c0bbb` separately with `pnpm --filter demo-webgpu-prototype build:wasm`. Run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --stages` here, omitting `--dense` for the smaller scene. The two renderers alternate in one Chrome tab at 1024 × 1024. Each operation has 10 warm-up pairs and 40 measured pairs. The memory columns report Wasm linear memory after each operation sequence, including earlier operations. GPU buffers and JavaScript heap are outside this count.
 
 The dense scene contains 1,024 flat-roof buildings. Five runs used the new checkout as the host. Three reversed the comparison by running the same script in the baseline checkout with the new prototype as its argument. The table reports medians of run medians. The change column takes the median of each run's relative change to account for differing machine load.
 
@@ -142,7 +163,7 @@ The dense scene contains 1,024 flat-roof buildings. Five runs used the new check
 
 The time from grid ready to queue completion fell by 2.95–5.40 ms in all eight runs. With 25 mixed roofs, two runs saved 0.10 and 0.15 ms. The dense scene still issued 468 writes with 4,189,342 bytes of mesh data. Linear memory stayed at 50.4375 MiB for the dense scene and 5.9375 MiB for the mixed scene. The cache adds two ranges and a flag per polygon. Prototype Wasm grew by 2,135 bytes or 1,243 bytes with `gzip -cn9`.
 
-Pitch-only edits showed a small slowdown. To isolate this case, run `--dense --edits` with the hill action omitted, 40 warm-up pairs and 200 measured pairs instead of 10 and 40. In both checkout orders the pitch median through queue completion rose by 0.10 ms (6.35 → 6.45 ms and 5.10 → 5.20 ms). The wall AO medians stayed equal. Both same-build controls using `.` as the comparison directory had equal pitch medians. Neither operation uploaded mesh data. The cause of this difference remains open.
+Pitch-only edits showed a small slowdown. To isolate this case, run `--dense --edits` with the hill action omitted, 40 warm-up pairs and 200 measured pairs instead of 10 and 40. In both checkout orders the pitch median through queue completion rose by 0.10 ms (6.35 → 6.45 ms and 5.10 → 5.20 ms). The wall AO medians stayed equal. Both same-build controls using `.` as the comparison directory had equal pitch medians. Neither operation uploaded mesh data. A [follow-up measurement](#isolating-pitch-changes) separates view changes, Wasm frame preparation, copying, submission and queue wait.
 
 Repeat the image checks with `--hill`, `--wall` and neither flag in place of `--stages` for both scene sizes. The 80 pairs at one and four samples matched at every pixel and at all 81,920 pick probes.
 

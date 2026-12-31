@@ -11,7 +11,13 @@ const previous = await build({
   build: { write: false, target: 'esnext', lib: { entry: resolve(root, 'src/executor.ts'), formats: ['es'] } },
 });
 const executor = (Array.isArray(previous) ? previous[0] : previous).output[0].code;
-const server = await createServer({ root: import.meta.dirname, logLevel: 'error', server: { port: 0 } });
+// Isolate the timing page for finer performance.now() resolution in Chrome.
+const pitchOnly = process.argv.includes('--pitch');
+const headers = pitchOnly ? {
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'require-corp',
+} : undefined;
+const server = await createServer({ root: import.meta.dirname, logLevel: 'error', server: { port: 0, headers, hmr: false } });
 await server.listen();
 let browser;
 try {
@@ -29,7 +35,7 @@ try {
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
-  const results = await page.evaluate(async ({ edits, wall, hill, stages }) => {
+  const results = await page.evaluate(async ({ edits, wall, hill, stages, pitchOnly }) => {
     const { Core, loadCore } = await import('/src/core.ts');
     const { Executor } = await import('/src/executor.ts');
     const { style, landscape } = await import('/src/buildings.ts');
@@ -76,12 +82,14 @@ try {
       const median = v => {
         v.sort((a, b) => a - b);
         const mid = v.length / 2;
-        return +((v[mid - 1] + v[mid]) / 2).toFixed(2);
+        return +((v[mid - 1] + v[mid]) / 2).toFixed(pitchOnly ? 3 : 2);
       };
+      const warmup = pitchOnly ? 40 : 10, samples = pitchOnly ? 200 : 40;
       for (const [operation, change] of Object.entries(actions)) {
+        if (pitchOnly && operation !== 'pitch') continue;
         const times = [[], []], done = [[], []], bytes = [[], []], writes = [[], []], frames = [[], []];
         const breakdown = [[], []];
-        for (let i = 0; i < 50; i++) {
+        for (let i = 0; i < warmup + samples; i++) {
           for (const j of i % 2 ? [1, 0] : [0, 1]) {
             await new Promise(requestAnimationFrame);
             const { core, gpu } = j ? after : before;
@@ -97,12 +105,13 @@ try {
             const sent = performance.now();
             await gpu.idle();
             const completed = performance.now();
-            if (i >= 10) {
+            if (i >= warmup) {
               times[j].push(sent - start);
               done[j].push(completed - start);
-              if (stages && operation === 'hill') {
-                breakdown[j].push([generated - generating, edited - generated, encoded - edited,
-                  prepared - encoded, sent - prepared, completed - sent, completed - generated]);
+              if (pitchOnly || (stages && operation === 'hill')) {
+                const input = pitchOnly ? [edited - start] : [generated - generating, edited - generated];
+                breakdown[j].push([...input, encoded - edited, prepared - encoded,
+                  sent - prepared, completed - sent, ...(pitchOnly ? [] : [completed - generated])]);
               }
               bytes[j].push(gpu.uploaded);
               // Decode the write list outside both timed intervals.
@@ -113,8 +122,10 @@ try {
             }
           }
         }
-        if (stages && operation === 'hill') {
-          const names = ['landscape', 'setTerrain', 'Wasm frame', 'copy and hits', 'submit', 'queue wait', 'grid ready to done'];
+        if (breakdown[0].length) {
+          const names = pitchOnly ? ['release hits and set view'] : ['landscape', 'setTerrain'];
+          names.push('Wasm frame', 'copy and hits', 'submit', 'queue wait');
+          if (!pitchOnly) names.push('grid ready to done');
           names.forEach((name, k) => rows.push({ operation: name,
             beforeMs: median(breakdown[0].map(t => t[k])), afterMs: median(breakdown[1].map(t => t[k])) }));
         }
@@ -194,8 +205,9 @@ try {
     }
     return rows;
   }, {
-    edits: process.argv.includes('--edits') || process.argv.includes('--stages'),
-    stages: process.argv.includes('--stages'),
+    pitchOnly,
+    edits: pitchOnly || process.argv.includes('--edits') || process.argv.includes('--stages'),
+    stages: pitchOnly || process.argv.includes('--stages'),
     wall: process.argv.includes('--wall'), hill: process.argv.includes('--hill'),
   });
   if (errors.length) throw new Error(errors.join('\n'));
