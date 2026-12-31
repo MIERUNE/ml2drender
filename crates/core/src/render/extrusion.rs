@@ -811,7 +811,8 @@ fn blend_roofs(target: &mut Target, y: usize, masks: &[u16], ids: Option<&[u32]>
     let alphas: [f32; 10] =
         std::array::from_fn(|samples| if samples == 9 { opacity } else { opacity * (samples as f32 / 9.0) });
     let start = y * target.w + target.clip[0];
-    let mut x = 0;
+    // The four-pixel groups leave a tail.
+    let tail = if cfg!(simd) { masks.len() / 4 * 4 } else { 0 };
     #[cfg(simd)]
     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
         use fearless_simd::{f32x4, prelude::*, u32x4};
@@ -828,7 +829,7 @@ fn blend_roofs(target: &mut Target, y: usize, masks: &[u16], ids: Option<&[u32]>
             if *mask == [0; 4] {
                 continue;
             }
-            x = 4 * group;
+            let x = 4 * group;
             if let Some(ids) = ids
                 && ids[x..x + 4] != owners
             {
@@ -842,9 +843,8 @@ fn blend_roofs(target: &mut Target, y: usize, masks: &[u16], ids: Option<&[u32]>
             let [r, g, b] = color.map(|c| c * alpha);
             super::simd::blend(simd, &mut target.px[i..i + 4].as_chunks_mut::<4>().0[0], [r, g, b, alpha], keep);
         }
-        x = masks.len() / 4 * 4;
     });
-    for x in x..masks.len() {
+    for x in tail..masks.len() {
         let i = start + x;
         if masks[x] == 0 || target.cull && target.occ[i] > target.layer {
             continue;
