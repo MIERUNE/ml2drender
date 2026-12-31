@@ -89,6 +89,20 @@ Without a value in `globalState` or in the style's `state`, the comparison fails
 
 ### Images in a projected CRS
 
+The optional [`@ml2drender/epsg` workspace package](packages/ml2drender-epsg/README.md) supplies offline PROJJSON definitions to both JS renderers. Use `epsgCodes.includes(code)` to check availability. The renderer uses the supplied ellipsoid without changing datums.
+
+```ts
+import { epsg, epsgCodes } from '@ml2drender/epsg';
+
+const tokyo = renderer.projected(epsg(6677));
+await tokyo.render({ bbox: [-10000, -40000, 0, -30000], size: 512 });
+const utm54n = epsg('EPSG:32654').projjson;
+```
+
+The same catalog is available in [Python](crates/python/README.md) and [Swift](crates/apple/README.md) through `Crs.epsg(6677)`. Rust callers can add the [`ml2d-epsg` workspace crate](crates/epsg) and pass the PROJJSON string returned by `ml2d_epsg::epsg(6677)` to `Projection::parse`. The WASM binary has no catalog dependency.
+
+You can also supply your own PROJJSON. For cameras or tiles, add the tile grid used by your map.
+
 ```ts
 const utm = renderer.projected({
   name: 'EPSG:32654',
@@ -982,15 +996,15 @@ GL JS evaluates the style at its own zoom on the projected grid, and hillshade s
 
 CRSs are given as PROJJSON (`GeographicCRS` or `ProjectedCRS`, or a `BoundCRS` or `CompoundCRS` of one, whose datum shift and vertical part are ignored). PROJ strings and WKT are not accepted. You can get PROJJSON from `projinfo -o PROJJSON -q EPSG:32654`, for example.
 
-- **Supported methods:** longlat, Transverse Mercator (UTM, national grids), Mercator (including Web Mercator), Lambert Conformal Conic (also the variants for Belgium and Michigan), Albers Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator (variants A and B), Krovak, Colombia Urban, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical, Cassini-Soldner, American Polyconic, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer, Eckert IV and VI, Miller Cylindrical, Gnomonic, Vertical Perspective and Geostationary Satellite (geos), including EPSG's spherical variants. Any ellipsoid, linear unit (e.g. US survey feet) and prime meridian works. A geographic CRS must use degrees from Greenwich. The reference tests use PROJ coordinates. Cassini-Soldner follows EPSG's series (within 0.2 mm of PROJ 1° from the central meridian).
+- **Supported methods:** longlat, Transverse Mercator (UTM, national grids), Mercator (variants A, B and C, plus Web Mercator), Lambert Conformal Conic (also the variants for Belgium and Michigan), Albers Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator (variants A and B), Krovak, Colombia Urban, Guam Projection (EPSG 9831), Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical, Cassini-Soldner, American Polyconic, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer, Eckert IV and VI, Miller Cylindrical, Gnomonic, Vertical Perspective and Geostationary Satellite (geos), including EPSG's spherical variants. Any ellipsoid, linear unit (e.g. US survey feet) and prime meridian works. A geographic CRS must use degrees from Greenwich. The reference tests use PROJ coordinates. Cassini-Soldner follows EPSG's series (within 0.2 mm of PROJ 1° from the central meridian).
 - **Coordinates are always (east, north)**, whatever the axes of the CRS, so that north is up. For a CRS that counts to the south or west, such as South Africa's Lo zones (EPSG:2046–2055) and Krovak (EPSG:5513), negate its coordinates.
 - Belgium's variant follows EPSG's definition, which PROJ simplifies (745 m apart).
 - For a world map, generate the CRS with `projinfo -q -o PROJJSON '+proj=eck4 +lon_0=0 +datum=WGS84 +type=crs'`. Other options include `eck6`, `aitoff` and `hammer`. Hammer supports the standard parameters (`W=0.5`, `M=1`).
 - Gnomonic (`gnom`) uses geodesic scale on ellipsoids and the central projection on spheres. Vertical Perspective (EPSG method 9838) follows PROJ's spherical `nsper` model with a positive viewpoint height in metres and zero height of the topocentric origin. For example, `projinfo -q -o PROJJSON '+proj=nsper +lat_0=35 +lon_0=140 +h=35785831 +datum=WGS84 +type=crs'` centers the view on Japan.
 - **TODO, not supported yet:**
   - Modified Azimuthal Equidistant (EPSG 9832).
-  - Other EPSG variants: Mercator (variant C) (EPSG 1044), Lambert Conic Near-Conformal (EPSG 9817), Krovak Modified (EPSG 1042, 1043), Hyperbolic Cassini-Soldner (EPSG 9833), Local Orthographic (EPSG 1130), Transverse Mercator Zoned Grid System (EPSG 9824).
-  - National and local methods: New Zealand Map Grid (EPSG 9811), Laborde Oblique Mercator (EPSG 9813), Guam Projection (EPSG 9831) and Tunisia Mining Grid (EPSG 9816).
+  - Other EPSG variants: Lambert Conic Near-Conformal (EPSG 9817), Krovak Modified (EPSG 1042, 1043), Hyperbolic Cassini-Soldner (EPSG 9833), Local Orthographic (EPSG 1130), Transverse Mercator Zoned Grid System (EPSG 9824).
+  - National and local methods: New Zealand Map Grid (EPSG 9811), Laborde Oblique Mercator (EPSG 9813) and Tunisia Mining Grid (EPSG 9816).
   - Interrupted projections such as Interrupted Goode Homolosine.
   - Other PROJ methods not listed above, such as Bonne, Van der Grinten and Eckert I, II, III and V.
   - Geographic CRSs with a prime meridian other than Greenwich or angles in units other than degrees.

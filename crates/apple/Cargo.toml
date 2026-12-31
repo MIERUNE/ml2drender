@@ -14,6 +14,7 @@ font-faces = ["ml2drender/font-faces", "word-breaks"]
 word-breaks = ["ml2drender/word-breaks"]
 
 [dependencies]
+ml2d-epsg = { path = "../epsg" }
 ml2drender = { path = "../core" }
 
 [lints]
