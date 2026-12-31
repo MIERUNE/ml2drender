@@ -1,9 +1,10 @@
 // A worker must receive the declaration that was submitted, however its sources were sent. Random immutable
-// edits go through bursts, rejections, draws in flight and submissions from a display commit.
+// edits go through bursts, rejections, draws in flight and submissions from a display commit. Without `immutable`,
+// FeatureSets mix with ordinary sources, and each declaration changes in place right after it is submitted.
 // Run: FUZZ_SEED=1 FUZZ_STEPS=400 node tests/source-transfer.ts
 // Message timing also shapes a run, so the same seed can take a different path.
 import assert from 'node:assert/strict';
-import { createWorkerSession, serveWorkerSession, type MapSession } from '../src/index.ts';
+import { createWorkerSession, FeatureSet, serveWorkerSession, type MapSession } from '../src/index.ts';
 
 type Json = any;
 const firstSeed = Number(process.env.FUZZ_SEED ?? 1);
@@ -12,7 +13,7 @@ const plain = (value: Json) => JSON.parse(JSON.stringify(value));
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 /** Returns how many rows the worker received and how many of them it already had. */
-async function check(seed: number): Promise<[rows: number, kept: number]> {
+async function check(seed: number, immutable = true): Promise<[rows: number, kept: number]> {
   let state = seed;
   const int = (n: number) => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
@@ -45,7 +46,24 @@ async function check(seed: number): Promise<[rows: number, kept: number]> {
     return out;
   };
   const collection = (features: Json[]) => ({ type: 'geojson', data: { type: 'FeatureCollection', features } });
+  const sets = new WeakMap<object, FeatureSet>();
+  const show = (set: FeatureSet): Json => {
+    sets.set(set.data, set);
+    return { type: 'geojson', data: set.data };
+  };
+  const editSet = (set: FeatureSet): FeatureSet => {
+    for (let n = int(4); n > 0; n--) {
+      const ids = Array.from(set.features(), feature => feature.id);
+      const id = ids[int(ids.length)];
+      if (id === undefined || !int(3)) set = set.insert({ ...row(), id: nextId++ }, int(2) ? id : undefined);
+      else set = int(2) ? set.remove(id) : set.update(id, { ...row(), id });
+    }
+    return set;
+  };
   const editSource = (old?: Json): Json => {
+    const set = old?.data && typeof old.data === 'object' ? sets.get(old.data) : undefined;
+    if (set && int(9)) return int(4) ? { ...old, data: show(editSet(set)).data } : { ...old, cluster: !!int(2) };
+    if (!immutable && !int(2)) return show(FeatureSet.from(Array.from({ length: int(600) }, () => ({ ...row(), id: nextId++ }))));
     if (!old?.data?.features || !int(9)) {
       if (int(8)) return collection(Array.from({ length: int(40) }, row));
       return pick<Json>({ type: 'vector', tiles: [`t${int(3)}`] }, { type: 'geojson', data: `u${int(3)}` }, { type: 'geojson', data: row() });
@@ -104,7 +122,7 @@ async function check(seed: number): Promise<[rows: number, kept: number]> {
   };
   const { port1, port2 } = new MessageChannel();
   const stop = serveWorkerSession(port2, session as unknown as MapSession);
-  const worker = createWorkerSession(port1, { immutable: true });
+  const worker = createWorkerSession(port1, { immutable });
 
   const submitted: Json[] = [];
   let running: Promise<unknown>[] = [];
@@ -128,6 +146,14 @@ async function check(seed: number): Promise<[rows: number, kept: number]> {
     };
     submitted.push(plain(current));
     running.push(worker.submit(current));
+    if (immutable) return;
+    // Not part of what was submitted. The next declaration starts from it.
+    for (const source of Object.values<Json>(current.style.sources)) {
+      if (!source || Array.isArray(source) || typeof source !== 'object' || int(3)) continue;
+      const { data, ...rest } = editSource(source);
+      for (const key of Object.keys(source)) delete source[key];
+      Object.assign(source, rest, data !== undefined && { data });
+    }
   };
   for (let i = 0; i < steps; i++) {
     const action = int(10);
@@ -280,7 +306,10 @@ async function duringDraw(first: Json, held: Json[]): Promise<Json[]> {
 }
 
 const seeds = Array.from({ length: 8 }, (_, i) => firstSeed + i);
-const totals = await Promise.all(seeds.map(check));
+const [totals] = await Promise.all([
+  Promise.all(seeds.map(seed => check(seed))),
+  Promise.all(seeds.map(seed => check(seed, false))),
+]);
 const [rows, kept] = totals.reduce(([a, b], [c, d]) => [a + c, b + d]);
 // Unchanged rows stay the same objects, which spares the session a comparison of their values.
 assert.ok(kept > rows * 0.8, `only ${kept} of ${rows} rows were reused`);

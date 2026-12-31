@@ -23,7 +23,7 @@
     "test:workers": "pnpm --filter demo-workers test",
     "bench:workers": "pnpm --filter demo-workers bench",
     "test:node": "pnpm --filter @ml2drender/node test",
-    "test:parity": "node packages/ml2drender-node/tests/parity.ts",
+    "test:parity": "node packages/ml2drender-node/tests/parity.ts && node --test packages/ml2drender/tests/feature-set-session.test.mjs",
     "test:testing": "pnpm --filter @ml2drender/testing test",
     "test:python": "uv run --project crates/python --reinstall-package ml2drender python -m unittest discover crates/python/tests",
     "test:render": "node scripts/prepare-mlt.mjs && cargo run --release -p ml2drender-cli -- render-tests",
