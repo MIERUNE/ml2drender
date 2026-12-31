@@ -666,6 +666,18 @@ pub(crate) fn sample_slopes(
 ) -> [v128; 2] {
     let tx = f32x4_mul(u, f32x4_splat(l.w as f32));
     let ty = f32x4_mul(v, f32x4_splat(l.h as f32));
+    sample_slopes_texels(l, filter, tx, ty, k)
+}
+
+/// Normalize before filtering from pre-scaled texel coordinates `(tx, ty)`.
+#[inline]
+pub(crate) fn sample_slopes_texels(
+    l: &crate::image::Level,
+    filter: crate::image::Filter,
+    tx: v128,
+    ty: v128,
+    k: &K,
+) -> [v128; 2] {
     sample_texels_channels::<2, true, false>((&l.px, l.w, l.h, filter), tx, ty, k).unwrap()
 }
 
@@ -934,6 +946,31 @@ pub(crate) fn sample_linear_texels_raw<const C: usize>(
     k: &K,
 ) -> [v128; C] {
     sample_linear_texels::<C, false, false>(px, w, h, tx, ty, k).unwrap()
+}
+
+/// Sample the first `C` channels (`0..=255.0` float scale) from pre-scaled texel coordinates `(tx, ty)`.
+#[inline(always)]
+pub(crate) fn sample_texels_raw<const C: usize>(
+    src: (&[[u8; 4]], usize, usize, crate::image::Filter),
+    tx: v128,
+    ty: v128,
+    k: &K,
+) -> [v128; C] {
+    sample_texels_channels::<C, false, false>(src, tx, ty, k).unwrap()
+}
+
+/// Bilinearly sample 4 normalized RGBA channels (`0..=1.0`) from pre-scaled texel coordinates
+/// `(tx, ty)`, returning `None` when all 16 source samples are transparent zero.
+#[inline(always)]
+pub(crate) fn sample_linear_texels_norm_skip(
+    px: &[[u8; 4]],
+    w: usize,
+    h: usize,
+    tx: v128,
+    ty: v128,
+    k: &K,
+) -> Option<[v128; 4]> {
+    sample_linear_texels::<4, true, true>(px, w, h, tx, ty, k)
 }
 
 /// Bilinearly sample the first `C` channels (`0..=255.0` float scale) of an RGBA8 buffer where

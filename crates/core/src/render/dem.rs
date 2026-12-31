@@ -609,7 +609,6 @@ mod simd {
     pub struct Standard {
         method: u8,
         skip_flat: bool,
-        filter: Filter,
         sw: v128,
         sw2: v128,
         inv_sw: v128,
@@ -691,7 +690,6 @@ mod simd {
             Standard {
                 method: p.method,
                 skip_flat: matches!(p.method, 0..=2),
-                filter: p.filter,
                 sw: f(sw),
                 sw2: f(sw - 2.0),
                 inv_sw: f(1.0 / sw),
@@ -1070,26 +1068,54 @@ mod simd {
             }
         }
 
-        /// Direct projected sampling for four pixels in one tile: pre-scaled `tp0`/`tp1` texture
-        /// coordinates, `inv_scale = 8.0 / cos(lat)`, and optional local-viewport rotation `(cos, sin)`.
+        /// Direct projected sampling and blending for four pixels in one tile: pre-scaled texel
+        /// coordinates `(tx, ty)`, `inv_scale = 8.0 / cos(lat)`, and optional local-viewport
+        /// rotation `(cos, sin)`.
+        #[allow(clippy::too_many_arguments)]
         #[inline]
-        pub fn shade_direct(
+        pub fn blend_direct(
             &self,
-            tex: &Texture,
-            tp0: v128,
-            tp1: v128,
+            lvl: &crate::image::Level,
+            filter: crate::image::Filter,
+            tx: v128,
+            ty: v128,
             inv_scale: v128,
             rot: Option<(v128, v128)>,
+            dst: &mut Target,
+            i: usize,
+            keep: v128,
+            bias: v128,
+            mask255: v128,
             k: &x4::K,
-        ) -> [v128; 4] {
-            let (lvl, filter) = tex.level(self.filter, self.filter, 0.0);
+        ) {
             let mut d = if self.method == 4 {
-                x4::sample_slopes(lvl, filter, tp0, tp1, k)
+                x4::sample_slopes_texels(lvl, filter, tx, ty, k)
                     .map(|p| f32x4_mul(f32x4_sub(p, f32x4_splat(128.0 / 255.0)), inv_scale))
             } else {
-                let px = x4::sample_pixels_raw::<2>((&lvl.px, lvl.w, lvl.h, filter), tp0, tp1, k);
+                let px = x4::sample_texels_raw::<2>((&lvl.px, lvl.w, lvl.h, filter), tx, ty, k);
+                let r0 = f32x4_sub(px[0], self.mid255);
+                let r1 = f32x4_sub(px[1], self.mid255);
+                if self.skip_flat && u32x4_all_true(v128_and(f32x4_eq(r0, self.zero), f32x4_eq(r1, self.zero))) {
+                    return;
+                }
                 let scale = f32x4_mul(inv_scale, self.inv255);
-                px.map(|p| f32x4_mul(f32x4_sub(p, self.mid255), scale))
+                if self.default_gray && rot.is_none() {
+                    let r2 = f32x4_add(f32x4_mul(r0, r0), f32x4_mul(r1, r1));
+                    let t2 = f32x4_mul(r2, f32x4_mul(scale, scale));
+                    let inv = f32x4_div(self.one, f32x4_sqrt(f32x4_add(self.one, t2)));
+                    let ks = f32x4_mul(f32x4_sqrt(t2), inv);
+                    let sh_half = self.shade_half(r0, r1);
+                    let src_rgb255 = f32x4_mul(f32x4_mul(f32x4_mul(sh_half, self.two), ks), k.f255);
+                    let a = f32x4_add(f32x4_mul(f32x4_sub(self.one, inv), f32x4_sub(self.one, ks)), ks);
+                    let inv_a = f32x4_sub(self.one, a);
+                    if !dst.cull {
+                        x4::blend_gray_unit4::<true>(dst, i, src_rgb255, inv_a, k.all_ones, bias, k);
+                    } else {
+                        x4::blend_gray_unit4::<false>(dst, i, src_rgb255, inv_a, keep, bias, k);
+                    }
+                    return;
+                }
+                [f32x4_mul(r0, scale), f32x4_mul(r1, scale)]
             };
             if let Some((cos_t, sin_t)) = rot {
                 let (gx, gy) = (d[0], d[1]);
@@ -1098,7 +1124,8 @@ mod simd {
                     f32x4_sub(f32x4_mul(gy, cos_t), f32x4_mul(gx, sin_t)),
                 ];
             }
-            self.shade_deriv(d)
+            let c = self.shade_deriv(d);
+            x4::blend_unit4(dst, i, c, keep, self.one, k.f255, bias, mask255);
         }
 
         #[inline]
@@ -1870,14 +1897,21 @@ pub fn draw_direct_hillshade<'a>(
     // No DEM covers a polar cap. Stretching the slopes of Mercator's last row over it would turn the
     // cliff where the data ends into a dark disc.
     let flat = params.shade([0.0; 2]);
-    let mut cursor = TileCursor::<(&'a Texture, f32, f32)>::new();
-    let load_slope = |id: TileId, dem: &'a DemTile| -> (&'a Texture, f32, f32) {
+    type SlopeTile<'t> = (&'t Texture, &'t crate::image::Level, crate::image::Filter, f32, f32);
+    let mut cursor = TileCursor::<SlopeTile<'a>>::new();
+    let load_slope = |id: TileId, dem: &'a DemTile| -> SlopeTile<'a> {
         let tex = dem.slopes(id.z as f64, false);
+        let (lvl, filter) = tex.level(params.filter, params.filter, 0.0);
         let sw = (dem.dim() + 2) as f32;
-        (tex, (sw - 2.0) / sw, 1.0 / sw)
+        (tex, lvl, filter, (sw - 2.0) / sw, 1.0 / sw)
     };
     #[cfg(simd)]
     let simd_std = Some((simd::Standard::new(params, None, 1.0, 1.0), super::x4::K::new()));
+    #[cfg(simd)]
+    let (bias_h, mask255_h, layer_v_h) = {
+        use crate::render::v128::*;
+        (f32x4_splat(hoist(0.5_f32.next_down())), i32x4_splat(hoist(255)), u32x4_splat(dst.layer as u32))
+    };
     let local_turn = |row: usize,
                       col: usize,
                       p: [f64; 2],
@@ -1927,7 +1961,7 @@ pub fn draw_direct_hillshade<'a>(
         }
         let row_base = y * dst.w + m;
         let mut col = 0usize;
-        let blend_scalar = |dst: &mut Target, cursor: &mut TileCursor<(&'a Texture, f32, f32)>, c_idx: usize| {
+        let blend_scalar = |dst: &mut Target, cursor: &mut TileCursor<SlopeTile<'a>>, c_idx: usize| {
             if !dst.visible(row_base + c_idx) {
                 return;
             }
@@ -1938,7 +1972,7 @@ pub fn draw_direct_hillshade<'a>(
                 dst.blend(row_base + c_idx, flat);
                 return;
             }
-            let (tex, a, b) = hit.value;
+            let (tex, _, _, a, b) = hit.value;
             let (u, v) = hit.uv();
             let px = tex.sample(u * a + b, v * a + b, params.filter, params.filter, 0.0);
             let inv_scale = 8.0 / mercator_cos_lat_with(cos_lut, my);
@@ -1953,10 +1987,16 @@ pub fn draw_direct_hillshade<'a>(
         if let Some((ref s4, ref k)) = simd_std {
             use crate::render::v128::*;
             while col + 4 <= inner_w {
+                let i = row_base + col;
+                let keep = if dst.cull { u32x4_le(super::x4::occlusion4(dst, i), layer_v_h) } else { k.all_ones };
+                if !v128_any_true(keep) {
+                    col += 4;
+                    continue;
+                }
                 let mut ok = true;
-                let mut shared: Option<(TileId, &'a Texture)> = None;
-                let mut tp0 = [0.0f32; 4];
-                let mut tp1 = [0.0f32; 4];
+                let mut shared: Option<(TileId, &'a crate::image::Level, crate::image::Filter)> = None;
+                let mut tx = [0.0f32; 4];
+                let mut ty = [0.0f32; 4];
                 let mut inv = [0.0f32; 4];
                 for j in 0..4 {
                     let p = curr[col + j];
@@ -1968,21 +2008,23 @@ pub fn draw_direct_hillshade<'a>(
                         ok = false;
                         break;
                     };
-                    let (tex, a, b) = hit.value;
-                    if let Some((id, _)) = shared {
+                    let (_, lvl, filter, a, b) = hit.value;
+                    if let Some((id, _, _)) = shared {
                         if id != hit.id {
                             ok = false;
                             break;
                         }
                     } else {
-                        shared = Some((hit.id, tex));
+                        shared = Some((hit.id, lvl, filter));
                     }
                     let (u, v) = hit.uv();
-                    tp0[j] = u * a + b;
-                    tp1[j] = v * a + b;
+                    let w = lvl.w as f32;
+                    let h = lvl.h as f32;
+                    tx[j] = (u * a + b) * w;
+                    ty[j] = (v * a + b) * h;
                     inv[j] = 8.0 / mercator_cos_lat_with(cos_lut, my);
                 }
-                if ok && let Some((_, tex)) = shared {
+                if ok && let Some((_, lvl, filter)) = shared {
                     let rot = local_vp.then(|| {
                         let mut ct = [0.0f32; 4];
                         let mut st = [0.0f32; 4];
@@ -1993,15 +2035,20 @@ pub fn draw_direct_hillshade<'a>(
                         }
                         (f32x4(ct[0], ct[1], ct[2], ct[3]), f32x4(st[0], st[1], st[2], st[3]))
                     });
-                    let c = s4.shade_direct(
-                        tex,
-                        f32x4(tp0[0], tp0[1], tp0[2], tp0[3]),
-                        f32x4(tp1[0], tp1[1], tp1[2], tp1[3]),
+                    s4.blend_direct(
+                        lvl,
+                        filter,
+                        f32x4(tx[0], tx[1], tx[2], tx[3]),
+                        f32x4(ty[0], ty[1], ty[2], ty[3]),
                         f32x4(inv[0], inv[1], inv[2], inv[3]),
                         rot,
+                        dst,
+                        i,
+                        keep,
+                        bias_h,
+                        mask255_h,
                         k,
                     );
-                    super::x4::blend_row4(dst, row_base + col, c);
                     col += 4;
                     continue;
                 }
@@ -2044,6 +2091,11 @@ pub fn draw_direct_color_relief<'a>(
     let mut cursor = TileCursor::<&'a Dem>::new();
     #[cfg(simd)]
     let k_simd = super::x4::K::new();
+    #[cfg(simd)]
+    let (bias_cr, mask255_cr, layer_v_cr) = {
+        use crate::render::v128::*;
+        (f32x4_splat(hoist(0.5_f32.next_down())), i32x4_splat(hoist(255)), u32x4_splat(dst.layer as u32))
+    };
     for row in 0..inner_h {
         let y = m + row;
         warp.fill_inner_world_row(y, &mut row_world);
@@ -2069,10 +2121,16 @@ pub fn draw_direct_color_relief<'a>(
             let f = f32x4_splat;
             let mut last = 0usize;
             while col + 4 <= inner_w {
+                let i = row_base + col;
+                let keep = if dst.cull { u32x4_le(x4::occlusion4(dst, i), layer_v_cr) } else { k_simd.all_ones };
+                if !v128_any_true(keep) {
+                    col += 4;
+                    continue;
+                }
                 let mut ok = true;
                 let mut shared: Option<(TileId, &Dem)> = None;
-                let mut su = [0.0f32; 4];
-                let mut sv = [0.0f32; 4];
+                let mut tx = [0.0f32; 4];
+                let mut ty = [0.0f32; 4];
                 for j in 0..4 {
                     let Some((mx, my)) = world_unit(row_world[col + j], globe) else {
                         ok = false;
@@ -2092,30 +2150,31 @@ pub fn draw_direct_color_relief<'a>(
                         shared = Some((hit.id, dem));
                     }
                     let (u, v) = hit.uv();
-                    let inv_stride = 1.0 / dem.stride as f32;
                     let dim = dem.dim as f32;
-                    su[j] = (u * dim + 2.0) * inv_stride;
-                    sv[j] = (v * dim + 2.0) * inv_stride;
+                    tx[j] = u * dim + 2.0;
+                    ty[j] = v * dim + 2.0;
                 }
                 if ok && let Some((_, dem)) = shared {
-                    let px = x4::sample_pixels_raw::<3>(
+                    let px = x4::sample_texels_raw::<3>(
                         (&dem.data, dem.stride, dem.stride, ramp.filter),
-                        f32x4(su[0], su[1], su[2], su[3]),
-                        f32x4(sv[0], sv[1], sv[2], sv[3]),
+                        f32x4(tx[0], tx[1], tx[2], tx[3]),
+                        f32x4(ty[0], ty[1], ty[2], ty[3]),
                         &k_simd,
                     );
                     let u = dem.unpack;
                     let part = |i: usize| f32x4_mul(px[i], f(u[i]));
                     let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
-                    let s = ramp.shade_el4::<false>(el, &mut last, &k_simd);
-                    let i = row_base + col;
-                    if let Some(px) = s.uniform
-                        && (!dst.cull
-                            || u32x4_all_true(u32x4_le(x4::occlusion4(dst, i), u32x4_splat(dst.layer as u32))))
-                    {
-                        dst.px[i..i + 4].fill(px);
+                    if ramp.simd.all_opaque && (!dst.cull || u32x4_all_true(keep)) {
+                        ramp.store_opaque_el4(dst, i, el, &mut last, bias_cr, &k_simd);
                     } else {
-                        x4::blend_row4(dst, i, s.c);
+                        let s = ramp.shade_el4::<false>(el, &mut last, &k_simd);
+                        if let Some(px) = s.uniform
+                            && (!dst.cull || u32x4_all_true(keep))
+                        {
+                            dst.px[i..i + 4].fill(px);
+                        } else {
+                            x4::blend_unit4(dst, i, s.c, keep, k_simd.one, k_simd.f255, bias_cr, mask255_cr);
+                        }
                     }
                     col += 4;
                     continue;
@@ -2368,12 +2427,31 @@ mod tests {
                     false,
                 );
                 let k = crate::render::x4::K::new();
+                let (lvl, filter) = tex.level(params.filter, params.filter, 0.);
+                let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+                let mask255 = i32x4_splat(hoist(255));
                 for u in [0.251, 0.36, 0.475, 0.632] {
                     let v = 0.433;
                     let p = tex.sample(u, v, params.filter, params.filter, 0.);
                     let expected = params.shade([p[0], p[1]].map(|c| (c - 128. / 255.) * 9.5));
-                    let got = s4.shade_direct(&tex, f32x4_splat(u), f32x4_splat(v), f32x4_splat(9.5), None, &k);
-                    assert_eq!(got.map(f32x4_extract_lane::<0>), expected);
+                    let mut ref_dst = Target::new(4, 1);
+                    ref_dst.blend(0, expected);
+                    let mut got_dst = Target::new(4, 1);
+                    s4.blend_direct(
+                        lvl,
+                        filter,
+                        f32x4_splat(u * lvl.w as f32),
+                        f32x4_splat(v * lvl.h as f32),
+                        f32x4_splat(9.5),
+                        None,
+                        &mut got_dst,
+                        0,
+                        k.all_ones,
+                        bias,
+                        mask255,
+                        &k,
+                    );
+                    assert_eq!(got_dst.px[0], ref_dst.px[0]);
                 }
             }
             for chunk in slopes.as_chunks::<4>().0 {

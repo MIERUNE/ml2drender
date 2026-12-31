@@ -1432,6 +1432,18 @@ impl Warp {
         let ([w, h], m, o) = (self.size, self.margin, self.offset);
         let (left, right) = (o + m, o + w - m);
         if !self.is_empty() && left < right && m < h - m {
+            #[cfg(simd)]
+            let (k_simd, bias_simd, mask255_simd, layer_v_simd, max_sx, max_sy) = {
+                use crate::render::{v128::*, x4};
+                (
+                    x4::K::new(),
+                    f32x4_splat(hoist(0.5_f32.next_down())),
+                    i32x4_splat(hoist(255)),
+                    u32x4_splat(dst.layer as u32),
+                    src.w.saturating_sub(1) as f64 - 1e-5,
+                    src.h.saturating_sub(1) as f64 - 1e-5,
+                )
+            };
             let inv_grid = 1.0 / GRID as f64;
             for y in m..h - m {
                 let ry = y + o;
@@ -1457,13 +1469,80 @@ impl Warp {
                             let start = (x0 - base) as f64 + 0.5;
                             let mut sx = sl[0] + dsx * start - 0.5;
                             let mut sy = sl[1] + dsy * start - 0.5;
-                            for x in x0..x1 {
+                            let mut x = x0;
+                            #[cfg(simd)]
+                            if src.w >= 2 && src.h >= 2 {
+                                use crate::render::{v128::*, x4};
+                                while x + 4 <= x1 {
+                                    let sx3 = sx + dsx * 3.0;
+                                    let sy3 = sy + dsy * 3.0;
+                                    if sx >= 0.0
+                                        && sx3 >= 0.0
+                                        && sx <= max_sx
+                                        && sx3 <= max_sx
+                                        && sy >= 0.0
+                                        && sy3 >= 0.0
+                                        && sy <= max_sy
+                                        && sy3 <= max_sy
+                                    {
+                                        let dst_i = row_base + (x - o);
+                                        let keep = if dst.cull {
+                                            u32x4_le(x4::occlusion4(dst, dst_i), layer_v_simd)
+                                        } else {
+                                            k_simd.all_ones
+                                        };
+                                        if v128_any_true(keep) {
+                                            let tx = f32x4(
+                                                (sx + 0.5) as f32,
+                                                (sx + dsx + 0.5) as f32,
+                                                (sx + dsx * 2.0 + 0.5) as f32,
+                                                (sx3 + 0.5) as f32,
+                                            );
+                                            let ty = f32x4(
+                                                (sy + 0.5) as f32,
+                                                (sy + dsy + 0.5) as f32,
+                                                (sy + dsy * 2.0 + 0.5) as f32,
+                                                (sy3 + 0.5) as f32,
+                                            );
+                                            if let Some(c) = x4::sample_linear_texels_norm_skip(
+                                                &src.px, src.w, src.h, tx, ty, &k_simd,
+                                            ) {
+                                                x4::blend_unit4(
+                                                    dst,
+                                                    dst_i,
+                                                    c,
+                                                    keep,
+                                                    k_simd.one,
+                                                    k_simd.f255,
+                                                    bias_simd,
+                                                    mask255_simd,
+                                                );
+                                            }
+                                        }
+                                        sx += dsx * 4.0;
+                                        sy += dsy * 4.0;
+                                        x += 4;
+                                        continue;
+                                    }
+                                    for _ in 0..4 {
+                                        let px = sample(src, sx, sy);
+                                        if px != [0.0; 4] {
+                                            dst.blend(row_base + (x - o), px);
+                                        }
+                                        sx += dsx;
+                                        sy += dsy;
+                                        x += 1;
+                                    }
+                                }
+                            }
+                            while x < x1 {
                                 let px = sample(src, sx, sy);
                                 if px != [0.0; 4] {
                                     dst.blend(row_base + (x - o), px);
                                 }
                                 sx += dsx;
                                 sy += dsy;
+                                x += 1;
                             }
                         } else {
                             let dx = (rx - lx) * inv_grid;
