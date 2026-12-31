@@ -15,7 +15,7 @@ Both backends already optimize the inner rasterization loops (`raster.rs`, `x4.r
 | ID | Backend | Focus | Location | Status |
 | --- | --- | --- | --- | --- |
 | A1 | CPU | Cut `fill-extrusion` transient peak memory (defer `shadow`, crop AO to `ao_pad` window, drop `height_buf` via `coverage & 0x10`) | [`crates/core/src/render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | Phase 1 done |
-| A2 | CPU + GPU | Share `FillBucket` geometry, culling, and `PaintScan` across CPU and GPU `fill-extrusion` | [`crates/core/src/render/extrusion.rs`](../../crates/core/src/render/extrusion.rs), [`crates/core/src/render/fill/extrusion.rs`](../../crates/core/src/render/fill/extrusion.rs) | Planned |
+| A2 | CPU + GPU | Parse roof shapes once per feature with a common enum and keep backend-specific geometry | [`crates/core/src/render/extrusion.rs`](../../crates/core/src/render/extrusion.rs), [`crates/core/src/render/fill/extrusion.rs`](../../crates/core/src/render/fill/extrusion.rs) | Implemented |
 | A3 | CPU | Remove full-res `16 B/px` `Vec<Rgba>` in `heatmap` and vectorize separable 1D Gaussian splat | [`crates/core/src/render/heatmap.rs`](../../crates/core/src/render/heatmap.rs), [`crates/core/src/layer_draw.rs`](../../crates/core/src/layer_draw.rs) | Planned |
 | A4 | CPU | Compress `TessellatedLines::Vertex` (`40 B -> 16-20 B`), `FillBucket`, `CollisionBox` (`48 B -> 12 B`), `SymbolInstance`, `InstancePlacement`, and `GridIndex` | [`crates/core/src/render/line/tessellate.rs`](../../crates/core/src/render/line/tessellate.rs), [`crates/core/src/render/fill.rs`](../../crates/core/src/render/fill.rs), [`crates/core/src/symbol/layout/bucket.rs`](../../crates/core/src/symbol/layout/bucket.rs), [`crates/core/src/symbol/placement.rs`](../../crates/core/src/symbol/placement.rs) | Planned |
 | A5 | CPU | Global byte-budget LRU eviction alongside `MAX_CACHED_TILES` | [`crates/core/src/source.rs`](../../crates/core/src/source.rs) | Planned |
@@ -42,4 +42,4 @@ Both backends already optimize the inner rasterization loops (`raster.rs`, `x4.r
 
 1. Land A1 (Phase 1) and A7 first as 100% bit-exact CPU memory reductions and verify with `cargo test --release --locked -p ml2drender` and Wasm diff checks.
 2. Land G1, G2, and G3 on the WebGPU prototype and verify with `cargo test --features gpu-prototype` and WebGPU visual/benchmark tests.
-3. Follow with A3 (`heatmap`), A4/A5 (bucket/symbol compaction and global byte-budget eviction), G6 (GPU buffer compaction), and A2/G4 (shared tile-retained `fill-extrusion`).
+3. Follow with A3 (`heatmap`), A4/A5 (bucket/symbol compaction and global byte-budget eviction), G6 (GPU buffer compaction), and G4 (WebGPU building reuse during pans).

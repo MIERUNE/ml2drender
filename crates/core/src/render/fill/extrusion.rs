@@ -74,8 +74,7 @@ struct Style {
     opacity: f64,
     wall: [f32; 3],
     roof: [f32; 3],
-    // The common flat roof needs no string allocation.
-    shape: Option<String>,
+    shape: RoofShape,
     direction: Option<f64>,
     rise: Option<f64>,
 }
@@ -230,11 +229,11 @@ pub(crate) fn gpu_extrusions(
                 continue;
             }
             let shape = layout(Layout::FillExtrusionRoofShape);
-            let shape = shape.as_str().unwrap_or("flat");
-            anchored &= shape == "flat";
+            let shape = RoofShape::parse(shape.as_str());
+            anchored &= shape == RoofShape::Flat;
             let direction = has_dir.then(|| num(&layout(Layout::FillExtrusionRoofDirection)));
             let rise = has_rise.then(|| num(&paint(Paint::FillExtrusionRoofHeight)).max(0.));
-            if shape == "flat" && rounding.is_some() {
+            if shape == RoofShape::Flat && rounding.is_some() {
                 rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
             }
             let alpha = opacity as f32;
@@ -244,17 +243,7 @@ pub(crate) fn gpu_extrusions(
             };
             let wall = tint(&paint(Paint::FillExtrusionColor));
             let roof = if roof_color { tint(&paint(Paint::FillExtrusionRoofColor)) } else { wall };
-            styles.push(Style {
-                group,
-                height,
-                base,
-                opacity,
-                wall,
-                roof,
-                shape: (shape != "flat").then(|| shape.to_owned()),
-                direction,
-                rise,
-            });
+            styles.push(Style { group, height, base, opacity, wall, roof, shape, direction, rise });
         }
         // A turn can bring empty tiles into view. Keep the picks indexed
         // relative to contributing tiles, even when the cover changes.
@@ -362,9 +351,8 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
             let [x, y] = to_world(p);
             camera.local([x + translate[0], y + translate[1]], inputs.origin)
         };
-        for &Style { group, height, base, opacity, wall, roof, ref shape, direction, rise } in &input.styles {
-            let shape = shape.as_deref().unwrap_or("flat");
-            let bucket = if shape == "flat" { rounded.as_ref().unwrap_or(bucket) } else { bucket };
+        for &Style { group, height, base, opacity, wall, roof, shape, direction, rise } in &input.styles {
+            let bucket = if shape == RoofShape::Flat { rounded.as_ref().unwrap_or(bucket) } else { bucket };
             let (f, polys) = &bucket.groups[group];
             let alpha = opacity as f32;
             let start = rows.len();
