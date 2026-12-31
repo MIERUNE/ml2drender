@@ -249,7 +249,7 @@ pub(crate) enum Data {
 pub(crate) enum TileData {
     Vector(Arc<Vec<mvt::Layer>>),
     Raster(Rc<image::Texture>),
-    Dem(Rc<render::dem::Dem>),
+    Dem(Rc<render::dem::SharedDem>),
 }
 
 /// All style layers that consume this source layer share the decoded tile,

@@ -10,7 +10,7 @@ use crate::image::{Decoded, Filter, Image, Texture};
 use crate::reproject::in_cap;
 use crate::style::Layer;
 use crate::tile::{RenderTile, TileId};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::f32::consts::PI;
 use std::rc::Rc;
 
@@ -65,6 +65,20 @@ impl Dem {
 
     fn idx(&self, x: isize, y: isize) -> usize {
         ((y + 2) as usize) * self.stride + (x + 2) as usize
+    }
+
+    /// Repeat the outer texels in the border, for sides without a neighbor.
+    fn replicate_border(&mut self) {
+        let (stride, end) = (self.stride, self.dim + 1);
+        for row in self.data.chunks_exact_mut(stride).skip(2).take(self.dim) {
+            let (first, last) = (row[2], row[end]);
+            row[..2].fill(first);
+            row[end + 1..].fill(last);
+        }
+        for y in 0..2 {
+            self.data.copy_within(2 * stride..3 * stride, y * stride);
+            self.data.copy_within(end * stride..(end + 1) * stride, (end + 1 + y) * stride);
+        }
     }
 
     /// `backfillBorder`: copy the neighbor's edge into this tile's border (`dx`, `dy` in -1..=1).
@@ -182,28 +196,46 @@ impl Dem {
     }
 }
 
-/// A drawn tile's DEM, shared by its source's layers in one render. `backfillDEM` changes only its
-/// border, but needs a copy of the whole tile. Hillshades only need that to prepare their slopes, so
-/// it is kept only for layers that read elevations.
+/// A loaded DEM tile. Its border is whatever the last drawn tile filled in, so that `backfillDEM`
+/// needs no copy of the whole tile.
+pub struct SharedDem(RefCell<Rc<Dem>>);
+
+impl SharedDem {
+    pub fn new(dem: Dem) -> SharedDem {
+        SharedDem(RefCell::new(Rc::new(dem)))
+    }
+}
+
+/// A drawn tile's DEM, shared by its source's layers in one render.
 pub struct DemTile {
-    raw: Rc<Dem>,
-    neighbors: Vec<(Rc<Dem>, isize, isize)>,
-    filled: OnceCell<Dem>,
+    raw: Rc<SharedDem>,
+    neighbors: Vec<(Rc<SharedDem>, isize, isize)>,
+    /// Kept for layers that read elevations. While it is, its border does not change.
+    filled: OnceCell<Rc<Dem>>,
     slopes: OnceCell<Texture>,
 }
 
 impl DemTile {
     /// `neighbors` with their `dx` and `dy` in -1..=1.
-    pub fn new(raw: Rc<Dem>, neighbors: Vec<(Rc<Dem>, isize, isize)>) -> DemTile {
+    pub fn new(raw: Rc<SharedDem>, neighbors: Vec<(Rc<SharedDem>, isize, isize)>) -> DemTile {
         DemTile { raw, neighbors, filled: OnceCell::new(), slopes: OnceCell::new() }
     }
 
-    fn fill(&self) -> Dem {
-        let mut dem = (*self.raw).clone();
-        for (neighbor, dx, dy) in &self.neighbors {
+    fn fill(&self) -> Rc<Dem> {
+        // A world copy of this tile can be its own neighbor: read them all before writing.
+        let neighbors: Vec<_> = self.neighbors.iter().map(|(n, dx, dy)| (Rc::clone(&n.0.borrow()), *dx, *dy)).collect();
+        let mut shared = self.raw.0.borrow_mut();
+        // This copies the tile if another drawn tile keeps it with its own border.
+        let dem = Rc::make_mut(&mut shared);
+        dem.replicate_border();
+        for (neighbor, dx, dy) in &neighbors {
             dem.backfill(neighbor, *dx, *dy);
         }
-        dem
+        Rc::clone(&shared)
+    }
+
+    fn dim(&self) -> usize {
+        self.raw.0.borrow().dim
     }
 
     /// The elevations, with the border from the neighbors.
@@ -438,7 +470,7 @@ pub fn draw_hillshade_tile(
     // low zooms. Take it from the Mercator position, as projected views do.
     let row_scale = (!identity).then(|| RowScale::new(tile.canonical));
     // The slopes texture is `dim + 2` texels square.
-    let (sw, sh) = ((dem.raw.dim + 2) as f32, (dem.raw.dim + 2) as f32);
+    let (sw, sh) = ((dem.dim() + 2) as f32, (dem.dim() + 2) as f32);
     // Raster sources are not reparsed when overzoomed: their tiles keep `overscaledZ` = the
     // canonical zoom.
     let zoom = tile.canonical.z as f64;
@@ -1368,7 +1400,7 @@ pub fn draw_direct_hillshade<'a>(
     let mut cursor = TileCursor::<(&'a Texture, f32, f32)>::new();
     let load_slope = |id: TileId, dem: &'a DemTile| -> (&'a Texture, f32, f32) {
         let tex = dem.slopes(id.z as f64, false);
-        let sw = (dem.raw.dim + 2) as f32;
+        let sw = (dem.dim() + 2) as f32;
         (tex, (sw - 2.0) / sw, 1.0 / sw)
     };
     #[cfg(simd)]
