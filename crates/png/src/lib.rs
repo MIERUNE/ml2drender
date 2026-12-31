@@ -183,24 +183,57 @@ const PART: usize = 65536;
 // One bit per nonzero pixel, 64 pixels per word.
 type Masks = [u64; PART / 256];
 
-// Fixed-size staging buffer used on AArch64 dense rows: masking the write
+// Fixed-size staging buffer used on SIMD dense rows: masking the write
 // offset with `& 2047` lets the compiler prove `i + 16 <= 2064` and eliminate
 // per-pixel bounds checks in safe Rust.
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
+))]
 const STAGE_MASK: usize = 2047;
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
+))]
 const STAGE_FLUSH: usize = 1664; // 1664 + max 64-pixel block (355 B) + 16 <= 2064
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
+))]
 type StageBuf = [u8; STAGE_MASK + 1 + 16];
 
 struct Scratch {
     line: Vec<u8>,
     masks: Masks,
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
     stage: StageBuf,
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    level: fearless_simd::Level,
 }
 
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+#[cfg(all(
+    feature = "simd",
+    any(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"), target_arch = "x86_64")
+))]
 #[inline(always)]
 fn encode_pixel_pairs<const CH: usize>(x: u32) -> (u64, u32) {
     let rg = simd::PAIRS[x as u16 as usize];
@@ -209,7 +242,34 @@ fn encode_pixel_pairs<const CH: usize>(x: u32) -> (u64, u32) {
     (bits, (rg + ba) & 255)
 }
 
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn encode_pixel_pairs<const CH: usize>(x: u32) -> (u64, u32) {
+    let r = LIT[x as u8 as usize];
+    let g = LIT[(x >> 8) as u8 as usize];
+    let b = LIT[(x >> 16) as u8 as usize];
+    let mut bits = (r >> 8) as u64;
+    let mut len = r & 255;
+    bits |= ((g >> 8) as u64) << len;
+    len += g & 255;
+    bits |= ((b >> 8) as u64) << len;
+    len += b & 255;
+    if CH == 4 {
+        let a = LIT[(x >> 24) as usize];
+        bits |= ((a >> 8) as u64) << len;
+        len += a & 255;
+    }
+    (bits, len)
+}
+
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
+))]
 #[cold]
 #[inline(never)]
 fn flush_buf(out: &mut [u8], out_at: usize, buf: &StageBuf, n: usize) -> usize {
@@ -217,14 +277,28 @@ fn flush_buf(out: &mut [u8], out_at: usize, buf: &StageBuf, n: usize) -> usize {
     out_at + n
 }
 
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
+))]
 struct Stage<'a> {
     buf: &'a mut StageBuf,
     at: usize,
     carry: u64,
     shift: u32,
 }
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
+))]
 impl Stage<'_> {
     #[inline(always)]
     fn put(&mut self, value: u64, len: u32) {
@@ -589,9 +663,16 @@ impl Sink<'_> {
         seen
     }
 
-    // Staged, pair-batched writer used on AArch64 dense rows (where the Up
+    // Staged, pair-batched writer used on SIMD dense rows (where the Up
     // filter already computed Adler-32 and verified alpha for CH == 3).
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
     #[inline]
     fn pixels_staged<const CH: usize>(&mut self, bytes: &[u8], masks: &Masks, stage: &mut StageBuf) {
         let row = bytes.as_chunks::<4>().0;
@@ -844,8 +925,17 @@ fn encode<const CH: usize>(pixels: &[u8], width: u32, height: u32) -> Result<Opt
     let mut scratch = Scratch {
         line,
         masks: [0; PART / 256],
-        #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+        #[cfg(all(
+            feature = "simd",
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+                target_arch = "x86_64"
+            )
+        ))]
         stage: [0; STAGE_MASK + 1 + 16],
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        level: fearless_simd::Level::new(),
     };
     let mut adler = Adler32::new();
     let mut above = None;
