@@ -265,6 +265,24 @@ test('two layers share one ground mask with independent AO strengths and radii',
   assert.deepEqual(both, [short![0], long![1]]);
 });
 
+test('ground lighting uses the strongest overlapping shadow after opacity and base edits', async t => {
+  const frames = await run('casterOpacity');
+  const loss = 255 - frames[0]!.probes[0]!.gpu;
+  assert.ok(loss > 80);
+  for (const { stage, probes } of frames) {
+    t.diagnostic(JSON.stringify({ stage, probes }));
+    const weights = {
+      opaque: [1, 1, 1, 1, 0], half: [0.5, 0.5, 0.5, 0.5, 0],
+      mixed: [0.25, 0.75, 0.75, 0.25, 0], raised: [0.25, 0.25, 0.75, 0.25, 0],
+      hidden: [0.25, 0.25, 0.25, 0.25, 0],
+    }[stage]!;
+    probes.forEach(({ cpu, gpu }, i) => {
+      assert.ok(Math.abs(cpu - gpu) <= 2, stage);
+      assert.ok(Math.abs(255 - gpu - weights[i]! * loss) <= 2, stage);
+    });
+  }
+});
+
 test('roof styles, rounding, wall AO and ground shadows survive edits', async t => {
   const frames = await run('roofStyles');
   for (const f of frames) t.diagnostic(JSON.stringify(f));

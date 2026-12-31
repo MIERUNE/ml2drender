@@ -52,3 +52,20 @@ The ground checksums match. The example leaves roof height unset, so the new def
 At pitch zero the example also runs `tile-opacity` in orthographic tile mode. It uses flat roofs with shadows and ground AO. Buildings below 24 metres have opacity 0.2 and the others have opacity 0.8. With per-feature evaluation in both builds, extending the four-pixel blend to fully covered translucent roofs reduced median render time from 2.674 ms to 2.296 ms (14.1%) across 16 alternating runs per build. The RGBA checksum stayed `5b3d8d4903279896`. To reproduce the scalar comparison, restrict the four-pixel flat-roof branch in `composite_rows` to paints with opacity 1.
 
 The existing opaque scenes at pitches 50 and 60 degrees use `cb4c3d66` as the baseline for the whole change. All eight RGBA checksums matched. With 12 runs per build and angle, the shadow scene went from 14.135 to 14.328 ms at 50 degrees and from 15.559 to 15.779 ms at 60 degrees. Results varied between batches. At 50 degrees the first four runs showed a 14.2% increase and the next eight a 5.5% decrease. These timings use the same 21-frame method on macOS arm64 and do not establish a speedup for pitched views.
+
+## Translucent shadow casters
+
+The `tile-opacity` scene also measures the cost of weighting shadows by caster opacity. At `df450726` both groups cast full-strength shadows. The new image has checksum `5446012d94fb0a3e` because the two groups block 20% and 80% of the light that an opaque building would block.
+
+In an intermediate comparison, tracing the weighted height intervals individually took 12.650 ms per frame. Tracking two heights together with SIMD took 3.780 ms and produced the same checksum. The old full-strength shadows took 3.072 ms in that run. Each result is the median of six runs of 21 frames on macOS arm64, alternating the order of the three builds. The SIMD optimization applies to two distinct opacities on grounded buildings with a shared ray step. More opacity values or raised structures use the general interval calculation.
+
+The final comparison against `df450726` used two batches with alternating build order. The table reports median thread CPU milliseconds across both batches. Each run takes the median of 21 frames after a warm-up.
+
+| Scene | Runs per build | Before | With weighted shadows |
+|---|---:|---:|---:|
+| Orthographic tile with two opacities | 12 | 3.448 | 4.319 |
+| Opaque buildings, shadows and ground AO at 0 degrees | 12 | 5.340 | 6.109 |
+| Same at 50 degrees | 8 | 17.850 | 20.785 |
+| Same at 60 degrees | 8 | 20.988 | 22.987 |
+
+All twelve opaque scene checksums matched. Timings varied between batches, even for the unchanged ground. The opaque shadow scenes were slower in both batches. The two-height SIMD sweep reduces the cost of the new tile calculation, but these measurements show a remaining performance regression against the original renderer.

@@ -22,7 +22,7 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 
 | Area | Severity | CPU path (`main`) | WebGPU path (#721 `d11ad10d`) | Risk |
 | --- | --- | --- | --- | --- |
-| `fill-extrusion` roofs, lighting, and properties | High | [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | `render/fill/extrusion.rs`, `lighting.rs`, `roof.rs` | Roof properties, geometry and surface lighting are shared. Shadow receivers, shadow strength for translucent buildings and occlusion sampling still differ. |
+| `fill-extrusion` roofs, lighting, and properties | High | [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | `render/fill/extrusion.rs`, `lighting.rs`, `roof.rs` | Roof properties, geometry and surface lighting are shared. Shadow receivers, edge filtering and occlusion sampling still differ. |
 | Frame layer dispatch and hit wiring | Medium | [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) | `gpu.rs` (`build_gpu_frame`) | New layer types, compositing rules, or query hooks can be added to one loop and missed in the other. |
 | Paint thresholds, dash keys, and circle disk params | Medium | [`render/fill/paint.rs`](../../crates/core/src/render/fill/paint.rs), [`render/line/style.rs`](../../crates/core/src/render/line/style.rs), [`render/circle.rs`](../../crates/core/src/render/circle.rs) | `render/gpu.rs`, `render/line/gpu.rs`, `render/circle/gpu.rs` | Subtle visual mismatches on opacity cutoffs, integer-zoom dash keys, dash scaling, or circle stroke edges. |
 | Symbol pass iteration and quad walk | Low–Medium | [`symbol/draw.rs`](../../crates/core/src/symbol/draw.rs) | `symbol/draw/gpu.rs` | Drift in icon/text pass skipping, bucket chunking, `shader_size`, or SDF edge gamma. |
@@ -40,7 +40,9 @@ The [mesh comparison test](../../crates/core/src/render/fill/extrusion/roof.rs) 
 
 Both renderers skip fully transparent features before building surfaces, depth or ground effects. The CPU uses the opacity of the visible surface and scales ground AO by the opacity of the emitter. For camera views with mixed opacities, the CPU stores opacity in the existing color buffer, rounded to 8 bits with zero reserved for uncovered pixels. Uniform layers retain full float precision. The Chrome tests compare roofs with different opacities in one layer and keep the feature ID expression active during lighting edits.
 
-WebGPU scales the strength of cast shadows by the opacity of each building. CPU shadow sweeps still treat every nonzero opacity as a solid caster. The sweeps retain heights and intervals, so a shadow can reach another building without retaining the identity of its caster.
+Both paths scale each shadow by the opacity of its caster. Within one extrusion layer overlapping shadows use the largest loss of direct light. The Chrome comparison samples a long, light shadow crossed by a shorter, darker shadow. It raises the second building to leave a gap, then hides it. The CPU also weights shadows reaching roofs and walls.
+
+With uniform opacity the CPU scales the ordinary height sweep once. For two opacities on grounded buildings, SIMD tiles can track the highest caster and the highest caster with the stronger opacity in one sweep. They combine the two weights before interpolating adjacent rays. Other mixed tiles retain the height intervals and opacity of each caster. Camera views keep links to earlier casters along each light ray in the cached strips. Mixed views therefore use more memory where buildings overlap. The renderer does not allocate a full image for each distinct opacity.
 
 A typical map runs one backend. Keep projected geometry, culling and invalidation local to that backend. For example, the CPU needs heights and normals for orthographic shading while WebGPU can retain wall instances across pans. Measure each path separately. The comparison demo is useful for checking style interpretation, but does not justify a second runtime cache.
 

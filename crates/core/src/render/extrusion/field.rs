@@ -5,8 +5,8 @@
 //! roofs compare their own height with it. Nothing here depends on the position of the camera, so a moved
 //! view reads the same cells.
 use super::{
-    AoStrengths, Ctx, FeatureShape, Layer, LightParams, Raised, Roof, RoofFace, RoofWindow, ShadowColumns,
-    TileFeatures, append_faces, compute_ground_ao_window, rasterize_roof, repeated,
+    AoStrengths, Casters, Column, Ctx, FeatureShape, Layer, LightParams, Raised, Roof, RoofFace, RoofWindow,
+    ShadowColumns, TileFeatures, append_faces, compute_ground_ao_window, rasterize_roof, repeated,
 };
 use crate::hash::FxHasher;
 use crate::render::EXTENT;
@@ -92,6 +92,8 @@ impl Grid {
 
 /// Strips of cells along the sunlight. A strip depends on no other one, so a view that moves only adds some.
 pub(super) struct Field {
+    /// Keep the choice of shadow representation consistent at strip boundaries.
+    opacity: Option<f32>,
     /// The width of a strip is a power of two.
     shift: u32,
     /// Metres that sunlight falls from row to row.
@@ -109,6 +111,8 @@ struct Strip {
     width: usize,
     /// The top of what stands on the ground, or negative.
     solid: Vec<i16>,
+    /// Uniform casters use the compact height field. Mixed casters keep their individual weights.
+    rays: Option<Rays>,
     /// All is dark below.
     dark: Vec<i16>,
     /// All is dark between these heights, below raised structures. Empty without such.
@@ -227,7 +231,9 @@ pub(super) fn field(
     // Occlusion from beyond the padding depends on where a strip starts.
     let store = ctx.shadow_strips.filter(|_| ctx.keep_buckets && ao_cells <= super::MAX_PAD_PX as f32);
 
+    let opacity = if casts { super::shadow_opacity(shapes.shapes.iter()) } else { Some(1.) };
     let mut key = FxHasher::default();
+    key.write_u32(opacity.unwrap_or(-1.).to_bits());
     for v in [grid.size, grid.turn_deg, light.tan_polar, m_per_cell, step, ao.radius_m] {
         key.write_u64(v.to_bits());
     }
@@ -274,6 +280,7 @@ pub(super) fn field(
         Some(layers.0.remove(i)).filter(|k| k.key == key)
     });
     let mut field = Field {
+        opacity,
         shift,
         drop: (m_per_cell / light.tan_polar.max(1e-6)) as f32,
         step: step as f32,
@@ -492,7 +499,8 @@ fn build(
     let h = (y1 - top_row) as usize + side;
     let n = w * h;
     let mut solid = vec![-1f32; n];
-    let mut columns = (casts && elevated).then(|| ShadowColumns::new(n));
+    let opacity = field.opacity;
+    let mut columns = ShadowColumns::for_shadows(n, casts, elevated, opacity);
     let mut emitters = if ao_cells > 0. { vec![0f32; n] } else { Vec::new() };
     let nothing = RoofWindow { x0: 0, y0: 0, x1: 0, y1: 0 };
     let all = RoofWindow { x0: 0, y0: 0, x1: w, y1: h };
@@ -532,13 +540,23 @@ fn build(
     };
 
     let cells = width * (y1 - y0) as usize;
+    let mut rays = columns.as_mut().and_then(|c| c.weighted.take()).map(|casters| Rays {
+        heads: vec![Column::default(); cells],
+        rows: vec![0; casters.0.len()],
+        casters,
+    });
+    let mut active = if rays.is_some() { vec![Column::default(); w] } else { Vec::new() };
+    let uniform = casts && rays.is_none();
+    let bands = uniform && elevated;
+    let alpha = opacity.unwrap_or(1.);
     let mut out = Strip {
         y0,
         y1,
         width,
         solid: vec![0; cells],
-        dark: vec![0; cells],
-        band: if columns.is_some() { vec![[0; 2]; cells] } else { Vec::new() },
+        rays: None,
+        dark: if rays.is_none() { vec![0; cells] } else { Vec::new() },
+        band: if bands { vec![[0; 2]; cells] } else { Vec::new() },
         ground: vec![[0; 2]; cells],
         causes: Vec::new(),
     };
@@ -547,23 +565,33 @@ fn build(
     let steps = 1. / field.step;
     let pack = |v: f32| ((v * steps) as i32).clamp(i16::MIN.into(), i16::MAX.into()) as i16;
     let byte = |v: f32| (v * 255. + 0.5) as i32 as u8;
-    let shadow = |v: f32| byte(((v - 0.05) / drop).clamp(0., 1.));
+    let shadow = |v: f32| byte(((v - 0.05) / drop).clamp(0., 1.) * alpha);
     let mut dark = vec![LIT; w];
-    let mut band = if columns.is_some() { vec![[LIT; 2]; w] } else { Vec::new() };
+    let mut band = if bands { vec![[LIT; 2]; w] } else { Vec::new() };
     let mut raised = vec![None; band.len()];
     // The rows above, at and below the one whose ground is stored.
     let mut around_row: [Ground; 3] = std::array::from_fn(|_| Ground::new(w));
     let mut edges = vec![0; width];
     for y in 0..h {
         let row = &mut solid[y * w..(y + 1) * w];
-        if let Some(columns) = &columns {
-            for (x, (raised, top)) in raised.iter_mut().zip(row.iter_mut()).enumerate() {
-                *raised = split(columns, y * w + x, top);
-            }
-        }
-        let row = &*row;
         let below = &mut around_row[2];
-        if casts {
+        if let Some(rays) = &mut rays {
+            let heads = &columns.as_ref().unwrap().heads[y * w..(y + 1) * w];
+            let dy = y as i32 - before as i32;
+            if y >= before && y < h - side {
+                let i = (y - before) * width;
+                rays.heads[i..i + width].copy_from_slice(&active[side..side + width]);
+            }
+            for (x, head) in active.iter_mut().enumerate() {
+                below.shadow[x] = byte(rays.sample(*head, dy, 0., drop));
+                row[x] = rays.advance(head, heads[x], dy, drop);
+            }
+        } else if uniform {
+            if let Some(columns) = &columns {
+                for (x, (raised, top)) in raised.iter_mut().zip(row.iter_mut()).enumerate() {
+                    *raised = split(columns, y * w + x, top);
+                }
+            }
             for (g, &d) in below.shadow.iter_mut().zip(&dark) {
                 *g = shadow(d);
             }
@@ -571,6 +599,7 @@ fn build(
                 *g = (*g).max(shadow(high.min(drop - low + 0.05)));
             }
         }
+        let row = &*row;
         for (open, &top) in below.open.iter_mut().zip(row) {
             *open = u8::from(top <= 0.);
         }
@@ -585,8 +614,10 @@ fn build(
             for (to, &v) in out.solid[i..i + width].iter_mut().zip(&row[side..]) {
                 *to = pack(v);
             }
-            for (to, &v) in out.dark[i..i + width].iter_mut().zip(&dark[side..]) {
-                *to = pack(v);
+            if rays.is_none() {
+                for (to, &v) in out.dark[i..i + width].iter_mut().zip(&dark[side..]) {
+                    *to = pack(v);
+                }
             }
             for (to, v) in out.band.iter_mut().skip(i).take(width).zip(band.iter().skip(side)) {
                 *to = v.map(pack);
@@ -598,7 +629,7 @@ fn build(
             continue_ground(&around_row, side, &mut edges, &mut out.ground[i..i + width]);
         }
         around_row.rotate_left(1);
-        if casts {
+        if uniform {
             for (d, &s) in dark.iter_mut().zip(row) {
                 *d = if s > *d { s } else { *d } - drop;
             }
@@ -610,7 +641,74 @@ fn build(
             }
         }
     }
+    out.rays = rays;
     out
+}
+
+/// Each cell points to the casters closer to the sun on its ray. Reuse the
+/// rasterized column links, so retaining the field costs one link per cell
+/// plus one record per caster sample, independent of shadow length.
+struct Rays {
+    heads: Vec<Column>,
+    casters: Casters,
+    rows: Vec<i32>,
+}
+
+impl Rays {
+    fn sample(&self, mut head: Column, y: i32, z: f32, drop: f32) -> f32 {
+        let mut best = 0f32;
+        while head.0 != 0 {
+            let i = head.0 as usize - 1;
+            let (span, next) = self.casters.0[i];
+            // Subtract the integer row numbers before converting to metres.
+            // A cached strip may start on another row after a pan.
+            let height = z + (y - self.rows[i]) as f32 * drop;
+            best = best.max(span.coverage(height, drop, 1. / drop));
+            if best == 1. {
+                break;
+            }
+            head = next;
+        }
+        best
+    }
+
+    /// Link this cell's casters into the ray after sampling its receivers.
+    /// Skip expired and dominated heads without changing earlier cells' lists.
+    fn advance(&mut self, head: &mut Column, mut here: Column, y: i32, drop: f32) -> f32 {
+        // Empty rows also expire casters. Otherwise every remaining row
+        // would keep visiting the last building, even beyond its reach.
+        while head.0 != 0 {
+            let j = head.0 as usize - 1;
+            let (span, prev) = self.casters.0[j];
+            if span.hi > (y + 1 - self.rows[j]) as f32 * drop {
+                break;
+            }
+            *head = prev;
+        }
+        let mut solid = -1f32;
+        while here.0 != 0 {
+            let i = here.0 as usize - 1;
+            let (span, next) = self.casters.0[i];
+            if span.lo <= 0.01 {
+                solid = solid.max(span.hi);
+            }
+            while head.0 != 0 {
+                let j = head.0 as usize - 1;
+                let (old, prev) = self.casters.0[j];
+                let fall = (y - self.rows[j]) as f32 * drop;
+                let top = old.hi - fall;
+                if top > drop && !(span.alpha >= old.alpha && span.hi >= top && span.lo <= (old.lo - fall).max(0.)) {
+                    break;
+                }
+                *head = prev;
+            }
+            self.rows[i] = y;
+            self.casters.0[i].1 = *head;
+            *head = here;
+            here = next;
+        }
+        solid
+    }
 }
 
 /// A row of the ground with its padding.
@@ -693,36 +791,37 @@ impl Field {
         let Some((strip, i)) = self.cell(left as i64, upper as i64) else { return 0. };
         let (fx, fy) = ((x - left) as f32, (y - upper) as f32);
         let steps = 1. / self.step;
-        let (z, near, drop) = (z * steps, 0.05 * steps, self.drop * steps);
+        let (height, near, drop) = (z * steps, 0.05 * steps, self.drop * steps);
         let taps = [i, i + 1, i + strip.width, i + strip.width + 1];
+        let weights = [(1. - fx) * (1. - fy), fx * (1. - fy), (1. - fx) * fy, fx * fy];
+        let ceiling = height + near + 1.;
+        if let Some(rays) = &strip.rays {
+            let row = (upper as i64 - strip.y0) as i32;
+            return strip.interpolate(taps, weights, ceiling, |j| {
+                let y = row + i32::from(j >= i + strip.width);
+                rays.sample(rays.heads[j], y, z, self.drop)
+            });
+        }
+        let alpha = self.opacity.unwrap_or(1.);
         if strip.band.is_empty() {
-            let heights = taps.map(|j| f32::from(strip.dark[j]) - z - near);
+            let heights = taps.map(|j| f32::from(strip.dark[j]) - height - near);
             if heights.iter().all(|&v| v <= 0.) {
                 return 0.;
             }
             if heights.iter().all(|&v| v >= drop) {
-                return 1.;
+                return alpha;
             }
         }
         let scale = 1. / drop;
-        let dark = |j: usize| {
-            let mut dark = ((f32::from(strip.dark[j]) - z - near) * scale).clamp(0., 1.);
-            if let Some(v) = strip.band.get(j) {
-                let [low, high] = v.map(f32::from);
-                dark = dark.max(((high - z - near).min(z - low + drop) * scale).clamp(0., 1.));
-            }
-            dark
-        };
-        let (mut sum, mut total) = (0., 0.);
-        let weights = [(1. - fx) * (1. - fy), fx * (1. - fy), (1. - fx) * fy, fx * fy];
-        for (j, weight) in taps.into_iter().zip(weights) {
-            // Inside of a building there is no light to know about.
-            if f32::from(strip.solid[j]) <= z + near + 1. {
-                sum += dark(j) * weight;
-                total += weight;
-            }
-        }
-        if total > 1e-3 { sum / total } else { dark(i) }
+        alpha
+            * strip.interpolate(taps, weights, ceiling, |j| {
+                let mut dark = ((f32::from(strip.dark[j]) - height - near) * scale).clamp(0., 1.);
+                if let Some(v) = strip.band.get(j) {
+                    let [low, high] = v.map(f32::from);
+                    dark = dark.max(((high - height - near).min(height - low + drop) * scale).clamp(0., 1.));
+                }
+                dark
+            })
     }
 
     /// Darken a row of ground pixels.
@@ -777,6 +876,19 @@ impl Shades {
 }
 
 impl Strip {
+    // Ignore samples inside a building and renormalize the remaining weights.
+    #[inline(always)]
+    fn interpolate(&self, taps: [usize; 4], weights: [f32; 4], ceiling: f32, dark: impl Fn(usize) -> f32) -> f32 {
+        let (mut sum, mut total) = (0., 0.);
+        for (j, weight) in taps.into_iter().zip(weights) {
+            if f32::from(self.solid[j]) <= ceiling {
+                sum += dark(j) * weight;
+                total += weight;
+            }
+        }
+        if total > 1e-3 { sum / total } else { dark(taps[0]) }
+    }
+
     /// Darken pixels from the cell `gx, gy` on, in 1 / 65536 of a cell from the corner of the strip.
     fn shade(&self, [mut gx, mut gy]: [i64; 2], step: [i64; 2], shades: &Shades, px: &mut [[u8; 4]]) {
         let rows = self.y1 - self.y0 - 1;
@@ -874,7 +986,8 @@ mod tests {
                     ground_dir_share: [0.5; 3],
                 };
                 let drop = (m_per_cell / tan_polar) as f32;
-                let mut field = Field { shift: 6, drop, step: 1.0 / 1024.0, first: 0, strips: Vec::new() };
+                let mut field =
+                    Field { opacity: Some(1.), shift: 6, drop, step: 1.0 / 1024.0, first: 0, strips: Vec::new() };
                 let ao = Ao { intensity: 0.0, radius_m: 0.0 };
                 let strip = build(&shapes, &[0], &light, &ao, m_per_cell, 0.0, 0, &field, 0, [35, 150]);
                 field.strips.push(Some(Arc::new(strip)));

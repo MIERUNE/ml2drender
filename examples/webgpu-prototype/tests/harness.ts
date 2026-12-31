@@ -728,6 +728,46 @@ const tests = {
     return frames;
   },
 
+  async casterOpacity() {
+    // The pale shadow reaches x=226. The dark one ends at x=182.
+    const block = (id: number, x: number, height: number) => ({
+      type: 'Feature', id, properties: { height }, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(x, 110), toLngLat(x + 20, 110), toLngLat(x + 20, 210), toLngLat(x, 210), toLngLat(x, 110),
+      ]] },
+    });
+    const core = new Core(wasm, { version: 8,
+      light: { position: [1, 270, 45], intensity: 0.7, 'ambient-intensity': 0.3, 'shadow-intensity': 0.8 },
+      sources: { s: { type: 'geojson', data: { type: 'FeatureCollection',
+        features: [block(1, 75, 2500), block(2, 125, 700)] } } },
+      layers: [{ id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        { id: 'b', type: 'fill-extrusion', source: 's', paint: { 'fill-extrusion-height': ['get', 'height'] } }],
+    }, view());
+    const executor = await gpu();
+    const frames = [];
+    for (const stage of ['opaque', 'half', 'mixed', 'raised', 'hidden']) {
+      const alpha = stage === 'hidden' ? 0 : 0.75;
+      const onlySecond = (value: number, other: number) => ['case', ['==', ['id'], 2], value, other];
+      executor.change(core, () => core.edit([
+        { type: 'paint', id: 'b', property: 'fill-extrusion-opacity',
+          value: stage === 'opaque' ? 1 : stage === 'half' ? 0.5 : onlySecond(alpha, 0.25) },
+        { type: 'paint', id: 'b', property: 'fill-extrusion-base', value: stage === 'raised' ? onlySecond(500, 0) : 0 },
+      ]));
+      const pixels = await executor.pixels();
+      const cpu = core.render();
+      // With a 500 m base the second shadow starts near x=151, leaving
+      // x=148 between the footprint and the detached shadow.
+      const probes = [110, 148, 172, 202, 241].map(x => {
+        const i = (160 * 512 + x) * 4;
+        return { cpu: cpu.bytes[i]!, gpu: pixels[i]! };
+      });
+      cpu.hits.free();
+      frames.push({ stage, probes });
+    }
+    executor.destroy();
+    core.free();
+    return frames;
+  },
+
   async roofStyles() {
     // One block inside one tile. At z12 near the equator, 19.1 m is about a pixel.
     const polygon = { type: 'Polygon', coordinates: [[toLngLat(90, 110), toLngLat(190, 110),

@@ -500,7 +500,11 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         return;
     }
     let mut height_buf = vec![-1.0f32; n];
-    let mut columns = (shadows && any_elevated).then(|| ShadowColumns::new(n));
+    let opacity = if shadows { shadow_opacity(shapes.iter()) } else { Some(1.) };
+    // A constant weight can be folded into the light before shading.
+    let light = LightParams { shadow_intensity: light.shadow_intensity * opacity.unwrap_or(1.), ..light };
+    let sweep = shadows.then(|| ShadowSweep::new(bw, bh, light.shadow_xy, (m_per_px / light.tan_polar) as f32));
+    let mut columns = sweep.as_ref().and_then(|s| s.columns(&shapes, any_elevated, opacity));
     // Keep the strongest ground occlusion per pixel. Short walls and raised bases
     // contribute less as the clearance approaches the occlusion radius.
     let mut ao_emitter = if ao_radius_px > 0.0 { vec![0.0f32; ao_n] } else { Vec::new() };
@@ -560,8 +564,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     };
 
     // 3. Grounded geometry needs only a running horizon. Elevated geometry can leave gaps.
-    let shadow_buf = if shadows {
-        let sweep = ShadowSweep::new(bw, bh, light.shadow_xy, (m_per_px / light.tan_polar) as f32);
+    let shadow_buf = if let Some(sweep) = sweep {
         let raw = sweep.shadows(&height_buf, columns.as_ref());
         drop(columns);
         // A partially covered pixel can sample a direct neighbor. The
@@ -1195,7 +1198,7 @@ fn rasterize_roof(
                     shape.roof.at([x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y], m_per_px).0
                 };
                 if let Some(cols) = columns.as_deref_mut() {
-                    cols.insert(idx, height_buf[idx], shape.base, z);
+                    cols.caster(idx, height_buf[idx], shape, z);
                 }
                 if z >= height_buf[idx] {
                     height_buf[idx] = z;
@@ -1381,7 +1384,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
             return;
         }
         let mut tails = [c_lo..c_hi, 0..0];
-        if flat && normal_buf.is_empty() && visible_y {
+        if flat && normal_buf.is_empty() && visible_y && !columns.as_ref().is_some_and(|c| c.mixed()) {
             let win_lo = c_lo.max(window.x0);
             let win_hi = c_hi.min(window.x1);
             if win_lo + 4 <= win_hi {
@@ -1469,7 +1472,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
                     shape.roof.at([x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y], m_per_px)
                 };
                 if let Some(cols) = columns.as_deref_mut() {
-                    cols.insert(idx, height_buf[idx], shape.base, z);
+                    cols.caster(idx, height_buf[idx], shape, z);
                 }
                 if z >= height_buf[idx] {
                     height_buf[idx] = z;
@@ -1610,7 +1613,7 @@ fn rasterize_roof_scalar(
                 shape.roof.at([x as f64 + 0.5 + origin_x, y as f64 + 0.5 + origin_y], m_per_px)
             };
             if let Some(cols) = columns.as_deref_mut() {
-                cols.insert(idx, height_buf[idx], shape.base, z);
+                cols.caster(idx, height_buf[idx], shape, z);
             }
             if z >= height_buf[idx] {
                 height_buf[idx] = z;
@@ -2189,23 +2192,29 @@ impl ShadowSweep {
     // include a halo for the two splat taps and the DDA corner sample.
     fn run(&self, heights: &[f32], mask: Option<&[bool]>) -> Vec<f32> {
         #[cfg(simd)]
-        return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => self.run_simd(simd, heights, mask));
+        return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => self.run_simd(simd, [heights], [1.], mask));
         #[cfg(not(simd))]
         self.run_scalar(heights, mask)
     }
 
     #[cfg(simd)]
-    fn run_simd<S: fearless_simd::Simd>(&self, simd: S, heights: &[f32], mask: Option<&[bool]>) -> Vec<f32> {
+    fn run_simd<S: fearless_simd::Simd, const N: usize>(
+        &self,
+        simd: S,
+        heights: [&[f32]; N],
+        alpha: [f32; N],
+        mask: Option<&[bool]>,
+    ) -> Vec<f32> {
         use fearless_simd::{f32x4, prelude::*};
         let w = self.width;
-        let transposed_h = self.across.then(|| transpose_f32_simd(simd, heights, w, self.rows));
-        let src_h = transposed_h.as_deref().unwrap_or(heights);
+        let transposed_h = heights.map(|h| self.across.then(|| transpose_f32_simd(simd, h, w, self.rows)));
+        let src_h: [&[f32]; N] = std::array::from_fn(|k| transposed_h[k].as_deref().unwrap_or(heights[k]));
         let mut dst_sh = vec![0.0f32; w * self.rows];
 
-        let mut horizon = vec![f32::NEG_INFINITY; self.ray_count()];
-        let mut prev = vec![f32::NEG_INFINITY; w + 6];
-        let mut curr = prev.clone();
-        let mut incoming = vec![0.; w + 1];
+        let mut horizons = alpha.map(|_| vec![f32::NEG_INFINITY; self.ray_count()]);
+        let mut previous = alpha.map(|_| vec![f32::NEG_INFINITY; w + 6]);
+        let mut current = previous.clone();
+        let mut levels = alpha.map(|_| vec![0.; w + 1]);
         let mut last = 0.0f64;
         let splat = |v| f32x4::splat(simd, v);
         let zero_v = splat(0.0);
@@ -2216,17 +2225,6 @@ impl ShadowSweep {
 
         for step in 0..self.rows {
             let row = self.row(step);
-            let h_row = &src_h[row * w..(row + 1) * w];
-            let (src_c, _) = h_row.as_chunks::<4>();
-            let (dst_c, _) = curr[3..3 + w].as_chunks_mut::<4>();
-            for (s, d) in src_c.iter().zip(dst_c.iter_mut()) {
-                let v = f32x4::from_slice(simd, s);
-                *d = v.simd_gt(zero_v).select(v, neg_inf_v).to_array();
-            }
-            let tail = src_c.len() * 4;
-            for (h, &z) in curr[3 + tail..3 + w].iter_mut().zip(&h_row[tail..]) {
-                *h = if z > 0. { z } else { f32::NEG_INFINITY };
-            }
             let x = step as f64 * self.slope;
             let low = x.floor();
             let frac = (x - low) as f32;
@@ -2240,72 +2238,93 @@ impl ShadowSweep {
             let second = t.max(0.5) as f32 * self.dh_step;
             // Include one ray to the left: it splats into pixel zero.
             let start = (self.origin() as isize - 1 - low as isize) as usize;
-            let rays = &mut horizon[start..start + w + 1];
-            // The first ray starts one pixel before the visible row, at
-            // index 2 in the three-pixel halo. Align both nearest samples
-            // with that ray, including a possible intermediate corner.
-            let old = (2. + before - low) as usize;
-            let cur = (2. + near - low) as usize;
-            let mid = if t < 0.5 { &prev[cur..] } else { &curr[old..] };
-            let prior = &prev[old..old + w + 1];
-            let next = &curr[cur..cur + w + 1];
-            let middle = &mid[..w + 1];
-
             let d_v = splat(d);
-            let d_prev_v = splat(d_prev);
-            let first_v = splat(first);
-            let second_v = splat(second);
-            let d_prev_first = splat(d_prev + first);
-            let d_prev_second = splat(d_prev + second);
-            let mut i = 0;
-            while i + 4 <= rays.len() {
-                let load = |v: &[f32]| f32x4::from_slice(simd, &v[i..i + 4]);
-                let mut h = if mask.is_some() {
-                    load(rays).max_precise(load(prior) + d_prev_first)
-                } else {
-                    load(rays).max_precise(load(prior) + d_prev_v + first_v)
-                };
-                if before != near {
-                    let e2 =
-                        if mask.is_some() { load(middle) + d_prev_second } else { load(middle) + d_prev_v + second_v };
-                    h = h.max_precise(e2);
+            for level in 0..N {
+                let prev = &previous[level];
+                let curr = &mut current[level];
+                let incoming = &mut levels[level];
+                let h_row = &src_h[level][row * w..(row + 1) * w];
+                let (src_c, _) = h_row.as_chunks::<4>();
+                let (dst_c, _) = curr[3..3 + w].as_chunks_mut::<4>();
+                for (s, d) in src_c.iter().zip(dst_c.iter_mut()) {
+                    let v = f32x4::from_slice(simd, s);
+                    *d = v.simd_gt(zero_v).select(v, neg_inf_v).to_array();
                 }
-                incoming[i..i + 4].copy_from_slice(&h.to_array());
-                let top = h.max_precise(load(next) + d_v);
-                rays[i..i + 4].copy_from_slice(&top.to_array());
-                i += 4;
-            }
-            for i in i..=w {
-                let mut h = rays[i];
-                // Match the order of additions in the two scalar paths:
-                // interval rays compute the exit distance before adding height.
-                if mask.is_some() {
-                    h = h.max(prior[i] + (d_prev + first));
+                let tail = src_c.len() * 4;
+                for (h, &z) in curr[3 + tail..3 + w].iter_mut().zip(&h_row[tail..]) {
+                    *h = if z > 0. { z } else { f32::NEG_INFINITY };
+                }
+                let rays = &mut horizons[level][start..start + w + 1];
+                // The first ray starts one pixel before the visible row, at
+                // index 2 in the three-pixel halo. Align both nearest samples
+                // with that ray, including a possible intermediate corner.
+                let old = (2. + before - low) as usize;
+                let cur = (2. + near - low) as usize;
+                let mid = if t < 0.5 { &prev[cur..] } else { &curr[old..] };
+                let prior = &prev[old..old + w + 1];
+                let next = &curr[cur..cur + w + 1];
+                let middle = &mid[..w + 1];
+
+                let d_prev_v = splat(d_prev);
+                let first_v = splat(first);
+                let second_v = splat(second);
+                let d_prev_first = splat(d_prev + first);
+                let d_prev_second = splat(d_prev + second);
+                let mut i = 0;
+                while i + 4 <= rays.len() {
+                    let load = |v: &[f32]| f32x4::from_slice(simd, &v[i..i + 4]);
+                    let mut h = if N > 1 || mask.is_some() {
+                        load(rays).max_precise(load(prior) + d_prev_first)
+                    } else {
+                        load(rays).max_precise(load(prior) + d_prev_v + first_v)
+                    };
                     if before != near {
-                        h = h.max(middle[i] + (d_prev + second));
+                        let e2 = if N > 1 || mask.is_some() {
+                            load(middle) + d_prev_second
+                        } else {
+                            load(middle) + d_prev_v + second_v
+                        };
+                        h = h.max_precise(e2);
                     }
-                } else {
-                    h = h.max(prior[i] + d_prev + first);
-                    if before != near {
-                        h = h.max(middle[i] + d_prev + second);
+                    incoming[i..i + 4].copy_from_slice(&h.to_array());
+                    let top = h.max_precise(load(next) + d_v);
+                    rays[i..i + 4].copy_from_slice(&top.to_array());
+                    i += 4;
+                }
+                for i in i..=w {
+                    let mut h = rays[i];
+                    // Match the order of additions in the two scalar paths:
+                    // interval rays compute the exit distance before adding height.
+                    if N > 1 || mask.is_some() {
+                        h = h.max(prior[i] + (d_prev + first));
+                        if before != near {
+                            h = h.max(middle[i] + (d_prev + second));
+                        }
+                    } else {
+                        h = h.max(prior[i] + d_prev + first);
+                        if before != near {
+                            h = h.max(middle[i] + d_prev + second);
+                        }
+                    }
+                    incoming[i] = h;
+                    rays[i] = h.max(next[i] + d);
+                }
+                // Only the outgoing edge can still receive a splat after a ray ends.
+                let edge = if self.slope > 0. { w } else { 0 };
+                let ray = edge as isize - 1 - low as isize;
+                if step >= ray_step_bounds(ray, self.slope, self.rows, w as isize).1 {
+                    incoming[edge] = f32::NEG_INFINITY;
+                }
+                if let Some(mask) = mask {
+                    for (v, &skip) in incoming.iter_mut().zip(&mask[start..]) {
+                        if skip {
+                            *v = f32::NEG_INFINITY;
+                        }
                     }
                 }
-                incoming[i] = h;
-                rays[i] = h.max(next[i] + d);
             }
-            // Only the outgoing edge can still receive a splat after a ray ends.
-            let edge = if self.slope > 0. { w } else { 0 };
-            let ray = edge as isize - 1 - low as isize;
-            if step >= ray_step_bounds(ray, self.slope, self.rows, w as isize).1 {
-                incoming[edge] = f32::NEG_INFINITY;
-            }
-            if let Some(mask) = mask {
-                for (v, &skip) in incoming.iter_mut().zip(&mask[start..]) {
-                    if skip {
-                        *v = f32::NEG_INFINITY;
-                    }
-                }
-            }
+            let curr = &current[0];
+            let incoming = &levels[0];
             // Gather the contributions from adjacent rays in splat order.
             let sh_row = &mut dst_sh[row * w..(row + 1) * w];
             let d_bias_v = splat(d + 0.05);
@@ -2320,18 +2339,31 @@ impl ShadowSweep {
                     continue;
                 }
                 let z = f32x4::from_slice(simd, &curr[3 + i..7 + i]).max_precise(zero_v) + d_v;
-                let cov0 = super::simd::clamp01(simd, (inc0 - z - bias_v) * inv_k_v);
-                let cov1 = super::simd::clamp01(simd, (inc1 - z - bias_v) * inv_k_v);
+                // Take the strongest contribution on each ray before filtering
+                // between rays. The receiver height always comes from all roofs.
+                let coverage = |v| super::simd::clamp01(simd, (v - z - bias_v) * inv_k_v);
+                let mut cov0 = coverage(inc0) * splat(alpha[0]);
+                let mut cov1 = coverage(inc1) * splat(alpha[0]);
+                for level in 1..N {
+                    let load = |j| f32x4::from_slice(simd, &levels[level][j..j + 4]);
+                    let weight = splat(alpha[level]);
+                    cov0 = cov0.max_precise(coverage(load(i)) * weight);
+                    cov1 = cov1.max_precise(coverage(load(i + 1)) * weight);
+                }
                 let value = (cov0 * frac_v + cov1 * left_v).min_precise(one_v);
                 sh_row[i..i + 4].copy_from_slice(&value.to_array());
                 i += 4;
             }
             for i in i..w {
                 let z = curr[3 + i].max(0.) + d;
-                let coverage = |v: f32| ((v - z - 0.05) * self.inv_k).clamp(0., 1.);
-                sh_row[i] = (coverage(incoming[i]) * frac + coverage(incoming[i + 1]) * left).min(1.);
+                let coverage = |j: usize| {
+                    (0..N)
+                        .map(|level| ((levels[level][j] - z - 0.05) * self.inv_k).clamp(0., 1.) * alpha[level])
+                        .fold(0., f32::max)
+                };
+                sh_row[i] = (coverage(i) * frac + coverage(i + 1) * left).min(1.);
             }
-            std::mem::swap(&mut prev, &mut curr);
+            std::mem::swap(&mut previous, &mut current);
             last = x;
         }
         // Release the transposed height buffer before allocating the final shadow buffer.
@@ -2902,9 +2934,38 @@ impl ShadowSweep {
         mask
     }
 
+    fn columns(&self, _shapes: &[FeatureShape], elevated: bool, opacity: Option<f32>) -> Option<ShadowColumns> {
+        let n = self.width * self.rows;
+        // With two weights and no air gaps we need only one additional
+        // height per sample. The ordinary horizon includes both classes.
+        #[cfg(simd)]
+        if opacity.is_none()
+            && !elevated
+            && self.shared_steps()
+            && self.k >= 1e-4
+            && _shapes.iter().all(|s| s.base == 0.)
+        {
+            let first = _shapes[0].opacity;
+            if let Some(second) = _shapes.iter().map(|s| s.opacity).find(|&a| a != first)
+                && _shapes.iter().all(|s| s.opacity == first || s.opacity == second)
+            {
+                let weights = [first.min(second), first.max(second)];
+                let mut columns = ShadowColumns::new(0);
+                columns.stronger = Some((weights, vec![0.; n]));
+                return Some(columns);
+            }
+        }
+        ShadowColumns::for_shadows(n, true, elevated, opacity)
+    }
+
     fn shadows(&self, heights: &[f32], columns: Option<&ShadowColumns>) -> Vec<f32> {
         if let Some(columns) = columns {
-            if self.shared_steps() && self.k >= 1e-4 {
+            #[cfg(simd)]
+            if let Some((alpha, stronger)) = &columns.stronger {
+                return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                    self.run_simd(simd, [heights, stronger], *alpha, None));
+            }
+            if !columns.mixed() && self.shared_steps() && self.k >= 1e-4 {
                 self.run_intervals(heights, columns)
             } else {
                 let mut shadow = vec![0.; heights.len()];
@@ -3040,26 +3101,31 @@ impl ShadowSweep {
     }
 
     #[inline]
-    fn interval_pair(&self, spans: &[[f32; 2]], a: f32, b: f32) -> [f32; 2] {
+    fn weighted_coverage(&self, spans: &[ShadowSpan], z: f32) -> f32 {
+        spans.iter().map(|span| span.coverage(z, self.k, self.inv_k)).fold(0., f32::max)
+    }
+
+    #[inline]
+    fn interval_pair(&self, spans: &[ShadowSpan], a: f32, b: f32) -> [f32; 2] {
         if a == b {
-            return [self.interval_coverage(spans, a); 2];
+            return [self.weighted_coverage(spans, a); 2];
         }
         // Two receivers times two intervals fill one vector. The two
         // intervals can be separated by air, so evaluate them independently.
         #[cfg(simd)]
-        if let &[[lo, hi], [lo2, hi2]] = spans {
+        if let &[first, second] = spans {
             return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
                 use fearless_simd::{f32x4, prelude::*};
                 let pairs = |x, y| f32x4::from_slice(simd, &[x, x, y, y]);
                 let z = f32x4::from_slice(simd, &[a, b, a, b]);
-                let top = pairs(hi, hi2) - z - f32x4::splat(simd, 0.05);
-                let bottom = z - pairs(lo, lo2) + f32x4::splat(simd, self.k);
+                let top = pairs(first.hi, second.hi) - z - f32x4::splat(simd, 0.05);
+                let bottom = z - pairs(first.lo, second.lo) + f32x4::splat(simd, self.k);
                 let c = top.min_precise(bottom) * f32x4::splat(simd, self.inv_k);
-                let [l0, r0, l1, r1] = super::simd::clamp01(simd, c).to_array();
+                let [l0, r0, l1, r1] = (super::simd::clamp01(simd, c) * pairs(first.alpha, second.alpha)).to_array();
                 [l0.max(l1), r0.max(r1)]
             });
         }
-        [self.interval_coverage(spans, a), self.interval_coverage(spans, b)]
+        [self.weighted_coverage(spans, a), self.weighted_coverage(spans, b)]
     }
 
     /// Sweep disjoint intervals for floating structures that let light through underneath.
@@ -3070,7 +3136,7 @@ impl ShadowSweep {
         let bw = if x_major { maj_len } else { min_len };
         let min_i = min_len as isize;
         let shift_max = (maj_len as f64 * slope.abs()).ceil() as isize + 2;
-        let mut spans: Vec<[f32; 2]> = Vec::with_capacity(8);
+        let mut spans: Vec<ShadowSpan> = Vec::with_capacity(8);
 
         // Keep the sampled column for both the center and exit of each pixel.
         let pixel = |maj: usize, min: isize| {
@@ -3081,20 +3147,28 @@ impl ShadowSweep {
             (height_buf[idx], columns.heads[idx])
         };
 
-        let push_span = |spans: &mut Vec<[f32; 2]>, lo: f32, hi: f32| {
-            for span in spans.iter_mut() {
-                if lo <= span[1] + 0.05 && hi >= span[0] - 0.05 {
-                    span[0] = span[0].min(lo);
-                    span[1] = span[1].max(hi);
-                    return;
-                }
+        let cast = |spans: &mut Vec<ShadowSpan>, (top, column): (f32, Column), d: f32| {
+            if top <= 0. {
+                return;
             }
-            spans.push([lo, hi]);
-        };
-
-        let cast = |spans: &mut Vec<[f32; 2]>, (top, column): (f32, Column), d: f32| {
-            if top > 0.0 {
-                columns.for_each(column, top, |lo, hi| push_span(spans, lo + d, hi + d));
+            let mut add = |mut span: ShadowSpan| {
+                span.lo += d;
+                span.hi += d;
+                // Only merge equal weights. Otherwise a short dark building
+                // could cast its shadow as far as a taller pale one.
+                for old in spans.iter_mut() {
+                    if span.alpha == old.alpha && span.lo <= old.hi + 0.05 && span.hi >= old.lo - 0.05 {
+                        old.lo = old.lo.min(span.lo);
+                        old.hi = old.hi.max(span.hi);
+                        return;
+                    }
+                }
+                spans.push(span);
+            };
+            if let Some(casters) = &columns.weighted {
+                casters.visit(column, add);
+            } else {
+                columns.for_each(column, top, |lo, hi| add(ShadowSpan { lo, hi, alpha: 1. }));
             }
         };
 
@@ -3139,7 +3213,7 @@ impl ShadowSweep {
 
                 if !spans.is_empty() {
                     // Preserve insertion order when removing expired intervals.
-                    spans.retain(|&[_, hi]| hi > d - k + bias);
+                    spans.retain(|span| span.hi > d - k + bias);
 
                     let m_lo = min_ex.floor() as isize;
                     let frac = (min_ex - m_lo as f64) as f32;
@@ -3158,7 +3232,7 @@ impl ShadowSweep {
                         for (m, weight) in [(m_lo, 1. - frac), (m_lo + 1, frac)] {
                             if weight > 0. && m >= 0 && m < min_i {
                                 let i = index(m);
-                                shadow[i] += self.interval_coverage(&spans, height_buf[i].max(0.) + d) * weight;
+                                shadow[i] += self.weighted_coverage(&spans, height_buf[i].max(0.) + d) * weight;
                             }
                         }
                     }
@@ -3176,6 +3250,42 @@ impl ShadowSweep {
             if *s > 1.0 {
                 *s = 1.0;
             }
+        }
+    }
+}
+
+/// A single attenuation after the ordinary height sweep suffices for uniform casters.
+fn shadow_opacity<'a>(shapes: impl Iterator<Item = &'a FeatureShape>) -> Option<f32> {
+    let mut casters = shapes.filter(|s| s.height > 0.);
+    let first = casters.next().map_or(1., |s| s.opacity);
+    casters.all(|s| s.opacity == first).then_some(first)
+}
+
+#[derive(Clone, Copy)]
+struct ShadowSpan {
+    lo: f32,
+    hi: f32,
+    alpha: f32,
+}
+
+impl ShadowSpan {
+    fn coverage(self, z: f32, drop: f32, scale: f32) -> f32 {
+        let depth = (self.hi - z - 0.05).min(z - self.lo + drop);
+        (depth * scale).clamp(0., 1.) * self.alpha
+    }
+}
+
+/// Mixed-opacity columns use one-based links in place of the opaque gap encoding.
+/// A cell may contain both a building and an elevated deck.
+#[derive(Default)]
+struct Casters(Vec<(ShadowSpan, Column)>);
+
+impl Casters {
+    fn visit(&self, mut head: Column, mut f: impl FnMut(ShadowSpan)) {
+        while head.0 != 0 {
+            let (span, next) = self.0[head.0 as usize - 1];
+            f(span);
+            head = next;
         }
     }
 }
@@ -3206,6 +3316,9 @@ struct Gap {
 }
 
 struct ShadowColumns {
+    #[cfg(simd)]
+    stronger: Option<([f32; 2], Vec<f32>)>,
+    weighted: Option<Casters>,
     heads: Vec<Column>,
     gaps: Vec<Gap>,
     free: Column,
@@ -3213,7 +3326,52 @@ struct ShadowColumns {
 
 impl ShadowColumns {
     fn new(n: usize) -> Self {
-        Self { heads: vec![Column::default(); n], gaps: Vec::new(), free: Column::default() }
+        Self {
+            #[cfg(simd)]
+            stronger: None,
+            weighted: None,
+            heads: vec![Column::default(); n],
+            gaps: Vec::new(),
+            free: Column::default(),
+        }
+    }
+
+    fn for_shadows(n: usize, casts: bool, elevated: bool, opacity: Option<f32>) -> Option<Self> {
+        if !casts || (!elevated && opacity.is_some()) {
+            return None;
+        }
+        let mut columns = Self::new(n);
+        if opacity.is_none() {
+            columns.weighted = Some(Casters::default());
+        }
+        Some(columns)
+    }
+
+    fn mixed(&self) -> bool {
+        #[cfg(simd)]
+        if self.stronger.is_some() {
+            return true;
+        }
+        self.weighted.is_some()
+    }
+
+    fn caster(&mut self, idx: usize, top: f32, shape: &FeatureShape, hi: f32) {
+        #[cfg(simd)]
+        if let Some(([_, high], heights)) = &mut self.stronger {
+            if shape.opacity == *high {
+                heights[idx] = heights[idx].max(hi);
+            }
+            return;
+        }
+        if let Some(casters) = &mut self.weighted {
+            if hi > 0. {
+                let span = ShadowSpan { lo: shape.base, hi, alpha: shape.opacity };
+                casters.0.push((span, self.heads[idx]));
+                self.heads[idx] = Column(casters.0.len() as u32);
+            }
+        } else {
+            self.insert(idx, top, shape.base, hi);
+        }
     }
 
     fn gap(&mut self, upper_base: f32, lower_top: f32, below: Column) -> Column {
@@ -3535,13 +3693,15 @@ mod tests {
         for k in [1e-5, 0.25, 1., 1.37, 4.] {
             let sweep = super::ShadowSweep::new(23, 41, [0.7, 1.], k);
             for n in 0..=spans.len() {
+                let weighted =
+                    spans.map(|[lo, hi]| super::ShadowSpan { lo, hi, alpha: if lo == 0. { 0.3 } else { 0.8 } });
                 let active = &spans[..n];
                 let reference = |z: f32| {
                     let mut cov = 0.0f32;
                     for &[lo, hi] in active {
                         let from_top = (hi - z - 0.05) * sweep.inv_k;
                         let from_bottom = (z - lo + k) * sweep.inv_k;
-                        cov = cov.max(from_top.min(from_bottom).clamp(0., 1.));
+                        cov = cov.max(from_top.min(from_bottom).clamp(0., 1.) * if lo == 0. { 0.3 } else { 0.8 });
                     }
                     cov
                 };
@@ -3549,8 +3709,48 @@ mod tests {
                 for a in samples {
                     for b in samples {
                         let expected = [reference(a), reference(b)];
-                        assert_eq!(sweep.interval_pair(active, a, b), expected, "n={n}, k={k}, a={a}, b={b}");
+                        assert_eq!(sweep.interval_pair(&weighted[..n], a, b), expected, "n={n}, k={k}, a={a}, b={b}");
                     }
+                }
+            }
+        }
+    }
+
+    #[cfg(simd)]
+    #[test]
+    fn two_grounded_opacities_match_weighted_rays_in_both_axes() {
+        use super::{FeatureShape, Roof, ShadowColumns, ShadowSweep};
+        let (w, h) = (41, 29);
+        let shapes = [0.8, 0.25].map(|opacity| FeatureShape {
+            faces: 0..0,
+            bbox: [0.; 4],
+            height: 20.,
+            base: 0.,
+            opacity,
+            color: [0; 3],
+            roof: Roof::horizontal(20.),
+        });
+        for slope in [0., 0.039, -0.121, 0.73, -0.93, 1.] {
+            for dir in [[1., slope], [-1., slope], [slope, 1.], [slope, -1.]] {
+                let sweep = ShadowSweep::new(w, h, dir, 1.25);
+                let mut fast = sweep.columns(&shapes, false, None).unwrap();
+                assert!(fast.stronger.is_some());
+                let mut reference = ShadowColumns::for_shadows(w * h, true, false, None).unwrap();
+                let mut heights = vec![-1f32; w * h];
+                for (i, z) in heights.iter_mut().enumerate() {
+                    for (j, shape) in shapes.iter().enumerate() {
+                        let hi = ((17 * i + i / w + 7 * j) % 31) as f32 - 12.;
+                        if hi > 0. {
+                            fast.caster(i, *z, shape, hi);
+                            reference.caster(i, *z, shape, hi);
+                            *z = z.max(hi);
+                        }
+                    }
+                }
+                let actual = sweep.shadows(&heights, Some(&fast));
+                let expected = sweep.shadows(&heights, Some(&reference));
+                for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+                    assert!((a - b).abs() < 1e-5, "{dir:?} pixel {i}: {a} vs {b}");
                 }
             }
         }
@@ -4715,6 +4915,83 @@ mod tests {
 
     fn camera_view(center: [f64; 2], bearing: f64) -> View {
         View { bearing, tiled: false, ..ortho_view(center, 16.5, 256, 256) }
+    }
+
+    #[test]
+    fn overlapping_shadows_use_the_strongest_caster_at_each_receiver() {
+        let unit = 360. / (512. * 65536.);
+        let block = |x: f64, base: f64, h: f64, a: f64| {
+            rect_feature(
+                x * unit,
+                -20. * unit,
+                (x + 10.) * unit,
+                20. * unit,
+                json!({"c":"#888","h":h,"base":base,"a":a}),
+            )
+        };
+        // At the equator each metre of height casts about 0.84 pixels east.
+        let pale = block(-90., 0., 140., 0.25);
+        let dark = block(-60., 0., 36., 0.75);
+        let deck = block(-60., 35., 64., 0.75);
+        let low = block(-44., 0., 6., 1.);
+        for tiled in [true, false] {
+            let view = View { tiled, ..ortho_view([0., 0.], 16., 256, 256) };
+            let draw = |features, opacity, shadow| {
+                let mut style = blocks(features, json!({"fill-extrusion-opacity":opacity}));
+                style["light"] = json!({"position":[1.,270,45],"intensity":0.7,
+                    "shadow-intensity":shadow,"ambient-intensity":0.3});
+                render_geojson(style, view)
+            };
+            let value = |image: &[u8], x: i32| image[(128 * 256 + (128 + x) as usize) * 4];
+            let prop = json!(["get", "a"]);
+            let baseline = draw(vec![pale.clone()], json!(1.), 0.8);
+            let full = value(&baseline, -40);
+            assert!(full < 160);
+            let check = |image: &[u8], x, alpha: f32| {
+                let expected = 255. - (255. - f32::from(full)) * alpha;
+                let got = value(image, x);
+                assert!((f32::from(got) - expected).abs() < 2., "tiled={tiled} x={x} got={got} expected={expected}");
+            };
+            check(&draw(vec![pale.clone()], prop.clone(), 0.8), -40, 0.25);
+            let both = draw(vec![pale.clone(), dark.clone()], prop.clone(), 0.8);
+            assert!(both == draw(vec![dark.clone(), pale.clone()], prop.clone(), 0.8));
+            for (x, alpha) in [(-70, 0.25), (-40, 0.75), (5, 0.25), (60, 0.)] {
+                check(&both, x, alpha);
+            }
+            let raised = draw(vec![pale.clone(), deck.clone()], prop.clone(), 0.8);
+            for (x, alpha) in [(-42, 0.25), (-14, 0.75), (18, 0.25)] {
+                check(&raised, x, alpha);
+            }
+            // A second solid in the same column must survive rasterization.
+            let short = block(-90., 0., 36., 0.75);
+            let stacked = draw(vec![pale.clone(), short.clone()], prop.clone(), 0.8);
+            let reversed = draw(vec![short, pale.clone()], prop.clone(), 0.8);
+            for x in [-70, -40] {
+                assert_eq!(value(&stacked, x), value(&reversed, x));
+            }
+            check(&stacked, -70, 0.75);
+            check(&stacked, -40, 0.25);
+            // The lower roof sees the same shadow as an opaque building
+            // casting with the corresponding reduction in light intensity.
+            let roof = draw(vec![pale.clone(), dark.clone(), low.clone()], prop, 0.8);
+            let reference = draw(vec![dark.clone(), low.clone()], json!(1.), 0.6);
+            let unlit = draw(vec![low.clone()], json!(1.), 0.);
+            assert!(value(&reference, -39) + 8 < value(&unlit, -39));
+            assert!(value(&roof, -39).abs_diff(value(&reference, -39)) <= 1);
+        }
+    }
+
+    #[test]
+    fn mixed_shadow_strips_match_fresh_renders_after_panning() {
+        let mut style = bridges(None);
+        style["layers"][1]["paint"]["fill-extrusion-opacity"] = json!(["case", ["==", ["%", ["id"], 2], 0], 0.3, 0.8]);
+        let mut r = Renderer::new(&style.to_string(), camera_view([0., 0.], 0.)).unwrap();
+        for center in [[0., 0.], [0.0004, 0.], [0.0007, 0.0003], [0.00065, 0.00028], [0., 0.]] {
+            let view = camera_view(center, 0.);
+            r.set_view(view);
+            assert!(r.needs().is_empty());
+            assert!(r.render().unwrap() == render_geojson(style.clone(), view), "{center:?}");
+        }
     }
 
     #[test]
