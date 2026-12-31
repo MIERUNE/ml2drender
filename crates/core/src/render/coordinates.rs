@@ -84,7 +84,6 @@ impl TilePoints {
         matches!(self.0, Storage::Packed { .. })
     }
 
-    #[cfg(test)]
     pub(super) fn cache_bytes(&self) -> usize {
         match &self.0 {
             Storage::Plain { points, crs } => {
@@ -170,9 +169,8 @@ impl CrsOffsets {
         self.points.shrink_to_fit();
     }
 
-    #[cfg(test)]
     pub(super) fn cache_bytes(&self) -> usize {
-        crate::cache_profile::bytes(&self.points)
+        crate::vec_bytes(&self.points)
     }
 }
 

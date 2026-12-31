@@ -79,6 +79,37 @@ pub struct Layer {
     pub features: Vec<Feature>,
 }
 
+impl Layer {
+    /// Approximate heap bytes retained by this decoded MVT layer.
+    pub(crate) fn bytes(&self) -> usize {
+        let mut total = crate::vec_bytes(&self.features);
+        let mut packed_layer: Option<*const LayerCommands> = None;
+        for f in &self.features {
+            match &f.geometry {
+                Geometry::Point(_) => {}
+                Geometry::Ready(paths) => total += paths.bytes(),
+                Geometry::Packed(packed) => {
+                    let ptr = Arc::as_ptr(&packed.layer);
+                    if packed_layer != Some(ptr) {
+                        packed_layer = Some(ptr);
+                        total += packed.layer.bytes.len();
+                        if let Some(bounds) = packed.layer.bounds.get() {
+                            total += size_of_val(&**bounds);
+                        }
+                        if let Some(cache) = packed.layer.cache.get() {
+                            total += size_of_val(&**cache);
+                        }
+                    }
+                    if let Some(decoded) = packed.cached() {
+                        total += decoded.paths.bytes();
+                    }
+                }
+            }
+        }
+        total
+    }
+}
+
 // A layer owns a single command buffer. Buckets and overzoom siblings read
 // the same cached paths. GeoJSON and clipped features already have coordinates.
 #[derive(Debug, Clone)]
@@ -196,6 +227,10 @@ pub struct FlatPaths {
 }
 
 impl FlatPaths {
+    pub(crate) fn bytes(&self) -> usize {
+        size_of_val(&*self.points) + size_of_val(&*self.offsets)
+    }
+
     // A nonempty single path needs no offsets. Explicit boundaries also
     // distinguish one empty path from an empty geometry.
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &[[i32; 2]]> {

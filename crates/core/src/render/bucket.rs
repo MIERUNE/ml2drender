@@ -5,8 +5,6 @@ use std::rc::Rc;
 
 use super::densify::{Granularity, OrthoChords, PathSink, SMOOTH_BUFFER, Split, UNPROJECTED, densify_into};
 use super::fill::FillBucket;
-#[cfg(test)]
-use super::line;
 use super::line::LineBucket;
 use super::raster::Mask;
 use super::rounded;
@@ -677,9 +675,8 @@ pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> boo
     }
 }
 
-#[cfg(test)]
 pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
-    use crate::cache_profile::bytes;
+    use crate::vec_bytes as bytes;
     #[cfg(feature = "gpu-prototype")]
     if let Some(b) = bucket.downcast_ref::<super::circle::gpu::CircleBucket>() {
         return b.cache_bytes();
@@ -696,7 +693,7 @@ pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
             + b.spots.get().map_or(0, |s| s.cache_bytes())
             + b.quads.cache_bytes()
     } else {
-        line::cache_bytes(bucket)
+        super::line::cache_bytes(bucket)
     }
 }
 

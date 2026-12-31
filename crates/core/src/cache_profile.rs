@@ -29,11 +29,6 @@ pub(crate) fn record(f: impl FnOnce(&mut Work)) {
     });
 }
 
-// Count capacity, including unused slots, once per owned buffer.
-pub(crate) fn bytes<T>(v: &Vec<T>) -> usize {
-    v.capacity() * size_of::<T>()
-}
-
 fn snapshots(r: &Renderer) -> (HashSet<((crate::tile::TileId, crate::tile::TileId, u8), render::BucketKey)>, usize) {
     let mut resident = HashSet::default();
     let mut size = 0;
