@@ -438,15 +438,16 @@ pub(super) fn draw(
                     let j = (i + 1) % len;
                     let (a, b) = (points[i], points[j]);
                     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-                    let length = dx.hypot(dy);
-                    if length == 0. || on_boundary([ring[i], ring[j]]) {
+                    if dx == 0. && dy == 0. || on_boundary([ring[i], ring[j]]) {
                         continue;
                     }
-                    let normal = [dy / length * turn, -dx / length * turn];
                     // The camera sees only the front of a wall.
-                    if normal[0] * (center[0] - a[0]) + normal[1] * (center[1] - a[1]) <= 0. {
+                    if (dy * (center[0] - a[0]) - dx * (center[1] - a[1])) * turn <= 0. {
                         continue;
                     }
+                    // Not `hypot`, which is slow without a fused multiply-add as in Wasm.
+                    let length = (dx * dx + dy * dy).sqrt();
+                    let normal = [dy / length * turn, -dx / length * turn];
                     let facing = light.facing([normal[0] as f32, normal[1] as f32, 0.]);
                     // GL JS darkens no walls that run straight north, by their encoded normal.
                     let graded = gradient && ring[i][0] != ring[j][0];
