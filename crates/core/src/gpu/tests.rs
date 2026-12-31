@@ -2,6 +2,30 @@ use super::*;
 use crate::View;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[test]
+fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
+    let rows = Arc::new(vec![[0; 4], [1, 2, 3, 4], [5, 6, 7, 8]]);
+    let mut out = Writer::default();
+    out.words(1, "index", 0, &[0]);
+    out.surface(2, &rows, 1..2);
+    out.surface(2, &rows, 2..3);
+    // Images share the payload but have their own entries in the header.
+    assert_eq!(out.len(), 36);
+    out.payload.extend_from_slice(&9_u32.to_le_bytes());
+    out.surface(3, &rows, 1..3);
+    out.words(4, "index", 0, &[10]);
+    assert_eq!(out.payload.len(), 12);
+    assert_eq!(out.writes[1], json!({"mesh":2,"buffer":"vertex","offset":16,"start":4,"length":16}));
+    assert_eq!(out.writes[2]["start"], 20);
+    assert_eq!(out.writes[3]["start"], 40);
+    assert_eq!(out.writes[4]["start"], 72);
+
+    let frame = out.finish(b"{}");
+    assert_eq!(&frame[..8], b"\x04\0\0\0{}  ");
+    let expected: Vec<_> = (0_u32..=9).chain(1..=8).chain([10]).flat_map(u32::to_le_bytes).collect();
+    assert_eq!(frame[8..], expected);
+}
+
 /// Stands in for the executor: buffers by mesh, and the last header.
 #[derive(Default)]
 struct Gpu {
