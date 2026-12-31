@@ -23,7 +23,7 @@ The two [APIs](decisions/0004-reactivity.md) have different lifetimes. A session
 | --- | --- |
 | CPU images and tiles, including [projected output](../README.md#projected-coordinate-reference-systems) | JavaScript, Python and Swift |
 | Interactive CPU maps | JavaScript sessions support Web Mercator and zero-pitch globe views. See [workflow support](issues/interactive-map-roadmap.md#workflow-support). |
-| Buildings viewed from above | CPU `fill-extrusion` on flat Web Mercator maps and tiles |
+| Buildings at zero pitch | CPU `fill-extrusion` on flat maps in any CRS, in perspective, and on tiles, from straight above |
 | Terminal map | [Experimental example](../examples/terminal/README.md) |
 | Interactive WebGPU maps | [Prototype](../examples/webgpu-prototype/README.md) outside the public API |
 | Interactive editing in a projected CRS | A goal for JavaScript sessions. Today [MapLibre GL JS can display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |

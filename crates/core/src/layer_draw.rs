@@ -276,7 +276,7 @@ impl Renderer {
                 );
             }
             LayerType::FillExtrusion => {
-                render::draw_fill_extrusion(target, layer, ctx, tiles);
+                render::draw_fill_extrusion(target, layer, ctx, tiles, !self.tiled());
             }
             LayerType::Line => {
                 let source_maxzoom = match &src.data {

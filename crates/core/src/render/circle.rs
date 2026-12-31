@@ -441,11 +441,12 @@ pub(crate) fn gpu_circles(
     tiles: &[TileFeatures],
     clip: [usize; 4],
     mut index: Option<&mut crate::FeatureIndex>,
-) -> Vec<[u32; 13]> {
+) -> Vec<[u32; 7]> {
     if let Some(index) = &mut index {
         index.begin_layer(layer, clip);
     }
     let dpr = ctx.transform.pixel_ratio;
+    let pack = |c: [f32; 4]| u32::from_le_bytes(c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
     let mut rows = Vec::new();
     visit_circles(
         layer,
@@ -458,8 +459,8 @@ pub(crate) fn gpu_circles(
         |tf, to_world, tr, f, p| {
             let disk = CircleDisk::new(p.radius, p.stroke_width, p.blur, dpr);
             let (size, blur, edge) = (disk.size, disk.blur, disk.shader_edge());
-            let [r, g, b, a] = p.fill;
-            let [sr, sg, sb, sa] = p.stroke;
+            let fill = pack(p.fill);
+            let stroke = pack(p.stroke);
             for pt in tf.points_in_tile(f.index) {
                 let w = to_world(pt);
                 let [x, y] = ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]);
@@ -476,9 +477,15 @@ pub(crate) fn gpu_circles(
                     && x - size < (clip[2] as f64)
                     && y - size < (clip[3] as f64)
                 {
-                    rows.push(
-                        [x as f32, y as f32, size as f32, blur, r, g, b, a, sr, sg, sb, sa, edge].map(f32::to_bits),
-                    );
+                    rows.push([
+                        (x as f32).to_bits(),
+                        (y as f32).to_bits(),
+                        (size as f32).to_bits(),
+                        blur.to_bits(),
+                        fill,
+                        stroke,
+                        edge.to_bits(),
+                    ]);
                 }
             }
             if let Some(index) = &mut index {

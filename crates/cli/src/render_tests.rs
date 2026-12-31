@@ -1156,6 +1156,9 @@ fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
         return Some("non-mercator projection".into());
     }
     let globe = matches!(style["projection"]["type"].as_str(), Some("globe" | "vertical-perspective"));
+    if globe && style["layers"].as_array().is_some_and(|l| l.iter().any(|l| l["type"] == "fill-extrusion")) {
+        return Some("fill-extrusion on a globe (3D)".into());
+    }
     let atmosphere_only = style.get("sky").and_then(Value::as_object).is_some_and(|sky| {
         sky.len() == 1
             && sky.get("atmosphere-blend").is_some_and(|v| {

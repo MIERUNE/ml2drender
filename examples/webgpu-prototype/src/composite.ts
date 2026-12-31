@@ -73,6 +73,7 @@ export class Composites {
   readonly #views = new Map<string, GPUTextureView>();
   readonly #binds = new Map<string, GPUBindGroup>();
   #opacities?: GPUBuffer;
+  #opacityData = new Float32Array(8);
 
   constructor(device: GPUDevice, format: GPUTextureFormat) {
     this.#device = device;
@@ -103,7 +104,11 @@ export class Composites {
       this.#opacities = this.#device.createBuffer({ size: groups.length * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       this.#binds.clear();
     }
-    this.#device.queue.writeBuffer(this.#opacities, 0, new Float32Array(groups.map(g => g.opacity)));
+    if (this.#opacityData.length < groups.length) {
+      this.#opacityData = new Float32Array(Math.max(groups.length, this.#opacityData.length * 2));
+    }
+    for (let i = 0; i < groups.length; i++) this.#opacityData[i] = groups[i]!.opacity;
+    this.#device.queue.writeBuffer(this.#opacities, 0, this.#opacityData, 0, groups.length);
   }
 
   /** The pass that the layer is drawn in. */
