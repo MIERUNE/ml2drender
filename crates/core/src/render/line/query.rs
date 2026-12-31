@@ -18,10 +18,7 @@ impl LineBucket {
     ) {
         index.begin_tile(tf.mask);
         let transform = ctx.transform;
-        let to_world = ctx.tile_to_world(&tf.tile);
-        let globe = transform.warp().filter(|w| w.is_globe());
-        let world_range = if globe.is_none() { transform.warp().and_then(|w| w.world_range(&tf.tile)) } else { None };
-        let px_scale = world_range.map(|_| EXTENT / ctx.tile_px(&tf.tile));
+        let mut paths = CapturePaths::new(ctx, &tf.tile, tr);
         let transitioning = ctx.has_paint_transition(layer.index);
         let const_dim = |key| {
             (!transitioning && layer.paint(key).is_feature_constant())
@@ -37,48 +34,13 @@ impl LineBucket {
             let half = if gap > 0. { gap / 2. + width } else { width / 2. };
             (if width > 0. { half * transform.pixel_ratio } else { 0. }, offset)
         };
-        let project = |(p, delta): (P, P)| {
-            let w = to_world(p);
-            let shift = if let Some(warp) = globe
-                && delta != [0., 0.]
-            {
-                let correction = warp.globe_pitched_correction(mult(w, 1. / transform.world_size));
-                add(tr, mult(delta, correction))
-            } else {
-                add(tr, delta)
-            };
-            // The z0 antimeridian clip is local to this tile. The camera can
-            // display a wrapped copy whose world x lies outside [0, world_size].
-            // A globe draws the buffer where a stroke crosses the antimeridian. The tile
-            // masks keep the two sides apart.
-            if let (Some([lo, hi]), Some(scale)) = (world_range, px_scale)
-                && !(lo..=hi).contains(&(p[0] + shift[0] * scale))
-            {
-                return None;
-            }
-            transform.on_map(add(w, shift))
-        };
         let geom = self.geom.borrow();
-        let lines = match &*geom {
-            LineGeom::Raw(raw) => &raw.lines,
-            LineGeom::Tessellated(tess) => &tess.lines,
-        };
+        let lines = geom.lines();
         let mut unpacked = Vec::new();
         let mut add_feature = |fl: FeatureLines| {
             let f = &self.features[fl.feature_index()];
             let (radius, offset) = dimensions(f);
-            match &*geom {
-                LineGeom::Raw(raw) => {
-                    for path in raw.paths(fl, &mut unpacked) {
-                        index.line_path(offset_path(path.iter().copied(), offset).map(project), radius);
-                    }
-                }
-                LineGeom::Tessellated(tess) => {
-                    for path in tess.slice(fl).source_paths() {
-                        index.line_path(offset_path(path, offset).map(project), radius);
-                    }
-                }
-            }
+            paths.feature(&geom, fl, offset, &mut unpacked, LineCapture::Query(index, radius));
             index.finish_feature(tf, f);
         };
         let Some(subset) = subset else {

@@ -510,6 +510,105 @@ fn offset_path(points: impl Iterator<Item = P>, offset: f64) -> impl Iterator<It
     })
 }
 
+enum LineCapture<'a> {
+    Query(&'a mut crate::FeatureIndex, f64),
+    #[cfg(feature = "scene-capture")]
+    Scene(&'a mut crate::Scene, [u8; 4], f64, [usize; 4]),
+}
+
+impl LineCapture<'_> {
+    fn push(&mut self, path: impl Iterator<Item = Option<P>>) {
+        match self {
+            Self::Query(index, radius) => index.line_path(path, *radius),
+            #[cfg(feature = "scene-capture")]
+            Self::Scene(scene, color, width, clip) => scene.push_line(*color, *width, path, *clip),
+        }
+    }
+}
+
+/// Project the source paths for picking and scene capture. Reuse scratch across a tile.
+struct CapturePaths<'a> {
+    ctx: &'a Ctx<'a>,
+    tile: &'a crate::tile::RenderTile,
+    tr: P,
+    // The z0 cut is in tile units, including on wrapped copies of the world.
+    range: Option<([f64; 2], f64)>,
+    rotations: Option<Rc<super::RotationGrid>>,
+    // Tile position, screen position and offset in CSS pixels.
+    points: Vec<(P, P, P)>,
+    turns: Vec<(f64, f64)>,
+}
+
+impl<'a> CapturePaths<'a> {
+    fn new(ctx: &'a Ctx<'a>, tile: &'a crate::tile::RenderTile, tr: P) -> Self {
+        let range = ctx.transform.warp().and_then(|w| w.world_range(tile)).map(|r| (r, EXTENT / ctx.tile_px(tile)));
+        Self { ctx, tile, tr, range, rotations: None, points: Vec::new(), turns: Vec::new() }
+    }
+
+    fn path(&mut self, path: impl Iterator<Item = P>, offset: f64, out: &mut LineCapture) {
+        let Self { ctx, tile, tr, range, rotations, points, turns } = self;
+        let transform = ctx.transform;
+        let to_world = ctx.tile_to_world(tile);
+        let globe = transform.warp().filter(|w| w.is_globe());
+        // A globe's tile masks keep hits on the two sides of the antimeridian apart.
+        let range = range.filter(|_| globe.is_none() || !matches!(out, LineCapture::Query(..)));
+        let inside = |p: P, dx: f64| range.is_none_or(|([lo, hi], k)| (lo..=hi).contains(&(p[0] + dx * k)));
+        let tr = *tr;
+        let path = offset_path(path, offset);
+        if transform.is_projected() && globe.is_none() && (offset != 0. || tr != [0., 0.]) {
+            // Like StripPainter::project_warped, turn the offset with the line and the
+            // translation with the map. Both lengths are measured on the output.
+            let grid = rotations.get_or_insert_with(|| ctx.rotations(tile));
+            let translate = |p| strip::screen_translation(tr, grid, p);
+            let dpr = transform.pixel_ratio;
+            if offset == 0. {
+                out.push(path.map(|(p, _)| {
+                    let screen = transform.on_map(to_world(p))?;
+                    inside(p, tr[0]).then(|| add(screen, mult(translate(p), dpr)))
+                }));
+                return;
+            }
+            points.clear();
+            points.extend(path.map(|(p, delta)| (p, transform.on_map(to_world(p)).unwrap_or([f64::NAN; 2]), delta)));
+            strip::line_rotations(points, grid, turns);
+            out.push(points.iter().zip(turns.iter()).map(|(&(p, screen, delta), &turn)| {
+                inside(p, tr[0] + delta[0]).then(|| strip::shifted_point(screen, delta, turn, translate(p), dpr))
+            }));
+            return;
+        }
+        out.push(path.map(|(p, delta)| {
+            let w = to_world(p);
+            let shift = if let Some(warp) = globe
+                && delta != [0., 0.]
+            {
+                let correction = warp.globe_pitched_correction(mult(w, 1. / transform.world_size));
+                add(tr, mult(delta, correction))
+            } else {
+                add(tr, delta)
+            };
+            if !inside(p, shift[0]) {
+                return None;
+            }
+            transform.on_map(add(w, shift))
+        }));
+    }
+
+    fn feature(&mut self, geom: &LineGeom, fl: FeatureLines, offset: f64, unpacked: &mut Vec<P>, mut out: LineCapture) {
+        match geom {
+            LineGeom::Raw(raw) => {
+                for path in raw.paths(fl, unpacked) {
+                    self.path(path.iter().copied(), offset, &mut out);
+                }
+            }
+            LineGeom::Tessellated(tess) => {
+                for path in tess.slice(fl).source_paths() {
+                    self.path(path, offset, &mut out);
+                }
+            }
+        }
+    }
+}
+
 impl LineGeom {
     fn lines(&self) -> &[FeatureLines] {
         match self {

@@ -14,52 +14,15 @@ impl LineBucket {
         shared: Option<LinePaint>,
         clip: [usize; 4],
     ) {
-        let transform = ctx.transform;
-        let to_world = ctx.tile_to_world(&tf.tile);
-        let globe = transform.warp().filter(|w| w.is_globe());
-        let project = |(p, delta): (P, P)| {
-            let w = to_world(p);
-            let shift = if let Some(warp) = globe
-                && delta != [0., 0.]
-            {
-                let correction = warp.globe_pitched_correction(mult(w, 1. / transform.world_size));
-                add(tr, mult(delta, correction))
-            } else {
-                add(tr, delta)
-            };
-            if globe.is_some()
-                && tf.tile.canonical.z == 0
-                && !(0.0..=EXTENT).contains(&(p[0] + shift[0] * EXTENT / ctx.tile_px(&tf.tile)))
-            {
-                return None;
-            }
-            transform.on_map(add(w, shift))
-        };
-        let paint_of = |f: &BucketFeature| shared.or_else(|| LinePaint::new(layer, ctx, Some(f), &tf.tile));
-        match &*self.geom.borrow() {
-            LineGeom::Raw(raw) => {
-                let mut unpacked = Vec::new();
-                for &fl in &raw.lines {
-                    let f = &self.features[fl.feature_index()];
-                    let Some(lp) = paint_of(f) else { continue };
-                    let w = lp.width * transform.pixel_ratio;
-                    let c = crate::scene::rgba8(lp.c);
-                    for path in raw.paths(fl, &mut unpacked) {
-                        scene.push_line(c, w, offset_path(path.iter().copied(), lp.offset).map(project), clip);
-                    }
-                }
-            }
-            LineGeom::Tessellated(tess) => {
-                for &fl in &tess.lines {
-                    let f = &self.features[fl.feature_index()];
-                    let Some(lp) = paint_of(f) else { continue };
-                    let w = lp.width * transform.pixel_ratio;
-                    let c = crate::scene::rgba8(lp.c);
-                    for path in tess.slice(fl).source_paths() {
-                        scene.push_line(c, w, offset_path(path, lp.offset).map(project), clip);
-                    }
-                }
-            }
+        let mut paths = CapturePaths::new(ctx, &tf.tile, tr);
+        let mut unpacked = Vec::new();
+        let geom = self.geom.borrow();
+        for &fl in geom.lines() {
+            let f = &self.features[fl.feature_index()];
+            let Some(lp) = shared.or_else(|| LinePaint::new(layer, ctx, Some(f), &tf.tile)) else { continue };
+            let width = lp.width * ctx.transform.pixel_ratio;
+            let out = LineCapture::Scene(scene, crate::scene::rgba8(lp.c), width, clip);
+            paths.feature(&geom, fl, lp.offset, &mut unpacked, out);
         }
     }
 }
