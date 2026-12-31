@@ -14,8 +14,8 @@ use std::hash::Hash;
 pub(crate) type QuadWords = [u32; 14];
 /// Output pixels from the tile's corner, the font scale, paint index and rotation (cosine and sine).
 pub(crate) type Record = [u32; 6];
-/// Premultiplied colors of the fill and the halo, opacity, halo width, halo blur and how much of the label has faded in.
-pub(crate) type PaintWords = [u32; 12];
+/// Packed RGBA8 colors of the fill and the halo, opacity, halo width, halo blur and how much of the label has faded in.
+pub(crate) type PaintWords = [u32; 6];
 
 const GLYPH: u32 = 0;
 const SDF_ICON: u32 = 1;
@@ -300,9 +300,16 @@ pub(crate) fn gpu_labels(
                         let changed = section.replace(q.section) != Some(q.section);
                         if changed {
                             let p = paint_for(&mut pass, ctx, bucket, sym, q.section as usize, is_text);
-                            let ([a, b, c, d], [e, f, g, h]) = (p.fill, p.halo);
-                            let words = [a, b, c, d, e, f, g, h, p.opacity, p.halo_width, p.halo_blur, item.opacity]
-                                .map(f32::to_bits);
+                            let pack =
+                                |c: [f32; 4]| u32::from_le_bytes(c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+                            let words = [
+                                pack(p.fill),
+                                pack(p.halo),
+                                p.opacity.to_bits(),
+                                p.halo_width.to_bits(),
+                                p.halo_blur.to_bits(),
+                                item.opacity.to_bits(),
+                            ];
                             let next = paints.len() as u32;
                             paint = *paints.entry(words).or_insert(next);
                             if paint == next {
