@@ -9,7 +9,7 @@ use super::{
 
 mod build;
 mod buildings;
-pub(super) use buildings::{Building, RoofShape, opaque_rgb, visit_buildings};
+pub(super) use buildings::{Building, Buildings, RoofShape, opaque_rgb};
 #[cfg(feature = "gpu-prototype")]
 mod extrusion;
 #[cfg(feature = "gpu-prototype")]

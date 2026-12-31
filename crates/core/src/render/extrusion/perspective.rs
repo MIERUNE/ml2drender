@@ -6,7 +6,7 @@ use super::{
     meters_per_pixel, num, raster,
 };
 use crate::expression::style::Paint;
-use crate::render::fill::visit_buildings;
+use crate::render::fill::Buildings;
 use crate::render::{EXTENT, dummy_tile};
 
 use super::field::{Field, Grid};
@@ -43,15 +43,16 @@ fn mix(a: Point, b: Point, t: f64) -> Point {
     [0, 1].map(|k| a[k] + (b[k] - a[k]) * t)
 }
 
-/// The corners of a convex polygon. A triangle gains at most one with each line that cuts it.
+/// The corners of a convex polygon.
 #[derive(Clone, Copy)]
 struct Part {
     points: [Point; MAX_CORNERS],
     len: usize,
 }
 
-/// A triangle, two sides of a wedge or up to 30 creases of a dome, of which few cross one part.
-const MAX_CORNERS: usize = 36;
+/// The creases of a roof run in up to four directions, and a part has at most two sides along each of
+/// them besides the three of the triangle.
+const MAX_CORNERS: usize = 16;
 
 impl Part {
     fn new(points: &[Point]) -> Self {
@@ -61,8 +62,10 @@ impl Part {
     }
 
     fn push(&mut self, p: Point) {
-        self.points[self.len] = p;
-        self.len += 1;
+        if self.len < MAX_CORNERS {
+            self.points[self.len] = p;
+            self.len += 1;
+        }
     }
 
     fn all(&self) -> &[Point] {
@@ -232,7 +235,8 @@ fn plane([a, b, c]: &[Corner; 3], k: usize) -> [f64; 3] {
 }
 
 fn round(rgb: [f32; 3]) -> [u8; 3] {
-    rgb.map(|c| (c * 255.).round() as u8)
+    // Colors are not negative, so this rounds like `round`, which Wasm has no instruction for.
+    rgb.map(|c| (c * 255. + 0.5) as u8)
 }
 
 /// GL JS leaves out walls where a tile cut the footprint.
@@ -244,11 +248,13 @@ fn entirely_outside(ring: &[[f64; 2]]) -> bool {
     (0..2).any(|k| ring.iter().all(|p| p[k] < 0.) || ring.iter().all(|p| p[k] > EXTENT))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     target: &mut Target,
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
+    buildings: &Buildings,
     light: &LightParams,
     opacity: f32,
     shadows: Option<(&Field, &Grid)>,
@@ -283,7 +289,7 @@ pub(super) fn draw(
     });
     let mut screen = Vec::new();
 
-    visit_buildings(layer, ctx, tiles, |i, building| {
+    buildings.visit(|i, building| {
         let tile = &tiles[i].tile;
         let tr = ctx.translate(layer, "fill-extrusion", tile);
         let to_world = ctx.tile_to_world(tile);

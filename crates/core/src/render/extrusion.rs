@@ -6,7 +6,7 @@
 //! along the sun vector (including detached shadows for elevated `fill-extrusion-base > 0` spans),
 //! and composites once with `fill-extrusion-opacity`.
 
-use super::fill::{Building, RoofShape, opaque_rgb, visit_buildings};
+use super::fill::{Building, Buildings, RoofShape, opaque_rgb};
 use super::{Ctx, Layer, Target, TileFeatures, num, raster};
 use crate::expression::Value;
 use crate::expression::style::{Light, Paint, RootProperties};
@@ -578,6 +578,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         return;
     }
     if perspective {
+        let buildings = Buildings::new(layer, ctx, tiles);
         let field = (ao_radius_px > 0.0 || light.shadow_intensity > 0.0).then(|| {
             let ao = field::Ao {
                 intensity: if ao_radius_px > 0.0 { ao_intensity * opacity } else { 0.0 },
@@ -585,7 +586,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             };
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
             let partial = target.clip != [0, 0, target.w, target.h];
-            field::field(layer, ctx, tiles, &light, &ao, m_per_px, partial, |height| {
+            field::field(layer, ctx, tiles, &buildings, &light, &ao, m_per_px, partial, |height| {
                 let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
                 [[cx0 as f64 - l, cy0 as f64 - t], [cx1 as f64 + r, cy1 as f64 + b]]
             })
@@ -595,7 +596,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         // Opaque buildings leave less ground to darken.
         let opaque = opacity >= 1.0;
         if opaque {
-            perspective::draw(target, layer, ctx, tiles, &light, opacity, seen);
+            perspective::draw(target, layer, ctx, tiles, &buildings, &light, opacity, seen);
         }
         if let Some((field, grid)) = &field {
             for y in cy0..cy1 {
@@ -615,7 +616,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             }
         }
         if !opaque {
-            perspective::draw(target, layer, ctx, tiles, &light, opacity, seen);
+            perspective::draw(target, layer, ctx, tiles, &buildings, &light, opacity, seen);
         }
         return;
     }
@@ -632,7 +633,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let mut any_elevated = false;
     let mut faces = Vec::new();
     let mut screen = Vec::new();
-    visit_buildings(layer, ctx, tiles, |i, building| {
+    Buildings::new(layer, ctx, tiles).visit(|i, building| {
         if !building.is_area() {
             return;
         }

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::hash::FxHasher;
 use crate::render::EXTENT;
-use crate::render::fill::visit_buildings;
+use crate::render::fill::Buildings;
 use std::{hash::Hasher, ops::Range, sync::Arc};
 
 type Point = [f64; 2];
@@ -183,6 +183,7 @@ pub(super) fn field(
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
+    buildings: &Buildings,
     light: &LightParams,
     ao: &Ao,
     m_per_px: f64,
@@ -194,7 +195,7 @@ pub(super) fn field(
     let m_per_cell = ((m_per_px * grid.scale).log2() * 1024.).round() / 1024.;
     let m_per_cell = m_per_cell.exp2();
     let casts = light.shadow_intensity > 0. && light.tan_polar > 1e-4;
-    let mut shapes = collect(layer, ctx, tiles, &grid, m_per_cell);
+    let mut shapes = collect(layer, ctx, tiles, buildings, &grid, m_per_cell);
     let max_height = shapes.shapes.iter().fold(0f32, |v, s| v.max(s.height));
     if max_height <= 0. {
         return None;
@@ -308,7 +309,14 @@ pub(super) fn field(
     Some((field, grid))
 }
 
-fn collect(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], grid: &Grid, m_per_cell: f64) -> Shapes {
+fn collect(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    buildings: &Buildings,
+    grid: &Grid,
+    m_per_cell: f64,
+) -> Shapes {
     let mut out = Shapes {
         shapes: Vec::new(),
         points: Vec::new(),
@@ -320,7 +328,7 @@ fn collect(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], grid: &Grid, m_per_
         hashes: Vec::new(),
         faces: Vec::new(),
     };
-    visit_buildings(layer, ctx, tiles, |i, b| {
+    buildings.visit(|i, b| {
         if !b.is_area() {
             return;
         }
