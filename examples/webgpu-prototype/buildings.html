@@ -29,7 +29,7 @@
   <section>
     <small>ml2drender · WebGPU</small>
     <h1>Roofs and terrain</h1>
-    <p>Choose a roof for the blocks around the orange tower. Point to a building or street to identify it.</p>
+    <p>Choose a roof for the blocks around the orange tower. Rotate the view and point to a building, street or blue transit stop.</p>
     <label>Roof profile
       <select id="shape">
         <option value="mixed">Mixed roofs</option><option value="flat">Flat</option>
@@ -64,6 +64,9 @@
     </label>
     <label>Ground AO <output id="groundValue" for="ground"></output>
       <input id="ground" type="range" min="0" max="100" value="55">
+    </label>
+    <label>Bearing <output id="bearingValue" for="bearing"></output>
+      <input id="bearing" type="range" min="-180" max="180" value="0">
     </label>
     <label>Camera pitch <output id="pitchValue" for="pitch"></output>
       <input id="pitch" type="range" min="0" max="60" value="42">

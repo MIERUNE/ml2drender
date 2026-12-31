@@ -13,7 +13,7 @@ pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 
 ## Buildings and terrain
 
-With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Compare roof profiles at a fixed camera angle, change the ridge direction and rise, or adjust shadows and ambient occlusion (AO). The orange tower keeps a flat roof so you can compare rounded corners with the surrounding pitched roofs. Point at a building, road, river or parcel to identify it. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and a synthetic elevation grid.
+With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Compare roof profiles at a fixed camera angle, change the ridge direction and rise, or adjust shadows and ambient occlusion (AO). The orange tower keeps a flat roof so you can compare rounded corners with the surrounding pitched roofs. Change bearing while tilted and point at a building, blue transit stop, road, river or parcel to identify it. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and four synthetic elevation tiles.
 
 The prototype evaluates height, base, wall and roof colors, opacity, translation and vertical gradient. Interactive frames use perspective with a single meter scale at the view center. Tile output uses an orthographic view so each tile does not introduce its own perspective.
 
@@ -29,7 +29,7 @@ Set `fill-extrusion-ambient-occlusion-wall-intensity` and `-wall-radius` to dark
 
 ### Camera and elevation input
 
-Set `View.pitch` in degrees from 0 (straight down) to 60. The camera looks north at the center of the viewport, at the sampled ground elevation. The prototype clips triangles at the near plane before perspective division. It uses the existing flat tile cover, so distant buildings beyond those tiles can be missing at high pitch.
+Set `View.pitch` in degrees from 0 (straight down) to 60. Set `View.bearing` in degrees clockwise from north. The camera targets the sampled ground elevation at the viewport center. A map-anchored light turns with the map. A viewport-anchored light keeps its screen azimuth. The prototype clips triangles at the near plane before perspective division. It uses the existing flat tile cover, so distant buildings beyond those tiles can be missing at high pitch.
 
 ```ts
 core.setTerrain({
@@ -37,16 +37,29 @@ core.setTerrain({
   columns: 129, rows: 129,
   elevations, // Float32Array of 129 × 129 meters, northern row first
 });
-core.setView({ ...view, pitch: 45 });
+core.setView({ ...view, bearing: 30, pitch: 45 });
 ```
 
-The host provides one decoded grid at a time. Bounds in degrees locate the outer sample centers. Samples are regularly spaced in Web Mercator. Each dimension accepts 2 to 257 samples. Call `core.setTerrain()` to remove the grid. The surface ends at the grid boundary and height lookups clamp to its edges. The renderer does not fetch or stitch DEM tiles for this mesh.
+The host provides one decoded grid at a time. Bounds in degrees locate the outer sample centers. Samples are regularly spaced in Web Mercator. Each dimension accepts 2 to 257 samples. Call `core.setTerrain()` to remove the grid. The surface ends at the grid boundary and height lookups clamp to its edges. The host owns tile selection, fetching and decoding.
+
+For decoded XYZ tiles, [terrainFromTiles](src/terrain.ts) samples a rectangle into a single grid. The demo uses a 2 × 2 cover with 64 cells per tile along each axis, producing 129 × 129 shared vertices. Tile elevations are square north-first Float32 arrays of meters at pixel centers without padding. The last argument controls output resolution, bounded by 256 cells across either axis.
+
+```ts
+import { terrainFromTiles } from './src/terrain.ts';
+
+const cover = { z: 16, x: 32783, y: 32767, across: 2, down: 2 };
+core.setTerrain(terrainFromTiles(cover, decodedTiles, 64));
+```
+
+Each requested tile uses its closest available ancestor if missing. Adjacent tiles contribute equally to a shared border vertex, including four-way junctions. Passing a finer tile and rebuilding the grid replaces its parent samples. A missing region without an ancestor throws before the renderer is updated. The helper accepts one rectangular cover within the world and one output spacing. It does not wrap across the antimeridian, select a zoom automatically or filter out high frequencies when reducing resolution.
 
 The two triangles in each cell and the elevation sampler share the same diagonal. Building heights use the highest sampled footprint vertex as their reference. Grounded walls reach the lowest sampled vertex. Long edges over valleys and footprints clipped differently in neighboring tiles can still leave gaps or steps.
 
 ### Ground fills and roads
 
-For scenes with pitch or a height grid, use a solid background first, then the ground layers (`fill` and `line`), then the `fill-extrusion` layers. The prototype rejects ground layers above buildings to preserve style order. Without a grid, a pitched view uses a plane at sea level.
+For scenes with pitch or a height grid, use a solid background first, then ground layers (`fill`, `line`, `raster`, `hillshade`, `color-relief` and `heatmap`), then `fill-extrusion` layers. Check `executor.skipped` for unsupported combinations after presentation.
+
+Circles, text and icons in a tilted or terrain view act as surface markings, including when listed after buildings. Their order relative to other ground features is preserved. The ground texture follows slopes, so symbols can foreshorten and become partially hidden. Placement and collisions use the flat view. Screen-facing labels and collision placement after occlusion remain open. Without a grid, a pitched view uses a plane at sea level.
 
 The executor draws fills, outlines, road casings and dashes into a transparent RGBA8 texture in style order. It costs four bytes per device pixel (4 MiB at 1024 × 1024). At the visible terrain depth the shader reverses perspective and camera rotation to find the point to sample. The texture covers only the flat viewport. Ground outside this rectangle keeps its terrain color. Extending coverage at high pitch will need more map data.
 
@@ -65,7 +78,7 @@ executor.redraw();
 
 The core computes one brightness per elevation sample under a fixed northwestern light. It uses centered differences in meters, with one-sided differences at the boundary. Neighboring triangles share these values. The shader interpolates brightness with perspective correction and applies it once to the combined ground, including opaque roads and fills. Flat ground, buildings, alpha, depth and picking are unchanged. The fourth word of each 16-byte surface vertex holds the brightness for terrain and packed RGBA for buildings.
 
-This control belongs to the prototype executor. It does not parse an experimental style property or adjust lighting with pitch. The WebGPU path does not yet draw `hillshade` layers. For imagery with relief already baked in, leave lighting at zero to avoid shading slopes twice.
+This control belongs to the prototype executor. It does not parse an experimental style property or adjust lighting with pitch. For `hillshade` layers or imagery with relief already baked in, leave lighting at zero to avoid shading slopes twice.
 
 ### Antialiasing buildings and terrain
 
@@ -93,7 +106,7 @@ Run `node measure-terrain.mjs --samples` after building Wasm. One local Chrome r
 
 WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use projected triangles from the presented frame, including terrain occlusion, before applying layer filters. Without a draped map, box queries report intersecting geometry including hidden surfaces.
 
-Pitch and terrain currently require a north-up Mercator viewport. Symbols and circles still require the flat view. The CPU renderer skips extrusions. Label occlusion and extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. The core projects and packs the mesh on the CPU for every new frame, even when no vertex bytes change. An executor-only redraw reuses that mesh. The 2D editing timings below do not measure this work.
+Pitch and terrain require a Mercator viewport. The CPU renderer skips extrusions. Extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. The core projects and packs the mesh on the CPU for every new frame, even when no vertex bytes change. An executor-only redraw reuses that mesh. The 2D editing timings below do not measure this work.
 
 Run `node --test --test-name-pattern='a turn with pitch|4x MSAA|roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
 
@@ -101,7 +114,17 @@ Run `node --test --test-name-pattern='a turn with pitch|4x MSAA|roof styles|extr
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. It excludes GPU completion and display latency.
 
-One local run with 25 buildings using mixed roof profiles, shadows and both AO controls enabled, 25 parcels, a river, 12 roads, a 129 × 129 synthetic grid and a 1024 × 1024 output gave these medians over 31 updates after 10 warm-ups per control. The controls run in table order and keep their last value between measurements.
+In the four-tile demo, a Chrome run on Apple Metal at 1024 × 1024 with one sample gave these medians. The bearing slider runs last, with pitch set to 40° by the previous sequence. These are costs for the new scene. The older scene below has different terrain bounds and no transit stops.
+
+| Control | Handler time | Bytes written |
+| --- | ---: | ---: |
+| Pitch | 2.4 ms | 432,080 |
+| Bearing | 2.6 ms | 858,124 |
+| Tower height | 2.5 ms | 10,048 |
+| Generate, join and change terrain | 5.6 ms | 414,704 |
+| Ground lighting | 0.2 ms | 6,656 |
+
+An earlier local run with 25 buildings using mixed roof profiles, shadows and both AO controls enabled, 25 parcels, a river, 12 roads, a 129 × 129 synthetic grid and a 1024 × 1024 output gave these medians over 31 updates after 10 warm-ups per control. The controls run in table order and keep their last value between measurements.
 
 | Control | Handler time | Bytes written |
 | --- | ---: | ---: |
@@ -144,7 +167,7 @@ Circles are points in tile units, 12 bytes each, with a slot for each feature. T
 
 Circles are still sent in pixels if `circle-sort-key` depends on the feature and the view has several tiles, because circles of one tile may then lie between those of another, or if the view is rotated. Each visible point then supplies one 52-byte instance with everything the shader needs, from the CPU renderer's own evaluation, ordering and culling. Every frame visits the points and builds the hits, a pan can change all instances, and a change in the visible count replaces the buffer.
 
-The prototype supports north-up Mercator views with solid backgrounds at any layer position, solid fills with optional outlines, solid or dashed lines, circles, text and icons. An opaque bottom background clears the target. Other backgrounds blend in style order. Unsupported cases include patterns, gradients on lines, fading labels, labels sorted across tiles, some combinations of sort keys and halos, and layer blending. The host can render the frame on the CPU when preparation reports an unsupported case.
+Flat Mercator views support rotation, solid backgrounds at any layer position, solid fills with optional outlines, solid or dashed lines, circles, text, icons, raster imagery, hillshade, color relief and heatmaps. An opaque bottom background clears the target. Other backgrounds blend in style order. Unsupported cases include patterns, gradients on lines, fading labels, labels sorted across tiles, some combinations of sort keys and halos, and layer blending. Unsupported layers are omitted from the frame and its hits. Read `executor.skipped` for their IDs and reasons. The demo has no automatic CPU fallback.
 
 ## Result
 
@@ -366,7 +389,7 @@ Run `node coverage.mjs style.json...` to count visible layer declarations with k
 | `fill-pattern` | 13 | 5 |
 | `raster` | 1 | 1 |
 
-The count passing this screen rose from 2,868 to 3,302 (99.6%) with rotated and line-following labels, circles, intermediate backgrounds and two flat-roof extrusion layers. The script does not render the styles. Placement, camera, source data and evaluated paint can still cause fallback. No heatmap, hillshade or color-relief layers occurred in the sample. Those types still need the CPU.
+The count passing this screen rose from 2,868 to 3,302 (99.6%) with rotated and line-following labels, circles, intermediate backgrounds and two flat-roof extrusion layers. The script does not render the styles. Placement, camera, source data and evaluated paint can still cause fallback. No heatmap, hillshade or color-relief layers occurred in the sample. This historical screen predates the GPU texture and heatmap paths.
 
 ### Checks for rotations, circles and background order
 
@@ -415,7 +438,7 @@ Part of the gain after a pan, a zoom or a new radius is that the hits now [wait 
 | **A pan, a zoom or a moved label places all labels again.** | Uses the last placement again when nothing that it reads changed, and compares the labels that found room with those of the last frame, so that little is sent. A paint edit keeps the layout, and an edited point replaces only its own labels. Labels far from the view are left out. | Place again only around what moved. |
 | **Glyphs and icons have no identity beyond their address.** | Holds each one that it sent, and shares quads by their content. | Give the glyph store and the sprite a number for each image. |
 | **Thin lines have their own method on the CPU,** which differs from their triangles at some pixels of translucent open lines. | Compared with the triangles of the CPU. | Find the cause before comparing real styles. |
-| **Tile clipping is a pixel mask.** | Uses scissor rectangles, so a rotated view is unsupported. | Add a stencil or clip in the shader. |
+| **Tile clipping is a pixel mask.** | Rotated tiles use a shared texture that identifies the owner of each pixel. | Measure the cost of rebuilding it on a turn. |
 | **Fill antialiasing is a one-pixel outline drawn after the interior,** on by default. | Solved for solid fills: the outline shares the vertices of the interior. | Cull the edges outside the view if the GPU time matters on weaker devices. |
 | **Old tiles are evicted while rendering.** | Never evicts them, so a long session keeps growing. | Move eviction to frame preparation. |
 

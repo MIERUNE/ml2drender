@@ -129,6 +129,7 @@ test('a turn with pitch keeps ground labels, icons, circles and picks behind the
   for (const state of await run('tiltedMarks')) {
     t.diagnostic(JSON.stringify(state));
     const { stage, pin, ring, tower, text } = state;
+    assert.deepEqual(state.skipped, []);
     if (stage === 'ridge') {
       assert.deepEqual(pin.hits, []);
       assert.deepEqual(tower.hits, []);
@@ -310,13 +311,13 @@ test('cancelling keeps an unrelated edit, and a rejected batch leaks nothing', a
 });
 
 for (const layers of ['line', 'both'] as const) test(`changes that are shown at once need no old hits (${layers})`, async t => {
-  const { steps, rejected, uploaded, turned, asked } = await run('atOnce', layers);
+  const { steps, rejected, uploaded, invalidPitch, asked } = await run('atOnce', layers);
   t.diagnostic(JSON.stringify(steps));
   for (const step of Object.values(steps)) same(step);
   assert.equal(Object.keys(steps).length, 4);
   assert.match(rejected, /missing/);
   assert.equal(uploaded, 0);
-  assert.match(turned, /north-up/);
+  assert.match(invalidPitch, /pitch/);
   assert.match(asked, /given up/);
 });
 
@@ -343,6 +344,11 @@ test('the building demo changes height and opacity', async () => {
   assert.equal(await demo.textContent('#lightingValue'), '0%');
   assert.equal(await demo.textContent('#hit'), 'Building 9 · 105 m');
   await demo.locator('#samples').selectOption('4');
+  await demo.locator('#bearing').press('End');
+  assert.equal(await demo.textContent('#bearingValue'), '180°');
+  await demo.locator('#bearing').press('Home');
+  assert.equal(await demo.textContent('#bearingValue'), '-180°');
+  await demo.locator('#bearing').press('End');
   await demo.locator('#ratio').selectOption('1');
   assert.equal(await demo.locator('canvas').getAttribute('width'), '512');
   await demo.locator('#shape').selectOption('mansard');
@@ -360,6 +366,10 @@ test('the building demo changes height and opacity', async () => {
   assert.equal(await demo.textContent('#roadValue'), '12 px');
   await demo.locator('#height').press('End');
   assert.equal(await demo.textContent('#heightValue'), '160 m');
+  await demo.locator('#bearing').evaluate(e => {
+    (e as HTMLInputElement).value = '0';
+    e.dispatchEvent(new Event('input'));
+  });
   await demo.locator('#opacity').press('Home');
   assert.equal(await demo.textContent('#hit'), 'Ground');
   await demo.close();

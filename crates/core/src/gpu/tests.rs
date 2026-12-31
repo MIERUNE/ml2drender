@@ -1529,3 +1529,55 @@ fn the_presented_ground_keeps_its_projection_and_does_not_reorder_overlays() {
     gpu.apply(&r.gpu_frame().unwrap());
     assert_eq!(gpu.header["skipped"], json!([]));
 }
+
+#[test]
+fn map_light_turns_with_the_footprint_and_viewport_light_stays_fixed() {
+    let footprint = regular(1, view().center, 0.002, 4);
+    let layer = json!({"id":"towers","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":800}});
+    let mut style: J = serde_json::from_str(&document(&[footprint], &[layer])).unwrap();
+    let mut shadow = |anchor: &str, bearing| {
+        style["light"] = json!({"anchor":anchor,"position":[1.,0.,45.],"shadow-intensity":1.});
+        let mut r = Renderer::new(&style.to_string(), View { bearing, ..view() }).unwrap();
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+        assert_eq!(gpu.header["skipped"], json!([]));
+        let effect = gpu.header["draws"].as_array().unwrap().iter().find(|d| d["kind"] == "effects").unwrap();
+        let bytes = &gpu.meshes[&effect["mesh"].as_u64().unwrap()]["vertex"];
+        let mut far = [0_f32; 2];
+        for v in bytes.as_chunks::<16>().0 {
+            for (axis, value) in far.iter_mut().enumerate() {
+                *value = value.max(f32::from_le_bytes(v[axis * 4..axis * 4 + 4].try_into().unwrap()) - 256.);
+            }
+        }
+        far
+    };
+    // A light from the north casts south. Looking east rotates south to the right.
+    for [x, y] in [shadow("map", 0.), shadow("viewport", 90.)] {
+        assert!(y > x + 30., "{x}, {y}");
+    }
+    let [x, y] = shadow("map", 90.);
+    assert!(x > y + 30., "{x}, {y}");
+}
+
+#[test]
+fn a_rotated_pitched_frame_keeps_its_circle_hits_after_returning_to_flat() {
+    let layer = json!({"id":"pins","source":"s","type":"circle","paint":{"circle-radius":8}});
+    let mut r = renderer(&[point(42, [0.0646, 0.044])], &[layer], View { bearing: 90., ..view() });
+    r.enable_feature_queries();
+    r.defer_feature_hits();
+    r.gpu_frame_at_pitch(45.).unwrap();
+    let mut old = r.take_feature_index().unwrap();
+    r.set_view(view());
+    r.gpu_frame().unwrap();
+    let mut flat = r.take_feature_index().unwrap();
+    let ids = |idx: &mut FeatureIndex, x: usize, y: usize| {
+        idx.complete();
+        let hits: J = serde_json::from_str(&idx.query_json(&json!({"bounds":[x,y,x,y]}).to_string()).unwrap()).unwrap();
+        hits.as_array().unwrap().iter().map(|h| h["id"].as_f64().unwrap()).collect::<Vec<_>>()
+    };
+    r.settle_hits();
+    assert_eq!(ids(&mut old, 256, 180), [42.]);
+    assert!(ids(&mut old, 376, 256).is_empty());
+    assert_eq!(ids(&mut flat, 376, 256), [42.]);
+    assert!(ids(&mut flat, 256, 180).is_empty());
+}

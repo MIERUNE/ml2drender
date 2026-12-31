@@ -392,7 +392,7 @@ const tests = {
         const i = (512 * y * ratio + x) * ratio * 4;
         return { color: [...rgba.slice(i, i + 4)], hits: executor.hits(x + 0.5 / ratio, y + 0.5 / ratio) };
       };
-      out.push({ stage, pin: at(167,203), ring: at(177,203), tower: at(331,203), text: at(167,212) });
+      out.push({ stage, skipped: executor.skipped, pin: at(167,203), ring: at(177,203), tower: at(331,203), text: at(167,212) });
     }
     executor.destroy();
     core.free();
@@ -912,7 +912,7 @@ const tests = {
     paint['line-width'] = 5;
     fails(() => core.edit([{ type: 'paint', id: 'missing', property: 'line-width', value: 1 }]));
     await check('rejected late');
-    const turned = fails(() => core.setView({ ...view(), pitch: 10, bearing: 20 }));
+    const invalidPitch = fails(() => core.setView({ ...view(), pitch: 61 }));
     let asked = '';
     try { executor.hits(330, 300); } catch (error) { asked = String(error); }
     camera = view(37);
@@ -924,7 +924,7 @@ const tests = {
     await check('moved');
     core.free();
     executor.destroy();
-    return { steps, rejected, uploaded, turned, asked };
+    return { steps, rejected, uploaded, invalidPitch, asked };
   },
 
   async panAndTurn() {

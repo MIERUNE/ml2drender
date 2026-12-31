@@ -1,10 +1,12 @@
 // A synthetic district at the equator. Local drawing coordinates are CSS pixels at zoom 17.
 import { Core, loadCore } from './core.ts';
+import { terrainFromTiles } from './terrain.ts';
 import { Executor } from './executor.ts';
 import { toLngLat, view } from './scene.ts';
 
 const canvas = document.querySelector('canvas')!;
 const pitch = document.querySelector<HTMLInputElement>('#pitch')!;
+const bearing = document.querySelector<HTMLInputElement>('#bearing')!;
 const lighting = document.querySelector<HTMLInputElement>('#lighting')!;
 const hill = document.querySelector<HTMLInputElement>('#hill')!;
 const road = document.querySelector<HTMLInputElement>('#road')!;
@@ -82,7 +84,11 @@ const style = {
     intensity: ['global-state', 'direct'], 'ambient-intensity': ['global-state', 'ambient'],
     color: ['global-state', 'sunTint'], 'ambient-color': ['global-state', 'skyTint'],
   },
-  sources: { city: source(buildings), land: source(districts()), roads: source(streets()) },
+  sources: {
+    city: source(buildings), land: source(districts()), roads: source(streets()),
+    stops: source([117, 297, 387].map((x, i) => groundFeature(301 + i, 'Transit stop ' + (i + 1),
+      { type: 'Point', coordinates: location(x, 207) }))),
+  },
   layers: [
     { id: 'ground', type: 'background', paint: { 'background-color': '#e3e8e5' } },
     { id: 'parcels', type: 'fill', source: 'land', paint: {
@@ -95,6 +101,10 @@ const style = {
       paint: { 'line-color': '#fffefa', 'line-width': road.valueAsNumber } },
     { id: 'markings', type: 'line', source: 'roads', filter: ['==', ['get', 'name'], 'Avenue'],
       paint: { 'line-color': '#d99336', 'line-width': 1.5, 'line-dasharray': [4, 3] } },
+    { id: 'stops', type: 'circle', source: 'stops', paint: {
+      'circle-radius': 5, 'circle-color': '#185792', 'circle-stroke-color': '#fff', 'circle-stroke-width': 2,
+      'circle-pitch-alignment': 'map', 'circle-pitch-scale': 'map',
+    } },
     ...[true, false].map(isTower => ({
       id: isTower ? 'tower' : 'blocks', type: 'fill-extrusion', source: 'city',
       filter: [isTower ? '==' : '!=', ['id'], tower],
@@ -118,25 +128,30 @@ const style = {
     })),
   ],
 };
-// Fixed geographic samples and a separate camera so moving the view never
-// changes the terrain itself. Each grid cell covers about 14 meters.
+// The camera is centered at the junction of four synthetic z16 DEM tiles.
+// Each spans 1024 local z17 pixels. The grid and the city use the same origin.
 function landscape(relief: number) {
-  const [west, north] = toLngLat(208, 208), [east, south] = toLngLat(304, 304);
-  const size = 129;
-  const elevations = Float32Array.from({ length: size * size }, (_, i) => {
-    const x = (i % size - 64) * 24, y = (Math.floor(i / size) - 64) * 24;
-    const peak = (a: number, b: number, r: number) => Math.exp(-((x - a) ** 2 + (y - b) ** 2) / (r * r));
-    return relief * (peak(-220, -210, 190) + 0.78 * peak(190, 255, 135) + 0.75 * peak(290, -510, 260));
+  const cover = { z: 16, x: 32783, y: 32767, across: 2, down: 2 };
+  const size = 128;
+  const tiles = Array.from({ length: 4 }, (_, k) => {
+    const col = k % 2, row = Math.floor(k / 2);
+    const elevations = Float32Array.from({ length: size * size }, (_, i) => {
+      const x = (col - 1 + (i % size + 0.5) / size) * 1024;
+      const y = (row - 1 + (Math.floor(i / size) + 0.5) / size) * 1024;
+      const peak = (a: number, b: number, r: number) => Math.exp(-((x - a) ** 2 + (y - b) ** 2) / (r * r));
+      return relief * (peak(-220, -210, 190) + 0.78 * peak(190, 255, 135) + 0.75 * peak(290, -510, 260));
+    });
+    return { z: cover.z, x: cover.x + col, y: cover.y + row, elevations };
   });
-  return { bounds: [west, south, east, north] as [number, number, number, number], columns: size, rows: size, elevations };
+  return terrainFromTiles(cover, tiles, 64);
 }
 try {
   const samples = document.querySelector<HTMLSelectElement>('#samples')!;
   const ratio = document.querySelector<HTMLSelectElement>('#ratio')!;
-  const camera = () => ({ ...view(), zoom: 16.6, pitch: pitch.valueAsNumber, pixelRatio: Number(ratio.value) });
+  const camera = () => ({ ...view(), zoom: 16.6, bearing: bearing.valueAsNumber, pitch: pitch.valueAsNumber, pixelRatio: Number(ratio.value) });
   const core = new Core(await loadCore('ml2drender_wasm.wasm'), style, camera());
   const gpu = await Executor.create(canvas);
-  let lastHill = -1, lastPitch = pitch.valueAsNumber;
+  let lastHill = -1, lastBearing = bearing.valueAsNumber, lastPitch = pitch.valueAsNumber;
   let lastWidth = road.valueAsNumber;
   let lastOpacity = opacity.valueAsNumber;
   let pointer: [number, number] | undefined;
@@ -162,12 +177,14 @@ try {
     }
     gpu.change(core, () => {
       if (lastHill !== hill.valueAsNumber) core.setTerrain(landscape(lastHill = hill.valueAsNumber));
-      if (lastPitch !== pitch.valueAsNumber) {
+      if (lastPitch !== pitch.valueAsNumber || lastBearing !== bearing.valueAsNumber) {
+        lastBearing = bearing.valueAsNumber;
         core.setView(camera());
         lastPitch = pitch.valueAsNumber;
       }
       if (edits.length) core.edit(edits);
     });
+    update('bearing', '°');
     document.querySelector('#pitchValue')!.textContent = pitch.value + '°';
     document.querySelector('#hillValue')!.textContent = hill.value + ' m';
     document.querySelector('#roadValue')!.textContent = road.value + ' px';
@@ -214,7 +231,7 @@ try {
   }
   lighting.oninput = () => { setLighting(); gpu.redraw(); };
   setLighting();
-  pitch.oninput = hill.oninput = road.oninput = height.oninput = opacity.oninput = draw;
+  bearing.oninput = pitch.oninput = hill.oninput = road.oninput = height.oninput = opacity.oninput = draw;
   draw();
 } catch (error) {
   hit.textContent = String(error);
