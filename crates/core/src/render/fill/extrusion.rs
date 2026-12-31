@@ -116,9 +116,18 @@ struct Pick {
     extent: [[f32; 3]; 2],
 }
 
+// A new foundation can add or remove a wall band. Keep offsets in
+// polygon order so the next roof is still found after such a change.
+struct PolygonRows {
+    roof: std::ops::Range<usize>,
+    shadows: std::ops::Range<usize>,
+    clipped_wall: bool,
+}
+
 pub(crate) struct ExtrusionMesh {
     inputs: Inputs,
     picks: Vec<Pick>,
+    polygons: Vec<PolygonRows>,
     pub(crate) rows: Surface,
     pub(crate) effects: Surface,
     // Full occlusion endpoint for each vertex. The hit index only needs rows.
@@ -160,6 +169,7 @@ pub(crate) fn gpu_extrusions(
     camera: &Camera,
     light: &ExtrusionLight,
     previous: Option<&Rc<ExtrusionMesh>>,
+    terrain_changed: bool,
     index: Option<&mut FeatureIndex>,
 ) -> Result<(Rc<ExtrusionMesh>, [f64; 2], f64), Error> {
     let t = ctx.transform;
@@ -184,6 +194,29 @@ pub(crate) fn gpu_extrusions(
         .layout_properties()
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
+    // Camera paint is common to this frame. A transition can still start
+    // from a data-driven value even if its destination is constant.
+    let shared = |key| {
+        (layer.paint(key).is_feature_constant() && !ctx.transitions_from_features(layer.index, key)).then(|| fixed(key))
+    };
+    let number = |key| {
+        let value = shared(key).map(|v| num(&v));
+        move |feature: &BucketFeature, tile: &RenderTile| {
+            value.unwrap_or_else(|| num(&ctx.paint(layer, key, Some(feature), tile)))
+        }
+    };
+    let color = |key| {
+        let value = shared(key).map(|v| super::super::color(&v, 1.));
+        move |feature: &BucketFeature, tile: &RenderTile| {
+            value.unwrap_or_else(|| super::super::color(&ctx.paint(layer, key, Some(feature), tile), 1.))
+        }
+    };
+    let height = number(Paint::FillExtrusionHeight);
+    let base = number(Paint::FillExtrusionBase);
+    let opacity = number(Paint::FillExtrusionOpacity);
+    let rise = has_rise.then(|| number(Paint::FillExtrusionRoofHeight));
+    let wall = color(Paint::FillExtrusionColor);
+    let roof = roof_color.then(|| color(Paint::FillExtrusionRoofColor));
     let mut buckets = Vec::with_capacity(tiles.len());
     let mut inputs = Inputs {
         origin: t.center,
@@ -209,10 +242,15 @@ pub(crate) fn gpu_extrusions(
     // meters-to-pixels scale into geometry or lighting. Keep their old path.
     let mut anchored = camera.flat_view() && light.shadow == 0. && !inputs.contacts && rounding.is_none();
     for (i, tf) in tiles.iter().enumerate() {
-        let mut styles = Vec::new();
         // A layer can mix pitched and flat roofs. Both buckets have identical
         // feature ordering, but each has its own polygon and triangle ranges.
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
+        // Layout uses the tile's overscaled zoom.
+        let layout_value =
+            |key| layer.layout(key).is_feature_constant().then(|| ctx.layout(layer, key, None, &tf.tile));
+        let shape = layout_value(Layout::FillExtrusionRoofShape).map(|v| RoofShape::parse(v.as_str()));
+        let direction = has_dir.then(|| layout_value(Layout::FillExtrusionRoofDirection).map(|v| num(&v)));
+        let mut styles = Vec::with_capacity(bucket.groups.len());
         let mut rounded = None;
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
         for (group, (f, _)) in bucket.groups.iter().enumerate() {
@@ -220,29 +258,24 @@ pub(crate) fn gpu_extrusions(
             if feature.ty != GeomType::Polygon {
                 continue;
             }
-            let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
-            let layout = |key| ctx.layout(layer, key, Some(feature), &tf.tile);
-            let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
-            let base = num(&paint(Paint::FillExtrusionBase)).clamp(0., height);
-            let opacity = num(&paint(Paint::FillExtrusionOpacity)).clamp(0., 1.);
+            let height = height(feature, &tf.tile).max(0.);
+            let base = base(feature, &tf.tile).clamp(0., height);
+            let opacity = opacity(feature, &tf.tile).clamp(0., 1.);
             if !height.is_finite() || opacity == 0. {
                 continue;
             }
-            let shape = layout(Layout::FillExtrusionRoofShape);
-            let shape = RoofShape::parse(shape.as_str());
+            let layout = |key| ctx.layout(layer, key, Some(feature), &tf.tile);
+            let shape = shape.unwrap_or_else(|| RoofShape::parse(layout(Layout::FillExtrusionRoofShape).as_str()));
             anchored &= shape == RoofShape::Flat;
-            let direction = has_dir.then(|| num(&layout(Layout::FillExtrusionRoofDirection)));
-            let rise = has_rise.then(|| num(&paint(Paint::FillExtrusionRoofHeight)).max(0.));
+            let direction = direction.map(|v| v.unwrap_or_else(|| num(&layout(Layout::FillExtrusionRoofDirection))));
+            let rise = rise.as_ref().map(|get| get(feature, &tf.tile).max(0.));
             if shape == RoofShape::Flat && rounding.is_some() {
                 rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
             }
             let alpha = opacity as f32;
-            let tint = |paint: &ex::Value| {
-                let [r, g, b, a] = super::super::color(paint, 1.);
-                [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. })
-            };
-            let wall = tint(&paint(Paint::FillExtrusionColor));
-            let roof = if roof_color { tint(&paint(Paint::FillExtrusionRoofColor)) } else { wall };
+            let tint = |[r, g, b, a]: [f32; 4]| [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. });
+            let wall = tint(wall(feature, &tf.tile));
+            let roof = roof.as_ref().map_or(wall, |get| tint(get(feature, &tf.tile)));
             styles.push(Style { group, height, base, opacity, wall, roof, shape, direction, rise });
         }
         // A turn can bring empty tiles into view. Keep the picks indexed
@@ -266,10 +299,10 @@ pub(crate) fn gpu_extrusions(
         inputs.origin = origin;
         inputs.meter_heights = true;
     }
-    let mesh = if let Some(old) = previous.filter(|old| !camera.tiled && old.inputs == inputs) {
-        Rc::clone(old)
-    } else {
-        Rc::new(build_mesh(inputs, &buckets, ctx, camera))
+    let previous = previous.filter(|old| !camera.tiled && old.inputs == inputs);
+    let mesh = match previous {
+        Some(old) if !terrain_changed => Rc::clone(old),
+        old => Rc::new(build_mesh(inputs, &buckets, ctx, camera, old.map(Rc::as_ref))),
     };
     if let Some(idx) = index {
         idx.begin_layer(layer, bounds);
@@ -332,13 +365,21 @@ fn pack_wall(rows: &mut Vec<Row>, occluded: &mut Option<Vec<[u32; 1]>>, start: u
     }
 }
 
-fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -> ExtrusionMesh {
+fn build_mesh(
+    inputs: Inputs,
+    buckets: &[Buckets],
+    ctx: &Ctx,
+    camera: &Camera,
+    previous: Option<&ExtrusionMesh>,
+) -> ExtrusionMesh {
     let t = ctx.transform;
     let Inputs { gradient, ref wall_ao, wall_radius, ref light, .. } = inputs;
     let (intensity, mut occluded) = match wall_ao {
         WallAo::Uniform => (1., Some(Vec::new())),
         WallAo::Baked(value) => (*value, None),
     };
+    let shared = previous.filter(|old| old.polygons.iter().all(|p| !p.clipped_wall));
+    let mut polygons = Vec::new();
     let mut effects = Effects::default();
     let mut rows = Vec::new();
     let mut shaper = super::gpu::Shaper::default();
@@ -369,7 +410,18 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                 let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
                 let (low, anchor) = camera.foundation(points, &to_world);
                 let foot = if base == 0. && height > 0. { low - anchor } else { base };
-                let cast = light.shadow > 0. && height > 0.;
+                let cached = previous.and_then(|old| {
+                    let part = &old.polygons[polygons.len()];
+                    (!part.clipped_wall).then_some((old, part))
+                });
+                let mut clipped_wall = false;
+                let shadow_start = effects.shadows.len();
+                if shared.is_none()
+                    && let Some((old, part)) = cached
+                {
+                    effects.shadows.extend_from_slice(&old.effects[part.shadows.clone()]);
+                }
+                let cast = cached.is_none() && light.shadow > 0. && height > 0.;
                 let shade = |normal: Vertex, wall_side: bool, elevation: f64, rgb| {
                     let above = (elevation - anchor - foot).max(0.);
                     let grad =
@@ -440,26 +492,40 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                         clip(&tri, emit);
                     }
                 };
-                let mut storage = bucket.triangles.borrow_mut();
-                let tris = polygon.ensure_triangles(
-                    points,
-                    lens,
-                    &mut storage,
-                    &mut shaper.earcut,
-                    &mut shaper.holes,
-                    &mut shaper.scratch,
-                );
-                for tri in tris.as_chunks::<3>().0 {
-                    profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
-                        let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
-                        face(facet, roof, normal, false, &mut effects, &mut rows, &mut occluded);
-                    });
+                // The roof of a flat building moves rigidly with its highest
+                // foundation sample. Its lighting and clipped XY stay fixed.
+                // Wall rows can change count when the AO break crosses an eave.
+                let roof_start = rows.len();
+                if shape == RoofShape::Flat
+                    && let Some((old, part)) = cached
+                {
+                    let range = part.roof.clone();
+                    let h = anchor + height;
+                    let z = (if inputs.meter_heights { h } else { camera.elevation(h) } as f32).to_bits();
+                    rows.extend(old.rows[range].iter().map(|&[x, y, _, color]| [x, y, z, color]));
+                    if let Some(extra) = &mut occluded {
+                        extra.extend(rows[roof_start..].iter().map(|row| [row[3]]));
+                    }
+                } else {
+                    let mut storage = bucket.triangles.borrow_mut();
+                    let tris = polygon.ensure_triangles(
+                        points,
+                        lens,
+                        &mut storage,
+                        &mut shaper.earcut,
+                        &mut shaper.holes,
+                        &mut shaper.scratch,
+                    );
+                    for tri in tris.as_chunks::<3>().0 {
+                        profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
+                            let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
+                            face(facet, roof, normal, false, &mut effects, &mut rows, &mut occluded);
+                        });
+                    }
                 }
-                if foot == height {
-                    continue;
-                }
+                let roof_end = rows.len();
                 let mut offset = 0;
-                for &len in lens {
+                for &len in if foot == height { &[] } else { lens } {
                     let ring = &points[offset..offset + len];
                     offset += len;
                     for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
@@ -468,7 +534,7 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                         if len == 0. {
                             continue;
                         }
-                        if base == 0. && inputs.contacts {
+                        if previous.is_none() && base == 0. && inputs.contacts {
                             effects.contact(local(p), local(q), opacity);
                         }
                         if camera.tiled && light.shadow == 0. {
@@ -513,10 +579,12 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                                     pack_wall(&mut rows, &mut occluded, start);
                                 });
                                 if cast {
+                                    // The shadow has constant strength. The AO break lies
+                                    // on the projected side edges and only shades the wall.
                                     wall_strip(
                                         foot,
                                         top,
-                                        split,
+                                        None,
                                         |h| {
                                             std::array::from_fn(|i| {
                                                 light.shadow_vertex(xy[i], h[i], camera.meter(), opacity)
@@ -526,6 +594,11 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                                     );
                                 }
                             } else {
+                                if cast && base == 0. {
+                                    // Clipping can interpolate a negative wall foot with
+                                    // the top before shadow_vertex clamps heights at zero.
+                                    clipped_wall = true;
+                                }
                                 wall_strip(
                                     foot,
                                     top,
@@ -551,6 +624,12 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                         });
                     }
                 }
+                if !camera.tiled {
+                    let shadows = shared.map_or(shadow_start..effects.shadows.len(), |old| {
+                        old.polygons[polygons.len()].shadows.clone()
+                    });
+                    polygons.push(PolygonRows { roof: roof_start..roof_end, shadows, clipped_wall });
+                }
             }
             if start != rows.len() {
                 let mut lo = [f32::INFINITY; 3];
@@ -566,20 +645,31 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
             }
         }
     }
-    let contacts = effects.contacts.len() / 2;
-    let mut mask = effects.shadows;
-    if mask.is_empty() {
-        mask = effects.contacts;
+    let (effects, contacts) = if let Some(old) = shared {
+        (old.effects.clone(), old.contacts)
+    } else if let Some(old) = previous {
+        // Ground AO stores two rows per footprint edge after all shadows.
+        let contacts = &old.effects[old.effects.len() - 2 * old.contacts..];
+        effects.shadows.extend_from_slice(contacts);
+        (Surface::new(effects.shadows), old.contacts)
     } else {
-        mask.extend(effects.contacts);
-    }
+        let contacts = effects.contacts.len() / 2;
+        let mut mask = effects.shadows;
+        if mask.is_empty() {
+            mask = effects.contacts;
+        } else {
+            mask.extend(effects.contacts);
+        }
+        (Surface::new(mask), contacts)
+    };
     debug_assert!(occluded.as_ref().is_none_or(|colors| colors.len() == rows.len()));
     ExtrusionMesh {
         inputs,
         picks,
         occluded: occluded.map(Rc::new),
         rows: Surface::new(rows),
-        effects: Surface::new(mask),
+        effects,
+        polygons,
         contacts,
     }
 }

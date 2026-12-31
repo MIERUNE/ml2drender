@@ -68,6 +68,8 @@ export function terrainFromTiles(cover: TerrainCover, tiles: Iterable<ElevationT
   }
   const lon = (i: number) => 360 * (i / world - 0.5);
   const lat = (j: number) => Math.atan(Math.sinh(Math.PI * (1 - 2 * j / world))) * 180 / Math.PI;
-  return { columns, rows, elevations: Float32Array.from(sums, (s, i) => s / counts[i]!),
+  const elevations = new Float32Array(sums.length);
+  for (let i = 0; i < sums.length; i++) elevations[i] = sums[i]! / counts[i]!;
+  return { columns, rows, elevations,
     bounds: [lon(x), lat(y + down), lon(x + across), lat(y)] };
 }

@@ -71,6 +71,33 @@ fn fragmented_color_updates_bridge_short_gaps_and_keep_byte_offsets() {
     assert_eq!(out.payload.len(), 2);
 }
 
+#[test]
+fn fragmented_surface_writes_bridge_four_vertices_but_not_five() {
+    let old = [[1u32; 4]; 200];
+    let mut new = old;
+    // One changed pair per six shadow vertices, then a five-vertex gap.
+    for pair in new[..192].as_chunks_mut::<6>().0 {
+        pair[0][2] = 2;
+        pair[1][2] = 3;
+    }
+    new[193][2] = 4;
+    let encode = |buffer, end| {
+        let mut out = Writer::default();
+        update_records(&mut out, 1, buffer, &old[..end], &new[..end]);
+        out
+    };
+    // The ordinary rule still applies to small edits and label records.
+    assert_eq!(encode("vertex", 192).writes.len(), 32);
+    assert_eq!(encode("record", 200).writes.len(), 33);
+    let out = encode("vertex", 200);
+    assert_eq!(out.writes.len(), 2);
+    assert_eq!(out.writes[0]["length"], 188 * 16);
+    assert_eq!(out.writes[1]["offset"], 193 * 16);
+    assert_eq!(out.writes[1]["length"], 16);
+    let expected = new[..188].iter().chain(&new[193..194]).flatten().map(|word| word.to_le_bytes());
+    assert!(expected.eq(out.payload));
+}
+
 /// The vertices of a triangle or of an edge without their slot, and its shades.
 type Triangle = ([Vec<u32>; 3], Vec<u8>);
 
@@ -1771,6 +1798,35 @@ fn circles_release_empty_layers() {
 }
 
 #[test]
+fn uniform_extrusion_height_keeps_feature_heights_until_the_transition_ends() {
+    let features = [regular(1, [0.040, 0.044], 0.002, 4), regular(2, [0.048, 0.044], 0.002, 4)];
+    let layer = |height: J| {
+        json!({"id":"homes","source":"s","type":"fill-extrusion","paint":{
+        "fill-extrusion-height":height, "fill-extrusion-height-transition":{"duration":1000},
+        "fill-extrusion-color":"#acd"}})
+    };
+    let mut r = renderer(&features, &[layer(json!(["*", 100, ["get", "key"]]))], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_ms(40., 0, Some(0.), 0.).unwrap());
+    let original = gpu.scene();
+    r.apply_layer_edits_json(r#"[{"type":"paint","id":"homes","property":"fill-extrusion-height","value":300}]"#)
+        .unwrap();
+    gpu.apply(&r.gpu_frame_ms(40., 0, Some(100.), 0.).unwrap());
+    assert_eq!(gpu.scene(), original);
+    gpu.apply(&r.gpu_frame_ms(40., 0, Some(600.), 0.).unwrap());
+    // At halfway the two buildings must still have distinct heights of 200 and 250.
+    let fresh = |height| {
+        let mut settled = renderer(&features, &[layer(height)], view());
+        let mut expected = Gpu::default();
+        expected.apply(&settled.gpu_frame_at_pitch(40.).unwrap());
+        expected.scene()
+    };
+    assert_eq!(gpu.scene(), fresh(json!(["match", ["get", "key"], 1, 200, 250])));
+    gpu.apply(&r.gpu_frame_ms(40., 0, Some(1100.), 0.).unwrap());
+    assert_eq!(gpu.scene(), fresh(json!(300)));
+}
+
+#[test]
 fn extrusion_depth_tracks_height_edits_and_frame_queries() {
     let buildings = json!({"id":"houses","source":"s","type":"fill-extrusion",
         "paint":{"fill-extrusion-height":["get","height"],"fill-extrusion-opacity":0.5,"fill-extrusion-base":["get","base"],
@@ -2063,6 +2119,31 @@ fn a_rotated_pitched_frame_keeps_its_circle_hits_after_returning_to_flat() {
 }
 
 #[test]
+fn wall_ao_splits_the_facade_but_leaves_the_cast_shadow_intact() {
+    let layer = json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":150,"fill-extrusion-color":"#f5cd73",
+        "fill-extrusion-ambient-occlusion-wall-radius":10,
+        "fill-extrusion-ambient-occlusion-wall-intensity":["global-state","amount"]}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(1, view().center, 0.002, 4)], &[layer])).unwrap();
+    doc["light"] = json!({"anchor":"map","shadow-intensity":0.4});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let mut gpu = Gpu::default();
+    r.set_global_state_json(Some(r#"{"amount":0}"#)).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    let first = Rc::clone(&r.gpu.extrusions[&1]);
+    assert!(!first.effects.is_empty());
+    let shadow =
+        gpu.header["draws"].as_array().unwrap().iter().find(|d| d["kind"] == "effects").unwrap()["mesh"].clone();
+    r.set_global_state_json(Some(r#"{"amount":0.8}"#)).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    let next = &r.gpu.extrusions[&1];
+    assert!(next.rows.len() > first.rows.len());
+    assert_eq!(next.effects, first.effects);
+    assert!(gpu.header["writes"].as_array().unwrap().iter().all(|w| w["mesh"] != shadow));
+    assert!(!gpu.header["drops"].as_array().unwrap().contains(&shadow));
+}
+
+#[test]
 fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     let layer = json!({"id":"homes","type":"fill-extrusion","source":"s","paint":{
         "fill-extrusion-height":450,"fill-extrusion-ambient-occlusion-ground-radius":2,
@@ -2092,6 +2173,46 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![15.; 129 * 129]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
+}
+
+#[test]
+fn terrain_reuses_flat_roofs_across_changes_in_wall_count_and_keeps_clipped_shadows_correct() {
+    let layer = json!({"id":"blocks","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":12,
+        "fill-extrusion-ambient-occlusion-wall-radius":15,
+        "fill-extrusion-ambient-occlusion-wall-intensity":0.5,
+        "fill-extrusion-ambient-occlusion-ground-radius":2,
+        "fill-extrusion-ambient-occlusion-ground-intensity":0.4}});
+    for clipped in [false, true] {
+        let center = if clipped { [0., 0.044] } else { [0.032, 0.044] };
+        let features = [regular(1, center, 0.005, 5), regular(2, [0.054, 0.044], 0.005, 6)];
+        let mut doc: J = serde_json::from_str(&document(&features, std::slice::from_ref(&layer))).unwrap();
+        doc["light"] = json!({"anchor":"map","shadow-intensity":0.5});
+        let style = doc.to_string();
+        let mut r = Renderer::new(&style, view()).unwrap();
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let old = Rc::clone(&r.gpu.extrusions[&1]);
+        assert!(!old.effects.is_empty());
+        for slope in [300., -180., 0.] {
+            let update = |r: &mut Renderer| {
+                r.set_gpu_terrain([-0.02, -0.02, 0.1, 0.1], [2, 2], vec![0., slope, 0., slope]).unwrap();
+                r.gpu_frame_at_pitch(42.).unwrap()
+            };
+            gpu.apply(&update(&mut r));
+            let mut fresh = Renderer::new(&style, view()).unwrap();
+            let mut reference = Gpu::default();
+            reference.apply(&update(&mut fresh));
+            let mesh = &r.gpu.extrusions[&1];
+            let expected = &fresh.gpu.extrusions[&1];
+            assert_eq!(Arc::ptr_eq(&old.effects, &mesh.effects), !clipped);
+            assert_eq!(mesh.rows, expected.rows);
+            assert_eq!(mesh.effects, expected.effects);
+            assert_eq!(mesh.occluded, expected.occluded);
+            assert_eq!(gpu.scene(), reference.scene());
+            assert_eq!(mesh.rows.len() > old.rows.len(), slope != 0.);
+        }
+    }
 }
 
 #[test]

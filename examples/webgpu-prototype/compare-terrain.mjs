@@ -11,7 +11,13 @@ const previous = await build({
   build: { write: false, target: 'esnext', lib: { entry: resolve(root, 'src/executor.ts'), formats: ['es'] } },
 });
 const executor = (Array.isArray(previous) ? previous[0] : previous).output[0].code;
-const server = await createServer({ root: import.meta.dirname, logLevel: 'error', server: { port: 0 } });
+// Isolate the timing page for finer performance.now() resolution in Chrome.
+const pitchOnly = process.argv.includes('--pitch');
+const headers = pitchOnly ? {
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'require-corp',
+} : undefined;
+const server = await createServer({ root: import.meta.dirname, logLevel: 'error', server: { port: 0, headers, hmr: false } });
 await server.listen();
 let browser;
 try {
@@ -29,18 +35,29 @@ try {
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
-  const results = await page.evaluate(async ({ edits, wall, hill }) => {
+  const results = await page.evaluate(async ({ edits, wall, hill, stages, pitchOnly }) => {
     const { Core, loadCore } = await import('/src/core.ts');
     const { Executor } = await import('/src/executor.ts');
     const { style, landscape } = await import('/src/buildings.ts');
     const { view } = await import('/src/scene.ts');
     const grid = landscape(60);
+    // The paired updates are serial. Capture the boundary before Core copies
+    // the frame and takes its hit index, without instrumenting the Wasm build.
+    let generating, generated, edited, encoded, prepared;
     const init = async (url, Renderer) => {
-      const core = new Core(await loadCore(url), style, view());
+      const wasm = await loadCore(url);
+      const core = new Core(stages ? {
+        ...wasm,
+        renderer_gpu_frame_pitched(...args) {
+          const ok = wasm.renderer_gpu_frame_pitched(...args);
+          encoded = performance.now();
+          return ok;
+        },
+      } : wasm, style, view());
       const gpu = await Renderer.create(document.createElement('canvas'));
       core.setTerrain(grid);
       gpu.setGroundLighting(0.7);
-      return { core, gpu };
+      return { core, gpu, memory: wasm.memory };
     };
     const before = await init('/before.wasm', (await import('/before.js')).Executor);
     const after = await init('/ml2drender_wasm.wasm', Executor);
@@ -54,41 +71,72 @@ try {
       const camera = { ...view(), zoom: 16.6, pixelRatio: 2, pitch: 42, bearing: 17 };
       const actions = {
         pitch: (core, i) => core.setView({ ...camera, pitch: 30 + i % 20 }),
-        hill: (core, i) => core.setTerrain(landscape(42 + i % 20)),
+        hill: (core, i) => {
+          if (stages) generating = performance.now();
+          const grid = landscape(42 + i % 20);
+          if (stages) generated = performance.now();
+          core.setTerrain(grid);
+        },
         wall: (core, i) => setWall(core, (30 + i % 20) / 100),
       };
       const median = v => {
         v.sort((a, b) => a - b);
         const mid = v.length / 2;
-        return +((v[mid - 1] + v[mid]) / 2).toFixed(2);
+        return +((v[mid - 1] + v[mid]) / 2).toFixed(pitchOnly ? 3 : 2);
       };
+      const warmup = pitchOnly ? 40 : 10, samples = pitchOnly ? 200 : 40;
       for (const [operation, change] of Object.entries(actions)) {
-        const times = [[], []], done = [[], []], bytes = [[], []], writes = [[], []];
-        for (let i = 0; i < 50; i++) {
+        if (pitchOnly && operation !== 'pitch') continue;
+        const times = [[], []], done = [[], []], bytes = [[], []], writes = [[], []], frames = [[], []];
+        const breakdown = [[], []];
+        for (let i = 0; i < warmup + samples; i++) {
           for (const j of i % 2 ? [1, 0] : [0, 1]) {
             await new Promise(requestAnimationFrame);
             const { core, gpu } = j ? after : before;
             let frame;
-            const source = { gpuFrame: () => (frame = core.gpuFrame()) };
+            const source = { gpuFrame() {
+              if (stages) edited = performance.now();
+              frame = core.gpuFrame();
+              if (stages) prepared = performance.now();
+              return frame;
+            } };
             const start = performance.now();
             gpu.change(source, () => change(core, i));
             const sent = performance.now();
             await gpu.idle();
-            if (i >= 10) {
+            const completed = performance.now();
+            if (i >= warmup) {
               times[j].push(sent - start);
-              done[j].push(performance.now() - start);
+              done[j].push(completed - start);
+              if (pitchOnly || (stages && operation === 'hill')) {
+                const input = pitchOnly ? [edited - start] : [generated - generating, edited - generated];
+                breakdown[j].push([...input, encoded - edited, prepared - encoded,
+                  sent - prepared, completed - sent, ...(pitchOnly ? [] : [completed - generated])]);
+              }
               bytes[j].push(gpu.uploaded);
               // Decode the write list outside both timed intervals.
               const data = frame.bytes;
+              frames[j].push(data.byteLength); // Header and payload crossing the Wasm boundary.
               const n = new DataView(data.buffer, data.byteOffset).getUint32(0, true);
               writes[j].push(JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + n))).writes.length);
             }
           }
         }
+        if (breakdown[0].length) {
+          const names = pitchOnly ? ['release hits and set view'] : ['landscape', 'setTerrain'];
+          names.push('Wasm frame', 'copy and hits', 'submit', 'queue wait');
+          if (!pitchOnly) names.push('grid ready to done');
+          names.forEach((name, k) => rows.push({ operation: name,
+            beforeMs: median(breakdown[0].map(t => t[k])), afterMs: median(breakdown[1].map(t => t[k])) }));
+        }
         rows.push({ operation, beforeMs: median(times[0]), afterMs: median(times[1]),
           beforeQueueMs: median(done[0]), afterQueueMs: median(done[1]),
           beforePayload: median(bytes[0]), afterPayload: median(bytes[1]),
-          beforeWrites: median(writes[0]), afterWrites: median(writes[1]) });
+          beforeWrites: median(writes[0]), afterWrites: median(writes[1]),
+          beforeFrame: median(frames[0]), afterFrame: median(frames[1]),
+          // Linear memory at the end of this sequence, including all preceding operations.
+          ...(stages ? { beforeMiB: before.memory.buffer.byteLength / 2 ** 20,
+            afterMiB: after.memory.buffer.byteLength / 2 ** 20 } : {}) });
       }
     }
     const sample = async ({ core, gpu }, camera, intensity) => {
@@ -156,7 +204,12 @@ try {
       gpu.destroy();
     }
     return rows;
-  }, { edits: process.argv.includes('--edits'), wall: process.argv.includes('--wall'), hill: process.argv.includes('--hill') });
+  }, {
+    pitchOnly,
+    edits: pitchOnly || process.argv.includes('--edits') || process.argv.includes('--stages'),
+    stages: pitchOnly || process.argv.includes('--stages'),
+    wall: process.argv.includes('--wall'), hill: process.argv.includes('--hill'),
+  });
   if (errors.length) throw new Error(errors.join('\n'));
   console.table(results);
 } finally {

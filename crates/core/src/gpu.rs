@@ -375,7 +375,7 @@ fn write_vertices<const N: usize>(
     if let Some((id, cap, previous)) = old {
         let previous = previous.as_ref();
         if rows.len() <= cap && rows.len() * 4 >= cap {
-            for run in changed_records(previous, rows) {
+            for run in changed_records("vertex", previous, rows) {
                 write(id, run);
             }
             return (id, cap);
@@ -392,17 +392,20 @@ fn write_vertices<const N: usize>(
 
 /// Write the records of a buffer that differ. Those beyond the end of `old` are new.
 fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: &[[u32; N]], new: &[[u32; N]]) {
-    for run in changed_records(old, new) {
+    for run in changed_records(buffer, old, new) {
         out.words(id, buffer, run.start * N, new[run].as_flattened());
     }
 }
 
-fn changed_records<const N: usize>(old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Range<usize>> {
+fn changed_records<const N: usize>(buffer: &str, old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Range<usize>> {
     let mut runs = runs(new.len(), |i| old.get(i) != Some(&new[i]));
-    // A terrain edit can touch thousands of isolated wall colors. For a
-    // fragmented stream of single words, bridge up to 128 unchanged bytes
-    // instead of emitting another JSON record and GPU queue call per gap.
-    let max_gap = if N == 1 && runs.len() > 32 { 128 / size_of::<u32>() } else { GAP - 1 };
+    // Terrain edits often leave exactly four unchanged vertices between
+    // shadow writes. Resend those 64 bytes when the buffer is fragmented.
+    let max_gap = match (N, runs.len() > 32) {
+        (1, true) => 128 / size_of::<u32>(), // Packed wall colors.
+        (4, true) if buffer == "vertex" => 4,
+        _ => GAP - 1,
+    };
     runs.dedup_by(|b, a| {
         let near = b.start - a.end <= max_gap;
         if near {
@@ -471,7 +474,6 @@ impl Renderer {
             Some(Arc::new(camera::HeightField::new(bounds, size, samples)?))
         };
         self.gpu.grid_changed = true;
-        self.gpu.extrusions.clear();
         Ok(())
     }
 
@@ -708,6 +710,7 @@ impl Renderer {
                                         &camera,
                                         scene_light(),
                                         meshes.extrusions.get(&layer.index),
+                                        meshes.grid_changed,
                                         index.as_deref_mut(),
                                     )
                                 })?;
@@ -1039,7 +1042,6 @@ impl Renderer {
                     };
                     if meshes.grid_changed {
                         out.words(id, "vertex", 0, grid.vertices().as_flattened());
-                        meshes.grid_changed = false;
                     }
                     meshes.grid_mesh = Some((id, grid.size));
                     draws.push(json!({"kind":"terrain","mesh":id,"clip":clip,"toScreen":[1,1,0,0],
@@ -1235,6 +1237,9 @@ impl Renderer {
             })
             .collect();
         drops.extend(old.into_values().map(|(id, _)| id));
+        // Extrusions also consume the terrain change, including when the
+        // grid was removed or replaced by a clipped terrain mesh.
+        meshes.grid_changed = false;
         drops.extend(old_grid.map(|(id, _)| id));
         drops.extend(old_buildings.into_values().map(|(id, _, _)| id));
         drops.extend(old_circles.into_values().map(|(id, _, _)| id));
