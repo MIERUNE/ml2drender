@@ -457,10 +457,12 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                                     }
                                 });
                                 if cast {
+                                    // The shadow has constant strength. The AO break lies
+                                    // on the projected side edges and only shades the wall.
                                     wall_strip(
                                         foot,
                                         top,
-                                        split,
+                                        None,
                                         |h| {
                                             std::array::from_fn(|i| {
                                                 light.shadow_vertex(xy[i], h[i], camera.meter(), opacity)

@@ -29,14 +29,25 @@ try {
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
-  const results = await page.evaluate(async ({ edits, wall, hill }) => {
+  const results = await page.evaluate(async ({ edits, wall, hill, stages }) => {
     const { Core, loadCore } = await import('/src/core.ts');
     const { Executor } = await import('/src/executor.ts');
     const { style, landscape } = await import('/src/buildings.ts');
     const { view } = await import('/src/scene.ts');
     const grid = landscape(60);
+    // The paired updates are serial. Capture the boundary before Core copies
+    // the frame and takes its hit index, without instrumenting the Wasm build.
+    let generating, generated, edited, encoded, prepared;
     const init = async (url, Renderer) => {
-      const core = new Core(await loadCore(url), style, view());
+      const wasm = await loadCore(url);
+      const core = new Core(stages ? {
+        ...wasm,
+        renderer_gpu_frame_pitched(...args) {
+          const ok = wasm.renderer_gpu_frame_pitched(...args);
+          encoded = performance.now();
+          return ok;
+        },
+      } : wasm, style, view());
       const gpu = await Renderer.create(document.createElement('canvas'));
       core.setTerrain(grid);
       gpu.setGroundLighting(0.7);
@@ -54,7 +65,12 @@ try {
       const camera = { ...view(), zoom: 16.6, pixelRatio: 2, pitch: 42, bearing: 17 };
       const actions = {
         pitch: (core, i) => core.setView({ ...camera, pitch: 30 + i % 20 }),
-        hill: (core, i) => core.setTerrain(landscape(42 + i % 20)),
+        hill: (core, i) => {
+          if (stages) generating = performance.now();
+          const grid = landscape(42 + i % 20);
+          if (stages) generated = performance.now();
+          core.setTerrain(grid);
+        },
         wall: (core, i) => setWall(core, (30 + i % 20) / 100),
       };
       const median = v => {
@@ -64,19 +80,30 @@ try {
       };
       for (const [operation, change] of Object.entries(actions)) {
         const times = [[], []], done = [[], []], bytes = [[], []], writes = [[], []], frames = [[], []];
+        const breakdown = [[], []];
         for (let i = 0; i < 50; i++) {
           for (const j of i % 2 ? [1, 0] : [0, 1]) {
             await new Promise(requestAnimationFrame);
             const { core, gpu } = j ? after : before;
             let frame;
-            const source = { gpuFrame: () => (frame = core.gpuFrame()) };
+            const source = { gpuFrame() {
+              if (stages) edited = performance.now();
+              frame = core.gpuFrame();
+              if (stages) prepared = performance.now();
+              return frame;
+            } };
             const start = performance.now();
             gpu.change(source, () => change(core, i));
             const sent = performance.now();
             await gpu.idle();
+            const completed = performance.now();
             if (i >= 10) {
               times[j].push(sent - start);
-              done[j].push(performance.now() - start);
+              done[j].push(completed - start);
+              if (stages && operation === 'hill') {
+                breakdown[j].push([generated - generating, edited - generated, encoded - edited,
+                  prepared - encoded, sent - prepared, completed - sent, completed - generated]);
+              }
               bytes[j].push(gpu.uploaded);
               // Decode the write list outside both timed intervals.
               const data = frame.bytes;
@@ -85,6 +112,11 @@ try {
               writes[j].push(JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + n))).writes.length);
             }
           }
+        }
+        if (stages && operation === 'hill') {
+          const names = ['landscape', 'setTerrain', 'Wasm frame', 'copy and hits', 'submit', 'queue wait', 'grid ready to done'];
+          names.forEach((name, k) => rows.push({ operation: name,
+            beforeMs: median(breakdown[0].map(t => t[k])), afterMs: median(breakdown[1].map(t => t[k])) }));
         }
         rows.push({ operation, beforeMs: median(times[0]), afterMs: median(times[1]),
           beforeQueueMs: median(done[0]), afterQueueMs: median(done[1]),
@@ -158,7 +190,11 @@ try {
       gpu.destroy();
     }
     return rows;
-  }, { edits: process.argv.includes('--edits'), wall: process.argv.includes('--wall'), hill: process.argv.includes('--hill') });
+  }, {
+    edits: process.argv.includes('--edits') || process.argv.includes('--stages'),
+    stages: process.argv.includes('--stages'),
+    wall: process.argv.includes('--wall'), hill: process.argv.includes('--hill'),
+  });
   if (errors.length) throw new Error(errors.join('\n'));
   console.table(results);
 } finally {

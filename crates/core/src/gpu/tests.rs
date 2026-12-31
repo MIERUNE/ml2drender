@@ -2024,6 +2024,31 @@ fn a_rotated_pitched_frame_keeps_its_circle_hits_after_returning_to_flat() {
 }
 
 #[test]
+fn wall_ao_splits_the_facade_but_leaves_the_cast_shadow_intact() {
+    let layer = json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":150,"fill-extrusion-color":"#f5cd73",
+        "fill-extrusion-ambient-occlusion-wall-radius":10,
+        "fill-extrusion-ambient-occlusion-wall-intensity":["global-state","amount"]}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(1, view().center, 0.002, 4)], &[layer])).unwrap();
+    doc["light"] = json!({"anchor":"map","shadow-intensity":0.4});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let mut gpu = Gpu::default();
+    r.set_global_state_json(Some(r#"{"amount":0}"#)).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    let first = Rc::clone(&r.gpu.extrusions[&1]);
+    assert!(!first.effects.is_empty());
+    let shadow =
+        gpu.header["draws"].as_array().unwrap().iter().find(|d| d["kind"] == "effects").unwrap()["mesh"].clone();
+    r.set_global_state_json(Some(r#"{"amount":0.8}"#)).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    let next = &r.gpu.extrusions[&1];
+    assert!(next.rows.len() > first.rows.len());
+    assert_eq!(next.effects, first.effects);
+    assert!(gpu.header["writes"].as_array().unwrap().iter().all(|w| w["mesh"] != shadow));
+    assert!(!gpu.header["drops"].as_array().unwrap().contains(&shadow));
+}
+
+#[test]
 fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     let layer = json!({"id":"homes","type":"fill-extrusion","source":"s","paint":{
         "fill-extrusion-height":450,"fill-extrusion-ambient-occlusion-ground-radius":2,
