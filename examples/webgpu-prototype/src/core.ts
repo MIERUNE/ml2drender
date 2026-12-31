@@ -1,4 +1,5 @@
 import { createWasmMemory, type MemoryExports, wasmLimit, withBytes, withOutput, withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
+import { markWordStarts } from '../../../packages/ml2drender/src/words.ts';
 
 interface Exports extends MemoryExports {
   init_memory_limit(bytes: number): number;
@@ -71,7 +72,10 @@ export async function loadCore(url: string, memoryLimit = 512 << 20): Promise<Ex
   const module = await WebAssembly.compileStreaming(fetch(url));
   const limit = wasmLimit(module, memoryLimit);
   const memory = createWasmMemory(module, limit);
-  const instance = await WebAssembly.instantiate(module, { env: { memory } });
+  const instance = await WebAssembly.instantiate(module, {
+    env: { memory },
+    ml2drender: { word_starts: (ptr: number, len: number) => markWordStarts(new Uint16Array(memory.buffer, ptr >>> 0, len)) },
+  });
   const w = instance.exports as unknown as Exports;
   if (w.memory !== memory || !w.init_memory_limit(limit)) throw new Error('Cannot set Wasm memory limit');
   return w;

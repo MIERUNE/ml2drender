@@ -200,7 +200,7 @@ Keep a record of unsupported operations such as patterned fills, dashed strokes 
 
 ## Candidate: a GPU backend on WebGPU
 
-Nothing here has been built or measured. The proposal is to target WebGPU first and reach Metal through it. A backend written directly against Metal would serve only Apple platforms.
+The browser part exists as a [prototype](../../examples/webgpu-prototype/README.md) with its own measurements and limits. Its frame format is private, and a public backend is still undecided. No native host has been built. The proposal is to target WebGPU first and reach Metal through it. A backend written directly against Metal would serve only Apple platforms.
 
 - **In browsers**, WebGPU already runs on Metal on Apple platforms.
 - **In native apps**, [`wgpu`](https://github.com/gfx-rs/wgpu) offers an API based on WebGPU on Metal, Vulkan and D3D12, and accepts the same WGSL shaders. The Swift package could draw to a `CAMetalLayer` through it.
