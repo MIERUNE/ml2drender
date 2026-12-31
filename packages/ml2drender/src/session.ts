@@ -3,6 +3,7 @@ import {
   type ReadonlyView, type RenderedImage, type RenderResult, type CameraState, type ScreenCamera, type StyleSpecification, type View,
   coreBox, coreState, coreView, projectedGrid, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, prepareStyle, validateState,
 } from './api.ts';
+import { rememberPlane } from './camera.ts';
 import { capture, captureStyle, planEdits, sameValue } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import {
@@ -946,6 +947,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       shownQuery?.dispose();
       shownQuery = captured.query;
       displayed = presentation(frame, captured.camera, shownQuery);
+      rememberPlane(displayed, captured.camera);
       notifyAll(observers);
       return true;
     } finally {

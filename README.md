@@ -321,9 +321,23 @@ longitude/latitude and CSS pixels, and `queryRenderedFeatures` takes those same 
 A center outside the CRS is rejected. To restore the style projection, submit a complete
 snapshot without `crs`.
 
-Use `submitView` for camera changes. The built-in gestures in `createBrowserMap` and
-`attachMapCanvas` currently support Mercator and globe cameras. Projected frames ignore
-Mercator pixel snapping. With `createBrowserSession`, the first projected frame also loads
+In a browser, pass `crs` to `createBrowserMap` to enable navigation on that grid.
+
+```ts
+import { createBrowserMap } from '@ml2drender/wasm/browser';
+
+const map = createBrowserMap({ canvas, style, crs, center: [139.767, 35.681], zoom: 6 });
+map.update({ bearing: 30 }); // Keeps the grid.
+// Later, map.update({ crs: undefined }) restores the style projection.
+```
+
+With `attachMapCanvas`, submit the CRS to the session and call `submitView` from
+`onViewChange`. Both controllers use the displayed frame's grid for dragging, pinch and
+wheel zoom, rotation, keyboard navigation, inertia and flights. It takes precedence over
+the controller's `projection` option. A drag that would put the center outside the CRS
+keeps the last valid view. Mercator pixel snapping is disabled on projected grids.
+
+With `createBrowserSession`, the first projected frame also loads
 Wasm on the host for synchronous coordinate conversion. With a custom `createWorkerSession`,
 pass `{ wasm }` to the proxy when the host cannot fetch the bundled module.
 

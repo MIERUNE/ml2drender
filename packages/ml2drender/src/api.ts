@@ -462,6 +462,8 @@ export interface StyleCameraState {
 }
 
 export interface ScreenCamera {
+  /** Conversion on the output plane, only for an explicit CRS. */
+  readonly coordinates?: Pick<ProjectionMath, 'forward' | 'inverse'>;
   readonly state: CameraState;
   project(lng: number, lat: number): [x: number, y: number] | null;
   unproject(x: number, y: number): [lng: number, lat: number] | null;

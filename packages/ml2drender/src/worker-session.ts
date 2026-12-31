@@ -1,7 +1,7 @@
 import {
   coreView, resourceBytes, type Attribution, type CameraState, type ScreenCamera, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
 } from './api.ts';
-import { projectedCamera, projectPoint, unprojectPoint } from './camera.ts';
+import { projectedCamera, projectPoint, rememberPlane, unprojectPoint } from './camera.ts';
 import { sharedWasm, wasmCoordinates } from './wasm-bridge.ts';
 import { wasmLimit } from './wasm-memory.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
@@ -953,6 +953,7 @@ export function createWorkerSession(
         if (disposed) return false;
         send({ type: 'present', sequence: meta.sequence });
         displayed = makePresented(frame, meta.camera);
+        rememberPlane(displayed, meta.camera);
         canYield = true;
       } finally {
         const deferred = duringCommit;

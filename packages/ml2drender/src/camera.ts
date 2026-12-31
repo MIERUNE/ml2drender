@@ -311,7 +311,7 @@ export function projectedCamera(box: CoreBox, math: Pick<ProjectionMath, 'forwar
   const dx = (east - west) / width, dy = (north - south) / height;
   const cx = width / 2, cy = height / 2;
   return {
-    state: box,
+    state: box, coordinates: math,
     project(lng, lat) {
       if (!Number.isFinite(lng) || !(lat >= -90 && lat <= 90)) return null;
       const [x, y] = math.forward(projjson, lng, lat);
@@ -325,6 +325,63 @@ export function projectedCamera(box: CoreBox, math: Pick<ProjectionMath, 'forwar
       return xy && math.inverse(projjson, ...xy);
     },
   };
+}
+
+/** Navigation uses the grid of the displayed frame, including in a worker proxy.
+ * An application can propose several camera changes before the next frame arrives. */
+export interface ProjectedPlane {
+  unit(zoom: number): number;
+  forward(point: Point): [number, number] | null;
+  inverse(x: number, y: number): [number, number] | null;
+}
+
+const planes = new WeakMap<object, ProjectedPlane>();
+
+export function rememberPlane(map: { readonly view: ReadonlyView }, camera?: ScreenCamera) {
+  if (!camera?.coordinates || !('projjson' in camera.state)) return;
+  const { coordinates, state: { projjson, bbox, width } } = camera;
+  const zoom = map.view.zoom;
+  const unit = (bbox[2] - bbox[0]) / width;
+  planes.set(map, {
+    unit: level => unit * 2 ** (zoom - level),
+    forward: point => finite(coordinates.forward(projjson, ...point)),
+    inverse(x, y) {
+      const center = coordinates.inverse(projjson, x, y);
+      if (!center || Math.abs(center[1]) > 90) return null;
+      return finite(center);
+    },
+  });
+}
+
+export function displayedPlane(map: object | undefined) {
+  return map && planes.get(map);
+}
+
+/** On a projected grid subtract the two screen offsets in CRS units, with north up.
+ * An invalid center leaves the last accepted proposal in force. */
+export function transformProjectedView(plane: ProjectedPlane, view: ReadonlyView, change: MercatorTransform): View | undefined {
+  const { width, height, zoom, pixelRatio, bearing } = coreView(view, false);
+  const { from, to = from, bearing: angle = bearing } = change;
+  const level = change.zoom === undefined ? zoom : clampZoom(change.zoom);
+  const next: View = { ...view, center: [...view.center], zoom: level };
+  if (angle !== bearing) next.bearing = angle;
+  if (!from && !to) return next;
+  const sx = screenScale(width, pixelRatio), sy = screenScale(height, pixelRatio);
+  const offset = (point: Point | undefined, degrees: number, z: number) => {
+    if (!point) return [0, 0];
+    const [u, v] = rotateScreen(point[0] - width / 2, point[1] - height / 2, degrees, sx, sy);
+    const unit = plane.unit(z);
+    return [u * unit, -v * unit];
+  };
+  const [x0, y0] = offset(from, bearing, zoom);
+  const [x1, y1] = offset(to, angle, level);
+  if (x0 === x1 && y0 === y1) return next;
+  const origin = plane.forward(view.center);
+  if (!origin) return undefined;
+  const center = plane.inverse(origin[0] + (x0 - x1), origin[1] + (y0 - y1));
+  if (!center) return undefined;
+  next.center = center;
+  return next;
 }
 
 // ScreenCamera::project in crates/core/src/screen.rs, for hosts whose renderer lives in a worker.

@@ -26,7 +26,7 @@ The two [APIs](decisions/0004-reactivity.md) have different lifetimes. A session
 | Buildings at zero pitch | CPU `fill-extrusion` on flat maps in any CRS, in perspective, and on tiles, from straight above |
 | Terminal map | [Experimental example](../examples/terminal/README.md) |
 | Interactive WebGPU maps | [Prototype](../examples/webgpu-prototype/README.md) outside the public API |
-| Interactive editing in a projected CRS | [JavaScript sessions](../README.md#use-a-projected-crs-in-a-session) support camera updates and feature queries. The application supplies gestures. [MapLibre GL JS can also display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
+| Interactive editing in a projected CRS | [JavaScript sessions](../README.md#use-a-projected-crs-in-a-session) support camera updates and feature queries. Browser controls follow the projected grid. [MapLibre GL JS can also display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
 | SVG export | [Design proposal](issues/rendering-backends.md#candidate-svg-export) |
 
 ## What should agree across outputs
