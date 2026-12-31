@@ -2048,7 +2048,7 @@ impl Renderer {
             return None;
         }
         let space = self.output_space.take();
-        let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
+        let mut index = self.new_feature_index();
         #[cfg(feature = "scene-capture")]
         let mut scene: Option<Scene> = None;
         if let Some(w) = self.active_warp().filter(|w| w.is_empty()).cloned() {
