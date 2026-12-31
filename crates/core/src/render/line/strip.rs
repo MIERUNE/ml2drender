@@ -21,13 +21,13 @@ pub(super) struct VertexScratch {
     /// Tile x of each vertex once extruded, for tiles cut at the antimeridian.
     extruded_x: Vec<f32>,
     // Tile position, projected position and distance along the projected line in device pixels.
-    points: Vec<(P, P, f64)>,
+    pub(super) points: Vec<(P, P, f64)>,
     starts: Vec<usize>,
     point_of: Vec<u32>,
     broken: Vec<bool>,
     turns: Vec<(f64, f64)>,
-    along: Vec<f64>,
-    along_anchors: Vec<f64>,
+    pub(super) along: Vec<f64>,
+    pub(super) along_anchors: Vec<f64>,
     dash_shift: Vec<f64>,
 }
 
@@ -104,7 +104,7 @@ impl Stroke {
     /// How far a vertex is from the centre line.
     #[inline(always)]
     fn extrude(&self, v: &Vertex) -> P {
-        let normal_y = if v.up { 1.0 } else { -1.0 };
+        let normal_y = if v.up() { 1.0 } else { -1.0 };
         let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
         let [nx, ny] = v.offset.map(|o| o as f64 / EXTRUDE_SCALE);
         [self.offset * nx * normal_y + self.outset * ex, self.offset * ny * normal_y + self.outset * ey]
@@ -455,7 +455,8 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         }
     }
 
-    /// Draw a feature. `warped` is set in projected views: the rotation of the tile, and the
+    /// Draw a feature. `warped` is set in projected views: a lazy getter for the tile's rotation
+    /// grid (only built when a conformal affine cannot replace `line_rotations`), and the
     /// coordinates of the vertices if they are kept.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
@@ -466,7 +467,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         paint: LinePaint,
         dash: Option<&Dash>,
         b: LineSlice<'_>,
-        warped: Option<(&RotationGrid, Option<impl Iterator<Item = P>>)>,
+        warped: Option<(&mut impl FnMut() -> std::rc::Rc<RotationGrid>, Option<impl Iterator<Item = P>>)>,
     ) {
         let LineStyle { ctx, dpr, floor_zoom, .. } = *self.style;
         let Some(texture) = self.texture(f, paint.width, dash) else { return };
@@ -478,7 +479,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         let all_near = projected && self.tile.smooth && b.vertices.iter().all(|v| near_tile(v.pos));
         match (warped, self.globe) {
             (Some((rotations, crs)), _) => {
-                self.project_warped(&stroke, b, rotations, crs, texture.scale_x != 0.0, scratch)
+                self.project_warped(&stroke, b, rotations, crs, texture.scale_x != 0.0, all_near, scratch)
             }
             (None, Some(warp)) => self.project_globe(&stroke, b, warp, scratch),
             (None, None) => self.project_flat(&stroke, b, scratch),
@@ -520,7 +521,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         }
         let scratch = &*scratch;
         // A part far along a `lineMetrics` line leaves too few bits of f32 for the position in a repeat.
-        let repeats = b.vertices.first().map_or(0.0, |v| (v.linesofar * texture.scale_x).floor());
+        let repeats = if b.vertices.is_empty() { 0.0 } else { (b.linesofar(0) * texture.scale_x).floor() };
         self.fill(
             target,
             &stroke,
@@ -531,7 +532,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
                 let x = if has_along {
                     scratch.along[scratch.point_of[i] as usize]
                 } else {
-                    b.vertices[i].linesofar * texture.scale_x - repeats
+                    b.linesofar(i) * texture.scale_x - repeats
                 };
                 (x - if has_dash_shift { scratch.dash_shift[i] } else { 0.0 }) as f32
             },
@@ -615,18 +616,47 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
     }
 
     /// Other projections: project the centre line and extrude it on the screen.
+    #[allow(clippy::too_many_arguments)]
     fn project_warped(
         &self,
         stroke: &Stroke,
         b: LineSlice<'_>,
-        rotations: &RotationGrid,
+        rotations: &mut impl FnMut() -> std::rc::Rc<RotationGrid>,
         crs: Option<impl Iterator<Item = P>>,
         need_along: bool,
+        all_near: bool,
         scratch: &mut VertexScratch,
     ) {
         let VertexScratch { screen, extruded_x, points, starts, point_of, turns, .. } = scratch;
         let LineStyle { ctx, dpr, .. } = *self.style;
         let LineTile { tr, quad, .. } = *self.tile;
+        // Fast path for solid strokes on a smooth, locally conformal affine tile: every vertex
+        // shares one rotation and needs neither `line_rotations` nor `RotationGrid`.
+        if crs.is_none()
+            && !need_along
+            && all_near
+            && self.world_x.is_none()
+            && let Some(q) = quad
+            && let Some((sin, cos)) = q.conformal_rotation()
+        {
+            let [tx, ty] = if tr == [0.0, 0.0] {
+                [0.0, 0.0]
+            } else {
+                [(tr[0] * cos - tr[1] * sin) * dpr, (tr[0] * sin + tr[1] * cos) * dpr]
+            };
+            let c_dpr = cos * dpr;
+            let s_dpr = sin * dpr;
+            screen.clear();
+            screen.reserve(b.vertices.len());
+            for v in b.vertices {
+                let c = q.eval(v.pos);
+                let [ox, oy] = stroke.extrude(v);
+                screen.push([c[0] + ox * c_dpr - oy * s_dpr + tx, c[1] + ox * s_dpr + oy * c_dpr + ty]);
+            }
+            return;
+        }
+        let rotations = rotations();
+        let rotations = rotations.as_ref();
         if self.world_x.is_some() {
             let tile_px = ctx.tile_px(&self.tile.tf.tile);
             extruded_x.clear();
@@ -764,7 +794,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             }
             let sides = t.map(|i| {
                 let v = &b.vertices[i];
-                [if v.round { 1.0 } else { 0.0 }, if v.up { 1.0 } else { -1.0 }]
+                [if v.round() { 1.0 } else { 0.0 }, if v.up() { 1.0 } else { -1.0 }]
             });
             if let Some(solid) = &mut solid {
                 if cut.is_none() {
@@ -783,10 +813,10 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             }
             let vary = [0, 1, 2].map(|k| {
                 let [round, up] = sides[k];
-                [round, up, texture_x(t[k]), b.vertices[t[k]].uv_x, tx[k]]
+                [round, up, texture_x(t[k]), b.gradient(t[k]).0, tx[k]]
             });
             // All three vertices of a triangle share the split row.
-            let split = b.vertices[t[0]].split as usize;
+            let split = b.gradient(t[0]).1 as usize;
             raster::triangle(target, Some(mask), tri, vary, &mut |v: &[f32; 5]| {
                 if let Some([lo, hi]) = cut
                     && !(lo..=hi).contains(&v[4])

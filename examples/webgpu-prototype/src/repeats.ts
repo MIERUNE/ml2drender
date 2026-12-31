@@ -65,7 +65,7 @@ struct Out {
   let slot = flags & 0x3fffffff;
   let image = images[pickImage(slot)];
   if (image.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec2f()); }
-  return Out(vec4f(place(p), 0, 1), image, colors[pick0(slot)], repeats(image, p));
+  return Out(vec4f(place(p), 0, 1), image, color0(slot), repeats(image, p));
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   let dx = dpdx(in.v);
@@ -98,7 +98,7 @@ struct Out {
   let image = images[pickImage(slot)];
   if (!edge.shows || image.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec4f()); }
   let v = vec4f(repeats(image, corner(i / 6)), repeats(image, corner(i / 6 + 1)));
-  return Out(edge.position, colors[pick0(slot)], edge.ends, image, v);
+  return Out(edge.position, color0(slot), edge.ends, image, v);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -164,7 +164,7 @@ struct Out {
     ${kind === 'gradient' ? '@location(4) progress: f32, @location(5) row: u32, @location(6) flags: u32' : '@location(4) flags: u32'}) -> Out {
   ${kind === 'gradient' ? '' : 'let progress = 0.0; let row = 0u;'}
   let slot = flags & 0x3fffffff;
-  let color = colors[pick0(slot)];
+  let color = ${kind === 'dash' ? 'color0(slot)' : 'colors[pick0(slot)]'};
   ${kind === 'linePattern' ? `if (color.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }` : ''}
   let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
   let stroke = strokes[pickStroke(slot)];

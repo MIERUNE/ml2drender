@@ -215,6 +215,8 @@ fn draw_linear(
     let cull = target.cull;
     let tw = target.w;
 
+    #[cfg(simd)]
+    let constants = (span >= 4).then(crate::render::x4::K::new);
     for y in y0..y1 {
         let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32;
         let yf = (ty / hf) * hf - 0.5;
@@ -225,7 +227,104 @@ fn draw_linear(
         let r0 = &level.px[yi.clamp(0, hmax) as usize * w..];
         let r1 = &level.px[(yi + 1).clamp(0, hmax) as usize * w..];
         let row_start = y * tw + x0;
-        for dx in 0..span {
+        #[cfg(not(simd))]
+        let start = 0;
+        #[cfg(simd)]
+        let mut start = 0;
+        #[cfg(simd)]
+        if let Some(k) = &constants {
+            use crate::render::{v128::*, x4};
+            let fy_v = f32x4_splat(fy);
+            let gy_v = f32x4_splat(gy);
+            let opacity_v = f32x4_splat(total_opacity);
+            let layer_v = u32x4_splat(target.layer as u32);
+            let alpha255 = u32x4_splat(255);
+            let simd_end = span & !3;
+            while start < simd_end {
+                let i = row_start + start;
+                let mut draw = if cull { u32x4_le(x4::occlusion4(target, i), layer_v) } else { k.all_ones };
+                if !v128_any_true(draw) {
+                    start += 4;
+                    continue;
+                }
+                let (i0, i1, i2, i3) = (
+                    x0_map[start] as usize,
+                    x0_map[start + 1] as usize,
+                    x0_map[start + 2] as usize,
+                    x0_map[start + 3] as usize,
+                );
+                let (j0, j1, j2, j3) = (
+                    x1_map[start] as usize,
+                    x1_map[start + 1] as usize,
+                    x1_map[start + 2] as usize,
+                    x1_map[start + 3] as usize,
+                );
+                let p0 = [r0[i0], r0[i1], r0[i2], r0[i3]];
+                let pa = u32x4(
+                    u32::from_ne_bytes(p0[0]),
+                    u32::from_ne_bytes(p0[1]),
+                    u32::from_ne_bytes(p0[2]),
+                    u32::from_ne_bytes(p0[3]),
+                );
+                let pb = u32x4(
+                    u32::from_ne_bytes(r0[j0]),
+                    u32::from_ne_bytes(r0[j1]),
+                    u32::from_ne_bytes(r0[j2]),
+                    u32::from_ne_bytes(r0[j3]),
+                );
+                let pc = u32x4(
+                    u32::from_ne_bytes(r1[i0]),
+                    u32::from_ne_bytes(r1[i1]),
+                    u32::from_ne_bytes(r1[i2]),
+                    u32::from_ne_bytes(r1[i3]),
+                );
+                let pd = u32x4(
+                    u32::from_ne_bytes(r1[j0]),
+                    u32::from_ne_bytes(r1[j1]),
+                    u32::from_ne_bytes(r1[j2]),
+                    u32::from_ne_bytes(r1[j3]),
+                );
+                let any = v128_or(v128_or(pa, pb), v128_or(pc, pd));
+                draw = v128_and(draw, v128_not(i32x4_eq(any, k.zero)));
+                if !v128_any_true(draw) {
+                    start += 4;
+                    continue;
+                }
+                let same = v128_and(v128_and(i32x4_eq(pa, pb), i32x4_eq(pa, pc)), i32x4_eq(pa, pd));
+                let c = if u32x4_all_true(same) {
+                    if full_opacity && !cull && u32x4_all_true(i32x4_eq(u32x4_shr(pa, 24), alpha255)) {
+                        target.px[i..i + 4].copy_from_slice(&p0);
+                        start += 4;
+                        continue;
+                    }
+                    k.channels_raw::<4>(pa).map(|ch| {
+                        let a = f32x4_div(ch, k.f255);
+                        if full_opacity { a } else { f32x4_mul(a, opacity_v) }
+                    })
+                } else {
+                    let fx = f32x4(fx_map[start], fx_map[start + 1], fx_map[start + 2], fx_map[start + 3]);
+                    let gx = f32x4_sub(k.one, fx);
+                    let ca = k.channels_raw::<4>(pa);
+                    let cb = k.channels_raw::<4>(pb);
+                    let cc = k.channels_raw::<4>(pc);
+                    let cd = k.channels_raw::<4>(pd);
+                    std::array::from_fn(|ch| {
+                        let a = f32x4_div(ca[ch], k.f255);
+                        let b = f32x4_div(cb[ch], k.f255);
+                        let c_ = f32x4_div(cc[ch], k.f255);
+                        let d = f32x4_div(cd[ch], k.f255);
+                        let top_v = f32x4_add(f32x4_mul(a, gx), f32x4_mul(b, fx));
+                        let bot_v = f32x4_add(f32x4_mul(c_, gx), f32x4_mul(d, fx));
+                        let blended = f32x4_add(f32x4_mul(top_v, gy_v), f32x4_mul(bot_v, fy_v));
+                        let v = v128_bitselect(a, blended, same);
+                        if full_opacity { v } else { f32x4_mul(v, opacity_v) }
+                    })
+                };
+                x4::blend(target, i, c, draw);
+                start += 4;
+            }
+        }
+        for dx in start..span {
             let (xi0, xi1) = (x0_map[dx] as usize, x1_map[dx] as usize);
             let (pa, pb, pc, pd) = (r0[xi0], r0[xi1], r1[xi0], r1[xi1]);
             let (ua, ub, uc, ud) =

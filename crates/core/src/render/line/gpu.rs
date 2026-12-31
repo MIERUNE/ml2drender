@@ -58,7 +58,7 @@ impl Shapes for LineBucket {
             mesh.vertices.extend(line.vertices.iter().flat_map(|v| {
                 let [x, y] = v.pos.map(|p| (p as f32).to_bits());
                 let ([ex, ey], [ox, oy]) = (v.extrude, v.offset);
-                let flags = if v.round { ROUND } else { 0 } | if v.up { UP } else { 0 };
+                let flags = if v.round() { ROUND } else { 0 } | if v.up() { UP } else { 0 };
                 [x, y, u32::from_le_bytes([ex, ey, ox, oy].map(|e| e as u8)), slot as u32 | flags]
             }));
             mesh.indices.extend(line.triangles().flatten().map(|i| base + i as u32));
@@ -98,9 +98,9 @@ impl Shapes for Dashed {
             let line = tess.slice(tess.lines[slot]);
             offset_distances_into(line, true, 1., longer);
             let vertices = solid.vertices.as_chunks::<{ LineBucket::STRIDE }>().0;
-            mesh.vertices.extend(vertices.iter().zip(line.vertices).zip(longer).flat_map(
-                |((&[x, y, extrude, slot], v), longer)| {
-                    [x, y, extrude, (v.linesofar as f32).to_bits(), (*longer as f32).to_bits(), slot]
+            mesh.vertices.extend(vertices.iter().enumerate().zip(longer).flat_map(
+                |((i, &[x, y, extrude, slot]), longer)| {
+                    [x, y, extrude, (line.linesofar(i) as f32).to_bits(), (*longer as f32).to_bits(), slot]
                 },
             ));
         });
@@ -142,14 +142,13 @@ impl Shapes for Graded {
         self.lines.0.with_triangles(|tess| {
             let line = tess.slice(tess.lines[slot]);
             let vertices = dashed.vertices.as_chunks::<{ Dashed::STRIDE }>().0;
-            mesh.vertices.extend(vertices.iter().zip(line.vertices).flat_map(
-                |(&[x, y, extrude, along, longer, slot], v)| {
-                    // Without `lineMetrics`, a line has no row and does not show.
-                    let row = v.split.checked_sub(1).map_or(u32::MAX, |clip| self.rows[clip as usize]);
-                    let progress = if v.uv_x.is_nan() { 0. } else { v.uv_x };
-                    [x, y, extrude, along, longer, progress.to_bits(), row, slot]
-                },
-            ));
+            mesh.vertices.extend(vertices.iter().enumerate().flat_map(|(i, &[x, y, extrude, along, longer, slot])| {
+                let (uv_x, split) = line.gradient(i);
+                // Without `lineMetrics`, a line has no row and does not show.
+                let row = split.checked_sub(1).map_or(u32::MAX, |clip| self.rows[clip as usize]);
+                let progress = if uv_x.is_nan() { 0. } else { uv_x };
+                [x, y, extrude, along, longer, progress.to_bits(), row, slot]
+            }));
         });
     }
 }

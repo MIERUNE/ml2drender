@@ -428,15 +428,24 @@ pub struct TileProjection {
     origin: P,
     scale: f64,
     transform: crate::tile::Transform,
+    /// Certified screen-space quad over `[-SMOOTH_BUFFER, EXTENT + SMOOTH_BUFFER]` for smooth
+    /// non-globe projected tiles that do not cross the antimeridian.
+    quad: Option<crate::render::TileScreenQuad>,
 }
 
 impl TileProjection {
     pub fn new(ctx: &Ctx, tile: &crate::tile::RenderTile, padding: f64) -> TileProjection {
+        let quad = ctx
+            .transform
+            .warp()
+            .filter(|w| !w.is_globe() && w.world_range(tile).is_none())
+            .and_then(|_| ctx.tile_screen_quad(tile));
         TileProjection {
             padding,
             origin: ctx.tile_origin(tile),
             scale: ctx.tile_px(tile) / EXTENT,
             transform: ctx.transform.clone(),
+            quad,
         }
     }
 
@@ -449,13 +458,27 @@ impl TileProjection {
     /// Whether a tile point is on the map (see `Transform::in_domain`).
     #[inline(always)]
     pub fn in_domain(&self, p: P) -> bool {
+        if self.quad.is_some()
+            && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[0])
+            && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[1])
+        {
+            return true;
+        }
         self.transform.in_domain(self.world(p))
     }
 
     /// Tile units → CSS px of the collision grid.
     #[inline(always)]
     pub fn project(&self, p: P) -> P {
-        let s = self.transform.world_to_screen(self.world(p));
+        let s = match self.quad {
+            Some(q)
+                if (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[0])
+                    && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[1]) =>
+            {
+                q.eval(p)
+            }
+            _ => self.transform.world_to_screen(self.world(p)),
+        };
         let r = self.transform.pixel_ratio;
         [s[0] / r + self.padding, s[1] / r + self.padding]
     }

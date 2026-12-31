@@ -327,8 +327,14 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
     /// The screen positions of the first `n` points of a polygon.
     #[inline]
     pub(super) fn project(&self, shape: &FillShape, n: usize, screen: &mut Vec<[f64; 2]>) {
-        let points = &shape.points[..n];
         screen.clear();
+        self.project_append(shape, n, screen);
+    }
+
+    /// Append the screen positions of the first `n` points of a polygon to `screen`.
+    #[inline]
+    pub(super) fn project_append(&self, shape: &FillShape, n: usize, screen: &mut Vec<[f64; 2]>) {
+        let points = &shape.points[..n];
         if let Some(q) = &self.projection.quad
             && shape.smooth
         {

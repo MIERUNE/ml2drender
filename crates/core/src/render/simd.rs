@@ -118,8 +118,8 @@ pub(super) fn dem_unpack_row<S: Simd>(simd: S, src: &[[u8; 4]], dst: &mut [f32],
 
 /// Compute one row of `hillshadePrepare` Sobel slopes, four pixels at a time.
 pub(super) fn dem_slope_row<S: Simd>(simd: S, r0: &[f32], r1: &[f32], r2: &[f32], dst: &mut [[u8; 4]], scale: f32) {
-    let scale_v = f32x4::splat(simd, scale);
-    let inv8 = f32x4::splat(simd, 0.125);
+    // Multiplying by 0.125 (2^-3) is exact in IEEE 754 for normal f32 values.
+    let scale8_v = f32x4::splat(simd, scale * 0.125);
     let bias = f32x4::splat(simd, 128.0 / 255.0);
     let f255 = f32x4::splat(simd, 255.0);
     let hi = u32x4::splat(simd, 0xffff_0000);
@@ -134,10 +134,10 @@ pub(super) fn dem_slope_row<S: Simd>(simd: S, r0: &[f32], r1: &[f32], r2: &[f32]
         let g = f32x4::from_slice(simd, &r2[col..col + 4]);
         let h = f32x4::from_slice(simd, &r2[col + 1..col + 5]);
         let i = f32x4::from_slice(simd, &r2[col + 2..col + 6]);
-        let dx = ((c + f + f + i) - (a + d + d + g)) * scale_v;
-        let dy = ((g + h + h + i) - (a + b + b + c)) * scale_v;
-        let ux = round_bytes(simd, clamp01(simd, dx * inv8 + bias) * f255);
-        let uy = round_bytes(simd, clamp01(simd, dy * inv8 + bias) * f255);
+        let dx8 = ((c + f + f + i) - (a + d + d + g)) * scale8_v;
+        let dy8 = ((g + h + h + i) - (a + b + b + c)) * scale8_v;
+        let ux = round_bytes(simd, clamp01(simd, dx8 + bias) * f255);
+        let uy = round_bytes(simd, clamp01(simd, dy8 + bias) * f255);
         *dg = (ux | (uy << 8) | hi).to_array().map(u32::to_le_bytes);
         col += 4;
     }

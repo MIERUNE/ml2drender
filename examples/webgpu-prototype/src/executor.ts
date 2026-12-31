@@ -95,20 +95,24 @@ struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, dash: vec4f
 fn turned(p: vec2f) -> vec2f { return vec2f(p.x * view.turn.x - p.y * view.turn.y, p.x * view.turn.y + p.y * view.turn.x); }
 fn place(p: vec2f) -> vec2f { return turned(p) * view.scale + view.shift; }
 fn foreign(p: vec4f) -> bool { return view.owner != 0 && textureLoad(owners, vec2i(p.xy), 0).x != view.owner; }`;
-const VIEW = `${PLACE}
+const VIEW_CLASSES = `${PLACE}
 @group(1) @binding(0) var<storage, read> classes: array<u32>;
-@group(1) @binding(1) var<storage, read> colors: array<vec4f>;
 fn pick0(slot: u32) -> u32 {
   let m = view.modes & 3u;
   if (m == 1u) { return 0u; }
   if (m == 2u) { return slot; }
   return classes[slot];
 }`;
+const VIEW = `${VIEW_CLASSES}
+@group(1) @binding(1) var<storage, read> colors: array<vec4f>;`;
+const COLOR_VIEW = `${VIEW_CLASSES}
+@group(1) @binding(1) var<storage, read> colors: array<u32>;
+fn color0(slot: u32) -> vec4f { return unpack4x8unorm(colors[pick0(slot)]); }`;
 
-const FILL = `${VIEW}
+const FILL = `${COLOR_VIEW}
 struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat) color: vec4f }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) slot: u32) -> Out {
-  return Out(vec4f(place(p), 0, 1), colors[pick0(slot & 0x3fffffff)]);
+  return Out(vec4f(place(p), 0, 1), color0(slot & 0x3fffffff));
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -117,7 +121,7 @@ struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat)
 
 // A line of one pixel, like `gl.LINES`. Backends choose its pixels differently, so this covers more and
 // keeps those that the CPU draws (`line_solid` in crates/core/src/render/raster/scan.rs).
-const EDGES = `${VIEW}
+const EDGES = `${COLOR_VIEW}
 /** Position and slot of each vertex. The highest bit of the slot starts an edge to the next vertex. */
 @group(1) @binding(2) var<storage, read> vertices: array<u32>;
 fn corner(i: u32) -> vec2f { return bitcast<vec2f>(vec2u(vertices[i * 3], vertices[i * 3 + 1])); }
@@ -162,7 +166,7 @@ struct Out {
 }
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
   let edge = edgeOf(i);
-  return Out(edge.position, colors[pick0(edge.slot & 0x3fffffff)], edge.ends);
+  return Out(edge.position, color0(edge.slot & 0x3fffffff), edge.ends);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -172,7 +176,7 @@ struct Out {
 }`;
 
 // The same formulas as the CPU's strips (crates/core/src/render/line/strip.rs).
-const LINE = `${VIEW}
+const LINE = `${COLOR_VIEW}
 @group(1) @binding(2) var<storage, read> strokeClasses: array<u32>;
 /** How far a line reaches from its center, how far its gap does, its soft edge, and its offset. */
 @group(1) @binding(3) var<storage, read> strokes: array<vec4f>;
@@ -194,7 +198,7 @@ struct Out {
   let stroke = strokes[pickStroke(slot)];
   let extrude = vec4f(bytes) / 63;
   let shift = stroke.w * side.y * extrude.zw + stroke.x * extrude.xy;
-  return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), colors[pick0(slot)], stroke.xyz, side);
+  return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), color0(slot), stroke.xyz, side);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -345,12 +349,12 @@ struct View { transform: vec4f, pixel: vec2f, size: vec2f }
 
 // The circles of one tile, in tile units. The view maps them to pixels, so that a pan moves none.
 const POINT = `${DISK}
-${VIEW}
+${COLOR_VIEW}
 /** How far a circle reaches, its soft edge, and where its stroke starts. */
 @group(1) @binding(2) var<storage, read> diskClasses: array<u32>;
 @group(1) @binding(3) var<storage, read> disks: array<vec4f>;
 @group(1) @binding(4) var<storage, read> strokeClasses: array<u32>;
-@group(1) @binding(5) var<storage, read> strokeColors: array<vec4f>;
+@group(1) @binding(5) var<storage, read> strokeColors: array<u32>;
 fn pickDisk(slot: u32) -> u32 {
   let m = (view.modes >> 2u) & 3u;
   if (m == 1u) { return 0u; }
@@ -373,8 +377,8 @@ fn pickStroke(slot: u32) -> u32 {
   let center = turned(p) * view.scale + view.shift;
   let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
   let screen = center + (vec2f(corner) * 2.0 - 1.0) * disk.x;
-  return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(center, disk.xy), colors[pick0(slot)],
-    strokeColors[pickStroke(slot)], disk.z);
+  return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(center, disk.xy), color0(slot),
+    unpack4x8unorm(strokeColors[pickStroke(slot)]), disk.z);
 }
 `;
 
@@ -530,6 +534,8 @@ export class Executor {
   readonly #building: Partial<Record<1 | 4, GPURenderPipeline[]>> = {};
   readonly #noCover: GPUTextureView;
   readonly #zeroClass: GPUBuffer;
+  readonly #nearestSampler: GPUSampler;
+  readonly #linearSampler: GPUSampler;
   #images = new Map<number, Image>();
   /** The sums of the kernels of each heatmap of the frame. */
   #densities: Image[] = [];
@@ -564,6 +570,8 @@ export class Executor {
     ] });
     this.#noCover = this.#coverTexture(1, 1).createView();
     this.#zeroClass = this.#buffer(4, GPUBufferUsage.STORAGE);
+    this.#nearestSampler = device.createSampler({ minFilter: 'nearest', magFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+    this.#linearSampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.#noDarkness = device.createTexture({ size: [1, 1], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
     const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { mode = 'shade', count = 1, textured = false, sheet = 0, stencilMask = 0xff } = {}) => {
       const module = device.createShaderModule({ code });
@@ -574,6 +582,8 @@ export class Executor {
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: readOnly },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: {} },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
       ] }));
       if (storages) groups.push(layout(...storage));
       if (sheet) groups.push(layout(...Array.from({ length: sheet }, () => readOnly)));
@@ -656,10 +666,10 @@ export class Executor {
       fill: pipeline(FILL, 2, [['float32x2', 0], ['uint32', 8]], { passOp: 'replace' }),
       outline: pipeline(OUTLINE, 3, [], { compare: 'not-equal' }),
       line: pipeline(LINE, 4, [['float32x2', 0], ['sint8x4', 8], ['uint32', 12]], {}),
-      dash: pipeline(repeats.strip(VIEW, 'dash'), 6, STRIP, {}, { sheet: 1 }),
+      dash: pipeline(repeats.strip(COLOR_VIEW, 'dash'), 6, STRIP, {}, { sheet: 1 }),
       linePattern: pipeline(repeats.strip(VIEW, 'linePattern'), 6, STRIP, {}, { sheet: 1 }),
       gradient: pipeline(repeats.strip(VIEW, 'gradient'), 6, GRADED, {}, { sheet: 1 }),
-      fillPattern: pipeline(repeats.fillPattern(VIEW), 4, [['float32x2', 0], ['uint32', 8]], {}, { sheet: 1 }),
+      fillPattern: pipeline(repeats.fillPattern(COLOR_VIEW), 4, [['float32x2', 0], ['uint32', 8]], {}, { sheet: 1 }),
       outlinePattern: pipeline(repeats.outlinePattern(EDGES), 5, [], {}, { sheet: 1 }),
       sheets: pipeline(repeats.sheets(PLACE), 0, [], {}, { sheet: 1 }),
       world: pipeline(repeats.world(PLACE), 0, [], {}),
@@ -759,14 +769,21 @@ export class Executor {
    * be prepared, the old picture stays without hits, and the host must show another, such as one
    * from the CPU.
    */
-  change(core: { gpuFrame(): Frame }, edit: () => void) {
+  change(core: { gpuFrame(): Frame; withGpuFrame?<T>(run: (frame: Frame) => T): T }, edit: () => void) {
     for (const { hits } of this.#pending) hits?.free();
     this.#shown?.hits?.free();
     try {
       edit();
     } finally {
-      this.prepare(core.gpuFrame());
-      this.present();
+      if (core.withGpuFrame) {
+        core.withGpuFrame(frame => {
+          this.prepare(frame);
+          this.present();
+        });
+      } else {
+        this.prepare(core.gpuFrame());
+        this.present();
+      }
     }
   }
 
@@ -820,15 +837,18 @@ export class Executor {
       data.set(turn, i * 64 + 14);
     });
     this.#device.queue.writeBuffer(views.buffer, 0, data);
-    // Flat passes always clear and discard stencil. Let supporting devices
-    // keep it in tile memory, even when a frame contains many such passes.
+    // Flat passes always clear and discard stencil. Allocate lazily so pure 3D or
+    // cached-ground draped frames never create an unused stencil8 texture.
     const attachment = GPUTextureUsage.RENDER_ATTACHMENT;
     const transientUsage = attachment | (GPUTextureUsage.TRANSIENT_ATTACHMENT ?? 0);
-    if (this.#stencil?.width !== width || this.#stencil.height !== height) {
-      this.#stencil?.destroy();
-      this.#stencil = this.#device.createTexture({ size: [width, height], format: 'stencil8', usage: transientUsage });
-      this.#stencilView = this.#stencil.createView();
-    }
+    const stencilView = () => {
+      if (this.#stencil?.width !== width || this.#stencil.height !== height) {
+        this.#stencil?.destroy();
+        this.#stencil = this.#device.createTexture({ size: [width, height], format: 'stencil8', usage: transientUsage });
+        this.#stencilView = this.#stencil.createView();
+      }
+      return this.#stencilView!;
+    };
     const encoder = this.#device.createCommandEncoder();
     const transient: GPUBuffer[] = [];
     const owned = this.#cover(encoder, covers, width, height, views.buffer, transient);
@@ -837,10 +857,9 @@ export class Executor {
     this.#composites.prepare(groups, width, height);
     const canvasTexture = this.#context.getCurrentTexture();
     const target = canvasTexture.createView();
-    const stencil = this.#stencilView!;
     const begin = (loadOp: GPULoadOp) => encoder.beginRenderPass({
       colorAttachments: [{ view: target, clearValue: { r, g, b, a }, loadOp, storeOp: 'store' }],
-      depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
+      depthStencilAttachment: { view: stencilView(), stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
     const samples = this.#samples;
     const lastSurface = draws.findLastIndex(d => d.kind === 'extrusion' || d.kind === 'terrain');
@@ -897,7 +916,8 @@ export class Executor {
         if (!bind) {
           bind = this.#device.createBindGroup({ layout: this.#pipelines[kind].getBindGroupLayout(1),
             entries: [{ binding: 0, resource: { buffer: numbers } }, { binding: 1, resource: image.view },
-              { binding: 2, resource: under ? this.#images.get(under.image)!.view : image.view }] });
+              { binding: 2, resource: under ? this.#images.get(under.image)!.view : image.view },
+              { binding: 3, resource: this.#nearestSampler }, { binding: 4, resource: this.#linearSampler }] });
           // Old numbers are gone.
           if (!under) image.binds = new Map([[numbers, bind]]);
         }
@@ -939,7 +959,7 @@ export class Executor {
     const enter = (pass: GPURenderPassEncoder, i: number) => {
       if (!groups.some(g => g.first === i)) return pass;
       pass.end();
-      return this.#composites.begin(encoder, stencil);
+      return this.#composites.begin(encoder, stencilView());
     };
     const leave = (pass: GPURenderPassEncoder, i: number, texture: GPUTexture, resume: (loadOp: GPULoadOp) => GPURenderPassEncoder) => {
       const group = groups.findIndex(g => g.end === i + 1);
@@ -988,7 +1008,7 @@ export class Executor {
         const { view, texture } = this.#ground;
         const resume = (loadOp: GPULoadOp) => encoder.beginRenderPass({
           colorAttachments: [{ view, clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }],
-          depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
+          depthStencilAttachment: { view: stencilView(), stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
         });
         let ground = resume('clear');
         draws.forEach((_, i) => {
