@@ -1,8 +1,8 @@
 //! Orthographic (`pitch = 0`) 2.5D `fill-extrusion` renderer for tile mode and flat views.
 //!
 //! Draws extruded building roofs into a per-layer height buffer (`height`, sloped `z(x, y)` for
-//! `fill-extrusion-roof-*` shapes, and `base`), evaluates 2D ground ambient occlusion via an exact
-//! Euclidean distance transform, sweeps directional shadows (`light.shadow-intensity`)
+//! `fill-extrusion-roof-*` shapes, and `base`), evaluates ground ambient occlusion from scanline
+//! segments or a distance transform, sweeps directional shadows (`light.shadow-intensity`)
 //! along the sun vector (including detached shadows for elevated `fill-extrusion-base > 0` spans),
 //! and composites once with `fill-extrusion-opacity`.
 
@@ -604,10 +604,9 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         );
     }
 
-    // The shadow sweep no longer needs triangle geometry or AO emitters.
+    // 2. Release the triangles before computing ground ambient occlusion.
     drop(shapes);
     let ao_buf = if ao_radius_px > 0.0 { compute_ground_ao(&ao_emitter, bw, bh, ao_radius_px) } else { Vec::new() };
-
     drop(ao_emitter);
 
     // 3. Grounded geometry needs only a running horizon. Elevated geometry can leave gaps.

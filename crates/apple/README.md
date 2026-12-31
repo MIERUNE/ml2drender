@@ -103,7 +103,7 @@ The symbols carry documentation comments, which Xcode shows in Quick Help and Do
 
 Tiles (`renderTile`) get their labels placed so that tiles rendered separately join, like MapLibre Native's tile mode: a point label crossing a tile border is drawn whole in both tiles or in neither. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border. Render tiles with no `margin`: each then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it. Other views place labels for the image alone, as MapLibre GL JS does.
 
-Layers of types the renderer does not draw (fill-extrusion) are skipped; rewrite them in the style beforehand if you want them drawn.
+Flat Web Mercator views and tiles show `fill-extrusion` roofs from above. Buildings in the same layer can cast shadows on the ground and on lower roofs. Reprojected views skip this layer. Unknown layer types are skipped.
 
 Errors are `Ml2drenderError`: a `style` that is not a JSON object with a `layers` array, and invalid or out-of-range arguments, throw `.invalidArgument(message)` (the JavaScript packages' `TypeError` and `RangeError`); rendering errors throw `.renderFailed(message)`; the default loader throws `.httpStatus(status, url:)`. A panic of the core becomes `.renderFailed` instead of ending the app. The C ABI under the package (`Ml2drenderFFI`, `include/ml2drender.h`) is not a public API.
 
