@@ -370,7 +370,7 @@ test('4x MSAA smooths the silhouette without double blending or changing hits', 
     assert.equal(on!.ground, off!.ground);
     assert.ok(on!.partial > off!.partial + 100);
     assert.deepEqual(on!.color, off!.color);
-    assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 132) <= 1 && Math.abs(on!.color[2]! - 132) <= 1);
+    assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 127) <= 1 && Math.abs(on!.color[2]! - 127) <= 1);
   }
 });
 

@@ -999,7 +999,8 @@ const tests = {
         'fill-extrusion-ambient-occlusion-wall-radius': 20,
         'fill-extrusion-ambient-occlusion-wall-intensity': id === 'high' ? 0.6 : 0 },
     });
-    const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson', data } }, layers: [
+    // Use white ambient light so the center tests one blend of pure red over white.
+    const core = new Core(wasm, { version: 8, light: { intensity: 0 }, sources: { s: { type: 'geojson', data } }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': '#000' } },
       { id: 'land', type: 'fill', source: 's', filter: ['==', ['id'], 2], paint: { 'fill-color': '#fff' } },
       layer('high', 100, '#f00'),
