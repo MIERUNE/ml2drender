@@ -503,6 +503,105 @@ fn offset_path(points: impl Iterator<Item = P>, offset: f64) -> impl Iterator<It
     })
 }
 
+enum LineCapture<'a> {
+    Query(&'a mut crate::FeatureIndex, f64),
+    #[cfg(feature = "scene-capture")]
+    Scene(&'a mut crate::Scene, [u8; 4], f64, [usize; 4]),
+}
+
+impl LineCapture<'_> {
+    fn push(&mut self, path: impl Iterator<Item = Option<P>>) {
+        match self {
+            Self::Query(index, radius) => index.line_path(path, *radius),
+            #[cfg(feature = "scene-capture")]
+            Self::Scene(scene, color, width, clip) => scene.push_line(*color, *width, path, *clip),
+        }
+    }
+}
+
+/// Project the source paths for picking and scene capture. Reuse scratch across a tile.
+struct CapturePaths<'a> {
+    ctx: &'a Ctx<'a>,
+    tile: &'a crate::tile::RenderTile,
+    tr: P,
+    // The z0 cut is in tile units, including on wrapped copies of the world.
+    range: Option<([f64; 2], f64)>,
+    rotations: Option<Rc<super::RotationGrid>>,
+    // Tile position, screen position and offset in CSS pixels.
+    points: Vec<(P, P, P)>,
+    turns: Vec<(f64, f64)>,
+}
+
+impl<'a> CapturePaths<'a> {
+    fn new(ctx: &'a Ctx<'a>, tile: &'a crate::tile::RenderTile, tr: P) -> Self {
+        let range = ctx.transform.warp().and_then(|w| w.world_range(tile)).map(|r| (r, EXTENT / ctx.tile_px(tile)));
+        Self { ctx, tile, tr, range, rotations: None, points: Vec::new(), turns: Vec::new() }
+    }
+
+    fn path(&mut self, path: impl Iterator<Item = P>, offset: f64, out: &mut LineCapture) {
+        let Self { ctx, tile, tr, range, rotations, points, turns } = self;
+        let transform = ctx.transform;
+        let to_world = ctx.tile_to_world(tile);
+        let globe = transform.warp().filter(|w| w.is_globe());
+        // A globe's tile masks keep hits on the two sides of the antimeridian apart.
+        let range = range.filter(|_| globe.is_none() || !matches!(out, LineCapture::Query(..)));
+        let inside = |p: P, dx: f64| range.is_none_or(|([lo, hi], k)| (lo..=hi).contains(&(p[0] + dx * k)));
+        let tr = *tr;
+        let path = offset_path(path, offset);
+        if transform.is_projected() && globe.is_none() && (offset != 0. || tr != [0., 0.]) {
+            // Like StripPainter::project_warped, turn the offset with the line and the
+            // translation with the map. Both lengths are measured on the output.
+            let grid = rotations.get_or_insert_with(|| ctx.rotations(tile));
+            let translate = |p| strip::screen_translation(tr, grid, p);
+            let dpr = transform.pixel_ratio;
+            if offset == 0. {
+                out.push(path.map(|(p, _)| {
+                    let screen = transform.on_map(to_world(p))?;
+                    inside(p, tr[0]).then(|| add(screen, mult(translate(p), dpr)))
+                }));
+                return;
+            }
+            points.clear();
+            points.extend(path.map(|(p, delta)| (p, transform.on_map(to_world(p)).unwrap_or([f64::NAN; 2]), delta)));
+            strip::line_rotations(points, grid, turns);
+            out.push(points.iter().zip(turns.iter()).map(|(&(p, screen, delta), &turn)| {
+                inside(p, tr[0] + delta[0]).then(|| strip::shifted_point(screen, delta, turn, translate(p), dpr))
+            }));
+            return;
+        }
+        out.push(path.map(|(p, delta)| {
+            let w = to_world(p);
+            let shift = if let Some(warp) = globe
+                && delta != [0., 0.]
+            {
+                let correction = warp.globe_pitched_correction(mult(w, 1. / transform.world_size));
+                add(tr, mult(delta, correction))
+            } else {
+                add(tr, delta)
+            };
+            if !inside(p, shift[0]) {
+                return None;
+            }
+            transform.on_map(add(w, shift))
+        }));
+    }
+
+    fn feature(&mut self, geom: &LineGeom, fl: FeatureLines, offset: f64, unpacked: &mut Vec<P>, mut out: LineCapture) {
+        match geom {
+            LineGeom::Raw(raw) => {
+                for path in raw.paths(fl, unpacked) {
+                    self.path(path.iter().copied(), offset, &mut out);
+                }
+            }
+            LineGeom::Tessellated(tess) => {
+                for path in tess.slice(fl).source_paths() {
+                    self.path(path, offset, &mut out);
+                }
+            }
+        }
+    }
+}
+
 impl LineBucket {
     // Index each source path once before any thin-line drawing or fallback.
     // Tessellation can insert extra vertices at sharp corners and round joins.
@@ -519,10 +618,7 @@ impl LineBucket {
     ) {
         index.begin_tile(tf.mask);
         let transform = ctx.transform;
-        let to_world = ctx.tile_to_world(&tf.tile);
-        let globe = transform.warp().filter(|w| w.is_globe());
-        let world_range = if globe.is_none() { transform.warp().and_then(|w| w.world_range(&tf.tile)) } else { None };
-        let px_scale = world_range.map(|_| EXTENT / ctx.tile_px(&tf.tile));
+        let mut paths = CapturePaths::new(ctx, &tf.tile, tr);
         let transitioning = ctx.has_paint_transition(layer.index);
         let const_dim = |key| {
             (!transitioning && layer.paint(key).is_feature_constant())
@@ -538,48 +634,13 @@ impl LineBucket {
             let half = if gap > 0. { gap / 2. + width } else { width / 2. };
             (if width > 0. { half * transform.pixel_ratio } else { 0. }, offset)
         };
-        let project = |(p, delta): (P, P)| {
-            let w = to_world(p);
-            let shift = if let Some(warp) = globe
-                && delta != [0., 0.]
-            {
-                let correction = warp.globe_pitched_correction(mult(w, 1. / transform.world_size));
-                add(tr, mult(delta, correction))
-            } else {
-                add(tr, delta)
-            };
-            // The z0 antimeridian clip is local to this tile. The camera can
-            // display a wrapped copy whose world x lies outside [0, world_size].
-            // A globe draws the buffer where a stroke crosses the antimeridian. The tile
-            // masks keep the two sides apart.
-            if let (Some([lo, hi]), Some(scale)) = (world_range, px_scale)
-                && !(lo..=hi).contains(&(p[0] + shift[0] * scale))
-            {
-                return None;
-            }
-            transform.on_map(add(w, shift))
-        };
         let geom = self.geom.borrow();
-        let lines = match &*geom {
-            LineGeom::Raw(raw) => &raw.lines,
-            LineGeom::Tessellated(tess) => &tess.lines,
-        };
+        let lines = geom.lines();
         let mut unpacked = Vec::new();
         let mut add_feature = |fl: FeatureLines| {
             let f = &self.features[fl.feature_index()];
             let (radius, offset) = dimensions(f);
-            match &*geom {
-                LineGeom::Raw(raw) => {
-                    for path in raw.paths(fl, &mut unpacked) {
-                        index.line_path(offset_path(path.iter().copied(), offset).map(project), radius);
-                    }
-                }
-                LineGeom::Tessellated(tess) => {
-                    for path in tess.slice(fl).source_paths() {
-                        index.line_path(offset_path(path, offset).map(project), radius);
-                    }
-                }
-            }
+            paths.feature(&geom, fl, offset, &mut unpacked, LineCapture::Query(index, radius));
             index.finish_feature(tf, f);
         };
         let Some(subset) = subset else {
@@ -606,52 +667,15 @@ impl LineBucket {
         shared: Option<LinePaint>,
         clip: [usize; 4],
     ) {
-        let transform = ctx.transform;
-        let to_world = ctx.tile_to_world(&tf.tile);
-        let globe = transform.warp().filter(|w| w.is_globe());
-        let project = |(p, delta): (P, P)| {
-            let w = to_world(p);
-            let shift = if let Some(warp) = globe
-                && delta != [0., 0.]
-            {
-                let correction = warp.globe_pitched_correction(mult(w, 1. / transform.world_size));
-                add(tr, mult(delta, correction))
-            } else {
-                add(tr, delta)
-            };
-            if globe.is_some()
-                && tf.tile.canonical.z == 0
-                && !(0.0..=EXTENT).contains(&(p[0] + shift[0] * EXTENT / ctx.tile_px(&tf.tile)))
-            {
-                return None;
-            }
-            transform.on_map(add(w, shift))
-        };
-        let paint_of = |f: &BucketFeature| shared.or_else(|| LinePaint::new(layer, ctx, Some(f), &tf.tile));
-        match &*self.geom.borrow() {
-            LineGeom::Raw(raw) => {
-                let mut unpacked = Vec::new();
-                for &fl in &raw.lines {
-                    let f = &self.features[fl.feature_index()];
-                    let Some(lp) = paint_of(f) else { continue };
-                    let w = lp.width * transform.pixel_ratio;
-                    let c = crate::scene::rgba8(lp.c);
-                    for path in raw.paths(fl, &mut unpacked) {
-                        scene.push_line(c, w, offset_path(path.iter().copied(), lp.offset).map(project), clip);
-                    }
-                }
-            }
-            LineGeom::Tessellated(tess) => {
-                for &fl in &tess.lines {
-                    let f = &self.features[fl.feature_index()];
-                    let Some(lp) = paint_of(f) else { continue };
-                    let w = lp.width * transform.pixel_ratio;
-                    let c = crate::scene::rgba8(lp.c);
-                    for path in tess.slice(fl).source_paths() {
-                        scene.push_line(c, w, offset_path(path, lp.offset).map(project), clip);
-                    }
-                }
-            }
+        let mut paths = CapturePaths::new(ctx, &tf.tile, tr);
+        let mut unpacked = Vec::new();
+        let geom = self.geom.borrow();
+        for &fl in geom.lines() {
+            let f = &self.features[fl.feature_index()];
+            let Some(lp) = shared.or_else(|| LinePaint::new(layer, ctx, Some(f), &tf.tile)) else { continue };
+            let width = lp.width * ctx.transform.pixel_ratio;
+            let out = LineCapture::Scene(scene, crate::scene::rgba8(lp.c), width, clip);
+            paths.feature(&geom, fl, lp.offset, &mut unpacked, out);
         }
     }
 }

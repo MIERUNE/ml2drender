@@ -103,22 +103,26 @@ impl TileMatrixSet {
     /// its width.
     pub fn tile(&self, z: u32, x: u32, y: u32) -> Result<([f64; 4], f64), Error> {
         let outside = || unsupported(format!("tile {z}/{x}/{y} is not of the grid"));
+        // Round each edge once, from the grid origin, so both neighbors get the same coordinate.
+        let bounds = |[ox, oy]: [f64; 2], w: f64, h: f64, bottom_left: bool| {
+            let (dy, south, north) = if bottom_left { (h, y, y + 1) } else { (-h, y + 1, y) };
+            let x_at = |col: u32| (col as f64).mul_add(w, ox);
+            let y_at = |row: u32| (row as f64).mul_add(dy, oy);
+            [x_at(x), y_at(south), x_at(x + 1), y_at(north)]
+        };
         match self {
             TileMatrixSet::Quad { origin, extent_at_zoom0 } => {
                 if z > 30 || x >> z != 0 || y >> z != 0 {
                     return Err(outside());
                 }
                 let s = extent_at_zoom0 / (1u64 << z) as f64;
-                let (min_x, max_y) = (origin[0] + x as f64 * s, origin[1] - y as f64 * s);
-                Ok(([min_x, max_y - s, min_x + s, max_y], 1.0))
+                Ok((bounds(*origin, s, s, false), 1.0))
             }
             TileMatrixSet::Matrices(levels) => {
                 let m =
                     levels.get(z as usize).filter(|m| x < m.matrix_width && y < m.matrix_height).ok_or_else(outside)?;
                 let (w, h) = (m.cell_size * m.tile_width as f64, m.cell_size * m.tile_height as f64);
-                let min_x = m.origin[0] + x as f64 * w;
-                let min_y = if m.bottom_left { m.origin[1] + y as f64 * h } else { m.origin[1] - (y + 1) as f64 * h };
-                Ok(([min_x, min_y, min_x + w, min_y + h], h / w))
+                Ok((bounds(m.origin, w, h, m.bottom_left), h / w))
             }
         }
     }
@@ -135,7 +139,7 @@ impl TileMatrixSet {
 
 #[cfg(test)]
 mod tests {
-    use super::TileMatrixSet;
+    use super::{TileMatrix, TileMatrixSet};
     use crate::test_crs;
 
     #[test]
@@ -145,6 +149,32 @@ mod tests {
         assert_eq!(grid.unit_at_zoom0(), 8.0 / 512.0);
         assert!(grid.tile(2, 4, 0).is_err());
         assert!(grid.tile(31, 0, 0).is_err());
+    }
+
+    #[test]
+    fn neighboring_tiles_share_exact_edges() {
+        // Web Mercator at zoom 2, also expressed as a single OGC matrix.
+        let half = 6_378_137.0 * std::f64::consts::PI;
+        let quad = TileMatrixSet::Quad { origin: [-half, half], extent_at_zoom0: 2.0 * half };
+        let ogc = |bottom_left| {
+            TileMatrixSet::Matrices(vec![TileMatrix {
+                origin: [-half, if bottom_left { -half } else { half }],
+                bottom_left,
+                cell_size: half / 512.0,
+                tile_width: 256,
+                tile_height: 256,
+                matrix_width: 4,
+                matrix_height: 4,
+            }])
+        };
+        for (grid, z, north, south) in [(quad, 2, 2, 3), (ogc(false), 0, 2, 3), (ogc(true), 0, 3, 2)] {
+            let bounds = |x, y| grid.tile(z, x, y).unwrap().0;
+            let [x0, y0, x1, y1] = bounds(2, north);
+            assert_eq!(x1, bounds(3, north)[0]);
+            assert_eq!(y0, bounds(2, south)[3]);
+            // At this zoom all four edges and the tile size are exactly representable.
+            assert_eq!([x1 - x0, y1 - y0], [half / 2.0; 2]);
+        }
     }
 
     #[test]

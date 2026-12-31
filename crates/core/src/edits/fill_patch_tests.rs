@@ -154,7 +154,7 @@ fn changed_membership_and_parts_rebuild_the_bucket() {
 }
 
 #[test]
-fn sorted_rounded_and_projected_fills_are_rebuilt() {
+fn sorted_and_projected_fills_are_rebuilt() {
     let edited = [feature(8, json!([square(0., 0., 30.)]))];
     let mut sorted = doc();
     for layer in sorted["layers"].as_array_mut().unwrap() {
@@ -165,9 +165,17 @@ fn sorted_rounded_and_projected_fills_are_rebuilt() {
     globe["projection"] = json!({"type":"globe"});
     let built = Editor::new(globe, View { center: [0., 0.], zoom: 1., ..view() }).edit(&edited);
     assert!(built.0 > 0 && built.1 == 0);
+}
+
+#[test]
+fn rounded_and_plain_fills_patch_the_same_feature_with_their_own_geometry() {
     let mut rounded = doc();
     rounded["layers"][0]["paint"]["fill-rounded-corner-distance"] = json!(200_000);
-    assert!(Editor::new(rounded, view()).edit(&edited).0 > 0);
+    let mut editor = Editor::new(rounded, view());
+    for size in [30., 18., 40.] {
+        let edited = feature(8, json!([square(0., 0., size), square(5., 5., 10.)]));
+        assert_eq!(editor.edit(&[edited]), (0, 2));
+    }
 }
 
 #[test]
