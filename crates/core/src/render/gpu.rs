@@ -29,6 +29,8 @@ pub(crate) enum Channel {
     DashWidth,
     /// How far a circle reaches, its soft edge, and where its stroke starts.
     Disk,
+    /// The weight and the radius of a point of a heatmap.
+    Kernel,
 }
 
 impl Channel {
@@ -75,7 +77,9 @@ fn channels(layer: &Layer) -> &'static [Keys] {
         (Channel::Disk, &[Paint::CircleRadius, Paint::CircleStrokeWidth, Paint::CircleBlur]),
         (Channel::Faint, &[Paint::CircleStrokeOpacity, Paint::CircleStrokeColor]),
     ];
+    const HEATMAP: &[Keys] = &[(Channel::Kernel, &[Paint::HeatmapWeight, Paint::HeatmapRadius])];
     match layer.layer_type() {
+        LayerType::Heatmap => HEATMAP,
         LayerType::Circle if layer.paint_properties().is_set(Paint::CircleStrokeWidth) => CIRCLE,
         LayerType::Circle => &CIRCLE[..2],
         LayerType::Fill if layer.paint_properties().is_set(Paint::FillOutlineColor) => FILL,
@@ -384,7 +388,10 @@ pub(crate) struct TileShapes {
     pub(crate) tile: RenderTile,
     /// Output pixels: [left, top, right, bottom].
     pub(crate) clip: [usize; 4],
-    /// Tile units to output pixels: `p * xy + zw`.
+    /// Whether it does not own all pixels of `clip`, as in a rotated view or below tiles of a higher zoom.
+    pub(crate) owned: bool,
+    /// Tile units to output pixels: turn `p` by the angle with this cosine and sine, then `p * xy + zw`.
+    pub(crate) turn: [f64; 2],
     pub(crate) to_screen: [f64; 4],
     pub(crate) revision: Revision,
     pub(crate) geometry: Geometry,
@@ -392,6 +399,8 @@ pub(crate) struct TileShapes {
     pub(crate) outline: Outline,
     /// For the kind `dash`, unless this zoom has no dashes.
     pub(crate) dash: Option<DashScale>,
+    /// For the kind `kernel`.
+    pub(crate) intensity: Option<f32>,
     /// The features of the source layer whose hits changed. `None` if any may have.
     pub(crate) features: Option<Vec<usize>>,
 }
@@ -554,6 +563,11 @@ impl<'a> Painter<'a> {
                 write(scan, rows, &mut [PaintColumn::Number(width)]).map_err(failed)?;
                 Ok(width.iter().map(|&[width]| [width as f32, 0., 0., 0.]).collect())
             }
+            Channel::Kernel => {
+                let [weight, radius, ..] = &mut self.numbers;
+                write(scan, rows, &mut [PaintColumn::Number(weight), PaintColumn::Number(radius)]).map_err(failed)?;
+                Ok(weight.iter().zip(&*radius).map(|(&[w], &[r])| [w as f32, r as f32, 0., 0.]).collect())
+            }
             Channel::Disk => {
                 let [radius, stroke, blur, _] = &mut self.numbers;
                 write(scan, rows, &mut [radius, stroke, blur].map(|column| PaintColumn::Number(column)))
@@ -641,6 +655,7 @@ impl Channel {
             Self::Stroke => line::stroke([0, 1, 2, 3].map(|i| num(&row[i])), pixel_ratio),
             Self::Disk => circle::gpu::disk([0, 1, 2].map(|i| num(&row[i])), pixel_ratio),
             Self::DashWidth => [num(&row[0]) as f32, 0., 0., 0.],
+            Self::Kernel => [num(&row[0]) as f32, num(&row[1]) as f32, 0., 0.],
         }
     }
 }
@@ -693,9 +708,12 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     let mut scratch = S::Scratch::default();
     let mut out = Vec::new();
     for tf in tiles {
-        let Some(clip) = (if S::CLIPPED { tf.mask.rectangle_clip(clip) } else { Some(clip) }) else {
-            return unsupported("a rotated tile");
-        };
+        let rectangle = if S::CLIPPED { tf.mask.rectangle_clip(clip) } else { Some(clip) };
+        let owned = rectangle.is_none();
+        let clip = rectangle.unwrap_or_else(|| tf.mask.bounding_clip(clip));
+        if owned && !tf.mask.has_pixel_inside(clip) {
+            continue;
+        }
         if clip[0] >= clip[2] || clip[1] >= clip[3] {
             continue;
         }
@@ -740,20 +758,30 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             let w = world(p);
             ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
         };
-        // North-up Mercator scales and shifts each axis on its own.
-        let (a, b) = (screen([0., 0.]), screen([EXTENT, EXTENT]));
+        let (a, b, right) = (screen([0., 0.]), screen([EXTENT, EXTENT]), screen([EXTENT, 0.]));
+        let side = [right[0] - a[0], right[1] - a[1]];
+        let length = side[0].hypot(side[1]);
+        // A north-up view scales and shifts each axis on its own.
+        let (turn, scale) = if side[1] == 0. && side[0] > 0. {
+            ([1., 0.], [b[0] - a[0], b[1] - a[1]])
+        } else {
+            (side.map(|v| v / length), [length; 2])
+        };
         out.push(TileShapes {
             kind: S::KIND,
             stride: S::STRIDE,
             indexed: S::INDEXED,
             tile: tf.tile,
             clip,
-            to_screen: [(b[0] - a[0]) / EXTENT, (b[1] - a[1]) / EXTENT, a[0], a[1]],
+            owned,
+            turn,
+            to_screen: [scale[0] / EXTENT, scale[1] / EXTENT, a[0], a[1]],
             revision: shapes.log().now(),
             geometry,
             channels: shades,
             outline: Outline::None,
             dash: None,
+            intensity: None,
             features: hits.map(|slots| slots.iter().map(|&slot| shapes.feature(slot).index).collect()),
         });
     }

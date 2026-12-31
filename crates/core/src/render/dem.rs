@@ -9,6 +9,9 @@ use crate::expression::Value;
 use crate::image::{Decoded, Filter, Image, Texture};
 use crate::style::Layer;
 use crate::tile::{RenderTile, TileId};
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
+
 use std::cell::OnceCell;
 use std::f32::consts::PI;
 

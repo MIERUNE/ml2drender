@@ -13,7 +13,9 @@ use crate::{
         gpu::{
             Classes, Geometry, HeldShades, HeldTile, Outline, PaintInputs, Replaced, Rule, Shade, Shades, TileShapes,
         },
+        heatmap::gpu::{Heat, gpu_heatmap},
         raster::LayerBlend,
+        raster_layer::gpu::{Picture, Pixels},
     },
     retained::MAX_QUERY_DELTA,
     style::Layer,
@@ -48,6 +50,10 @@ pub(crate) struct Meshes {
     /// By layer, those that `needs_pixels`.
     circles: HashMap<usize, (u32, Vec<[u32; 13]>)>,
     buildings: HashMap<usize, (u32, Vec<[u32; 4]>)>,
+    /// By layer, the triangles of rasters, and the numbers of their paint.
+    pictures: HashMap<usize, (u32, Vec<[u32; 5]>)>,
+    numbers: HashMap<usize, (u32, Vec<[u32; 1]>)>,
+    images: Vec<Image>,
     /// The hits of the last frame, by `Layer::index`.
     hits: HashMap<usize, LayerHits>,
 }
@@ -56,8 +62,20 @@ enum Part {
     Circles(Vec<[u32; 13]>),
     Buildings(Vec<[u32; 4]>),
     Background([f32; 4]),
-    Shapes(TileShapes),
+    /// The tile's cover and its number there, if it does not own a rectangle of pixels.
+    Shapes(Option<[usize; 2]>, Box<TileShapes>),
     Labels(TileLabels),
+    /// The pipeline, and the cover and the number of the tiles that do not own all of their pixels.
+    Pictures(&'static str, Vec<(Option<[usize; 2]>, Picture)>, Vec<f32>),
+    /// Follows the kernels of its tiles.
+    Heatmap(Vec<f32>),
+}
+
+/// A texture that the executor holds.
+struct Image {
+    id: u32,
+    pixels: Pixels,
+    used: bool,
 }
 
 /// A dash pattern that the executor holds.
@@ -72,7 +90,9 @@ struct Dashes {
 /// A layer's hits in output pixels, and where they are valid.
 struct LayerHits {
     layer: String,
-    tiles: Vec<(RenderTile, [usize; 4], [f64; 4])>,
+    tiles: Vec<(RenderTile, [usize; 4], [f64; 4], [f64; 2])>,
+    /// All tiles of the source, if some of the layer's do not own a rectangle of pixels.
+    cover: Vec<RenderTile>,
     index: Indexed,
 }
 
@@ -122,6 +142,10 @@ impl Writer {
     fn shades(&mut self, mesh: u32, channel: usize, at: usize, v: &[Shade]) {
         self.write(mesh, SHADE[channel], at * 16, v.iter().flatten().map(|c| c.to_le_bytes()));
     }
+}
+
+fn unsupported<T>(what: &str) -> Result<T, Error> {
+    Err(Error::Unsupported(format!("GPU prototype: {what}")))
 }
 
 /// The buffers of each channel.
@@ -260,8 +284,8 @@ fn runs(n: usize, changed: impl Fn(usize) -> bool) -> Vec<std::ops::Range<usize>
 
 impl Renderer {
     /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
-    /// render. Supports solid backgrounds and fills, extrusions with shaped roofs, solid or dashed lines,
-    /// circles and labels in a north-up Mercator view. CPU fallback skips extrusions.
+    /// render. A layer that it cannot draw is left out of both, and listed with the reason in the
+    /// header's `skipped`.
     pub fn gpu_frame(&mut self) -> Result<Vec<u8>, Error> {
         self.gpu_frame_at_pitch(0.)
     }
@@ -287,7 +311,6 @@ impl Renderer {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
-        let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what}")));
         if self.active_warp().is_some() || self.view.margin != 0 {
             return unsupported("a projected view or a margin");
         }
@@ -320,7 +343,6 @@ impl Renderer {
         old_sheet: Option<u32>,
         pitch: f64,
     ) -> Result<(Vec<u8>, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
-        let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what}")));
         let [w, h] = self.transform.pixel_size();
         let clip = [0, 0, w, h];
         let ctx = self.ctx();
@@ -337,6 +359,8 @@ impl Renderer {
         let mut hits = HashMap::default();
         let camera = camera::Camera::new(&self.transform, pitch, meshes.grid.as_ref(), self.tiled());
         let mut drape = None;
+        // The layers that this frame leaves out, by their position, and why.
+        let mut refused: HashMap<usize, &str> = HashMap::default();
         let mut effects = render::Effects::default();
         let light = std::cell::OnceCell::new();
         let scene_light = || light.get_or_init(|| render::ExtrusionLight::new(self.style.light.as_deref(), &ctx));
@@ -351,6 +375,11 @@ impl Renderer {
                 }
                 match layer.layer_type() {
                     LayerType::Background if i == 0 => {}
+                    LayerType::Raster | LayerType::Hillshade | LayerType::ColorRelief | LayerType::Heatmap
+                        if !buildings =>
+                    {
+                        drape = Some(camera.drape());
+                    }
                     LayerType::FillExtrusion => {
                         buildings = true;
                         if scene_light().shadow > 0.
@@ -360,12 +389,8 @@ impl Renderer {
                         }
                     }
                     LayerType::Fill | LayerType::Line if !buildings => drape = Some(camera.drape()),
-                    LayerType::Fill | LayerType::Line => return unsupported("ground layers above extrusions"),
-                    _ => {
-                        return unsupported(
-                            "pitch and terrain require a base background, ground fills and lines, then buildings",
-                        );
-                    }
+                    LayerType::Fill | LayerType::Line => _ = refused.insert(i, "ground layers above extrusions"),
+                    _ => _ = refused.insert(i, "this layer type with pitch or terrain"),
                 }
             }
             let ground = camera.ground_mesh(drape.is_some());
@@ -377,101 +402,179 @@ impl Renderer {
             }
         }
         // All labels compete for room, so they are placed before any layer is prepared.
-        let symbols = |l: &Layer| *l.layer_type() == LayerType::Symbol && !l.is_hidden(&eval);
-        let placed = self.style.layers.iter().any(symbols).then(|| self.place_symbols(&ctx, &mut frame, true));
+        let symbols = |(i, l): (usize, &Layer)| {
+            *l.layer_type() == LayerType::Symbol && !l.is_hidden(&eval) && !refused.contains_key(&i)
+        };
+        let mut skipped = Vec::new();
+        let mut covers: Vec<Vec<RenderTile>> = Vec::new();
+        let placed =
+            self.style.layers.iter().enumerate().any(symbols).then(|| self.place_symbols(&ctx, &mut frame, true));
         for (i, layer) in self.style.layers.iter().enumerate() {
             if layer.is_hidden(&eval) {
                 continue;
             }
-            match layer.layer_type() {
-                LayerType::Background => {
-                    if self.layer_blend(layer) != LayerBlend::Normal {
-                        return unsupported("background blending");
-                    }
-                    if i == 0
-                        && let Some(color) = render::background_clear(layer, &ctx, w, h)
-                    {
-                        clear = color;
-                        continue;
-                    }
-                    if drape.is_some() {
-                        return unsupported("draped scenes require a solid background");
-                    }
-                    let Some(color) = render::background_color(layer, &ctx, w, h) else {
-                        return unsupported("patterned or clipped background");
-                    };
-                    tiles.push(((layer.index, render::dummy_tile()), Part::Background(color)));
+            let before = tiles.len();
+            let mut prepare = || {
+                if let Some(what) = refused.get(&i) {
+                    return unsupported(what);
                 }
-                LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::FillExtrusion => {
-                    if self.layer_opacity(layer).is_some_and(|o| o < 1.)
-                        || self.layer_blend(layer) != LayerBlend::Normal
-                    {
-                        return unsupported("layer compositing");
-                    }
-                    let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                        continue;
-                    };
-                    let resolved = frame.get(self, name, src);
-                    if *layer.layer_type() == LayerType::FillExtrusion {
-                        let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                            render::gpu_extrusions(
-                                layer,
-                                &ctx,
-                                tiles,
-                                clip,
-                                &camera,
-                                scene_light(),
-                                &mut effects,
-                                index.as_deref_mut(),
-                            )
-                        })?;
-                        if !rows.is_empty() {
-                            tiles.push(((layer.index, render::dummy_tile()), Part::Buildings(rows)));
+                match layer.layer_type() {
+                    LayerType::Background => {
+                        if self.layer_blend(layer) != LayerBlend::Normal {
+                            return unsupported("background blending");
                         }
-                        continue;
-                    }
-                    let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
-                    let state = &self.feature_state.log;
-                    let mut in_pixels = Vec::new();
-                    let shapes = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                        let shapes = match layer.layer_type() {
-                            LayerType::Fill => render::gpu_fills(layer, &ctx, tiles, clip, state, held)?,
-                            LayerType::Circle if render::needs_pixels(layer, &ctx, tiles) => {
-                                in_pixels = render::gpu_circles(layer, &ctx, tiles, clip, index.as_deref_mut());
-                                return Ok(Vec::new());
-                            }
-                            LayerType::Circle => render::gpu_points(layer, &ctx, tiles, clip, state, held)?,
-                            _ => render::gpu_lines(layer, &ctx, tiles, clip, state, held)?,
+                        if i == 0
+                            && let Some(color) = render::background_clear(layer, &ctx, w, h)
+                        {
+                            clear = color;
+                            return Ok(());
+                        }
+                        if drape.is_some() {
+                            return unsupported("draped scenes require a solid background");
+                        }
+                        let Some(color) = render::background_color(layer, &ctx, w, h) else {
+                            return unsupported("patterned or clipped background");
                         };
-                        if let Some(index) = &mut index {
-                            let old = meshes.hits.get(&layer.index);
-                            hits.insert(layer.index, layer_hits(index, (i, layer), &ctx, tiles, clip, &shapes, old));
+                        tiles.push(((layer.index, render::dummy_tile()), Part::Background(color)));
+                    }
+                    LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::FillExtrusion => {
+                        if self.layer_opacity(layer).is_some_and(|o| o < 1.)
+                            || self.layer_blend(layer) != LayerBlend::Normal
+                        {
+                            return unsupported("layer compositing");
                         }
-                        Ok::<_, Error>(shapes)
-                    })?;
-                    if !in_pixels.is_empty() {
-                        tiles.push(((layer.index, render::dummy_tile()), Part::Circles(in_pixels)));
-                    }
-                    tiles.extend(shapes.into_iter().map(|shapes| ((layer.index, shapes.tile), Part::Shapes(shapes))));
-                }
-                LayerType::Symbol => {
-                    let placed = placed.as_ref().expect("labels are placed");
-                    let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { continue };
-                    if placed.debug.get(group).is_some_and(|debug| debug.iter().any(|d| !d.is_empty())) {
-                        return unsupported("collision boxes");
-                    }
-                    let buckets = &placed.layers[group].1;
-                    let places = (&placed.placements[group][..], &placed.shown[group]);
-                    let labels = gpu_labels(layer, &ctx, (w, h), buckets, places, &mut meshes.sheet)?;
-                    tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l))));
-                    if let (Some(index), Some((name, src))) =
-                        (&mut index, layer.source().and_then(|s| self.sources.get_key_value(s)))
-                    {
+                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                            return Ok(());
+                        };
                         let resolved = frame.get(self, name, src);
-                        self.index_symbols(index, layer, &ctx, src, resolved, placed, ((w, h), clip));
+                        if *layer.layer_type() == LayerType::FillExtrusion {
+                            let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                render::gpu_extrusions(
+                                    layer,
+                                    &ctx,
+                                    tiles,
+                                    clip,
+                                    &camera,
+                                    scene_light(),
+                                    &mut effects,
+                                    index.as_deref_mut(),
+                                )
+                            })?;
+                            if !rows.is_empty() {
+                                tiles.push(((layer.index, render::dummy_tile()), Part::Buildings(rows)));
+                            }
+                            return Ok(());
+                        }
+                        let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
+                        let state = &self.feature_state.log;
+                        let mut in_pixels = Vec::new();
+                        let shapes = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                            let shapes = match layer.layer_type() {
+                                LayerType::Fill => render::gpu_fills(layer, &ctx, tiles, clip, state, held)?,
+                                LayerType::Circle if render::needs_pixels(layer, &ctx, tiles) => {
+                                    in_pixels = render::gpu_circles(layer, &ctx, tiles, clip, index.as_deref_mut());
+                                    return Ok(Vec::new());
+                                }
+                                LayerType::Circle => render::gpu_points(layer, &ctx, tiles, clip, state, held)?,
+                                _ => render::gpu_lines(layer, &ctx, tiles, clip, state, held)?,
+                            };
+                            if let Some(index) = &mut index {
+                                let old = meshes.hits.get(&layer.index);
+                                let cover = &resolved.tiles;
+                                hits.insert(
+                                    layer.index,
+                                    layer_hits(index, (i, layer), &ctx, tiles, clip, (&shapes, cover), old),
+                                );
+                            }
+                            Ok::<_, Error>(shapes)
+                        })?;
+                        if !in_pixels.is_empty() {
+                            tiles.push(((layer.index, render::dummy_tile()), Part::Circles(in_pixels)));
+                        }
+                        if shapes.iter().any(|shapes| shapes.owned) && !covers.contains(&resolved.tiles) {
+                            covers.push(resolved.tiles.clone());
+                        }
+                        let cover = covers.iter().position(|cover| *cover == resolved.tiles);
+                        let owner = |shapes: &TileShapes| {
+                            let tile = resolved.tiles.iter().position(|t| *t == shapes.tile)?;
+                            shapes.owned.then_some([cover?, tile + 1])
+                        };
+                        tiles.extend(
+                            shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(owner(&s), s.into()))),
+                        );
                     }
+                    LayerType::Symbol => {
+                        let placed = placed.as_ref().expect("labels are placed");
+                        let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { return Ok(()) };
+                        if placed.debug.get(group).is_some_and(|debug| debug.iter().any(|d| !d.is_empty())) {
+                            return unsupported("collision boxes");
+                        }
+                        let buckets = &placed.layers[group].1;
+                        let places = (&placed.placements[group][..], &placed.shown[group]);
+                        let labels = gpu_labels(layer, &ctx, (w, h), buckets, places, &mut meshes.sheet)?;
+                        tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l))));
+                        if let (Some(index), Some((name, src))) =
+                            (&mut index, layer.source().and_then(|s| self.sources.get_key_value(s)))
+                        {
+                            let resolved = frame.get(self, name, src);
+                            self.index_symbols(index, layer, &ctx, src, resolved, placed, ((w, h), clip));
+                        }
+                    }
+                    LayerType::Raster | LayerType::Hillshade | LayerType::ColorRelief => {
+                        if self.layer_blend(layer) != LayerBlend::Normal {
+                            return unsupported("layer compositing");
+                        }
+                        let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { return Ok(()) };
+                        let Some((pictures, numbers, cover)) = self.gpu_pictures(layer, &ctx, src, (w, h)) else {
+                            return Ok(());
+                        };
+                        if pictures.is_empty() {
+                            return Ok(());
+                        }
+                        let kind = match layer.layer_type() {
+                            LayerType::Raster => "raster",
+                            LayerType::Hillshade => "hillshade",
+                            _ => "relief",
+                        };
+                        if pictures.iter().any(|p| p.owner.is_some()) && !covers.contains(&cover) {
+                            covers.push(cover.clone());
+                        }
+                        let set = covers.iter().position(|c| *c == cover);
+                        let owner = |p: &Picture| Some([set?, cover.iter().position(|t| Some(*t) == p.owner)? + 1]);
+                        let pictures = pictures.into_iter().map(|p| (owner(&p), p)).collect();
+                        tiles.push(((layer.index, render::dummy_tile()), Part::Pictures(kind, pictures, numbers)));
+                    }
+                    LayerType::Heatmap => {
+                        if self.layer_opacity(layer).is_some_and(|o| o < 1.)
+                            || self.layer_blend(layer) != LayerBlend::Normal
+                        {
+                            return unsupported("layer compositing");
+                        }
+                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                            return Ok(());
+                        };
+                        let resolved = frame.get(self, name, src);
+                        let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
+                        let states = &self.feature_state.log;
+                        let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                            gpu_heatmap(layer, &ctx, tiles, clip, states, held)
+                        })?;
+                        let Some((mut shapes, Heat { intensity, numbers })) = heat else { return Ok(()) };
+                        shapes.iter_mut().for_each(|s| s.intensity = Some(intensity));
+                        tiles.extend(shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(None, s.into()))));
+                        tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(numbers)));
+                    }
+                    _ => return unsupported("this layer type"),
                 }
-                _ => return unsupported("unsupported layer type"),
+                Ok(())
+            };
+            match prepare() {
+                Err(Error::Unsupported(reason)) => {
+                    tiles.truncate(before);
+                    hits.remove(&layer.index);
+                    skipped.push(json!({"layer":layer.id(),"reason":reason}));
+                }
+                result => result?,
             }
         }
         // A single max mask for all casters, including layers above the first.
@@ -494,20 +597,19 @@ impl Renderer {
             }
         }
 
-        let outside = |part: &Part| matches!(part, Part::Shapes(s) if s.outline == Outline::Outside);
-        let mut marked: Vec<usize> = tiles.iter().filter(|(_, part)| outside(part)).map(|(key, _)| key.0).collect();
-        marked.dedup();
-        if marked.len() >= NO_MARK as usize {
-            return unsupported("too many opaque fills with an outline");
-        }
-
-        // Everything is supported. Only now change what the executor is told to hold.
+        let outside = |part: &Part| matches!(part, Part::Shapes(_, s) if s.outline == Outline::Outside);
+        // The rest cannot fail. Only now change what the executor is told to hold.
         meshes.hits = hits;
         let mut out = Writer::default();
         let (mut creates, mut resizes, mut draws) = (Vec::new(), Vec::new(), Vec::new());
         let mut old = std::mem::take(&mut meshes.live);
         let mut old_buildings = std::mem::take(&mut meshes.buildings);
         let mut old_circles = std::mem::take(&mut meshes.circles);
+        let mut old_pictures = std::mem::take(&mut meshes.pictures);
+        let mut old_numbers = std::mem::take(&mut meshes.numbers);
+        let mut images = std::mem::take(&mut meshes.images);
+        images.iter_mut().for_each(|image| image.used = false);
+        let mut new_images = Vec::new();
         let mut old_labels = std::mem::take(&mut meshes.labels);
         let mut drops: Vec<u32> = old_sheet.into_iter().collect();
         let mut grows = Vec::new();
@@ -547,12 +649,53 @@ impl Renderer {
         for (key, part) in tiles {
             if last.replace(key.0) != Some(key.0) {
                 draws.append(&mut outlines);
-                mark += u32::from(outside(&part));
+                // After so many layers, it matters little if an old mark hides a pixel of an outline.
+                mark = if outside(&part) { mark % (NO_MARK - 1) + 1 } else { mark };
             }
-            let shapes = match part {
-                Part::Shapes(shapes) => shapes,
+            let (owner, shapes) = match part {
+                Part::Shapes(owner, shapes) => (owner, *shapes),
                 Part::Background(color) => {
                     draws.push(json!({"kind":"background","mesh":0,"clip":clip,"toScreen":color,"mark":0,"pieces":[]}));
+                    continue;
+                }
+                Part::Heatmap(numbers) => {
+                    let numbers: Vec<_> = numbers.into_iter().map(|v| [v.to_bits()]).collect();
+                    let old = old_numbers.remove(&key.0);
+                    let id = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
+                    draws.push(
+                        json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[]}),
+                    );
+                    meshes.numbers.insert(key.0, (id, numbers));
+                    continue;
+                }
+                Part::Pictures(kind, pictures, numbers) => {
+                    let rows: Vec<[u32; 5]> =
+                        pictures.iter().flat_map(|(_, p)| &p.vertices).map(|v| v.map(f32::to_bits)).collect();
+                    let old = old_pictures.remove(&key.0);
+                    let id = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
+                    meshes.pictures.insert(key.0, (id, rows));
+                    let rows: Vec<_> = numbers.into_iter().map(|v| [v.to_bits()]).collect();
+                    let old = old_numbers.remove(&key.0);
+                    let numbers = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
+                    meshes.numbers.insert(key.0, (numbers, rows));
+                    let mut first = 0;
+                    for (owner, picture) in pictures {
+                        let i = images.iter().position(|i| i.pixels.same(&picture.pixels)).unwrap_or_else(|| {
+                            meshes.next += 1;
+                            let (width, height, texels) = picture.pixels.read();
+                            let start = out.payload.len();
+                            out.payload.extend(texels.as_flattened());
+                            new_images.push(json!({"image":meshes.next,"start":start,"width":width,"height":height}));
+                            images.push(Image { id: meshes.next, pixels: picture.pixels.clone(), used: false });
+                            images.len() - 1
+                        });
+                        images[i].used = true;
+                        let count = picture.vertices.len();
+                        draws.push(json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,
+                            "turn":[1,0],"owner":owner,"pieces":[[first,count]],"picture":{"image":images[i].id,
+                            "numbers":numbers,"nearest":picture.nearest,"place":picture.place}}));
+                        first += count;
+                    }
                     continue;
                 }
                 Part::Circles(rows) => {
@@ -664,7 +807,7 @@ impl Renderer {
             let (interior, avoid) = if shapes.outline == Outline::Outside { (mark, mark) } else { (0, NO_MARK) };
             let draw = |kind, pieces, mark| {
                 json!({"mesh":id,"kind":kind,"pieces":pieces,"clip":shapes.clip,"toScreen":shapes.to_screen,
-                    "mark":mark})
+                    "mark":mark,"turn":shapes.turn,"owner":owner})
             };
             let mut interior = draw(shapes.kind, held.layout.pieces(usize::from(shapes.indexed)), interior);
             if let Some(scale) = shapes.dash {
@@ -684,6 +827,9 @@ impl Renderer {
                 interior["dash"] = json!({"id":dash.id,"rows":dash.rows,"full":dash.full,"along":scale.along / length,
                     "offset":scale.offset,"soft":1. / self.transform.pixel_ratio / length});
             }
+            if let Some(intensity) = shapes.intensity {
+                interior["intensity"] = json!(intensity);
+            }
             draws.push(interior);
             if shapes.outline != Outline::None {
                 outlines.push(draw("outline", held.layout.pieces(0), avoid));
@@ -694,14 +840,27 @@ impl Renderer {
         drops.extend(old.into_values().map(|(id, _)| id));
         drops.extend(old_buildings.into_values().map(|(id, _)| id));
         drops.extend(old_circles.into_values().map(|(id, _)| id));
+        drops.extend(old_pictures.into_values().map(|(id, _)| id));
+        drops.extend(old_numbers.into_values().map(|(id, _)| id));
+        let unused_images: Vec<u32> = images.iter().filter(|image| !image.used).map(|image| image.id).collect();
+        images.retain(|image| image.used);
+        meshes.images = images;
         drops.extend(old_labels.into_values().map(|(id, _)| id));
         drops.sort_unstable();
         let unused: Vec<u32> = dashes.iter().filter(|dash| !dash.used).map(|dash| dash.id).collect();
         dashes.retain(|dash| dash.used);
         meshes.dashes = dashes;
+        // Where each tile is. One of a higher zoom owns the pixels that it shares with its parents.
+        let quads = |cover: &Vec<RenderTile>| {
+            let mut order: Vec<usize> = (0..cover.len()).collect();
+            order.sort_by_key(|&i| cover[i].canonical.z);
+            let quad = |i: usize| (i + 1, ctx.tile_corners(&cover[i]));
+            order.into_iter().map(quad).collect::<Vec<_>>()
+        };
+        let covers: Vec<_> = covers.iter().map(quads).collect();
         let mut header =
             json!({"width":w,"height":h,"drape":drape.map(|d|d.0),"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
-            "draws":draws,"drops":drops,"dashes":new_dashes,"unusedDashes":unused})
+            "draws":draws,"drops":drops,"dashes":new_dashes,"unusedDashes":unused,"covers":covers,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
             .to_string()
             .into_bytes();
         header.resize(header.len().next_multiple_of(4), b' ');
@@ -720,21 +879,23 @@ fn layer_hits(
     ctx: &render::Ctx,
     tiles: &[render::TileFeatures],
     clip: [usize; 4],
-    shapes: &[TileShapes],
+    (shapes, cover): (&[TileShapes], &[RenderTile]),
     old: Option<&LayerHits>,
 ) -> LayerHits {
     index.set_clip(clip);
-    let place: Vec<_> = shapes.iter().map(|f| (f.tile, f.clip, f.to_screen)).collect();
+    let place: Vec<_> = shapes.iter().map(|f| (f.tile, f.clip, f.to_screen, f.turn)).collect();
+    let cover = if shapes.iter().any(|f| f.owned) { cover } else { &[] };
     let changed: Option<Vec<(RenderTile, usize)>> = shapes
         .iter()
         .map(|f| Some(f.features.as_ref()?.iter().map(|&i| (f.tile, i))))
         .collect::<Option<Vec<_>>>()
         .map(|c| c.into_iter().flatten().collect());
-    let finish = |index| LayerHits { layer: layer.id().to_owned(), tiles: place.clone(), index };
-    let old = old.filter(|o| o.layer == layer.id() && o.tiles == place).and_then(|o| match &o.index {
-        Indexed::Now(index) => Some(index),
-        _ => None,
-    });
+    let finish = |index| LayerHits { layer: layer.id().to_owned(), tiles: place.clone(), cover: cover.to_vec(), index };
+    let old =
+        old.filter(|o| o.layer == layer.id() && o.tiles == place && o.cover == cover).and_then(|o| match &o.index {
+            Indexed::Now(index) => Some(index),
+            _ => None,
+        });
     if let (Some(old), Some(changed)) = (old, changed) {
         if changed.is_empty() {
             index.push_layer(old.clone());

@@ -3,6 +3,7 @@ import { Executor } from '../src/executor.ts';
 import { features as parcels, middle as polygon, open, replace, style, toLngLat, view, type Layers, type Shape } from '../src/scene.ts';
 
 import { label, labelStyle, points } from '../src/labels.ts';
+import { answer } from './tiles.ts';
 
 const wasm = await loadCore('/ml2drender_wasm.wasm');
 const gpu = async () => Executor.create(document.querySelector('canvas')!.cloneNode() as HTMLCanvasElement);
@@ -54,7 +55,96 @@ const other = (list: Shape[]): Shape => {
   return { ...f, geometry: { type: 'Polygon', coordinates: [points] } };
 };
 
+type Step = { name?: string; view?: Partial<View>; paint?: [string, unknown]; layout?: [string, unknown]; missing?: (z: number, x: number, y: number) => boolean };
+const TILES = { tiles: ['https://local/KIND/{z}/{x}/{y}'], minzoom: 0, maxzoom: 14 };
+const source = (kind: string, type: string, more = {}) => ({ ...TILES, tiles: [TILES.tiles[0]!.replace('KIND', kind)], type, ...more });
+const corners = (...at: [number, number][]) => ({ type: 'image', url: 'https://local/picture', coordinates: at.map(p => toLngLat(...p)) });
+/** The tiles in one quarter of the view at zoom 12, whatever their size. */
+const NONE = () => false;
+const ONE = (z: number, x: number, y: number) => z >= 12 && [x, y].every(v => (v >> z - 12) % 2 === 0);
+const turns: Step[] = [{ view: { bearing: 25 } }, { view: { bearing: -100, zoom: 12.3 } }, { view: { bearing: 0, zoom: 12 } }];
+const mixed: Step[] = [{ name: 'a parent', missing: ONE }, { name: 'a turned parent', view: { bearing: 25 } }, { name: 'far', view: { bearing: 0, zoom: 11.6 } }];
+const by = (from: unknown, to: unknown, input: unknown = ['get', 'kind']) => ['interpolate', ['linear'], input, 0, from, 2, to];
+
+/** The layer that each case is about, its source, and what changes. */
+const CASES = {
+  raster: [{ type: 'raster' }, source('photo', 'raster', { tileSize: 256 }), [
+    { view: { zoom: 12.4 } }, { view: { zoom: 11.6, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, { paint: ['raster-opacity', 0.6] }, { paint: ['raster-hue-rotate', 70] },
+    { paint: ['raster-saturation', -0.5] }, { paint: ['raster-saturation', 0.5] }, { paint: ['raster-contrast', 0.3] },
+    { paint: ['raster-brightness-min', 0.2] }, { paint: ['raster-resampling', 'nearest'] }, { view: { zoom: 12.3 } }, ...turns, ...mixed]],
+  image: [{ type: 'raster' }, corners([80, 90], [400, 60], [430, 350], [110, 380]), [
+    { view: { zoom: 11 } }, { view: { zoom: 9 } }, { view: { zoom: 12.5 } }, { paint: ['raster-opacity', 0.5] }, ...turns]],
+  'image in perspective': [{ type: 'raster' }, corners([150, 90], [340, 100], [450, 400], [60, 350]), [{ view: { zoom: 11 } }, ...turns]],
+  hillshade: [{ type: 'hillshade' }, source('hills', 'raster-dem', { tileSize: 256 }), [
+    { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['hillshade-exaggeration', 0.8] },
+    ...['basic', 'combined', 'igor', 'multidirectional'].map(m => ({ paint: ['hillshade-method', m] }) as Step),
+    { paint: ['hillshade-illumination-direction', [270, 315, 0, 45]] }, { paint: ['hillshade-highlight-color', ['#fff', '#fc8', '#8cf', '#f8f']] },
+    { paint: ['hillshade-method', 'standard'] }, { paint: ['hillshade-accent-color', '#804'] }, ...turns, ...mixed]],
+  'color relief': [{ type: 'color-relief', paint: { 'color-relief-color': ['interpolate', ['linear'], ['elevation'], 100, '#036', 300, '#6a4', 500, '#fc8', 700, '#fff'] } },
+    source('hills', 'raster-dem', { tileSize: 256 }), [
+      { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['color-relief-opacity', 0.5] }, ...turns, ...mixed]],
+  heatmap: [{ type: 'heatmap', paint: { 'heatmap-radius': 25 } }, { type: 'geojson', data: { type: 'FeatureCollection', features: points(900) } }, [
+    { paint: ['heatmap-intensity', 0.5] }, { paint: ['heatmap-weight', by(0, 1.5)] }, { paint: ['heatmap-radius', by(8, 40)] },
+    { paint: ['heatmap-opacity', 0.7] }, { paint: ['heatmap-color', ['interpolate', ['linear'], ['heatmap-density'], 0, '#ffd', 0.4, '#f80', 1, '#400']] },
+    { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, ...turns]],
+  fill: [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]), 'fill-opacity': 0.5 } }, source('squares', 'vector'), [
+    ...turns, { paint: ['fill-opacity', 1] }, { paint: ['fill-outline-color', '#000'] }, ...turns, ...mixed]],
+  line: [{ type: 'line', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-color': by('#f00', '#00f', ['%', ['id'], 3]), 'line-width': 6, 'line-opacity': 0.5 } }, source('squares', 'vector'), [
+    ...turns, { paint: ['line-offset', 5] }, { paint: ['line-translate', [6, 3]] }, ...turns, ...mixed, { view: { zoom: 12 } },
+    { paint: ['line-dasharray', ['literal', [2, 1]]] }, ...turns]],
+} satisfies Record<string, [object, object, Step[]]>;
+
 const tests = {
+  /** Change a layer between two others, and compare each state with the CPU. */
+  async layer(name: keyof typeof CASES, count?: number) {
+    const [layer, data, steps] = CASES[name] as unknown as [{ paint?: Record<string, unknown>; layout?: Record<string, unknown> }, object, Step[]];
+    const doc = {
+      version: 8,
+      sources: { data, areas: { type: 'geojson', data: { type: 'FeatureCollection', features: features(20) } } },
+      layers: [
+        { id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } },
+        { id: 'below', type: 'fill', source: 'areas', paint: { 'fill-antialias': false, 'fill-color': '#fc8', 'fill-opacity': 0.5 } },
+        { paint: {}, layout: {}, ...structuredClone(layer), id: 'layer', source: 'data' },
+        // The CPU draws thin lines with approximate edges, but not with such miters.
+        { id: 'above', type: 'line', source: 'areas', layout: { 'line-miter-limit': 100 }, paint: { 'line-color': '#8cf', 'line-width': 5 } },
+      ],
+    };
+    const own = doc.layers[2] as unknown as Record<'paint' | 'layout', Record<string, unknown>>;
+    let camera = view(), missing: Parameters<typeof answer>[0] = NONE;
+    const start = (layers = doc.layers) => new Core(wasm, { ...doc, layers }, camera).supply().provide(answer(missing));
+    let core = start();
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; shown: number; skipped: string })[] = [];
+    for (const step of [{ name: 'first' }, ...steps, { name: 'again' }].slice(0, count) as Step[]) {
+      const kind = step.paint ? 'paint' : 'layout';
+      const change = step[kind];
+      if (step.missing) {
+        missing = step.missing;
+        core.free();
+        core = start();
+        executor.reset();
+      }
+      executor.change(core, () => {
+        if (change) core.edit([{ type: kind, id: 'layer', property: change[0], value: change[1] }]);
+        if (step.view) core.setView(camera = { ...camera, ...step.view });
+        core.supply().provide(answer(missing));
+      });
+      if (change) own[kind][change[0]] = change[1];
+      const { uploaded, skipped } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = start(), without = start(doc.layers.filter(l => l.id !== 'layer'));
+      const result = difference(actual, executor, fresh.render());
+      const { pixels: shown } = difference(actual, executor, without.render());
+      fresh.free();
+      without.free();
+      out.push({ name: step.name ?? JSON.stringify(step), uploaded, ...result, shown, skipped: JSON.stringify(skipped) });
+    }
+    core.free();
+    executor.destroy();
+    return out;
+  },
+
   async adapter() {
     const { vendor, architecture } = (await gpu()).info;
     return `${vendor} ${architecture}`;
@@ -734,7 +824,7 @@ const tests = {
     paint['line-width'] = 5;
     fails(() => core.edit([{ type: 'paint', id: 'missing', property: 'line-width', value: 1 }]));
     await check('rejected late');
-    const turned = fails(() => core.setView({ ...view(), bearing: 20 }));
+    const turned = fails(() => core.setView({ ...view(), pitch: 10, bearing: 20 }));
     let asked = '';
     try { executor.hits(330, 300); } catch (error) { asked = String(error); }
     camera = view(37);
@@ -749,25 +839,19 @@ const tests = {
     return { steps, rejected, uploaded, turned, asked };
   },
 
-  async panAndFallback() {
+  async panAndTurn() {
     const scene = features(2000);
     const core = new Core(wasm, style(scene), view());
     const executor = await gpu();
     const show = () => { executor.prepare(core.gpuFrame()); executor.present(); return executor.uploaded; };
     show();
     core.setView(view(37));
-    const uploaded = show();
-    const panned = await compare(executor, scene, view(37));
+    const panned = { uploaded: show(), ...await compare(executor, scene, view(37)) };
     const turned = { ...view(37), bearing: 20 };
     core.setView(turned);
-    let message = '';
-    let cpu: Frame | undefined;
-    try { core.gpuFrame(); } catch (error) { message = String(error); cpu = core.render(); }
-    const fresh = new Core(wasm, style(scene), turned).render();
-    const fallback = cpu!.bytes.every((v, i) => v === fresh.bytes[i]);
+    const rotated = { uploaded: show(), ...await compare(executor, scene, turned) };
     core.setView(view(37));
-    show();
-    return { uploaded, panned, message, fallback, returned: await compare(executor, scene, view(37)) };
+    return { panned, turned: rotated, returned: { uploaded: show(), ...await compare(executor, scene, view(37)) } };
   },
 
   /** Change the paint of lines and compare every state with the CPU. */

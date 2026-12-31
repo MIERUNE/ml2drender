@@ -62,6 +62,17 @@ for (const layers of ['line', 'both'] as const) test(`styles of lines match the 
   }
 });
 
+for (const name of ['raster', 'image', 'image in perspective', 'hillshade', 'color relief', 'heatmap', 'fill', 'line'] as const) test(`a layer matches the CPU through changes and turns (${name})`, async t => {
+  const states = await run('layer', name);
+  states.forEach(state => t.diagnostic(JSON.stringify(state)));
+  for (const state of states) {
+    same(state);
+    assert.equal(state.skipped, '[]');
+    assert.ok(state.shown > 500, 'the layer shows');
+    if (state.name === 'again') assert.equal(state.uploaded, 0);
+  }
+});
+
 test('outlines of fills match the CPU', async t => {
   for (const state of await run('outline', 1000)) {
     t.diagnostic(JSON.stringify(state));
@@ -270,18 +281,17 @@ for (const layers of ['line', 'both'] as const) test(`changes that are shown at 
   assert.equal(Object.keys(steps).length, 4);
   assert.match(rejected, /missing/);
   assert.equal(uploaded, 0);
-  assert.match(turned, /rotated tile/);
+  assert.match(turned, /north-up/);
   assert.match(asked, /given up/);
 });
 
-test('a pan uploads no geometry, and an unsupported view falls back', async t => {
-  const result = await run('panAndFallback');
+test('a pan and a turn upload no geometry', async t => {
+  const result = await run('panAndTurn');
   t.diagnostic(JSON.stringify(result));
-  assert.equal(result.uploaded, 0);
-  same(result.panned);
-  assert.match(result.message, /rotated tile/);
-  assert.ok(result.fallback);
-  same(result.returned);
+  for (const step of [result.panned, result.turned, result.returned]) {
+    assert.equal(step.uploaded, 0);
+    same(step);
+  }
 });
 
 test('the building demo changes height and opacity', async () => {

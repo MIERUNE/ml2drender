@@ -633,6 +633,13 @@ impl<'a> Ctx<'a> {
         masks
     }
 
+    /// The corners of a tile in output pixels, clockwise from the top left.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn tile_corners(&self, tile: &RenderTile) -> [[f64; 2]; 4] {
+        let to_world = self.tile_to_world(tile);
+        [[0., 0.], [EXTENT, 0.], [EXTENT, EXTENT], [0., EXTENT]].map(|p| self.transform.world_to_screen(to_world(p)))
+    }
+
     /// Raster and DEM tiles at one zoom abut. Only fallback parents need clipping.
     pub fn raster_masks(
         &self,

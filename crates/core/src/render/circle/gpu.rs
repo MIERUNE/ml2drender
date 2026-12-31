@@ -47,14 +47,15 @@ pub(crate) fn needs_pixels(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> 
 
 impl CircleBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Self {
-        let features = ctx.bucket_features(layer, tf, Some("circle-sort-key"));
+        let sort_key = (*layer.layer_type() == ex::style::LayerType::Circle).then_some("circle-sort-key");
+        let features = ctx.bucket_features(layer, tf, sort_key);
         let (mut points, mut ranges) = (Vec::with_capacity(features.len()), Vec::with_capacity(features.len()));
         for f in &features {
             let start = points.len();
             points.extend(tf.points_in_tile(f.index).map(|p| p.map(|v| v as f32)));
             ranges.push(start..points.len());
         }
-        let patchable = layer.layout("circle-sort-key").is_constant();
+        let patchable = sort_key.is_none_or(|key| layer.layout(key).is_constant());
         Self { features, ranges, points, edits: Edits::new(patchable) }
     }
 
@@ -97,6 +98,10 @@ impl CircleBucket {
             }
         }
         tf.bucket_keyed(key, || Self::new(layer, ctx, tf))
+    }
+
+    pub(in crate::render) fn with_points(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Rc<Self>> {
+        Some(Self::of(layer, ctx, tf)).filter(|bucket| !bucket.points.is_empty())
     }
 
     #[cfg(test)]
@@ -144,7 +149,5 @@ pub(crate) fn gpu_points<'a>(
     states: &ChangeLog<FeatureStateKey>,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
 ) -> Result<Vec<TileShapes>, Error> {
-    tile_shapes(layer, ctx, tiles, clip, states, held, |tf| {
-        Some(CircleBucket::of(layer, ctx, tf)).filter(|bucket| !bucket.points.is_empty())
-    })
+    tile_shapes(layer, ctx, tiles, clip, states, held, |tf| CircleBucket::with_points(layer, ctx, tf))
 }

@@ -483,6 +483,29 @@ impl Renderer {
         (resolved, fades)
     }
 
+    /// The copies of an image in each world that may be visible.
+    pub(crate) fn image_quads(
+        coordinates: &[[f64; 2]; 4],
+        ctx: &render::Ctx,
+        (w, h): (usize, usize),
+    ) -> Option<impl Iterator<Item = render::raster_layer::Quad> + use<>> {
+        let (id, corners) = image_tile(coordinates, ctx.transform.identity)?;
+        let warp = image_warp(&corners);
+        let parallelogram = warp == [0.0, 0.0, 1.0] && {
+            let [tl, tr, br, bl] = corners;
+            tl[0] + br[0] == tr[0] + bl[0] && tl[1] + br[1] == tr[1] + bl[1]
+        };
+        let corners_world = [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]]
+            .map(|p| ctx.transform.screen_to_world(p));
+        let ws = ctx.transform.world_size;
+        let (x0, x1) =
+            corners_world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+        Some(((x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1).map(move |wrap| {
+            let tile = RenderTile { overscaled_z: id.z, wrap, canonical: id };
+            render::raster_layer::Quad { tile, corners, warp, subdivided: warp[2] > 0.0 && !parallelogram }
+        }))
+    }
+
     /// Whether a quad was submitted, so an empty picture needs no warp.
     pub(crate) fn draw_raster(
         &self,
@@ -496,21 +519,8 @@ impl Renderer {
         use render::raster_layer::{Quad, draw_quad};
         let (w, h) = (target.w, target.h);
         if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
-            let Some((id, corners)) = image_tile(coordinates, ctx.transform.identity) else { return false };
-            let warp = image_warp(&corners);
-            let parallelogram = warp == [0.0, 0.0, 1.0] && {
-                let [tl, tr, br, bl] = corners;
-                tl[0] + br[0] == tr[0] + bl[0] && tl[1] + br[1] == tr[1] + bl[1]
-            };
-            // World copies of the image tile that may be visible.
-            let corners_world = [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]]
-                .map(|p| ctx.transform.screen_to_world(p));
-            let ws = ctx.transform.world_size;
-            let (x0, x1) =
-                corners_world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
-            for wrap in (x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1 {
-                let tile = RenderTile { overscaled_z: id.z, wrap, canonical: id };
-                let q = Quad { tile, corners, warp, subdivided: warp[2] > 0.0 && !parallelogram };
+            let Some(quads) = Self::image_quads(coordinates, ctx, (w, h)) else { return false };
+            for q in quads {
                 draw_quad(target, ctx, &q, tex, params, None, None);
             }
             return true;
@@ -663,5 +673,58 @@ impl Renderer {
             }
         }
         drawn
+    }
+
+    /// The tiles or the image of a raster or elevation layer for a GPU, the numbers of its paint, and the
+    /// tiles that decide who owns a pixel. Shows new tiles at once, without a fade.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn gpu_pictures(
+        &self,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        src: &Source,
+        size: (usize, usize),
+    ) -> Option<(Vec<render::raster_layer::gpu::Picture>, Vec<f32>, Vec<RenderTile>)> {
+        use render::{
+            dem::{ColorRamp, HillshadeParams},
+            raster_layer::{Quad, RasterParams},
+        };
+        let raster = *layer.layer_type() == LayerType::Raster;
+        let params = if raster { Some(RasterParams::new(layer, ctx)?) } else { None };
+        if let (Some(params), Data::Image { coordinates, texture: Some(Some(tex)), .. }) = (&params, &src.data) {
+            let quads = Self::image_quads(coordinates, ctx, size)?;
+            let mut pictures: Vec<_> = quads.flat_map(|quad| params.pictures(ctx, &quad, tex, None)).collect();
+            pictures.retain(|p| p.shows(size));
+            return Some((pictures, params.numbers(), Vec::new()));
+        }
+        let resolved = self.resolve(src).0;
+        let mixed = resolved.iter().any(|(tile, _)| tile.canonical.z != resolved[0].0.canonical.z);
+        let owner = |tile: &RenderTile| mixed.then_some(*tile);
+        let mut pictures = Vec::new();
+        let numbers = if let Some(params) = params {
+            for (tile, id) in &resolved {
+                if let Some(Some(TileData::Raster(tex))) = src.tile(id) {
+                    pictures.extend(params.pictures(ctx, &Quad::tile(*tile), tex, owner(tile)));
+                }
+            }
+            params.numbers()
+        } else {
+            let dems =
+                ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, false));
+            let tiles: Vec<_> =
+                resolved.iter().zip(dems.iter()).filter_map(|((t, _), d)| Some((t, d.as_ref()?))).collect();
+            let (_, first) = tiles.first()?;
+            if *layer.layer_type() == LayerType::Hillshade {
+                let params = HillshadeParams::new(layer, ctx)?;
+                pictures.extend(tiles.iter().map(|(t, dem)| params.picture(ctx, t, dem, owner(t))));
+                params.numbers()
+            } else {
+                let ramp = ColorRamp::new(layer, ctx, &first.dem);
+                pictures.extend(tiles.iter().map(|(t, dem)| ramp.picture(ctx, t, dem, owner(t))));
+                ramp.numbers(&first.dem)
+            }
+        };
+        pictures.retain(|p| p.shows(size));
+        Some((pictures, numbers, resolved.iter().map(|(tile, _)| *tile).collect()))
     }
 }

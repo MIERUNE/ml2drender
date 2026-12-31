@@ -19,6 +19,9 @@ interface Exports extends MemoryExports {
   renderer_gpu_frame_pitched(handle: number, pitch: number): number;
   renderer_gpu_terrain(handle: number, west: number, south: number, east: number, north: number,
     columns: number, rows: number, ptr: number, len: number): number;
+  renderer_needs(handle: number): number;
+  renderer_provide(handle: number, url: number, urlLength: number, data: number, length: number, found: number): void;
+  encode_png(ptr: number, len: number, width: number, height: number): number;
   renderer_gpu_frame(handle: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_take_feature_index(handle: number): number;
@@ -111,6 +114,24 @@ export class Core {
       const data = glyphs([...new Uint32Array(codes.buffer)]);
       withBytes(w, font, (f, fl) => withBytes(w, codes, (c, cl) => withBytes(w, data, (d, dl) =>
         w.renderer_provide_glyphs(handle, f, fl, c, cl, d, dl, 1))));
+    }
+    return this;
+  }
+  /** Provide what the view needs, such as tiles. Straight RGBA is sent as a PNG, and null means that there is none. */
+  provide(answer: (url: string) => { width: number; height: number; rgba: Uint8Array } | { bytes: Uint8Array } | null) {
+    const [w, handle] = [this.#w, this.#handle];
+    const send = (url: string, bytes: Uint8Array, found: number) =>
+      withText(w, url, (u, ul) => withBytes(w, bytes, (p, l) => w.renderer_provide(handle, u, ul, p, l, found)));
+    while (w.renderer_needs(handle)) {
+      for (const url of text(output(w)).split('\n')) {
+        const found = answer(url);
+        if (!found) send(url, new Uint8Array(1), 0);
+        else if ('bytes' in found) send(url, found.bytes, 1);
+        else {
+          withBytes(w, found.rgba, (p, l) => w.encode_png(p, l, found.width, found.height));
+          send(url, output(w), 1);
+        }
+      }
     }
     return this;
   }

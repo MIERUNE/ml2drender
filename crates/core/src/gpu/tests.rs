@@ -80,12 +80,16 @@ impl Gpu {
         let used: BTreeSet<u64> = used.collect();
         assert!(used.is_superset(&held) && self.meshes.len() <= held.len() + 1, "no mesh leaks");
         let word = |b: &[u8], i: usize| -> [u8; 4] { b[i * 4..i * 4 + 4].try_into().unwrap() };
+        let at = |d: &J| json!([d["toScreen"], d["turn"], d["owner"]]);
         let draw = |d: &J| {
             if d["kind"] == "background" {
-                return (d["clip"].clone(), d["toScreen"].clone(), vec![]);
+                return (d["clip"].clone(), at(d), vec![]);
             }
             let mesh = &self.meshes[&d["mesh"].as_u64().unwrap()];
             let (stride, channels) = match d["kind"].as_str().unwrap() {
+                "heatmap" => {
+                    return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
+                }
                 "line" => (4, 2),
                 "dash" => (6, 3),
                 _ => (3, 1),
@@ -95,7 +99,7 @@ impl Gpu {
                 assert_eq!(pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 }, mesh["vertex"].len());
                 return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
             }
-            if d["kind"] == "point" {
+            if d["kind"] == "point" || d["kind"] == "kernel" {
                 let circles = pieces.iter().flat_map(|&[first, count]| first..first + count);
                 let circles = circles.filter_map(|v| {
                     let [x, y, flags] = [0, 1, 2].map(|i| u32::from_le_bytes(word(&mesh["vertex"], v * 3 + i)));
@@ -107,7 +111,7 @@ impl Gpu {
                     let shades = (0..3).filter(|k| mesh.contains_key(CLASS[*k])).flat_map(shade).collect();
                     (flags >> 31 == 1).then(|| ([vec![x, y], vec![], vec![]], shades))
                 });
-                return (d["clip"].clone(), d["toScreen"].clone(), circles.collect());
+                return (d["clip"].clone(), at(d), circles.collect());
             }
             if d["kind"] == "label" {
                 let read = |b: &[u8], at: usize, n: usize| -> Vec<u32> {
@@ -341,6 +345,8 @@ impl Scene {
         let mut expected = Gpu::default();
         expected.apply(&fresh.gpu_frame().unwrap());
         assert!(self.gpu.scene() == expected.scene(), "triangles or colors differ");
+        assert_eq!(self.gpu.header["covers"], expected.header["covers"]);
+        assert_eq!(self.gpu.header["skipped"], expected.header["skipped"]);
         let index = self.r.take_feature_index().unwrap();
         let expected = fresh.take_feature_index().unwrap();
         let expected = hits(&mut fresh, expected);
@@ -520,8 +526,7 @@ fn a_failed_frame_loses_no_change() {
     let mut scene = Scene::new(json!({}));
     scene.edit(regular(210, place(210), 0.004, 4));
     scene.r.set_view(View { bearing: 30., ..view() });
-    // The bucket is patched while preparing the frame that fails.
-    assert!(matches!(scene.r.gpu_frame(), Err(Error::Unsupported(_))));
+    assert!(matches!(scene.r.gpu_frame_at_pitch(10.), Err(Error::Unsupported(_))));
     scene.r.render().unwrap();
     scene.edit(regular(100, place(100), 0.004, 4));
     scene.r.set_view(view());
@@ -637,13 +642,22 @@ fn sorted_lines_and_joints_by_feature_match() {
 }
 
 #[test]
-fn lines_that_a_shader_cannot_draw_are_refused() {
-    for (name, value) in [("line-dasharray", json!(["literal", [0, 0]])), ("line-pattern", json!("image"))] {
-        let mut layer = line();
-        layer["paint"][name] = value;
-        let mut r = Renderer::new(&document(&parcels(), &[layer]), view()).unwrap();
-        let error = r.gpu_frame().unwrap_err().to_string();
-        assert!(error.contains(name), "{error}");
+fn a_layer_that_a_shader_cannot_draw_is_left_out() {
+    let mut scene = Scene::with(both());
+    let whole = scene.gpu.meshes.len();
+    for (value, skipped) in [(json!([0, 0]), 1), (json!([2, 1]), 0), (json!([0, 0]), 1), (J::Null, 0)] {
+        scene.set_paint("line-dasharray", if value.is_null() { value } else { json!(["literal", value]) });
+        // The other layer is drawn, and its features are found.
+        scene.show();
+        let list = scene.gpu.header["skipped"].as_array().unwrap();
+        assert_eq!(list.len(), skipped);
+        assert!(
+            list.iter().all(|s| s["layer"] == "lines" && s["reason"].as_str().unwrap().contains("dasharray")),
+            "{list:?}"
+        );
+        assert_eq!(scene.gpu.meshes.len(), if skipped > 0 { whole / 2 } else { whole });
+        let index = scene.r.take_feature_index();
+        assert!(index.is_none(), "the hits were taken");
     }
 }
 
@@ -1182,12 +1196,7 @@ fn random_changes(mut scene: Scene, seed: u64) {
                 5 => {
                     let kept = scene.view;
                     scene.set_view(View { bearing: 20., ..kept });
-                    // Only circles can be rotated.
-                    if types == ["circle"] {
-                        scene.show();
-                    } else {
-                        scene.r.gpu_frame().unwrap_err();
-                    }
+                    scene.show();
                     scene.set_view(kept);
                 }
                 _ => {
@@ -1218,6 +1227,11 @@ fn town() -> Vec<J> {
 fn circle() -> J {
     json!({"id":"dots","type":"circle","source":"s","paint":{"circle-radius":4,"circle-opacity":0.5,
         "circle-color":["match",["get","kind"],0,"#800","#008"]}})
+}
+
+fn heatmap() -> J {
+    json!({"id":"heat","type":"heatmap","source":"s","paint":{"heatmap-radius":20,
+        "heatmap-weight":["interpolate",["linear"],["get","key"],0,0,400,1]}})
 }
 
 fn sorted_circle() -> J {
@@ -1275,6 +1289,25 @@ fn circles_send_what_changed() {
     scene.show();
     scene.set_paint("circle-stroke-color", json!("#f00"));
     assert_written(&mut scene, [("shade2", 4 * 16)]);
+}
+
+#[test]
+fn a_heatmap_sends_what_changed() {
+    let mut scene = dots(heatmap());
+    assert_eq!(scene.show(), 0);
+    scene.edit(point(1710, [0.0201, -0.0061]));
+    assert_eq!(scene.show(), DOT);
+    for (name, value, limit) in [
+        ("heatmap-intensity", json!(2), 0),
+        ("heatmap-opacity", json!(0.5), 4),
+        ("heatmap-color", json!(["interpolate", ["linear"], ["heatmap-density"], 0, "#fff", 1, "#000"]), 4096),
+        // Its points no longer have classes.
+        ("heatmap-weight", json!(1), 15000),
+    ] {
+        scene.set_paint(name, value);
+        let sent = scene.show();
+        assert!(sent <= limit, "{name}: {sent} bytes");
+    }
 }
 
 #[test]
@@ -1490,6 +1523,9 @@ fn the_presented_ground_keeps_its_projection_and_does_not_reorder_overlays() {
     assert!(hit(&mut current, 376));
     let houses = json!({"id":"towers","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":220}});
     let mut r = renderer(&[shape], &[houses, park], view());
-    assert!(matches!(r.gpu_frame_at_pitch(30.), Err(Error::Unsupported(_))));
-    r.gpu_frame().unwrap();
+    gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    assert_eq!(gpu.header["skipped"][0]["layer"], "parcels");
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.header["skipped"], json!([]));
 }
