@@ -207,6 +207,10 @@ impl SharedDem {
     pub fn new(dem: Dem) -> SharedDem {
         SharedDem(RefCell::new(Rc::new(dem)))
     }
+
+    pub(crate) fn bytes(&self) -> usize {
+        crate::vec_bytes(&self.0.borrow().data)
+    }
 }
 
 /// A drawn tile's DEM, shared by its source's layers in one render.
@@ -252,6 +256,11 @@ impl DemTile {
             Some(dem) => dem.prepare(zoom, identity),
             None => self.fill().prepare(zoom, identity),
         })
+    }
+
+    /// Bytes retained by derived slope textures on this DEM tile.
+    pub(crate) fn bytes(&self) -> usize {
+        self.slopes.get().map_or(0, Texture::bytes)
     }
 }
 

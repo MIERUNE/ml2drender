@@ -208,8 +208,29 @@ impl Writer {
         self.write(mesh, buffer, at * 4, v.iter().map(|w| w.to_le_bytes()));
     }
 
+    fn words_u16(&mut self, mesh: u32, buffer: &str, at: usize, v: &[u32]) {
+        let pairs = v.chunks(2).map(|pair| {
+            let a = (pair[0] as u16).to_le_bytes();
+            let b = pair.get(1).map_or(0u16, |&w| w as u16).to_le_bytes();
+            [a[0], a[1], b[0], b[1]]
+        });
+        self.write(mesh, buffer, at * 2, pairs);
+    }
+
     fn shades(&mut self, mesh: u32, channel: usize, at: usize, v: &[Shade]) {
         self.write(mesh, SHADE[channel], at * 16, v.iter().flatten().map(|c| c.to_le_bytes()));
+    }
+}
+
+const CLASS_INDEXED: u32 = 0;
+const CLASS_SHARED: u32 = 1;
+const CLASS_DIRECT: u32 = 2;
+
+fn class_mode(classes: &Option<(Rule, Vec<u32>)>) -> u32 {
+    match classes {
+        None => CLASS_DIRECT,
+        Some((Rule::Shared, _)) => CLASS_SHARED,
+        Some((Rule::Classes(_), _)) => CLASS_INDEXED,
     }
 }
 
@@ -258,26 +279,28 @@ fn update(
             }
         }
         Shades::Palette(rule, shades, Classes::Slots(mut changed)) => {
-            let (old, of) = held.classes.as_mut().expect("some classes are held");
-            changed.sort_unstable_by_key(|&(slot, _)| slot);
-            let mut dirty = Vec::new();
-            for (slot, class) in changed {
-                if std::mem::replace(&mut of[slot], class) != class {
-                    dirty.push(slot);
+            if !matches!(rule, Rule::Shared) {
+                let (old, of) = held.classes.as_mut().expect("some classes are held");
+                changed.sort_unstable_by_key(|&(slot, _)| slot);
+                let mut dirty = Vec::new();
+                for (slot, class) in changed {
+                    if std::mem::replace(&mut of[slot], class) != class {
+                        dirty.push(slot);
+                    }
                 }
-            }
-            let mut i = 0;
-            while i < dirty.len() {
-                let start = dirty[i];
-                let mut end = start + 1;
-                i += 1;
-                while i < dirty.len() && dirty[i] <= end + GAP {
-                    end = dirty[i] + 1;
+                let mut i = 0;
+                while i < dirty.len() {
+                    let start = dirty[i];
+                    let mut end = start + 1;
                     i += 1;
+                    while i < dirty.len() && dirty[i] <= end + GAP {
+                        end = dirty[i] + 1;
+                        i += 1;
+                    }
+                    out.words(id, CLASS[k], start, &of[start..end]);
                 }
-                out.words(id, CLASS[k], start, &of[start..end]);
+                *old = rule;
             }
-            *old = rule;
             for run in runs(shades.len(), |i| shades[i] != held.shades[i]) {
                 out.shades(id, k, run.start, &shades[run]);
             }
@@ -285,7 +308,20 @@ fn update(
         }
         all => {
             let new = complete(PaintInputs::Unknown, all, None);
-            if new.classes.is_some() || held.classes.is_some() {
+            let old_mode = class_mode(&held.classes);
+            let new_mode = class_mode(&new.classes);
+            if new_mode != old_mode {
+                resizes.push(json!({
+                    "mesh": id,
+                    "channel": k,
+                    "classMode": new_mode,
+                    "classSize": if new_mode == CLASS_INDEXED { slots * 4 } else { 0 },
+                }));
+                if new_mode == CLASS_INDEXED {
+                    let classes = &new.classes.as_ref().expect("indexed classes").1;
+                    out.words(id, CLASS[k], 0, classes);
+                }
+            } else if new_mode == CLASS_INDEXED {
                 for run in runs(slots, |i| class_of(&new.classes, i) != class_of(&held.classes, i)) {
                     let classes: Vec<u32> = run.clone().map(|i| class_of(&new.classes, i)).collect();
                     out.words(id, CLASS[k], run.start, &classes);
@@ -386,7 +422,11 @@ fn complete(inputs: PaintInputs, new: Shades, held: Option<&HeldShades>) -> Held
 
 /// Which value each slot has: that of its class, or its own.
 fn class_of(classes: &Option<(Rule, Vec<u32>)>, slot: usize) -> u32 {
-    classes.as_ref().map_or(slot as u32, |(_, of)| of[slot])
+    match classes {
+        None => slot as u32,
+        Some((Rule::Shared, _)) => 0,
+        Some((Rule::Classes(_), of)) => of[slot],
+    }
 }
 
 /// Runs of slots for which `changed` holds.
@@ -674,6 +714,7 @@ impl Renderer {
                             return Ok(());
                         }
                         let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
+                        shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
                         let max_zoom = match &src.data {
                             Data::Tiled(tiles) => tiles.maxzoom,
                             Data::GeoJson { index, .. } => index.maxzoom(),
@@ -767,6 +808,7 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
+                        shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
                         let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                             gpu_heatmap(layer, &ctx, tiles, clip, &shared, held)
                         })?;
@@ -956,10 +998,22 @@ impl Renderer {
                         old_grid.take().unwrap().0
                     } else {
                         meshes.next += 1;
-                        creates.push(
-                            json!({"mesh":meshes.next,"vertex":cols*rows*16,"index":count*4,"class":0,"shades":[]}),
-                        );
-                        out.words(meshes.next, "index", 0, &grid.indices());
+                        let index16 = cols * rows <= 65535;
+                        let index_bytes = if index16 { count.div_ceil(2) * 4 } else { count * 4 };
+                        creates.push(json!({
+                            "mesh": meshes.next,
+                            "vertex": cols * rows * 16,
+                            "index": index_bytes,
+                            "index16": index16,
+                            "class": 0,
+                            "shades": [],
+                        }));
+                        let indices = grid.indices();
+                        if index16 {
+                            out.words_u16(meshes.next, "index", 0, &indices);
+                        } else {
+                            out.words(meshes.next, "index", 0, &indices);
+                        }
                         meshes.grid_changed = true;
                         meshes.next
                     };
@@ -1069,16 +1123,30 @@ impl Renderer {
                     meshes.next += 1;
                     let id = meshes.next;
                     let [vertices, indices] = layout.capacity;
+                    let index16 = shapes.indexed && !shapes.editable && vertices <= 65535 && indices > 0;
+                    let index_bytes = if index16 { (indices as usize).div_ceil(2) * 4 } else { indices as usize * 4 };
+                    let modes: Vec<u32> = channels.iter().map(|c| class_mode(&c.classes)).collect();
                     let sizes: Vec<_> = channels.iter().map(|c| c.shades.len() * 16).collect();
-                    creates.push(
-                        json!({"mesh":id,"vertex":vertices as usize * shapes.stride * 4,"index":indices as usize * 4,
-                        "class":hashes.len() * 4,"shades":sizes}),
-                    );
+                    creates.push(json!({
+                        "mesh": id,
+                        "vertex": vertices as usize * shapes.stride * 4,
+                        "index": index_bytes,
+                        "index16": index16,
+                        "class": hashes.len() * 4,
+                        "modes": modes,
+                        "shades": sizes,
+                    }));
                     out.words(id, "vertex", 0, &mesh.vertices);
-                    out.words(id, "index", 0, &mesh.indices);
+                    if index16 {
+                        out.words_u16(id, "index", 0, &mesh.indices);
+                    } else {
+                        out.words(id, "index", 0, &mesh.indices);
+                    }
                     for (k, channel) in channels.iter().enumerate() {
-                        let classes: Vec<u32> = (0..hashes.len()).map(|i| class_of(&channel.classes, i)).collect();
-                        out.words(id, CLASS[k], 0, &classes);
+                        if modes[k] == CLASS_INDEXED {
+                            let classes = &channel.classes.as_ref().expect("indexed classes").1;
+                            out.words(id, CLASS[k], 0, classes);
+                        }
                         out.shades(id, k, 0, &channel.shades);
                     }
                     (id, HeldTile { kind: shapes.kind, revision: shapes.revision, layout, hashes, channels })

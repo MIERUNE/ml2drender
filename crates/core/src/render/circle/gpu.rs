@@ -102,9 +102,8 @@ impl CircleBucket {
         Some(Self::of(layer, ctx, tf)).filter(|bucket| !bucket.points.is_empty())
     }
 
-    #[cfg(test)]
     pub(in crate::render) fn cache_bytes(&self) -> usize {
-        use crate::cache_profile::bytes;
+        use crate::vec_bytes as bytes;
         bytes(&self.features) + bytes(&self.ranges) + bytes(&self.points)
     }
 }
