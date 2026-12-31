@@ -237,6 +237,10 @@ impl Roof {
 
     // Split walls at exactly the roof's creases. Gable ends use the wall paint.
     pub(super) fn edge(&self, a: Point, b: Point, mut emit: impl FnMut(Vertex, Vertex)) {
+        if matches!(self.profile, Profile::Flat) {
+            emit([a[0], a[1], self.top], [b[0], b[1], self.top]);
+            return;
+        }
         let mut ts = Vec::new();
         for &plane in &self.cuts {
             let (u, v) = (dot(plane, a), dot(plane, b));
