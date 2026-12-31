@@ -15,6 +15,8 @@ use ml2drender::{
 use std::cell::{Cell, RefCell};
 
 mod memory;
+#[cfg(target_arch = "wasm32")]
+mod words;
 use memory::{Failure, encode_input, fail, with_inputs};
 pub use memory::{alloc, dealloc};
 
@@ -411,7 +413,10 @@ pub extern "C" fn renderer_new_checked(
 
 fn renderer_result(result: Result<Renderer, ml2drender::Error>) -> u32 {
     match result {
-        Ok(r) => RENDERERS.with(|cell| {
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        Ok(mut r) => RENDERERS.with(|cell| {
+            #[cfg(target_arch = "wasm32")]
+            r.set_word_breaker(Some(words::breaker));
             let Ok(mut renderers) = cell.try_borrow_mut() else { return fail(b"Renderer is in use") };
             renderers.insert(r)
         }),
