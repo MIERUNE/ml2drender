@@ -153,6 +153,14 @@ pub(super) fn dem_slope_row<S: Simd>(simd: S, r0: &[f32], r1: &[f32], r2: &[f32]
     }
 }
 
+/// Whether the whole row lies behind higher opaque layers.
+pub(super) fn hidden_run<S: Simd>(simd: S, depth: &[u8], layer: u8) -> bool {
+    let threshold = u8x16::splat(simd, layer);
+    let (blocks, tail) = depth.as_chunks::<16>();
+    blocks.iter().all(|block| !u8x16::from_slice(simd, block).simd_le(threshold).any_true())
+        && tail.iter().all(|&d| d > layer)
+}
+
 /// Write a constant color to pixels that pass the opaque depth test without updating depth.
 pub(super) fn replace_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &[u8], layer: u8, color: [u8; 4]) {
     let threshold = u8x16::splat(simd, layer);
